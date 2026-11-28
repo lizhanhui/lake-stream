@@ -102,27 +102,39 @@ A binary protocol with an 8-byte fixed header (Magic | Version | Opcode | Flags 
 
 ## Performance
 
-### Micro-benchmark (single-node, no replication)
+Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv-jemallocator`, FlatBuffers RPC framing, `fastrace` + `logforth` telemetry).
 
-Lock-free arena with pipelined group commit:
+### Micro-benchmark (`ExtentNodeStore::handle_frame`, RF=1, single-threaded)
 
-- **~230M appends/sec** single-threaded (~10ns per append)
-- **~950M index lookups/sec** via compressed `AtomicU32` pointer index
+`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path: `papaya` stream lookup, epoch check, leader election, arena write, incremental CRC32, and `AppendAck` creation):
 
-### End-to-end (RF=2, broadcast replication)
+| Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
+|---------|------------------|--------------------|--------------------|
+| 64 B | **1.54 µs** | ~648k ops/s | 39.6 MiB/s |
+| 256 B | **1.72 µs** | ~583k ops/s | 142.3 MiB/s |
+| 1 KiB | **2.34 µs** | ~427k ops/s | 417.0 MiB/s |
+| 4 KiB | **4.50 µs** | ~222k ops/s | 867.5 MiB/s |
 
-Pipeline append benchmark: 4 senders, 16 in-flight per sender, 1 KiB payload, RF=2, 8x extent growth.
+Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec single-threaded (~10ns/append) and ~950M compressed `AtomicU32` index lookups/sec.
+
+### End-to-end (`pipeline_append`, RF=2 broadcast replication)
+
+`RUST_LOG=warn cargo bench --bench pipeline_append` — 120s sustained run over loopback TCP: 4 senders, 16 in-flight per sender (64 total in-flight), 1 KiB payload, RF=2, `cache_extents=4`, 8x adaptive extent growth, 0 errors, 0 reconnects:
 
 | Metric | Value |
 |--------|-------|
-| Throughput | **~200k ops/s (~200 MB/s)** |
-| Avg latency | **~150 us** |
-| p99 latency | **~240 us** |
-| p99.9 latency | **~280 us** |
+| Sustained throughput (120s avg) | **133,653 ops/s (130.52 MB/s)** (`16.71M` appends) |
+| Peak 5s interval throughput | **142,580 ops/s (139.24 MB/s)** |
+| Avg latency | **440 µs** |
+| p99 latency | **578 µs** |
+| p99.9 latency | **656 µs** |
+| Max latency | **9.3 ms** |
+
+Replacing `tokio-rs/tracing` long-lived connection spans with `fastrace` + `logforth` (1-in-1024 data-plane sampling) improved sustained throughput from `130.3k` to `133.7k ops/s` (+2.6%) while cutting p99 latency by 11.6% (`654 µs → 578 µs`) and p99.9 latency by 45.3% (`1.2 ms → 656 µs`).
 
 The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check (`AtomicU32`), leader election (`AtomicU64`), arena write (atomic cursors), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`), and in-flight decrement (`AtomicU64`) all execute without any Mutex acquisition. The only synchronization on the critical path is uncontended `parking_lot::RwLock` read locks (~1 atomic each).
 
-At 200k ops/s with RF=2, the system is **pipeline-depth-bound** (Little's Law: 64 in-flight / 150us RTT), not CPU-bound. Profiling shows **52% kernel time** dominated by TCP syscalls (`writev`, `recvfrom`), confirming the application layer is no longer the bottleneck.
+Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's Law: `64 in-flight / ~440 µs RTT ≈ 145k ops/s`) and kernel TCP syscall time (`writev`, `recvfrom`), confirming the storage layer is not the bottleneck.
 
 ## Project Structure
 
