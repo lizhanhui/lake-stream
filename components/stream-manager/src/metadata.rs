@@ -631,7 +631,7 @@ impl MetadataStore {
         end_offset: u64,
     ) -> Result<(), StorageError> {
         sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW() \
+            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
              WHERE stream_id = ? AND extent_id = ?",
         )
         .bind(ExtentState::Sealed.as_u8())
@@ -943,7 +943,7 @@ impl MetadataStore {
 
         // Step 2: Seal the active extent (idempotent if already sealed).
         sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW() \
+            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
              WHERE stream_id = ? AND extent_id = ? AND state = ?",
         )
         .bind(ExtentState::Sealed.as_u8())
@@ -1625,8 +1625,8 @@ impl MetadataStore {
     ) -> Result<bool, StorageError> {
         let result = sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET node_id = ?, lease_until = DATE_ADD(NOW(), INTERVAL ? SECOND) \
-             WHERE id = 1 AND (lease_until < NOW() OR node_id = ?)",
+             SET node_id = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
+             WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)",
         )
         .bind(node_id)
         .bind(lease_duration_secs)
@@ -1648,7 +1648,7 @@ impl MetadataStore {
     ) -> Result<bool, StorageError> {
         let result = sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET lease_until = DATE_ADD(NOW(), INTERVAL ? SECOND) \
+             SET lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
              WHERE id = 1 AND node_id = ?",
         )
         .bind(lease_duration_secs)
@@ -1682,7 +1682,7 @@ impl MetadataStore {
     pub async fn get_leader(&self) -> Result<Option<String>, StorageError> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT node_id FROM stream_manager_leadership \
-             WHERE id = 1 AND node_id != '' AND lease_until >= NOW()",
+             WHERE id = 1 AND node_id != '' AND lease_until >= NOW(3)",
         )
         .fetch_optional(&self.pool)
         .await
@@ -1789,7 +1789,7 @@ impl MetadataStore {
 
         // Seal it (idempotent — only updates if currently Active).
         sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW() \
+            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
              WHERE stream_id = ? AND extent_id = ? AND state = ?",
         )
         .bind(ExtentState::Sealed.as_u8())

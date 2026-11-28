@@ -81,14 +81,13 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 6. Standardize MySQL Timestamp Precision (`NOW(3)` vs `NOW()`)
-- **Status:** Open
+- **Status:** Resolved
 - **Files:**
-  - `components/stream-manager/src/metadata.rs` (lines 633, 945, 1597, 1620, 1655, 1761)
-  - `components/stream-manager/migrations/V4__create_node_metrics_and_leadership.sql` (line 14: `lease_until DATETIME`)
-- **Problem:**
-  - `sealed_at` is `DATETIME(3)` and `get_stale_sealed_extents` compares against `NOW(3)`, while `seal_extent`, legacy `seal_and_allocate`, and `record_extent_sealed` still write `NOW()` (second precision). `stream_manager_leadership.lease_until` is also whole-second `DATETIME`.
-- **Proposed Fix:**
-  - Update remaining `NOW()` calls in `metadata.rs` to `NOW(3)` and add a migration upgrading `lease_until` to `DATETIME(3)` so all timestamp comparisons share consistent millisecond precision.
+  - `components/stream-manager/migrations/V5__leadership_lease_millisecond_precision.sql`
+  - `components/stream-manager/src/metadata.rs`
+- **Resolution:**
+  - Added Refinery migration `V5__leadership_lease_millisecond_precision.sql` upgrading `stream_manager_leadership.lease_until` to `DATETIME(3)`.
+  - Replaced all remaining `NOW()` calls in `MetadataStore` (`seal_extent`, `seal_and_allocate`, `record_extent_sealed`, and leadership lease queries) with `NOW(3)` so every timestamp write and comparison uses consistent millisecond precision.
 
 ---
 
