@@ -1306,6 +1306,7 @@ dependencies = [
  "fastrace",
  "futures-util",
  "log",
+ "lru",
  "lz4",
  "papaya",
  "parking_lot",

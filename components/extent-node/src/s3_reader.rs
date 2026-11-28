@@ -7,13 +7,14 @@
 //! On cache miss, fetches only the required byte ranges from S3 using HTTP
 //! `Range` requests (`S3Client::get_object_range`).
 
-use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{ExtentId, StreamId};
+use lru::LruCache;
 use parking_lot::Mutex;
 
 use crate::s3::S3Client;
@@ -62,52 +63,6 @@ impl RangeFetcher for S3Client {
     }
 }
 
-/// Simple bounded LRU cache backed by `HashMap` + `VecDeque` access order.
-struct BoundedLru<K, V> {
-    capacity: usize,
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&mut self, key: &K) -> Option<V> {
-        let val = self.map.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.clone());
-        Some(val)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key.clone());
-            self.map.insert(key, value);
-            return;
-        }
-        while self.map.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
-    }
-}
-
 /// Cached S3 extent header + chunk index.
 #[derive(Clone)]
 struct CachedIndex {
@@ -118,10 +73,10 @@ struct CachedIndex {
 type HeaderCacheKey = (StreamId, ExtentId);
 type ChunkCacheKey = (StreamId, ExtentId, u32);
 
-/// Concurrent bounded LRU read cache for S3 cold reads.
+/// Concurrent O(1) bounded LRU read cache for S3 cold reads.
 pub struct S3ReadCache {
-    headers: Mutex<BoundedLru<HeaderCacheKey, Arc<CachedIndex>>>,
-    chunks: Mutex<BoundedLru<ChunkCacheKey, Arc<Vec<Bytes>>>>,
+    headers: Mutex<LruCache<HeaderCacheKey, Arc<CachedIndex>>>,
+    chunks: Mutex<LruCache<ChunkCacheKey, Arc<Vec<Bytes>>>>,
 }
 
 impl Default for S3ReadCache {
@@ -132,9 +87,11 @@ impl Default for S3ReadCache {
 
 impl S3ReadCache {
     pub fn new(max_headers: usize, max_chunks: usize) -> Self {
+        let header_cap = NonZeroUsize::new(max_headers.max(1)).expect("non-zero header capacity");
+        let chunk_cap = NonZeroUsize::new(max_chunks.max(1)).expect("non-zero chunk capacity");
         Self {
-            headers: Mutex::new(BoundedLru::new(max_headers)),
-            chunks: Mutex::new(BoundedLru::new(max_chunks)),
+            headers: Mutex::new(LruCache::new(header_cap)),
+            chunks: Mutex::new(LruCache::new(chunk_cap)),
         }
     }
 
@@ -175,7 +132,7 @@ impl S3ReadCache {
         }
 
         // 1. Load header + chunk index (cache-first).
-        let maybe_cached = self.headers.lock().get(&(stream_id, extent_id));
+        let maybe_cached = self.headers.lock().get(&(stream_id, extent_id)).cloned();
         let cached_index = match maybe_cached {
             Some(idx) => idx,
             None => {
@@ -210,7 +167,7 @@ impl S3ReadCache {
                 });
                 self.headers
                     .lock()
-                    .insert((stream_id, extent_id), Arc::clone(&idx));
+                    .put((stream_id, extent_id), Arc::clone(&idx));
                 idx
             }
         };
@@ -239,7 +196,11 @@ impl S3ReadCache {
 
         // 2. Load only the chunks intersecting [start_seq, end_seq_exclusive).
         for chunk_idx in first_chunk..=last_chunk {
-            let maybe_chunk = self.chunks.lock().get(&(stream_id, extent_id, chunk_idx));
+            let maybe_chunk = self
+                .chunks
+                .lock()
+                .get(&(stream_id, extent_id, chunk_idx))
+                .cloned();
             let chunk_records = match maybe_chunk {
                 Some(recs) => recs,
                 None => {
@@ -271,7 +232,7 @@ impl S3ReadCache {
                     let arc = Arc::new(decoded);
                     self.chunks
                         .lock()
-                        .insert((stream_id, extent_id, chunk_idx), Arc::clone(&arc));
+                        .put((stream_id, extent_id, chunk_idx), Arc::clone(&arc));
                     arc
                 }
             };
@@ -294,6 +255,7 @@ mod tests {
     use crate::extent::Extent;
     use crate::s3_codec::{Compression, encode_extent};
     use common::types::{Epoch, Offset};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct InMemoryFetcher {

@@ -92,12 +92,12 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 7. O(N) LRU Eviction Lookup Under Mutex in `S3ReadCache`
-- **Status:** Open
-- **Files:** `components/extent-node/src/s3_reader.rs` (`BoundedLru`, lines 65–109)
-- **Problem:**
-  - `BoundedLru::get` and `insert` scan `VecDeque` linearly (`iter().position(...)`) under a `parking_lot::Mutex` across up to 4,096 chunk entries.
-- **Proposed Fix:**
-  - Replace custom `BoundedLru` with the `lru` crate (already in `Cargo.lock`) for O(1) `get`/`put` operations.
+- **Status:** Resolved
+- **Files:**
+  - `Cargo.toml`, `components/extent-node/Cargo.toml` (`lru = "0.18"`)
+  - `components/extent-node/src/s3_reader.rs`
+- **Resolution:**
+  - Replaced the custom `HashMap` + `VecDeque` `BoundedLru` (which performed O(N) linear scans under `parking_lot::Mutex`) with `lru::LruCache` (reusing `lru 0.18.5` already present in `Cargo.lock`) for O(1) `get`/`put` lookups and evictions.
 
 ---
 
