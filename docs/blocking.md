@@ -102,14 +102,15 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 8. Deduplicate Redundant `ForwardFlushed` Broadcast on Primary Flush Path
-- **Status:** Open
+- **Status:** Resolved
 - **Files:**
-  - `components/extent-node/src/s3_flusher.rs` (line 195)
-  - `components/stream-manager/src/store.rs` (`handle_update_extent_flushed`, line 1700)
-- **Problem:**
-  - On normal Primary flushes, both the Primary (`s3_flusher`) and StreamManager (`handle_update_extent_flushed`) broadcast `ForwardFlushed` to secondaries. Idempotent and harmless, but doubles control frames and logs per flush.
-- **Proposed Fix:**
-  - Keep SM's broadcast (required for DR secondary flushes and authoritative metadata confirmation) or skip broadcasting back to the uploader/already-notified replicas.
+  - `components/extent-node/src/s3_flusher.rs`
+  - `components/stream-manager/src/metadata.rs` (`pub async fn get_replicas_with_liveness`)
+  - `components/stream-manager/src/store.rs` (`broadcast_forward_flushed`)
+  - `docs/design.md`
+- **Resolution:**
+  - Removed the duplicate `stream.send_forward(ForwardFlushed)` from `s3_flusher.rs`; the uploader marks its own extent flushed locally and notifies StreamManager via `UpdateExtentFlushed`.
+  - StreamManager is now the single authoritative broadcaster of `ForwardFlushed` (after committing `Flushed` in MySQL) and filters out dead replicas via `get_replicas_with_liveness()` to avoid futile connects during DR flushes.
 
 ---
 

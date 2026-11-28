@@ -24,8 +24,6 @@ use crate::s3::S3Client;
 use crate::s3_codec::{Compression, encode_extent_range, s3_key};
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
-use rpc::frame::{Frame, VariableHeader};
-
 /// Maximum backoff delay between S3 upload retries (30 seconds).
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -459,17 +457,8 @@ async fn flush<U: S3Uploader>(
                 .await;
         }
 
-        let flushed_frame = Frame::new(
-            VariableHeader::ForwardFlushed {
-                stream_id: req.stream_id,
-                extent_id: req.extent_id,
-                epoch,
-            },
-            None,
-        );
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
             let _ = stream.mark_extent_flushed(req.extent_id, None);
-            stream.send_forward(flushed_frame);
         }
     } else {
         info!(

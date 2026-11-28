@@ -1697,9 +1697,8 @@ impl StreamManagerStore {
                         stream_id
                     );
                 } else {
-                    // Broadcast ForwardFlushed to all replicas so they can mark the
-                    // extent eligible for eviction. Idempotent — safe even if the
-                    // Primary already broadcast this notification.
+                    // Authoritatively broadcast ForwardFlushed to all alive replicas after
+                    // committing Flushed in MySQL so they can mark the extent eligible for eviction.
                     self.broadcast_forward_flushed(*stream_id, *epoch, *extent_id)
                         .await;
                 }
@@ -1713,14 +1712,18 @@ impl StreamManagerStore {
         }
     }
 
-    /// Send ForwardFlushed to all replicas for an extent (best-effort, fire-and-forget).
+    /// Send ForwardFlushed to all alive replicas for an extent (best-effort, fire-and-forget).
     async fn broadcast_forward_flushed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
     ) {
-        let replicas = match self.store.get_replicas(stream_id, epoch).await {
+        let replicas = match self
+            .store
+            .get_replicas_with_liveness(stream_id, epoch)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -1730,8 +1733,8 @@ impl StreamManagerStore {
                 return;
             }
         };
-        for replica in &replicas {
-            let addr = replica.node_addr.clone();
+        for replica in replicas.into_iter().filter(|r| r.is_alive) {
+            let addr = replica.node_addr;
             let sid = stream_id;
             let eid = extent_id;
             let ep = epoch;

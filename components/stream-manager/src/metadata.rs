@@ -1125,7 +1125,7 @@ impl MetadataStore {
     // ── Management API queries ──
 
     /// Get replicas for a (stream, epoch) with node liveness info, ordered by role (Primary first).
-    async fn get_replicas_with_liveness(
+    pub async fn get_replicas_with_liveness(
         &self,
         stream_id: StreamId,
         epoch: Epoch,

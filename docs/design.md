@@ -569,10 +569,9 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 
 ### Post-Flush
 
-1. Primary broadcasts `ForwardFlushed` to all secondaries after successful S3 upload.
-2. Primary sends `UpdateExtentFlushed` to Stream Manager.
-3. Stream Manager transitions extent state from Sealed to Flushed in MySQL (idempotent, epoch-validated).
-4. All replicas (Primary + secondaries) immediately evict excess flushed extents beyond per-stream `cache_extents` (default 4) upon flush / `ForwardFlushed`, and evict remaining idle flushed extents after `flushed_cache_ttl_secs` (default 300s). Cold S3 object retention/TTL is managed via S3 bucket lifecycle policies.
+1. Uploader (Primary on normal flush, or Secondary on DR flush) marks its own local extent flushed and sends `UpdateExtentFlushed` (carrying `s3_key`) to Stream Manager.
+2. Stream Manager transitions extent state from Sealed to Flushed in MySQL (idempotent, epoch-validated) and authoritatively broadcasts `ForwardFlushed` to all alive replicas.
+3. All replicas (Primary + secondaries) immediately evict excess flushed extents beyond per-stream `cache_extents` (default 4) upon flush / `ForwardFlushed`, and evict remaining idle flushed extents after `flushed_cache_ttl_secs` (default 300s). Cold S3 object retention/TTL is managed via S3 bucket lifecycle policies.
 
 ## Stream Manager Metadata
 
