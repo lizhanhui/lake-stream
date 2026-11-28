@@ -11,7 +11,7 @@
 //! Requires S3/COS credentials configured under `~/.aws/config` and `~/.aws/credentials`
 //! for the profile specified by `AWS_PROFILE` (default: "dev").
 //!
-//! MySQL connection: mysql://root:password@localhost:3306/stream_store
+//! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
 use std::collections::HashMap;
 use std::time::Duration;

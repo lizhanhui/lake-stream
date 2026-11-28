@@ -11,7 +11,7 @@
 //!    broken), SM detects dead node, seals + reallocates. Client reconnects
 //!    and resumes.
 //!
-//! MySQL connection: mysql://root:password@localhost:3306/stream_store
+//! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
 use std::collections::HashMap;
 use std::time::Duration;

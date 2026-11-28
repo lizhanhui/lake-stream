@@ -3,7 +3,7 @@ kind: StatefulSet
 metadata:
   name: {{ .Release.Name }}-extent-node
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: extent-node
 spec:
   serviceName: {{ .Release.Name }}-extent-node
@@ -20,7 +20,7 @@ spec:
     spec:
       initContainers:
         - name: wait-for-sm
-          image: {{ include "stream-store.image" . }}
+          image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - sh
@@ -32,9 +32,9 @@ spec:
               done
       containers:
         - name: extent-node
-          image: {{ include "stream-store.image" . }}
+          image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/bin/bash", "/etc/stream-store/entrypoint.sh"]
+          command: ["/bin/bash", "/etc/lake-stream/entrypoint.sh"]
           ports:
             - containerPort: {{ .Values.extentNode.port }}
           env:
@@ -44,7 +44,7 @@ spec:
                   fieldPath: status.podIP
           volumeMounts:
             - name: entrypoint
-              mountPath: /etc/stream-store
+              mountPath: /etc/lake-stream
           readinessProbe:
             tcpSocket:
               port: {{ .Values.extentNode.port }}
@@ -65,7 +65,7 @@ kind: Service
 metadata:
   name: {{ .Release.Name }}-extent-node
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: extent-node
 spec:
   clusterIP: None

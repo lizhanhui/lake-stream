@@ -3,7 +3,7 @@ kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-sm-config
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: stream-manager
 data:
   config.toml: |

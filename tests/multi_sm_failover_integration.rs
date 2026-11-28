@@ -4,7 +4,7 @@
 //! that the follower takes over when the leader stops, and that the new leader
 //! handles ExtentNode failures correctly (seal + re-allocate).
 //!
-//! MySQL connection: mysql://root:password@localhost:3306/stream_store
+//! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
 use std::time::Duration;
 

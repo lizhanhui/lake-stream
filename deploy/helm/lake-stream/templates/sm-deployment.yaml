@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: {{ .Release.Name }}-stream-manager
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: stream-manager
 spec:
   replicas: {{ .Values.streamManager.replicas }}
@@ -19,14 +19,14 @@ spec:
     spec:
       containers:
         - name: stream-manager
-          image: {{ include "stream-store.image" . }}
+          image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/stream-manager", "--config", "/etc/stream-store/config.toml"]
+          command: ["/app/stream-manager", "--config", "/etc/lake-stream/config.toml"]
           ports:
             - containerPort: {{ .Values.streamManager.port }}
           volumeMounts:
             - name: config
-              mountPath: /etc/stream-store
+              mountPath: /etc/lake-stream
           readinessProbe:
             tcpSocket:
               port: {{ .Values.streamManager.port }}
@@ -46,7 +46,7 @@ kind: Service
 metadata:
   name: {{ .Release.Name }}-stream-manager
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: stream-manager
 spec:
   selector:

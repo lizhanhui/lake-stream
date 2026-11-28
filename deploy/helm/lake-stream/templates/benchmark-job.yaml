@@ -4,7 +4,7 @@ kind: Job
 metadata:
   name: {{ .Release.Name }}-benchmark
   labels:
-    {{- include "stream-store.labels" . | nindent 4 }}
+    {{- include "lake-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: benchmark
 spec:
   backoffLimit: 0
@@ -17,7 +17,7 @@ spec:
       restartPolicy: Never
       initContainers:
         - name: wait-for-cluster
-          image: {{ include "stream-store.image" . }}
+          image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - sh
@@ -32,7 +32,7 @@ spec:
               echo "cluster ready"
       containers:
         - name: benchmark
-          image: {{ include "stream-store.image" . }}
+          image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/app/pipeline_append_cluster"]
           env:

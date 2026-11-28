@@ -1,5 +1,5 @@
 image:
-  repository: ccr.ccs.tencentyun.com/zhanhuili/stream-store:latest
+  repository: ccr.ccs.tencentyun.com/zhanhuili/lake-stream
   tag: latest
   pullPolicy: IfNotPresent
 
@@ -8,7 +8,7 @@ mysql:
   port: 3306
   username: root
   password: password
-  database: stream_store
+  database: lake_stream
 
 streamManager:
   replicas: 1

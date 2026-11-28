@@ -244,7 +244,7 @@ impl Default for StreamManagerConfig {
             mysql_port: 3306,
             mysql_username: "root".to_string(),
             mysql_password: "password".to_string(),
-            mysql_database: "stream_store".to_string(),
+            mysql_database: "lake_stream".to_string(),
             heartbeat_check_interval_ms: 3000,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_SM_REQUEST_TIMEOUT_MS,

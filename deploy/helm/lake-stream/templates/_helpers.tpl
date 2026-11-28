@@ -1,8 +1,8 @@
 {{/*
 Common labels
 */}}
-{{- define "stream-store.labels" -}}
-app.kubernetes.io/name: stream-store
+{{- define "lake-stream.labels" -}}
+app.kubernetes.io/name: lake-stream
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
@@ -10,6 +10,6 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{/*
 Full image reference
 */}}
-{{- define "stream-store.image" -}}
+{{- define "lake-stream.image" -}}
 {{ .Values.image.repository }}:{{ .Values.image.tag }}
 {{- end }}
