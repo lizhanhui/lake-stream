@@ -697,9 +697,10 @@ async fn forward_init_newer_epoch_demotes_former_primary() {
     assert!(!stream.ack_queue().unwrap().is_active_at(Epoch(4)));
     drop(streams);
     assert!(
-        store
-            .seal_and_create(stream_id, SealReason::ExtentFull)
-            .is_none(),
+        matches!(
+            store.seal_and_create(stream_id, SealReason::ExtentFull),
+            crate::stream::SealOutcome::Skipped
+        ),
         "a demoted Primary must not autonomously seal/create"
     );
 }
@@ -3115,6 +3116,217 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
         .try_recv()
         .expect("aged non-empty S3 extent should be sealed and queued for flush on tick");
     assert_eq!(flush_req.stream_id, stream_id);
+    assert_eq!(flush_req.extent_id, ExtentId(1));
+    assert_eq!(flush_req.end_offset, 1);
+}
+
+#[tokio::test]
+async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_id() {
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_flush_tx(flush_tx);
+
+    let stream_id = StreamId(211);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 2, // allow 2 extents total
+                    min_capacity: 64,
+                    max_capacity: 64,
+                    scale_factor: 1,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // Attach a downstream channel to verify ForwardChecksum is sent on SealedOnly.
+    let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::channel(16);
+    {
+        let guard = store.streams.pin();
+        guard
+            .get(&stream_id)
+            .unwrap()
+            .set_downstream_txs(vec![fwd_tx]);
+    }
+
+    // Fill extent 1 (64B arena -> 1 record of 40B fits, 2nd triggers autonomous rollover to extent 2).
+    let payload = Bytes::from(vec![b'a'; 40]);
+    for req_id in 2..=3u32 {
+        let resp = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(payload.clone()),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!resp.is_error_response(), "req {req_id} should succeed");
+    }
+    // Drain extent 1's flush & checksum (do NOT mark extent 1 flushed -> backpressure armed).
+    let flush1 = flush_rx.try_recv().expect("extent 1 flush queued");
+    assert_eq!(flush1.extent_id, ExtentId(1));
+    while fwd_rx.try_recv().is_ok() {}
+
+    // Now extents=[1(Sealed, unflushed), 2(Active, 44B used)].
+    // Another 40B append overflows extent 2 and hits S3 backpressure.
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 4,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(
+        resp.extent_id(),
+        ExtentId(2),
+        "ExtentSealed must carry the real sealed extent_id, not ExtentId(0)"
+    );
+
+    // Immediate FlushRequest and ForwardChecksum must have been emitted for extent 2.
+    let flush2 = flush_rx
+        .try_recv()
+        .expect("extent 2 must be queued for S3 flush immediately on SealedOnly");
+    assert_eq!(flush2.extent_id, ExtentId(2));
+    assert_eq!(flush2.end_offset, 2);
+
+    let mut saw_checksum_ext2 = false;
+    while let Ok(frame) = fwd_rx.try_recv() {
+        if let VariableHeader::ForwardChecksum { extent_id, .. } = frame.variable_header
+            && extent_id == ExtentId(2)
+        {
+            saw_checksum_ext2 = true;
+        }
+    }
+    assert!(
+        saw_checksum_ext2,
+        "ForwardChecksum for extent 2 must be sent on SealedOnly"
+    );
+}
+
+#[tokio::test]
+async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_flush_tx(flush_tx);
+    store.set_flush_interval(Duration::from_secs(30));
+    store.set_idle_shrink_threshold(Duration::from_secs(300));
+    // Budget fits only 1 extent (64 bytes), blocking successor creation.
+    store.set_max_memory_bytes(64);
+
+    let stream_id = StreamId(212);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64,
+                    max_capacity: 64,
+                    scale_factor: 1,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // Append one 40B record and age the extent past flush_interval.
+    let payload = Bytes::from(vec![b'b'; 40]);
+    let ok = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 2,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ok.is_error_response());
+    {
+        let streams = store.streams.pin();
+        streams
+            .get(&stream_id)
+            .unwrap()
+            .set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(60)));
+    }
+
+    // TimeBasedFlush tick must defer (Skipped) when memory budget blocks successor creation,
+    // leaving extent 1 Active and writable.
+    store
+        .handle_frame(Frame::system_tick(stream_id, Epoch(0)), None)
+        .await;
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "TimeBasedFlush tick must defer when memory budget is full"
+    );
+    {
+        let streams = store.streams.pin();
+        assert!(
+            streams.get(&stream_id).unwrap().is_mutable(),
+            "active extent must remain mutable after deferred tick seal"
+        );
+    }
+
+    // Overflowing extent 1 (ExtentFull) MUST seal extent 1, enqueue flush, and return real ExtentId(1).
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 3,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.extent_id(), ExtentId(1));
+
+    let flush_req = flush_rx
+        .try_recv()
+        .expect("ExtentFull under memory budget must still seal and enqueue S3 flush");
     assert_eq!(flush_req.extent_id, ExtentId(1));
     assert_eq!(flush_req.end_offset, 1);
 }

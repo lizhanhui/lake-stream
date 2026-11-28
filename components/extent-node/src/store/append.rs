@@ -12,7 +12,7 @@ use tokio::sync::mpsc::Sender;
 
 use super::{AppendJob, ExtentNodeStore, ExtentUpdate};
 use crate::ack_queue::PendingAck;
-use crate::stream::{SealNotification, SealReason, Stream, jittered_threshold};
+use crate::stream::{SealNotification, SealOutcome, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
     /// Handle Append — pipelined group commit with stream-level leader election.
@@ -162,38 +162,41 @@ impl ExtentNodeStore {
         if is_tick {
             if remaining > 1 {
                 let batch_seals = self.drain_follower_jobs(stream_id).await;
-                for notification in &batch_seals {
-                    self.send_extent_update(stream_id, notification);
-                    self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                    self.send_flush_request(stream_id, notification);
+                for outcome in &batch_seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
                 }
             }
-            if let Some(reason) = tick_seal_reason
-                && let Some(ref notification) = self.seal_and_create(stream_id, reason)
-            {
-                self.send_extent_update(stream_id, notification);
-                self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                self.send_flush_request(stream_id, notification);
-                info!(
-                    "tick seal ({:?}): stream={}, sealed={}, new={}, capacity={}",
-                    reason,
-                    stream_id,
-                    notification.sealed_extent_id,
-                    notification.new_extent_id,
-                    notification.new_extent_capacity,
-                );
+            if let Some(reason) = tick_seal_reason {
+                let outcome = self.seal_and_create(stream_id, reason);
+                if let SealOutcome::RolledOver(ref notification) = outcome {
+                    self.dispatch_seal_outcome(stream_id, &outcome);
+                    info!(
+                        "tick seal ({:?}): stream={}, sealed={}, new={}, capacity={}",
+                        reason,
+                        stream_id,
+                        notification.sealed_extent_id,
+                        notification.new_extent_id,
+                        notification.new_extent_capacity,
+                    );
+                }
             }
             return None;
         }
 
         // ── Extent-full path: seal+create, retry, then drain ──
         if extent_full {
-            let seal_notification = self.seal_and_create(stream_id, SealReason::ExtentFull);
+            let seal_outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
 
-            // Backpressure: seal succeeded but no new extent could be created
-            // (S3 flush backlog blocking eviction). Return ExtentSealed to the
-            // client so it seals via SM and gets a new replica set.
-            if seal_notification.is_none() {
+            // Backpressure or memory budget: active extent was sealed (or already sealed)
+            // without a successor. Dispatch ForwardChecksum + FlushRequest immediately and
+            // return ExtentSealed carrying the real sealed_extent_id so the client seals via SM.
+            if !matches!(seal_outcome, SealOutcome::RolledOver(_)) {
+                let effective_extent_id = match seal_outcome {
+                    SealOutcome::SealedOnly {
+                        sealed_extent_id, ..
+                    } => sealed_extent_id,
+                    _ => ExtentId(0),
+                };
                 let remaining = {
                     let guard = self.streams.pin();
                     if let Some(stream) = guard.get(&stream_id) {
@@ -204,17 +207,16 @@ impl ExtentNodeStore {
                 };
                 if remaining > 1 {
                     let batch_seals = self.drain_follower_jobs(stream_id).await;
-                    for notification in &batch_seals {
-                        self.send_extent_update(stream_id, notification);
-                        self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                        self.send_flush_request(stream_id, notification);
+                    for outcome in &batch_seals {
+                        self.dispatch_seal_outcome(stream_id, outcome);
                     }
                 }
+                self.dispatch_seal_outcome(stream_id, &seal_outcome);
                 let err = Frame::append_ack_error(
                     request_id,
                     stream_id,
                     epoch,
-                    ExtentId(0),
+                    effective_extent_id,
                     ErrorCode::ExtentSealed,
                     "extent full: eviction blocked, seal required",
                 );
@@ -263,27 +265,19 @@ impl ExtentNodeStore {
 
             if remaining > 1 {
                 let batch_seals = self.drain_follower_jobs(stream_id).await;
-                for notification in &batch_seals {
-                    self.send_extent_update(stream_id, notification);
-                    self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                    self.send_flush_request(stream_id, notification);
+                for outcome in &batch_seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
                 }
             }
-            if let Some(ref notification) = seal_notification {
-                self.send_extent_update(stream_id, notification);
-                self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                self.send_flush_request(stream_id, notification);
-            }
+            self.dispatch_seal_outcome(stream_id, &seal_outcome);
             return retry_result;
         }
 
         // ── Normal path: drain followers if any arrived ──
         if remaining > 1 {
             let batch_seals = self.drain_follower_jobs(stream_id).await;
-            for notification in &batch_seals {
-                self.send_extent_update(stream_id, notification);
-                self.send_forward_checksum(stream_id, notification.sealed_extent_id);
-                self.send_flush_request(stream_id, notification);
+            for outcome in &batch_seals {
+                self.dispatch_seal_outcome(stream_id, outcome);
             }
         }
 
@@ -473,7 +467,7 @@ impl ExtentNodeStore {
     /// On ExtentFull, this method calls `seal_and_create` (which manages its own
     /// pin guard) and retries the remaining jobs on the new extent.
     /// Pin guards are scoped in blocks so they're dropped before `yield_now().await`.
-    async fn drain_follower_jobs(&self, stream_id: StreamId) -> SmallVec<[SealNotification; 1]> {
+    async fn drain_follower_jobs(&self, stream_id: StreamId) -> SmallVec<[SealOutcome; 1]> {
         let mut notifications = SmallVec::with_capacity(1);
 
         loop {
@@ -563,28 +557,48 @@ impl ExtentNodeStore {
                 // Pin guard dropped.
 
                 if let Some(index) = extent_full_at {
-                    let seal_notification = self.seal_and_create(stream_id, SealReason::ExtentFull);
-                    if let Some(ref notification) = seal_notification {
-                        notifications.push(notification.clone());
-                        cursor = index;
-                        just_sealed = true;
-                    } else {
-                        // Backpressure or stream sealed: respond with ExtentSealed
-                        // to every unprocessed job so no client hangs.
-                        for job in &batch[index..] {
-                            let err = Frame::append_ack_error(
-                                job.request_id,
-                                job.stream_id,
-                                job.epoch,
-                                ExtentId(0),
-                                ErrorCode::ExtentSealed,
-                                "extent full: eviction blocked, seal required",
-                            );
-                            if let Some(ref tx) = job.response_tx {
-                                let _ = tx.try_send(err);
-                            }
+                    let seal_outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                    match seal_outcome {
+                        SealOutcome::RolledOver(_) => {
+                            notifications.push(seal_outcome);
+                            cursor = index;
+                            just_sealed = true;
                         }
-                        break;
+                        SealOutcome::SealedOnly {
+                            sealed_extent_id, ..
+                        } => {
+                            notifications.push(seal_outcome);
+                            for job in &batch[index..] {
+                                let err = Frame::append_ack_error(
+                                    job.request_id,
+                                    job.stream_id,
+                                    job.epoch,
+                                    sealed_extent_id,
+                                    ErrorCode::ExtentSealed,
+                                    "extent full: eviction blocked, seal required",
+                                );
+                                if let Some(ref tx) = job.response_tx {
+                                    let _ = tx.try_send(err);
+                                }
+                            }
+                            break;
+                        }
+                        SealOutcome::Skipped => {
+                            for job in &batch[index..] {
+                                let err = Frame::append_ack_error(
+                                    job.request_id,
+                                    job.stream_id,
+                                    job.epoch,
+                                    ExtentId(0),
+                                    ErrorCode::ExtentSealed,
+                                    "extent full: eviction blocked, seal required",
+                                );
+                                if let Some(ref tx) = job.response_tx {
+                                    let _ = tx.try_send(err);
+                                }
+                            }
+                            break;
+                        }
                     }
                 } else {
                     break;
@@ -613,30 +627,31 @@ impl ExtentNodeStore {
 
     /// Seal the active extent and create a new one.
     ///
-    /// Acquires write lock on the stream's inner RwLock. Returns the seal notification
-    /// if a seal+create occurred, or None if already sealed / stream not found.
-    pub(crate) fn seal_and_create(
-        &self,
-        stream_id: StreamId,
-        reason: SealReason,
-    ) -> Option<SealNotification> {
+    /// Acquires write lock on the stream's inner RwLock. Returns the seal outcome:
+    /// - `RolledOver(SealNotification)` if sealed and successor created,
+    /// - `SealedOnly { .. }` if `ExtentFull` sealed the active extent but backpressure /
+    ///   memory budget prevented creating a successor,
+    /// - `Skipped` if not eligible or a discretionary tick seal was deferred.
+    pub(crate) fn seal_and_create(&self, stream_id: StreamId, reason: SealReason) -> SealOutcome {
         let _transition = self.role_transition.read().unwrap();
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             let epoch = stream.epoch();
-            self.primary_replica_at(stream_id, epoch)?;
+            if self.primary_replica_at(stream_id, epoch).is_none() {
+                return SealOutcome::Skipped;
+            }
             // Re-check tick eligibility under read guard before sealing.
             match reason {
                 SealReason::IdleShrink => {
                     let shrink_threshold =
                         jittered_threshold(stream_id, self.idle_shrink_threshold);
                     if !stream.should_idle_shrink(shrink_threshold) {
-                        return None;
+                        return SealOutcome::Skipped;
                     }
                 }
                 SealReason::TimeBasedFlush => {
                     let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
                     if !stream.should_time_based_flush(flush_threshold) {
-                        return None;
+                        return SealOutcome::Skipped;
                     }
                 }
                 SealReason::ExtentFull => {}
@@ -659,26 +674,69 @@ impl ExtentNodeStore {
                         planned,
                         self.max_memory_bytes,
                     );
-                    return None;
+                    return if matches!(reason, SealReason::ExtentFull) {
+                        stream.seal_active_only()
+                    } else {
+                        SealOutcome::Skipped
+                    };
                 }
             }
             let t0 = std::time::Instant::now();
-            let notification = stream.seal_and_create_next(reason);
+            let outcome = stream.seal_and_create_next(reason);
             let seal_us = t0.elapsed().as_micros();
-            if let Some(ref n) = notification {
-                info!(
-                    "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
+            match &outcome {
+                SealOutcome::RolledOver(n) => {
+                    info!(
+                        "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
+                        stream_id,
+                        n.sealed_extent_id,
+                        n.new_extent_id,
+                        n.new_extent_capacity,
+                        reason,
+                        seal_us,
+                    );
+                }
+                SealOutcome::SealedOnly {
+                    sealed_extent_id,
+                    end_offset,
+                    ..
+                } => {
+                    warn!(
+                        "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
+                        stream_id, sealed_extent_id, end_offset, reason, seal_us,
+                    );
+                }
+                SealOutcome::Skipped => {}
+            }
+            outcome
+        } else {
+            SealOutcome::Skipped
+        }
+    }
+
+    /// Dispatch post-seal side effects (`UpdateExtentSealed`, `ForwardChecksum`,
+    /// and `FlushRequest`) for a [`SealOutcome`].
+    pub(crate) fn dispatch_seal_outcome(&self, stream_id: StreamId, outcome: &SealOutcome) {
+        match outcome {
+            SealOutcome::RolledOver(n) => {
+                self.send_extent_update(stream_id, n);
+                self.send_forward_checksum(stream_id, n.sealed_extent_id);
+                self.send_flush_request(stream_id, n);
+            }
+            SealOutcome::SealedOnly {
+                sealed_extent_id,
+                end_offset,
+                epoch,
+            } => {
+                self.send_forward_checksum(stream_id, *sealed_extent_id);
+                self.send_flush_request_for_extent(
                     stream_id,
-                    n.sealed_extent_id,
-                    n.new_extent_id,
-                    n.new_extent_capacity,
-                    reason,
-                    seal_us,
+                    *sealed_extent_id,
+                    *end_offset,
+                    *epoch,
                 );
             }
-            notification
-        } else {
-            None
+            SealOutcome::Skipped => {}
         }
     }
 
@@ -708,15 +766,27 @@ impl ExtentNodeStore {
     /// The Primary uploads to S3 and broadcasts `ForwardFlushed` to secondaries
     /// on completion, enabling eviction across all replicas without extra infra.
     pub(crate) fn send_flush_request(&self, stream_id: StreamId, notification: &SealNotification) {
+        self.send_flush_request_for_extent(
+            stream_id,
+            notification.sealed_extent_id,
+            notification.end_offset,
+            notification.epoch,
+        );
+    }
+
+    pub(crate) fn send_flush_request_for_extent(
+        &self,
+        stream_id: StreamId,
+        sealed_extent_id: ExtentId,
+        end_offset: u64,
+        epoch: Epoch,
+    ) {
         let _transition = self.role_transition.read().unwrap();
         let tx = match self.flush_tx {
             Some(ref tx) => tx,
             None => return,
         };
-        if self
-            .primary_replica_at(stream_id, notification.epoch)
-            .is_none()
-        {
+        if self.primary_replica_at(stream_id, epoch).is_none() {
             return;
         }
         // Memory-only streams don't flush to S3.
@@ -733,7 +803,7 @@ impl ExtentNodeStore {
             .streams
             .pin()
             .get(&stream_id)
-            .and_then(|s| s.with_extent(notification.sealed_extent_id, |e| e.start_offset.0))
+            .and_then(|s| s.with_extent(sealed_extent_id, |e| e.start_offset.0))
             .unwrap_or(0);
 
         // Deduplicate: mark flush-in-progress before enqueuing.
@@ -741,7 +811,7 @@ impl ExtentNodeStore {
             .streams
             .pin()
             .get(&stream_id)
-            .map(|s| s.start_flush(notification.sealed_extent_id))
+            .map(|s| s.start_flush(sealed_extent_id))
             .unwrap_or(false);
         if !started {
             return; // Another path already enqueued a flush for this extent.
@@ -750,15 +820,15 @@ impl ExtentNodeStore {
         if tx
             .try_send(crate::s3_flusher::FlushRequest {
                 stream_id,
-                extent_id: notification.sealed_extent_id,
+                extent_id: sealed_extent_id,
                 start_offset,
-                end_offset: notification.end_offset,
+                end_offset,
             })
             .is_err()
         {
             // Channel full — clear the marker so it can be retried.
             if let Some(s) = self.streams.pin().get(&stream_id) {
-                s.finish_flush(notification.sealed_extent_id);
+                s.finish_flush(sealed_extent_id);
             }
         }
     }
@@ -1119,15 +1189,37 @@ impl ExtentNodeStore {
 
         // ── Extent-full: seal+create, retry failed frames, then drain ──
         if extent_full {
-            let mut seal_notifications: SmallVec<[SealNotification; 1]> = SmallVec::new();
+            let mut seal_outcomes: SmallVec<[SealOutcome; 1]> = SmallVec::new();
             let mut cursor = 0usize;
 
             while cursor < failed_frames.len() {
-                match self.seal_and_create(stream_id, SealReason::ExtentFull) {
-                    Some(notif) => {
-                        seal_notifications.push(notif);
+                let outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                match outcome {
+                    SealOutcome::RolledOver(_) => {
+                        seal_outcomes.push(outcome);
                     }
-                    None => {
+                    SealOutcome::SealedOnly {
+                        sealed_extent_id, ..
+                    } => {
+                        seal_outcomes.push(outcome);
+                        for ff in &failed_frames[cursor..] {
+                            let err = Frame::append_ack_error(
+                                ff.request_id,
+                                stream_id,
+                                epoch,
+                                sealed_extent_id,
+                                ErrorCode::ExtentSealed,
+                                "extent full: eviction blocked, seal required",
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                            } else {
+                                responses.push(err);
+                            }
+                        }
+                        break;
+                    }
+                    SealOutcome::Skipped => {
                         for ff in &failed_frames[cursor..] {
                             let err = Frame::append_ack_error(
                                 ff.request_id,
@@ -1210,16 +1302,12 @@ impl ExtentNodeStore {
 
             if remaining > batch_len {
                 let batch_seals = self.drain_follower_jobs(stream_id).await;
-                for notif in &batch_seals {
-                    self.send_extent_update(stream_id, notif);
-                    self.send_forward_checksum(stream_id, notif.sealed_extent_id);
-                    self.send_flush_request(stream_id, notif);
+                for outcome in &batch_seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
                 }
             }
-            for notif in &seal_notifications {
-                self.send_extent_update(stream_id, notif);
-                self.send_forward_checksum(stream_id, notif.sealed_extent_id);
-                self.send_flush_request(stream_id, notif);
+            for outcome in &seal_outcomes {
+                self.dispatch_seal_outcome(stream_id, outcome);
             }
             return responses;
         }
@@ -1236,10 +1324,8 @@ impl ExtentNodeStore {
 
         if remaining > batch_len {
             let batch_seals = self.drain_follower_jobs(stream_id).await;
-            for notif in &batch_seals {
-                self.send_extent_update(stream_id, notif);
-                self.send_forward_checksum(stream_id, notif.sealed_extent_id);
-                self.send_flush_request(stream_id, notif);
+            for outcome in &batch_seals {
+                self.dispatch_seal_outcome(stream_id, outcome);
             }
         }
 

@@ -40,19 +40,15 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 3. S3 Backpressure / Memory Budget Failure in `seal_and_create_next` Discards Sealed Extent Notifications
-- **Status:** Open
+- **Status:** Resolved
 - **Files:**
-  - `components/extent-node/src/stream.rs` (`seal_and_create_next`, lines 966–1021)
-  - `components/extent-node/src/store/append.rs` (system tick path lines 171–186, extent-full path lines 190–226)
-- **Problem:**
-  - `seal_and_create_next()` seals `active_id` first (line 971), then calls `try_create_next_extent()`, and returns `None` when S3 backpressure or `max_memory_bytes` blocks allocation (line 1005).
-  - Returning `None` loses `(active_id, end_offset)`, so `append.rs` skips `send_extent_update`, `send_forward_checksum`, and immediate `send_flush_request` (delaying flush until the periodic `reconcile_unflushed_extents()` tick) and sends `ErrorCode::ExtentSealed` with `ExtentId(0)`.
-  - If triggered by a periodic system tick (`TimeBasedFlush` or `IdleShrink`), the stream is left sealed with no active extent, causing the next client append to fail and force an unnecessary epoch bump.
-- **Proposed Fix:**
-  - Return a richer outcome enum (e.g. `SealOutcome::RolledOver(SealNotification)` vs. `SealOutcome::SealedOnly { sealed_extent_id, end_offset, epoch }`), or pre-check backpressure/memory budget before sealing on tick-driven `IdleShrink` seals.
-  - On `SealedOnly`, still emit `ForwardChecksum` and `FlushRequest` for `sealed_extent_id`, and return the real `sealed_extent_id` in `ErrorCode::ExtentSealed`.
-- **Acceptance Criteria:**
-  - Unit tests cover S3 backpressure and `max_memory_bytes` exhaustion on both `ExtentFull` and `TimeBasedFlush`/`IdleShrink` ticks, verifying `ForwardChecksum` + `FlushRequest` are sent and `ExtentSealed` carries the real `ExtentId`.
+  - `components/extent-node/src/stream.rs` (`SealOutcome`, `StreamInner::is_s3_backpressured`, `seal_and_create_next`, `seal_active_only`)
+  - `components/extent-node/src/store/append.rs` (`seal_and_create`, `dispatch_seal_outcome`, all 4 seal call sites)
+  - `components/extent-node/src/store/tests.rs` & `components/extent-node/src/stream.rs` (unit tests)
+- **Resolution:**
+  - Replaced `Option<SealNotification>` with `SealOutcome::{RolledOver, SealedOnly, Skipped}`.
+  - Discretionary tick seals (`IdleShrink`, `TimeBasedFlush`) pre-check S3 backpressure and `max_memory_bytes` and return `SealOutcome::Skipped` without sealing when blocked, keeping the active extent writable.
+  - Mandatory `ExtentFull` seals that cannot allocate a successor (S3 backpressure or `max_memory_bytes`) return `SealOutcome::SealedOnly { sealed_extent_id, end_offset, epoch }`, immediately emitting `ForwardChecksum` + `FlushRequest` (without `UpdateExtentSealed`) and returning `ErrorCode::ExtentSealed` with the real `sealed_extent_id` instead of `ExtentId(0)`.
 
 ---
 

@@ -169,17 +169,21 @@ impl StreamInner {
     ///
     /// Returns `Some((new_extent_id, start_offset))` on success, `None` on
     /// backpressure.
+    /// Returns true if S3 flush backlog currently blocks allocating another extent.
+    fn is_s3_backpressured(&self) -> bool {
+        self.max_extents > 0
+            && self.extents.len() >= self.max_extents
+            && self.storage_class == StorageClass::S3
+            && self.extents.first().is_some_and(|e| !e.is_flushed())
+    }
+
     fn try_create_next_extent(
         &mut self,
         stream_id: StreamId,
         epoch: Epoch,
     ) -> Option<(ExtentId, Offset, Vec<Extent>)> {
         // S3 backpressure: refuse to allocate if eviction is blocked.
-        if self.max_extents > 0
-            && self.extents.len() >= self.max_extents
-            && self.storage_class == StorageClass::S3
-            && self.extents.first().is_some_and(|e| !e.is_flushed())
-        {
+        if self.is_s3_backpressured() {
             return None;
         }
 
@@ -974,14 +978,33 @@ impl Stream {
 
     /// Seal the active extent and create a new one with adaptive capacity.
     ///
+    /// - For discretionary tick seals (`IdleShrink`, `TimeBasedFlush`), defers
+    ///   without sealing (`SealOutcome::Skipped`) if S3 backpressure blocks
+    ///   allocating a successor extent.
+    /// - For mandatory `ExtentFull` seals, seals the active extent even if S3
+    ///   backpressure blocks creating a successor, returning
+    ///   `SealOutcome::SealedOnly` so the caller can still emit `ForwardChecksum`
+    ///   + `FlushRequest` and report the real `ExtentId` in `ExtentSealed`.
+    ///
     /// Acquires the write lock internally, then drops any evicted or cleared
     /// pool extents outside the lock and off the hot append thread.
-    pub fn seal_and_create_next(&self, reason: SealReason) -> Option<SealNotification> {
-        let (notification, to_drop) = {
+    pub fn seal_and_create_next(&self, reason: SealReason) -> SealOutcome {
+        let (outcome, to_drop) = {
             let mut inner = self.inner.write();
-            let active_id = inner.extents.last().map(|e| e.id)?;
+            let Some(active_id) = inner.extents.last().map(|e| e.id) else {
+                return SealOutcome::Skipped;
+            };
+            // Discretionary tick seals must not brick an active writable extent
+            // when S3 backpressure prevents allocating its successor.
+            if matches!(reason, SealReason::IdleShrink | SealReason::TimeBasedFlush)
+                && inner.is_s3_backpressured()
+            {
+                return SealOutcome::Skipped;
+            }
             let active_bytes_written = inner.extents.last().map(|e| e.bytes_written()).unwrap_or(0);
-            let (_, end_offset) = inner.seal_extent(active_id, None)?;
+            let Some((_, end_offset)) = inner.seal_extent(active_id, None) else {
+                return SealOutcome::Skipped;
+            };
             let mut to_drop: Vec<Extent> = Vec::new();
 
             // Compute next extent capacity based on seal reason.
@@ -1015,23 +1038,45 @@ impl Stream {
             let Some((new_id, _, evicted)) = inner.try_create_next_extent(self.id, epoch) else {
                 drop(inner);
                 drop_extents_off_hot_path(to_drop);
-                return None;
+                return SealOutcome::SealedOnly {
+                    sealed_extent_id: active_id,
+                    end_offset,
+                    epoch,
+                };
             };
             to_drop.extend(evicted);
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
             (
-                SealNotification {
+                SealOutcome::RolledOver(SealNotification {
                     sealed_extent_id: active_id,
                     end_offset,
                     new_extent_id: new_id,
                     epoch,
                     new_extent_capacity: new_capacity,
-                },
+                }),
                 to_drop,
             )
         };
         drop_extents_off_hot_path(to_drop);
-        Some(notification)
+        outcome
+    }
+
+    /// Seal the current active extent without allocating a successor (used when
+    /// `ExtentFull` hits the node-level `max_memory_bytes` budget).
+    pub fn seal_active_only(&self) -> SealOutcome {
+        let inner = self.inner.write();
+        let Some(active_id) = inner.extents.last().map(|e| e.id) else {
+            return SealOutcome::Skipped;
+        };
+        let Some((_, end_offset)) = inner.seal_extent(active_id, None) else {
+            return SealOutcome::Skipped;
+        };
+        let epoch = Epoch(self.epoch.load(Ordering::Acquire));
+        SealOutcome::SealedOnly {
+            sealed_extent_id: active_id,
+            end_offset,
+            epoch,
+        }
     }
 
     /// Set cached downstream senders (Primary only, called at RegisterExtent time).
@@ -1048,7 +1093,7 @@ impl Stream {
     }
 }
 
-/// Information about an extent that was sealed during an append.
+/// Information about an extent that was sealed and rotated to a new extent.
 #[derive(Debug, Clone)]
 pub struct SealNotification {
     pub sealed_extent_id: ExtentId,
@@ -1057,6 +1102,32 @@ pub struct SealNotification {
     pub epoch: Epoch,
     /// The actual capacity of the newly created extent (adaptive sizing).
     pub new_extent_capacity: u32,
+}
+
+/// Outcome of attempting to seal the active extent and allocate a successor.
+#[derive(Debug, Clone)]
+pub enum SealOutcome {
+    /// Active extent sealed and a successor extent was created in the same epoch.
+    RolledOver(SealNotification),
+    /// Active extent sealed on `ExtentFull`, but successor allocation was blocked
+    /// by S3 backpressure or the node-level `max_memory_bytes` budget.
+    SealedOnly {
+        sealed_extent_id: ExtentId,
+        end_offset: u64,
+        epoch: Epoch,
+    },
+    /// No seal occurred (not primary, already sealed, tick not due, or tick seal
+    /// deferred while S3 backpressure / memory budget blocks allocation).
+    Skipped,
+}
+
+impl SealOutcome {
+    pub fn into_rolled_over(self) -> Option<SealNotification> {
+        match self {
+            Self::RolledOver(n) => Some(n),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for Stream {
@@ -1319,7 +1390,10 @@ mod tests {
             .unwrap();
 
         // seal_and_create_next triggers eviction via create_next_extent.
-        let notif = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         // 2 extents: sealed extent 0 + new active extent 1. At limit.
         assert!(stream.with_extent(ExtentId(0), |_| ()).is_some());
         assert!(stream.with_extent(notif.new_extent_id, |_| ()).is_some());
@@ -1328,7 +1402,10 @@ mod tests {
         stream
             .append(notif.new_extent_id, Bytes::from_static(b"b"))
             .unwrap();
-        let notif2 = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif2 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         // 3 would exceed limit — extent 0 should be evicted.
         assert!(
             stream.with_extent(ExtentId(0), |_| ()).is_none(),
@@ -1513,11 +1590,18 @@ mod tests {
             .append(ExtentId(1), Bytes::from_static(b"b"))
             .unwrap();
 
-        // Try seal_and_create_next — should fail (extent 0 not flushed).
+        // Try seal_and_create_next — should seal extent 1 without creating a successor.
         let result = stream.seal_and_create_next(SealReason::ExtentFull);
         assert!(
-            result.is_none(),
-            "backpressure: should not create new extent when eviction is blocked"
+            matches!(
+                result,
+                SealOutcome::SealedOnly {
+                    sealed_extent_id: ExtentId(1),
+                    end_offset: 2,
+                    epoch: Epoch(0),
+                }
+            ),
+            "backpressure on ExtentFull should return SealedOnly with real ExtentId, got {result:?}"
         );
 
         // Extent 1 should be sealed (seal happened), but no new extent created.
@@ -1548,8 +1632,8 @@ mod tests {
         // Now both old extents are flushed — eviction is unblocked.
         let result = stream.seal_and_create_next(SealReason::ExtentFull);
         assert!(
-            result.is_some(),
-            "after flush, seal_and_create_next should succeed"
+            matches!(result, SealOutcome::RolledOver(_)),
+            "after flush, seal_and_create_next should roll over, got {result:?}"
         );
         // Both old extents should be evicted (flushed + over limit).
         assert!(
@@ -1586,7 +1670,10 @@ mod tests {
         assert!(offset > 0);
 
         // Seal with ExtentFull reason — should scale up by growth_factor (2x).
-        let notif = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, min_cap * 2);
 
         // Fill again and seal — should double again.
@@ -1597,7 +1684,10 @@ mod tests {
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
-        let notif2 = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif2 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif2.new_extent_capacity, min_cap * 4);
     }
 
@@ -1618,7 +1708,10 @@ mod tests {
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
-        let notif = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, max_cap);
 
         // Fill and seal again — should stay at max.
@@ -1629,7 +1722,10 @@ mod tests {
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
-        let notif2 = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif2 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif2.new_extent_capacity, max_cap);
     }
 
@@ -1650,7 +1746,10 @@ mod tests {
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
-        let growth_notif = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let growth_notif = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(growth_notif.new_extent_capacity, min_cap * 2); // 512
 
         // Write a small amount to the new extent (less than half).
@@ -1659,7 +1758,10 @@ mod tests {
             .unwrap();
 
         // IdleShrink with partial fill — should halve (512 → 256).
-        let notif = stream.seal_and_create_next(SealReason::IdleShrink).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::IdleShrink)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, min_cap); // 256 (halved from 512, clamped to min)
     }
 
@@ -1673,7 +1775,10 @@ mod tests {
         stream.register_extent(ExtentId(0), Offset(0), Epoch(0), min_cap);
         // Don't write anything — extent is completely empty.
 
-        let notif = stream.seal_and_create_next(SealReason::IdleShrink).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::IdleShrink)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, min_cap);
     }
 
@@ -1709,7 +1814,10 @@ mod tests {
             .unwrap();
 
         // IdleShrink — already at min, should stay at min.
-        let notif = stream.seal_and_create_next(SealReason::IdleShrink).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::IdleShrink)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, min_cap);
     }
 
@@ -1730,7 +1838,10 @@ mod tests {
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
-        let notif = stream.seal_and_create_next(SealReason::ExtentFull).unwrap();
+        let notif = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
         assert_eq!(notif.new_extent_capacity, min_cap * 2);
 
         // The new extent should have capacity 512 regardless of pool recycling.
@@ -1798,6 +1909,7 @@ mod tests {
         assert!(stream.should_time_based_flush(Duration::from_secs(60)));
         let notif = stream
             .seal_and_create_next(SealReason::TimeBasedFlush)
+            .into_rolled_over()
             .unwrap();
         assert_eq!(notif.new_extent_capacity, 1024);
 
@@ -1808,5 +1920,38 @@ mod tests {
         assert!(j1 >= base && j1 < Duration::from_secs(75));
         assert!(j2 >= base && j2 < Duration::from_secs(75));
         assert_ne!(j1, j2);
+    }
+
+    #[test]
+    fn tick_seals_skipped_under_s3_backpressure() {
+        let stream = Stream::new(StreamId(42));
+        stream.set_max_extents(2);
+        stream.register_extent_simple(ExtentId(0), Offset(0), 1024, Epoch(0));
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"a"))
+            .unwrap();
+        stream.seal(ExtentId(0), None); // sealed, NOT flushed -> arms backpressure at limit=2
+
+        stream.register_extent_simple(ExtentId(1), Offset(1), 1024, Epoch(0));
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"b"))
+            .unwrap();
+
+        // Both discretionary tick reasons must return Skipped without sealing active extent 1.
+        assert!(matches!(
+            stream.seal_and_create_next(SealReason::TimeBasedFlush),
+            SealOutcome::Skipped
+        ));
+        assert!(matches!(
+            stream.seal_and_create_next(SealReason::IdleShrink),
+            SealOutcome::Skipped
+        ));
+        assert!(
+            stream.is_mutable(),
+            "active extent must remain open and writable after deferred tick seals"
+        );
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"still-writable"))
+            .expect("appends must continue succeeding on active extent 1");
     }
 }
