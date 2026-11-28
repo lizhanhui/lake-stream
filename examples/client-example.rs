@@ -60,7 +60,7 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    info!("=== Stream Store Client Example ===");
+    info!("=== Lake Stream Client Example ===");
 
     // ── 1. Clean database ──
     let stream_manager_config = StreamManagerConfig {
@@ -127,9 +127,7 @@ async fn main() {
         .await
         .expect("failed to connect to primary ExtentNode");
 
-    let messages: Vec<String> = (0..5)
-        .map(|i| format!("Hello, Stream Store #{i}"))
-        .collect();
+    let messages: Vec<String> = (0..5).map(|i| format!("Hello, Lake Stream #{i}")).collect();
 
     info!("[5] Appending {} messages to stream...", messages.len());
     for msg in &messages {

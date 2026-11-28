@@ -14,7 +14,7 @@ All wire frames use a **length-field framing envelope** separating evolvable Fla
 |-------|------|-------------|
 | `frame_length` | 4B (u32 BE) | Total byte length following this field: `4 + metadata_len + bulk_payload.len()` (`4 <= frame_length <= 64 MiB` / `MAX_FRAME_BODY_LEN`) |
 | `metadata_len` | 4B (u32 BE) | Byte length `M` of the FlatBuffer-encoded `FrameMetadata` table (`1 <= M <= frame_length - 4`) |
-| `flatbuffer_metadata` | `M` bytes | FlatBuffers root table `stream_store.rpc.FrameMetadata` defined in `components/rpc/flatbuffers/protocol.fbs` (file identifier `"LSTR"`, verified via `flatbuffers::root`) |
+| `flatbuffer_metadata` | `M` bytes | FlatBuffers root table `lake_stream.rpc.FrameMetadata` defined in `components/rpc/flatbuffers/protocol.fbs` (file identifier `"LSTR"`, verified via `flatbuffers::root`) |
 | `bulk_payload` | `P = frame_length - 4 - M` bytes | Raw zero-copy binary bulk payload (e.g., APPEND message bytes, FORWARD replicated bytes, READ batch bytes, error description, or structured management payloads). Omitted (`P = 0`) when no payload is attached. |
 
 **Byte Order**: Framing length prefixes (`frame_length`, `metadata_len`) and structured payload integers use **big-endian (network) byte order**; FlatBuffers internal fields follow the FlatBuffers wire specification (little-endian, verified by the generated reader).
@@ -360,7 +360,7 @@ Payload:
 
 ##### 0x0A READ (Client <-> Extent Node)
 
-Read messages from a stream starting at a given logical offset. The server resolves the byte position internally via its index stream, so clients only need to provide the logical offset.
+Read messages from a stream starting at a given logical offset. The server resolves the byte position internally via the extent's internal index, so clients only need to provide the logical offset.
 
 **Request (flag=0x00): Client -> EN**
 

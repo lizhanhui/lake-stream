@@ -2109,6 +2109,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "lake-stream"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-s3",
+ "bytes",
+ "client",
+ "common",
+ "env_logger",
+ "extent-node",
+ "fastant",
+ "futures-util",
+ "hdrhistogram",
+ "papaya",
+ "rpc",
+ "serial_test",
+ "server",
+ "snafu",
+ "snafu-virtstack",
+ "sqlx",
+ "stream-manager",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3569,35 +3598,6 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "stream-store"
-version = "0.1.0"
-dependencies = [
- "aws-config",
- "aws-sdk-s3",
- "bytes",
- "client",
- "common",
- "env_logger",
- "extent-node",
- "fastant",
- "futures-util",
- "hdrhistogram",
- "papaya",
- "rpc",
- "serial_test",
- "server",
- "snafu",
- "snafu-virtstack",
- "sqlx",
- "stream-manager",
- "tikv-jemallocator",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

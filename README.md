@@ -1,10 +1,10 @@
-# Stream Store
+# Lake Stream
 
 A high-performance, replicated in-memory streaming storage system built in Rust, designed to replace cloud block-based disk storage with S3-compatible object storage while serving hot data from a replicated in-memory layer.
 
 ## Motivation
 
-Traditional message brokers rely on cloud block storage for durability. Block storage is expensive at scale. Object storage (S3) is orders of magnitude cheaper per GB but has higher latency and lower IOPS. Stream Store bridges this gap by maintaining a **replicated in-memory layer** for hot data and flushing to S3 for cold storage, inspired by the [Windows Azure Storage](https://dl.acm.org/doi/10.1145/3297858.3304053).
+Traditional message brokers rely on cloud block storage for durability. Block storage is expensive at scale. Object storage (S3) is orders of magnitude cheaper per GB but has higher latency and lower IOPS. Lake Stream bridges this gap by maintaining a **replicated in-memory layer** for hot data and flushing to S3 for cold storage, inspired by the [Windows Azure Storage](https://dl.acm.org/doi/10.1145/3297858.3304053).
 
 ## Key Highlights
 
@@ -62,7 +62,7 @@ A binary protocol with an 8-byte fixed header (Magic | Version | Opcode | Flags 
 
 ```
                       ┌─────────────────────────────────────────────────┐
-                      │               Stream Store (Rust)               │
+                      │                Lake Stream (Rust)               │
                       │                                                 │
   ┌──────────┐  TCP   │   ┌──────────────┐        ┌──────────────────┐  │   ┌────────┐
   │          │────────┤   │              │  alloc │                  │  │   │        │
@@ -127,7 +127,7 @@ At 200k ops/s with RF=2, the system is **pipeline-depth-bound** (Little's Law: 6
 ## Project Structure
 
 ```
-stream-store/
+lake-stream/
 ├── src/bin/
 │   ├── extent-node.rs              # Extent Node binary
 │   └── stream-manager.rs           # Stream Manager binary
@@ -196,8 +196,7 @@ cargo bench
 | 2 | Broadcast replication, quorum ACK, Stream Manager (MySQL), seal-and-new | Done |
 | 2.5 | Stateless multi-active SM with DB-based leader lease, CAS-fenced failover | Done |
 | 2b | Lock-free hot-path: papaya HashMap, AckQueue producer/consumer split, Arc\<ReplicaInfo\> | Done |
-| 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage) | Done |
-| 4 | Multi-Dispatch (data + index streams) | Planned |
+| 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage), S3 cold reads with LRU cache | Done |
 
 ## Contributing
 
@@ -213,8 +212,8 @@ Before contributing, please read [docs/design.md](docs/design.md) for the full a
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/lizhanhui/stream-store.git
-   cd stream-store
+   git clone https://github.com/lizhanhui/lake-stream.git
+   cd lake-stream
    ```
 
 2. Build and run tests:

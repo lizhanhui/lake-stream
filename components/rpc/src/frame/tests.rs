@@ -90,16 +90,16 @@ fn invalid_magic_returns_error() {
 fn unknown_opcode_returns_error() {
     // Build a FrameMetadata FlatBuffer with Message::NONE (tag 0) / unknown message.
     let mut fbb = flatbuffers::FlatBufferBuilder::new();
-    let meta = crate::fb::stream_store::rpc::FrameMetadata::create(
+    let meta = crate::fb::lake_stream::rpc::FrameMetadata::create(
         &mut fbb,
-        &crate::fb::stream_store::rpc::FrameMetadataArgs {
+        &crate::fb::lake_stream::rpc::FrameMetadataArgs {
             version: PROTOCOL_VERSION,
             flags: 0,
-            message_type: crate::fb::stream_store::rpc::Message::NONE,
+            message_type: crate::fb::lake_stream::rpc::Message::NONE,
             message: None,
         },
     );
-    crate::fb::stream_store::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
+    crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
     let fb_bytes = fbb.finished_data();
 
     let mut buf = BytesMut::new();
@@ -794,20 +794,20 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
     use common::types::FLAG_RESPONSE_ERROR;
 
     let mut fbb = flatbuffers::FlatBufferBuilder::new();
-    let hb = crate::fb::stream_store::rpc::HeartbeatAck::create(
+    let hb = crate::fb::lake_stream::rpc::HeartbeatAck::create(
         &mut fbb,
-        &crate::fb::stream_store::rpc::HeartbeatAckArgs { request_id: 7 },
+        &crate::fb::lake_stream::rpc::HeartbeatAckArgs { request_id: 7 },
     );
-    let meta = crate::fb::stream_store::rpc::FrameMetadata::create(
+    let meta = crate::fb::lake_stream::rpc::FrameMetadata::create(
         &mut fbb,
-        &crate::fb::stream_store::rpc::FrameMetadataArgs {
+        &crate::fb::lake_stream::rpc::FrameMetadataArgs {
             version: PROTOCOL_VERSION,
             flags: FLAG_RESPONSE | FLAG_RESPONSE_ERROR,
-            message_type: crate::fb::stream_store::rpc::Message::HeartbeatAck,
+            message_type: crate::fb::lake_stream::rpc::Message::HeartbeatAck,
             message: Some(hb.as_union_value()),
         },
     );
-    crate::fb::stream_store::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
+    crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
     let fb_bytes = fbb.finished_data();
 
     let mut buf = BytesMut::new();

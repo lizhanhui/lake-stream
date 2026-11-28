@@ -9,7 +9,7 @@ use common::types::{
 use flatbuffers::FlatBufferBuilder;
 
 use super::{Frame, MAX_FRAME_BODY_LEN, VariableHeader};
-use crate::fb::stream_store::rpc as fb;
+use crate::fb::lake_stream::rpc as fb;
 
 thread_local! {
     /// Reusable per-thread FlatBufferBuilder for metadata serialization.

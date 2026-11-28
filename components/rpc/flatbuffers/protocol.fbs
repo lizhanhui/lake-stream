@@ -1,4 +1,4 @@
-// FlatBuffers schema for Stream Store wire protocol metadata.
+// FlatBuffers schema for Lake Stream wire protocol metadata.
 //
 // Wire framing (length-field style):
 //   [frame_length: u32 BE]        = 4 + metadata_length + bulk_payload.len()
@@ -6,7 +6,7 @@
 //   [flatbuffer_metadata: bytes]  = root_type FrameMetadata
 //   [binary_bulk_payload: bytes]  = raw zero-copy payload bytes (optional)
 
-namespace stream_store.rpc;
+namespace lake_stream.rpc;
 
 file_identifier "LSTR";
 

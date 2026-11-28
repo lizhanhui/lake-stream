@@ -371,7 +371,7 @@ impl StreamClient {
 
     /// Read `count` messages from a stream starting at `offset`.
     ///
-    /// The server resolves byte positions internally via its index stream,
+    /// The server resolves byte positions internally via the extent's internal index,
     /// so only the logical offset is needed.
     pub async fn read(
         &self,
@@ -830,7 +830,7 @@ struct StreamRoute {
 /// live replica exists, a concurrent hedged read is fired to cut p99 tail latency.
 const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(10);
 
-/// Pooled, routing client for a Stream Store cluster (Finding 25).
+/// Pooled, routing client for a Lake Stream cluster (Finding 25).
 ///
 /// Manages:
 /// - Failover across one or more Stream Manager addresses

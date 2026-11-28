@@ -113,9 +113,9 @@ impl AsRef<[u8]> for OwnedArenaSlice {
 }
 
 /// Result of a successful append: the logical offset and the byte position
-/// within the arena where the record was written. The caller can use the
-/// byte position to build an external index (e.g., fixed-width index stream
-/// records: `[stream_id:u64][extent_id:u32][offset:u64][byte_pos:u64]`).
+/// within the arena where the record was written. The byte position is stored
+/// in the extent's internal compressed index for O(1) random reads and
+/// replicated to secondaries for bit-for-bit identical arena layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
     /// Logical offset assigned to this record (start_offset + sequence number).
@@ -600,8 +600,8 @@ impl Extent {
 
     /// Read `count` records starting from the given byte position in the arena.
     ///
-    /// The caller provides the byte position (obtained from `AppendResult.byte_pos`
-    /// or from an external index stream). Records are self-contained
+    /// The caller provides the byte position (resolved from the extent's
+    /// internal compressed index or `AppendResult.byte_pos`). Records are self-contained
     /// (`[len: u32 BE][payload]`), so reading walks forward from the given position.
     ///
     /// Returns zero-copy `Bytes` slices referencing the arena buffer.

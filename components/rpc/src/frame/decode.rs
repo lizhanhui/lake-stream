@@ -7,7 +7,7 @@ use common::types::{
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
-use crate::fb::stream_store::rpc as fb;
+use crate::fb::lake_stream::rpc as fb;
 
 #[inline]
 fn from_fb_storage_class(sc: fb::StorageClass) -> Result<StorageClass, StorageError> {

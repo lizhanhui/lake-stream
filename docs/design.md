@@ -86,7 +86,7 @@ This eliminates the SM round-trip (1 EN↔SM RTT + MySQL transaction + 1 SM↔EN
 
 ## Architecture
 
-The storage layer runs as a **dedicated Rust process** (`stream-store`). This layer provides:
+The storage layer runs as a **dedicated Rust process** (`lake-stream`). This layer provides:
 
 - **No GC pauses**: The storage service holds gigabytes of in-memory message data. GC stop-the-world events at this scale would stall replication ACKs and cause false failure detections. Rust gives deterministic deallocation.
 - **Zero-copy I/O**: Broadcast replication forwards bytes from Primary to all Secondaries. Rust's `bytes::Bytes` (reference-counted buffers) enables zero-copy forwarding without the copy overhead.
@@ -98,14 +98,14 @@ The storage layer runs as a **dedicated Rust process** (`stream-store`). This la
 ```
   Client Application                 Rust Process (Storage Service)
  ┌─────────────────────────┐            ┌──────────────────────────────┐
- │                         │            │  stream-store (Rust/Tokio)   │
+ │                         │            │  lake-stream (Rust/Tokio)    │
  │                         │            │                              │
  │                         │            │  Stream Manager              │
  │                         │            │  - Extent lifecycle          │
  │                         │  Custom    │  - Seal-and-new              │
  │                         │  TCP       │  - Metadata (MySQL client)   │
  │                         │ ◄────────► │                              │
- │  - StreamStoreClient    │  Protocol  │  Extent Nodes                │
+ │  - StreamClient         │  Protocol  │  Extent Nodes                │
  │                         │            │  - Broadcast replication     │
  │                         │            │  - S3 flush                  │
  │                         │            │  - Read cache                │
@@ -187,7 +187,7 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 
 | Component | Language | Role |
 |-----------|----------|------|
-| **Storage Service (stream-store)** | Rust | Dedicated process. Extent nodes, stream manager, broadcast replication, S3 flush/read. |
+| **Storage Service (lake-stream)** | Rust | Dedicated process. Extent nodes, stream manager, broadcast replication, S3 flush/read. |
 | **Stream Manager** | Rust | Metadata coordinator within storage service. Manages stream->extent mappings, seal/allocate, offset translation. MySQL client for metadata persistence. |
 | **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
 | **S3 Flusher** | Rust | Background task on Primary Extent Node. Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects). Retries indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded). Also handles DR flush requests from SM (`FlushExtent` 0x1B) when the Primary is dead. Broadcasts ForwardFlushed to secondaries and notifies SM on completion. |
@@ -210,7 +210,7 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 The Rust storage layer is organized as a **Cargo workspace** with multiple crates. Crates under `components/` are all shared libraries; `src/bin/` contains the binary entry points for the two process types from WAS: **Extent Node** and **Stream Manager**.
 
 ```
-stream-store/                          (Workspace root)
+lake-stream/                           (Workspace root)
 ├── Cargo.toml                         -- Workspace definition + root package
 ├── Cargo.lock
 ├── src/bin/
@@ -517,33 +517,6 @@ This is an intentional latency trade-off. Extent transitions must remain local a
 5. **Immediate DR flush on fallback seal**: When SM performs a fallback seal (Primary unreachable, offset resolved from secondary quorum) and the old Primary is dead, SM immediately sends `FlushExtent` (0x1B) to **ALL** replicas (including the dead Primary, best-effort). Primary outage is a data integrity emergency — all secondaries upload concurrently to maximize the chance at least one succeeds before further failures. S3 PUT is idempotent so concurrent uploads to the same key are safe. EN deduplicates via an in-progress tracking set.
 6. **Staleness scan (catch-all)**: SM leader periodically scans for sealed extents older than a configurable threshold (`flush_staleness_threshold_ms`, default 300 000 ms) that have not been flushed to S3. For each stale extent, SM sends `FlushExtent` (0x1B) to **ALL** replicas. This catches cases missed by the immediate path (e.g., SM crash between seal and flush delegation, or Primary died after EN-initiated seal). The EN uploads the extent using its existing S3 flusher and sends `UpdateExtentFlushed` back to SM. SM then transitions the extent to Flushed in MySQL and broadcasts `ForwardFlushed` to all replicas.
 
-## Multi-Dispatch: Shared Data Stream + Index
-
-### Design
-
-When a message is published to a topic matching multiple subscribers, instead of duplicating the body:
-
-1. Write message body **once** to a **Data Stream** -> returns `(data_stream_id, offset)`.
-2. For each subscriber, append a lightweight **index entry** to their **Index Stream**: `(data_stream_id, offset, msg_len)`.
-
-Index entries are ~32 bytes. Data stream writes go through broadcast replication. Index writes are dispatched asynchronously.
-
-### Atomicity
-
-- The data stream write future completes after data stream write ACK.
-- Index writes are async. A background **Reconciler** ensures all expected index entries exist.
-- Eventual consistency is acceptable for the index stream (the data stream itself is fully consistent via quorum ACK).
-
-### Read Path
-
-```
-read(stream, offset, count)
-  -> Read Index Stream entries [offset..offset+count]
-  -> Batch-resolve data stream references
-  -> Read message bodies from Data Stream (memory or S3)
-  -> Return batch of messages
-```
-
 ## S3 Flush
 
 ### Triggers
@@ -701,24 +674,17 @@ read(stream, offset=1050, count=10)
 - Post-flush memory eviction
 - Integration tests with MinIO container
 
-### Phase 4: Multi-Dispatch (Data + Index Streams)
-- Index stream: lightweight pointer entries
-- APPEND opcode support for multi-dispatch (data body + index targets)
-- Reconciler: background index consistency checker
-- Batch read path: index entries -> data stream lookups
-
 ## Key Design Decisions
 
 | Decision | Choice | Rationale |
 |---|---|---|
 | Process model | Dedicated Rust process | No GC pauses, zero-copy I/O, precise memory control, enforced architectural boundary |
-| Implementation language | Rust (Tokio async runtime) | Deterministic memory, zero-cost abstractions, mature async ecosystem (aws-sdk-s3, sqlx, moka) |
-| RPC protocol | Custom TCP with fixed header + variable header + payload | Minimal overhead, zero-copy broadcast forwarding, per-opcode wire layout, full control over batching and framing |
+| Implementation language | Rust (Tokio async runtime) | Deterministic memory, zero-cost abstractions, mature async ecosystem (aws-sdk-s3, sqlx) |
+| RPC protocol | Length-field + FlatBuffers metadata + zero-copy bulk payload | Evolvable schema, verifier-backed safety, zero-copy broadcast forwarding |
 | Object storage API | S3-compatible | Widest ecosystem (AWS, MinIO, Ceph, Alibaba OSS S3-compat) |
 | Replication protocol | Broadcast replication with quorum ACK | O(1) hop latency (vs O(N) for chain), tolerates minority failures, simple parallel fan-out |
 | Durability before S3 | Pure in-memory N-way (typically 2-way) | Low latency; single-node failure tolerated; S3 flush bounds risk |
 | Stream concurrency | Stream-level pipelined group commit with leader election, lock-free arena with internal compressed index for O(1) reads | Single active writer per stream eliminates cache-line bouncing; extent-full transition is inline (no re-election); followers delegate via channel; batch drain amortizes cost; no mutex on hot path |
-| Multi-dispatch | Shared data + index streams | Storage efficient; avoids body duplication across subscribers |
 | Stream Manager metadata store | MySQL (sqlx) | Reuses existing infra; metadata ops are infrequent (per-extent, not per-message) |
 | Consistency model | Seal-and-new (WAS) | Separates consistency (sealed extent) from availability (new extent) |
 | Seal-and-new readiness | SM waits for Primary `RegisterExtent` ack; secondaries create extents lazily on first forwarded append | Guarantees Primary is ready before clients learn about new extent; eliminates secondary registration race; reduces critical path to 1 SM↔Primary RTT |

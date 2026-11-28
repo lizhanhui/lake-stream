@@ -475,7 +475,7 @@ impl Stream {
     /// Read `count` messages starting from the given logical `offset` within
     /// the specified extent.
     ///
-    /// The server resolves `offset -> byte_pos` internally via the index stream,
+    /// The server resolves `offset -> byte_pos` internally via the extent's internal index,
     /// so callers only need to provide the logical offset. This keeps byte_pos
     /// as an internal implementation detail invisible to clients.
     pub fn read(
