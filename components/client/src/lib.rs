@@ -1143,8 +1143,9 @@ impl ClusterClient {
         }))
     }
 
-    /// Read records starting at logical `offset` by resolving the owning extent
-    /// via `seek` on Stream Manager and reading from pooled alive replicas.
+    /// Read up to `count` records starting at logical `offset`, seamlessly spanning
+    /// across extent boundaries until `count` records have been collected or the
+    /// active tail is reached.
     ///
     /// When multiple live replicas exist and `hedge_delay > 0`, implements
     /// hedged reads (*The Tail at Scale*): fires a backup read to the second
@@ -1156,10 +1157,44 @@ impl ClusterClient {
         offset: Offset,
         count: u16,
     ) -> Result<Vec<Bytes>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let target = count as usize;
+        let mut results = Vec::with_capacity(target.min(1024));
+        let mut next_offset = offset;
+
+        while results.len() < target {
+            let remaining = (target - results.len()) as u16;
+            let (msgs, extent_state) = self
+                .read_single_extent(stream_id, next_offset, remaining)
+                .await?;
+            if msgs.is_empty() {
+                break;
+            }
+            next_offset = Offset(next_offset.0 + msgs.len() as u64);
+            results.extend(msgs);
+            if extent_state == ExtentState::Active {
+                break;
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Read records from the single extent owning `offset` via `seek` + pooled/hedged EN read.
+    async fn read_single_extent(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        count: u16,
+    ) -> Result<(Vec<Bytes>, ExtentState), StorageError> {
         let sm = self.get_sm_client().await?;
         let extent_info = sm.seek(stream_id, offset).await?;
         let extent_id = ExtentId(extent_info.extent_id);
-        let cold_s3_key = if extent_info.state == ExtentState::Flushed {
+        let state = extent_info.state;
+        let cold_s3_key = if state == ExtentState::Flushed {
             extent_info.s3_key.as_deref()
         } else {
             None
@@ -1198,7 +1233,7 @@ impl ClusterClient {
             tokio::select! {
                 res0 = &mut f0 => {
                     if let Ok(msgs) = res0 {
-                        return Ok(msgs);
+                        return Ok((msgs, state));
                     }
                 }
                 _ = tokio::time::sleep(self.hedge_delay) => {
@@ -1215,18 +1250,18 @@ impl ClusterClient {
                     tokio::select! {
                         res0 = &mut f0 => {
                             if let Ok(msgs) = res0 {
-                                return Ok(msgs);
+                                return Ok((msgs, state));
                             }
                             if let Ok(msgs) = f1.await {
-                                return Ok(msgs);
+                                return Ok((msgs, state));
                             }
                         }
                         res1 = &mut f1 => {
                             if let Ok(msgs) = res1 {
-                                return Ok(msgs);
+                                return Ok((msgs, state));
                             }
                             if let Ok(msgs) = f0.await {
-                                return Ok(msgs);
+                                return Ok((msgs, state));
                             }
                         }
                     }
@@ -1247,7 +1282,7 @@ impl ClusterClient {
                     )
                     .await
                 {
-                    Ok(msgs) => return Ok(msgs),
+                    Ok(msgs) => return Ok((msgs, state)),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -1269,7 +1304,7 @@ impl ClusterClient {
                 .read_from_en_with_reconnect(addr, stream_id, extent_id, offset, count, cold_s3_key)
                 .await
             {
-                Ok(msgs) => return Ok(msgs),
+                Ok(msgs) => return Ok((msgs, state)),
                 Err(e) => last_err = Some(e),
             }
         }

@@ -71,12 +71,12 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ## Medium Priority (Operational & Correctness Improvements)
 
 ### 5. `ClusterClient::read` Does Not Continue Across Extent Boundaries
-- **Status:** Open
-- **Files:** `components/client/src/lib.rs` (`ClusterClient::read`, lines 1099–1223)
-- **Problem:**
-  - `ClusterClient::read(stream_id, offset, count)` calls `seek(stream_id, offset)` once and reads only from that extent. Requests whose `count` spans an extent boundary silently return fewer than `count` messages.
-- **Proposed Fix:**
-  - Either loop across consecutive extents until `count` records are collected (or active tail is reached), or explicitly document single-extent semantics on `ClusterClient::read` and provide a multi-extent reader helper.
+- **Status:** Resolved
+- **Files:**
+  - `components/client/src/lib.rs` (`ClusterClient::read`, `read_single_extent`)
+  - `tests/cluster_and_atomicity_integration.rs` (cross-extent read verification)
+- **Resolution:**
+  - `ClusterClient::read` now loops across consecutive extents via `seek` until `count` records have been collected, an extent returns empty, or the `Active` tail extent is reached.
 
 ---
 

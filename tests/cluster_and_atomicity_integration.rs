@@ -129,6 +129,16 @@ async fn cluster_client_and_sm_atomicity() {
     assert_eq!(after_seal.epoch, Epoch(1));
     assert_eq!(after_seal.offset, Offset(5));
 
+    // Cross-extent read via ClusterClient spans sealed extent 1 [0..5) and active extent 2 [5..6).
+    let across = cluster
+        .read(stream_id, Offset(0), 10)
+        .await
+        .expect("ClusterClient::read should continue across extent boundaries");
+    assert_eq!(across.len(), 6);
+    assert_eq!(across[0].as_ref(), b"payload-0");
+    assert_eq!(across[4].as_ref(), b"payload-4");
+    assert_eq!(across[5].as_ref(), b"after-seal");
+
     // ── 4. reconcile_extents repairs start_offset=0 placeholders ──
     meta.record_extent_sealed(stream_id, Epoch(1), ExtentId(10), 600, ExtentId(11))
         .await
