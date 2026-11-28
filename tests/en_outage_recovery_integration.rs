@@ -13,6 +13,8 @@
 //!
 //! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
+mod support;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -27,39 +29,6 @@ use log::info;
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
-
-fn init_tracing() {
-    lake_stream::telemetry::init_logging("info");
-}
-
-async fn clean_database(mysql_url: &str) {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(mysql_url)
-        .await
-        .expect("failed to connect for cleanup");
-    for table in &[
-        "stream_replica",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(mysql_url)
-        .await
-        .expect("connect for migration");
-    store.migrate().await.expect("migration failed");
-}
 
 fn sm_config() -> StreamManagerConfig {
     StreamManagerConfig {
@@ -81,20 +50,7 @@ fn en_config(sm_addrs: &[String]) -> ExtentNodeConfig {
     }
 }
 
-async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await {
-            return leader;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for leadership acquisition");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Start SM + 3 ENs, wait for registration. Returns (SM, SM addr, EN map).
+/// Start SM + 3 ENs, wait for registration. Returns (SM, SM addr, EN map, MetadataStore).
 async fn setup_cluster() -> (
     StreamManager,
     String,
@@ -102,18 +58,13 @@ async fn setup_cluster() -> (
     MetadataStore,
 ) {
     let sm_cfg = sm_config();
-    let mysql_url = sm_cfg.mysql_url();
-    clean_database(&mysql_url).await;
-
-    let store = MetadataStore::connect(&mysql_url)
-        .await
-        .expect("metadata connect");
+    let store = support::clean_database(&sm_cfg.mysql_url()).await;
 
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
     info!("[setup] StreamManager started on {sm_addr}");
 
-    poll_leader(&store, Duration::from_secs(5)).await;
+    support::poll_leader(&store, Duration::from_secs(5)).await;
 
     let sm_addrs = vec![sm_addr.clone()];
     let mut en_map = HashMap::new();
@@ -158,7 +109,7 @@ async fn append_messages(
 #[tokio::test]
 #[serial]
 async fn client_recovers_after_primary_killed() {
-    init_tracing();
+    support::init_logging("info");
     let (sm, sm_addr, mut en_map, _store) = setup_cluster().await;
 
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
@@ -331,7 +282,7 @@ async fn client_recovers_after_primary_killed() {
 #[tokio::test]
 #[serial]
 async fn client_recovers_after_secondary_killed() {
-    init_tracing();
+    support::init_logging("info");
     let (sm, sm_addr, mut en_map, _store) = setup_cluster().await;
 
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2

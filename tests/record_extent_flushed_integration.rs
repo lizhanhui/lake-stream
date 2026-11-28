@@ -8,8 +8,9 @@
 //!
 //! MySQL connection: inherited from `StreamManagerConfig::default().mysql_url()`.
 //!
-//! All scenarios run in a single `#[serial]` test to avoid races on shared
-//! tables (matches the pattern in `phase2_integration.rs`).
+//! All scenarios run in a single `#[serial]` test to avoid races on shared tables.
+
+mod support;
 
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, StorageClass, StreamId};
@@ -18,35 +19,7 @@ use stream_manager::metadata::MetadataStore;
 
 async fn fresh_store() -> MetadataStore {
     let url = StreamManagerConfig::default().mysql_url();
-
-    // Drop tables for a clean slate, then run migrations via the store.
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("mysql connect (cleanup)");
-    for table in &[
-        "stream_replica",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(&url)
-        .await
-        .expect("metadata connect");
-    store.migrate().await.expect("migrate");
-    store
+    support::clean_database(&url).await
 }
 
 /// Look up a single extent row so tests can assert on its state / offsets.

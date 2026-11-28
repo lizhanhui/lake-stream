@@ -1,9 +1,11 @@
-//! End-to-end integration tests for production-readiness fixes:
-//! - Findings 5 & 6: Fenced atomic epoch CAS + single-transaction seal/allocate (no double bump)
-//! - Findings 8 & 17: Atomic CreateStream with compensating rollback on Primary registration failure
-//! - Finding 18: Reconciliation replaces zero start_offset placeholder with authoritative offset
-//! - Finding 25: ClusterClient pooled connection routing for append and read
-//! - Finding 30: S3 metadata fields (`s3_key` and `flushed_at`) persisted on flush
+//! End-to-end integration tests for StreamManager atomicity and `ClusterClient`:
+//! - Atomic `CreateStream` compensating rollback on Primary registration failure
+//! - `ClusterClient` pooled connection routing for append, read, and epoch refresh
+//! - Fenced atomic epoch CAS + single-transaction seal/allocate (no concurrent double bump)
+//! - Reconciliation repairing `start_offset = 0` placeholders with authoritative offsets
+//! - S3 metadata fields (`s3_key` and `flushed_at`) persisted on extent flush
+
+mod support;
 
 use std::time::Duration;
 
@@ -15,41 +17,13 @@ use extent_node::ExtentNode;
 use serial_test::serial;
 use sqlx::Row;
 use stream_manager::StreamManager;
-use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
-
-async fn clean_database(mysql_url: &str) {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(mysql_url)
-        .await
-        .expect("failed to connect for cleanup");
-    for table in &[
-        "stream_replica",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(mysql_url)
-        .await
-        .expect("connect for migration");
-    store.migrate().await.expect("migration failed");
-}
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn production_readiness_sm_atomicity_and_cluster_client() {
+async fn cluster_client_and_sm_atomicity() {
+    support::init_logging("warn");
+
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -58,18 +32,12 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
         ..StreamManagerConfig::default()
     };
     let mysql_url = sm_cfg.mysql_url();
-    clean_database(&mysql_url).await;
-
-    let meta = MetadataStore::connect(&mysql_url)
-        .await
-        .expect("metadata connect");
+    let meta = support::clean_database(&mysql_url).await;
 
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
 
-    // ── 1. Findings 8 & 17: CreateStream fails & rolls back when Primary is unreachable ──
-    // Register a bogus dead-port node directly in metadata so placement picks it,
-    // then verify CreateStream fails AND does not leave the stream name orphaned.
+    // ── 1. CreateStream fails & rolls back metadata when Primary is unreachable ──
     meta.register_node("dead-en", "127.0.0.1:1", 60_000)
         .await
         .expect("register dead node");
@@ -108,7 +76,7 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
     let en2 = ExtentNode::start(en_cfg()).await;
     sleep(Duration::from_secs(1)).await;
 
-    // ── 2. Finding 25: ClusterClient automatic routing + pooled connections ──
+    // ── 2. ClusterClient automatic routing + pooled connections ──
     let cluster = ClusterClient::connect(&sm_addr)
         .await
         .expect("ClusterClient connect");
@@ -131,7 +99,6 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
         assert_eq!(res.offset, Offset(i));
     }
 
-    // Read via ClusterClient (seeks on SM and reads from pooled EN connection).
     let read_back = cluster
         .read(stream_id, Offset(0), 5)
         .await
@@ -140,7 +107,7 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
     assert_eq!(read_back[0].as_ref(), b"payload-0");
     assert_eq!(read_back[4].as_ref(), b"payload-4");
 
-    // ── 3. Findings 5 & 6: Concurrent epoch seals fence cleanly (no double bump) ──
+    // ── 3. Concurrent epoch seals fence cleanly (no double bump) ──
     let c1 = StreamClient::connect(&sm_addr).await.unwrap();
     let c2 = StreamClient::connect(&sm_addr).await.unwrap();
     let (r1, r2) = tokio::join!(c1.seal(stream_id, Epoch(0)), c2.seal(stream_id, Epoch(0)));
@@ -154,7 +121,7 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
         "DB stream.epoch must be 1, never 2"
     );
 
-    // ClusterClient should transparently discover the new epoch on next append.
+    // ClusterClient transparently refreshes its route on the new epoch.
     let after_seal = cluster
         .append(stream_id, Bytes::from_static(b"after-seal"))
         .await
@@ -162,9 +129,7 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
     assert_eq!(after_seal.epoch, Epoch(1));
     assert_eq!(after_seal.offset, Offset(5));
 
-    // ── 4. Finding 18: reconcile_extents repairs start_offset=0 placeholder ──
-    // Insert a placeholder sealed extent with start_offset=0 via out-of-order record_extent_sealed,
-    // then reconcile with authoritative start_offset=500.
+    // ── 4. reconcile_extents repairs start_offset=0 placeholders ──
     meta.record_extent_sealed(stream_id, Epoch(1), ExtentId(10), 600, ExtentId(11))
         .await
         .unwrap();
@@ -185,7 +150,7 @@ async fn production_readiness_sm_atomicity_and_cluster_client() {
         "reconcile_extents must replace zero start_offset placeholder"
     );
 
-    // ── 5. Finding 30: record_extent_flushed_with_key persists s3_key and flushed_at ──
+    // ── 5. record_extent_flushed_with_key persists s3_key and flushed_at ──
     let expected_key = format!("prod/data/{}/0_5.dat", stream_id.0);
     meta.record_extent_flushed_with_key(stream_id, Epoch(0), extent_id, 0, 5, &expected_key)
         .await

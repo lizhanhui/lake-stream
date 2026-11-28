@@ -6,6 +6,8 @@
 //!
 //! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
+mod support;
+
 use std::time::Duration;
 
 use serial_test::serial;
@@ -17,49 +19,9 @@ use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
 use log::info;
 use stream_manager::StreamManager;
-use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
 
-fn init_tracing() {
-    lake_stream::telemetry::init_logging("info");
-}
-
-/// Drop all tables and re-migrate for a clean slate.
-async fn clean_database(mysql_url: &str) {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(mysql_url)
-        .await
-        .expect("failed to connect for cleanup");
-    for table in &[
-        "stream_replica",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(mysql_url)
-        .await
-        .expect("connect for migration");
-    store.migrate().await.expect("migration failed");
-}
-
 /// Build a StreamManager config with fast timings for testing.
-///
-/// Note: EN heartbeat_interval_ms must be >= 2000 because MySQL DATETIME has
-/// only second precision — the expired-node check uses
-/// `heartbeat_interval_ms * 1.5 / 1000` as a SECOND interval, so sub-second
-/// values round down and cause false expirations.
 fn sm_config() -> StreamManagerConfig {
     StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
@@ -81,49 +43,13 @@ fn en_config(sm_addrs: &[String]) -> ExtentNodeConfig {
     }
 }
 
-/// Poll MetadataStore until a leader is elected (lease active). Returns the leader node_id.
-async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await {
-            return leader;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for leadership acquisition");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Poll MetadataStore until a specific node becomes the leader.
-async fn poll_leader_is(store: &MetadataStore, expected: &str, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await
-            && leader == expected
-        {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for {expected} to become leader");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn multi_sm_leadership_failover() {
-    init_tracing();
+    support::init_logging("info");
 
     let config = sm_config();
-    let mysql_url = config.mysql_url();
-    clean_database(&mysql_url).await;
-
-    // Open an independent MetadataStore connection for assertions.
-    let meta = MetadataStore::connect(&mysql_url)
-        .await
-        .expect("connect metadata for assertions");
+    let meta = support::clean_database(&config.mysql_url()).await;
 
     // ── Phase 1: Start SM-1, verify it acquires leadership ──────────────
 
@@ -131,7 +57,7 @@ async fn multi_sm_leadership_failover() {
     let sm1 = StreamManager::start(sm_config()).await;
     let sm1_addr = sm1.addr().to_string();
 
-    let leader = poll_leader(&meta, Duration::from_secs(5)).await;
+    let leader = support::poll_leader(&meta, Duration::from_secs(5)).await;
     assert_eq!(leader, sm1_addr, "SM-1 should be the initial leader");
     info!("Phase 1: SM-1 is leader at {sm1_addr}");
 
@@ -143,7 +69,7 @@ async fn multi_sm_leadership_failover() {
 
     // Give SM-2 time to attempt acquisition and fail.
     sleep(Duration::from_secs(2)).await;
-    let leader = poll_leader(&meta, Duration::from_secs(2)).await;
+    let leader = support::poll_leader(&meta, Duration::from_secs(2)).await;
     assert_eq!(
         leader, sm1_addr,
         "SM-1 should still be leader after SM-2 starts"
@@ -217,7 +143,7 @@ async fn multi_sm_leadership_failover() {
     sm1.stop().await;
 
     // SM-1 releases lease on graceful stop; SM-2 should pick it up quickly.
-    poll_leader_is(&meta, &sm2_addr, Duration::from_secs(5)).await;
+    support::poll_leader_is(&meta, &sm2_addr, Duration::from_secs(5)).await;
     info!("Phase 5: SM-2 is now leader");
 
     // ── Phase 6: Kill the Primary EN, verify SM-2 handles failover ────

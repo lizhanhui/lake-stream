@@ -15,6 +15,8 @@
 //!
 //! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
+mod support;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -32,39 +34,6 @@ use log::info;
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
-
-fn init_tracing() {
-    lake_stream::telemetry::init_logging("info");
-}
-
-async fn clean_database(mysql_url: &str) {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(mysql_url)
-        .await
-        .expect("failed to connect for cleanup");
-    for table in &[
-        "stream_replica",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(mysql_url)
-        .await
-        .expect("connect for migration");
-    store.migrate().await.expect("migration failed");
-}
 
 /// Default to a local Silo/MinIO endpoint (`http://127.0.0.1:9000`, path-style,
 /// `minioadmin`/`minioadmin`, bucket `lake-stream-test`) when neither `AWS_ENDPOINT_URL`
@@ -170,19 +139,6 @@ fn en_config_with_s3(
     }
 }
 
-async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await {
-            return leader;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for leadership acquisition");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// Create a direct S3 client for verification (outside the EN process).
 async fn s3_client_for_test(
     profile: &str,
@@ -236,17 +192,12 @@ async fn setup_cluster_with_s3(
     MetadataStore,
 ) {
     let sm_cfg = sm_config_fast();
-    let mysql_url = sm_cfg.mysql_url();
-    clean_database(&mysql_url).await;
-
-    let store = MetadataStore::connect(&mysql_url)
-        .await
-        .expect("metadata connect");
+    let store = support::clean_database(&sm_cfg.mysql_url()).await;
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
     info!("[setup] SM started on {sm_addr}");
 
-    poll_leader(&store, Duration::from_secs(5)).await;
+    support::poll_leader(&store, Duration::from_secs(5)).await;
 
     let sm_addrs = vec![sm_addr.clone()];
     let mut en_map = HashMap::new();
@@ -296,7 +247,7 @@ async fn append_messages(
 #[tokio::test]
 #[serial]
 async fn primary_flushes_sealed_extent_to_s3() {
-    init_tracing();
+    support::init_logging("info");
     let (profile, bucket, namespace, path_style) = s3_test_config();
 
     // Verify S3 is reachable before setting up cluster (fails fast on misconfiguration).
@@ -372,7 +323,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
 #[tokio::test]
 #[serial]
 async fn dr_flush_after_primary_killed() {
-    init_tracing();
+    support::init_logging("info");
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
@@ -453,7 +404,7 @@ async fn dr_flush_after_primary_killed() {
 #[tokio::test]
 #[serial]
 async fn staleness_scan_triggers_dr_flush() {
-    init_tracing();
+    support::init_logging("info");
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
