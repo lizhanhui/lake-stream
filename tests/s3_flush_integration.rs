@@ -16,6 +16,7 @@
 //! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serial_test::serial;
@@ -65,21 +66,75 @@ async fn clean_database(mysql_url: &str) {
     store.migrate().await.expect("migration failed");
 }
 
-/// Read S3 test configuration from environment variables.
+/// Default to a local Silo/MinIO endpoint (`http://127.0.0.1:9000`, path-style,
+/// `minioadmin`/`minioadmin`, bucket `lake-stream-test`) when neither `AWS_ENDPOINT_URL`
+/// nor `AWS_PROFILE` is explicitly configured in the environment.
+///
+/// Returns `(profile, bucket, namespace, path_style)`.
 fn s3_test_config() -> (String, String, String, bool) {
+    static USING_LOCAL_DEFAULTS: OnceLock<bool> = OnceLock::new();
+    let using_local_defaults = *USING_LOCAL_DEFAULTS.get_or_init(|| {
+        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some()
+            || std::env::var_os("AWS_PROFILE").is_some();
+        if !explicit_s3 {
+            // SAFETY: All tests in this integration binary are `#[serial]`, and this runs once
+            // before any ExtentNode or S3Client is constructed.
+            unsafe {
+                std::env::set_var("AWS_ENDPOINT_URL", "http://127.0.0.1:9000");
+                if std::env::var_os("AWS_ACCESS_KEY_ID").is_none() {
+                    std::env::set_var("AWS_ACCESS_KEY_ID", "minioadmin");
+                }
+                if std::env::var_os("AWS_SECRET_ACCESS_KEY").is_none() {
+                    std::env::set_var("AWS_SECRET_ACCESS_KEY", "minioadmin");
+                }
+                if std::env::var_os("AWS_REGION").is_none() {
+                    std::env::set_var("AWS_REGION", "us-east-1");
+                }
+                if std::env::var_os("AWS_DEFAULT_REGION").is_none() {
+                    std::env::set_var("AWS_DEFAULT_REGION", "us-east-1");
+                }
+                if std::env::var_os("AWS_S3_ADDRESSING_STYLE").is_none() {
+                    std::env::set_var("AWS_S3_ADDRESSING_STYLE", "path");
+                }
+            }
+            true
+        } else {
+            false
+        }
+    });
+
     let profile = std::env::var("AWS_PROFILE").unwrap_or_default();
-    let bucket = std::env::var("S3_BUCKET")
-        .or_else(|_| std::env::var("COS_BUCKET"))
-        .unwrap_or_else(|_| "lake-stream-test".to_string());
+    let bucket = if using_local_defaults {
+        std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string())
+    } else {
+        std::env::var("S3_BUCKET")
+            .or_else(|_| std::env::var("COS_BUCKET"))
+            .unwrap_or_else(|_| "lake-stream-test".to_string())
+    };
     let path_style = std::env::var("S3_PATH_STYLE")
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or_else(|_| {
             std::env::var("AWS_S3_ADDRESSING_STYLE")
                 .map(|v| v.eq_ignore_ascii_case("path"))
-                .unwrap_or(false)
+                .unwrap_or(using_local_defaults)
         });
     let namespace = format!("s3-test-{}", std::process::id());
     (profile, bucket, namespace, path_style)
+}
+
+/// Fail fast with the underlying S3 error if the endpoint, credentials, or bucket are unreachable.
+async fn verify_s3_connectivity(s3: &S3Client, namespace: &str) {
+    let check_key = format!("{namespace}/__connectivity_check__");
+    s3.put_object(&check_key, b"ok".to_vec())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "S3 connectivity check failed (bucket='{}', endpoint='{}'): {e:?}",
+                s3.bucket(),
+                std::env::var("AWS_ENDPOINT_URL").unwrap_or_else(|_| "<default>".into()),
+            )
+        });
+    let _ = s3.delete_object(&check_key).await;
 }
 
 /// SM config with fast heartbeat checking and flush staleness threshold for tests.
@@ -244,11 +299,9 @@ async fn primary_flushes_sealed_extent_to_s3() {
     init_tracing();
     let (profile, bucket, namespace, path_style) = s3_test_config();
 
-    // Verify S3 is reachable before setting up cluster.
+    // Verify S3 is reachable before setting up cluster (fails fast on misconfiguration).
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
-    // Quick connectivity check: try to HEAD a non-existent key.
-    // If credentials/endpoint are wrong, this will fail loudly.
-    let _ = s3.exists("__connectivity_check__").await;
+    verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, en_map, _store) =
         setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
@@ -322,6 +375,7 @@ async fn dr_flush_after_primary_killed() {
     init_tracing();
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, mut en_map, _store) =
         setup_cluster_with_s3(3, &profile, &bucket, &namespace, path_style).await;
@@ -402,6 +456,7 @@ async fn staleness_scan_triggers_dr_flush() {
     init_tracing();
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, mut en_map, _store) =
         setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
