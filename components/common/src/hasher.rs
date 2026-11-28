@@ -33,6 +33,16 @@ impl Hasher for IdentityHasher {
         buf[..bytes.len()].copy_from_slice(bytes);
         self.0 = u64::from_ne_bytes(buf);
     }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = i as u64;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
 }
 
 /// [`BuildHasher`] that produces [`IdentityHasher`] instances.

@@ -77,70 +77,85 @@ impl Frame {
             return Ok(None);
         }
 
-        // Consume frame_length prefix and split out the complete frame body.
-        src.advance(FRAME_LENGTH_FIELD_LEN);
-        let mut body = src.split_to(frame_len);
-
-        let metadata_len = body.get_u32() as usize;
-        if metadata_len == 0 || metadata_len > body.remaining() {
+        // Read metadata_length and decode FlatBuffers metadata directly in-place
+        // from `&src[..]` so frames without a bulk payload (AppendAck, Watermark, etc.)
+        // perform zero `BytesMut::split_to` refcount splits.
+        let metadata_len = u32::from_be_bytes([
+            src[FRAME_LENGTH_FIELD_LEN],
+            src[FRAME_LENGTH_FIELD_LEN + 1],
+            src[FRAME_LENGTH_FIELD_LEN + 2],
+            src[FRAME_LENGTH_FIELD_LEN + 3],
+        ]) as usize;
+        let max_metadata_len = frame_len - METADATA_LENGTH_FIELD_LEN;
+        if metadata_len == 0 || metadata_len > max_metadata_len {
+            src.advance(total_len);
             return Err(InvalidFrameSnafu {
                 message: format!(
-                    "invalid metadata_length {metadata_len} for remaining frame bytes {}",
-                    body.remaining()
+                    "invalid metadata_length {metadata_len} for remaining frame bytes {max_metadata_len}"
                 ),
             }
             .build());
         }
 
-        let metadata_buf = body.split_to(metadata_len);
-        let payload = if body.is_empty() {
+        let meta_start = FRAME_LENGTH_FIELD_LEN + METADATA_LENGTH_FIELD_LEN;
+        let meta_end = meta_start + metadata_len;
+        let bulk_len = total_len - meta_end;
+
+        let (variable_header, opcode, flags) = {
+            let metadata_slice = &src[meta_start..meta_end];
+            if !fb::frame_metadata_buffer_has_identifier(metadata_slice) {
+                src.advance(total_len);
+                return Err(InvalidFrameSnafu {
+                    message: "invalid FlatBuffers frame identifier (expected LSTR)",
+                }
+                .build());
+            }
+
+            let meta = fb::root_as_frame_metadata(metadata_slice).map_err(|e| {
+                InvalidFrameSnafu {
+                    message: format!("FlatBuffers verification failed: {e}"),
+                }
+                .build()
+            })?;
+
+            let version = meta.version();
+            if version != PROTOCOL_VERSION {
+                return Err(InvalidFrameSnafu {
+                    message: format!("unsupported protocol version: {version}"),
+                }
+                .build());
+            }
+
+            let raw_flags = meta.flags();
+            if raw_flags & FLAG_RESPONSE_ERROR != 0 && raw_flags & FLAG_RESPONSE != 0 {
+                return Err(InvalidFrameSnafu {
+                    message: format!("invalid flag combination: {raw_flags:#04x}"),
+                }
+                .build());
+            }
+
+            let variable_header = Self::decode_fb_message(&meta)?;
+            let opcode = variable_header.opcode();
+            let flags = match &variable_header {
+                VariableHeader::Append { .. } => raw_flags & FLAG_SYSTEM_TICK,
+                _ => 0,
+            };
+            (variable_header, opcode, flags)
+        };
+
+        // Advance past frame header + FlatBuffers metadata; only split_to if bulk bytes exist.
+        src.advance(meta_end);
+        let payload = if bulk_len == 0 {
             None
         } else {
             // Zero-copy slice directly from the socket read buffer.
-            Some(body.freeze())
-        };
-
-        if !fb::frame_metadata_buffer_has_identifier(&metadata_buf) {
-            return Err(InvalidFrameSnafu {
-                message: "invalid FlatBuffers frame identifier (expected LSTR)",
-            }
-            .build());
-        }
-
-        let meta = fb::root_as_frame_metadata(&metadata_buf).map_err(|e| {
-            InvalidFrameSnafu {
-                message: format!("FlatBuffers verification failed: {e}"),
-            }
-            .build()
-        })?;
-
-        let version = meta.version();
-        if version != PROTOCOL_VERSION {
-            return Err(InvalidFrameSnafu {
-                message: format!("unsupported protocol version: {version}"),
-            }
-            .build());
-        }
-
-        let raw_flags = meta.flags();
-        if raw_flags & FLAG_RESPONSE_ERROR != 0 && raw_flags & FLAG_RESPONSE != 0 {
-            return Err(InvalidFrameSnafu {
-                message: format!("invalid flag combination: {raw_flags:#04x}"),
-            }
-            .build());
-        }
-
-        let variable_header = Self::decode_fb_message(&meta)?;
-        let opcode = variable_header.opcode();
-        let flags = match &variable_header {
-            VariableHeader::Append { .. } => raw_flags & FLAG_SYSTEM_TICK,
-            _ => 0,
+            Some(src.split_to(bulk_len).freeze())
         };
 
         let mut frame = Frame {
             header: FixedHeader {
                 opcode,
-                version,
+                version: PROTOCOL_VERSION,
                 flags,
             },
             variable_header,

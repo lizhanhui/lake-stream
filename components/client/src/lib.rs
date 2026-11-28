@@ -9,12 +9,14 @@ use common::errors::{
     EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, NetworkSnafu,
     NotPrimarySnafu, StorageError, UnknownStreamSnafu,
 };
+use common::hasher::IdentityBuildHasher;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, Offset, Opcode,
     StorageClass, StreamId,
 };
 use futures_util::{SinkExt, StreamExt};
 use log::warn;
+use parking_lot::Mutex as SyncMutex;
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{
@@ -36,11 +38,11 @@ pub struct AppendResult {
     pub epoch: Epoch,
 }
 
-type PendingMap = HashMap<u32, oneshot::Sender<Result<Frame, StorageError>>>;
+type PendingMap = HashMap<u32, oneshot::Sender<Result<Frame, StorageError>>, IdentityBuildHasher>;
 
 struct Inner {
     write_tx: mpsc::Sender<Frame>,
-    pending: Mutex<PendingMap>,
+    pending: SyncMutex<PendingMap>,
     next_request_id: AtomicU32,
 }
 
@@ -96,16 +98,15 @@ impl StreamClient {
         })?;
 
         let (read_half, write_half) = stream.into_split();
-        let framed_read = FramedRead::new(read_half, FrameCodec);
-        let framed_write = FramedWrite::new(write_half, FrameCodec);
+        let framed_read = FramedRead::with_capacity(read_half, FrameCodec, 64 * 1024);
+        let framed_write = FramedWrite::with_capacity(write_half, FrameCodec, 64 * 1024);
 
         // Channel for sending frames to the writer task.
-        // Buffer of 256 keeps backpressure reasonable.
-        let (write_tx, write_rx) = mpsc::channel::<Frame>(256);
+        let (write_tx, write_rx) = mpsc::channel::<Frame>(1024);
 
         let inner = Arc::new(Inner {
             write_tx,
-            pending: Mutex::new(HashMap::new()),
+            pending: SyncMutex::new(HashMap::with_hasher(IdentityBuildHasher)),
             next_request_id: AtomicU32::new(1),
         });
 
@@ -121,14 +122,25 @@ impl StreamClient {
         })
     }
 
-    /// Background writer task: drains frames from the channel into the TCP connection.
+    /// Background writer task: drains queued frames with feed+flush batching to
+    /// coalesce pipelined requests into fewer TCP write syscalls.
     async fn writer_task(
         mut framed_write: FramedWrite<tokio::net::tcp::OwnedWriteHalf, FrameCodec>,
         mut write_rx: mpsc::Receiver<Frame>,
     ) {
         while let Some(frame) = write_rx.recv().await {
-            if let Err(e) = framed_write.send(frame).await {
+            if let Err(e) = framed_write.feed(frame).await {
                 warn!("StreamClient writer error: {e}");
+                break;
+            }
+            while let Ok(next) = write_rx.try_recv() {
+                if let Err(e) = framed_write.feed(next).await {
+                    warn!("StreamClient writer error: {e}");
+                    return;
+                }
+            }
+            if let Err(e) = framed_write.flush().await {
+                warn!("StreamClient writer flush error: {e}");
                 break;
             }
         }
@@ -143,8 +155,8 @@ impl StreamClient {
             match framed_read.next().await {
                 Some(Ok(frame)) => {
                     let request_id = frame.request_id();
-                    let mut pending = inner.pending.lock().await;
-                    if let Some(tx) = pending.remove(&request_id) {
+                    let tx = inner.pending.lock().remove(&request_id);
+                    if let Some(tx) = tx {
                         // Ignore send error: caller may have timed out and dropped the receiver.
                         let _ = tx.send(Ok(frame));
                     }
@@ -152,7 +164,7 @@ impl StreamClient {
                 Some(Err(e)) => {
                     warn!("StreamClient reader error: {e}");
                     // Notify all pending callers of the error.
-                    let mut pending = inner.pending.lock().await;
+                    let mut pending = inner.pending.lock();
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(NetworkSnafu {
                             message: format!("connection read error: {e}"),
@@ -163,7 +175,7 @@ impl StreamClient {
                 }
                 None => {
                     // Connection closed.
-                    let mut pending = inner.pending.lock().await;
+                    let mut pending = inner.pending.lock();
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(NetworkSnafu {
                             message: "connection closed",
@@ -187,16 +199,12 @@ impl StreamClient {
         let (tx, rx) = oneshot::channel();
 
         // Insert into pending map BEFORE sending to avoid race with reader task.
-        {
-            let mut pending = self.inner.pending.lock().await;
-            pending.insert(request_id, tx);
-        }
+        self.inner.pending.lock().insert(request_id, tx);
 
         // Send the frame to the writer task.
         if self.inner.write_tx.send(frame).await.is_err() {
             // Writer task is gone — clean up and report.
-            let mut pending = self.inner.pending.lock().await;
-            pending.remove(&request_id);
+            self.inner.pending.lock().remove(&request_id);
             return Err(NetworkSnafu {
                 message: "connection closed",
             }
@@ -215,8 +223,7 @@ impl StreamClient {
             }
             Err(_timeout) => {
                 // Timed out — clean up pending slot.
-                let mut pending = self.inner.pending.lock().await;
-                pending.remove(&request_id);
+                self.inner.pending.lock().remove(&request_id);
                 Err(NetworkSnafu {
                     message: "RPC request timeout",
                 }

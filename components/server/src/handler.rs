@@ -9,9 +9,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::Framed;
 
-use common::types::Opcode;
+use common::types::{Epoch, ExtentId, Opcode, StreamId};
 use rpc::codec::FrameCodec;
-use rpc::frame::Frame;
+use rpc::frame::{Frame, VariableHeader};
+
+/// Buffer capacity for hot-path TCP FramedRead / FramedWrite codecs (64 KiB).
+const CODEC_BUFFER_CAPACITY: usize = 64 * 1024;
 
 /// Sample 1 in every 1024 hot-path data-plane operations (`Append`, `Forward`, `Watermark`)
 /// so the fast path incurs only a single counter increment + bitmask while still emitting
@@ -25,10 +28,22 @@ fn is_hot_data_plane_opcode(opcode: Opcode) -> bool {
     )
 }
 
-fn same_append_batch(first: &Frame, next: &Frame) -> bool {
-    next.opcode() == Opcode::Append
-        && next.stream_id() == first.stream_id()
-        && next.epoch() == first.epoch()
+#[inline]
+fn same_append_batch(stream_id: StreamId, epoch: Epoch, next: &Frame) -> bool {
+    next.opcode() == Opcode::Append && next.stream_id() == stream_id && next.epoch() == epoch
+}
+
+#[inline]
+fn forward_batch_key(frame: &Frame) -> Option<(StreamId, ExtentId, Epoch)> {
+    match &frame.variable_header {
+        VariableHeader::Forward {
+            stream_id,
+            extent_id,
+            epoch,
+            ..
+        } => Some((*stream_id, *extent_id, *epoch)),
+        _ => None,
+    }
 }
 
 /// Trait implemented by ExtentNode and StreamManager to handle incoming frames.
@@ -63,6 +78,25 @@ pub trait RequestHandler: Send + Sync + 'static {
                 }
             }
             responses
+        }
+    }
+
+    /// Handle a batch of `Forward` frames targeting the same `(stream_id, extent_id, epoch)`.
+    ///
+    /// Returns at most ONE cumulative `Watermark` frame for the entire batch.
+    /// Default implementation falls back to per-frame `handle_frame()`, keeping the last response.
+    fn handle_forward_batch(
+        &self,
+        frames: &[Frame],
+    ) -> impl std::future::Future<Output = Option<Frame>> + Send {
+        async move {
+            let mut last_resp = None;
+            for frame in frames {
+                if let Some(resp) = self.handle_frame(frame.clone(), None).await {
+                    last_resp = Some(resp);
+                }
+            }
+            last_resp
         }
     }
 }
@@ -273,7 +307,11 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
     // Write task: drain response channel, batch feed+flush to reduce syscalls.
     let writer_peer = peer.clone();
     let write_task = tokio::spawn(async move {
-        let mut framed_write = tokio_util::codec::FramedWrite::new(write_half, FrameCodec);
+        let mut framed_write = tokio_util::codec::FramedWrite::with_capacity(
+            write_half,
+            FrameCodec,
+            CODEC_BUFFER_CAPACITY,
+        );
         while let Some(frame) = response_rx.recv().await {
             // Feed the first frame without flushing.
             if let Err(e) = framed_write.feed(frame).await {
@@ -296,9 +334,11 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
         info!("[peer={writer_peer} writer] done");
     });
 
-    // Read task: read client frames, batch consecutive same-extent Appends.
-    let mut framed_read = tokio_util::codec::FramedRead::new(read_half, FrameCodec);
+    // Read task: read client frames, batch consecutive same-extent Appends & Forwards.
+    let mut framed_read =
+        tokio_util::codec::FramedRead::with_capacity(read_half, FrameCodec, CODEC_BUFFER_CAPACITY);
     let mut look_ahead: Option<Frame> = None;
+    let mut batch: Vec<Frame> = Vec::with_capacity(64);
     let mut hot_seq: u64 = 0;
 
     'outer: loop {
@@ -317,15 +357,17 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
         };
 
         if frame.opcode() == Opcode::Append {
-            let batch_head = frame.clone();
-            let mut batch = vec![frame];
+            let batch_stream_id = frame.stream_id();
+            let batch_epoch = frame.epoch();
+            batch.clear();
+            batch.push(frame);
 
             // Greedily extend: only same-stream, same-client-epoch appends
             // may share one optimized authorization decision.
             while let Some(result) = framed_read.next().now_or_never() {
                 match result {
                     Some(Ok(next)) => {
-                        if same_append_batch(&batch_head, &next) {
+                        if same_append_batch(batch_stream_id, batch_epoch, &next) {
                             batch.push(next);
                         } else {
                             // Save for next iteration — don't process inline.
@@ -344,10 +386,9 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             hot_seq = hot_seq.wrapping_add(1);
             let responses = if (hot_seq & HOT_PATH_SAMPLE_MASK) == 0 {
                 let batch_len = batch.len();
-                let stream_id = batch_head.stream_id();
                 let span = Span::root("rpc.append_batch", SpanContext::random())
                     .with_property(|| ("rpc.batch_size", batch_len.to_string()))
-                    .with_property(|| ("stream.id", stream_id.to_string()))
+                    .with_property(|| ("stream.id", batch_stream_id.to_string()))
                     .with_property(|| ("net.peer.addr", peer.clone()))
                     .with_property(|| ("span.kind", "server"));
                 handler
@@ -364,6 +405,52 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
                     error!("[peer={peer}] response channel closed");
                     break 'outer;
                 }
+            }
+        } else if let Some((fwd_stream_id, fwd_extent_id, fwd_epoch)) = forward_batch_key(&frame) {
+            // Secondary replication fast path: greedily batch consecutive Forward
+            // frames for the same (stream_id, extent_id, epoch) and emit a single
+            // cumulative Watermark frame for the entire batch.
+            batch.clear();
+            batch.push(frame);
+
+            while let Some(result) = framed_read.next().now_or_never() {
+                match result {
+                    Some(Ok(next)) => {
+                        if forward_batch_key(&next)
+                            == Some((fwd_stream_id, fwd_extent_id, fwd_epoch))
+                        {
+                            batch.push(next);
+                        } else {
+                            look_ahead = Some(next);
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        error!("[peer={peer}] frame decode error: {e}");
+                        break 'outer;
+                    }
+                    None => break 'outer,
+                }
+            }
+
+            hot_seq = hot_seq.wrapping_add(1);
+            let resp = if (hot_seq & HOT_PATH_SAMPLE_MASK) == 0 {
+                let batch_len = batch.len();
+                let span = Span::root("rpc.forward_batch", SpanContext::random())
+                    .with_property(|| ("rpc.batch_size", batch_len.to_string()))
+                    .with_property(|| ("stream.id", fwd_stream_id.to_string()))
+                    .with_property(|| ("extent.id", fwd_extent_id.to_string()))
+                    .with_property(|| ("net.peer.addr", peer.clone()))
+                    .with_property(|| ("span.kind", "server"));
+                handler.handle_forward_batch(&batch).in_span(span).await
+            } else {
+                handler.handle_forward_batch(&batch).await
+            };
+            if let Some(resp) = resp
+                && response_tx.send(resp).await.is_err()
+            {
+                error!("[peer={peer}] response channel closed");
+                break;
             }
         } else {
             // Non-append: process individually; trace control-plane RPCs unconditionally
@@ -431,6 +518,6 @@ mod tests {
             None,
         );
 
-        assert!(!same_append_batch(&first, &next));
+        assert!(!same_append_batch(first.stream_id(), first.epoch(), &next));
     }
 }

@@ -16,10 +16,8 @@
 //! Each connection also spawns a reader task that processes Watermark ACKs
 //! inline, calling `ack_queue.drain_quorum()` directly on the store.
 
-use common::types::Epoch;
-use common::types::StreamId;
-use futures_util::SinkExt;
-use futures_util::StreamExt;
+use common::types::{Epoch, ExtentId, StreamId};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -195,7 +193,7 @@ async fn downstream_writer_task(
         };
 
         let (read_half, write_half) = stream.into_split();
-        let mut writer = FramedWrite::new(write_half, FrameCodec);
+        let mut writer = FramedWrite::with_capacity(write_half, FrameCodec, 64 * 1024);
 
         // Spawn reader task for this TCP session (handles Watermark ACKs).
         let reader_store = Arc::clone(&store);
@@ -276,11 +274,31 @@ async fn downstream_reader_inline(
     store: Arc<ExtentNodeStore>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
-    let mut framed_read = FramedRead::new(read_half, FrameCodec);
+    let mut framed_read = FramedRead::with_capacity(read_half, FrameCodec, 64 * 1024);
 
     // Cache: stream_id → (epoch, secondary index). Replica ordering is only
     // immutable within an epoch.
     let mut index_cache: HashMap<StreamId, (Epoch, u8)> = HashMap::new();
+    // Coalesced watermark batch: (stream_id, extent_id, epoch) → max acked offset.
+    let mut coalesced: smallvec::SmallVec<[(StreamId, ExtentId, Epoch, u64); 8]> =
+        smallvec::SmallVec::new();
+
+    let push_watermark = |batch: &mut smallvec::SmallVec<[(StreamId, ExtentId, Epoch, u64); 8]>,
+                          sid: StreamId,
+                          eid: ExtentId,
+                          ep: Epoch,
+                          off: u64| {
+        if let Some(entry) = batch
+            .iter_mut()
+            .find(|(s, e, p, _)| *s == sid && *e == eid && *p == ep)
+        {
+            if off > entry.3 {
+                entry.3 = off;
+            }
+        } else {
+            batch.push((sid, eid, ep, off));
+        }
+    };
 
     loop {
         let result = tokio::select! {
@@ -291,6 +309,8 @@ async fn downstream_reader_inline(
             }
         };
 
+        coalesced.clear();
+        let mut closed = false;
         match result {
             Some(Ok(frame)) => {
                 if let VariableHeader::Watermark {
@@ -300,50 +320,7 @@ async fn downstream_reader_inline(
                     offset,
                 } = &frame.variable_header
                 {
-                    let (stream_id, extent_id, epoch, acked_offset) =
-                        (*stream_id, *extent_id, *epoch, offset.0);
-                    let _transition = store.role_transition.read().unwrap();
-                    if store.primary_replica_at(stream_id, epoch).is_none() {
-                        warn!(
-                            "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
-                        );
-                        continue;
-                    }
-
-                    let secondary_index = match index_cache.get(&stream_id) {
-                        Some(&(cached_epoch, idx)) if cached_epoch == epoch => idx,
-                        _ => match store.secondary_index(stream_id, &addr) {
-                            Some(idx) => {
-                                index_cache.insert(stream_id, (epoch, idx));
-                                idx
-                            }
-                            None => {
-                                warn!(
-                                    "cannot resolve secondary index for addr={addr} stream={stream_id}",
-                                );
-                                continue;
-                            }
-                        },
-                    };
-
-                    let streams_guard = store.streams.pin();
-                    if let Some(stream) = streams_guard.get(&stream_id) {
-                        if let Some(ack_queue) = stream.ack_queue() {
-                            ack_queue.update_watermark(
-                                epoch,
-                                extent_id,
-                                secondary_index,
-                                acked_offset,
-                            );
-                        } else {
-                            warn!(
-                                "received watermark for stream {:?} but no ack_queue exists",
-                                stream_id
-                            );
-                        }
-                    } else {
-                        warn!("received watermark for unknown stream {:?}", stream_id);
-                    }
+                    push_watermark(&mut coalesced, *stream_id, *extent_id, *epoch, offset.0);
                 } else {
                     warn!(
                         "unexpected opcode {:?} from secondary {addr}",
@@ -356,6 +333,84 @@ async fn downstream_reader_inline(
                 break;
             }
             None => break, // connection closed
+        }
+
+        // Greedily drain any additional buffered Watermarks from the TCP read buffer
+        // and coalesce them to the highest cumulative offset per (stream, extent, epoch).
+        while let Some(next_res) = framed_read.next().now_or_never() {
+            match next_res {
+                Some(Ok(frame)) => {
+                    if let VariableHeader::Watermark {
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        offset,
+                    } = &frame.variable_header
+                    {
+                        push_watermark(&mut coalesced, *stream_id, *extent_id, *epoch, offset.0);
+                    } else {
+                        warn!(
+                            "unexpected opcode {:?} from secondary {addr}",
+                            frame.opcode()
+                        );
+                    }
+                }
+                Some(Err(e)) => {
+                    error!("secondary {addr} read error: {e}");
+                    closed = true;
+                    break;
+                }
+                None => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+
+        if !coalesced.is_empty() {
+            let _transition = store.role_transition.read().unwrap();
+            let streams_guard = store.streams.pin();
+            for &(stream_id, extent_id, epoch, acked_offset) in &coalesced {
+                if store.primary_replica_at(stream_id, epoch).is_none() {
+                    warn!(
+                        "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
+                    );
+                    continue;
+                }
+
+                let secondary_index = match index_cache.get(&stream_id) {
+                    Some(&(cached_epoch, idx)) if cached_epoch == epoch => idx,
+                    _ => match store.secondary_index(stream_id, &addr) {
+                        Some(idx) => {
+                            index_cache.insert(stream_id, (epoch, idx));
+                            idx
+                        }
+                        None => {
+                            warn!(
+                                "cannot resolve secondary index for addr={addr} stream={stream_id}",
+                            );
+                            continue;
+                        }
+                    },
+                };
+
+                if let Some(stream) = streams_guard.get(&stream_id) {
+                    if let Some(ack_queue) = stream.ack_queue() {
+                        ack_queue.update_watermark(epoch, extent_id, secondary_index, acked_offset);
+                    } else {
+                        warn!(
+                            "received watermark for stream {:?} but no ack_queue exists",
+                            stream_id
+                        );
+                    }
+                } else {
+                    warn!("received watermark for unknown stream {:?}", stream_id);
+                }
+            }
+        }
+
+        if closed {
+            break;
         }
     }
 

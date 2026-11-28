@@ -618,6 +618,97 @@ impl Extent {
         Ok(AppendResult { offset, byte_pos })
     }
 
+    /// Replicate a batch of contiguous records under a single `replication_lock`
+    /// acquisition, advancing `committed_bytes`, index entries, and `committed_offset`
+    /// in order and returning `(count, total_payload_bytes)`.
+    pub fn replicate_batch(
+        &self,
+        records: &[(Offset, u64, &[u8])],
+    ) -> Result<(usize, u64), StorageError> {
+        let _replication_guard = self
+            .replication_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut expected_offset = self.committed_offset.load(Ordering::Acquire);
+        let mut expected_byte_pos = self.committed_bytes.load(Ordering::Acquire);
+        let mut count = self.record_count.load(Ordering::Relaxed);
+        let limit = self.limit.load(Ordering::Acquire);
+        let mut total_payload_bytes = 0u64;
+
+        for &(offset, byte_pos, payload) in records {
+            if offset.0 < self.start_offset.0 {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "stale forward: offset {} < extent start_offset {}",
+                        offset.0, self.start_offset.0
+                    ),
+                }
+                .build());
+            }
+            let seq = offset.0 - self.start_offset.0;
+
+            if offset.0 != expected_offset {
+                return Err(ReplicationGapSnafu {
+                    extent_id: self.id,
+                    expected_offset: Offset(expected_offset),
+                    received_offset: offset,
+                }
+                .build());
+            }
+            if byte_pos != expected_byte_pos {
+                return Err(ReplicationPositionMismatchSnafu {
+                    extent_id: self.id,
+                    expected_byte_pos,
+                    received_byte_pos: byte_pos,
+                }
+                .build());
+            }
+            if limit != LIMIT_OPEN && seq >= limit {
+                return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+            }
+
+            let payload_len = payload.len();
+            let record_len = 4 + payload_len;
+            if byte_pos + record_len as u64 > self.capacity as u64 {
+                return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            }
+
+            unsafe {
+                let dst = self.buf.add(byte_pos as usize);
+                std::ptr::copy_nonoverlapping((payload_len as u32).to_be_bytes().as_ptr(), dst, 4);
+                if payload_len > 0 {
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(4), payload_len);
+                }
+            }
+
+            count += 1;
+            self.record_count.store(count, Ordering::Relaxed);
+
+            unsafe {
+                let h = &mut *self.hasher.get();
+                h.update(&(payload_len as u32).to_be_bytes());
+                if payload_len > 0 {
+                    h.update(payload);
+                }
+            }
+
+            let new_committed_bytes = byte_pos + record_len as u64;
+            self.committed_bytes
+                .store(new_committed_bytes, Ordering::Release);
+            self.index_record(seq, byte_pos);
+            let new_committed_offset = self.start_offset.0 + seq + 1;
+            self.committed_offset
+                .store(new_committed_offset, Ordering::Release);
+
+            expected_offset = new_committed_offset;
+            expected_byte_pos = new_committed_bytes;
+            total_payload_bytes += payload_len as u64;
+        }
+
+        Ok((records.len(), total_payload_bytes))
+    }
+
     /// Read `count` records starting from the given byte position in the arena.
     ///
     /// The caller provides the byte position (resolved from the extent's

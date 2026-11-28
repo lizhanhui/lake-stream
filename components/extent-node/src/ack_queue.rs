@@ -11,13 +11,14 @@
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::config::{DEFAULT_REPLICATION_TIMEOUT_MS, MAX_REPLICATION_FACTOR};
 use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId};
 use crossbeam_channel::Receiver;
+use fastant::Instant;
 use log::warn;
+use parking_lot::{Mutex, MutexGuard};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::mpsc::Sender;
 
@@ -142,7 +143,7 @@ impl AckQueue {
     /// topology invalidates all old pending acknowledgments and watermarks.
     pub fn activate(&self, epoch: Epoch, required_acks: u32) {
         if self.is_active_at(epoch) {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock();
             if inner.required_acks == required_acks {
                 return;
             }
@@ -150,7 +151,7 @@ impl AckQueue {
         }
 
         self.active_epoch.store(u64::MAX, Ordering::Release);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.fail_all_pending("Primary assignment changed");
         inner.extents = [None; MAX_SECONDARIES];
         inner.acked = [u64::MAX; MAX_SECONDARIES];
@@ -163,7 +164,6 @@ impl AckQueue {
         self.active_epoch.store(u64::MAX, Ordering::Release);
         self.inner
             .lock()
-            .unwrap()
             .fail_all_pending("this extent node is not the stream primary");
     }
 
@@ -177,7 +177,7 @@ impl AckQueue {
         if !self.is_active_at(epoch) {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if !self.is_active_at(epoch) {
             return;
         }
@@ -190,7 +190,7 @@ impl AckQueue {
     /// Call [`AckQueueInner::receive_pending`] first to drain the channel,
     /// then [`AckQueueInner::ack_from_secondary`] and [`AckQueueInner::drain_quorum`].
     pub fn lock_inner(&self) -> MutexGuard<'_, AckQueueInner> {
-        self.inner.lock().unwrap()
+        self.inner.lock()
     }
 }
 
@@ -312,27 +312,28 @@ impl AckQueueInner {
             let _ = ack.response_tx.try_send(frame);
         }
 
-        // Timeout sweep: expire PendingAcks older than the configured replication timeout.
-        // Queue is ordered by creation time, so stop at the first non-expired entry.
-        let now = Instant::now();
-        while let Some(front) = self.pending.front() {
-            if now.duration_since(front.created_at) > self.replication_timeout {
-                let ack = self.pending.pop_front().unwrap();
-                warn!(
-                    "PendingAck expired after replication timeout: request_id={}, stream_id={}, extent_id={}, offset={}",
-                    ack.request_id, ack.stream_id, ack.extent_id, ack.assigned_offset,
-                );
-                let frame = Frame::append_ack_error(
-                    ack.request_id,
-                    ack.stream_id,
-                    ack.epoch,
-                    ack.extent_id,
-                    ErrorCode::InternalError,
-                    "replication timeout",
-                );
-                let _ = ack.response_tx.try_send(frame);
-            } else {
-                break;
+        // Timeout sweep: only check clock when unresolved PendingAcks remain.
+        if !self.pending.is_empty() {
+            let now = Instant::now();
+            while let Some(front) = self.pending.front() {
+                if now.saturating_duration_since(front.created_at) > self.replication_timeout {
+                    let ack = self.pending.pop_front().unwrap();
+                    warn!(
+                        "PendingAck expired after replication timeout: request_id={}, stream_id={}, extent_id={}, offset={}",
+                        ack.request_id, ack.stream_id, ack.extent_id, ack.assigned_offset,
+                    );
+                    let frame = Frame::append_ack_error(
+                        ack.request_id,
+                        ack.stream_id,
+                        ack.epoch,
+                        ack.extent_id,
+                        ErrorCode::InternalError,
+                        "replication timeout",
+                    );
+                    let _ = ack.response_tx.try_send(frame);
+                } else {
+                    break;
+                }
             }
         }
     }

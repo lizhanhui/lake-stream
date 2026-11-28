@@ -515,4 +515,8 @@ impl RequestHandler for ExtentNodeStore {
         }
         self.handle_append_batch_inner(frames, response_tx).await
     }
+
+    async fn handle_forward_batch(&self, frames: &[Frame]) -> Option<Frame> {
+        self.handle_forward_batch(frames)
+    }
 }

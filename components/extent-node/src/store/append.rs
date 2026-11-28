@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId};
+use fastant::Instant;
 use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
@@ -903,8 +903,8 @@ impl ExtentNodeStore {
         }
 
         let mut responses = Vec::new();
-        let mut entries: Vec<BatchEntry> = Vec::with_capacity(frames.len());
-        let mut failed_frames: Vec<FailedFrame> = Vec::new();
+        let mut entries: SmallVec<[BatchEntry; 32]> = SmallVec::with_capacity(frames.len());
+        let mut failed_frames: SmallVec<[FailedFrame; 8]> = SmallVec::new();
         let mut extent_full = false;
 
         // ── Validation + leader election + batch appends (scoped pin guard) ──
@@ -976,112 +976,113 @@ impl ExtentNodeStore {
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
+            // Acquire `stream.inner.read()` ONCE for the entire batch append loop
+            // instead of per-frame (authority was already verified under `_transition`).
             let (_, max_cap, _) = stream.capacity_bounds();
-            for frame in frames {
-                let request_id = frame.request_id();
-                let payload = frame.payload.clone().unwrap_or_default();
-                let payload_len = payload.len();
-                let payload_for_forward = payload.clone();
+            let active_res = stream.with_active_extent(|extent| {
+                let eid = extent.id;
+                for frame in frames {
+                    let request_id = frame.request_id();
+                    let payload = frame.payload.clone().unwrap_or_default();
+                    let payload_len = payload.len();
 
-                if extent_full {
-                    failed_frames.push(FailedFrame {
-                        request_id,
-                        payload,
-                    });
-                    continue;
-                }
-
-                if max_cap > 0 && 4usize.saturating_add(payload_len) > max_cap as usize {
-                    let err = Frame::append_ack_error(
-                        request_id,
-                        stream_id,
-                        epoch,
-                        ExtentId(0),
-                        ErrorCode::InternalError,
-                        "payload exceeds max_extent_capacity",
-                    );
-                    if let Some(tx) = response_tx {
-                        let _ = tx.try_send(err);
-                    } else {
-                        responses.push(err);
-                    }
-                    continue;
-                }
-
-                if self.primary_replica_at(stream_id, epoch).is_none() {
-                    let err = Frame::append_ack_error(
-                        request_id,
-                        stream_id,
-                        epoch,
-                        ExtentId(0),
-                        ErrorCode::NotPrimary,
-                        "this extent node is not the stream primary",
-                    );
-                    if let Some(tx) = response_tx {
-                        let _ = tx.try_send(err);
-                    } else {
-                        responses.push(err);
-                    }
-                    continue;
-                }
-
-                match stream.try_append_active(payload.clone()) {
-                    Ok((result, eid)) => {
-                        entries.push(BatchEntry {
-                            request_id,
-                            payload_for_forward,
-                            offset: result.offset,
-                            byte_pos: result.byte_pos,
-                            payload_len,
-                            extent_id: eid,
-                        });
-                    }
-                    Err(StorageError::ExtentSealed { extent_id, .. }) => {
-                        let err = Frame::append_ack_error(
-                            request_id,
-                            stream_id,
-                            epoch,
-                            extent_id,
-                            ErrorCode::ExtentSealed,
-                            "extent is sealed",
-                        );
-                        if let Some(tx) = response_tx {
-                            let _ = tx.try_send(err);
-                        } else {
-                            responses.push(err);
-                        }
-                    }
-                    Err(StorageError::ExtentFull { .. }) => {
-                        extent_full = true;
+                    if extent_full {
                         failed_frames.push(FailedFrame {
                             request_id,
                             payload,
                         });
+                        continue;
                     }
-                    Err(e) => {
+
+                    if max_cap > 0 && 4usize.saturating_add(payload_len) > max_cap as usize {
                         let err = Frame::append_ack_error(
                             request_id,
                             stream_id,
                             epoch,
                             ExtentId(0),
                             ErrorCode::InternalError,
-                            &e.to_string(),
+                            "payload exceeds max_extent_capacity",
                         );
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(err);
                         } else {
                             responses.push(err);
                         }
+                        continue;
+                    }
+
+                    let payload_for_forward = payload.clone();
+                    match extent.append_inner(payload) {
+                        Ok(result) => {
+                            entries.push(BatchEntry {
+                                request_id,
+                                payload_for_forward,
+                                offset: result.offset,
+                                byte_pos: result.byte_pos,
+                                payload_len,
+                                extent_id: eid,
+                            });
+                        }
+                        Err(StorageError::ExtentSealed { extent_id, .. }) => {
+                            let err = Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                extent_id,
+                                ErrorCode::ExtentSealed,
+                                "extent is sealed",
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                            } else {
+                                responses.push(err);
+                            }
+                        }
+                        Err(StorageError::ExtentFull { .. }) => {
+                            extent_full = true;
+                            failed_frames.push(FailedFrame {
+                                request_id,
+                                payload: payload_for_forward,
+                            });
+                        }
+                        Err(e) => {
+                            let err = Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::InternalError,
+                                &e.to_string(),
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                            } else {
+                                responses.push(err);
+                            }
+                        }
+                    }
+                }
+            });
+            if let Err(e) = active_res {
+                for frame in frames {
+                    let err = Frame::append_ack_error(
+                        frame.request_id(),
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::InternalError,
+                        &e.to_string(),
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                    } else {
+                        responses.push(err);
                     }
                 }
             }
 
             // Process successful entries: metrics, replica info, forwards, ACKs.
             if !entries.is_empty() {
-                let _extent_start_offset = stream
-                    .with_extent(entries[0].extent_id, |e| e.start_offset.0)
-                    .unwrap_or(0);
-
                 let total_bytes: u64 = entries.iter().map(|e| e.payload_len as u64).sum();
                 self.append_count
                     .fetch_add(entries.len() as u64, Ordering::Relaxed);
@@ -1127,9 +1128,13 @@ impl ExtentNodeStore {
                                 }
                             }
                         } else {
-                            if stream.has_secondaries() {
-                                for entry in &entries {
-                                    let forward_frame = Frame::new(
+                            // Send all Forward frames under a single `stream.inner.read()` lock.
+                            let batch_extent_id = entries[0].extent_id;
+                            stream.send_forward_batch_with_init(
+                                batch_extent_id,
+                                epoch,
+                                entries.iter().map(|entry| {
+                                    Frame::new(
                                         VariableHeader::Forward {
                                             stream_id,
                                             extent_id: entry.extent_id,
@@ -1138,10 +1143,9 @@ impl ExtentNodeStore {
                                             byte_pos: entry.byte_pos,
                                         },
                                         Some(entry.payload_for_forward.clone()),
-                                    );
-                                    self.send_forward_with_init(stream, forward_frame);
-                                }
-                            }
+                                    )
+                                }),
+                            );
                             if let Some(resp_tx) = response_tx {
                                 let aq = stream.init_ack_queue(
                                     epoch,

@@ -14,7 +14,7 @@ use rpc::frame::{Frame, VariableHeader};
 use server::handler::RequestHandler;
 use tokio::sync::mpsc;
 
-use crate::ack_queue::{AckQueue, DEFAULT_REPLICATION_TIMEOUT, PendingAck};
+use crate::ack_queue::{AckQueue, PendingAck};
 use crate::stream::SealReason;
 
 /// Build a default `StreamConfig` for tests.
@@ -1373,7 +1373,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             epoch: Epoch(0),
             response_tx: resp_tx.clone(),
             assigned_offset: i,
-            created_at: Instant::now(),
+            created_at: fastant::Instant::now(),
         });
     }
 
@@ -1419,9 +1419,9 @@ async fn pending_ack_timeout() {
     // Verify that PendingAcks expire after the configured replication timeout.
     let (resp_tx, mut resp_rx) = mpsc::channel::<Frame>(100);
 
-    let ack_queue = AckQueue::new(1); // need 1 secondary ACK
+    let ack_queue = AckQueue::with_timeout(1, Duration::from_millis(20)); // need 1 secondary ACK
 
-    // Queue a PendingAck with a creation time far in the past (simulates timeout).
+    // Queue a PendingAck and let it age past the 20ms replication timeout.
     ack_queue.enqueue(PendingAck {
         request_id: 42,
         stream_id: StreamId(10),
@@ -1429,8 +1429,9 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 0,
-        created_at: Instant::now() - DEFAULT_REPLICATION_TIMEOUT - Duration::from_secs(1),
+        created_at: fastant::Instant::now(),
     });
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Queue a second PendingAck that is NOT expired.
     ack_queue.enqueue(PendingAck {
@@ -1440,7 +1441,7 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 1,
-        created_at: Instant::now(),
+        created_at: fastant::Instant::now(),
     });
 
     // No quorum (no secondary has acked), but timeout sweep should fire.

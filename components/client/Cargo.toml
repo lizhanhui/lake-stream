@@ -9,6 +9,7 @@ bytes = { workspace = true }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 log = { workspace = true }
+parking_lot = { workspace = true }
 snafu = { workspace = true }
 common = { path = "../common" }
 rpc = { path = "../rpc" }

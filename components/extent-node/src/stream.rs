@@ -470,6 +470,123 @@ impl Stream {
         Ok((result, extent.id))
     }
 
+    /// Execute a closure against the current active extent under a single read lock.
+    ///
+    /// Used by `handle_append_batch_inner` to amortize `stream.inner.read()` from
+    /// N lock acquisitions down to 1 across the entire batch.
+    pub fn with_active_extent<F, R>(&self, f: F) -> Result<R, StorageError>
+    where
+        F: FnOnce(&Extent) -> R,
+    {
+        let inner = self.inner.read();
+        let extent = inner.extents.last().ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {}: no active extent", self.id),
+            }
+            .build()
+        })?;
+        Ok(f(extent))
+    }
+
+    /// Replicate a batch of contiguous `Forward` records targeting the same
+    /// `(extent_id, epoch)` under a single `stream.inner.read()` and a single
+    /// `extent.replication_lock`.
+    pub fn replicate_batch(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        records: &[(Offset, u64, &[u8])],
+    ) -> Result<Option<ReplicateBatchResult>, StorageError> {
+        let inner = self.inner.read();
+        let Some(extent) = inner.find_extent(extent_id) else {
+            return Ok(None);
+        };
+        if extent.epoch != expected_epoch {
+            return Ok(None);
+        }
+        let (count, total_bytes) = extent.replicate_batch(records)?;
+        let checksum_status = extent.try_verify_checksum();
+        let last_offset = extent.last_offset();
+        Ok(Some(ReplicateBatchResult {
+            count,
+            total_bytes,
+            checksum_status,
+            last_offset,
+        }))
+    }
+
+    /// Push a batch of `Forward` frames for a single `(extent_id, epoch)` to all
+    /// secondary channels under a single `stream.inner.read()` lock, prepending
+    /// the one-shot `ForwardInitExtent` if needed.
+    pub(crate) fn send_forward_batch_with_init(
+        &self,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        frames: impl IntoIterator<Item = Frame>,
+    ) {
+        let inner = self.inner.read();
+        let n = inner.downstream_txs.len();
+        if n == 0 {
+            return;
+        }
+
+        // Prepend ForwardInitExtent once if this extent hasn't been initialized yet.
+        if let Some(ext) = inner.find_extent(extent_id)
+            && ext.take_init_forward()
+        {
+            let init = Frame::new(
+                rpc::frame::VariableHeader::ForwardInitExtent {
+                    stream_id: self.id,
+                    extent_id,
+                    epoch,
+                    start_offset: ext.start_offset,
+                    extent_capacity: ext.capacity(),
+                    cache_extents: inner.max_extents as u16,
+                    min_extent_capacity: inner.min_extent_capacity,
+                    max_extent_capacity: inner.max_extent_capacity,
+                    extent_growth_factor: inner.growth_factor,
+                    storage_class: inner.storage_class,
+                },
+                None,
+            );
+            for tx in &inner.downstream_txs[..n - 1] {
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
+                    log::warn!(
+                        "downstream channel full for stream={}, dropping forward init frame (secondary will fall behind)",
+                        self.id
+                    );
+                }
+            }
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                inner.downstream_txs[n - 1].try_send(init)
+            {
+                log::warn!(
+                    "downstream channel full for stream={}, dropping forward init frame (secondary will fall behind)",
+                    self.id
+                );
+            }
+        }
+
+        for frame in frames {
+            for tx in &inner.downstream_txs[..n - 1] {
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
+                    log::warn!(
+                        "downstream channel full for stream={}, dropping forward frame (secondary will fall behind)",
+                        self.id
+                    );
+                }
+            }
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                inner.downstream_txs[n - 1].try_send(frame)
+            {
+                log::warn!(
+                    "downstream channel full for stream={}, dropping forward frame (secondary will fall behind)",
+                    self.id
+                );
+            }
+        }
+    }
+
     /// Replicate a record at the exact position assigned by the primary.
     ///
     /// Delegates to `Extent::replicate()` for deterministic replication.
@@ -1167,6 +1284,14 @@ impl Stream {
     pub fn set_active_extent_created_at(&self, time: Option<Instant>) {
         self.inner.write().active_extent_created_at = time;
     }
+}
+
+/// Result of replicating a batch of `Forward` frames onto a Secondary extent.
+pub struct ReplicateBatchResult {
+    pub count: usize,
+    pub total_bytes: u64,
+    pub checksum_status: Option<bool>,
+    pub last_offset: Option<Offset>,
 }
 
 /// Information about an extent that was sealed and rotated to a new extent.
