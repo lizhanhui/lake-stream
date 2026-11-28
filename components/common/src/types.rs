@@ -3,12 +3,17 @@ use std::fmt::{Display, Formatter, Result};
 /// Magic byte identifying our wire protocol.
 pub const MAGIC: u8 = 0xEF;
 
-/// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Current protocol version (v3: length-field framing with FlatBuffers metadata).
+pub const PROTOCOL_VERSION: u8 = 3;
 
-/// Fixed header length in bytes (Magic 1 + Version 1 + Opcode 1 + Flags 1
-/// + RemainingLength 4 = 8).
+/// Wire framing prefix length in bytes: `frame_length(4) + metadata_length(4) = 8`.
 pub const HEADER_LEN: usize = 8;
+
+/// Length of the leading `frame_length` u32 BE field.
+pub const FRAME_LENGTH_FIELD_LEN: usize = 4;
+
+/// Length of the `metadata_length` u32 BE field inside each frame.
+pub const METADATA_LENGTH_FIELD_LEN: usize = 4;
 
 /// Flag on all request-response opcodes: success response.
 /// When clear (0x00) and FLAG_RESPONSE_ERROR also clear: request frame.

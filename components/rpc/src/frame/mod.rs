@@ -25,19 +25,16 @@ pub const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
 
 /// A wire protocol frame.
 ///
-/// Layout: 8-byte fixed header + opcode-specific variable header + optional payload.
-///
-/// Fixed header:
+/// Wire layout (length-field style with FlatBuffers metadata):
 /// ```text
-/// Magic(1) | Version(1) | Opcode(1) | Flags(1) | RemainingLength(4)
+/// [frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]
 /// ```
 ///
-/// RemainingLength = total bytes of variable header + payload section that follow
-/// the fixed header. The decoder reads 8 bytes, extracts remaining_length, then
-/// waits for exactly that many more bytes.
-///
-/// Variable header fields and payload presence are determined by the Opcode (and
-/// sometimes Flags). See `encode()` and `decode()` for per-opcode layouts.
+/// - `frame_length` = `4 + metadata_length + binary_bulk_payload.len()`
+/// - `metadata_length` = byte length of the FlatBuffer-encoded `FrameMetadata` table
+///   (`components/rpc/flatbuffers/protocol.fbs`, file identifier `"LSTR"`).
+/// - `binary_bulk_payload` = raw zero-copy application/bulk payload bytes (never copied
+///   through the FlatBufferBuilder).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub header: FixedHeader,

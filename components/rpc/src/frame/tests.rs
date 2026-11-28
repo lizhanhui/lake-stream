@@ -3,9 +3,28 @@ use bytes::{BufMut, BytesMut};
 use common::errors::StorageError;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentPolicy, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_RESPONSE,
-    FLAG_SEAL_COMMIT, HEADER_LEN, MAGIC, Offset, Opcode, PROTOCOL_VERSION, StorageClass,
-    StreamConfig, StreamId,
+    FLAG_SEAL_COMMIT, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN, HEADER_LEN,
+    METADATA_LENGTH_FIELD_LEN, Offset, Opcode, PROTOCOL_VERSION, StorageClass, StreamConfig,
+    StreamId,
 };
+
+/// Assert the length-field FlatBuffers framing invariant:
+/// `[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`
+fn assert_length_field_framing(buf: &[u8], expected_bulk: &[u8]) {
+    assert!(buf.len() >= HEADER_LEN);
+    let frame_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let meta_len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    assert_eq!(buf.len(), FRAME_LENGTH_FIELD_LEN + frame_len);
+    assert_eq!(
+        frame_len,
+        METADATA_LENGTH_FIELD_LEN + meta_len + expected_bulk.len()
+    );
+    assert!(meta_len >= 8);
+    // FlatBuffers file identifier "LSTR" sits at offset 4..8 inside the metadata buffer.
+    assert_eq!(&buf[HEADER_LEN + 4..HEADER_LEN + 8], b"LSTR");
+    // Raw binary bulk payload sits untouched at the exact tail.
+    assert_eq!(&buf[HEADER_LEN + meta_len..], expected_bulk);
+}
 
 fn sample_append_frame() -> Frame {
     Frame::new(
@@ -48,20 +67,20 @@ fn partial_frame_returns_none() {
 
 #[test]
 fn insufficient_header_returns_none() {
-    let mut buf = BytesMut::from(&[0u8; 4][..]);
+    // Fewer than 4 bytes (incomplete frame_length prefix) -> Ok(None).
+    let mut buf = BytesMut::from(&[0u8; 3][..]);
     let result = Frame::decode(&mut buf).unwrap();
     assert!(result.is_none());
 }
 
 #[test]
 fn invalid_magic_returns_error() {
+    // Valid outer lengths, but FlatBuffers identifier is not "LSTR".
     let mut buf = BytesMut::new();
-    buf.put_u8(0xDE); // bad magic
-    buf.put_u8(PROTOCOL_VERSION);
-    buf.put_u8(Opcode::Connect as u8);
-    buf.put_u8(0);
-    buf.put_u32(4); // remaining_length = 4 (request_id)
-    buf.put_u32(0); // request_id
+    let bad_meta = b"\x00\x00\x00\x00BAD!\x00\x00\x00\x00";
+    buf.put_u32((METADATA_LENGTH_FIELD_LEN + bad_meta.len()) as u32);
+    buf.put_u32(bad_meta.len() as u32);
+    buf.extend_from_slice(bad_meta);
 
     let result = Frame::decode(&mut buf);
     assert!(matches!(result, Err(StorageError::InvalidFrame { .. })));
@@ -69,18 +88,27 @@ fn invalid_magic_returns_error() {
 
 #[test]
 fn unknown_opcode_returns_error() {
+    // Build a FrameMetadata FlatBuffer with Message::NONE (tag 0) / unknown message.
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let meta = crate::fb::stream_store::rpc::FrameMetadata::create(
+        &mut fbb,
+        &crate::fb::stream_store::rpc::FrameMetadataArgs {
+            version: PROTOCOL_VERSION,
+            flags: 0,
+            message_type: crate::fb::stream_store::rpc::Message::NONE,
+            message: None,
+        },
+    );
+    crate::fb::stream_store::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
+    let fb_bytes = fbb.finished_data();
+
     let mut buf = BytesMut::new();
-    buf.put_u8(MAGIC);
-    buf.put_u8(PROTOCOL_VERSION);
-    buf.put_u8(0xFE); // invalid opcode
-    buf.put_u8(0);
-    buf.put_u32(0); // remaining_length = 0
+    buf.put_u32((METADATA_LENGTH_FIELD_LEN + fb_bytes.len()) as u32);
+    buf.put_u32(fb_bytes.len() as u32);
+    buf.extend_from_slice(fb_bytes);
 
     let result = Frame::decode(&mut buf);
-    assert!(matches!(
-        result,
-        Err(StorageError::UnknownOpcode { opcode: 0xFE, .. })
-    ));
+    assert!(matches!(result, Err(StorageError::InvalidFrame { .. })));
 }
 
 #[test]
@@ -131,8 +159,7 @@ fn connect_ack_minimal() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 (request_id) = 12 bytes total
-    assert_eq!(buf.len(), 12);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::Connect);
@@ -153,8 +180,7 @@ fn watermark_no_request_id() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 (stream_id) + 4 (extent_id) + 4 (epoch) + 8 (offset) = 28 bytes
-    assert_eq!(buf.len(), 28);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::Watermark);
@@ -221,8 +247,7 @@ fn seal_stream_manager_request_round_trip() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 + 4 + 4 = 20
-    assert_eq!(buf.len(), 20);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::SealStreamManager);
@@ -250,8 +275,7 @@ fn seal_stream_manager_resp_round_trip() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 + 4 + 8 + 4 + 2 + 14 = 44
-    assert_eq!(buf.len(), 44);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::SealStreamManager);
@@ -312,8 +336,7 @@ fn seal_extent_node_request_round_trip() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 + 4 + 4 + 4 + 8 = 32
-    assert_eq!(buf.len(), 32);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::SealExtentNode);
@@ -353,8 +376,7 @@ fn seal_extent_node_resp_round_trip() {
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8 (fixed) + 4 + 4 + 4 + 4 + 8 + 8 = 40 (vh) + 4 + 10 = 54
-    assert_eq!(buf.len(), 54);
+    assert_length_field_framing(&buf, b"extra-data");
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::SealExtentNode);
@@ -696,7 +718,6 @@ fn update_extent_flushed_round_trip() {
 #[test]
 fn register_extent_round_trip() {
     let payload = crate::payload::build_register_extent_payload(&["127.0.0.1:9802"]);
-    let payload_len = payload.len();
     let frame = Frame::new(
         VariableHeader::RegisterExtent {
             request_id: 9,
@@ -716,14 +737,12 @@ fn register_extent_round_trip() {
                 },
             },
         },
-        Some(payload),
+        Some(payload.clone()),
     );
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-
-    // 8 (fixed) + 38 (variable header incl. start_offset) + 4 (payload len) + payload
-    assert_eq!(buf.len(), 8 + 38 + 4 + payload_len);
+    assert_length_field_framing(&buf, &payload);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::RegisterExtent);
@@ -750,16 +769,8 @@ fn register_extent_round_trip() {
 
 #[test]
 fn decode_rejects_oversized_remaining_length_without_allocating() {
-    use bytes::BufMut;
-    use common::errors::StorageError;
-    use common::types::{MAGIC, PROTOCOL_VERSION};
-
     let mut buf = BytesMut::new();
-    buf.put_u8(MAGIC);
-    buf.put_u8(PROTOCOL_VERSION);
-    buf.put_u8(Opcode::Append as u8);
-    buf.put_u8(0);
-    // Declare remaining_length > MAX_FRAME_BODY_LEN.
+    // Declare frame_length > MAX_FRAME_BODY_LEN.
     buf.put_u32((crate::frame::MAX_FRAME_BODY_LEN as u32) + 1);
 
     let err = Frame::decode(&mut buf).unwrap_err();
@@ -768,19 +779,11 @@ fn decode_rejects_oversized_remaining_length_without_allocating() {
 
 #[test]
 fn decode_rejects_truncated_body_without_panicking() {
-    use bytes::BufMut;
-    use common::errors::StorageError;
-    use common::types::{MAGIC, PROTOCOL_VERSION};
-
+    // Valid frame_length, but metadata_length points past the end of the frame.
     let mut buf = BytesMut::new();
-    buf.put_u8(MAGIC);
-    buf.put_u8(PROTOCOL_VERSION);
-    buf.put_u8(Opcode::Append as u8);
-    buf.put_u8(0);
-    // Append requires at least 12 bytes of variable header + 4 bytes payload len,
-    // provide only 4 bytes.
-    buf.put_u32(4);
-    buf.put_u32(123);
+    buf.put_u32(8); // frame_length = 4 (meta_len field) + 4 bytes
+    buf.put_u32(100); // metadata_length = 100 (> 4 available)
+    buf.put_u32(0x12345678);
 
     let err = Frame::decode(&mut buf).unwrap_err();
     assert!(matches!(err, StorageError::InvalidFrame { .. }));
@@ -788,17 +791,29 @@ fn decode_rejects_truncated_body_without_panicking() {
 
 #[test]
 fn decode_rejects_invalid_response_and_error_flag_combo() {
-    use bytes::BufMut;
-    use common::errors::StorageError;
-    use common::types::{FLAG_RESPONSE, FLAG_RESPONSE_ERROR, MAGIC, PROTOCOL_VERSION};
+    use common::types::FLAG_RESPONSE_ERROR;
+
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let hb = crate::fb::stream_store::rpc::HeartbeatAck::create(
+        &mut fbb,
+        &crate::fb::stream_store::rpc::HeartbeatAckArgs { request_id: 7 },
+    );
+    let meta = crate::fb::stream_store::rpc::FrameMetadata::create(
+        &mut fbb,
+        &crate::fb::stream_store::rpc::FrameMetadataArgs {
+            version: PROTOCOL_VERSION,
+            flags: FLAG_RESPONSE | FLAG_RESPONSE_ERROR,
+            message_type: crate::fb::stream_store::rpc::Message::HeartbeatAck,
+            message: Some(hb.as_union_value()),
+        },
+    );
+    crate::fb::stream_store::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
+    let fb_bytes = fbb.finished_data();
 
     let mut buf = BytesMut::new();
-    buf.put_u8(MAGIC);
-    buf.put_u8(PROTOCOL_VERSION);
-    buf.put_u8(Opcode::Heartbeat as u8);
-    buf.put_u8(FLAG_RESPONSE | FLAG_RESPONSE_ERROR);
-    buf.put_u32(4);
-    buf.put_u32(7);
+    buf.put_u32((METADATA_LENGTH_FIELD_LEN + fb_bytes.len()) as u32);
+    buf.put_u32(fb_bytes.len() as u32);
+    buf.extend_from_slice(fb_bytes);
 
     let err = Frame::decode(&mut buf).unwrap_err();
     assert!(matches!(err, StorageError::InvalidFrame { .. }));
@@ -806,15 +821,12 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
 
 #[test]
 fn heartbeat_ack_uses_response_flag_and_no_payload() {
-    use common::types::FLAG_RESPONSE;
-
     let frame = Frame::new(VariableHeader::HeartbeatAck { request_id: 55 }, None);
     assert_eq!(frame.flags(), FLAG_RESPONSE);
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    // 8-byte fixed header + 4-byte request_id only (no payload length prefix).
-    assert_eq!(buf.len(), 12);
+    assert_length_field_framing(&buf, &[]);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.flags(), FLAG_RESPONSE);
@@ -823,6 +835,32 @@ fn heartbeat_ack_uses_response_flag_and_no_payload() {
         VariableHeader::HeartbeatAck { request_id: 55 }
     ));
     assert!(decoded.payload.is_none());
+}
+
+#[test]
+fn length_field_framing_preserves_raw_binary_bulk_payload_and_system_tick() {
+    let raw_binary = Bytes::from_static(&[0x00, 0xFF, 0xFE, 0x01, 0x80, 0x7F]);
+    let append = Frame::new(
+        VariableHeader::Append {
+            request_id: 7,
+            stream_id: StreamId(11),
+            epoch: Epoch(2),
+        },
+        Some(raw_binary.clone()),
+    );
+    let mut buf = BytesMut::new();
+    append.encode(&mut buf);
+    assert_length_field_framing(&buf, &raw_binary);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.payload, Some(raw_binary));
+
+    // Verify FLAG_SYSTEM_TICK survives FlatBuffers round-trip.
+    let tick = Frame::system_tick(StreamId(11), Epoch(2));
+    tick.encode(&mut buf);
+    let decoded_tick = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_tick.flags(), FLAG_SYSTEM_TICK);
+    assert_eq!(decoded_tick.stream_id(), StreamId(11));
+    assert_eq!(decoded_tick.epoch(), Epoch(2));
 }
 
 #[test]

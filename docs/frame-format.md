@@ -1,42 +1,31 @@
 # Frame Format & Opcodes
 
-#### Frame Format
+#### Frame Format (Protocol v3 — Length-Field + FlatBuffers)
+
+All wire frames use a **length-field framing envelope** separating evolvable FlatBuffers metadata from zero-copy binary bulk payloads:
 
 ```
-+--Fixed Header (8 bytes, always present)-----------------------------+
-|       0       1       2       3       4       5       6       7     |
-|  +-------+-------+-------+-------+-------------------------------+  |
-|  | Magic |Version| Opcode| Flags |       Remaining Length        |  |
-|  +-------+-------+-------+-------+-------------------------------+  |
-+---------------------------------------------------------------------+
-+--Variable Header (opcode-specific, 0..N bytes)----------------------+
-|  Fields determined by the Opcode. See per-opcode layouts below.     |
-+---------------------------------------------------------------------+
-+--Payload (optional, length-prefixed)--------------------------------+
-|  [Payload Length : u32]  (present when opcode defines a payload)     |
-|  [Payload bytes  : ...]                                             |
-+---------------------------------------------------------------------+
++-----------------------+-----------------------+-------------------------------+-------------------------+
+| frame_length : u32 BE | metadata_len : u32 BE | flatbuffer_metadata : [u8; M] | bulk_payload : [u8; P]  |
++-----------------------+-----------------------+-------------------------------+-------------------------+
 ```
-
-**Fixed Header** (8 bytes):
 
 | Field | Size | Description |
 |-------|------|-------------|
-| Magic | 1B | `0xEF` -- protocol identification |
-| Version | 1B | Protocol version (currently 2) |
-| Opcode | 1B | Operation type (see below) |
-| Flags | 1B | Per-opcode flags. `0x01` = `FLAG_RESPONSE` (success response), `0x80` = `FLAG_RESPONSE_ERROR` (error response). Lower bits (`0x02`, `0x04`) available for per-opcode request-side semantics. |
-| Remaining Length | 4B | Total bytes of variable header + payload section that follow the fixed header (maximum 64 MiB / `MAX_FRAME_BODY_LEN`) |
+| `frame_length` | 4B (u32 BE) | Total byte length following this field: `4 + metadata_len + bulk_payload.len()` (`4 <= frame_length <= 64 MiB` / `MAX_FRAME_BODY_LEN`) |
+| `metadata_len` | 4B (u32 BE) | Byte length `M` of the FlatBuffer-encoded `FrameMetadata` table (`1 <= M <= frame_length - 4`) |
+| `flatbuffer_metadata` | `M` bytes | FlatBuffers root table `stream_store.rpc.FrameMetadata` defined in `components/rpc/flatbuffers/protocol.fbs` (file identifier `"LSTR"`, verified via `flatbuffers::root`) |
+| `bulk_payload` | `P = frame_length - 4 - M` bytes | Raw zero-copy binary bulk payload (e.g., APPEND message bytes, FORWARD replicated bytes, READ batch bytes, error description, or structured management payloads). Omitted (`P = 0`) when no payload is attached. |
 
-**Byte Order**: All multi-byte integer fields across the fixed header, variable headers, and structured payloads are encoded in **big-endian (network) byte order**.
+**Byte Order**: Framing length prefixes (`frame_length`, `metadata_len`) and structured payload integers use **big-endian (network) byte order**; FlatBuffers internal fields follow the FlatBuffers wire specification (little-endian, verified by the generated reader).
 
-**Variable Header**: Determined entirely by the Opcode (and sometimes Flags). Each opcode section below specifies the exact fields and their order. Fields carry protocol-level metadata specific to the operation (stream IDs, offsets, extent IDs, counts, request IDs, etc.). Only the fields meaningful for that opcode appear on the wire. Request ID is a variable header field present in request-response opcodes, absent in fire-and-forget opcodes (e.g., WATERMARK, SM_MEMBERSHIP_CHANGE).
+**Schema Evolution**: `FrameMetadata` contains `version: ubyte` (currently `3`), `flags: ubyte`, and `message: Message` (a FlatBuffers `union` of all request, response, error, and fire-and-forget tables). New optional fields can be appended to any message table and new message variants can be appended to `union Message` without breaking existing decoders or changing the framing parser.
 
-**Payload**: Carries arbitrary application data from the ultimate user (e.g., message bytes for APPEND, encoded read batches for READ responses, or an error description when a response is flagged with `FLAG_RESPONSE_ERROR`). When present, a 4-byte `Payload Length` prefix precedes the payload bytes. Opcodes that carry no application payload omit both the length prefix and the payload bytes entirely.
+**Zero-Copy Bulk Payload**: Application message bytes and read batches are placed in `bulk_payload` outside the FlatBuffer so neither the encoder nor the decoder copies bulk payloads through `FlatBufferBuilder`. On decode, `bulk_payload` is sliced directly out of the socket `BytesMut` into `bytes::Bytes`.
 
-**Rust Representation**: The `Frame` type uses a `FixedHeader` + `VariableHeader` enum + `Option<Bytes>` payload design. Each opcode is a distinct `VariableHeader` variant containing only the fields valid for that opcode — invalid field combinations are rejected at compile time. Flag-dependent fields (e.g., `Seal.offset`, `SealAck.new_extent_id`, response error headers) use distinct variants or `Option<T>` fields so the flags byte is derived from the variable-header shape during encode.
+**Rust Representation**: The `Frame` type uses a `FixedHeader` + `VariableHeader` enum + `Option<Bytes>` payload API in Rust, encoded/decoded via `components/rpc/flatbuffers/protocol.fbs` (compiled at build time by `flatc` in `components/rpc/build.rs`).
 
-**Flagged response errors**: The protocol uses a **unified opcode model**: each request-response operation uses a single opcode on the wire. The flags byte distinguishes direction: `0x00` = request, `0x01` (`FLAG_RESPONSE`) = success response, `0x80` (`FLAG_RESPONSE_ERROR`) = error response. The opcode identifies the operation (`APPEND`, `SEAL_STREAM_MANAGER`, `DESCRIBE_STREAM`, etc.), while the flag switches between request, success-response, and error-response variable header layouts. Error responses carry a human-readable error message in the payload.
+> Note: The per-opcode field tables below document the logical fields carried by each `Message` variant in `components/rpc/flatbuffers/protocol.fbs` and its corresponding `bulk_payload` (if any).
 
 #### Opcodes
 
