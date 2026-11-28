@@ -851,6 +851,11 @@ impl ExtentNodeStore {
                     "ForwardFlushed: stream={}, extent={} — marked flushed and evicted excess extents",
                     stream_id, extent_id,
                 );
+                // If this Primary previously hit S3 backpressure on ExtentFull,
+                // evicting the flushed extent may have cleared backpressure —
+                // resume autonomously within the same epoch.
+                drop(guard);
+                self.try_resume_deferred_successor(stream_id);
             }
             Some(false) => {
                 warn!(

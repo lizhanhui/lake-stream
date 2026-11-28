@@ -42,15 +42,20 @@ struct WriterHandle {
 
 /// Channel-based TCP connection pool for broadcast replication.
 ///
-/// One writer task per secondary address. Channels are created once per address
-/// and outlive TCP connections. The writer task reconnects forever on failure.
+/// Maintains up to `conns_per_peer` sharded writer tasks per secondary address
+/// (`shard = stream_id % conns_per_peer`). Every stream deterministically maps
+/// to a single shard so per-stream FIFO ordering (`ForwardInitExtent` ->
+/// `ForwardBatch` -> `ForwardChecksum`) is strictly preserved while multiple
+/// concurrent streams parallelize across multiple TCP flows.
 ///
 /// Uses `std::sync::Mutex` (not tokio) because the critical section is a
 /// HashMap lookup + Sender::clone — sub-microsecond, never awaits.
 pub struct DownstreamPool {
-    /// Per-address writer handles. Mutex protects the map for
+    /// Per-(address, shard) writer handles. Mutex protects the map for
     /// get-or-create atomicity.
-    writers: Mutex<HashMap<String, WriterHandle>>,
+    writers: Mutex<HashMap<(String, usize), WriterHandle>>,
+    /// Number of sharded TCP connections per secondary address (>= 1).
+    conns_per_peer: usize,
     /// Shutdown signal for all spawned tasks (reader + writer).
     shutdown_tx: broadcast::Sender<()>,
     /// Back-reference to the store for inline watermark processing.
@@ -61,16 +66,21 @@ pub struct DownstreamPool {
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Default capacity for the per-secondary bounded channel.
-/// Shared across all streams replicating to the same secondary.
-const DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY: usize = 1_048_576;
+/// Default capacity per sharded downstream channel.
+const DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY: usize = 262_144;
 
 impl DownstreamPool {
-    /// Create a new pool with a back-reference to the store.
+    /// Create a new pool with the default per-peer connection shard count.
     pub fn new(store: Arc<ExtentNodeStore>) -> Self {
+        Self::with_conns_per_peer(store, common::config::DEFAULT_DOWNSTREAM_CONNS_PER_PEER)
+    }
+
+    /// Create a new pool with an explicit number of TCP connections per secondary peer.
+    pub fn with_conns_per_peer(store: Arc<ExtentNodeStore>, conns_per_peer: usize) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         Self {
             writers: Mutex::new(HashMap::new()),
+            conns_per_peer: conns_per_peer.max(1),
             shutdown_tx,
             store,
         }
@@ -83,21 +93,27 @@ impl DownstreamPool {
         map.clear(); // Drops senders, causing writer tasks to exit on next recv().
     }
 
-    /// Get or create a `Sender` for the given secondary address.
+    /// Compute the deterministic shard index for a stream.
+    #[inline]
+    pub fn shard_for_stream(&self, stream_id: StreamId) -> usize {
+        (stream_id.0 as usize) % self.conns_per_peer
+    }
+
+    /// Get or create a `Sender` for the given secondary address and stream shard.
     ///
     /// Called at `handle_register_extent` time (cold path). Returns a clone
     /// of the sender that can be cached in the Stream struct for zero-lookup
     /// inline pushes on the hot append path.
     ///
-    /// If the address already has a live channel, returns a clone of the
-    /// existing sender (multiple streams sharing the same secondary reuse
-    /// the same channel). Otherwise creates the channel and spawns the
-    /// writer task (which connects to TCP internally in its reconnect loop).
-    pub fn get_or_create_sender(&self, addr: &str) -> mpsc::Sender<Frame> {
+    /// All frames for a given `stream_id` always route through the same
+    /// `(addr, shard)` TCP connection, preserving strict per-stream FIFO order.
+    pub fn get_or_create_sender(&self, addr: &str, stream_id: StreamId) -> mpsc::Sender<Frame> {
+        let shard = self.shard_for_stream(stream_id);
+        let key = (addr.to_string(), shard);
         let mut map = self.writers.lock().unwrap();
 
         // Return existing sender if alive.
-        if let Some(handle) = map.get(addr)
+        if let Some(handle) = map.get(&key)
             && !handle.tx.is_closed()
         {
             return handle.tx.clone();
@@ -115,8 +131,8 @@ impl DownstreamPool {
         });
 
         let sender = tx.clone();
-        map.insert(addr.to_string(), WriterHandle { tx });
-        info!("created downstream channel for secondary at {addr}");
+        map.insert(key, WriterHandle { tx });
+        info!("created downstream channel for secondary at {addr} (shard={shard})");
         sender
     }
 }
@@ -407,4 +423,26 @@ async fn downstream_reader_inline(
     store.expire_pending_acks();
 
     info!("secondary {addr} reader closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sharded_pool_maps_streams_deterministically() {
+        let store = Arc::new(ExtentNodeStore::new());
+        let pool = DownstreamPool::with_conns_per_peer(store, 4);
+
+        let tx1 = pool.get_or_create_sender("127.0.0.1:19999", StreamId(1));
+        let tx5 = pool.get_or_create_sender("127.0.0.1:19999", StreamId(5));
+        let tx2 = pool.get_or_create_sender("127.0.0.1:19999", StreamId(2));
+
+        // Streams 1 and 5 share shard 1 (same channel); stream 2 uses shard 2.
+        assert!(tx1.same_channel(&tx5));
+        assert!(!tx1.same_channel(&tx2));
+        assert_eq!(pool.writers.lock().unwrap().len(), 2);
+
+        pool.shutdown();
+    }
 }

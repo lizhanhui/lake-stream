@@ -1506,6 +1506,35 @@ impl MetadataStore {
             .collect())
     }
 
+    /// Count active current-epoch Primary assignments per node address.
+    ///
+    /// Used by `Allocator::pick_nodes()` to balance Primary roles across healthy
+    /// nodes immediately during burst stream creation (before periodic heartbeat
+    /// metrics reflect newly created streams) and across hosts with asymmetric RAM.
+    pub async fn get_primary_counts_by_addr(&self) -> Result<HashMap<String, u32>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT r.node_addr, COUNT(*) AS primary_count \
+             FROM stream_replica r \
+             INNER JOIN stream s ON r.stream_id = s.stream_id AND r.epoch = s.epoch \
+             WHERE r.role = 0 \
+             GROUP BY r.node_addr",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_primary_counts_by_addr",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let addr: String = r.get("node_addr");
+                let count: i64 = r.get("primary_count");
+                (addr, count.max(0) as u32)
+            })
+            .collect())
+    }
+
     /// Check if a node is alive by its address.
     pub async fn is_node_alive_by_addr(&self, addr: &str) -> Result<bool, StorageError> {
         let row = sqlx::query("SELECT state FROM node WHERE addr = ?")

@@ -56,6 +56,15 @@ pub const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 30;
 /// total extents <= `cache_extents`. Set to 0 to disable TTL-based memory eviction.
 pub const DEFAULT_FLUSHED_CACHE_TTL_SECS: u64 = 300;
 
+/// Default number of TCP connections per downstream secondary peer in `DownstreamPool`.
+/// Streams are deterministically sharded by `stream_id % N` so every stream keeps
+/// strict per-stream FIFO ordering while multi-stream replication scales across
+/// multiple TCP flows (avoiding cloud VPC single-flow rate limits).
+pub const DEFAULT_DOWNSTREAM_CONNS_PER_PEER: usize = 4;
+
+/// Default maximum number of concurrent S3 extent flushes per ExtentNode.
+pub const DEFAULT_S3_FLUSH_CONCURRENCY: usize = 4;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -145,6 +154,16 @@ pub struct ExtentNodeConfig {
     /// Defaults to 8.
     pub s3_multipart_concurrency: usize,
 
+    /// Maximum number of concurrent sealed extent flushes to S3.
+    /// Defaults to 4 so multiple active streams encode and upload concurrently.
+    pub s3_flush_concurrency: usize,
+
+    /// Number of sharded TCP replication connections maintained per secondary
+    /// peer in `DownstreamPool` (`stream_id % N`). Preserves strict per-stream
+    /// FIFO ordering while scaling multi-stream replication beyond single-flow
+    /// TCP limits. Defaults to 4.
+    pub downstream_conns_per_peer: usize,
+
     /// Hard node-level arena memory budget in bytes (`0` = unlimited).
     /// When set, new extent allocations that would exceed this budget are
     /// rejected with backpressure rather than triggering kernel direct reclaim
@@ -193,6 +212,8 @@ impl Default for ExtentNodeConfig {
             s3_multipart_threshold: 64 * 1024 * 1024,
             s3_multipart_part_size: 8 * 1024 * 1024,
             s3_multipart_concurrency: 8,
+            s3_flush_concurrency: DEFAULT_S3_FLUSH_CONCURRENCY,
+            downstream_conns_per_peer: DEFAULT_DOWNSTREAM_CONNS_PER_PEER,
             max_memory_bytes: 0,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,

@@ -56,6 +56,15 @@ impl Allocator {
             + 0.15 * append_load.min(1.0)
     }
 
+    /// Combine baseline node load score with current-epoch primary assignment count.
+    ///
+    /// Adding `0.15` per existing primary spreads primaries evenly across healthy
+    /// nodes during burst stream creation and across asymmetric-RAM hosts while
+    /// still letting heavily loaded or memory-constrained nodes receive fewer primaries.
+    fn score_node_with_primaries(metrics: Option<&NodeMetrics>, primary_count: u32) -> f64 {
+        Self::score_node(metrics) + 0.15 * (primary_count as f64)
+    }
+
     /// Extract the host/fault-domain key from a `host:port` address (WAS §4.1).
     fn fault_domain(addr: &str) -> &str {
         if let Some(rest) = addr.strip_prefix('[')
@@ -140,14 +149,21 @@ impl Allocator {
         }
         let count = desired.min(alive.len());
 
-        // Load all node metrics in a single query.
+        // Load all node metrics and active primary counts.
         let all_metrics = self.store.get_all_node_metrics().await?;
+        let primary_counts = self.store.get_primary_counts_by_addr().await?;
 
-        // Score all nodes and sort ascending (least loaded first).
+        // Score all nodes and sort ascending (least loaded / fewest primaries first).
         let mut scored: Vec<(usize, f64)> = alive
             .iter()
             .enumerate()
-            .map(|(i, node)| (i, Self::score_node(all_metrics.get(&node.node_id))))
+            .map(|(i, node)| {
+                let primaries = primary_counts.get(&node.addr).copied().unwrap_or(0);
+                (
+                    i,
+                    Self::score_node_with_primaries(all_metrics.get(&node.node_id), primaries),
+                )
+            })
             .collect();
         scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -278,5 +294,35 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].node_id, "local-1");
         assert_eq!(picked[1].node_id, "local-2");
+    }
+
+    #[test]
+    fn primary_count_balances_primaries_across_asymmetric_hosts() {
+        // Host A has more free RAM (lower baseline mem_pressure) than Host B.
+        let host_a = NodeMetrics {
+            available_memory_bytes: 28_000_000_000,
+            total_memory_bytes: 32_000_000_000,
+            appends_per_sec: 0,
+            active_extent_count: 0,
+            bytes_written_per_sec: 0,
+        };
+        let host_b = NodeMetrics {
+            available_memory_bytes: 8_000_000_000,
+            total_memory_bytes: 16_000_000_000,
+            appends_per_sec: 0,
+            active_extent_count: 0,
+            bytes_written_per_sec: 0,
+        };
+
+        // At 0 primaries each, Host A wins the first stream.
+        assert!(
+            Allocator::score_node_with_primaries(Some(&host_a), 0)
+                < Allocator::score_node_with_primaries(Some(&host_b), 0)
+        );
+        // Once Host A leads 1 stream and Host B leads 0, Host B wins the next stream.
+        assert!(
+            Allocator::score_node_with_primaries(Some(&host_b), 0)
+                < Allocator::score_node_with_primaries(Some(&host_a), 1)
+        );
     }
 }

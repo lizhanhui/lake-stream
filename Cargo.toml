@@ -98,3 +98,7 @@ harness = false
 name = "pipeline_append_cluster"
 harness = false
 
+[[bench]]
+name = "concurrent_multi_stream_cluster"
+harness = false
+

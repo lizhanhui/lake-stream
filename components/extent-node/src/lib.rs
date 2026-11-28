@@ -114,7 +114,10 @@ impl ExtentNode {
         let store = Arc::new(store_inner);
 
         // Create DownstreamPool with back-reference to store (for inline watermark processing).
-        let downstream = Arc::new(DownstreamPool::new(Arc::clone(&store)));
+        let downstream = Arc::new(DownstreamPool::with_conns_per_peer(
+            Arc::clone(&store),
+            config.downstream_conns_per_peer,
+        ));
         // Wire pool into store.
         store.set_downstream(Arc::clone(&downstream));
 
@@ -127,6 +130,7 @@ impl ExtentNode {
             let flusher_store = Arc::clone(&store);
             let (flusher_tx, flusher_rx) = oneshot::channel();
             let shutdown_timeout = Duration::from_secs(config.shutdown_flush_timeout_secs);
+            let flush_concurrency = config.s3_flush_concurrency;
             let handle = tokio::spawn(async move {
                 crate::s3_flusher::run(
                     s3_client,
@@ -134,6 +138,7 @@ impl ExtentNode {
                     flush_rx,
                     flusher_rx,
                     shutdown_timeout,
+                    flush_concurrency,
                 )
                 .await;
             });

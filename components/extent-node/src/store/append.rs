@@ -410,19 +410,29 @@ impl ExtentNodeStore {
         let (append_result, extent_id) = match stream.try_append_active(payload) {
             Ok(r) => r,
             Err(StorageError::ExtentSealed { extent_id, .. }) => {
-                let err = Frame::append_ack_error(
-                    request_id,
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    ErrorCode::ExtentSealed,
-                    "extent is sealed",
-                );
-                if let Some(tx) = response_tx {
-                    let _ = tx.try_send(err);
-                    return (None, false);
+                // If this stream previously sealed due to temporary S3/memory
+                // backpressure and backpressure has now cleared, resume
+                // autonomously and retry once.
+                if stream.has_deferred_successor()
+                    && self.try_resume_deferred_successor_on_stream(stream_id, stream)
+                    && let Ok(r) = stream.try_append_active(payload_for_forward.clone())
+                {
+                    r
+                } else {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        extent_id,
+                        ErrorCode::ExtentSealed,
+                        "extent is sealed",
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
                 }
-                return (Some(err), false);
             }
             Err(StorageError::ExtentFull { .. }) => {
                 // Don't send error to client — the caller will seal, create a new extent,
@@ -566,19 +576,28 @@ impl ExtentNodeStore {
             Ok((eid, Ok(res))) => (eid, res),
             Ok((_, Err(StorageError::ExtentFull { .. }))) => return (None, true),
             Ok((_, Err(StorageError::ExtentSealed { extent_id, .. }))) => {
-                let err = Frame::append_ack_error(
-                    request_id,
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    ErrorCode::ExtentSealed,
-                    "extent is sealed",
-                );
-                if let Some(ref tx) = response_tx {
-                    let _ = tx.try_send(err);
-                    return (None, false);
+                if stream.has_deferred_successor()
+                    && self.try_resume_deferred_successor_on_stream(stream_id, stream)
+                    && let Ok((eid, Ok(res))) = stream.with_active_extent(|ext| {
+                        (ext.id, ext.append_raw_batch(&raw_payload, record_count))
+                    })
+                {
+                    (eid, res)
+                } else {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        extent_id,
+                        ErrorCode::ExtentSealed,
+                        "extent is sealed",
+                    );
+                    if let Some(ref tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
                 }
-                return (Some(err), false);
             }
             Ok((_, Err(e))) | Err(e) => {
                 let err = Frame::append_ack_error(
@@ -1170,6 +1189,46 @@ impl ExtentNodeStore {
             outcome
         } else {
             SealOutcome::Skipped
+        }
+    }
+
+    /// Attempt to create a deferred successor extent for a Primary stream that
+    /// previously hit S3 flush backpressure or node `max_memory_bytes` on
+    /// `ExtentFull`. Returns `true` if a successor extent was created and
+    /// reported to StreamManager.
+    pub(crate) fn try_resume_deferred_successor(&self, stream_id: StreamId) -> bool {
+        let guard = self.streams.pin();
+        let Some(stream) = guard.get(&stream_id) else {
+            return false;
+        };
+        self.try_resume_deferred_successor_on_stream(stream_id, stream)
+    }
+
+    pub(crate) fn try_resume_deferred_successor_on_stream(
+        &self,
+        stream_id: StreamId,
+        stream: &Stream,
+    ) -> bool {
+        let _transition = self.role_transition.read().unwrap();
+        if !stream.has_deferred_successor() {
+            return false;
+        }
+        if self.primary_replica_at(stream_id, stream.epoch()).is_none() {
+            return false;
+        }
+        let planned = stream.next_extent_capacity();
+        if !self.within_memory_budget(planned as u64) {
+            return false;
+        }
+        if let Some(n) = stream.try_create_deferred_successor() {
+            info!(
+                "resumed stream {} after backpressure: sealed={}, new={}, capacity={}, epoch={}",
+                stream_id, n.sealed_extent_id, n.new_extent_id, n.new_extent_capacity, n.epoch,
+            );
+            self.send_extent_update(stream_id, &n);
+            true
+        } else {
+            false
         }
     }
 

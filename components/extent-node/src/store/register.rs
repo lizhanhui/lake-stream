@@ -190,7 +190,7 @@ impl ExtentNodeStore {
                 .map(|pool| {
                     ri.replica_addrs
                         .iter()
-                        .map(|addr| pool.get_or_create_sender(addr))
+                        .map(|addr| pool.get_or_create_sender(addr, stream_id))
                         .collect()
                 })
                 .unwrap_or_default();

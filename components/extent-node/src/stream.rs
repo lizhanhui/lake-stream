@@ -125,6 +125,20 @@ struct StreamInner {
 
     /// Storage class for sealed extents: S3 or Memory.
     storage_class: StorageClass,
+
+    /// Deferred successor pending S3 flush / memory backpressure relief.
+    /// Set ONLY when an autonomous `ExtentFull` seal returns `SealOutcome::SealedOnly`;
+    /// cleared on explicit SM seals, `register_extent*`, or once resumed.
+    deferred_successor: Option<DeferredSuccessor>,
+}
+
+/// Deferred successor extent state recorded when an autonomous `ExtentFull`
+/// rollover hits temporary S3 flush backpressure or node `max_memory_bytes`.
+#[derive(Debug, Clone, Copy)]
+struct DeferredSuccessor {
+    sealed_extent_id: ExtentId,
+    end_offset: u64,
+    epoch: Epoch,
 }
 
 impl StreamInner {
@@ -444,6 +458,7 @@ impl Stream {
                 downstream_txs: Vec::new(),
                 extent_pool: VecDeque::new(),
                 storage_class: StorageClass::S3,
+                deferred_successor: None,
             })),
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -1195,6 +1210,7 @@ impl Stream {
         self.epoch.store(epoch.0, Ordering::Release);
         let (to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
+            inner.deferred_successor = None;
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
@@ -1244,6 +1260,7 @@ impl Stream {
             }
 
             self.epoch.store(epoch.0, Ordering::Release);
+            inner.deferred_successor = None;
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
@@ -1295,7 +1312,9 @@ impl Stream {
     /// After seal, the stream has no active extent until SM sends a new `RegisterExtent`
     /// or the Primary autonomously creates one via `create_next_extent()`.
     pub fn seal(&self, extent_id: ExtentId, committed_offset: Option<u64>) -> Option<(u64, u64)> {
-        let inner = self.inner.write();
+        let mut inner = self.inner.write();
+        // Explicit SM/external seal must never auto-resume a deferred successor.
+        inner.deferred_successor = None;
         inner.seal_extent(extent_id, committed_offset)
     }
 
@@ -1382,6 +1401,11 @@ impl Stream {
             // Returns None on backpressure (S3 flush backlog blocking eviction).
             let epoch = Epoch(self.epoch.load(Ordering::Acquire));
             let Some((new_id, _, evicted)) = inner.try_create_next_extent(self.id, epoch) else {
+                inner.deferred_successor = Some(DeferredSuccessor {
+                    sealed_extent_id: active_id,
+                    end_offset,
+                    epoch,
+                });
                 drop(inner);
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::SealedOnly {
@@ -1390,6 +1414,7 @@ impl Stream {
                     epoch,
                 };
             };
+            inner.deferred_successor = None;
             to_drop.extend(evicted);
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
             let predicted_cap = match reason {
@@ -1421,7 +1446,7 @@ impl Stream {
     /// Seal the current active extent without allocating a successor (used when
     /// `ExtentFull` hits the node-level `max_memory_bytes` budget).
     pub fn seal_active_only(&self) -> SealOutcome {
-        let inner = self.inner.write();
+        let mut inner = self.inner.write();
         let Some(active_id) = inner.extents.last().map(|e| e.id) else {
             return SealOutcome::Skipped;
         };
@@ -1429,11 +1454,60 @@ impl Stream {
             return SealOutcome::Skipped;
         };
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
+        inner.deferred_successor = Some(DeferredSuccessor {
+            sealed_extent_id: active_id,
+            end_offset,
+            epoch,
+        });
         SealOutcome::SealedOnly {
             sealed_extent_id: active_id,
             end_offset,
             epoch,
         }
+    }
+
+    /// Whether this stream has a deferred successor waiting for backpressure relief.
+    pub fn has_deferred_successor(&self) -> bool {
+        self.inner.read().deferred_successor.is_some()
+    }
+
+    /// Attempt to allocate a deferred successor extent once S3 flush or memory
+    /// backpressure clears. Returns `Some(SealNotification)` if created so the
+    /// caller can report `ExtentUpdate::Sealed` to StreamManager.
+    pub fn try_create_deferred_successor(&self) -> Option<SealNotification> {
+        let (notif, to_drop, prealloc_cap) = {
+            let mut inner = self.inner.write();
+            let deferred = inner.deferred_successor?;
+            if Epoch(self.epoch.load(Ordering::Acquire)) != deferred.epoch
+                || inner.extents.last().map(|e| e.id) != Some(deferred.sealed_extent_id)
+            {
+                inner.deferred_successor = None;
+                return None;
+            }
+            let (new_id, _, evicted) = inner.try_create_next_extent(self.id, deferred.epoch)?;
+            inner.deferred_successor = None;
+            let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
+            let predicted_cap = inner.next_extent_capacity;
+            let prealloc = inner
+                .needs_standby_prealloc(predicted_cap)
+                .then_some(predicted_cap);
+            (
+                SealNotification {
+                    sealed_extent_id: deferred.sealed_extent_id,
+                    end_offset: deferred.end_offset,
+                    new_extent_id: new_id,
+                    epoch: deferred.epoch,
+                    new_extent_capacity: new_capacity,
+                },
+                evicted,
+                prealloc,
+            )
+        };
+        drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
+        Some(notif)
     }
 
     /// Set cached downstream senders (Primary only, called at RegisterExtent time).
@@ -2535,5 +2609,58 @@ mod tests {
             ext1_ptr, standby_ptr,
             "next extent must consume the background-preallocated standby arena"
         );
+    }
+
+    #[test]
+    fn s3_backpressure_sealed_only_auto_resumes_when_flush_completes() {
+        let stream = Stream::new(StreamId(101));
+        stream.set_max_extents(2);
+        stream.set_storage_class(StorageClass::S3);
+        stream.register_extent_simple(ExtentId(0), Offset(0), 4096, Epoch(0));
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"m0"))
+            .unwrap();
+        let n1 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n1.new_extent_id, ExtentId(1));
+
+        // Extent 0 is still unflushed -> max_extents=2 reached -> ExtentFull produces SealedOnly
+        // and records a deferred successor.
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"m1"))
+            .unwrap();
+        let outcome = stream.seal_and_create_next(SealReason::ExtentFull);
+        assert!(matches!(
+            outcome,
+            SealOutcome::SealedOnly {
+                sealed_extent_id: ExtentId(1),
+                ..
+            }
+        ));
+        assert!(stream.has_deferred_successor());
+        // Still backpressured -> cannot resume yet.
+        assert!(stream.try_create_deferred_successor().is_none());
+
+        // Once extent 0 finishes flushing to S3, backpressure clears and
+        // try_create_deferred_successor creates extent 2 seamlessly.
+        assert_eq!(
+            stream.mark_extent_flushed(ExtentId(0), Some(Epoch(0))),
+            Some(true)
+        );
+        let resumed = stream
+            .try_create_deferred_successor()
+            .expect("must auto-resume once flushed extent frees cache slot");
+        assert_eq!(resumed.sealed_extent_id, ExtentId(1));
+        assert_eq!(resumed.new_extent_id, ExtentId(2));
+        assert!(!stream.has_deferred_successor());
+
+        // Appends succeed immediately on extent 2.
+        let (res, eid) = stream
+            .try_append_active(Bytes::from_static(b"after-resume"))
+            .unwrap();
+        assert_eq!(eid, ExtentId(2));
+        assert_eq!(res.offset, Offset(2));
     }
 }
