@@ -11,10 +11,10 @@ use common::config::{
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, StreamId};
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use log::error;
 use parking_lot::RwLock;
 use rpc::frame::Frame;
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::ack_queue::AckQueue;
 use crate::extent::{AppendResult, Extent};
@@ -217,7 +217,7 @@ impl StreamInner {
         let mut to_drop = Vec::new();
         if self.max_extents == 0 {
             if self.extents.len() > 4 {
-                tracing::warn!(
+                log::warn!(
                     "stream {} has {} extents but max_extents=0 (no eviction); \
                      memory will grow unbounded",
                     stream_id,
@@ -631,7 +631,7 @@ impl Stream {
         // Send clones to all but the last, move the original to the last.
         for tx in &inner.downstream_txs[..n - 1] {
             if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
-                tracing::warn!(
+                log::warn!(
                     "downstream channel full for stream {}, dropping forward frame",
                     self.id,
                 );
@@ -639,7 +639,7 @@ impl Stream {
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = inner.downstream_txs[n - 1].try_send(frame)
         {
-            tracing::warn!(
+            log::warn!(
                 "downstream channel full for stream {}, dropping forward frame",
                 self.id,
             );

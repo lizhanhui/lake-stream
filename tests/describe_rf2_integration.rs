@@ -19,14 +19,10 @@ use extent_node::downstream::DownstreamPool;
 use extent_node::store::ExtentNodeStore;
 use tokio::time::sleep;
 
-/// Initialize tracing for tests. Uses try_init() so it's safe when multiple tests
-/// run in the same process. Override log level via RUST_LOG env var.
+/// Initialize logging for tests. Safe when multiple tests run in the same process.
+/// Override log level via RUST_LOG env var.
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .try_init();
+    lake_stream::telemetry::init_logging("warn");
 }
 
 /// Start a StreamManager server on a random port with RF=2 default.

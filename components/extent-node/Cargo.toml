@@ -16,7 +16,8 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
+fastrace = { workspace = true }
 sysinfo = "0.39"
 papaya = { workspace = true }
 parking_lot = { workspace = true }

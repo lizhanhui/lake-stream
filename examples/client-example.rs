@@ -25,9 +25,8 @@ use bytes::Bytes;
 use client::StreamClient;
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StorageClass};
+use log::info;
 use sqlx::mysql::MySqlPoolOptions;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
 
 /// Drop all tables for a clean slate (development phase: always start from scratch).
 async fn clean_database(mysql_url: &str) {
@@ -41,6 +40,8 @@ async fn clean_database(mysql_url: &str) {
         "extent",
         "stream_sequence",
         "stream",
+        "node_metrics",
+        "stream_manager_leadership",
         "node",
         "refinery_schema_history",
     ] {
@@ -54,11 +55,9 @@ async fn clean_database(mysql_url: &str) {
 
 #[tokio::main]
 async fn main() {
-    // Initialize tracing. Default level is `info` so internal component logs are visible.
-    // Override via RUST_LOG env var, e.g. RUST_LOG=debug or RUST_LOG=stream_manager=debug,extent_node=trace.
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    // Initialize logging and optional OTLP tracing (e.g. OTEL_EXPORTER_OTLP_TRACES_ENDPOINT).
+    // Override log level via RUST_LOG env var, e.g. RUST_LOG=debug or RUST_LOG=stream_manager=debug,extent_node=trace.
+    lake_stream::telemetry::init_telemetry("client-example", "info", "");
 
     info!("=== Lake Stream Client Example ===");
 
@@ -271,4 +270,5 @@ async fn main() {
     }
     stream_manager.stop().await;
     info!("     All components stopped");
+    lake_stream::telemetry::shutdown_telemetry();
 }

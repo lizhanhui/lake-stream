@@ -1,14 +1,29 @@
 use std::sync::Arc;
 
+use fastrace::Span;
+use fastrace::collector::SpanContext;
+use fastrace::future::FutureExt as FastraceFutureExt;
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use log::{error, info};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::Framed;
-use tracing::{Instrument, error, info, info_span};
 
 use common::types::Opcode;
 use rpc::codec::FrameCodec;
 use rpc::frame::Frame;
+
+/// Sample 1 in every 1024 hot-path data-plane operations (`Append`, `Forward`, `Watermark`)
+/// so the fast path incurs only a single counter increment + bitmask while still emitting
+/// periodic end-to-end traces when a `fastrace` reporter is configured.
+const HOT_PATH_SAMPLE_MASK: u64 = 0x3ff;
+
+fn is_hot_data_plane_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Append | Opcode::Forward | Opcode::Watermark | Opcode::Heartbeat
+    )
+}
 
 fn same_append_batch(first: &Frame, next: &Frame) -> bool {
     next.opcode() == Opcode::Append
@@ -54,8 +69,8 @@ pub trait RequestHandler: Send + Sync + 'static {
 
 /// A TCP server identified by a name (e.g., "ExtentNode", "StreamManager").
 ///
-/// The name is carried as a structured tracing span field so that all log output
-/// within this server is automatically annotated with the server's identity.
+/// The name is included in server lifecycle log messages so that log output
+/// clearly identifies this server's role.
 ///
 /// Use [`Server::builder`] to construct a `Server` via the fluent builder API.
 pub struct Server<H: RequestHandler> {
@@ -85,55 +100,48 @@ impl<H: RequestHandler> Server<H> {
     ///
     /// Returns when the shutdown signal is received (if configured), or runs
     /// forever if no shutdown receiver was provided.
-    ///
-    /// All log output is wrapped in a `server{name=...}` span.
     pub async fn run(mut self) {
-        let span = info_span!("server", name = %self.name);
-        async {
-            info!(
-                addr = %self.listener.local_addr().expect("listener has local addr"),
-                deferred = self.deferred,
-                "listening",
-            );
+        let local_addr = self.listener.local_addr().expect("listener has local addr");
+        info!(
+            "[server={}] listening on {} (deferred={})",
+            self.name, local_addr, self.deferred,
+        );
 
-            loop {
-                let accept_result = if let Some(ref mut shutdown) = self.shutdown_rx {
-                    tokio::select! {
-                        result = self.listener.accept() => Some(result),
-                        _ = shutdown.recv() => {
-                            info!("shutdown signal received");
-                            None
-                        }
+        loop {
+            let accept_result = if let Some(ref mut shutdown) = self.shutdown_rx {
+                tokio::select! {
+                    result = self.listener.accept() => Some(result),
+                    _ = shutdown.recv() => {
+                        info!("[server={}] shutdown signal received", self.name);
+                        None
                     }
-                } else {
-                    Some(self.listener.accept().await)
-                };
-
-                match accept_result {
-                    Some(Ok((stream, _addr))) => {
-                        // Disable Nagle's algorithm for low-latency RPC.
-                        let _ = stream.set_nodelay(true);
-                        let handler = Arc::clone(&self.handler);
-                        let deferred = self.deferred;
-                        tokio::spawn(async move {
-                            if deferred {
-                                serve_connection_with_deferred(stream, handler).await;
-                            } else {
-                                serve_connection(stream, handler).await;
-                            }
-                        });
-                    }
-                    Some(Err(e)) => {
-                        error!("accept error: {e}");
-                    }
-                    None => break, // shutdown
                 }
-            }
+            } else {
+                Some(self.listener.accept().await)
+            };
 
-            info!("stopped");
+            match accept_result {
+                Some(Ok((stream, _addr))) => {
+                    // Disable Nagle's algorithm for low-latency RPC.
+                    let _ = stream.set_nodelay(true);
+                    let handler = Arc::clone(&self.handler);
+                    let deferred = self.deferred;
+                    tokio::spawn(async move {
+                        if deferred {
+                            serve_connection_with_deferred(stream, handler).await;
+                        } else {
+                            serve_connection(stream, handler).await;
+                        }
+                    });
+                }
+                Some(Err(e)) => {
+                    error!("[server={}] accept error: {e}", self.name);
+                }
+                None => break, // shutdown
+            }
         }
-        .instrument(span)
-        .await
+
+        info!("[server={}] stopped", self.name);
     }
 }
 
@@ -195,34 +203,45 @@ async fn serve_connection<H: RequestHandler>(stream: TcpStream, handler: Arc<H>)
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".into());
 
-    let span = info_span!("connection", peer = %peer);
-    async {
-        info!("accepted");
+    info!("[peer={peer}] accepted");
 
-        let mut framed = Framed::new(stream, FrameCodec);
+    let mut framed = Framed::new(stream, FrameCodec);
+    let mut hot_seq: u64 = 0;
 
-        while let Some(result) = framed.next().await {
-            match result {
-                Ok(frame) => {
-                    let response = handler.handle_frame(frame, None).await;
-                    if let Some(response) = response
-                        && let Err(e) = framed.send(response).await
-                    {
-                        error!("failed to send response: {e}");
-                        return;
-                    }
-                }
-                Err(e) => {
-                    error!("frame decode error: {e}");
+    while let Some(result) = framed.next().await {
+        match result {
+            Ok(frame) => {
+                let opcode = frame.opcode();
+                let should_trace = if is_hot_data_plane_opcode(opcode) {
+                    hot_seq = hot_seq.wrapping_add(1);
+                    (hot_seq & HOT_PATH_SAMPLE_MASK) == 0
+                } else {
+                    true
+                };
+                let response = if should_trace {
+                    let span = Span::root("rpc.handle_frame", SpanContext::random())
+                        .with_property(|| ("rpc.opcode", format!("{opcode:?}")))
+                        .with_property(|| ("net.peer.addr", peer.clone()))
+                        .with_property(|| ("span.kind", "server"));
+                    handler.handle_frame(frame, None).in_span(span).await
+                } else {
+                    handler.handle_frame(frame, None).await
+                };
+                if let Some(response) = response
+                    && let Err(e) = framed.send(response).await
+                {
+                    error!("[peer={peer}] failed to send response: {e}");
                     return;
                 }
             }
+            Err(e) => {
+                error!("[peer={peer}] frame decode error: {e}");
+                return;
+            }
         }
-
-        info!("closed");
     }
-    .instrument(span)
-    .await
+
+    info!("[peer={peer}] closed");
 }
 
 /// Serve a connection with deferred response support.
@@ -246,117 +265,145 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".into());
 
-    let span = info_span!("connection", peer = %peer, mode = "deferred");
-    async {
-        info!("accepted");
+    info!("[peer={peer} mode=deferred] accepted");
 
-        let (read_half, write_half) = stream.into_split();
-        let (response_tx, mut response_rx) = mpsc::channel::<Frame>(1024);
+    let (read_half, write_half) = stream.into_split();
+    let (response_tx, mut response_rx) = mpsc::channel::<Frame>(1024);
 
-        // Write task: drain response channel, batch feed+flush to reduce syscalls.
-        let write_span = info_span!("writer");
-        let write_task = tokio::spawn(
-            async move {
-                let mut framed_write = tokio_util::codec::FramedWrite::new(write_half, FrameCodec);
-                while let Some(frame) = response_rx.recv().await {
-                    // Feed the first frame without flushing.
-                    if let Err(e) = framed_write.feed(frame).await {
-                        error!("failed to write response: {e}");
-                        return;
-                    }
-                    // Drain all immediately-available frames without blocking.
-                    while let Ok(frame) = response_rx.try_recv() {
-                        if let Err(e) = framed_write.feed(frame).await {
-                            error!("failed to write response: {e}");
-                            return;
-                        }
-                    }
-                    // Single flush for the entire batch.
-                    if let Err(e) = framed_write.flush().await {
-                        error!("failed to flush responses: {e}");
-                        return;
-                    }
-                }
-                info!("done");
+    // Write task: drain response channel, batch feed+flush to reduce syscalls.
+    let writer_peer = peer.clone();
+    let write_task = tokio::spawn(async move {
+        let mut framed_write = tokio_util::codec::FramedWrite::new(write_half, FrameCodec);
+        while let Some(frame) = response_rx.recv().await {
+            // Feed the first frame without flushing.
+            if let Err(e) = framed_write.feed(frame).await {
+                error!("[peer={writer_peer} writer] failed to write response: {e}");
+                return;
             }
-            .instrument(write_span),
-        );
-
-        // Read task: read client frames, batch consecutive same-extent Appends.
-        let mut framed_read = tokio_util::codec::FramedRead::new(read_half, FrameCodec);
-        let mut look_ahead: Option<Frame> = None;
-
-        'outer: loop {
-            // Get the next frame: from look_ahead or from the wire.
-            let frame = if let Some(f) = look_ahead.take() {
-                f
-            } else {
-                match framed_read.next().await {
-                    Some(Ok(f)) => f,
-                    Some(Err(e)) => {
-                        error!("frame decode error: {e}");
-                        break;
-                    }
-                    None => break, // connection closed
+            // Drain all immediately-available frames without blocking.
+            while let Ok(frame) = response_rx.try_recv() {
+                if let Err(e) = framed_write.feed(frame).await {
+                    error!("[peer={writer_peer} writer] failed to write response: {e}");
+                    return;
                 }
-            };
-
-            if frame.opcode() == Opcode::Append {
-                let batch_head = frame.clone();
-                let mut batch = vec![frame];
-
-                // Greedily extend: only same-stream, same-client-epoch appends
-                // may share one optimized authorization decision.
-                while let Some(result) = framed_read.next().now_or_never() {
-                    match result {
-                        Some(Ok(next)) => {
-                            if same_append_batch(&batch_head, &next) {
-                                batch.push(next);
-                            } else {
-                                // Save for next iteration — don't process inline.
-                                look_ahead = Some(next);
-                                break;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            error!("frame decode error: {e}");
-                            break 'outer;
-                        }
-                        None => break 'outer, // connection closed
-                    }
-                }
-
-                let responses = handler
-                    .handle_append_batch(&batch, Some(&response_tx))
-                    .await;
-                for response in responses {
-                    if response_tx.send(response).await.is_err() {
-                        error!("response channel closed");
-                        break 'outer;
-                    }
-                }
-            } else {
-                // Non-append: process individually.
-                if let Some(resp) = handler.handle_frame(frame, Some(&response_tx)).await
-                    && response_tx.send(resp).await.is_err()
-                {
-                    error!("response channel closed");
-                    break;
-                }
+            }
+            // Single flush for the entire batch.
+            if let Err(e) = framed_write.flush().await {
+                error!("[peer={writer_peer} writer] failed to flush responses: {e}");
+                return;
             }
         }
+        info!("[peer={writer_peer} writer] done");
+    });
 
-        // Drop the sender so the write task finishes.
-        drop(response_tx);
-        // Abort the write task in case PendingAck clones keep the channel alive
-        // after the client disconnects. Without this, the write task blocks forever
-        // on response_rx.recv() because the channel never fully closes.
-        write_task.abort();
-        let _ = write_task.await;
-        info!("closed");
+    // Read task: read client frames, batch consecutive same-extent Appends.
+    let mut framed_read = tokio_util::codec::FramedRead::new(read_half, FrameCodec);
+    let mut look_ahead: Option<Frame> = None;
+    let mut hot_seq: u64 = 0;
+
+    'outer: loop {
+        // Get the next frame: from look_ahead or from the wire.
+        let frame = if let Some(f) = look_ahead.take() {
+            f
+        } else {
+            match framed_read.next().await {
+                Some(Ok(f)) => f,
+                Some(Err(e)) => {
+                    error!("[peer={peer}] frame decode error: {e}");
+                    break;
+                }
+                None => break, // connection closed
+            }
+        };
+
+        if frame.opcode() == Opcode::Append {
+            let batch_head = frame.clone();
+            let mut batch = vec![frame];
+
+            // Greedily extend: only same-stream, same-client-epoch appends
+            // may share one optimized authorization decision.
+            while let Some(result) = framed_read.next().now_or_never() {
+                match result {
+                    Some(Ok(next)) => {
+                        if same_append_batch(&batch_head, &next) {
+                            batch.push(next);
+                        } else {
+                            // Save for next iteration — don't process inline.
+                            look_ahead = Some(next);
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        error!("[peer={peer}] frame decode error: {e}");
+                        break 'outer;
+                    }
+                    None => break 'outer, // connection closed
+                }
+            }
+
+            hot_seq = hot_seq.wrapping_add(1);
+            let responses = if (hot_seq & HOT_PATH_SAMPLE_MASK) == 0 {
+                let batch_len = batch.len();
+                let stream_id = batch_head.stream_id();
+                let span = Span::root("rpc.append_batch", SpanContext::random())
+                    .with_property(|| ("rpc.batch_size", batch_len.to_string()))
+                    .with_property(|| ("stream.id", stream_id.to_string()))
+                    .with_property(|| ("net.peer.addr", peer.clone()))
+                    .with_property(|| ("span.kind", "server"));
+                handler
+                    .handle_append_batch(&batch, Some(&response_tx))
+                    .in_span(span)
+                    .await
+            } else {
+                handler
+                    .handle_append_batch(&batch, Some(&response_tx))
+                    .await
+            };
+            for response in responses {
+                if response_tx.send(response).await.is_err() {
+                    error!("[peer={peer}] response channel closed");
+                    break 'outer;
+                }
+            }
+        } else {
+            // Non-append: process individually; trace control-plane RPCs unconditionally
+            // and sample hot data-plane frames (Forward / Watermark / Heartbeat).
+            let opcode = frame.opcode();
+            let should_trace = if is_hot_data_plane_opcode(opcode) {
+                hot_seq = hot_seq.wrapping_add(1);
+                (hot_seq & HOT_PATH_SAMPLE_MASK) == 0
+            } else {
+                true
+            };
+            let resp = if should_trace {
+                let span = Span::root("rpc.handle_frame", SpanContext::random())
+                    .with_property(|| ("rpc.opcode", format!("{opcode:?}")))
+                    .with_property(|| ("net.peer.addr", peer.clone()))
+                    .with_property(|| ("span.kind", "server"));
+                handler
+                    .handle_frame(frame, Some(&response_tx))
+                    .in_span(span)
+                    .await
+            } else {
+                handler.handle_frame(frame, Some(&response_tx)).await
+            };
+            if let Some(resp) = resp
+                && response_tx.send(resp).await.is_err()
+            {
+                error!("[peer={peer}] response channel closed");
+                break;
+            }
+        }
     }
-    .instrument(span)
-    .await
+
+    // Drop the sender so the write task finishes.
+    drop(response_tx);
+    // Abort the write task in case PendingAck clones keep the channel alive
+    // after the client disconnects. Without this, the write task blocks forever
+    // on response_rx.recv() because the channel never fully closes.
+    write_task.abort();
+    let _ = write_task.await;
+    info!("[peer={peer} mode=deferred] closed");
 }
 
 #[cfg(test)]

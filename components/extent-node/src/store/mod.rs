@@ -19,11 +19,11 @@ use std::time::Duration;
 use common::config::{DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS};
 use common::hasher::IdentityBuildHasher;
 use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
+use log::warn;
 use rpc::frame::{Frame, VariableHeader};
 use server::handler::RequestHandler;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
-use tracing::warn;
 
 use crate::ack_queue::DEFAULT_REPLICATION_TIMEOUT;
 use crate::downstream::DownstreamPool;
@@ -441,8 +441,8 @@ impl RequestHandler for ExtentNodeStore {
             | Opcode::SealStreamManager
             | Opcode::StreamManagerMembershipChange => {
                 warn!(
-                    opcode = ?frame.opcode(),
-                    "EN received unexpected opcode that should not be sent to ExtentNode"
+                    "EN received unexpected opcode {:?} that should not be sent to ExtentNode",
+                    frame.opcode()
                 );
                 None
             }

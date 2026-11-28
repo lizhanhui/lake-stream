@@ -44,9 +44,8 @@ use common::types::{Epoch, ExtentPolicy, StorageClass, StreamId};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hdrhistogram::Histogram;
+use log::{info, warn};
 use tokio::time::sleep;
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 // -- Benchmark Parameters -----------------------------------------------------
 
@@ -166,9 +165,7 @@ fn needs_reconnect(err: &StorageError) -> bool {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    lake_stream::telemetry::init_telemetry("pipeline-append-cluster-bench", "info", "");
 
     let stream_manager_addr =
         std::env::var("STREAM_MANAGER_ADDR").unwrap_or_else(|_| "tx.dev:9800".to_string());

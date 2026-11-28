@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::config::{ExtentNodeConfig, resolve_advertise_ip};
+use log::info;
 use rpc::frame::Frame;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::interval;
-use tracing::info;
 
 use crate::downstream::DownstreamPool;
 use crate::s3::S3Client;
@@ -262,7 +262,7 @@ pub fn build_runtime(config: &ExtentNodeConfig) -> tokio::runtime::Runtime {
 
     if config.worker_cores.is_empty() {
         // No pinning — use default tokio behavior.
-        tracing::info!("tokio runtime: default worker threads (no core pinning)");
+        log::info!("tokio runtime: default worker threads (no core pinning)");
     } else {
         let cores = config.worker_cores.clone();
         let num_workers = cores.len();
@@ -274,14 +274,14 @@ pub fn build_runtime(config: &ExtentNodeConfig) -> tokio::runtime::Runtime {
             if idx < cores.len() {
                 let core_id = core_affinity::CoreId { id: cores[idx] };
                 if core_affinity::set_for_current(core_id) {
-                    tracing::info!("tokio worker thread pinned to core {}", cores[idx]);
+                    log::info!("tokio worker thread pinned to core {}", cores[idx]);
                 } else {
-                    tracing::warn!("failed to pin tokio worker thread to core {}", cores[idx]);
+                    log::warn!("failed to pin tokio worker thread to core {}", cores[idx]);
                 }
             }
         });
 
-        tracing::info!(
+        log::info!(
             "tokio runtime: {} worker threads pinned to cores {:?}",
             num_workers,
             config.worker_cores

@@ -356,7 +356,7 @@ pub fn encode_extent_range(
     // Use min(requested, local) — encode what we have, up to what's requested.
     let record_count = std::cmp::min(requested_count, local_count);
     if record_count < requested_count {
-        tracing::warn!(
+        log::warn!(
             "encode_extent_range: local count ({local_count}) < requested ({requested_count}) \
              for stream {stream_id} at [{start_offset}, {end_offset}), \
              encoding {record_count} records under partial key",

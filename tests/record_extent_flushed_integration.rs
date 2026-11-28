@@ -99,11 +99,7 @@ async fn setup_stream_with_active_extent(
 #[tokio::test]
 #[serial]
 async fn record_extent_flushed_ordering_variants() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .try_init();
+    lake_stream::telemetry::init_logging("warn");
 
     let store = fresh_store().await;
 

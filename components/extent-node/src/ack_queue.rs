@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use common::config::{DEFAULT_REPLICATION_TIMEOUT_MS, MAX_REPLICATION_FACTOR};
 use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId};
 use crossbeam_channel::Receiver;
+use log::warn;
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::mpsc::Sender;
-use tracing::warn;
 
 /// Default replication timeout used when no config is provided (e.g., in tests).
 pub(crate) const DEFAULT_REPLICATION_TIMEOUT: Duration =
@@ -319,11 +319,8 @@ impl AckQueueInner {
             if now.duration_since(front.created_at) > self.replication_timeout {
                 let ack = self.pending.pop_front().unwrap();
                 warn!(
-                    request_id = ack.request_id,
-                    stream_id = %ack.stream_id,
-                    extent_id = %ack.extent_id,
-                    offset = ack.assigned_offset,
-                    "PendingAck expired after replication timeout",
+                    "PendingAck expired after replication timeout: request_id={}, stream_id={}, extent_id={}, offset={}",
+                    ack.request_id, ack.stream_id, ack.extent_id, ack.assigned_offset,
                 );
                 let frame = Frame::append_ack_error(
                     ack.request_id,

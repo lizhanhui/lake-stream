@@ -5,6 +5,7 @@ use rpc::frame::{Frame, VariableHeader};
 use super::ExtentNodeStore;
 
 impl ExtentNodeStore {
+    #[fastrace::trace(name = "en.read")]
     pub(crate) async fn handle_read(&self, frame: Frame) -> Frame {
         let stream_id = frame.stream_id();
         let extent_id = frame.extent_id();

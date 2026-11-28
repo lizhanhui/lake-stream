@@ -148,6 +148,11 @@ pub struct ExtentNodeConfig {
 
     /// Threshold (seconds) before an under-utilized extent is shrunk. Defaults to 300s.
     pub idle_shrink_threshold_secs: u64,
+
+    /// Optional OpenTelemetry OTLP/HTTP traces endpoint (e.g. GreptimeDB at
+    /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
+    /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+    pub otlp_endpoint: String,
 }
 
 impl Default for ExtentNodeConfig {
@@ -174,6 +179,7 @@ impl Default for ExtentNodeConfig {
             max_memory_bytes: 0,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
+            otlp_endpoint: String::new(),
         }
     }
 }
@@ -232,6 +238,10 @@ pub struct StreamManagerConfig {
     /// delegates S3 upload to a secondary (disaster recovery). Default: 300 000 ms (5 min).
     #[serde(default = "default_flush_staleness_threshold_ms")]
     pub flush_staleness_threshold_ms: u32,
+    /// Optional OpenTelemetry OTLP/HTTP traces endpoint (e.g. GreptimeDB at
+    /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
+    /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+    pub otlp_endpoint: String,
 }
 
 impl Default for StreamManagerConfig {
@@ -250,6 +260,7 @@ impl Default for StreamManagerConfig {
             request_timeout_ms: DEFAULT_SM_REQUEST_TIMEOUT_MS,
             leadership_lease_duration_secs: 10,
             flush_staleness_threshold_ms: default_flush_staleness_threshold_ms(),
+            otlp_endpoint: String::new(),
         }
     }
 }

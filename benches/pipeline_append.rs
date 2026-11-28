@@ -40,11 +40,10 @@ use extent_node::ExtentNode;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hdrhistogram::Histogram;
+use log::{info, warn};
 use sqlx::mysql::MySqlPoolOptions;
 use stream_manager::StreamManager;
 use tokio::time::{interval, sleep};
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
@@ -153,9 +152,7 @@ fn needs_reconnect(err: &StorageError) -> bool {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    lake_stream::telemetry::init_telemetry("pipeline-append-bench", "info", "");
 
     // -- 1. Clean database ----------------------------------------------------
     let stream_manager_config = StreamManagerConfig {

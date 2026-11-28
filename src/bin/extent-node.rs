@@ -9,12 +9,6 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let config = match parse_config_path() {
         Some(path) => load_config_from_file::<ExtentNodeConfig>(&path).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -23,7 +17,9 @@ fn main() {
         None => ExtentNodeConfig::default(),
     };
 
-    tracing::info!("ExtentNode starting with config: {:?}", config);
+    lake_stream::telemetry::init_telemetry("extent-node", "info", &config.otlp_endpoint);
+
+    log::info!("ExtentNode starting with config: {:?}", config);
 
     // Build runtime with core-pinned worker threads (if configured).
     let rt = extent_node::build_runtime(&config);
@@ -37,6 +33,8 @@ fn main() {
 
         node.stop().await;
     });
+
+    lake_stream::telemetry::shutdown_telemetry();
 }
 
 async fn shutdown_signal() {
@@ -58,8 +56,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => { tracing::info!("received SIGINT, initiating graceful shutdown"); }
-        _ = terminate => { tracing::info!("received SIGTERM, initiating graceful shutdown"); }
+        _ = ctrl_c => { log::info!("received SIGINT, initiating graceful shutdown"); }
+        _ = terminate => { log::info!("received SIGTERM, initiating graceful shutdown"); }
     }
 }
 

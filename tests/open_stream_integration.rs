@@ -14,13 +14,9 @@ use common::config::{
 use common::types::{Epoch, ExtentPolicy, ExtentState, NodeMetrics, StorageClass};
 use serial_test::serial;
 
-/// Initialize tracing for tests.
+/// Initialize logging for tests.
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .try_init();
+    lake_stream::telemetry::init_logging("warn");
 }
 
 /// Start a StreamManager server on a random port with RF=1.

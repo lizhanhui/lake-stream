@@ -6,8 +6,8 @@ use common::config::{
 };
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StreamId};
+use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use tracing::{info, warn};
 
 use super::{ExtentNodeStore, ReplicaInfo};
 use crate::extent::AppendResult;

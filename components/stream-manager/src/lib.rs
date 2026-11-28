@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use crate::metadata::MetadataStore;
 use common::config::StreamManagerConfig;
+use log::info;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tracing::info;
 
 use crate::heartbeat_checker::run_heartbeat_checker;
 use crate::store::StreamManagerStore;

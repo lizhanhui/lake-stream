@@ -4,9 +4,9 @@ use common::config::{
     DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::types::{ErrorCode, ExtentId, ExtentPolicy};
+use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{ROLE_PRIMARY, parse_register_extent_payload};
-use tracing::{info, warn};
 
 use super::{ExtentNodeStore, ReplicaInfo};
 

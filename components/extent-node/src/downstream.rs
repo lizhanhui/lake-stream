@@ -27,10 +27,10 @@ use std::time::Duration;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio_util::codec::FramedRead;
 
+use log::{error, info, warn};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::FramedWrite;
-use tracing::{error, info, warn};
 
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};

@@ -14,6 +14,7 @@ use common::types::{
     StorageClass, StreamId,
 };
 use futures_util::{SinkExt, StreamExt};
+use log::warn;
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{
@@ -23,7 +24,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, FramedWrite};
-use tracing::warn;
 
 /// Result of a successful append: the logical offset assigned to this record,
 /// plus the extent and epoch the record landed on (for diagnostics).

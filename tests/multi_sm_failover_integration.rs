@@ -15,17 +15,13 @@ use client::StreamClient;
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
+use log::info;
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
-use tracing::info;
 
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .try_init();
+    lake_stream::telemetry::init_logging("info");
 }
 
 /// Drop all tables and re-migrate for a clean slate.

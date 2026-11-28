@@ -5,10 +5,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId};
+use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
-use tracing::{debug, info, warn};
 
 use super::{AppendJob, ExtentNodeStore, ExtentUpdate};
 use crate::ack_queue::PendingAck;
@@ -811,6 +811,7 @@ impl ExtentNodeStore {
     ///
     /// Pin guards are scoped in blocks so they're dropped before `.await` points
     /// (papaya pin guards are non-Send).
+    #[fastrace::trace(name = "en.append_batch")]
     pub(crate) async fn handle_append_batch_inner(
         &self,
         frames: &[Frame],

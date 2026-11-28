@@ -8,9 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::types::{ExtentId, StreamId};
+use fastrace::Span;
+use fastrace::collector::SpanContext;
+use fastrace::future::FutureExt;
+use fastrace::local::LocalSpan;
+use log::{info, warn};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
-use tracing::{info, warn};
 
 use crate::s3::S3Client;
 use crate::s3_codec::{encode_extent_range, s3_key};
@@ -45,7 +49,11 @@ pub async fn run(
     info!("S3 flusher started");
 
     while let Some(req) = flush_rx.recv().await {
-        flush(&s3_client, &store, &req).await;
+        let span = Span::root("s3.flush_extent", SpanContext::random())
+            .with_property(|| ("stream.id", req.stream_id.to_string()))
+            .with_property(|| ("extent.id", req.extent_id.to_string()))
+            .with_property(|| ("span.kind", "internal"));
+        flush(&s3_client, &store, &req).in_span(span).await;
     }
 
     info!("S3 flusher stopped (channel closed)");
@@ -59,6 +67,7 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
     // actual range — a partial upload under a non-canonical key that won't
     // overwrite the canonical object from a replica with full data.
     let (encoded, actual_end_offset) = {
+        let _encode_span = LocalSpan::enter_with_local_parent("s3.encode_extent");
         let guard = store.streams.pin();
         let stream = match guard.get(&req.stream_id) {
             Some(s) => s,
@@ -117,7 +126,17 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
             break;
         }
 
-        match s3_client.upload(&key, encoded.clone()).await {
+        let upload_span = Span::enter_with_local_parent("s3.upload")
+            .with_property(|| ("s3.bucket", s3_client.bucket().to_string()))
+            .with_property(|| ("s3.key", key.clone()))
+            .with_property(|| ("s3.bytes", data_len.to_string()))
+            .with_property(|| ("s3.attempt", attempt.to_string()))
+            .with_property(|| ("span.kind", "client"));
+        match s3_client
+            .upload(&key, encoded.clone())
+            .in_span(upload_span)
+            .await
+        {
             Ok(()) => {
                 if attempt > 1 {
                     info!(

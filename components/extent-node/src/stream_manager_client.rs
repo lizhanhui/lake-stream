@@ -23,6 +23,7 @@ use std::time::Duration;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{NodeMetrics, Offset, Opcode};
 use futures_util::{SinkExt, StreamExt};
+use log::{error, info, warn};
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{build_connect_payload, build_disconnect_payload, build_heartbeat_payload};
@@ -30,7 +31,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
-use tracing::{error, info, warn};
 
 use crate::ExtentNode;
 use crate::store::{ExtentNodeStore, ExtentUpdate};

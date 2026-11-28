@@ -27,17 +27,13 @@ use common::types::{Epoch, ExtentPolicy, ExtentState, StorageClass, StreamId};
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
 use extent_node::s3_codec::{S3ExtentHeader, s3_key};
+use log::info;
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tokio::time::sleep;
-use tracing::info;
 
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .try_init();
+    lake_stream::telemetry::init_logging("info");
 }
 
 async fn clean_database(mysql_url: &str) {

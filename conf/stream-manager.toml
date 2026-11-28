@@ -22,3 +22,7 @@ heartbeat_check_interval_ms = 3000
 
 # RPC request-response timeout for ExtentNode calls (ms). Default: 2000
 # rpc_request_timeout_ms = 2000
+
+# Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
+# Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
+# otlp_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/traces"

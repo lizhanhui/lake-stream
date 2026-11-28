@@ -3,12 +3,6 @@ use stream_manager::StreamManager;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let config = match parse_config_path() {
         Some(path) => load_config_from_file::<StreamManagerConfig>(&path).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -17,7 +11,9 @@ async fn main() {
         None => StreamManagerConfig::default(),
     };
 
-    tracing::info!("StreamManager starting with config: {:?}", config);
+    lake_stream::telemetry::init_telemetry("stream-manager", "info", &config.otlp_endpoint);
+
+    log::info!("StreamManager starting with config: {:?}", config);
 
     let mgr = StreamManager::start(config).await;
 
@@ -26,6 +22,7 @@ async fn main() {
     shutdown_signal().await;
 
     mgr.stop().await;
+    lake_stream::telemetry::shutdown_telemetry();
 }
 
 async fn shutdown_signal() {
@@ -47,8 +44,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => { tracing::info!("received SIGINT, initiating graceful shutdown"); }
-        _ = terminate => { tracing::info!("received SIGTERM, initiating graceful shutdown"); }
+        _ = ctrl_c => { log::info!("received SIGINT, initiating graceful shutdown"); }
+        _ = terminate => { log::info!("received SIGTERM, initiating graceful shutdown"); }
     }
 }
 

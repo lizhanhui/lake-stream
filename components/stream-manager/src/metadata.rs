@@ -5,10 +5,10 @@ use common::types::{
     Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, NodeState, ReplicaDetail,
     StorageClass, StreamId,
 };
+use log::info;
 use snafu::ResultExt;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{Acquire, MySqlPool, Row};
-use tracing::info;
 
 mod embedded {
     use refinery::embed_migrations;
@@ -2012,7 +2012,7 @@ impl MetadataStore {
         let extent_epoch = Epoch(row.get::<i32, _>("epoch") as u32);
         let state_raw = row.get::<i8, _>("state") as u8;
         let extent_state = ExtentState::from_u8(state_raw).unwrap_or_else(|| {
-            tracing::error!(
+            log::error!(
                 "record_extent_flushed: unknown extent state {} for stream {} extent {}, treating as Active",
                 state_raw, stream_id, extent_id,
             );
@@ -2024,7 +2024,7 @@ impl MetadataStore {
         // different creation epoch, skip — this is a stale notification from a
         // pre-failover replica set.
         if epoch != extent_epoch {
-            tracing::warn!(
+            log::warn!(
                 "record_extent_flushed: extent-epoch mismatch for stream {} extent {}: \
                  reported epoch={}, DB epoch={}, current state={:?} — skipping",
                 stream_id,
@@ -2061,7 +2061,7 @@ impl MetadataStore {
                 .context(DatabaseSnafu {
                     message: "backfill flushed extent metadata",
                 })?;
-                tracing::debug!(
+                log::debug!(
                     "record_extent_flushed: stream {} extent {} already Flushed \
                      (epoch={}), idempotent",
                     stream_id,
@@ -2088,7 +2088,7 @@ impl MetadataStore {
                 .context(DatabaseSnafu {
                     message: "update extent flushed (from Sealed)",
                 })?;
-                tracing::info!(
+                log::info!(
                     "record_extent_flushed: stream {} extent {} Sealed→Flushed \
                      (epoch={}, s3_key={})",
                     stream_id,
@@ -2123,7 +2123,7 @@ impl MetadataStore {
                 .context(DatabaseSnafu {
                     message: "update extent flushed (from Active)",
                 })?;
-                tracing::info!(
+                log::info!(
                     "record_extent_flushed: stream {} extent {} Active→Flushed \
                      (epoch={}, end_offset={}, s3_key={}) — out-of-order flush notification",
                     stream_id,
@@ -2136,7 +2136,7 @@ impl MetadataStore {
             ExtentState::Unspecified => {
                 // Should be impossible — the INSERT IGNORE above can only land a
                 // Flushed row, and SM never persists Unspecified. Treat as skip.
-                tracing::warn!(
+                log::warn!(
                     "record_extent_flushed: stream {} extent {} in Unspecified state, \
                      cannot transition to Flushed (epoch={})",
                     stream_id,

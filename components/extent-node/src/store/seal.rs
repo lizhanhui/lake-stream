@@ -2,8 +2,8 @@ use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::{ErrorCode, ExtentId, StorageClass};
+use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use tracing::{info, warn};
 
 use super::ExtentNodeStore;
 use crate::s3_flusher::FlushRequest;

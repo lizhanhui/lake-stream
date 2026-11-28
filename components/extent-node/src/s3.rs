@@ -4,8 +4,8 @@ use aws_sdk_s3::{self as s3, primitives::ByteStreamError};
 use bytes::Bytes;
 use common::config::ExtentNodeConfig;
 use futures_util::stream::{self, StreamExt};
+use log::{info, warn};
 use snafu::IntoError;
-use tracing::{info, warn};
 
 use crate::s3_codec::Compression;
 
@@ -51,7 +51,7 @@ impl S3Client {
         let client = s3::Client::from_conf(builder.build());
 
         let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
-            tracing::warn!("invalid s3_compression config: {e}, defaulting to None");
+            log::warn!("invalid s3_compression config: {e}, defaulting to None");
             Compression::None
         });
 

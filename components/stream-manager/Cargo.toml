@@ -6,7 +6,8 @@ edition = "2024"
 [dependencies]
 tokio = { workspace = true }
 bytes = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
+fastrace = { workspace = true }
 snafu = { workspace = true }
 sqlx = { workspace = true }
 refinery = { workspace = true }

@@ -14,13 +14,13 @@ use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
 };
 use futures_util::future;
+use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{
     build_register_extent_payload, encode_extent_info_vec, parse_connect_payload,
     parse_heartbeat_payload, parse_string_payload,
 };
 use server::handler::RequestHandler;
-use tracing::{error, info, warn};
 
 /// Seal an ExtentNode's extent and return the sealed extent info.
 ///
@@ -458,7 +458,10 @@ impl RequestHandler for StreamManagerStore {
                     | Opcode::UpdateExtent
                     | Opcode::SealExtentNode
                     | Opcode::StreamManagerMembershipChange => {
-                        warn!(opcode = ?frame.opcode(), "SM received unexpected response/fire-and-forget opcode");
+                        warn!(
+                            "SM received unexpected response/fire-and-forget opcode {:?}",
+                            frame.opcode()
+                        );
                         return None;
                     }
                     _ => Frame::error_from_request(
@@ -593,6 +596,7 @@ impl StreamManagerStore {
     /// If max_extent_capacity=0, the default of 256 MiB is used.
     ///
     /// Response variable header carries primary_addr.
+    #[fastrace::trace(name = "sm.create_stream")]
     async fn handle_create_stream(&self, frame: Frame) -> Frame {
         let (stream_name, replication_factor, storage_class, policy) = match &frame.variable_header
         {
@@ -761,6 +765,7 @@ impl StreamManagerStore {
     ///
     /// Receives SealStreamManagerRequest(stream_id, epoch) from the client.
     /// SM forwards seal to the Primary of that epoch and allocates a new extent.
+    #[fastrace::trace(name = "sm.seal_stream_manager")]
     async fn handle_seal_stream_manager(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, epoch) = match &frame.variable_header {
             VariableHeader::SealStreamManagerRequest {
@@ -1100,6 +1105,7 @@ impl StreamManagerStore {
     /// header to a StreamId first. Otherwise uses stream_id from the header directly.
     ///
     /// Response: DescribeStreamResp with encoded Vec<ExtentInfo>
+    #[fastrace::trace(name = "sm.describe_stream")]
     async fn handle_describe_stream(&self, frame: Frame) -> Frame {
         let count = frame.count();
 
@@ -1513,18 +1519,18 @@ impl StreamManagerStore {
                                 );
                                 match c.send_frame(frame).await {
                                     Ok(resp) => {
-                                        tracing::debug!(
+                                        log::debug!(
                                             "seal phase 2 commit to {addr} succeeded: {:?}",
                                             resp.opcode()
                                         );
                                     }
                                     Err(e) => {
-                                        tracing::warn!("seal phase 2 commit to {addr} failed: {e}");
+                                        log::warn!("seal phase 2 commit to {addr} failed: {e}");
                                     }
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!("seal phase 2 commit connect to {addr} failed: {e}");
+                                log::warn!("seal phase 2 commit connect to {addr} failed: {e}");
                             }
                         }
                     });
@@ -1741,7 +1747,7 @@ impl StreamManagerStore {
                             None,
                         );
                         if let Err(e) = c.send_frame_no_response(frame).await {
-                            tracing::warn!(
+                            log::warn!(
                                 "broadcast_forward_flushed: failed to send to {}: {e}",
                                 addr
                             );
@@ -1750,7 +1756,7 @@ impl StreamManagerStore {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                     Err(e) => {
-                        tracing::warn!(
+                        log::warn!(
                             "broadcast_forward_flushed: failed to connect to {}: {e}",
                             addr
                         );
@@ -1767,14 +1773,14 @@ impl StreamManagerStore {
         let stale = match self.store.get_stale_sealed_extents(threshold_secs).await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("flush_stale_extents: query failed: {e}");
+                log::warn!("flush_stale_extents: query failed: {e}");
                 return;
             }
         };
         if stale.is_empty() {
             return;
         }
-        tracing::info!(
+        log::info!(
             "flush_stale_extents: found {} stale sealed extent(s)",
             stale.len()
         );
@@ -1787,7 +1793,7 @@ impl StreamManagerStore {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::warn!(
+                    log::warn!(
                         "flush_stale_extents: failed to get replicas for stream={} epoch={}: {e}",
                         extent.stream_id,
                         extent.epoch
@@ -1852,31 +1858,29 @@ impl StreamManagerStore {
                         );
                         match c.send_frame(frame).await {
                             Ok(resp) => {
-                                tracing::info!(
+                                log::info!(
                                     "{tag}: FlushExtent to {addr} for stream={sid} extent={eid} responded: {:?}",
                                     resp.opcode(),
                                 );
                             }
                             Err(e) => {
-                                tracing::warn!("{tag}: FlushExtent send to {addr} failed: {e}",);
+                                log::warn!("{tag}: FlushExtent send to {addr} failed: {e}",);
                             }
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("{tag}: FlushExtent connect to {addr} failed: {e}",);
+                        log::warn!("{tag}: FlushExtent connect to {addr} failed: {e}",);
                     }
                 }
             });
             sent_count += 1;
         }
         if sent_count > 0 {
-            tracing::info!(
+            log::info!(
                 "{caller}: dispatched FlushExtent to {sent_count} replica(s) for stream={stream_id} extent={extent_id}",
             );
         } else {
-            tracing::warn!(
-                "{caller}: no replicas available for stream={stream_id} extent={extent_id}",
-            );
+            log::warn!("{caller}: no replicas available for stream={stream_id} extent={extent_id}",);
         }
     }
 
