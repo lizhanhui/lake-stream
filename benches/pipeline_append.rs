@@ -50,16 +50,36 @@ use tikv_jemallocator::Jemalloc;
 
 // -- Benchmark Parameters -----------------------------------------------------
 
-const BENCH_DURATION: Duration = Duration::from_secs(120);
+const DEFAULT_BENCH_DURATION_SECS: u64 = 120;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const NUM_SENDERS: usize = 4;
-const PAYLOAD_SIZE: usize = 1024; // 1 KiB
+const DEFAULT_PAYLOAD_SIZE: usize = 1024; // 1 KiB
 const REPLICATION_FACTOR: u8 = 2;
 const MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024; // 8 MiB
 const MAX_EXTENT_CAPACITY: u32 = 256 * 1024 * 1024; // 256 MiB
 const PIPELINE_DEPTH: usize = 16; // max in-flight appends per sender
 const CACHE_EXTENTS: u16 = 4;
 const EXTENT_GROWTH_FACTOR: u8 = 8; // 8x growth: 8→64→256 MiB (2 transitions vs 5 with 2x)
+
+fn bench_duration() -> Duration {
+    let secs = std::env::var("BENCH_DURATION_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_BENCH_DURATION_SECS);
+    Duration::from_secs(secs)
+}
+
+fn payload_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("BENCH_PAYLOAD_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PAYLOAD_SIZE)
+    })
+}
 
 // -- Shared counters ----------------------------------------------------------
 
@@ -85,7 +105,8 @@ impl SharedCounters {
 
     fn record_success(&self, latency: Duration) {
         self.appends.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(PAYLOAD_SIZE as u64, Ordering::Relaxed);
+        self.bytes
+            .fetch_add(payload_size() as u64, Ordering::Relaxed);
         let us = latency.as_micros() as u64;
         let _ = self.histogram.lock().unwrap().record(us);
     }
@@ -223,6 +244,7 @@ async fn main() {
 
     // -- 6. Shared counters ---------------------------------------------------
     let counters = Arc::new(SharedCounters::new());
+    let duration = bench_duration();
 
     // -- 7. Spawn sender tasks ------------------------------------------------
     let start = Instant::now();
@@ -239,7 +261,7 @@ async fn main() {
                 initial_epoch,
                 primary_addr,
                 stream_manager_addr,
-                BENCH_DURATION,
+                duration,
                 counters,
             )
             .await;
@@ -256,7 +278,7 @@ async fn main() {
     let mut interval = interval(REPORT_INTERVAL);
     interval.tick().await; // first tick fires immediately — skip it
 
-    let total_intervals = (BENCH_DURATION.as_secs() / REPORT_INTERVAL.as_secs()) + 1;
+    let total_intervals = (duration.as_secs() / REPORT_INTERVAL.as_secs()) + 1;
     for _ in 0..total_intervals {
         interval.tick().await;
         let elapsed = start.elapsed();
@@ -313,7 +335,8 @@ fn print_header() {
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
     );
     eprintln!(
-        "  Pipeline Append Benchmark  |  senders={NUM_SENDERS}  payload={PAYLOAD_SIZE}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}  cache_extents={CACHE_EXTENTS}  growth={EXTENT_GROWTH_FACTOR}x"
+        "  Pipeline Append Benchmark  |  senders={NUM_SENDERS}  payload={}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}  cache_extents={CACHE_EXTENTS}  growth={EXTENT_GROWTH_FACTOR}x",
+        payload_size()
     );
     eprintln!(
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
@@ -414,7 +437,7 @@ async fn sender_task(
     duration: Duration,
     counters: Arc<SharedCounters>,
 ) {
-    let payload = Bytes::from(vec![0xABu8; PAYLOAD_SIZE]);
+    let payload = Bytes::from(vec![0xABu8; payload_size()]);
     let deadline = Instant::now() + duration;
 
     let mut primary_addr = initial_primary_addr;

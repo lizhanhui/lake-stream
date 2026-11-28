@@ -51,11 +51,22 @@ use tokio::time::sleep;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const NUM_SENDERS: usize = 4;
-const PAYLOAD_SIZE: usize = 1024; // 1 KiB
+const DEFAULT_PAYLOAD_SIZE: usize = 1024; // 1 KiB
 const REPLICATION_FACTOR: u8 = 2;
 const MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024; // 8 MiB
 const MAX_EXTENT_CAPACITY: u32 = 256 * 1024 * 1024; // 256 MiB
 const PIPELINE_DEPTH: usize = 16; // max in-flight appends per sender
+
+fn payload_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("BENCH_PAYLOAD_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PAYLOAD_SIZE)
+    })
+}
 
 /// Returns the benchmark duration from `BENCH_DURATION_SECS` env var.
 /// Default is 120s. Set to `0` for indefinite running.
@@ -95,7 +106,8 @@ impl SharedCounters {
 
     fn record_success(&self, latency: Duration) {
         self.appends.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(PAYLOAD_SIZE as u64, Ordering::Relaxed);
+        self.bytes
+            .fetch_add(payload_size() as u64, Ordering::Relaxed);
         let us = latency.as_micros() as u64;
         let _ = self.histogram.lock().unwrap().record(us);
     }
@@ -322,7 +334,8 @@ fn print_header() {
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
     );
     eprintln!(
-        "  Pipeline Append Benchmark (Cluster)  |  senders={NUM_SENDERS}  payload={PAYLOAD_SIZE}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}"
+        "  Pipeline Append Benchmark (Cluster)  |  senders={NUM_SENDERS}  payload={}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}",
+        payload_size()
     );
     eprintln!(
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
@@ -423,7 +436,7 @@ async fn sender_task(
     duration: Option<Duration>,
     counters: Arc<SharedCounters>,
 ) {
-    let payload = Bytes::from(vec![0xABu8; PAYLOAD_SIZE]);
+    let payload = Bytes::from(vec![0xABu8; payload_size()]);
     let deadline = duration.map(|d| Instant::now() + d);
 
     let mut primary_addr = initial_primary_addr;

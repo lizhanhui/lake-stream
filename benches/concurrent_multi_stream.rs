@@ -50,7 +50,7 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 // -- Benchmark Parameters -----------------------------------------------------
 
-const PAYLOAD_SIZE: usize = 1024; // 1 KiB
+const DEFAULT_PAYLOAD_SIZE: usize = 1024; // 1 KiB
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const REPLICATION_FACTOR: u8 = 2;
 const MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024; // 8 MiB
@@ -58,6 +58,17 @@ const MAX_EXTENT_CAPACITY: u32 = 64 * 1024 * 1024; // 64 MiB
 const CACHE_EXTENTS: u16 = 3;
 const EXTENT_GROWTH_FACTOR: u8 = 8;
 const PIPELINE_DEPTH: usize = 2;
+
+fn payload_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("BENCH_PAYLOAD_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PAYLOAD_SIZE)
+    })
+}
 
 fn num_streams() -> usize {
     std::env::var("BENCH_STREAMS")
@@ -105,7 +116,8 @@ impl SharedCounters {
 
     fn record_success(&self, latency: Duration) {
         self.appends.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(PAYLOAD_SIZE as u64, Ordering::Relaxed);
+        self.bytes
+            .fetch_add(payload_size() as u64, Ordering::Relaxed);
         let us = latency.as_micros() as u64;
         let _ = self.histogram.lock().unwrap().record(us);
     }
@@ -355,7 +367,8 @@ fn print_header(num_streams: usize, writers_per_stream: usize, total_writers: us
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
     );
     eprintln!(
-        "  Concurrent Multi-Stream Benchmark  |  streams={num_streams}  writers/stream={writers_per_stream}  total={total_writers}  payload={PAYLOAD_SIZE}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}"
+        "  Concurrent Multi-Stream Benchmark  |  streams={num_streams}  writers/stream={writers_per_stream}  total={total_writers}  payload={}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}",
+        payload_size()
     );
     eprintln!(
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
@@ -456,7 +469,7 @@ async fn writer_task(
     duration: Duration,
     counters: Arc<SharedCounters>,
 ) {
-    let payload = Bytes::from(vec![0xABu8; PAYLOAD_SIZE]);
+    let payload = Bytes::from(vec![0xABu8; payload_size()]);
     let deadline = Instant::now() + duration;
 
     let mut primary_addr = initial_primary_addr;
