@@ -203,6 +203,26 @@ impl Frame {
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }
+            fb::Message::AppendBatch => {
+                let m = meta.message_as_append_batch().ok_or_else(missing)?;
+                VariableHeader::AppendBatch {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    epoch: Epoch(m.epoch()),
+                    record_count: m.record_count(),
+                }
+            }
+            fb::Message::AppendBatchAck => {
+                let m = meta.message_as_append_batch_ack().ok_or_else(missing)?;
+                VariableHeader::AppendBatchAck {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    epoch: Epoch(m.epoch()),
+                    extent_id: ExtentId(m.extent_id()),
+                    base_offset: Offset(m.base_offset()),
+                    record_count: m.record_count(),
+                }
+            }
             fb::Message::Read => {
                 let m = meta.message_as_read().ok_or_else(missing)?;
                 let s3_key = m.s3_key().filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -554,6 +574,17 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     offset: Offset(m.offset()),
                     byte_pos: m.byte_pos(),
+                }
+            }
+            fb::Message::ForwardBatch => {
+                let m = meta.message_as_forward_batch().ok_or_else(missing)?;
+                VariableHeader::ForwardBatch {
+                    stream_id: StreamId(m.stream_id()),
+                    extent_id: ExtentId(m.extent_id()),
+                    epoch: Epoch(m.epoch()),
+                    start_offset: Offset(m.start_offset()),
+                    start_byte_pos: m.start_byte_pos(),
+                    record_count: m.record_count(),
                 }
             }
             fb::Message::ForwardInitExtent => {

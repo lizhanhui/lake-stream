@@ -260,6 +260,76 @@ fn read_with_s3_key_round_trip() {
 }
 
 #[test]
+fn append_batch_and_forward_batch_round_trip() {
+    let batch_req = Frame::new(
+        VariableHeader::AppendBatch {
+            request_id: 77,
+            stream_id: StreamId(5),
+            epoch: Epoch(2),
+            record_count: 3,
+        },
+        Some(Bytes::from_static(
+            b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
+        )),
+    );
+    let mut buf = BytesMut::new();
+    batch_req.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::Append);
+    assert_eq!(decoded.request_id(), 77);
+    assert_eq!(decoded.stream_id(), StreamId(5));
+    assert_eq!(decoded.epoch(), Epoch(2));
+    assert_eq!(decoded.count(), 3);
+    assert_eq!(
+        decoded.payload.as_deref(),
+        Some(&b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c"[..])
+    );
+
+    let batch_ack = Frame::new(
+        VariableHeader::AppendBatchAck {
+            request_id: 77,
+            stream_id: StreamId(5),
+            epoch: Epoch(2),
+            extent_id: ExtentId(9),
+            base_offset: Offset(100),
+            record_count: 3,
+        },
+        None,
+    );
+    buf.clear();
+    batch_ack.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::Append);
+    assert_eq!(decoded.request_id(), 77);
+    assert_eq!(decoded.extent_id(), ExtentId(9));
+    assert_eq!(decoded.offset(), Offset(100));
+    assert_eq!(decoded.count(), 3);
+
+    let fwd_batch = Frame::new(
+        VariableHeader::ForwardBatch {
+            stream_id: StreamId(5),
+            extent_id: ExtentId(9),
+            epoch: Epoch(2),
+            start_offset: Offset(100),
+            start_byte_pos: 512,
+            record_count: 3,
+        },
+        Some(Bytes::from_static(
+            b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
+        )),
+    );
+    buf.clear();
+    fwd_batch.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::Forward);
+    assert_eq!(decoded.stream_id(), StreamId(5));
+    assert_eq!(decoded.extent_id(), ExtentId(9));
+    assert_eq!(decoded.epoch(), Epoch(2));
+    assert_eq!(decoded.offset(), Offset(100));
+    assert_eq!(decoded.count(), 3);
+}
+
+#[test]
 fn seal_stream_manager_request_round_trip() {
     let frame = Frame::new(
         VariableHeader::SealStreamManagerRequest {

@@ -31,6 +31,12 @@ impl ExtentNodeStore {
                 extent_id,
                 epoch,
                 ..
+            }
+            | VariableHeader::ForwardBatch {
+                stream_id,
+                extent_id,
+                epoch,
+                ..
             } => (*stream_id, *extent_id, Some(*epoch)),
             VariableHeader::ForwardChecksum {
                 stream_id,
@@ -592,6 +598,133 @@ impl ExtentNodeStore {
             Err(e) => {
                 warn!(
                     "Forward batch replicate failed for stream={}, extent={}: {}",
+                    stream_id, extent_id, e,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                None
+            }
+        }
+    }
+
+    /// Handle `ForwardBatch` — contiguous zero-copy arena slice replication from Primary.
+    ///
+    /// Performs a single `memcpy` + single SIMD CRC32 update under one `stream.inner.read()`
+    /// and one `extent.replication_lock`, returning a single cumulative `Watermark`.
+    pub(crate) fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
+        let (stream_id, extent_id, epoch, start_offset, start_byte_pos, record_count) =
+            match &frame.variable_header {
+                VariableHeader::ForwardBatch {
+                    stream_id,
+                    extent_id,
+                    epoch,
+                    start_offset,
+                    start_byte_pos,
+                    record_count,
+                } => (
+                    *stream_id,
+                    *extent_id,
+                    *epoch,
+                    *start_offset,
+                    *start_byte_pos,
+                    *record_count,
+                ),
+                _ => return None,
+            };
+
+        let _transition = self.role_transition.read().unwrap();
+
+        if self.forwarding_quarantined(stream_id, epoch) {
+            return None;
+        }
+
+        let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
+        if !replica
+            .as_ref()
+            .is_some_and(|replica| !replica.is_primary() && replica.epoch == epoch)
+        {
+            warn!(
+                "ForwardBatch rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
+                stream_id, extent_id, epoch,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
+            return None;
+        }
+
+        let streams = self.streams.pin();
+        let stream = match streams.get(&stream_id) {
+            Some(s) => s,
+            None => {
+                warn!(
+                    "ForwardBatch for unknown stream {}, extent {} — missing ForwardInitExtent?",
+                    stream_id, extent_id,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                return None;
+            }
+        };
+
+        if stream.epoch() != epoch {
+            warn!(
+                "ForwardBatch rejected for stale stream epoch: stream={}, extent={}, epoch={}",
+                stream_id, extent_id, epoch,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
+            return None;
+        }
+
+        let raw_records = frame.payload.as_deref().unwrap_or(&[]);
+        match stream.replicate_raw_batch(
+            extent_id,
+            epoch,
+            start_offset,
+            start_byte_pos,
+            record_count,
+            raw_records,
+        ) {
+            Ok(Some(res)) => {
+                self.append_count
+                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                self.bytes_written
+                    .fetch_add(res.total_bytes, Ordering::Relaxed);
+
+                match res.checksum_status {
+                    Some(true) => {
+                        info!(
+                            "CRC32 checksum verified (deferred): stream={}, extent={}",
+                            stream_id, extent_id,
+                        );
+                    }
+                    Some(false) => {
+                        warn!(
+                            "CRC32 checksum mismatch (deferred): stream={}, extent={}",
+                            stream_id, extent_id,
+                        );
+                    }
+                    None => {}
+                }
+
+                let watermark = res.last_offset?;
+                Some(Frame::new(
+                    VariableHeader::Watermark {
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        offset: watermark,
+                    },
+                    None,
+                ))
+            }
+            Ok(None) => {
+                warn!(
+                    "ForwardBatch rejected for unknown/stale extent: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                None
+            }
+            Err(e) => {
+                warn!(
+                    "ForwardBatch replicate failed for stream={}, extent={}: {}",
                     stream_id, extent_id, e,
                 );
                 self.quarantine_forwarding(stream_id, epoch);

@@ -9,9 +9,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::Framed;
 
+use bytes::BytesMut;
 use common::types::{Epoch, ExtentId, Opcode, StreamId};
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
+use rpc::vectored::write_frames_vectored;
 
 /// Buffer capacity for hot-path TCP FramedRead / FramedWrite codecs (64 KiB).
 const CODEC_BUFFER_CAPACITY: usize = 64 * 1024;
@@ -30,7 +32,9 @@ fn is_hot_data_plane_opcode(opcode: Opcode) -> bool {
 
 #[inline]
 fn same_append_batch(stream_id: StreamId, epoch: Epoch, next: &Frame) -> bool {
-    next.opcode() == Opcode::Append && next.stream_id() == stream_id && next.epoch() == epoch
+    matches!(next.variable_header, VariableHeader::Append { .. })
+        && next.stream_id() == stream_id
+        && next.epoch() == epoch
 }
 
 #[inline]
@@ -301,33 +305,23 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
 
     info!("[peer={peer} mode=deferred] accepted");
 
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, mut write_half) = stream.into_split();
     let (response_tx, mut response_rx) = mpsc::channel::<Frame>(1024);
 
-    // Write task: drain response channel, batch feed+flush to reduce syscalls.
+    // Write task: drain response channel and transmit via zero-copy scatter-gather `writev`.
     let writer_peer = peer.clone();
     let write_task = tokio::spawn(async move {
-        let mut framed_write = tokio_util::codec::FramedWrite::with_capacity(
-            write_half,
-            FrameCodec,
-            CODEC_BUFFER_CAPACITY,
-        );
+        let mut header_buf = BytesMut::with_capacity(4096);
+        let mut pending: Vec<Frame> = Vec::with_capacity(64);
         while let Some(frame) = response_rx.recv().await {
-            // Feed the first frame without flushing.
-            if let Err(e) = framed_write.feed(frame).await {
-                error!("[peer={writer_peer} writer] failed to write response: {e}");
-                return;
+            pending.clear();
+            pending.push(frame);
+            while let Ok(next) = response_rx.try_recv() {
+                pending.push(next);
             }
-            // Drain all immediately-available frames without blocking.
-            while let Ok(frame) = response_rx.try_recv() {
-                if let Err(e) = framed_write.feed(frame).await {
-                    error!("[peer={writer_peer} writer] failed to write response: {e}");
-                    return;
-                }
-            }
-            // Single flush for the entire batch.
-            if let Err(e) = framed_write.flush().await {
-                error!("[peer={writer_peer} writer] failed to flush responses: {e}");
+            if let Err(e) = write_frames_vectored(&mut write_half, &mut header_buf, &pending).await
+            {
+                error!("[peer={writer_peer} writer] failed to write responses: {e}");
                 return;
             }
         }
@@ -356,7 +350,7 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             }
         };
 
-        if frame.opcode() == Opcode::Append {
+        if matches!(frame.variable_header, VariableHeader::Append { .. }) {
             let batch_stream_id = frame.stream_id();
             let batch_epoch = frame.epoch();
             batch.clear();

@@ -94,6 +94,8 @@ pub(crate) struct AppendJob {
     pub stream_id: StreamId,
     /// Epoch under which this append was admitted by the Primary.
     pub epoch: Epoch,
+    /// `0` for single-record `Append`; `>= 1` for raw arena-formatted `AppendBatch`.
+    pub record_count: u32,
     pub payload: Bytes,
     /// Channel back to the client connection for sending response frames.
     /// `None` in test mode (no client connection).

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
     EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, NetworkSnafu,
@@ -14,7 +14,7 @@ use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, Offset, Opcode,
     StorageClass, StreamId,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use log::warn;
 use parking_lot::Mutex as SyncMutex;
 use rpc::codec::FrameCodec;
@@ -22,10 +22,16 @@ use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{
     build_connect_payload, build_heartbeat_payload, build_string_payload, parse_extent_info_vec,
 };
+use rpc::vectored::write_frames_vectored;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::FramedRead;
+
+/// Maximum number of queued single `Append` frames auto-coalesced into one `AppendBatch`.
+const MAX_COALESCED_RECORDS: usize = 64;
+/// Maximum raw byte size of one auto-coalesced `AppendBatch` payload (256 KiB).
+const MAX_COALESCED_BYTES: usize = 256 * 1024;
 
 /// Result of a successful append: the logical offset assigned to this record,
 /// plus the extent and epoch the record landed on (for diagnostics).
@@ -38,7 +44,25 @@ pub struct AppendResult {
     pub epoch: Epoch,
 }
 
-type PendingMap = HashMap<u32, oneshot::Sender<Result<Frame, StorageError>>, IdentityBuildHasher>;
+/// Result of a successful batch append: the first assigned logical offset (`base_offset`),
+/// total number of appended records (`record_count`), and extent/epoch diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendBatchResult {
+    pub base_offset: Offset,
+    pub record_count: u32,
+    pub extent_id: ExtentId,
+    pub epoch: Epoch,
+}
+
+type ResponseTx = oneshot::Sender<Result<Frame, StorageError>>;
+type CoalescedWaiters = Vec<(u32, ResponseTx)>;
+
+enum PendingWaiter {
+    Single(ResponseTx),
+    Coalesced(CoalescedWaiters),
+}
+
+type PendingMap = HashMap<u32, PendingWaiter, IdentityBuildHasher>;
 
 struct Inner {
     write_tx: mpsc::Sender<Frame>,
@@ -99,7 +123,6 @@ impl StreamClient {
 
         let (read_half, write_half) = stream.into_split();
         let framed_read = FramedRead::with_capacity(read_half, FrameCodec, 64 * 1024);
-        let framed_write = FramedWrite::with_capacity(write_half, FrameCodec, 64 * 1024);
 
         // Channel for sending frames to the writer task.
         let (write_tx, write_rx) = mpsc::channel::<Frame>(1024);
@@ -110,7 +133,8 @@ impl StreamClient {
             next_request_id: AtomicU32::new(1),
         });
 
-        let writer_handle = tokio::spawn(Self::writer_task(framed_write, write_rx));
+        let writer_handle =
+            tokio::spawn(Self::writer_task(write_half, write_rx, Arc::clone(&inner)));
         let reader_handle = tokio::spawn(Self::reader_task(framed_read, Arc::clone(&inner)));
 
         Ok(Self {
@@ -122,26 +146,128 @@ impl StreamClient {
         })
     }
 
-    /// Background writer task: drains queued frames with feed+flush batching to
-    /// coalesce pipelined requests into fewer TCP write syscalls.
+    /// Background writer task: drains queued frames, transparently auto-coalesces
+    /// consecutive same-`(stream_id, epoch)` `Append` frames into a single
+    /// `AppendBatch` (zero linger delay), and transmits via zero-copy `writev`.
     async fn writer_task(
-        mut framed_write: FramedWrite<tokio::net::tcp::OwnedWriteHalf, FrameCodec>,
+        mut write_half: tokio::net::tcp::OwnedWriteHalf,
         mut write_rx: mpsc::Receiver<Frame>,
+        inner: Arc<Inner>,
     ) {
-        while let Some(frame) = write_rx.recv().await {
-            if let Err(e) = framed_write.feed(frame).await {
+        let mut header_buf = BytesMut::with_capacity(4096);
+        let mut drained: Vec<Frame> = Vec::with_capacity(64);
+        let mut out_frames: Vec<Frame> = Vec::with_capacity(64);
+
+        while let Some(first) = write_rx.recv().await {
+            drained.clear();
+            drained.push(first);
+            while let Ok(next) = write_rx.try_recv() {
+                drained.push(next);
+            }
+
+            out_frames.clear();
+            let mut idx = 0usize;
+            while idx < drained.len() {
+                // Check if `drained[idx]` starts a run of >= 2 plain Append frames
+                // targeting the same `(stream_id, epoch)`.
+                if let VariableHeader::Append {
+                    stream_id, epoch, ..
+                } = drained[idx].variable_header
+                    && drained[idx].flags() == 0
+                {
+                    let mut end = idx + 1;
+                    let mut total_bytes = 4 + drained[idx].payload.as_ref().map_or(0, Bytes::len);
+                    while end < drained.len() && (end - idx) < MAX_COALESCED_RECORDS {
+                        if let VariableHeader::Append {
+                            stream_id: s2,
+                            epoch: e2,
+                            ..
+                        } = drained[end].variable_header
+                            && drained[end].flags() == 0
+                            && s2 == stream_id
+                            && e2 == epoch
+                        {
+                            let rec_bytes = 4 + drained[end].payload.as_ref().map_or(0, Bytes::len);
+                            if total_bytes + rec_bytes > MAX_COALESCED_BYTES {
+                                break;
+                            }
+                            total_bytes += rec_bytes;
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if end - idx >= 2 {
+                        let batch_req_id = inner.next_request_id.fetch_add(1, Ordering::Relaxed);
+                        let mut waiters: CoalescedWaiters = Vec::with_capacity(end - idx);
+                        let mut packed = BytesMut::with_capacity(total_bytes);
+                        let mut count = 0u32;
+
+                        {
+                            let mut pending = inner.pending.lock();
+                            for frame in &drained[idx..end] {
+                                let orig_id = frame.request_id();
+                                if let Some(PendingWaiter::Single(tx)) = pending.remove(&orig_id) {
+                                    let bytes = frame.payload.as_deref().unwrap_or(&[]);
+                                    packed.put_u32(bytes.len() as u32);
+                                    packed.extend_from_slice(bytes);
+                                    waiters.push((orig_id, tx));
+                                    count += 1;
+                                }
+                            }
+                            if count > 0 {
+                                pending.insert(batch_req_id, PendingWaiter::Coalesced(waiters));
+                            }
+                        }
+
+                        if count > 0 {
+                            out_frames.push(Frame::new(
+                                VariableHeader::AppendBatch {
+                                    request_id: batch_req_id,
+                                    stream_id,
+                                    epoch,
+                                    record_count: count,
+                                },
+                                Some(packed.freeze()),
+                            ));
+                        }
+                        idx = end;
+                        continue;
+                    }
+                }
+
+                // Single frame (or non-append): move out via dummy swap? Just clone cheap Arc/Bytes.
+                out_frames.push(drained[idx].clone());
+                idx += 1;
+            }
+
+            if let Err(e) =
+                write_frames_vectored(&mut write_half, &mut header_buf, &out_frames).await
+            {
                 warn!("StreamClient writer error: {e}");
                 break;
             }
-            while let Ok(next) = write_rx.try_recv() {
-                if let Err(e) = framed_write.feed(next).await {
-                    warn!("StreamClient writer error: {e}");
-                    return;
+        }
+    }
+
+    fn fail_pending_map(pending: &mut PendingMap, msg: &str) {
+        for (_, waiter) in pending.drain() {
+            match waiter {
+                PendingWaiter::Single(tx) => {
+                    let _ = tx.send(Err(NetworkSnafu {
+                        message: msg.to_string(),
+                    }
+                    .build()));
                 }
-            }
-            if let Err(e) = framed_write.flush().await {
-                warn!("StreamClient writer flush error: {e}");
-                break;
+                PendingWaiter::Coalesced(waiters) => {
+                    for (_, tx) in waiters {
+                        let _ = tx.send(Err(NetworkSnafu {
+                            message: msg.to_string(),
+                        }
+                        .build()));
+                    }
+                }
             }
         }
     }
@@ -155,33 +281,62 @@ impl StreamClient {
             match framed_read.next().await {
                 Some(Ok(frame)) => {
                     let request_id = frame.request_id();
-                    let tx = inner.pending.lock().remove(&request_id);
-                    if let Some(tx) = tx {
-                        // Ignore send error: caller may have timed out and dropped the receiver.
-                        let _ = tx.send(Ok(frame));
+                    let waiter = inner.pending.lock().remove(&request_id);
+                    match waiter {
+                        Some(PendingWaiter::Single(tx)) => {
+                            // Ignore send error: caller may have timed out and dropped the receiver.
+                            let _ = tx.send(Ok(frame));
+                        }
+                        Some(PendingWaiter::Coalesced(waiters)) => match &frame.variable_header {
+                            VariableHeader::AppendBatchAck {
+                                stream_id,
+                                epoch,
+                                extent_id,
+                                base_offset,
+                                ..
+                            } => {
+                                let (sid, ep, eid, base) =
+                                    (*stream_id, *epoch, *extent_id, base_offset.0);
+                                for (i, (orig_req_id, tx)) in waiters.into_iter().enumerate() {
+                                    let ack = Frame::new(
+                                        VariableHeader::AppendAck {
+                                            request_id: orig_req_id,
+                                            stream_id: sid,
+                                            epoch: ep,
+                                            extent_id: eid,
+                                            offset: Offset(base + i as u64),
+                                        },
+                                        None,
+                                    );
+                                    let _ = tx.send(Ok(ack));
+                                }
+                            }
+                            _ => {
+                                for (orig_req_id, tx) in waiters {
+                                    let mut cloned = frame.clone();
+                                    if let VariableHeader::AppendAckError {
+                                        ref mut request_id,
+                                        ..
+                                    } = cloned.variable_header
+                                    {
+                                        *request_id = orig_req_id;
+                                    }
+                                    let _ = tx.send(Ok(cloned));
+                                }
+                            }
+                        },
+                        None => {}
                     }
                 }
                 Some(Err(e)) => {
                     warn!("StreamClient reader error: {e}");
-                    // Notify all pending callers of the error.
                     let mut pending = inner.pending.lock();
-                    for (_, tx) in pending.drain() {
-                        let _ = tx.send(Err(NetworkSnafu {
-                            message: format!("connection read error: {e}"),
-                        }
-                        .build()));
-                    }
+                    Self::fail_pending_map(&mut pending, &format!("connection read error: {e}"));
                     break;
                 }
                 None => {
-                    // Connection closed.
                     let mut pending = inner.pending.lock();
-                    for (_, tx) in pending.drain() {
-                        let _ = tx.send(Err(NetworkSnafu {
-                            message: "connection closed",
-                        }
-                        .build()));
-                    }
+                    Self::fail_pending_map(&mut pending, "connection closed");
                     break;
                 }
             }
@@ -199,7 +354,10 @@ impl StreamClient {
         let (tx, rx) = oneshot::channel();
 
         // Insert into pending map BEFORE sending to avoid race with reader task.
-        self.inner.pending.lock().insert(request_id, tx);
+        self.inner
+            .pending
+            .lock()
+            .insert(request_id, PendingWaiter::Single(tx));
 
         // Send the frame to the writer task.
         if self.inner.write_tx.send(frame).await.is_err() {
@@ -371,6 +529,61 @@ impl StreamClient {
             }),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected AppendAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Append a batch of records in a single `AppendBatch` frame (`[len: u32 BE][payload]...`).
+    ///
+    /// Returns [`AppendBatchResult`] with the first assigned offset (`base_offset`) and
+    /// `record_count`; record `i` received logical offset `base_offset + i`.
+    pub async fn append_batch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        payloads: &[Bytes],
+    ) -> Result<AppendBatchResult, StorageError> {
+        if payloads.is_empty() {
+            return Err(InvalidFrameSnafu {
+                message: "append_batch requires at least one payload",
+            }
+            .build());
+        }
+        let total_bytes: usize = payloads.iter().map(|p| 4 + p.len()).sum();
+        let mut packed = BytesMut::with_capacity(total_bytes);
+        for p in payloads {
+            packed.put_u32(p.len() as u32);
+            packed.extend_from_slice(p);
+        }
+
+        let req = Frame::new(
+            VariableHeader::AppendBatch {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+                record_count: payloads.len() as u32,
+            },
+            Some(packed.freeze()),
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+
+        match &resp.variable_header {
+            VariableHeader::AppendBatchAck {
+                extent_id,
+                epoch,
+                base_offset,
+                record_count,
+                ..
+            } => Ok(AppendBatchResult {
+                base_offset: *base_offset,
+                record_count: *record_count,
+                extent_id: *extent_id,
+                epoch: *epoch,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected AppendBatchAck, got {:?}", other.opcode()),
             }
             .build()),
         }
@@ -1145,6 +1358,95 @@ impl ClusterClient {
         Err(last_err.unwrap_or_else(|| {
             InternalSnafu {
                 message: format!("append failed after {MAX_ATTEMPTS} attempts"),
+            }
+            .build()
+        }))
+    }
+
+    /// Append a batch of records to `stream_id` in a single `AppendBatch` RPC,
+    /// automatically routing to the cached Primary ExtentNode and refreshing/retrying
+    /// on epoch or topology changes.
+    pub async fn append_batch(
+        &self,
+        stream_id: StreamId,
+        payloads: &[Bytes],
+    ) -> Result<AppendBatchResult, StorageError> {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = None;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let route = match self.routes.lock().await.get(&stream_id).cloned() {
+                Some(r) => r,
+                None => self.refresh_route(stream_id).await?,
+            };
+            let en = match self.get_extent_node_client(&route.primary_addr).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let sm = self.get_sm_client().await?;
+                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                        && !new_primary.is_empty()
+                    {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: new_epoch,
+                                primary_addr: new_primary,
+                            },
+                        );
+                    } else {
+                        self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            match en.append_batch(stream_id, route.epoch, payloads).await {
+                Ok(res) => return Ok(res),
+                Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
+                    let _ = self.refresh_route(stream_id).await;
+                    last_err = Some(
+                        EpochStaleSnafu {
+                            stream_id,
+                            epoch: route.epoch,
+                        }
+                        .build(),
+                    );
+                }
+                Err(StorageError::ExtentSealed { .. }) | Err(StorageError::Network { .. }) => {
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let sm = self.get_sm_client().await?;
+                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                        && !new_primary.is_empty()
+                    {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: new_epoch,
+                                primary_addr: new_primary,
+                            },
+                        );
+                    } else {
+                        self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(
+                        NetworkSnafu {
+                            message: format!(
+                                "append_batch to {} failed, retrying",
+                                route.primary_addr
+                            ),
+                        }
+                        .build(),
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("append_batch failed after {MAX_ATTEMPTS} attempts"),
             }
             .build()
         }))

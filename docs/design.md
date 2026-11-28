@@ -172,12 +172,14 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 | **Storage Service (lake-stream)** | Rust | Dedicated process. Extent nodes, stream manager, broadcast replication, S3 flush/read. |
 | **Stream Manager** | Rust | Metadata coordinator within storage service. Manages stream->extent mappings, seal/allocate, offset translation. MySQL client for metadata persistence. |
 | **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
-| **S3 Flusher** | Rust | Background task on Primary Extent Node. Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects). Retries indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded). Also handles DR flush requests from SM (`FlushExtent` 0x1B) when the Primary is dead. Broadcasts ForwardFlushed to secondaries and notifies SM on completion. |
-| **S3 Reader** | Rust | Fetches flushed extents from S3 with local LRU read cache. |
+| **S3 Flusher** | Rust | Background task on Primary Extent Node. Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects). Retries indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded) and drains queued flushes on `SIGTERM` within `shutdown_flush_timeout_secs`. Also handles DR flush requests from SM (`FlushExtent` 0x1B) when the Primary is dead. Marks its own extent flushed locally and notifies SM via `UpdateExtentFlushed` (SM then authoritatively broadcasts `ForwardFlushed` to alive replicas). |
+| **S3 Reader** | Rust | Statelessly fetches flushed extents from S3 via range reads (`s3_key`) with an O(1) bounded `lru::LruCache`. |
 
 ### Custom TCP Wire Protocol
 
-**Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, and zero-copy bulk payload forwarding (e.g. `Append`, `Forward`, `ReadResp`).
+**Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, zero-split in-place metadata decoding, and zero-copy scatter-gather (`writev`) bulk payload transmission.
+
+- **Write-path batching**: `AppendBatch` / `AppendBatchAck` carry contiguous arena-formatted records (`[len: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
 
 [Frame Format](frame-format.md) specifies the exact wire layout, FlatBuffers schema (`components/rpc/flatbuffers/protocol.fbs`), and per-opcode message variants.
 
@@ -219,6 +221,7 @@ lake-stream/                           (Workspace root)
     │   └── src/lib.rs
     │       ├── frame/                 -- Wire format encode/decode: length-field + FlatBuffers metadata + payload
     │       ├── codec.rs               -- Tokio Encoder/Decoder for frame framing
+    │       ├── vectored.rs            -- Zero-copy scatter-gather (`writev`) frame batch transmitter
     │       └── payload.rs             -- Structured payload encode/decode helpers
     │
     ├── server/                        -- Server infrastructure (depends: common, rpc, tokio)
@@ -293,8 +296,11 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `bytes` | Zero-copy byte buffers for broadcast replication forwarding |
 | `aws-sdk-s3` | S3-compatible object storage client |
 | `sqlx` | Async MySQL client for Stream Manager metadata |
-| `parking_lot` | Low-overhead RwLock / Mutex for Stream internals and bounded S3 LRU read cache |
-| `tokio-util` | Codec framework for TCP frame encoding/decoding |
+| `papaya` | Lock-free epoch-reclaimed concurrent `HashMap` for `ExtentNodeStore` streams & replicas |
+| `parking_lot` | Low-overhead RwLock / Mutex for `Stream` internals, `AckQueue`, client pending map, and S3 read cache |
+| `lru` | O(1) bounded LRU cache backing `S3ReadCache` headers and decompressed chunks |
+| `fastant` | Low-overhead TSC monotonic clock for `AckQueue` timeouts and `fastrace` spans |
+| `tokio-util` | Codec framework for TCP frame decoding (`FramedRead`) |
 | `flatbuffers` | Evolvable, verifier-backed RPC metadata serialization (`protocol.fbs`) |
 | `fastrace` + `fastrace-opentelemetry` | Low-overhead distributed tracing with OTLP/HTTP export (e.g. GreptimeDB) |
 | `log` + `logforth` | Structured logging bridged to `fastrace` trace/span diagnostics and events |
@@ -451,7 +457,7 @@ Each extent maintains an **internal index** — a lock-free array mapping sequen
 - Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`, enabling near-zero-cost `alloc_zeroed` page allocation.
 - Memory savings: 4 bytes per entry vs 8 bytes with `AtomicU64` — halves index memory overhead.
 
-**Write path:** Inside `append_inner()`, after `committed_bytes.store(Release)`, the writer records `index[seq].store(byte_pos as u32, Release)`. Single-writer guarantee means no contention.
+**Write path:** Inside `append_inner()` / `append_raw_batch()`, after `committed_bytes.store(Release)`, the writer records `index[seq].store((byte_pos + 1) as u32, Release)`. Single-writer guarantee means no contention.
 
 **Ordering analysis:** The reader's Acquire load on `index[seq]` synchronizes-with the writer's Release store. Since the index store happens after `committed_bytes.store(Release)`, which happens after the payload memcpy, the reader is guaranteed to see the fully written payload. On x86-64, `AtomicU32` with Release/Acquire compiles to plain `mov` instructions (TSO provides the ordering for free) — zero runtime cost.
 
@@ -595,9 +601,9 @@ The Stream Manager is fully stateless — all durable state lives in MySQL. This
 
 A single-row `stream_manager_leadership` table provides leader election:
 
-- **Acquire**: `UPDATE ... SET node_id = ?, lease_until = NOW() + interval WHERE lease_until < NOW() OR node_id = ?`
-- **Renew**: `UPDATE ... SET lease_until = NOW() + interval WHERE node_id = ?`
-- **Release**: `UPDATE ... SET node_id = '' WHERE node_id = ?` (graceful shutdown)
+- **Acquire**: `UPDATE ... SET node_id = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)`
+- **Renew**: `UPDATE ... SET lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND node_id = ?`
+- **Release**: `UPDATE ... SET node_id = '', lease_until = '2000-01-01 00:00:00' WHERE id = 1 AND node_id = ?` (graceful shutdown)
 
 Only the leader runs the heartbeat checker (dead node detection + failover). Default lease duration: 10 seconds, renewed every 3 seconds (heartbeat check interval).
 

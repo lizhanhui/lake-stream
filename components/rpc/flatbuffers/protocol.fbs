@@ -56,6 +56,22 @@ table AppendAckError {
     error_code: ErrorCode = InternalError;
 }
 
+table AppendBatch {
+    request_id: uint32;
+    stream_id: uint32;
+    epoch: uint32;
+    record_count: uint32;
+}
+
+table AppendBatchAck {
+    request_id: uint32;
+    stream_id: uint32;
+    epoch: uint32;
+    extent_id: uint32;
+    base_offset: uint64;
+    record_count: uint32;
+}
+
 table Read {
     request_id: uint32;
     stream_id: uint32;
@@ -105,6 +121,15 @@ table Forward {
     epoch: uint32;
     offset: uint64;
     byte_pos: uint64;
+}
+
+table ForwardBatch {
+    stream_id: uint32;
+    extent_id: uint32;
+    epoch: uint32;
+    start_offset: uint64;
+    start_byte_pos: uint64;
+    record_count: uint32;
 }
 
 table ForwardInitExtent {
@@ -472,6 +497,9 @@ union Message {
     Seek,
     SeekResp,
     SeekRespError,
+    AppendBatch,
+    AppendBatchAck,
+    ForwardBatch,
 }
 
 table FrameMetadata {

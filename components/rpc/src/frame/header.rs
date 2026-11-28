@@ -42,6 +42,24 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         error_code: ErrorCode,
     },
+    /// Batched append frame whose bulk payload contains `record_count` contiguous
+    /// arena-formatted records (`[len: u32 BE][payload]...`).
+    AppendBatch {
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        record_count: u32,
+    },
+    /// Batch append acknowledgement returning the first assigned offset (`base_offset`)
+    /// and total `record_count`; record `i` received `base_offset + i`.
+    AppendBatchAck {
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        base_offset: Offset,
+        record_count: u32,
+    },
     Read {
         request_id: u32,
         stream_id: StreamId,
@@ -274,6 +292,16 @@ pub enum VariableHeader {
         offset: Offset,
         byte_pos: u64,
     },
+    /// Batched primary→secondary replication frame whose bulk payload is a single
+    /// contiguous zero-copy arena slice (`[len: u32 BE][payload]...`) of `record_count` records.
+    ForwardBatch {
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: Offset,
+        start_byte_pos: u64,
+        record_count: u32,
+    },
     /// Init-extent notification (Forward, flag=0x01). No payload, no response.
     /// Sent once by primary when it starts using a new extent,
     /// before any Forward frames for that extent. Carries extent metadata
@@ -394,7 +422,9 @@ impl VariableHeader {
         match self {
             VariableHeader::Append { .. }
             | VariableHeader::AppendAck { .. }
-            | VariableHeader::AppendAckError { .. } => Opcode::Append,
+            | VariableHeader::AppendAckError { .. }
+            | VariableHeader::AppendBatch { .. }
+            | VariableHeader::AppendBatchAck { .. } => Opcode::Append,
             VariableHeader::Read { .. }
             | VariableHeader::ReadResp { .. }
             | VariableHeader::ReadRespError { .. } => Opcode::Read,
@@ -432,6 +462,7 @@ impl VariableHeader {
             | VariableHeader::ReportExtentsResp { .. }
             | VariableHeader::ReportExtentsRespError { .. } => Opcode::ReportExtents,
             VariableHeader::Forward { .. }
+            | VariableHeader::ForwardBatch { .. }
             | VariableHeader::ForwardInitExtent { .. }
             | VariableHeader::ForwardChecksum { .. }
             | VariableHeader::ForwardFlushed { .. } => Opcode::Forward,

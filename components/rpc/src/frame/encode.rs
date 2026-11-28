@@ -60,13 +60,10 @@ fn checked_str<'a>(field: &str, bytes: &'a [u8]) -> Result<&'a str, StorageError
 }
 
 impl Frame {
-    /// Fallibly encode this frame in length-field FlatBuffers format:
-    ///
-    /// `[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`
-    ///
-    /// where `frame_length = 4 + metadata_length + binary_bulk_payload.len()`.
-    /// Bulk payload bytes are written directly without copying into the FlatBufferBuilder.
-    pub fn try_encode(&self, dst: &mut BytesMut) -> Result<(), StorageError> {
+    /// Encode ONLY the frame length prefix and FlatBuffers metadata header into `dst`,
+    /// returning the zero-copy bulk payload slice so scatter-gather writers (`writev`)
+    /// can transmit `[header, bulk_bytes]` directly without copying the bulk payload.
+    pub fn encode_header<'a>(&'a self, dst: &mut BytesMut) -> Result<&'a [u8], StorageError> {
         let bulk_bytes = self.payload.as_deref().unwrap_or(&[]);
         let flags = self.flags();
 
@@ -106,15 +103,26 @@ impl Frame {
                 .build());
             }
 
-            dst.reserve(FRAME_LENGTH_FIELD_LEN + frame_len);
+            dst.reserve(FRAME_LENGTH_FIELD_LEN + METADATA_LENGTH_FIELD_LEN + meta_bytes.len());
             dst.put_u32(frame_len as u32);
             dst.put_u32(meta_bytes.len() as u32);
             dst.extend_from_slice(meta_bytes);
-            if !bulk_bytes.is_empty() {
-                dst.extend_from_slice(bulk_bytes);
-            }
-            Ok(())
+            Ok(bulk_bytes)
         })
+    }
+
+    /// Fallibly encode this frame in length-field FlatBuffers format:
+    ///
+    /// `[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`
+    ///
+    /// where `frame_length = 4 + metadata_length + binary_bulk_payload.len()`.
+    /// Bulk payload bytes are written directly without copying into the FlatBufferBuilder.
+    pub fn try_encode(&self, dst: &mut BytesMut) -> Result<(), StorageError> {
+        let bulk_bytes = self.encode_header(dst)?;
+        if !bulk_bytes.is_empty() {
+            dst.extend_from_slice(bulk_bytes);
+        }
+        Ok(())
     }
 
     /// Encode this frame into the destination buffer.
@@ -189,6 +197,46 @@ impl Frame {
                         epoch: epoch.0,
                         extent_id: extent_id.0,
                         error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::AppendBatch {
+                request_id,
+                stream_id,
+                epoch,
+                record_count,
+            } => (
+                fb::Message::AppendBatch,
+                fb::AppendBatch::create(
+                    fbb,
+                    &fb::AppendBatchArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        record_count: *record_count,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::AppendBatchAck {
+                request_id,
+                stream_id,
+                epoch,
+                extent_id,
+                base_offset,
+                record_count,
+            } => (
+                fb::Message::AppendBatchAck,
+                fb::AppendBatchAck::create(
+                    fbb,
+                    &fb::AppendBatchAckArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        base_offset: base_offset.0,
+                        record_count: *record_count,
                     },
                 )
                 .as_union_value(),
@@ -824,6 +872,28 @@ impl Frame {
                         epoch: epoch.0,
                         offset: offset.0,
                         byte_pos: *byte_pos,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ForwardBatch {
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                start_byte_pos,
+                record_count,
+            } => (
+                fb::Message::ForwardBatch,
+                fb::ForwardBatch::create(
+                    fbb,
+                    &fb::ForwardBatchArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        start_offset: start_offset.0,
+                        start_byte_pos: *start_byte_pos,
+                        record_count: *record_count,
                     },
                 )
                 .as_union_value(),

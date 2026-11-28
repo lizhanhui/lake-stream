@@ -103,6 +103,8 @@ impl Frame {
             VariableHeader::Append { request_id, .. }
             | VariableHeader::AppendAck { request_id, .. }
             | VariableHeader::AppendAckError { request_id, .. }
+            | VariableHeader::AppendBatch { request_id, .. }
+            | VariableHeader::AppendBatchAck { request_id, .. }
             | VariableHeader::Read { request_id, .. }
             | VariableHeader::ReadResp { request_id, .. }
             | VariableHeader::ReadRespError { request_id, .. }
@@ -149,6 +151,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeCommitResp { request_id, .. } => *request_id,
             VariableHeader::Watermark { .. }
             | VariableHeader::Forward { .. }
+            | VariableHeader::ForwardBatch { .. }
             | VariableHeader::ForwardInitExtent { .. }
             | VariableHeader::ForwardChecksum { .. }
             | VariableHeader::ForwardFlushed { .. }
@@ -165,6 +168,8 @@ impl Frame {
             VariableHeader::Append { stream_id, .. }
             | VariableHeader::AppendAck { stream_id, .. }
             | VariableHeader::AppendAckError { stream_id, .. }
+            | VariableHeader::AppendBatch { stream_id, .. }
+            | VariableHeader::AppendBatchAck { stream_id, .. }
             | VariableHeader::Read { stream_id, .. }
             | VariableHeader::ReadResp { stream_id, .. }
             | VariableHeader::ReadRespError { stream_id, .. }
@@ -182,6 +187,7 @@ impl Frame {
             | VariableHeader::RegisterExtentAckError { stream_id, .. }
             | VariableHeader::Watermark { stream_id, .. }
             | VariableHeader::Forward { stream_id, .. }
+            | VariableHeader::ForwardBatch { stream_id, .. }
             | VariableHeader::ForwardInitExtent { stream_id, .. }
             | VariableHeader::ForwardChecksum { stream_id, .. }
             | VariableHeader::FlushExtent { stream_id, .. }
@@ -212,12 +218,20 @@ impl Frame {
     pub fn offset(&self) -> Offset {
         match &self.variable_header {
             VariableHeader::AppendAck { offset, .. }
+            | VariableHeader::AppendBatchAck {
+                base_offset: offset,
+                ..
+            }
             | VariableHeader::ReadResp { offset, .. }
             | VariableHeader::ReadRespError { offset, .. }
             | VariableHeader::SealStreamManagerResp { offset, .. }
             | VariableHeader::QueryOffsetResp { offset, .. }
             | VariableHeader::Watermark { offset, .. }
             | VariableHeader::Forward { offset, .. }
+            | VariableHeader::ForwardBatch {
+                start_offset: offset,
+                ..
+            }
             | VariableHeader::Seek { offset, .. }
             | VariableHeader::SeekResp { offset, .. }
             | VariableHeader::SeekRespError { offset, .. } => *offset,
@@ -231,6 +245,7 @@ impl Frame {
         match &self.variable_header {
             VariableHeader::AppendAck { extent_id, .. }
             | VariableHeader::AppendAckError { extent_id, .. }
+            | VariableHeader::AppendBatchAck { extent_id, .. }
             | VariableHeader::Read { extent_id, .. }
             | VariableHeader::ReadRespError { extent_id, .. }
             | VariableHeader::SealExtentNodeResp { extent_id, .. }
@@ -239,6 +254,7 @@ impl Frame {
             | VariableHeader::RegisterExtentAckError { extent_id, .. }
             | VariableHeader::RegisterExtent { extent_id, .. }
             | VariableHeader::Forward { extent_id, .. }
+            | VariableHeader::ForwardBatch { extent_id, .. }
             | VariableHeader::ForwardInitExtent { extent_id, .. }
             | VariableHeader::ForwardChecksum { extent_id, .. }
             | VariableHeader::FlushExtent { extent_id, .. }
@@ -260,6 +276,8 @@ impl Frame {
             VariableHeader::Append { epoch, .. }
             | VariableHeader::AppendAck { epoch, .. }
             | VariableHeader::AppendAckError { epoch, .. }
+            | VariableHeader::AppendBatch { epoch, .. }
+            | VariableHeader::AppendBatchAck { epoch, .. }
             | VariableHeader::CreateStreamResp { epoch, .. } => *epoch,
             VariableHeader::SealStreamManagerRequest { epoch, .. }
             | VariableHeader::SealExtentNodePrepare { epoch, .. }
@@ -270,6 +288,7 @@ impl Frame {
             VariableHeader::UpdateExtentSealed { epoch, .. }
             | VariableHeader::UpdateExtentProgress { epoch, .. } => *epoch,
             VariableHeader::Forward { epoch, .. }
+            | VariableHeader::ForwardBatch { epoch, .. }
             | VariableHeader::ForwardInitExtent { epoch, .. }
             | VariableHeader::FlushExtent { epoch, .. } => *epoch,
             VariableHeader::ReportExtents { epoch, .. }
@@ -284,7 +303,19 @@ impl Frame {
         match &self.variable_header {
             VariableHeader::Read { count, .. }
             | VariableHeader::ReadResp { count, .. }
-            | VariableHeader::DescribeStream { count, .. } => *count,
+            | VariableHeader::DescribeStream { count, .. }
+            | VariableHeader::AppendBatch {
+                record_count: count,
+                ..
+            }
+            | VariableHeader::AppendBatchAck {
+                record_count: count,
+                ..
+            }
+            | VariableHeader::ForwardBatch {
+                record_count: count,
+                ..
+            } => *count,
             _ => 0,
         }
     }
@@ -347,6 +378,7 @@ impl Frame {
             | VariableHeader::FlushExtentRespError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
             VariableHeader::AppendAck { .. }
+            | VariableHeader::AppendBatchAck { .. }
             | VariableHeader::ReadResp { .. }
             | VariableHeader::SealStreamManagerResp { .. }
             | VariableHeader::SealExtentNodeResp { .. }
@@ -365,7 +397,9 @@ impl Frame {
             VariableHeader::UpdateExtentSealed { .. } => FLAG_EXTENT_SEALED,
             VariableHeader::UpdateExtentProgress { .. } => FLAG_EXTENT_PROGRESS,
             VariableHeader::UpdateExtentFlushed { .. } => FLAG_EXTENT_FLUSHED,
-            VariableHeader::Forward { .. } => FLAG_FORWARD_APPEND,
+            VariableHeader::Forward { .. } | VariableHeader::ForwardBatch { .. } => {
+                FLAG_FORWARD_APPEND
+            }
             VariableHeader::ForwardInitExtent { .. } => FLAG_FORWARD_INIT_EXTENT,
             VariableHeader::ForwardChecksum { .. } => FLAG_FORWARD_CHECKSUM,
             VariableHeader::ForwardFlushed { .. } => FLAG_FORWARD_FLUSHED,

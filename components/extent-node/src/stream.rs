@@ -515,6 +515,36 @@ impl Stream {
         }))
     }
 
+    /// Replicate a contiguous `ForwardBatch` payload targeting `(extent_id, expected_epoch)`
+    /// under a single `stream.inner.read()` and a single `extent.replication_lock`.
+    pub fn replicate_raw_batch(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        start_offset: Offset,
+        start_byte_pos: u64,
+        record_count: u32,
+        raw_records: &[u8],
+    ) -> Result<Option<ReplicateBatchResult>, StorageError> {
+        let inner = self.inner.read();
+        let Some(extent) = inner.find_extent(extent_id) else {
+            return Ok(None);
+        };
+        if extent.epoch != expected_epoch {
+            return Ok(None);
+        }
+        let (count, total_bytes) =
+            extent.replicate_raw_batch(start_offset, start_byte_pos, record_count, raw_records)?;
+        let checksum_status = extent.try_verify_checksum();
+        let last_offset = extent.last_offset();
+        Ok(Some(ReplicateBatchResult {
+            count,
+            total_bytes,
+            checksum_status,
+            last_offset,
+        }))
+    }
+
     /// Push a batch of `Forward` frames for a single `(extent_id, epoch)` to all
     /// secondary channels under a single `stream.inner.read()` lock, prepending
     /// the one-shot `ForwardInitExtent` if needed.

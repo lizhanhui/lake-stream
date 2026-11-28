@@ -32,14 +32,16 @@ const MAX_SECONDARIES: usize = MAX_REPLICATION_FACTOR - 1;
 /// A pending client ACK waiting for quorum replication.
 #[derive(Debug)]
 pub struct PendingAck {
-    /// The original request_id from the client's Append frame.
+    /// The original request_id from the client's Append / AppendBatch frame.
     pub request_id: u32,
     /// The stream the append was written to.
     pub stream_id: StreamId,
     /// Channel back to the client connection's write task.
     pub response_tx: Sender<Frame>,
-    /// The offset assigned to this append.
+    /// The highest offset assigned to this append (for batch: `base_offset + record_count - 1`).
     pub assigned_offset: u64,
+    /// `0` for single-record `AppendAck`; `>= 1` for `AppendBatchAck`.
+    pub record_count: u32,
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
@@ -298,16 +300,33 @@ impl AckQueueInner {
                 break;
             }
             let ack = self.pending.pop_front().unwrap();
-            let frame = Frame::new(
-                VariableHeader::AppendAck {
-                    request_id: ack.request_id,
-                    stream_id: ack.stream_id,
-                    epoch: ack.epoch,
-                    extent_id: ack.extent_id,
-                    offset: Offset(ack.assigned_offset),
-                },
-                None,
-            );
+            let frame = if ack.record_count > 0 {
+                let base_offset = ack
+                    .assigned_offset
+                    .saturating_sub((ack.record_count - 1) as u64);
+                Frame::new(
+                    VariableHeader::AppendBatchAck {
+                        request_id: ack.request_id,
+                        stream_id: ack.stream_id,
+                        epoch: ack.epoch,
+                        extent_id: ack.extent_id,
+                        base_offset: Offset(base_offset),
+                        record_count: ack.record_count,
+                    },
+                    None,
+                )
+            } else {
+                Frame::new(
+                    VariableHeader::AppendAck {
+                        request_id: ack.request_id,
+                        stream_id: ack.stream_id,
+                        epoch: ack.epoch,
+                        extent_id: ack.extent_id,
+                        offset: Offset(ack.assigned_offset),
+                    },
+                    None,
+                )
+            };
             // Best-effort send — if the client disconnected, the channel is closed.
             let _ = ack.response_tx.try_send(frame);
         }

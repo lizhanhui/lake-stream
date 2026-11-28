@@ -1373,6 +1373,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             epoch: Epoch(0),
             response_tx: resp_tx.clone(),
             assigned_offset: i,
+            record_count: 0,
             created_at: fastant::Instant::now(),
         });
     }
@@ -1429,6 +1430,7 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 0,
+        record_count: 0,
         created_at: fastant::Instant::now(),
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1441,6 +1443,7 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 1,
+        record_count: 0,
         created_at: fastant::Instant::now(),
     });
 

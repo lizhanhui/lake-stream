@@ -16,22 +16,21 @@
 //! Each connection also spawns a reader task that processes Watermark ACKs
 //! inline, calling `ack_queue.drain_quorum()` directly on the store.
 
+use bytes::BytesMut;
 use common::types::{Epoch, ExtentId, StreamId};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
+use log::{error, info, warn};
+use rpc::codec::FrameCodec;
+use rpc::frame::{Frame, VariableHeader};
+use rpc::vectored::write_frames_vectored;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::tcp::OwnedReadHalf;
-use tokio_util::codec::FramedRead;
-
-use log::{error, info, warn};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{broadcast, mpsc};
-use tokio_util::codec::FramedWrite;
-
-use rpc::codec::FrameCodec;
-use rpc::frame::{Frame, VariableHeader};
+use tokio_util::codec::FramedRead;
 
 use crate::store::ExtentNodeStore;
 
@@ -192,8 +191,7 @@ async fn downstream_writer_task(
             }
         };
 
-        let (read_half, write_half) = stream.into_split();
-        let mut writer = FramedWrite::with_capacity(write_half, FrameCodec, 64 * 1024);
+        let (read_half, mut write_half) = stream.into_split();
 
         // Spawn reader task for this TCP session (handles Watermark ACKs).
         let reader_store = Arc::clone(&store);
@@ -203,8 +201,10 @@ async fn downstream_writer_task(
             downstream_reader_inline(reader_addr, read_half, reader_store, reader_shutdown).await;
         });
 
-        // ── Drain-and-write phase ──────────────────────────────────────
+        // ── Drain-and-write phase (zero-copy scatter-gather `writev`) ──
         let mut should_exit = false;
+        let mut header_buf = BytesMut::with_capacity(4096);
+        let mut pending_frames: Vec<Frame> = Vec::with_capacity(64);
         loop {
             // Wait for the first frame (or shutdown / channel closed).
             let first = tokio::select! {
@@ -216,28 +216,16 @@ async fn downstream_writer_task(
                 },
             };
 
-            // Feed the first frame.
-            if let Err(e) = writer.feed(first).await {
-                warn!("writer to {addr} feed error: {e}");
-                break; // TCP error → reconnect
-            }
-
-            // Drain all immediately available frames (batch for single flush).
-            let mut feed_err = false;
+            pending_frames.clear();
+            pending_frames.push(first);
             while let Ok(frame) = rx.try_recv() {
-                if let Err(e) = writer.feed(frame).await {
-                    warn!("writer to {addr} feed error: {e}");
-                    feed_err = true;
-                    break;
-                }
-            }
-            if feed_err {
-                break; // TCP error → reconnect
+                pending_frames.push(frame);
             }
 
-            // Single flush for the entire batch.
-            if let Err(e) = writer.flush().await {
-                warn!("writer to {addr} flush error: {e}");
+            if let Err(e) =
+                write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await
+            {
+                warn!("writer to {addr} writev error: {e}");
                 break; // TCP error → reconnect
             }
         }

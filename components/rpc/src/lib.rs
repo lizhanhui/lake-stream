@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod frame;
 pub mod payload;
+pub mod vectored;
 
 #[allow(
     dead_code,

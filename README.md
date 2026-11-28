@@ -56,7 +56,7 @@ The storage service runs as a dedicated Rust process:
 
 ### Custom TCP Wire Protocol
 
-A binary protocol with an 8-byte fixed header (Magic | Version | Opcode | Flags | RemainingLength) followed by opcode-specific variable headers and length-prefixed payloads. 25+ opcodes covering data path (APPEND, READ, SEAL), lifecycle (CONNECT, HEARTBEAT, REGISTER_EXTENT, WATERMARK), and cluster management.
+A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) with zero-copy scatter-gather (`writev`) transmission and native batching (`AppendBatch` / `AppendBatchAck`, `ForwardBatch`). Covers data path (APPEND, READ, SEAL), replication (FORWARD, WATERMARK), lifecycle (CONNECT, HEARTBEAT, REGISTER_EXTENT), and cluster management.
 
 ## Architecture
 
@@ -123,18 +123,18 @@ Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec si
 
 | Metric | Value |
 |--------|-------|
-| Sustained throughput (120s avg) | **230,844 ops/s (225.43 MB/s)** (`28.86M` appends) |
-| Peak 5s interval throughput | **254,652 ops/s (248.68 MB/s)** |
-| Avg latency | **250 µs** |
-| p99 latency | **390 µs** |
-| p99.9 latency | **438 µs** |
-| Max latency | **9.1 ms** |
+| Sustained throughput (120s avg) | **292,362 ops/s (285.51 MB/s)** (`36.55M` appends) |
+| Peak 5s interval throughput | **319,368 ops/s (311.88 MB/s)** |
+| Avg latency | **196 µs** |
+| p99 latency | **295 µs** |
+| p99.9 latency | **335 µs** |
+| Max latency | **9.0 ms** |
 
-Hot-path optimizations — `fastrace` + `logforth` telemetry, `StreamClient` feed+flush batching + `parking_lot`/`IdentityBuildHasher` pending map, Secondary `Forward` batching with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, amortized `RwLock` batching, 64 KiB codec buffers, and zero-split FlatBuffers metadata decoding — lifted sustained throughput from `130.3k` to `230.8k ops/s` (**+77.2%**) while reducing avg latency from `453 µs` to `250 µs` (**-44.8%**) and p99.9 latency from `1.2 ms` to `438 µs` (**-63.5%**).
+End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, and zero-split FlatBuffers metadata decoding — lifted sustained throughput from `130.3k` to **`292.4k ops/s`** (**+124.4% / 2.24×**) while cutting avg latency from `453 µs` to **`196 µs`** (**-56.7%**) and p99.9 latency from `1.2 ms` to **`335 µs`** (**-72.1%**).
 
 The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check (`AtomicU32`), leader election (`AtomicU64`), arena write (atomic cursors), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`), and in-flight decrement (`AtomicU64`) all execute without any Mutex acquisition. The only synchronization on the critical path is uncontended `parking_lot::RwLock` read locks (~1 atomic each, amortized once per batch).
 
-Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's Law: `64 in-flight / ~250 µs RTT ≈ 256k ops/s`) and kernel TCP syscall time (`writev`, `recvfrom`), confirming the storage layer is not the bottleneck.
+Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's Law: `64 in-flight / ~196 µs RTT ≈ 326k ops/s`) and kernel TCP syscall time (`writev`, `recvfrom`), confirming the storage layer is not the bottleneck.
 
 ## Project Structure
 

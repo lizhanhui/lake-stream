@@ -3272,6 +3272,7 @@ dependencies = [
  "bytes",
  "common",
  "flatbuffers",
+ "smallvec",
  "snafu",
  "tokio",
  "tokio-util",
@@ -3557,6 +3558,7 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "common",
  "fastrace",
  "futures-util",

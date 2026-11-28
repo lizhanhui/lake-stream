@@ -258,6 +258,12 @@ impl Frame {
                 request_id,
                 stream_id,
                 epoch,
+            }
+            | VariableHeader::AppendBatch {
+                request_id,
+                stream_id,
+                epoch,
+                ..
             } => Self::append_ack_error(
                 *request_id,
                 *stream_id,

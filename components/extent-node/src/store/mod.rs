@@ -422,8 +422,9 @@ impl RequestHandler for ExtentNodeStore {
         match frame.opcode() {
             Opcode::Append => self.handle_append(frame, response_tx).await,
             Opcode::Forward => {
-                // Forward, ForwardInitExtent, and ForwardChecksum share opcode 0x0B.
+                // Forward, ForwardBatch, ForwardInitExtent, ForwardChecksum, and ForwardFlushed share opcode 0x0B.
                 match &frame.variable_header {
+                    VariableHeader::ForwardBatch { .. } => self.handle_forward_batch_frame(frame),
                     VariableHeader::ForwardInitExtent { .. } => {
                         self.handle_forward_init_extent(frame);
                         None // fire-and-forget, no response

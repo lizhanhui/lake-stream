@@ -326,3 +326,79 @@ async fn broadcast_replication_rf1_immediate_ack() {
         Offset(5)
     );
 }
+
+/// Test explicit `append_batch` AND concurrent pipelined single `append()` auto-coalescing
+/// over RF=2 broadcast replication (`AppendBatch` -> `ForwardBatch` -> `Watermark` -> `AppendBatchAck`).
+#[tokio::test]
+async fn append_batch_and_auto_coalescing_rf2() {
+    support::init_logging("warn");
+    let (primary_addr, _) = start_extent_node().await;
+    let (secondary_addr, _) = start_extent_node().await;
+
+    let stream_id = 500;
+    let extent_id = 1u32;
+
+    register_extent(&secondary_addr, stream_id, extent_id, 1, 2, &[]).await;
+    register_extent(
+        &primary_addr,
+        stream_id,
+        extent_id,
+        0,
+        2,
+        &[&secondary_addr],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+
+    // 1. Explicit `append_batch` of 16 records.
+    let batch_payloads: Vec<Bytes> = (0..16)
+        .map(|i| Bytes::from(format!("batch-msg-{i}")))
+        .collect();
+    let batch_res = client
+        .append_batch(StreamId(stream_id), Epoch(0), &batch_payloads)
+        .await
+        .unwrap();
+    assert_eq!(batch_res.base_offset, Offset(0));
+    assert_eq!(batch_res.record_count, 16);
+
+    // 2. 32 concurrent single `append()` calls (exercising writer_task auto-coalescing).
+    let mut handles = Vec::with_capacity(32);
+    for i in 0..32u64 {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move {
+            c.append(
+                StreamId(stream_id),
+                Epoch(0),
+                Bytes::from(format!("pipelined-msg-{i}")),
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut offsets: Vec<u64> = Vec::with_capacity(32);
+    for h in handles {
+        offsets.push(h.await.unwrap().offset.0);
+    }
+    offsets.sort_unstable();
+    assert_eq!(offsets, (16u64..48).collect::<Vec<_>>());
+
+    // 3. Verify all 48 records match bit-for-bit on both Primary and Secondary.
+    for (label, addr) in [("primary", &primary_addr), ("secondary", &secondary_addr)] {
+        let c = client::StreamClient::connect(addr).await.unwrap();
+        assert_eq!(
+            c.query_offset(StreamId(stream_id)).await.unwrap(),
+            Offset(48),
+            "{label} offset mismatch"
+        );
+        let msgs = c
+            .read(StreamId(stream_id), ExtentId(1), Offset(0), 64)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 48, "{label} record count mismatch");
+        for (i, msg) in msgs.iter().enumerate().take(16) {
+            assert_eq!(*msg, Bytes::from(format!("batch-msg-{i}")));
+        }
+    }
+}

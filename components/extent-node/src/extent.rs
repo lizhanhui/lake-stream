@@ -507,6 +507,125 @@ impl Extent {
         })
     }
 
+    /// Return a zero-copy `Bytes` slice of `[start_byte_pos..end_byte_pos)` directly
+    /// backed by this extent's `Arc<ArenaBuffer>`.
+    #[inline]
+    pub fn committed_slice(&self, start_byte_pos: u64, end_byte_pos: u64) -> Bytes {
+        self.arena_as_bytes()
+            .slice(start_byte_pos as usize..end_byte_pos as usize)
+    }
+
+    /// Validate that `raw_records` contains exactly `record_count` contiguous
+    /// `[len: u32 BE][payload]` records whose total byte length equals `raw_records.len()`.
+    fn validate_raw_batch(raw_records: &[u8], record_count: u32) -> Result<(), StorageError> {
+        let mut pos = 0usize;
+        for idx in 0..record_count {
+            if pos + 4 > raw_records.len() {
+                return Err(common::errors::InvalidFrameSnafu {
+                    message: format!(
+                        "truncated batch payload: expected {record_count} records, truncated at record {idx} length prefix"
+                    ),
+                }
+                .build());
+            }
+            let len = u32::from_be_bytes([
+                raw_records[pos],
+                raw_records[pos + 1],
+                raw_records[pos + 2],
+                raw_records[pos + 3],
+            ]) as usize;
+            pos += 4;
+            if pos + len > raw_records.len() {
+                return Err(common::errors::InvalidFrameSnafu {
+                    message: format!(
+                        "truncated batch payload: record {idx} declares {len} bytes, only {} remaining",
+                        raw_records.len() - pos
+                    ),
+                }
+                .build());
+            }
+            pos += len;
+        }
+        if pos != raw_records.len() {
+            return Err(common::errors::InvalidFrameSnafu {
+                message: format!(
+                    "malformed batch payload: {} trailing byte(s) after {record_count} records",
+                    raw_records.len() - pos
+                ),
+            }
+            .build());
+        }
+        Ok(())
+    }
+
+    /// Single-writer contiguous batch append of `record_count` arena-formatted records
+    /// (`[len: u32 BE][payload]...`).
+    ///
+    /// Performs a single contiguous `memcpy` into the arena, a single SIMD
+    /// `crc32fast::Hasher::update(raw_records)`, populates index entries for all
+    /// `record_count` records, and advances committed state once.
+    ///
+    /// Returns `AppendResult { offset: base_offset, byte_pos: start_byte_pos }`.
+    pub(crate) fn append_raw_batch(
+        &self,
+        raw_records: &[u8],
+        record_count: u32,
+    ) -> Result<AppendResult, StorageError> {
+        if record_count == 0 {
+            return Err(common::errors::InvalidFrameSnafu {
+                message: "append_raw_batch requires record_count > 0",
+            }
+            .build());
+        }
+
+        let limit = self.limit.load(Ordering::Acquire);
+        let seq = self.record_count.load(Ordering::Relaxed);
+        if limit != LIMIT_OPEN && seq.saturating_add(record_count as u64) > limit {
+            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+        }
+
+        let byte_pos = self.write_cursor.load(Ordering::Relaxed);
+        let batch_bytes = raw_records.len() as u64;
+        if byte_pos + batch_bytes > self.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
+
+        Self::validate_raw_batch(raw_records, record_count)?;
+
+        // 1. Single contiguous memcpy + single SIMD CRC32 update.
+        unsafe {
+            let dst = self.buf.add(byte_pos as usize);
+            std::ptr::copy_nonoverlapping(raw_records.as_ptr(), dst, raw_records.len());
+            (&mut *self.hasher.get()).update(raw_records);
+        }
+
+        // 2. Advance cursors and populate internal compressed index.
+        let new_byte_pos = byte_pos + batch_bytes;
+        let new_seq = seq + record_count as u64;
+        self.write_cursor.store(new_byte_pos, Ordering::Relaxed);
+        self.record_count.store(new_seq, Ordering::Relaxed);
+        self.committed_bytes.store(new_byte_pos, Ordering::Release);
+
+        let mut rel = 0usize;
+        for i in 0..record_count as u64 {
+            self.index_record(seq + i, byte_pos + rel as u64);
+            let len = u32::from_be_bytes([
+                raw_records[rel],
+                raw_records[rel + 1],
+                raw_records[rel + 2],
+                raw_records[rel + 3],
+            ]) as usize;
+            rel += 4 + len;
+        }
+        self.committed_offset
+            .store(self.start_offset.0 + new_seq, Ordering::Release);
+
+        Ok(AppendResult {
+            offset: Offset(self.start_offset.0 + seq),
+            byte_pos,
+        })
+    }
+
     /// Replicate a record at the exact position assigned by the primary.
     ///
     /// This method is used by secondaries to write records at the same
@@ -707,6 +826,102 @@ impl Extent {
         }
 
         Ok((records.len(), total_payload_bytes))
+    }
+
+    /// Replicate a contiguous `ForwardBatch` payload (`[len: u32 BE][payload]...`)
+    /// at `(start_offset, start_byte_pos)` under a single `replication_lock`:
+    /// single contiguous `memcpy` + single SIMD `crc32.update` + index populate.
+    pub fn replicate_raw_batch(
+        &self,
+        start_offset: Offset,
+        start_byte_pos: u64,
+        record_count: u32,
+        raw_records: &[u8],
+    ) -> Result<(usize, u64), StorageError> {
+        if record_count == 0 {
+            return Err(common::errors::InvalidFrameSnafu {
+                message: "replicate_raw_batch requires record_count > 0",
+            }
+            .build());
+        }
+
+        let _replication_guard = self
+            .replication_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if start_offset.0 < self.start_offset.0 {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stale forward batch: offset {} < extent start_offset {}",
+                    start_offset.0, self.start_offset.0
+                ),
+            }
+            .build());
+        }
+        let seq = start_offset.0 - self.start_offset.0;
+
+        let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
+        if start_offset != expected_offset {
+            return Err(ReplicationGapSnafu {
+                extent_id: self.id,
+                expected_offset,
+                received_offset: start_offset,
+            }
+            .build());
+        }
+
+        let expected_byte_pos = self.committed_bytes.load(Ordering::Acquire);
+        if start_byte_pos != expected_byte_pos {
+            return Err(ReplicationPositionMismatchSnafu {
+                extent_id: self.id,
+                expected_byte_pos,
+                received_byte_pos: start_byte_pos,
+            }
+            .build());
+        }
+
+        let limit = self.limit.load(Ordering::Acquire);
+        if limit != LIMIT_OPEN && seq.saturating_add(record_count as u64) > limit {
+            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+        }
+
+        let batch_bytes = raw_records.len() as u64;
+        if start_byte_pos + batch_bytes > self.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
+
+        Self::validate_raw_batch(raw_records, record_count)?;
+
+        unsafe {
+            let dst = self.buf.add(start_byte_pos as usize);
+            std::ptr::copy_nonoverlapping(raw_records.as_ptr(), dst, raw_records.len());
+            (&mut *self.hasher.get()).update(raw_records);
+        }
+
+        let new_count = self.record_count.load(Ordering::Relaxed) + record_count as u64;
+        self.record_count.store(new_count, Ordering::Relaxed);
+        let new_committed_bytes = start_byte_pos + batch_bytes;
+        self.committed_bytes
+            .store(new_committed_bytes, Ordering::Release);
+
+        let mut rel = 0usize;
+        let mut total_payload_bytes = 0u64;
+        for i in 0..record_count as u64 {
+            self.index_record(seq + i, start_byte_pos + rel as u64);
+            let len = u32::from_be_bytes([
+                raw_records[rel],
+                raw_records[rel + 1],
+                raw_records[rel + 2],
+                raw_records[rel + 3],
+            ]) as usize;
+            total_payload_bytes += len as u64;
+            rel += 4 + len;
+        }
+        self.committed_offset
+            .store(start_offset.0 + record_count as u64, Ordering::Release);
+
+        Ok((record_count as usize, total_payload_bytes))
     }
 
     /// Read `count` records starting from the given byte position in the arena.
