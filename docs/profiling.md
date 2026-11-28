@@ -124,3 +124,91 @@
   TOTAL        102058 ops/s    99.67 MB/s  12757366 appends  0 errors  |  avg 147us  p99 231us  p99.9 269us  max 1.3ms
 ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
 ```
+
+---
+
+## Hardware & Network Testbed (Nov 2026)
+
+| Role | Host Specs | OS / Kernel | Local Services |
+|------|------------|-------------|----------------|
+| **Node 1 (`en-tx1`)** | Intel Xeon Platinum 8255C @ 2.50 GHz, 16 vCPU | Linux `6.6.98-40.6.tl4.x86_64` | StreamManager, MySQL 8, PGSTY Silo (`:9000`) |
+| **Node 2 (`en-tx2`)** | Intel Xeon Gold 6133, 8 vCPU, 15 GiB RAM | Linux `6.6.98-40.6.tl4.x86_64` | MinIO (`:9000`) |
+
+- **Inter-node LAN RTT:** `0.293 ms`
+- **Raw TCP bandwidth (`iperf3`, Node 1 ↔ Node 2):**
+  - 1 TCP flow (`Node1 → Node2`): **`1.15 Gbps` (`143.8 MB/s`)**
+  - 4 TCP flows (`Node1 → Node2`): **`2.05 Gbps` (`256.3 MB/s`)**
+  - Bidirectional 4+4 TCP flows (`Node1 ↔ Node2`): **`1.53 + 2.12 = 3.65 Gbps` (`456 MB/s`)**
+
+---
+
+## Loopback RF=2 Hot-Path & Batching Evolution (`pipeline_append`)
+
+All runs: `4 senders × 16 in-flight` (64 total in-flight), RF=2 (`StorageClass::Memory`), `min=8 MiB`, `max=256 MiB`, `cache_extents=4`, `growth=8x`, `tikv-jemallocator`, FlatBuffers length-field RPC framing, `0` errors, `0` reconnects.
+
+| Milestone | Payload | Duration | Active Avg ops/s | Active Avg MB/s | Peak 5s Interval | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|----------|------------------|-----------------|------------------|-----|-----|-------|------------|
+| Pre-optimization baseline (`tracing`) | 1 KiB | 120s | `130,300` | `127.2 MB/s` | — | `453 µs` | — | `1.2 ms` | — |
+| `fastrace` + `logforth` migration (`8c7811a`) | 1 KiB | 120s | `133,700` | `130.6 MB/s` | — | `440 µs` | — | — | — |
+| Tier 1+2 hot-path batching & lock reduction (`511678b`) | 1 KiB | 120s | `230,800` | `225.4 MB/s` | — | `250 µs` | — | — | — |
+| Write-protocol batching (`AppendBatch`/`ForwardBatch`) + `writev` (`ae48240`) | **1 KiB** | 120s | **`292,362`** | **`285.51 MB/s`** | **`319,368` (`311.88 MB/s`)** | **`196 µs`** | **`295 µs`** | **`335 µs`** | `9.0 ms` (120s max) |
+| Same stack at **4 KiB** (`3a187dc`) | **4 KiB** | 30s | **`171,948`** | **`671.67 MB/s`** | **`182,627` (`713.39 MB/s`)** | **`338 µs`** | **`466 µs`** | **`515 µs`** | **`593 µs – 1.3 ms`** |
+
+4 KiB loopback per-interval output (`BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=30`, `5,158,445` appends = `~19.68 GiB`, ~78 × 256 MiB extent rollovers):
+
+```text
+  Pipeline Append Benchmark  |  senders=4  payload=4096B  RF=2  pipeline=16  cache_extents=4  growth=8x
+   elapsed     ops/sec      MB/sec   appends    errors    reconn       avg       p99     p99.9       max
+  --------  ----------  ----------  --------  --------  --------  --------  --------  --------  --------
+      5.0s      124061   484.61 MB    620304         0         0     502us     742us     1.1ms     5.5ms
+     10.0s      179283   700.33 MB    896416         0         0     343us     473us     519us     802us
+     15.0s      182627   713.39 MB    913136         0         0     336us     466us     515us     971us
+     20.0s      182048   711.12 MB    910240         0         0     338us     454us     493us     593us
+     25.0s      181978   710.85 MB    909888         0         0     338us     456us     538us     977us
+     30.0s      181692   709.74 MB    908461         0         0     338us     470us     715us     1.3ms
+```
+
+---
+
+## 2-Node Cross-Machine RF=2 S3 Single-Stream Evolution (`pipeline_append_cluster`)
+
+Setup: Node 1 (`en-tx1`, Primary → local Silo) + Node 2 (`en-tx2`, Secondary), `4 senders × 16 in-flight`, `StorageClass::S3`, `min=8 MiB`, `max=256 MiB`, `cache_extents=4`, `growth=2x`, `s3_compression="none"`, 60s sustained runs, `0` errors, `0` reconnects.
+
+| Stage | Payload | Active Avg ops/s | Active Avg MB/s | Peak 5s MB/s | Avg / p99 / p99.9 | 60s Max (Clean Rollover Window) | Primary Rollover | S3 Encode Time | EN1 / EN2 RSS |
+|-------|---------|------------------|-----------------|--------------|-------------------|---------------------------------|------------------|----------------|---------------|
+| **Baseline** | 1 KiB | `65,706` (`60.7k` w/ trailing tick) | `64.2 MB/s` | `69.0 MB/s` | `959 µs` / `1.2 ms` / `1.9 ms` | `~600 ms` (`92–94 ms` every ~4s) | `~92,000 µs` | `~906 ms` (sync) | `~2.6 GiB` |
+| **+ Rollover pool recycling + async standby prealloc + `mmap` `ExtentIndex`** | 1 KiB | `73,970` (`68.3k` w/ trailing tick) | `72.2 MB/s` | `77.5 MB/s` | `852 µs` / `1.2 ms` / `1.9 ms` | `568.8 ms` (`17.0 ms` clean) | **`1–9 µs`** | `~906 ms` (sync) | **`1.32 / 1.30 GiB`** |
+| **+ Off-lock `spawn_blocking` single-alloc S3 encode + `Bytes` upload (`a4e401f`)** | **1 KiB** | `70,120` (`64.7k` w/ trailing tick) | `68.5 MB/s` | `71.4 MB/s` | `898 µs` / `1.1 ms` / `1.9 ms` | **`96.8 ms`** (**`2.3–4.2 ms`** clean!) | **`2–8 µs`** | **`~246 ms`** (off-lock) | **`1.31 / 1.30 GiB`** |
+| **Same stack at 4 KiB (`3a187dc`)** | **4 KiB** | **`34,811`** | **`136.0 MB/s`** | **`141.7 MB/s`** | `1.8 ms` / `2.2 ms` / `3.8 ms` | `368.9 ms` (ramp-up; steady `93–99 ms`) | **`2 µs`** | `~240 ms` (off-lock) | **`1.31 / 1.30 GiB`** |
+
+### Root Causes Identified & Fixed
+1. **92 ms rollover stall & 2× RSS bloat (`extent.rs`, `stream.rs`):** `Extent::index` used `std::alloc::alloc_zeroed(256 MiB)`; under jemalloc, dirty chunk reuse triggered synchronous `memset(0)` across all 65,536 pages (~85 ms + 256 MiB wasted physical RSS per 256 MiB extent). Secondary `register_extent_if_absent` never recycled from `extent_pool`, and Primary popped before evicting. Switching `ExtentIndex` to `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` + evict-before-pop recycling + off-lock `spawn_blocking` standby pre-allocation dropped Primary rollover to **`2–8 µs`**, Secondary `ForwardInitExtent` to **`0.16–0.60 ms`**, and RSS by **~50%**.
+2. **300–600 ms periodic stalls (`s3_flusher.rs`, `s3_codec.rs`, `s3.rs`):** `s3_flusher` called `encode_extent_range` synchronously inside `stream.with_extent(...)`, holding `stream.inner.read()` and starving a Tokio async worker thread for **~906 ms** while reallocating an un-sized `Vec<u8>` ~20×, allocating 4,080 per-chunk `Vec`s, copying 256 MiB twice, and cloning the 256 MiB `Vec<u8>` on `upload()`. Snapshotting `Bytes` + chunk offsets in ~20 µs, encoding in one pre-sized allocation on `spawn_blocking`, and uploading `Bytes` cut encode time **3.7×** (`906 → 246 ms`) and eliminated all `300–600 ms` spikes.
+3. **141.7 MB/s single-stream 4 KiB ceiling:** Matches `iperf3` single-TCP-flow line rate (`1.15 Gbps` = `143.8 MB/s`) and sequential single-extent Silo flush rate (`1.92 s` / 256 MiB ≈ `133 MB/s`).
+
+---
+
+## 2-Node Cross-Machine Bidirectional 8-Stream RF=2 S3 (`concurrent_multi_stream_cluster`)
+
+After adding **4-way sharded `DownstreamPool`** (`downstream_conns_per_peer = 4`, keyed by `(peer_addr, stream_id % 4)` preserving strict per-stream FIFO), **4-way concurrent `s3_flusher`** (`s3_flush_concurrency = 4`), **primary-count-balanced `Allocator::pick_nodes()`**, and **self-healing `DeferredSuccessor` backpressure recovery** (`2dfdfe2`):
+
+Setup: `8` S3 streams (`RF=2`, `max_extent=64 MiB`, `cache_extents=4`, `growth=8x`), automatically balanced **`4` primaries on Node 1 (`en-tx1` → local Silo)** + **`4` primaries on Node 2 (`en-tx2` → local MinIO)**, co-located benchmark clients (`2` writers/stream × `16` pipeline = `8` writers per host), 60s sustained runs.
+
+### 1 KiB Payload (`BENCH_PAYLOAD_BYTES=1024`)
+
+| Direction / Node | 60s Avg ops/s | 60s Avg MB/s | Peak 5s | 60s Appends | Errors / Reconn | Avg | p99 | p99.9 | Max | S3 Extents Flushed | RSS |
+|------------------|---------------|--------------|---------|-------------|-----------------|-----|-----|-------|-----|--------------------|-----|
+| **Node 1 (`en-tx1 → Silo`)** | `97,057` | `94.78 MB/s` | `107.1k` (`104.6 MB/s`) | `5,823,648` | `0` / `0` | `1.3 ms` | `4.2 ms` | `27.8 ms` | `207.6 ms` | `90` | `2.54 GiB` |
+| **Node 2 (`en-tx2 → MinIO`)** | `105,618` | `103.14 MB/s` | `115.9k` (`113.2 MB/s`) | `6,337,206` | `0` / `0` | `1.2 ms` | `5.4 ms` | `29.3 ms` | `208.4 ms` | `100` | `2.66 GiB` |
+| **Combined 2-Node Cluster** | **`202,675 ops/s`** | **`197.92 MB/s`** | **`223.0k` (`217.7 MB/s`)** | **`12,160,854` (`11.60 GiB`)** | **`0` / `0`** | — | — | — | — | **`190` (`~11.9 GiB`)** | — |
+
+### 4 KiB Payload (`BENCH_PAYLOAD_BYTES=4096`)
+
+| Direction / Node | 60s Avg ops/s | 60s Avg MB/s | Peak 5s | 60s Appends | Errors / Reconn | Avg | p99 | p99.9 | Max | S3 Extents Flushed | RSS |
+|------------------|---------------|--------------|---------|-------------|-----------------|-----|-----|-------|-----|--------------------|-----|
+| **Node 1 (`en-tx1 → Silo`)** | `30,654` | `119.74 MB/s` | `34.4k` (`134.6 MB/s`) | `1,839,347` | `0` / `0` | `4.2 ms` | `13.9 ms` | `94.1 ms` | `131.8 ms` | `114` | `2.54 GiB` |
+| **Node 2 (`en-tx2 → MinIO`)** | `40,472` | `158.09 MB/s` | `46.6k` (`182.2 MB/s`) | `2,430,435` | `0` (`69` auto-resumes) | `3.0 ms` | `11.8 ms` | `93.3 ms` | `256.1 ms` | `151` | `2.79 GiB` |
+| **Combined 2-Node Cluster** | **`71,126 ops/s`** | **`277.83 MB/s`** | **`79.6k` (`311.0 MB/s`)** | **`4,269,782` (`16.29 GiB`)** | **`0`** | — | — | — | — | **`265` (`~16.6 GiB`)** | — |
+
+- **1 KiB scaling:** **`2.9×`** ops/sec over single-stream (`70.1k → 202.7k ops/s`, peaking at **`223k ops/s`**) with `0` errors, `0` reconnects, and `0` S3 backpressure events.
+- **4 KiB scaling:** **`2.2×`** peak bandwidth over single-stream (`141.7 → 311.0 MB/s`, **`277.8 MB/s`** sustained 60s average), pushing `en-tx2` to its local MinIO disk ceiling where **69/69** transient S3 backpressure pauses self-healed within the same epoch with `0` errors.

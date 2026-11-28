@@ -117,20 +117,32 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec single-threaded (~10ns/append) and ~950M compressed `AtomicU32` index lookups/sec.
 
-### End-to-end (`pipeline_append`, RF=2 broadcast replication)
+### End-to-end Loopback (`pipeline_append`, RF=2 broadcast replication)
 
-`RUST_LOG=warn cargo bench --bench pipeline_append` — 120s sustained run over loopback TCP: 4 senders, 16 in-flight per sender (64 total in-flight), 1 KiB payload, RF=2, `cache_extents=4`, 8x adaptive extent growth, 0 errors, 0 reconnects:
+`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs: 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
-| Metric | Value |
-|--------|-------|
-| Sustained throughput (120s avg) | **292,362 ops/s (285.51 MB/s)** (`36.55M` appends) |
-| Peak 5s interval throughput | **319,368 ops/s (311.88 MB/s)** |
-| Avg latency | **196 µs** |
-| p99 latency | **295 µs** |
-| p99.9 latency | **335 µs** |
-| Max latency | **9.0 ms** |
+| Payload | Run | Active Avg Throughput | Peak 5s Interval | Avg Latency | p99 | p99.9 | Steady Max |
+|---------|-----|-----------------------|------------------|-------------|-----|-------|------------|
+| **1 KiB** | 120s | **292,362 ops/s (285.51 MB/s)** (`36.55M` appends) | **319,368 ops/s (311.88 MB/s)** | **196 µs** | **295 µs** | **335 µs** | **9.0 ms** (120s max) |
+| **4 KiB** | 30s | **171,948 ops/s (671.67 MB/s)** (`5.16M` appends, `19.7 GiB`) | **182,627 ops/s (713.39 MB/s)** | **338 µs** | **466 µs** | **515 µs** | **593 µs – 1.3 ms** |
 
-End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, and zero-split FlatBuffers metadata decoding — lifted sustained throughput from `130.3k` to **`292.4k ops/s`** (**+124.4% / 2.24×**) while cutting avg latency from `453 µs` to **`196 µs`** (**-56.7%**) and p99.9 latency from `1.2 ms` to **`335 µs`** (**-72.1%**).
+End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, and zero-split FlatBuffers metadata decoding — lifted 1 KiB loopback throughput from `130.3k` to **`292.4k ops/s`** (**+124.4% / 2.24×**) while cutting avg latency from `453 µs` to **`196 µs`** (**-56.7%**) and p99.9 latency from `1.2 ms` to **`335 µs`** (**-72.1%**).
+
+### 2-Node Cross-Machine RF=2 S3 Cluster (`pipeline_append_cluster` & `concurrent_multi_stream_cluster`)
+
+Measured across two Linux hosts (`Intel Xeon Platinum 8255C` 16 vCPU + `Intel Xeon Gold 6133` 8 vCPU, `0.293 ms` LAN RTT, `iperf3` raw TCP ceiling: `1.15 Gbps` single-flow / `2.05 Gbps` 4-flow / `3.65 Gbps` bidirectional 4+4), `StorageClass::S3`, RF=2, with local Silo / MinIO S3 containers (`s3_compression = "none"`, `downstream_conns_per_peer = 4`, `s3_flush_concurrency = 4`):
+
+| Workload (60s sustained) | Payload | Sustained ops/s | Sustained MB/s | Peak 5s MB/s | Total Appends | Avg / p99 | Errors | S3 Extents Flushed |
+|--------------------------|---------|-----------------|----------------|--------------|---------------|-----------|--------|--------------------|
+| Single-stream (1 primary) | **1 KiB** | **70,120** | **68.5 MB/s** | **71.4 MB/s** | `4.21M` (`4.01 GiB`) | `0.9 ms` / `1.1 ms` | `0` | `20` (256 MiB) |
+| Single-stream (1 primary) | **4 KiB** | **34,811** | **136.0 MB/s** | **141.7 MB/s** | `2.09M` (`7.97 GiB`) | `1.8 ms` / `2.2 ms` | `0` | `35` (256 MiB) |
+| **8-stream bidirectional (`4 + 4` primaries)** | **1 KiB** | **202,675** | **197.9 MB/s** | **217.7 MB/s** | `12.16M` (`11.60 GiB`) | `1.2–1.3 ms` / `4.2–5.4 ms` | `0` | `190` (64 MiB) |
+| **8-stream bidirectional (`4 + 4` primaries)** | **4 KiB** | **71,126** | **277.8 MB/s** | **311.0 MB/s** | `4.27M` (`16.29 GiB`) | `3.0–4.2 ms` / `11.8–13.9 ms` | `0` | `265` (64 MiB) |
+
+Key cluster-level optimizations validated in these runs (see [docs/profiling.md](docs/profiling.md) for full root-cause breakdowns and stage-by-stage measurements):
+- **Demand-paged `mmap` `ExtentIndex` + pool recycling + async standby pre-allocation** reduced 256 MiB Primary `seal_and_create` from `~92 ms` to **`2–8 µs`**, Secondary `ForwardInitExtent` from `~92 ms` to **`0.16–0.60 ms`**, and physical ExtentNode RSS by **~50%** (`~2.6 GiB → ~1.3 GiB`).
+- **Off-lock `spawn_blocking` single-allocation S3 encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
+- **4-way sharded `DownstreamPool` + 4-way concurrent `s3_flusher` + primary-balanced `Allocator` + self-healing backpressure recovery** broke the `1.15 Gbps` single-TCP-flow ceiling (`141.7 MB/s` → **`311.0 MB/s`** peak bidirectional) while self-healing 69/69 transient local MinIO flush stalls within the same epoch with `0` errors.
 
 The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check (`AtomicU32`), leader election (`AtomicU64`), arena write (atomic cursors), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`), and in-flight decrement (`AtomicU64`) all execute without any Mutex acquisition. The only synchronization on the critical path is uncontended `parking_lot::RwLock` read locks (~1 atomic each, amortized once per batch).
 
@@ -197,7 +209,19 @@ cargo test
 ### Run Benchmarks
 
 ```bash
-cargo bench
+# Micro-benchmark (store handle_frame path)
+cargo bench -p extent-node --bench store_append
+
+# Loopback RF=2 pipeline benchmark (configurable payload & duration)
+BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=30 cargo bench --bench pipeline_append
+
+# External cluster single-stream S3 benchmark
+STREAM_MANAGER_ADDR=127.0.0.1:9800 BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=60 \
+  cargo bench --bench pipeline_append_cluster
+
+# External cluster multi-stream S3 benchmark (optional BENCH_PRIMARY_FILTER for distributed clients)
+STREAM_MANAGER_ADDR=127.0.0.1:9800 BENCH_STREAMS=8 BENCH_WRITERS=2 BENCH_PIPELINE=16 \
+  BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=60 cargo bench --bench concurrent_multi_stream_cluster
 ```
 
 ## Implementation Status
