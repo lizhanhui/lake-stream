@@ -219,7 +219,7 @@ pub struct Extent {
     /// Internal index mapping sequence number → byte position (compressed u32).
     /// Entry i holds the byte_pos for the i-th record appended to this extent.
     /// Capacity = extent_capacity / MIN_RECORD_SIZE.
-    index: Box<[AtomicU32]>,
+    index: ExtentIndex,
 
     /// Bitmap of extent lifecycle flags (AtomicU8):
     /// - `FLAG_INIT_FORWARD` (0x01): prepend ForwardInitExtent before first Forward
@@ -259,6 +259,103 @@ pub struct Extent {
     flushed_at: OnceLock<Instant>,
 }
 
+/// Demand-paged zero-initialized `[AtomicU32]` index backing an [`Extent`].
+///
+/// On Unix, allocates directly via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` so the
+/// kernel supplies lazy zero-filled pages (~20 µs, no synchronous `memset`, and
+/// physical RSS proportional only to written records rather than `capacity`
+/// bytes — avoiding ~85 ms stalls and 256 MiB wasted RSS under jemalloc's
+/// `alloc_zeroed`).
+struct ExtentIndex {
+    ptr: NonNull<AtomicU32>,
+    len: usize,
+    #[cfg(unix)]
+    mapped_bytes: usize,
+    #[cfg(not(unix))]
+    layout: Layout,
+}
+
+// SAFETY: `ExtentIndex` uniquely owns a memory region of `len` `AtomicU32`s.
+// Concurrent element access is mediated by `AtomicU32` operations.
+unsafe impl Send for ExtentIndex {}
+unsafe impl Sync for ExtentIndex {}
+
+impl ExtentIndex {
+    fn new(len: usize) -> Self {
+        let len = len.max(1);
+        let byte_len = len
+            .checked_mul(std::mem::size_of::<AtomicU32>())
+            .expect("index byte size overflow");
+
+        #[cfg(unix)]
+        {
+            // SAFETY: Anonymous private mapping of `byte_len` zero-filled bytes.
+            // `mmap` returns page-aligned memory, which satisfies `AtomicU32`'s
+            // 4-byte alignment requirement. `0u32 == INDEX_UNSET`.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    byte_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED || raw.is_null() {
+                let layout = Layout::from_size_align(byte_len, std::mem::align_of::<AtomicU32>())
+                    .expect("invalid index layout");
+                std::alloc::handle_alloc_error(layout);
+            }
+            Self {
+                ptr: NonNull::new(raw as *mut AtomicU32).unwrap(),
+                len,
+                mapped_bytes: byte_len,
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let layout = Layout::from_size_align(byte_len, std::mem::align_of::<AtomicU32>())
+                .expect("invalid index layout");
+            // SAFETY: layout is valid, nonzero size. alloc_zeroed returns zeroed memory.
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Self {
+                ptr: NonNull::new(raw as *mut AtomicU32).unwrap(),
+                len,
+                layout,
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for ExtentIndex {
+    type Target = [AtomicU32];
+
+    #[inline]
+    fn deref(&self) -> &[AtomicU32] {
+        // SAFETY: `ptr` points to `len` initialized `AtomicU32` elements for the
+        // lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for ExtentIndex {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.mapped_bytes);
+        }
+        #[cfg(not(unix))]
+        unsafe {
+            dealloc(self.ptr.as_ptr() as *mut u8, self.layout);
+        }
+    }
+}
+
 // SAFETY: The raw write pointer `buf` is derived from Arc<ArenaBuffer> and only
 // used for non-overlapping writes mediated by atomic cursors. The ArenaBuffer
 // itself is Send+Sync, and all concurrent access is bounded by atomic cursors.
@@ -282,30 +379,11 @@ impl Extent {
         });
         let buf = arena.ptr.as_ptr();
 
-        // Allocate the index with alloc_zeroed: the OS provides pre-zeroed pages
-        // (MAP_ANONYMOUS) at near-zero cost, avoiding a 13M+ iteration init loop
-        // that caused ~80ms stalls. INDEX_UNSET == 0, so zeroed memory is correct.
+        // Allocate the index directly via mmap(MAP_PRIVATE | MAP_ANONYMOUS) on
+        // Unix so the OS provides lazy zero-filled pages (~20 µs, no synchronous
+        // memset under jemalloc). INDEX_UNSET == 0, so zeroed memory is correct.
         let index_capacity = (capacity / MIN_RECORD_SIZE).max(1) as usize;
-        let index = {
-            let index_layout = Layout::from_size_align(
-                index_capacity * std::mem::size_of::<AtomicU32>(),
-                std::mem::align_of::<AtomicU32>(),
-            )
-            .expect("invalid index layout");
-            // SAFETY: layout is valid, nonzero size. alloc_zeroed returns zeroed memory.
-            // AtomicU32 has the same layout as u32, and 0u32 == INDEX_UNSET.
-            let index_ptr = unsafe { std::alloc::alloc_zeroed(index_layout) };
-            if index_ptr.is_null() {
-                std::alloc::handle_alloc_error(index_layout);
-            }
-            // SAFETY: alloc_zeroed returned a valid allocation of index_capacity * 4 bytes,
-            // all zeroed. AtomicU32 is repr-compatible with u32. We reconstruct the Vec
-            // from the raw parts so it can be converted to Box<[AtomicU32]>.
-            unsafe {
-                Vec::from_raw_parts(index_ptr as *mut AtomicU32, index_capacity, index_capacity)
-            }
-            .into_boxed_slice()
-        };
+        let index = ExtentIndex::new(index_capacity);
 
         Self {
             id,
@@ -413,19 +491,7 @@ impl Extent {
 
         // Reallocate the index array for the new capacity.
         let index_capacity = (new_capacity / MIN_RECORD_SIZE).max(1) as usize;
-        let index_layout = Layout::from_size_align(
-            index_capacity * std::mem::size_of::<AtomicU32>(),
-            std::mem::align_of::<AtomicU32>(),
-        )
-        .expect("invalid index layout");
-        let index_ptr = unsafe { std::alloc::alloc_zeroed(index_layout) };
-        if index_ptr.is_null() {
-            std::alloc::handle_alloc_error(index_layout);
-        }
-        self.index = unsafe {
-            Vec::from_raw_parts(index_ptr as *mut AtomicU32, index_capacity, index_capacity)
-        }
-        .into_boxed_slice();
+        self.index = ExtentIndex::new(index_capacity);
     }
 
     /// Append a message. Returns the assigned logical offset and the byte
@@ -2085,5 +2151,48 @@ mod tests {
             .unwrap();
         assert_eq!(secondary.try_verify_checksum(), Some(true));
         assert!(secondary.is_sealed());
+    }
+
+    #[test]
+    fn extent_index_mmap_zero_init_reset_and_resize() {
+        let mut ext = Extent::with_capacity(ExtentId(0), Offset(0), 64 * 1024, Epoch(0));
+        assert_eq!(ext.index.len(), (64 * 1024 / MIN_RECORD_SIZE) as usize);
+        // Demand-paged anonymous mapping starts zeroed (INDEX_UNSET == 0).
+        assert_eq!(ext.index[0].load(Ordering::Acquire), INDEX_UNSET);
+        assert_eq!(
+            ext.index[ext.index.len() - 1].load(Ordering::Acquire),
+            INDEX_UNSET
+        );
+
+        let r0 = ext.append(Bytes::from_static(b"first")).unwrap();
+        let r1 = ext.append(Bytes::from_static(b"second")).unwrap();
+        assert_eq!(ext.index_lookup(0), Some(r0.byte_pos));
+        assert_eq!(ext.index_lookup(1), Some(r1.byte_pos));
+        assert_eq!(ext.read(r0.byte_pos, 2).unwrap().len(), 2);
+        assert_eq!(
+            ext.read(r1.byte_pos, 1).unwrap()[0],
+            Bytes::from_static(b"second")
+        );
+
+        // Recycling via reset keeps the mmap index in place and overwrites slots as written.
+        ext.reset(ExtentId(1), Offset(100), Epoch(1));
+        let r2 = ext.append(Bytes::from_static(b"recycled")).unwrap();
+        assert_eq!(r2.offset, Offset(100));
+        assert_eq!(ext.index_lookup(0), Some(r2.byte_pos));
+        let msgs = ext.read(r2.byte_pos, 10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0], Bytes::from_static(b"recycled"));
+        drop(msgs);
+
+        // Resizing replaces the mmap index with a freshly zero-initialized mapping.
+        ext.resize(128 * 1024);
+        ext.reset(ExtentId(2), Offset(200), Epoch(2));
+        assert_eq!(ext.index.len(), (128 * 1024 / MIN_RECORD_SIZE) as usize);
+        assert_eq!(ext.index[0].load(Ordering::Acquire), INDEX_UNSET);
+        let r3 = ext.append(Bytes::from_static(b"resized")).unwrap();
+        assert_eq!(ext.index_lookup(0), Some(r3.byte_pos));
+        let msgs = ext.read(r3.byte_pos, 10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0], Bytes::from_static(b"resized"));
     }
 }

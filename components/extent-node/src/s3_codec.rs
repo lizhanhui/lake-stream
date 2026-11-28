@@ -233,6 +233,147 @@ pub fn s3_key(namespace: &str, stream_id: StreamId, start_offset: u64, end_offse
 
 // ── Encode ──────────────────────────────────────────────────────────────────
 
+/// Lightweight zero-copy snapshot of a sealed extent's range and chunk boundaries.
+///
+/// Captured in microseconds under `stream.inner.read()` so the lock can be
+/// released immediately and the heavy encoding + CRC32 work can run on a
+/// background blocking thread (`tokio::task::spawn_blocking`) without blocking
+/// Tokio async workers or stream rollovers.
+pub struct ExtentFlushSnapshot {
+    pub stream_id: StreamId,
+    pub start_offset: u64,
+    pub actual_end_offset: u64,
+    pub record_count: u32,
+    pub data: Bytes,
+    pub chunk_starts: Vec<u32>,
+}
+
+impl ExtentFlushSnapshot {
+    /// Capture a zero-copy snapshot of `[extent.start_offset, min(end_offset, local_end))`.
+    pub fn from_extent(stream_id: StreamId, extent: &Extent, end_offset: u64) -> Self {
+        let start_offset = extent.start_offset.0;
+        let local_count = extent.message_count() as u32;
+        let requested_count = if end_offset > start_offset {
+            (end_offset - start_offset) as u32
+        } else {
+            0
+        };
+        let record_count = std::cmp::min(requested_count, local_count);
+        if record_count < requested_count {
+            log::warn!(
+                "encode_extent_range: local count ({local_count}) < requested ({requested_count}) \
+                 for stream {stream_id} at [{start_offset}, {end_offset}), \
+                 encoding {record_count} records under partial key",
+            );
+        }
+        let actual_end_offset = start_offset + record_count as u64;
+
+        let data: Bytes = if record_count == 0 {
+            Bytes::new()
+        } else {
+            let full_data = extent.committed_data();
+            let local_end_seq = record_count as u64;
+            let byte_end = extent
+                .index_lookup(local_end_seq)
+                .map(|bp| bp as usize)
+                .unwrap_or(full_data.len());
+            full_data.slice(0..byte_end)
+        };
+
+        let chunk_count = if record_count == 0 {
+            0
+        } else {
+            record_count.div_ceil(S3_INDEX_INTERVAL)
+        };
+
+        let mut chunk_starts = Vec::with_capacity(chunk_count as usize);
+        for i in 0..chunk_count {
+            let chunk_start_seq = (i * S3_INDEX_INTERVAL) as u64;
+            let byte_start = if chunk_start_seq == 0 {
+                0u32
+            } else {
+                extent.index_lookup(chunk_start_seq).unwrap_or(0) as u32
+            };
+            chunk_starts.push(byte_start);
+        }
+
+        Self {
+            stream_id,
+            start_offset,
+            actual_end_offset,
+            record_count,
+            data,
+            chunk_starts,
+        }
+    }
+
+    /// Encode this snapshot into the S3 `.dat` file format (`header + index + data`)
+    /// using a single pre-sized allocation (no realloc cascades or extra full-extent copies).
+    pub fn encode(self, compression: Compression) -> Vec<u8> {
+        let chunk_count = self.chunk_starts.len() as u32;
+        let index_size = self.chunk_starts.len() * 4;
+        let header_and_index_len = S3_EXTENT_HEADER_SIZE + index_size;
+
+        let mut out = Vec::with_capacity(header_and_index_len + self.data.len());
+        // Reserve space for header + chunk index up front; filled in place below.
+        out.resize(header_and_index_len, 0);
+
+        match compression {
+            Compression::None => {
+                // Fast path: chunk offsets equal raw chunk start byte positions;
+                // copy raw arena payload once directly into `out`.
+                for (i, &offset) in self.chunk_starts.iter().enumerate() {
+                    let pos = S3_EXTENT_HEADER_SIZE + i * 4;
+                    out[pos..pos + 4].copy_from_slice(&offset.to_be_bytes());
+                }
+                out.extend_from_slice(&self.data);
+            }
+            Compression::Zstd | Compression::Lz4 => {
+                let data_len = self.data.len();
+                for i in 0..self.chunk_starts.len() {
+                    let byte_start = self.chunk_starts[i] as usize;
+                    let byte_end = if i + 1 < self.chunk_starts.len() {
+                        self.chunk_starts[i + 1] as usize
+                    } else {
+                        data_len
+                    };
+                    let compressed_offset = (out.len() - header_and_index_len) as u32;
+                    let idx_pos = S3_EXTENT_HEADER_SIZE + i * 4;
+                    out[idx_pos..idx_pos + 4].copy_from_slice(&compressed_offset.to_be_bytes());
+
+                    let raw_chunk = &self.data[byte_start..byte_end];
+                    let compressed_chunk = compression.compress(raw_chunk);
+                    out.extend_from_slice(&compressed_chunk);
+                }
+            }
+        }
+
+        let data_size = (out.len() - header_and_index_len) as u32;
+
+        // CRC32 over index + compressed data (contiguous slice in `out`).
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&out[S3_EXTENT_HEADER_SIZE..]);
+        let crc32 = hasher.finalize();
+
+        let header = S3ExtentHeader {
+            magic: S3_EXTENT_MAGIC,
+            version: S3_EXTENT_VERSION,
+            flags: 0,
+            stream_id: self.stream_id.0 as u64,
+            start_offset: self.start_offset,
+            end_offset: self.actual_end_offset,
+            record_count: self.record_count,
+            index_interval: S3_INDEX_INTERVAL,
+            chunk_count,
+            data_size,
+            crc32,
+            compression,
+        };
+        out[..S3_EXTENT_HEADER_SIZE].copy_from_slice(&header.encode());
+        out
+    }
+}
+
 /// Encode a sealed extent into the S3 file format with chunk-based compression.
 ///
 /// Records are grouped into chunks of `S3_INDEX_INTERVAL` (64) records each.
@@ -243,89 +384,8 @@ pub fn s3_key(namespace: &str, stream_id: StreamId, start_offset: u64, end_offse
 /// The extent must be sealed. Returns the complete file bytes
 /// (header + chunk index + compressed data).
 pub fn encode_extent(stream_id: StreamId, extent: &Extent, compression: Compression) -> Vec<u8> {
-    let data: Bytes = extent.committed_data();
-    let record_count = extent.message_count() as u32;
-    let start_offset = extent.start_offset.0;
-    let end_offset = start_offset + record_count as u64;
-
-    // Number of chunks: ceil(record_count / interval).
-    let chunk_count = if record_count == 0 {
-        0
-    } else {
-        record_count.div_ceil(S3_INDEX_INTERVAL)
-    };
-
-    // Build chunks: split committed data into groups of 64 records, compress each.
-    let mut chunk_offsets: Vec<u32> = Vec::with_capacity(chunk_count as usize);
-    let mut compressed_data: Vec<u8> = Vec::new();
-
-    for i in 0..chunk_count {
-        let chunk_start_seq = (i * S3_INDEX_INTERVAL) as u64;
-        let chunk_end_seq =
-            std::cmp::min(((i + 1) * S3_INDEX_INTERVAL) as u64, record_count as u64);
-
-        // Determine byte range for this chunk's records in the raw arena data.
-        let byte_start = if chunk_start_seq == 0 {
-            0usize
-        } else {
-            extent.index_lookup(chunk_start_seq).unwrap_or(0) as usize
-        };
-
-        let byte_end = if chunk_end_seq >= record_count as u64 {
-            // Last chunk: goes to the end of committed data.
-            data.len()
-        } else {
-            extent
-                .index_lookup(chunk_end_seq)
-                .unwrap_or(data.len() as u64) as usize
-        };
-
-        let raw_chunk = &data[byte_start..byte_end];
-
-        // Record offset of this compressed chunk in the data section.
-        chunk_offsets.push(compressed_data.len() as u32);
-
-        // Compress and append.
-        let compressed_chunk = compression.compress(raw_chunk);
-        compressed_data.extend_from_slice(&compressed_chunk);
-    }
-
-    let data_size = compressed_data.len() as u32;
-
-    // Build chunk index bytes.
-    let index_size = chunk_count as usize * 4;
-    let mut index_bytes = Vec::with_capacity(index_size);
-    for offset in &chunk_offsets {
-        index_bytes.extend_from_slice(&offset.to_be_bytes());
-    }
-
-    // CRC32 over index + compressed data.
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&index_bytes);
-    hasher.update(&compressed_data);
-    let crc32 = hasher.finalize();
-
-    let header = S3ExtentHeader {
-        magic: S3_EXTENT_MAGIC,
-        version: S3_EXTENT_VERSION,
-        flags: 0,
-        stream_id: stream_id.0 as u64,
-        start_offset,
-        end_offset,
-        record_count,
-        index_interval: S3_INDEX_INTERVAL,
-        chunk_count,
-        data_size,
-        crc32,
-        compression,
-    };
-
-    let total_size = S3_EXTENT_HEADER_SIZE + index_size + compressed_data.len();
-    let mut out = Vec::with_capacity(total_size);
-    out.extend_from_slice(&header.encode());
-    out.extend_from_slice(&index_bytes);
-    out.extend_from_slice(&compressed_data);
-    out
+    let end_offset = extent.start_offset.0 + extent.message_count();
+    ExtentFlushSnapshot::from_extent(stream_id, extent, end_offset).encode(compression)
 }
 
 /// Encode a sealed extent for S3 upload, respecting an authoritative end_offset.
@@ -346,107 +406,9 @@ pub fn encode_extent_range(
     compression: Compression,
     end_offset: u64,
 ) -> (Vec<u8>, u64) {
-    let start_offset = extent.start_offset.0;
-    let local_count = extent.message_count() as u32;
-    let requested_count = if end_offset > start_offset {
-        (end_offset - start_offset) as u32
-    } else {
-        0
-    };
-    // Use min(requested, local) — encode what we have, up to what's requested.
-    let record_count = std::cmp::min(requested_count, local_count);
-    if record_count < requested_count {
-        log::warn!(
-            "encode_extent_range: local count ({local_count}) < requested ({requested_count}) \
-             for stream {stream_id} at [{start_offset}, {end_offset}), \
-             encoding {record_count} records under partial key",
-        );
-    }
-    let actual_end_offset = start_offset + record_count as u64;
-
-    // Determine the byte range for the requested records.
-    let data: Bytes = if record_count == 0 {
-        Bytes::new()
-    } else {
-        let full_data = extent.committed_data();
-        let local_end_seq = record_count as u64;
-        let byte_end = extent
-            .index_lookup(local_end_seq)
-            .map(|bp| bp as usize)
-            .unwrap_or(full_data.len());
-        full_data.slice(0..byte_end)
-    };
-
-    // Number of chunks: ceil(record_count / interval).
-    let chunk_count = if record_count == 0 {
-        0
-    } else {
-        record_count.div_ceil(S3_INDEX_INTERVAL)
-    };
-
-    // Build chunks: split data into groups of 64 records, compress each.
-    let mut chunk_offsets: Vec<u32> = Vec::with_capacity(chunk_count as usize);
-    let mut compressed_data: Vec<u8> = Vec::new();
-
-    for i in 0..chunk_count {
-        let chunk_start_seq = (i * S3_INDEX_INTERVAL) as u64;
-        let chunk_end_seq =
-            std::cmp::min(((i + 1) * S3_INDEX_INTERVAL) as u64, record_count as u64);
-
-        let byte_start = if chunk_start_seq == 0 {
-            0usize
-        } else {
-            extent.index_lookup(chunk_start_seq).unwrap_or(0) as usize
-        };
-
-        let byte_end = if chunk_end_seq >= record_count as u64 {
-            data.len()
-        } else {
-            extent
-                .index_lookup(chunk_end_seq)
-                .unwrap_or(data.len() as u64) as usize
-        };
-
-        let raw_chunk = &data[byte_start..byte_end];
-        chunk_offsets.push(compressed_data.len() as u32);
-        let compressed_chunk = compression.compress(raw_chunk);
-        compressed_data.extend_from_slice(&compressed_chunk);
-    }
-
-    let data_size = compressed_data.len() as u32;
-
-    let index_size = chunk_count as usize * 4;
-    let mut index_bytes = Vec::with_capacity(index_size);
-    for offset in &chunk_offsets {
-        index_bytes.extend_from_slice(&offset.to_be_bytes());
-    }
-
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&index_bytes);
-    hasher.update(&compressed_data);
-    let crc32 = hasher.finalize();
-
-    let header = S3ExtentHeader {
-        magic: S3_EXTENT_MAGIC,
-        version: S3_EXTENT_VERSION,
-        flags: 0,
-        stream_id: stream_id.0 as u64,
-        start_offset,
-        end_offset: actual_end_offset,
-        record_count,
-        index_interval: S3_INDEX_INTERVAL,
-        chunk_count,
-        data_size,
-        crc32,
-        compression,
-    };
-
-    let total_size = S3_EXTENT_HEADER_SIZE + index_size + compressed_data.len();
-    let mut out = Vec::with_capacity(total_size);
-    out.extend_from_slice(&header.encode());
-    out.extend_from_slice(&index_bytes);
-    out.extend_from_slice(&compressed_data);
-    (out, actual_end_offset)
+    let snapshot = ExtentFlushSnapshot::from_extent(stream_id, extent, end_offset);
+    let actual_end_offset = snapshot.actual_end_offset;
+    (snapshot.encode(compression), actual_end_offset)
 }
 
 // ── Decode / Cold-Read Helpers ──────────────────────────────────────────────

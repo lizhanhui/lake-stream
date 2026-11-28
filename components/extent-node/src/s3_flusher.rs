@@ -11,17 +11,17 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use common::types::{ExtentId, StreamId};
 use fastrace::Span;
 use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
-use fastrace::local::LocalSpan;
 use log::{info, warn};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep};
 
 use crate::s3::S3Client;
-use crate::s3_codec::{Compression, encode_extent_range, s3_key};
+use crate::s3_codec::{Compression, ExtentFlushSnapshot, s3_key};
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
 /// Maximum backoff delay between S3 upload retries (30 seconds).
@@ -46,7 +46,7 @@ trait S3Uploader: Send + Sync {
     fn namespace(&self) -> &str;
     fn compression(&self) -> Compression;
     fn exists(&self, key: &str) -> impl Future<Output = bool> + Send;
-    fn upload(&self, key: &str, data: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
+    fn upload(&self, key: &str, data: Bytes) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 impl S3Uploader for S3Client {
@@ -66,7 +66,7 @@ impl S3Uploader for S3Client {
         S3Client::exists(self, key).await
     }
 
-    async fn upload(&self, key: &str, data: Vec<u8>) -> Result<(), String> {
+    async fn upload(&self, key: &str, data: Bytes) -> Result<(), String> {
         S3Client::upload(self, key, data)
             .await
             .map_err(|e| format!("{e:?}"))
@@ -220,13 +220,10 @@ async fn flush<U: S3Uploader>(
     shutdown_deadline: &mut Option<Instant>,
     shutdown_timeout: Duration,
 ) -> bool {
-    // Encode the sealed extent into S3 file format.
-    // Returns (encoded_bytes, actual_end_offset). When local data < requested
-    // end_offset, actual_end_offset < req.end_offset and the S3 key uses the
-    // actual range — a partial upload under a non-canonical key that won't
-    // overwrite the canonical object from a replica with full data.
-    let (encoded, actual_end_offset) = {
-        let _encode_span = LocalSpan::enter_with_local_parent("s3.encode_extent");
+    // Capture a lightweight zero-copy snapshot under `stream.inner.read()` (~20 µs),
+    // release the lock immediately, and run the CPU/memory-heavy S3 encoding + CRC32
+    // on Tokio's blocking pool so async worker threads and rollovers are never stalled.
+    let snapshot = {
         let guard = store.streams.pin();
         let stream = match guard.get(&req.stream_id) {
             Some(s) => s,
@@ -239,9 +236,9 @@ async fn flush<U: S3Uploader>(
             }
         };
         match stream.with_extent(req.extent_id, |ext| {
-            encode_extent_range(req.stream_id, ext, uploader.compression(), req.end_offset)
+            ExtentFlushSnapshot::from_extent(req.stream_id, ext, req.end_offset)
         }) {
-            Some(result) => result,
+            Some(snapshot) => snapshot,
             None => {
                 warn!(
                     "flush: extent {} not found on stream {}, may have been evicted",
@@ -254,6 +251,27 @@ async fn flush<U: S3Uploader>(
             }
         }
     };
+
+    let actual_end_offset = snapshot.actual_end_offset;
+    let compression = uploader.compression();
+    let encode_span = Span::enter_with_local_parent("s3.encode_extent");
+    let encoded: Bytes =
+        match tokio::task::spawn_blocking(move || Bytes::from(snapshot.encode(compression)))
+            .in_span(encode_span)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!(
+                    "flush: encode task failed for stream {} extent {}: {}",
+                    req.stream_id, req.extent_id, e,
+                );
+                if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                    s.finish_flush(req.extent_id);
+                }
+                return false;
+            }
+        };
 
     // S3 key uses actual_end_offset: canonical if full data, distinct if partial.
     let key = s3_key(
@@ -426,6 +444,14 @@ async fn flush<U: S3Uploader>(
         }
     }
 
+    // Release large encoded buffers off the async runtime so freeing 256 MiB
+    // cannot stall Tokio worker threads.
+    if data_len >= 1024 * 1024 {
+        tokio::task::spawn_blocking(move || drop(encoded));
+    } else {
+        drop(encoded);
+    }
+
     // Success bookkeeping. Only notify SM and mark flushed if the upload
     // was canonical (actual_end_offset == requested end_offset). A partial
     // upload preserves data in S3 but must not cause SM to transition the
@@ -506,7 +532,7 @@ mod tests {
             false
         }
 
-        async fn upload(&self, key: &str, _data: Vec<u8>) -> Result<(), String> {
+        async fn upload(&self, key: &str, _data: Bytes) -> Result<(), String> {
             if !self.delay.is_zero() {
                 sleep(self.delay).await;
             }

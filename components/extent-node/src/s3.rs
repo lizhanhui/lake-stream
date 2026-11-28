@@ -83,7 +83,8 @@ impl S3Client {
     ///
     /// Automatically selects single `put_object` or multipart upload based on
     /// data size vs `multipart_threshold`.
-    pub async fn upload(&self, key: &str, data: Vec<u8>) -> Result<(), S3Error> {
+    pub async fn upload(&self, key: &str, data: impl Into<Bytes>) -> Result<(), S3Error> {
+        let data: Bytes = data.into();
         if data.len() < self.multipart_threshold {
             return self.put_object(key, data).await;
         }
@@ -105,7 +106,8 @@ impl S3Client {
     }
 
     /// Single-request upload via `put_object`.
-    pub async fn put_object(&self, key: &str, data: Vec<u8>) -> Result<(), S3Error> {
+    pub async fn put_object(&self, key: &str, data: impl Into<Bytes>) -> Result<(), S3Error> {
+        let data: Bytes = data.into();
         self.client
             .put_object()
             .bucket(&self.bucket)
@@ -251,12 +253,11 @@ async fn multipart_upload(
     client: s3::Client,
     bucket: String,
     key: String,
-    data: Vec<u8>,
+    data: Bytes,
     part_size: usize,
     concurrency: usize,
 ) -> Result<(), S3Error> {
     let data_len = data.len();
-    let data = Bytes::from(data);
 
     // 1. Initiate multipart upload.
     let create_resp = client

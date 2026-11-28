@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -177,6 +177,79 @@ impl StreamInner {
             && self.extents.first().is_some_and(|e| !e.is_flushed())
     }
 
+    /// Predicted capacity of the next extent if the active extent fills up.
+    fn predicted_growth_capacity(&self) -> u32 {
+        if self.max_extent_capacity > 0 && self.growth_factor > 1 {
+            self.next_extent_capacity
+                .saturating_mul(self.growth_factor as u32)
+                .min(self.max_extent_capacity)
+        } else {
+            self.next_extent_capacity
+        }
+    }
+
+    /// Whether the stream should asynchronously pre-warm one standby arena of
+    /// `target_capacity` in `extent_pool`.
+    fn needs_standby_prealloc(&self, target_capacity: u32) -> bool {
+        self.max_extents > 0
+            && target_capacity > 0
+            && !self
+                .extent_pool
+                .iter()
+                .any(|e| e.capacity() == target_capacity)
+    }
+
+    /// Recycle a matching-capacity extent from `extent_pool` in O(1), or allocate
+    /// a fresh extent. Any stale mismatched-capacity pool extents are returned
+    /// so the caller can drop them off-lock.
+    fn take_or_alloc_extent(
+        &mut self,
+        id: ExtentId,
+        start_offset: Offset,
+        target_capacity: u32,
+        epoch: Epoch,
+    ) -> (Extent, Vec<Extent>) {
+        if let Some(pos) = self
+            .extent_pool
+            .iter()
+            .position(|e| e.capacity() == target_capacity)
+        {
+            let mut recycled = self.extent_pool.remove(pos).unwrap();
+            recycled.reset(id, start_offset, epoch);
+            return (recycled, Vec::new());
+        }
+
+        // Drop stale pool entries whose capacity no longer matches the active
+        // target or predicted next growth size so memory isn't retained across
+        // ramp-up transitions.
+        let predicted = self.predicted_growth_capacity();
+        let mut stale = Vec::new();
+        let mut idx = 0;
+        while idx < self.extent_pool.len() {
+            let cap = self.extent_pool[idx].capacity();
+            if cap != target_capacity && cap != predicted {
+                stale.push(self.extent_pool.remove(idx).unwrap());
+            } else {
+                idx += 1;
+            }
+        }
+
+        (
+            Extent::with_capacity(id, start_offset, target_capacity, epoch),
+            stale,
+        )
+    }
+
+    /// Evict oldest eligible extents BEFORE pushing a new extent so that a
+    /// freshly-flushed matching extent can be recycled immediately on this
+    /// rollover rather than allocating a new arena.
+    fn pre_evict_before_push(&mut self, stream_id: StreamId) -> Vec<Extent> {
+        if self.max_extents == 0 {
+            return Vec::new();
+        }
+        self.evict_oldest_extents_to(stream_id, self.max_extents.saturating_sub(1))
+    }
+
     fn try_create_next_extent(
         &mut self,
         stream_id: StreamId,
@@ -196,26 +269,15 @@ impl StreamInner {
         self.next_extent_id = ExtentId(new_id.0 + 1);
         let target_capacity = self.next_extent_capacity;
 
-        // Recycle from pool (O(1) reset, pre-sized at eviction time) or allocate fresh.
-        if let Some(mut recycled) = self.extent_pool.pop_front() {
-            if recycled.capacity() != target_capacity {
-                // Should rarely happen — evict_oldest_extents pre-resizes.
-                // Safety net for capacity changes between eviction and use.
-                recycled.resize(target_capacity);
-            }
-            recycled.reset(new_id, end_offset, epoch);
-            self.extents.push(recycled);
-        } else {
-            self.extents.push(Extent::with_capacity(
-                new_id,
-                end_offset,
-                target_capacity,
-                epoch,
-            ));
-        }
+        // Evict oldest flushed extent into `extent_pool` first so it can be
+        // recycled immediately on this rollover.
+        let mut to_drop = self.pre_evict_before_push(stream_id);
+        let (extent, stale) = self.take_or_alloc_extent(new_id, end_offset, target_capacity, epoch);
+        to_drop.extend(stale);
+        self.extents.push(extent);
 
         self.active_extent_created_at = Some(Instant::now());
-        let to_drop = self.evict_oldest_extents(stream_id);
+        to_drop.extend(self.evict_oldest_extents(stream_id));
         Some((new_id, end_offset, to_drop))
     }
 
@@ -223,6 +285,12 @@ impl StreamInner {
     /// Returns any non-recycled evicted extents so the caller can drop them
     /// AFTER releasing the write lock and off the hot append thread.
     fn evict_oldest_extents(&mut self, stream_id: StreamId) -> Vec<Extent> {
+        self.evict_oldest_extents_to(stream_id, self.max_extents)
+    }
+
+    /// Recycle oldest extents into the pool while `extents.len() > max_after`
+    /// (preserving at least one extent).
+    fn evict_oldest_extents_to(&mut self, stream_id: StreamId, max_after: usize) -> Vec<Extent> {
         let mut to_drop = Vec::new();
         if self.max_extents == 0 {
             if self.extents.len() > 4 {
@@ -236,7 +304,7 @@ impl StreamInner {
             return to_drop;
         }
         let is_s3 = self.storage_class == StorageClass::S3;
-        while self.extents.len() > self.max_extents && self.extents.len() > 1 {
+        while self.extents.len() > max_after && self.extents.len() > 1 {
             // For S3 streams, only evict extents that have been flushed to S3.
             // The oldest extent is at index 0; if it's not eligible, stop —
             // we can't skip it and evict a newer one (ordering matters).
@@ -328,8 +396,14 @@ pub struct Stream {
     /// Lock-free via papaya::HashMap.
     flush_in_progress: papaya::HashMap<ExtentId, ()>,
 
-    /// Mutable state protected by RwLock.
-    inner: RwLock<StreamInner>,
+    /// Mutable state protected by RwLock (Arc-wrapped so background standby
+    /// pre-allocation tasks can hold a `Weak` reference without extending
+    /// the stream's lifetime).
+    inner: Arc<RwLock<StreamInner>>,
+
+    /// Guards against spawning duplicate background standby allocations for
+    /// this stream concurrently.
+    prealloc_in_flight: Arc<AtomicBool>,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -356,7 +430,7 @@ impl Stream {
             job_rx,
             ack_queue: OnceLock::new(),
             flush_in_progress: papaya::HashMap::new(),
-            inner: RwLock::new(StreamInner {
+            inner: Arc::new(RwLock::new(StreamInner {
                 extents: Vec::new(),
                 evicted_extents: HashMap::new(),
                 evicted_extents_order: VecDeque::new(),
@@ -370,8 +444,59 @@ impl Stream {
                 downstream_txs: Vec::new(),
                 extent_pool: VecDeque::new(),
                 storage_class: StorageClass::S3,
-            }),
+            })),
+            prealloc_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Spawn a background blocking task to pre-allocate one standby arena of
+    /// `target_capacity` bytes and push it into `extent_pool` off the hot path.
+    ///
+    /// No-op if `target_capacity == 0`, if another pre-allocation is already in
+    /// flight for this stream, or if called outside a Tokio runtime (e.g., in
+    /// synchronous unit tests).
+    fn maybe_prealloc_standby(&self, target_capacity: u32) {
+        if target_capacity == 0 {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .prealloc_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak_inner = Arc::downgrade(&self.inner);
+        let flag = Arc::clone(&self.prealloc_in_flight);
+        handle.spawn_blocking(move || {
+            struct ClearFlag(Arc<AtomicBool>);
+            impl Drop for ClearFlag {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearFlag(flag);
+
+            let spare = Extent::with_capacity(ExtentId(0), Offset(0), target_capacity, Epoch(0));
+            if let Some(inner_arc) = weak_inner.upgrade() {
+                let mut inner = inner_arc.write();
+                if inner.max_extents > 0
+                    && inner.extent_pool.len() < 2
+                    && !inner
+                        .extent_pool
+                        .iter()
+                        .any(|e| e.capacity() == target_capacity)
+                    && (inner.next_extent_capacity == target_capacity
+                        || inner.predicted_growth_capacity() == target_capacity)
+                {
+                    inner.extent_pool.push_back(spare);
+                }
+                // Otherwise `spare` drops right here on the blocking thread.
+            }
+        });
     }
 
     // ── Lock-free accessors (no lock needed) ───────────────────────────
@@ -1068,32 +1193,27 @@ impl Stream {
         extent_capacity: u32,
     ) {
         self.epoch.store(epoch.0, Ordering::Release);
-        let to_drop = {
+        let (to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
-            inner.extents.push(Extent::with_capacity(
-                id,
-                start_offset,
-                extent_capacity,
-                epoch,
-            ));
-            let dropped = inner.evict_oldest_extents(self.id);
+            let mut dropped = inner.pre_evict_before_push(self.id);
+            let (extent, stale) =
+                inner.take_or_alloc_extent(id, start_offset, extent_capacity, epoch);
+            dropped.extend(stale);
+            inner.extents.push(extent);
+            dropped.extend(inner.evict_oldest_extents(self.id));
 
-            // Pre-allocate one spare extent for the pool so the first
-            // seal-and-create can recycle instead of allocating fresh.
-            if inner.max_extents > 0 && inner.extent_pool.is_empty() {
-                inner.extent_pool.push_back(Extent::with_capacity(
-                    ExtentId(0), // placeholder — reset() overwrites on use
-                    Offset(0),
-                    extent_capacity,
-                    Epoch(0),
-                ));
-            }
-            dropped
+            let prealloc = inner
+                .needs_standby_prealloc(extent_capacity)
+                .then_some(extent_capacity);
+            (dropped, prealloc)
         };
         drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
     }
 
     /// Register an extent only if it does not already exist.
@@ -1112,7 +1232,7 @@ impl Stream {
         epoch: Epoch,
         extent_capacity: u32,
     ) -> Option<Offset> {
-        let to_drop = {
+        let (to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
             if inner.extents.iter().any(|e| e.id == id) {
                 let existing = inner
@@ -1127,25 +1247,22 @@ impl Stream {
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
-            inner.extents.push(Extent::with_capacity(
-                id,
-                start_offset,
-                extent_capacity,
-                epoch,
-            ));
-            let dropped = inner.evict_oldest_extents(self.id);
+            let mut dropped = inner.pre_evict_before_push(self.id);
+            let (extent, stale) =
+                inner.take_or_alloc_extent(id, start_offset, extent_capacity, epoch);
+            dropped.extend(stale);
+            inner.extents.push(extent);
+            dropped.extend(inner.evict_oldest_extents(self.id));
 
-            if inner.max_extents > 0 && inner.extent_pool.is_empty() {
-                inner.extent_pool.push_back(Extent::with_capacity(
-                    ExtentId(0), // placeholder — reset() overwrites on use
-                    Offset(0),
-                    extent_capacity,
-                    Epoch(0),
-                ));
-            }
-            dropped
+            let prealloc = inner
+                .needs_standby_prealloc(extent_capacity)
+                .then_some(extent_capacity);
+            (dropped, prealloc)
         };
         drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
         None
     }
 
@@ -1191,11 +1308,17 @@ impl Stream {
     /// backpressure blocks creation (S3 flush backlog).
     pub fn create_next_extent(&self) -> Option<(ExtentId, Offset)> {
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-        let (new_id, start_offset, to_drop) = {
+        let (new_id, start_offset, to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
-            inner.try_create_next_extent(self.id, epoch)?
+            let (id, off, dropped) = inner.try_create_next_extent(self.id, epoch)?;
+            let next_cap = inner.next_extent_capacity;
+            let prealloc = inner.needs_standby_prealloc(next_cap).then_some(next_cap);
+            (id, off, dropped, prealloc)
         };
         drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
         Some((new_id, start_offset))
     }
 
@@ -1212,7 +1335,7 @@ impl Stream {
     /// Acquires the write lock internally, then drops any evicted or cleared
     /// pool extents outside the lock and off the hot append thread.
     pub fn seal_and_create_next(&self, reason: SealReason) -> SealOutcome {
-        let (outcome, to_drop) = {
+        let (outcome, to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
             let Some(active_id) = inner.extents.last().map(|e| e.id) else {
                 return SealOutcome::Skipped;
@@ -1269,6 +1392,13 @@ impl Stream {
             };
             to_drop.extend(evicted);
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
+            let predicted_cap = match reason {
+                SealReason::ExtentFull => inner.predicted_growth_capacity(),
+                SealReason::IdleShrink | SealReason::TimeBasedFlush => inner.next_extent_capacity,
+            };
+            let prealloc = inner
+                .needs_standby_prealloc(predicted_cap)
+                .then_some(predicted_cap);
             (
                 SealOutcome::RolledOver(SealNotification {
                     sealed_extent_id: active_id,
@@ -1278,9 +1408,13 @@ impl Stream {
                     new_extent_capacity: new_capacity,
                 }),
                 to_drop,
+                prealloc,
             )
         };
         drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
         outcome
     }
 
@@ -2258,7 +2392,20 @@ mod tests {
         // Extent 2: active (must never be evicted).
         stream.register_extent_simple(ExtentId(2), Offset(2), 2048, Epoch(0));
 
-        // 3 extents + 1 pre-warmed standby arena in extent_pool = 4 * 2048 bytes.
+        // Seed 1 standby arena in extent_pool so we verify TTL eviction drains
+        // both expired extents AND idle standby pool arenas.
+        stream
+            .inner
+            .write()
+            .extent_pool
+            .push_back(Extent::with_capacity(
+                ExtentId(0),
+                Offset(0),
+                2048,
+                Epoch(0),
+            ));
+
+        // 3 extents + 1 standby arena in extent_pool = 4 * 2048 bytes.
         let bytes_before = stream.allocated_arena_bytes();
         assert_eq!(bytes_before, 4 * 2048);
 
@@ -2279,6 +2426,114 @@ mod tests {
             stream.allocated_arena_bytes(),
             2 * 2048,
             "evicted idle extent and pooled standby arena must be freed"
+        );
+    }
+
+    #[test]
+    fn secondary_register_extent_if_absent_recycles_flushed_extent_from_pool() {
+        let stream = Stream::new(StreamId(77));
+        stream.set_max_extents(2);
+        stream.set_storage_class(StorageClass::S3);
+
+        // Register extents 0 and 1 (fills max_extents = 2).
+        assert_eq!(
+            stream.register_extent_if_absent(ExtentId(0), Offset(0), Epoch(0), 4096),
+            None
+        );
+        assert_eq!(
+            stream.register_extent_if_absent(ExtentId(1), Offset(10), Epoch(0), 4096),
+            None
+        );
+        // Capture extent 0's raw arena pointer before flushing.
+        let ext0_ptr = stream
+            .with_extent(ExtentId(0), |e| e.committed_data().as_ptr() as usize)
+            .unwrap();
+        stream.seal(ExtentId(0), None);
+        stream.with_extent(ExtentId(0), |e| e.mark_flushed());
+
+        // Registering extent 2 on Secondary must evict flushed extent 0 into
+        // extent_pool and IMMEDIATELY recycle its arena for extent 2 (zero fresh alloc).
+        assert_eq!(
+            stream.register_extent_if_absent(ExtentId(2), Offset(20), Epoch(0), 4096),
+            None
+        );
+        let ext2_ptr = stream
+            .with_extent(ExtentId(2), |e| e.committed_data().as_ptr() as usize)
+            .unwrap();
+        assert_eq!(
+            ext2_ptr, ext0_ptr,
+            "Secondary must recycle flushed extent 0's arena instead of allocating fresh"
+        );
+        assert_eq!(stream.inner.read().extents.len(), 2);
+        assert!(stream.evicted_extent_meta(ExtentId(0)).is_some());
+    }
+
+    #[test]
+    fn primary_seal_and_create_next_evicts_and_recycles_immediately() {
+        let stream = Stream::new(StreamId(88));
+        stream.set_max_extents(2);
+        stream.set_storage_class(StorageClass::S3);
+        stream.register_extent_simple(ExtentId(0), Offset(0), 4096, Epoch(0));
+        let ext0_ptr = stream
+            .with_extent(ExtentId(0), |e| e.committed_data().as_ptr() as usize)
+            .unwrap();
+
+        // Roll over to extent 1 (pool is empty in sync test, so fresh alloc).
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"msg-0"))
+            .unwrap();
+        let n1 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n1.new_extent_id, ExtentId(1));
+
+        // Mark extent 0 flushed; pool is still empty.
+        stream.with_extent(ExtentId(0), |e| e.mark_flushed());
+        assert!(stream.inner.read().extent_pool.is_empty());
+
+        // Roll over to extent 2: pre_evict_before_push evicts extent 0 into
+        // extent_pool and take_or_alloc_extent immediately recycles extent 0's arena!
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"msg-1"))
+            .unwrap();
+        let n2 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n2.new_extent_id, ExtentId(2));
+        let ext2_ptr = stream
+            .with_extent(ExtentId(2), |e| e.committed_data().as_ptr() as usize)
+            .unwrap();
+        assert_eq!(
+            ext2_ptr, ext0_ptr,
+            "Primary must evict flushed extent 0 and recycle its arena immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_standby_prealloc_warms_extent_pool_off_lock() {
+        let stream = Stream::new(StreamId(99));
+        stream.set_max_extents(4);
+        stream.register_extent_if_absent(ExtentId(0), Offset(0), Epoch(0), 4096);
+
+        // Wait briefly for the background spawn_blocking pre-allocation to populate extent_pool.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stream.inner.read().extent_pool.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(stream.inner.read().extent_pool.len(), 1);
+        assert_eq!(stream.inner.read().extent_pool[0].capacity(), 4096);
+
+        // Next register_extent_if_absent must consume that pre-warmed standby arena.
+        let standby_ptr = stream.inner.read().extent_pool[0].committed_data().as_ptr() as usize;
+        stream.register_extent_if_absent(ExtentId(1), Offset(10), Epoch(0), 4096);
+        let ext1_ptr = stream
+            .with_extent(ExtentId(1), |e| e.committed_data().as_ptr() as usize)
+            .unwrap();
+        assert_eq!(
+            ext1_ptr, standby_ptr,
+            "next extent must consume the background-preallocated standby arena"
         );
     }
 }
