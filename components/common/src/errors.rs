@@ -101,7 +101,8 @@ pub enum StorageError {
     #[snafu(display("database error: {message}"))]
     Database {
         message: String,
-        source: sqlx::Error,
+        #[snafu(source)]
+        error: sqlx::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -126,7 +127,8 @@ pub enum StorageError {
     #[snafu(display("I/O error: {message}"))]
     Io {
         message: String,
-        source: std::io::Error,
+        #[snafu(source)]
+        error: std::io::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -144,12 +146,33 @@ pub enum StorageError {
 /// Wraps `io::Error` into the `Io` variant with a generic message.
 impl From<std::io::Error> for StorageError {
     #[track_caller]
-    fn from(source: std::io::Error) -> Self {
-        let message = source.to_string();
+    fn from(error: std::io::Error) -> Self {
+        let message = error.to_string();
         StorageError::Io {
             message,
-            source,
+            error,
             location: snafu::GenerateImplicitData::generate(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snafu_virtstack::StackError;
+
+    #[test]
+    fn stack_trace_debug_formats_external_io_error() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+        let err = StorageError::from(io_err);
+        let debug = format!("{err:?}");
+        assert!(
+            debug.starts_with("0: I/O error: pipe closed, at "),
+            "{debug}"
+        );
+        assert!(debug.contains("\n1: "), "{debug}");
+        assert!(debug.contains("BrokenPipe"), "{debug}");
+        assert!(err.next().is_none());
+        assert!(!err.transparent());
     }
 }

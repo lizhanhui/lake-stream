@@ -1,46 +1,64 @@
-// Re-export the proc macro so users only need to depend on this crate
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+use std::sync::Arc;
+
 pub use snafu_virtstack_macro::stack_trace_debug;
 
-/// Core trait for virtual stack trace functionality.
-///
-/// This trait is automatically implemented by the [`stack_trace_debug`] proc macro attribute.
-/// It provides access to the virtual stack trace showing the error propagation path.
-pub trait VirtualStackTrace {
-    /// Returns a virtual stack trace showing error propagation path.
-    ///
-    /// Each [`StackFrame`] in the returned vector represents one step in the error
-    /// propagation chain, from the outermost error context down to the root cause.
-    fn virtual_stack(&self) -> Vec<StackFrame>;
-}
+pub trait StackError: std::error::Error {
+    fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>);
 
-/// Represents a single frame in the virtual stack trace.
-///
-/// Each frame captures the location where an error was propagated and the
-/// associated error message.
-#[derive(Debug, Clone)]
-pub struct StackFrame {
-    /// Location where the error occurred or was propagated
-    pub location: &'static std::panic::Location<'static>,
-    /// Error message for this frame
-    pub message: String,
-}
+    fn next(&self) -> Option<&dyn StackError>;
 
-impl StackFrame {
-    /// Creates a new stack frame with the given location and message.
-    pub fn new(location: &'static std::panic::Location<'static>, message: String) -> Self {
-        Self { location, message }
+    fn last(&self) -> &dyn StackError
+    where
+        Self: Sized,
+    {
+        let Some(mut result) = self.next() else {
+            return self;
+        };
+        while let Some(err) = result.next() {
+            result = err;
+        }
+        result
+    }
+
+    /// Indicates whether this error is "transparent", that it delegates its "display" and "source"
+    /// to the underlying error. Could be useful when you are just wrapping some external error,
+    /// **AND** can not or would not provide meaningful contextual info. For example, the
+    /// `DataFusionError`.
+    fn transparent(&self) -> bool {
+        false
     }
 }
 
-impl std::fmt::Display for StackFrame {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} at {}:{}:{}",
-            self.message,
-            self.location.file(),
-            self.location.line(),
-            self.location.column()
-        )
+impl<T: ?Sized + StackError> StackError for Arc<T> {
+    fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>) {
+        self.as_ref().debug_fmt(layer, buf)
+    }
+
+    fn next(&self) -> Option<&dyn StackError> {
+        self.as_ref().next()
+    }
+}
+
+impl<T: StackError> StackError for Box<T> {
+    fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>) {
+        self.as_ref().debug_fmt(layer, buf)
+    }
+
+    fn next(&self) -> Option<&dyn StackError> {
+        self.as_ref().next()
     }
 }

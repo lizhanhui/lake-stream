@@ -425,7 +425,8 @@ pub enum S3Error {
     #[snafu(display("put_object({key}) failed"))]
     PutFailed {
         key: String,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -433,7 +434,8 @@ pub enum S3Error {
     #[snafu(display("get_object({key}) failed"))]
     GetFailed {
         key: String,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -441,7 +443,8 @@ pub enum S3Error {
     #[snafu(display("delete_object({key}) failed"))]
     DeleteFailed {
         key: String,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -449,7 +452,8 @@ pub enum S3Error {
     #[snafu(display("body read for {key} failed"))]
     BodyReadFailed {
         key: String,
-        source: ByteStreamError,
+        #[snafu(source)]
+        error: ByteStreamError,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -457,7 +461,8 @@ pub enum S3Error {
     #[snafu(display("create_multipart_upload({key}) failed"))]
     CreateMultipartFailed {
         key: String,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -466,7 +471,8 @@ pub enum S3Error {
     UploadPartFailed {
         key: String,
         part_number: i32,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -474,7 +480,8 @@ pub enum S3Error {
     #[snafu(display("complete_multipart_upload({key}) failed"))]
     CompleteMultipartFailed {
         key: String,
-        source: Box<dyn Error + Send + Sync>,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
         #[snafu(implicit)]
         location: snafu::Location,
     },
