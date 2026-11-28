@@ -21,6 +21,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Install flatc
+      run: |
+        curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
+        unzip -o /tmp/flatc.zip -d /usr/local/bin
+        chmod +x /usr/local/bin/flatc
+        flatc --version
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"
@@ -42,6 +48,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Install flatc
+      run: |
+        curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
+        unzip -o /tmp/flatc.zip -d /usr/local/bin
+        chmod +x /usr/local/bin/flatc
+        flatc --version
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"

@@ -1,348 +1,272 @@
+use std::cell::RefCell;
+
 use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
-use common::types::{HEADER_LEN, MAGIC, PROTOCOL_VERSION};
+use common::types::{
+    ErrorCode, ExtentPolicy, FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, PROTOCOL_VERSION,
+    StorageClass,
+};
+use flatbuffers::FlatBufferBuilder;
 
 use super::{Frame, MAX_FRAME_BODY_LEN, VariableHeader};
+use crate::fb::stream_store::rpc as fb;
+
+thread_local! {
+    /// Reusable per-thread FlatBufferBuilder for metadata serialization.
+    /// Avoids heap allocation on every frame on the hot append/forward path.
+    static FB_BUILDER: RefCell<FlatBufferBuilder<'static>> =
+        RefCell::new(FlatBufferBuilder::with_capacity(256));
+}
+
+#[inline]
+fn to_fb_storage_class(sc: StorageClass) -> fb::StorageClass {
+    match sc {
+        StorageClass::S3 => fb::StorageClass::S3,
+        StorageClass::Memory => fb::StorageClass::Memory,
+    }
+}
+
+#[inline]
+fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
+    match code {
+        ErrorCode::Ok => fb::ErrorCode::Ok,
+        ErrorCode::UnknownStream => fb::ErrorCode::UnknownStream,
+        ErrorCode::InvalidOffset => fb::ErrorCode::InvalidOffset,
+        ErrorCode::ExtentSealed => fb::ErrorCode::ExtentSealed,
+        ErrorCode::InternalError => fb::ErrorCode::InternalError,
+        ErrorCode::EpochStale => fb::ErrorCode::EpochStale,
+        ErrorCode::NotPrimary => fb::ErrorCode::NotPrimary,
+    }
+}
+
+#[inline]
+fn to_fb_policy(p: ExtentPolicy) -> fb::ExtentPolicy {
+    fb::ExtentPolicy::new(p.cache, p.min_capacity, p.max_capacity, p.scale_factor)
+}
+
+fn checked_str<'a>(field: &str, bytes: &'a [u8]) -> Result<&'a str, StorageError> {
+    if bytes.len() > u16::MAX as usize {
+        return Err(InvalidFrameSnafu {
+            message: format!("{field} length {} exceeds u16::MAX", bytes.len()),
+        }
+        .build());
+    }
+    std::str::from_utf8(bytes).map_err(|e| {
+        InvalidFrameSnafu {
+            message: format!("{field} is not valid UTF-8: {e}"),
+        }
+        .build()
+    })
+}
 
 impl Frame {
-    /// Validate that all length-prefixed fields fit in their wire integer widths
-    /// and that the total body length does not exceed `MAX_FRAME_BODY_LEN`.
-    fn validate_for_encode(&self) -> Result<u32, StorageError> {
-        match &self.variable_header {
-            VariableHeader::CreateStream { stream_name, .. }
-                if stream_name.len() > u16::MAX as usize =>
-            {
-                return Err(InvalidFrameSnafu {
-                    message: format!("stream_name length {} exceeds u16::MAX", stream_name.len()),
-                }
-                .build());
-            }
-            VariableHeader::CreateStreamResp { primary_addr, .. }
-            | VariableHeader::SealStreamManagerResp { primary_addr, .. }
-                if primary_addr.len() > u16::MAX as usize =>
-            {
+    /// Fallibly encode this frame in length-field FlatBuffers format:
+    ///
+    /// `[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`
+    ///
+    /// where `frame_length = 4 + metadata_length + binary_bulk_payload.len()`.
+    /// Bulk payload bytes are written directly without copying into the FlatBufferBuilder.
+    pub fn try_encode(&self, dst: &mut BytesMut) -> Result<(), StorageError> {
+        let bulk_bytes = self.payload.as_deref().unwrap_or(&[]);
+        let flags = self.flags();
+
+        FB_BUILDER.with(|cell| {
+            let mut fbb = cell.borrow_mut();
+            fbb.reset();
+
+            let (msg_type, msg_offset) = self.build_fb_message(&mut fbb)?;
+            let meta = fb::FrameMetadata::create(
+                &mut fbb,
+                &fb::FrameMetadataArgs {
+                    version: PROTOCOL_VERSION,
+                    flags,
+                    message_type: msg_type,
+                    message: Some(msg_offset),
+                },
+            );
+            fb::finish_frame_metadata_buffer(&mut fbb, meta);
+            let meta_bytes = fbb.finished_data();
+
+            let frame_len = METADATA_LENGTH_FIELD_LEN
+                .checked_add(meta_bytes.len())
+                .and_then(|v| v.checked_add(bulk_bytes.len()))
+                .ok_or_else(|| {
+                    InvalidFrameSnafu {
+                        message: "frame length overflow",
+                    }
+                    .build()
+                })?;
+
+            if frame_len > MAX_FRAME_BODY_LEN {
                 return Err(InvalidFrameSnafu {
                     message: format!(
-                        "primary_addr length {} exceeds u16::MAX",
-                        primary_addr.len()
+                        "frame length {frame_len} exceeds MAX_FRAME_BODY_LEN ({MAX_FRAME_BODY_LEN})"
                     ),
                 }
                 .build());
             }
-            VariableHeader::DescribeStream {
-                stream_name: Some(name),
-                ..
-            } if name.len() > u16::MAX as usize => {
-                return Err(InvalidFrameSnafu {
-                    message: format!("stream_name length {} exceeds u16::MAX", name.len()),
-                }
-                .build());
-            }
-            _ => {}
-        }
 
-        let vh = self.variable_header_len();
-        let pl = if self.has_payload_section() {
-            4usize
-                .checked_add(self.payload.as_ref().map_or(0, |p| p.len()))
-                .ok_or_else(|| {
-                    InvalidFrameSnafu {
-                        message: "frame payload length overflow",
-                    }
-                    .build()
-                })?
-        } else {
-            0
-        };
-        let total = vh.checked_add(pl).ok_or_else(|| {
-            InvalidFrameSnafu {
-                message: "frame remaining_length overflow",
+            dst.reserve(FRAME_LENGTH_FIELD_LEN + frame_len);
+            dst.put_u32(frame_len as u32);
+            dst.put_u32(meta_bytes.len() as u32);
+            dst.extend_from_slice(meta_bytes);
+            if !bulk_bytes.is_empty() {
+                dst.extend_from_slice(bulk_bytes);
             }
-            .build()
-        })?;
-        if total > MAX_FRAME_BODY_LEN {
-            return Err(InvalidFrameSnafu {
-                message: format!(
-                    "frame body length {total} exceeds MAX_FRAME_BODY_LEN ({MAX_FRAME_BODY_LEN})"
-                ),
-            }
-            .build());
-        }
-        Ok(total as u32)
-    }
-
-    /// Variable header size in bytes for this frame's opcode+flags.
-    fn variable_header_len(&self) -> usize {
-        match &self.variable_header {
-            // request_id(4) + stream_id(4) + epoch(4)
-            VariableHeader::Append { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + epoch(4) + extent_id(4) + offset(8)
-            VariableHeader::AppendAck { .. } => 4 + 4 + 4 + 4 + 8,
-            // request_id(4) + stream_id(4) + epoch(4) + extent_id(4) + error_code(2)
-            VariableHeader::AppendAckError { .. } => 4 + 4 + 4 + 4 + 2,
-            // request_id(4) + stream_id(4) + extent_id(4) + offset(8) + count(4)
-            VariableHeader::Read { .. } => 4 + 4 + 4 + 8 + 4,
-            // request_id(4) + stream_id(4) + offset(8) + count(4)
-            VariableHeader::ReadResp { .. } => 4 + 4 + 8 + 4,
-            // request_id(4) + stream_id(4) + extent_id(4) + offset(8) + error_code(2)
-            VariableHeader::ReadRespError { .. } => 4 + 4 + 4 + 8 + 2,
-            // request_id(4) + stream_id(4) + epoch(4)
-            VariableHeader::SealStreamManagerRequest { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + offset(8) + new_epoch(4) + addr_len(2) + addr(N)
-            VariableHeader::SealStreamManagerResp { primary_addr, .. } => {
-                4 + 4 + 8 + 4 + 2 + primary_addr.len()
-            }
-            // request_id(4) + stream_id(4) + error_code(2)
-            VariableHeader::SealStreamManagerRespError { .. } => 4 + 4 + 2,
-            // request_id(4) + stream_id(4) + epoch(4) + extent_id_from(4) + start_offset(8)
-            VariableHeader::SealExtentNodePrepare { .. } => 4 + 4 + 4 + 4 + 8,
-            // request_id(4) + stream_id(4) + epoch(4) + extent_id(4) + start_offset(8) + end_offset(8)
-            VariableHeader::SealExtentNodeResp { .. } => 4 + 4 + 4 + 4 + 8 + 8,
-            // request_id(4) + stream_id(4) + error_code(2)
-            VariableHeader::SealExtentNodeRespError { .. } => 4 + 4 + 2,
-            // stream_id(4) + extent_id(4) + epoch(4) + start_offset(8) + end_offset(8)
-            VariableHeader::SealExtentNodeCommit { .. } => 4 + 4 + 4 + 4 + 8 + 8,
-            // request_id(4) + stream_id(4) + extent_id(4)
-            VariableHeader::SealExtentNodeCommitResp { .. } => 4 + 4 + 4,
-            // request_id(4) + name_len(2) + name(N) + replication_factor(1) + min_extent_capacity(4) + max_extent_capacity(4) + cache_extents(2) + extent_growth_factor(1) + storage_class(1)
-            VariableHeader::CreateStream { stream_name, .. } => {
-                4 + 2 + stream_name.len() + 1 + 4 + 4 + 2 + 1 + 1
-            }
-            // request_id(4) + stream_id(4) + extent_id(4) + epoch(4) + addr_len(2) + addr(N)
-            VariableHeader::CreateStreamResp { primary_addr, .. } => {
-                4 + 4 + 4 + 4 + 2 + primary_addr.len()
-            }
-            // request_id(4) + error_code(2)
-            VariableHeader::CreateStreamRespError { .. } => 4 + 2,
-            // request_id(4) + stream_id(4)
-            VariableHeader::QueryOffset { .. } => 4 + 4,
-            // request_id(4) + stream_id(4) + offset(8)
-            VariableHeader::QueryOffsetResp { .. } => 4 + 4 + 8,
-            // request_id(4) + stream_id(4) + error_code(2)
-            VariableHeader::QueryOffsetRespError { .. } => 4 + 4 + 2,
-            // request_id(4)
-            VariableHeader::Connect { .. }
-            | VariableHeader::ConnectAck { .. }
-            | VariableHeader::Disconnect { .. }
-            | VariableHeader::DisconnectAck { .. }
-            | VariableHeader::Heartbeat { .. }
-            | VariableHeader::HeartbeatAck { .. } => 4,
-            // request_id(4) + error_code(2)
-            VariableHeader::ConnectAckError { .. }
-            | VariableHeader::DisconnectAckError { .. }
-            | VariableHeader::HeartbeatError { .. } => 4 + 2,
-            // request_id(4) + stream_id(4) + extent_id(4) + role(1) + replication_factor(1) + epoch(4) + start_offset(8) + cache_extents(2) + min_extent_capacity(4) + max_extent_capacity(4) + extent_growth_factor(1) + storage_class(1)
-            VariableHeader::RegisterExtent { .. } => 4 + 4 + 4 + 1 + 1 + 4 + 8 + 2 + 4 + 4 + 1 + 1,
-            // request_id(4) + stream_id(4) + extent_id(4)
-            VariableHeader::RegisterExtentAck { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + extent_id(4) + error_code(2)
-            VariableHeader::RegisterExtentAckError { .. } => 4 + 4 + 4 + 2,
-            // stream_id(4) + extent_id(4) + epoch(4) + offset(8)
-            VariableHeader::Watermark { .. } => 4 + 4 + 4 + 8,
-            // stream_id(4) + epoch(4) + sealed_extent_id(4) + end_offset(8) + new_extent_id(4) + new_extent_capacity(4)
-            VariableHeader::UpdateExtentSealed { .. } => 4 + 4 + 4 + 8 + 4 + 4,
-            // stream_id(4) + epoch(4) + extent_id(4) + current_offset(8)
-            VariableHeader::UpdateExtentProgress { .. } => 4 + 4 + 4 + 8,
-            // stream_id(4) + epoch(4) + extent_id(4)
-            VariableHeader::UpdateExtentFlushed { .. } => 4 + 4 + 4 + 8 + 8,
-            // request_id(4) + stream_id(4) + epoch(4)
-            VariableHeader::ReportExtents { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + epoch(4)
-            VariableHeader::ReportExtentsResp { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + epoch(4) + error_code(2)
-            VariableHeader::ReportExtentsRespError { .. } => 4 + 4 + 4 + 2,
-            // stream_id(4) + extent_id(4) + epoch(4) + offset(8) + byte_pos(8)
-            VariableHeader::Forward { .. } => 4 + 4 + 4 + 8 + 8,
-            // stream_id(4) + extent_id(4) + epoch(4) + start_offset(8) + extent_capacity(4) + cache_extents(2) + min_extent_capacity(4) + max_extent_capacity(4) + extent_growth_factor(1) + storage_class(1)
-            VariableHeader::ForwardInitExtent { .. } => 4 + 4 + 4 + 8 + 4 + 2 + 4 + 4 + 1 + 1,
-            // stream_id(4) + extent_id(4) + epoch(4) + checksum(4) + committed_bytes(8)
-            VariableHeader::ForwardChecksum { .. } => 4 + 4 + 4 + 4 + 8,
-            // stream_id(4) + extent_id(4) + epoch(4)
-            VariableHeader::ForwardFlushed { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + extent_id(4) + epoch(4) + start_offset(8) + end_offset(8)
-            VariableHeader::FlushExtent { .. } => 4 + 4 + 4 + 4 + 8 + 8,
-            // request_id(4) + stream_id(4) + extent_id(4)
-            VariableHeader::FlushExtentResp { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + extent_id(4) + error_code(2)
-            VariableHeader::FlushExtentRespError { .. } => 4 + 4 + 4 + 2,
-            // no variable header, just payload
-            VariableHeader::StreamManagerMembershipChange => 0,
-            // request_id(4) + stream_id(4) + count(4) [+ name_len(2) + name(N) if FLAG_DESCRIBE_STREAM_BY_NAME]
-            VariableHeader::DescribeStream { stream_name, .. } => {
-                let base = 4 + 4 + 4;
-                let name = stream_name.as_ref().map_or(0, |n| 2 + n.len());
-                base + name
-            }
-            // request_id(4) + stream_id(4)
-            VariableHeader::DescribeStreamResp { .. }
-            | VariableHeader::DescribeExtentResp { .. } => 4 + 4,
-            // request_id(4) + stream_id(4) + error_code(2)
-            VariableHeader::DescribeStreamRespError { .. } => 4 + 4 + 2,
-            // request_id(4) + stream_id(4) + extent_id(4) + error_code(2)
-            VariableHeader::DescribeExtentRespError { .. } => 4 + 4 + 4 + 2,
-            // request_id(4) + stream_id(4) + extent_id(4)
-            VariableHeader::DescribeExtent { .. } => 4 + 4 + 4,
-            // request_id(4) + stream_id(4) + offset(8)
-            VariableHeader::Seek { .. } | VariableHeader::SeekResp { .. } => 4 + 4 + 8,
-            // request_id(4) + stream_id(4) + offset(8) + error_code(2)
-            VariableHeader::SeekRespError { .. } => 4 + 4 + 8 + 2,
-        }
-    }
-
-    /// Whether this opcode has a payload section (u32 length prefix + bytes).
-    pub(super) fn has_payload_section(&self) -> bool {
-        matches!(
-            &self.variable_header,
-            VariableHeader::Append { .. }
-                | VariableHeader::ReadResp { .. }
-                | VariableHeader::ReadRespError { .. }
-                | VariableHeader::Connect { .. }
-                | VariableHeader::Disconnect { .. }
-                | VariableHeader::Heartbeat { .. }
-                | VariableHeader::HeartbeatError { .. }
-                | VariableHeader::RegisterExtent { .. }
-                | VariableHeader::Forward { .. }
-                | VariableHeader::StreamManagerMembershipChange
-                | VariableHeader::ReportExtentsResp { .. }
-                | VariableHeader::ReportExtentsRespError { .. }
-                | VariableHeader::DescribeStreamResp { .. }
-                | VariableHeader::DescribeStreamRespError { .. }
-                | VariableHeader::DescribeExtentResp { .. }
-                | VariableHeader::DescribeExtentRespError { .. }
-                | VariableHeader::SeekResp { .. }
-                | VariableHeader::SeekRespError { .. }
-                | VariableHeader::AppendAckError { .. }
-                | VariableHeader::SealStreamManagerRespError { .. }
-                | VariableHeader::SealExtentNodeResp { .. }
-                | VariableHeader::SealExtentNodeRespError { .. }
-                | VariableHeader::CreateStreamRespError { .. }
-                | VariableHeader::QueryOffsetRespError { .. }
-                | VariableHeader::ConnectAckError { .. }
-                | VariableHeader::DisconnectAckError { .. }
-                | VariableHeader::RegisterExtentAckError { .. }
-                | VariableHeader::FlushExtentRespError { .. }
-                | VariableHeader::UpdateExtentFlushed { .. }
-        )
-    }
-
-    /// Fallibly encode this frame into the destination buffer, rejecting oversized
-    /// frames or length-prefixed strings that exceed their wire integer bounds.
-    pub fn try_encode(&self, dst: &mut BytesMut) -> Result<(), StorageError> {
-        let remaining = self.validate_for_encode()?;
-        dst.reserve(HEADER_LEN + remaining as usize);
-
-        // Fixed header (8 bytes).
-        dst.put_u8(MAGIC);
-        dst.put_u8(PROTOCOL_VERSION);
-        dst.put_u8(self.header.opcode as u8);
-        dst.put_u8(self.flags());
-        dst.put_u32(remaining);
-
-        // Variable header (opcode-specific).
-        self.encode_variable_header(dst);
-
-        // Payload section (u32 length prefix + bytes), if applicable.
-        if self.has_payload_section() {
-            let payload_bytes = self.payload.as_ref().map_or(&[][..], |p| &p[..]);
-            dst.put_u32(payload_bytes.len() as u32);
-            dst.extend_from_slice(payload_bytes);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Encode this frame into the destination buffer.
     ///
-    /// Panics if the frame violates wire length limits (e.g. a `u16`-prefixed string
-    /// longer than 65,535 bytes or body > `MAX_FRAME_BODY_LEN`). Network callers
+    /// Panics if the frame violates wire encoding limits. Network callers
     /// should use [`Frame::try_encode`] (via [`crate::codec::FrameCodec`]).
     pub fn encode(&self, dst: &mut BytesMut) {
         self.try_encode(dst)
-            .expect("frame violates wire encoding length limits");
+            .expect("frame violates wire encoding limits");
     }
 
-    fn encode_variable_header(&self, dst: &mut BytesMut) {
-        match &self.variable_header {
+    fn build_fb_message<'a>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'a>,
+    ) -> Result<
+        (
+            fb::Message,
+            flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>,
+        ),
+        StorageError,
+    > {
+        let res = match &self.variable_header {
             VariableHeader::Append {
                 request_id,
                 stream_id,
                 epoch,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-            }
+            } => (
+                fb::Message::Append,
+                fb::Append::create(
+                    fbb,
+                    &fb::AppendArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::AppendAck {
                 request_id,
                 stream_id,
                 epoch,
                 extent_id,
                 offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(offset.0);
-            }
+            } => (
+                fb::Message::AppendAck,
+                fb::AppendAck::create(
+                    fbb,
+                    &fb::AppendAckArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        offset: offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::AppendAckError {
                 request_id,
                 stream_id,
                 epoch,
                 extent_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::AppendAckError,
+                fb::AppendAckError::create(
+                    fbb,
+                    &fb::AppendAckErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::Read {
                 request_id,
                 stream_id,
                 extent_id,
                 offset,
                 count,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(offset.0);
-                dst.put_u32(*count);
-            }
+            } => (
+                fb::Message::Read,
+                fb::Read::create(
+                    fbb,
+                    &fb::ReadArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        offset: offset.0,
+                        count: *count,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ReadResp {
                 request_id,
                 stream_id,
                 offset,
                 count,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-                dst.put_u32(*count);
-            }
+            } => (
+                fb::Message::ReadResp,
+                fb::ReadResp::create(
+                    fbb,
+                    &fb::ReadRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                        count: *count,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ReadRespError {
                 request_id,
                 stream_id,
                 extent_id,
                 offset,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(offset.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::ReadRespError,
+                fb::ReadRespError::create(
+                    fbb,
+                    &fb::ReadRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        offset: offset.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealStreamManagerRequest {
                 request_id,
                 stream_id,
                 epoch,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-            }
+            } => (
+                fb::Message::SealStreamManagerRequest,
+                fb::SealStreamManagerRequest::create(
+                    fbb,
+                    &fb::SealStreamManagerRequestArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealStreamManagerResp {
                 request_id,
                 stream_id,
@@ -350,35 +274,59 @@ impl Frame {
                 new_epoch,
                 primary_addr,
             } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-                dst.put_u32(new_epoch.0);
-                dst.put_u16(primary_addr.len() as u16);
-                dst.extend_from_slice(primary_addr);
+                let addr_str = checked_str("primary_addr", primary_addr)?;
+                let addr_off = fbb.create_string(addr_str);
+                (
+                    fb::Message::SealStreamManagerResp,
+                    fb::SealStreamManagerResp::create(
+                        fbb,
+                        &fb::SealStreamManagerRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            offset: offset.0,
+                            new_epoch: new_epoch.0,
+                            primary_addr: Some(addr_off),
+                        },
+                    )
+                    .as_union_value(),
+                )
             }
             VariableHeader::SealStreamManagerRespError {
                 request_id,
                 stream_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::SealStreamManagerRespError,
+                fb::SealStreamManagerRespError::create(
+                    fbb,
+                    &fb::SealStreamManagerRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealExtentNodePrepare {
                 request_id,
                 stream_id,
                 epoch,
                 extent_id_from,
                 start_offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id_from.0);
-                dst.put_u64(*start_offset);
-            }
+            } => (
+                fb::Message::SealExtentNodePrepare,
+                fb::SealExtentNodePrepare::create(
+                    fbb,
+                    &fb::SealExtentNodePrepareArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id_from: extent_id_from.0,
+                        start_offset: *start_offset,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealExtentNodeResp {
                 request_id,
                 stream_id,
@@ -386,23 +334,37 @@ impl Frame {
                 extent_id,
                 start_offset,
                 end_offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(*start_offset);
-                dst.put_u64(*end_offset);
-            }
+            } => (
+                fb::Message::SealExtentNodeResp,
+                fb::SealExtentNodeResp::create(
+                    fbb,
+                    &fb::SealExtentNodeRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        start_offset: *start_offset,
+                        end_offset: *end_offset,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealExtentNodeRespError {
                 request_id,
                 stream_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::SealExtentNodeRespError,
+                fb::SealExtentNodeRespError::create(
+                    fbb,
+                    &fb::SealExtentNodeRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealExtentNodeCommit {
                 request_id,
                 stream_id,
@@ -410,23 +372,37 @@ impl Frame {
                 epoch,
                 start_offset,
                 end_offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u64(*start_offset);
-                dst.put_u64(*end_offset);
-            }
+            } => (
+                fb::Message::SealExtentNodeCommit,
+                fb::SealExtentNodeCommit::create(
+                    fbb,
+                    &fb::SealExtentNodeCommitArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        start_offset: *start_offset,
+                        end_offset: *end_offset,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SealExtentNodeCommitResp {
                 request_id,
                 stream_id,
                 extent_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-            }
+            } => (
+                fb::Message::SealExtentNodeCommitResp,
+                fb::SealExtentNodeCommitResp::create(
+                    fbb,
+                    &fb::SealExtentNodeCommitRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::CreateStream {
                 request_id,
                 stream_name,
@@ -434,15 +410,23 @@ impl Frame {
                 storage_class,
                 policy,
             } => {
-                dst.put_u32(*request_id);
-                dst.put_u16(stream_name.len() as u16);
-                dst.extend_from_slice(stream_name);
-                dst.put_u8(*replication_factor);
-                dst.put_u32(policy.min_capacity);
-                dst.put_u32(policy.max_capacity);
-                dst.put_u16(policy.cache);
-                dst.put_u8(policy.scale_factor);
-                dst.put_u8(storage_class.as_u8());
+                let name_str = checked_str("stream_name", stream_name)?;
+                let name_off = fbb.create_string(name_str);
+                let fb_policy = to_fb_policy(*policy);
+                (
+                    fb::Message::CreateStream,
+                    fb::CreateStream::create(
+                        fbb,
+                        &fb::CreateStreamArgs {
+                            request_id: *request_id,
+                            stream_name: Some(name_off),
+                            replication_factor: *replication_factor,
+                            storage_class: to_fb_storage_class(*storage_class),
+                            policy: Some(&fb_policy),
+                        },
+                    )
+                    .as_union_value(),
+                )
             }
             VariableHeader::CreateStreamResp {
                 request_id,
@@ -451,50 +435,185 @@ impl Frame {
                 epoch,
                 primary_addr,
             } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u16(primary_addr.len() as u16);
-                dst.extend_from_slice(primary_addr);
+                let addr_str = checked_str("primary_addr", primary_addr)?;
+                let addr_off = fbb.create_string(addr_str);
+                (
+                    fb::Message::CreateStreamResp,
+                    fb::CreateStreamResp::create(
+                        fbb,
+                        &fb::CreateStreamRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            extent_id: extent_id.0,
+                            epoch: epoch.0,
+                            primary_addr: Some(addr_off),
+                        },
+                    )
+                    .as_union_value(),
+                )
             }
             VariableHeader::CreateStreamRespError {
                 request_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::CreateStreamRespError,
+                fb::CreateStreamRespError::create(
+                    fbb,
+                    &fb::CreateStreamRespErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::QueryOffset {
                 request_id,
                 stream_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-            }
+            } => (
+                fb::Message::QueryOffset,
+                fb::QueryOffset::create(
+                    fbb,
+                    &fb::QueryOffsetArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::QueryOffsetResp {
                 request_id,
                 stream_id,
                 offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-            }
+            } => (
+                fb::Message::QueryOffsetResp,
+                fb::QueryOffsetResp::create(
+                    fbb,
+                    &fb::QueryOffsetRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::QueryOffsetRespError {
                 request_id,
                 stream_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u16(*error_code as u16);
-            }
-            VariableHeader::Connect { request_id }
-            | VariableHeader::Disconnect { request_id }
-            | VariableHeader::Heartbeat { request_id } => {
-                dst.put_u32(*request_id);
-            }
+            } => (
+                fb::Message::QueryOffsetRespError,
+                fb::QueryOffsetRespError::create(
+                    fbb,
+                    &fb::QueryOffsetRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::Connect { request_id } => (
+                fb::Message::Connect,
+                fb::Connect::create(
+                    fbb,
+                    &fb::ConnectArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ConnectAck { request_id } => (
+                fb::Message::ConnectAck,
+                fb::ConnectAck::create(
+                    fbb,
+                    &fb::ConnectAckArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ConnectAckError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::ConnectAckError,
+                fb::ConnectAckError::create(
+                    fbb,
+                    &fb::ConnectAckErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::Disconnect { request_id } => (
+                fb::Message::Disconnect,
+                fb::Disconnect::create(
+                    fbb,
+                    &fb::DisconnectArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DisconnectAck { request_id } => (
+                fb::Message::DisconnectAck,
+                fb::DisconnectAck::create(
+                    fbb,
+                    &fb::DisconnectAckArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DisconnectAckError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::DisconnectAckError,
+                fb::DisconnectAckError::create(
+                    fbb,
+                    &fb::DisconnectAckErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::Heartbeat { request_id } => (
+                fb::Message::Heartbeat,
+                fb::Heartbeat::create(
+                    fbb,
+                    &fb::HeartbeatArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::HeartbeatAck { request_id } => (
+                fb::Message::HeartbeatAck,
+                fb::HeartbeatAck::create(
+                    fbb,
+                    &fb::HeartbeatAckArgs {
+                        request_id: *request_id,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::HeartbeatError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::HeartbeatError,
+                fb::HeartbeatError::create(
+                    fbb,
+                    &fb::HeartbeatErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::RegisterExtent {
                 request_id,
                 extent_id,
@@ -502,83 +621,208 @@ impl Frame {
                 start_offset,
                 config,
             } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(config.stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u8(*role);
-                dst.put_u8(config.replication_factor);
-                dst.put_u32(config.epoch.0);
-                dst.put_u64(start_offset.0);
-                dst.put_u16(config.policy.cache);
-                dst.put_u32(config.policy.min_capacity);
-                dst.put_u32(config.policy.max_capacity);
-                dst.put_u8(config.policy.scale_factor);
-                dst.put_u8(config.storage_class.as_u8());
-            }
-            VariableHeader::ConnectAck { request_id }
-            | VariableHeader::DisconnectAck { request_id }
-            | VariableHeader::HeartbeatAck { request_id } => {
-                dst.put_u32(*request_id);
-            }
-            VariableHeader::ConnectAckError {
-                request_id,
-                error_code,
-            }
-            | VariableHeader::DisconnectAckError {
-                request_id,
-                error_code,
-            }
-            | VariableHeader::HeartbeatError {
-                request_id,
-                error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u16(*error_code as u16);
+                let fb_policy = to_fb_policy(config.policy);
+                (
+                    fb::Message::RegisterExtent,
+                    fb::RegisterExtent::create(
+                        fbb,
+                        &fb::RegisterExtentArgs {
+                            request_id: *request_id,
+                            stream_id: config.stream_id.0,
+                            extent_id: extent_id.0,
+                            role: *role,
+                            replication_factor: config.replication_factor,
+                            epoch: config.epoch.0,
+                            start_offset: start_offset.0,
+                            storage_class: to_fb_storage_class(config.storage_class),
+                            policy: Some(&fb_policy),
+                        },
+                    )
+                    .as_union_value(),
+                )
             }
             VariableHeader::RegisterExtentAck {
                 request_id,
                 stream_id,
                 extent_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-            }
+            } => (
+                fb::Message::RegisterExtentAck,
+                fb::RegisterExtentAck::create(
+                    fbb,
+                    &fb::RegisterExtentAckArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::RegisterExtentAckError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::RegisterExtentAckError,
+                fb::RegisterExtentAckError::create(
+                    fbb,
+                    &fb::RegisterExtentAckErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::Watermark {
                 stream_id,
                 extent_id,
                 epoch,
                 offset,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u64(offset.0);
-            }
+            } => (
+                fb::Message::Watermark,
+                fb::Watermark::create(
+                    fbb,
+                    &fb::WatermarkArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        offset: offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::UpdateExtentSealed {
+                stream_id,
+                epoch,
+                sealed_extent_id,
+                end_offset,
+                new_extent_id,
+                new_extent_capacity,
+            } => (
+                fb::Message::UpdateExtentSealed,
+                fb::UpdateExtentSealed::create(
+                    fbb,
+                    &fb::UpdateExtentSealedArgs {
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        sealed_extent_id: sealed_extent_id.0,
+                        end_offset: end_offset.0,
+                        new_extent_id: new_extent_id.0,
+                        new_extent_capacity: *new_extent_capacity,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::UpdateExtentProgress {
+                stream_id,
+                epoch,
+                extent_id,
+                current_offset,
+            } => (
+                fb::Message::UpdateExtentProgress,
+                fb::UpdateExtentProgress::create(
+                    fbb,
+                    &fb::UpdateExtentProgressArgs {
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        current_offset: current_offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::UpdateExtentFlushed {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset,
+                end_offset,
+            } => (
+                fb::Message::UpdateExtentFlushed,
+                fb::UpdateExtentFlushed::create(
+                    fbb,
+                    &fb::UpdateExtentFlushedArgs {
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        extent_id: extent_id.0,
+                        start_offset: start_offset.0,
+                        end_offset: end_offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ReportExtents {
+                request_id,
+                stream_id,
+                epoch,
+            } => (
+                fb::Message::ReportExtents,
+                fb::ReportExtents::create(
+                    fbb,
+                    &fb::ReportExtentsArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ReportExtentsResp {
+                request_id,
+                stream_id,
+                epoch,
+            } => (
+                fb::Message::ReportExtentsResp,
+                fb::ReportExtentsResp::create(
+                    fbb,
+                    &fb::ReportExtentsRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ReportExtentsRespError {
+                request_id,
+                stream_id,
+                epoch,
+                error_code,
+            } => (
+                fb::Message::ReportExtentsRespError,
+                fb::ReportExtentsRespError::create(
+                    fbb,
+                    &fb::ReportExtentsRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        epoch: epoch.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::Forward {
                 stream_id,
                 extent_id,
                 epoch,
                 offset,
                 byte_pos,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u64(offset.0);
-                dst.put_u64(*byte_pos);
-            }
+            } => (
+                fb::Message::Forward,
+                fb::Forward::create(
+                    fbb,
+                    &fb::ForwardArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        offset: offset.0,
+                        byte_pos: *byte_pos,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ForwardInitExtent {
                 stream_id,
                 extent_id,
@@ -590,40 +834,61 @@ impl Frame {
                 max_extent_capacity,
                 extent_growth_factor,
                 storage_class,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u64(start_offset.0);
-                dst.put_u32(*extent_capacity);
-                dst.put_u16(*cache_extents);
-                dst.put_u32(*min_extent_capacity);
-                dst.put_u32(*max_extent_capacity);
-                dst.put_u8(*extent_growth_factor);
-                dst.put_u8(storage_class.as_u8());
-            }
+            } => (
+                fb::Message::ForwardInitExtent,
+                fb::ForwardInitExtent::create(
+                    fbb,
+                    &fb::ForwardInitExtentArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        start_offset: start_offset.0,
+                        extent_capacity: *extent_capacity,
+                        cache_extents: *cache_extents,
+                        min_extent_capacity: *min_extent_capacity,
+                        max_extent_capacity: *max_extent_capacity,
+                        extent_growth_factor: *extent_growth_factor,
+                        storage_class: to_fb_storage_class(*storage_class),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ForwardChecksum {
                 stream_id,
                 extent_id,
                 epoch,
                 checksum,
                 committed_bytes,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(*checksum);
-                dst.put_u64(*committed_bytes);
-            }
+            } => (
+                fb::Message::ForwardChecksum,
+                fb::ForwardChecksum::create(
+                    fbb,
+                    &fb::ForwardChecksumArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        checksum: *checksum,
+                        committed_bytes: *committed_bytes,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ForwardFlushed {
                 stream_id,
                 extent_id,
                 epoch,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-            }
+            } => (
+                fb::Message::ForwardFlushed,
+                fb::ForwardFlushed::create(
+                    fbb,
+                    &fb::ForwardFlushedArgs {
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::FlushExtent {
                 request_id,
                 stream_id,
@@ -631,188 +896,216 @@ impl Frame {
                 epoch,
                 start_offset,
                 end_offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u64(*start_offset);
-                dst.put_u64(*end_offset);
-            }
+            } => (
+                fb::Message::FlushExtent,
+                fb::FlushExtent::create(
+                    fbb,
+                    &fb::FlushExtentArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch: epoch.0,
+                        start_offset: *start_offset,
+                        end_offset: *end_offset,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::FlushExtentResp {
                 request_id,
                 stream_id,
                 extent_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-            }
+            } => (
+                fb::Message::FlushExtentResp,
+                fb::FlushExtentResp::create(
+                    fbb,
+                    &fb::FlushExtentRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::FlushExtentRespError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u16(*error_code as u16);
-            }
-            VariableHeader::StreamManagerMembershipChange => {
-                // no variable header fields, just payload
-            }
+            } => (
+                fb::Message::FlushExtentRespError,
+                fb::FlushExtentRespError::create(
+                    fbb,
+                    &fb::FlushExtentRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::StreamManagerMembershipChange => (
+                fb::Message::StreamManagerMembershipChange,
+                fb::StreamManagerMembershipChange::create(
+                    fbb,
+                    &fb::StreamManagerMembershipChangeArgs {},
+                )
+                .as_union_value(),
+            ),
             VariableHeader::DescribeStream {
                 request_id,
                 stream_id,
                 count,
                 stream_name,
             } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(*count);
-                if let Some(name) = stream_name {
-                    dst.put_u16(name.len() as u16);
-                    dst.extend_from_slice(name);
-                }
+                let name_off = match stream_name {
+                    Some(name) => Some(fbb.create_string(checked_str("stream_name", name)?)),
+                    None => None,
+                };
+                (
+                    fb::Message::DescribeStream,
+                    fb::DescribeStream::create(
+                        fbb,
+                        &fb::DescribeStreamArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            count: *count,
+                            stream_name: name_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
             }
             VariableHeader::DescribeStreamResp {
                 request_id,
                 stream_id,
-            }
-            | VariableHeader::DescribeExtentResp {
-                request_id,
-                stream_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-            }
+            } => (
+                fb::Message::DescribeStreamResp,
+                fb::DescribeStreamResp::create(
+                    fbb,
+                    &fb::DescribeStreamRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::DescribeStreamRespError {
                 request_id,
                 stream_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u16(*error_code as u16);
-            }
+            } => (
+                fb::Message::DescribeStreamRespError,
+                fb::DescribeStreamRespError::create(
+                    fbb,
+                    &fb::DescribeStreamRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DescribeExtent {
+                request_id,
+                stream_id,
+                extent_id,
+            } => (
+                fb::Message::DescribeExtent,
+                fb::DescribeExtent::create(
+                    fbb,
+                    &fb::DescribeExtentArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DescribeExtentResp {
+                request_id,
+                stream_id,
+            } => (
+                fb::Message::DescribeExtentResp,
+                fb::DescribeExtentResp::create(
+                    fbb,
+                    &fb::DescribeExtentRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::DescribeExtentRespError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u16(*error_code as u16);
-            }
-            VariableHeader::DescribeExtent {
-                request_id,
-                stream_id,
-                extent_id,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(extent_id.0);
-            }
+            } => (
+                fb::Message::DescribeExtentRespError,
+                fb::DescribeExtentRespError::create(
+                    fbb,
+                    &fb::DescribeExtentRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::Seek {
                 request_id,
                 stream_id,
                 offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-            }
+            } => (
+                fb::Message::Seek,
+                fb::Seek::create(
+                    fbb,
+                    &fb::SeekArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SeekResp {
                 request_id,
                 stream_id,
                 offset,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-            }
+            } => (
+                fb::Message::SeekResp,
+                fb::SeekResp::create(
+                    fbb,
+                    &fb::SeekRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::SeekRespError {
                 request_id,
                 stream_id,
                 offset,
                 error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u64(offset.0);
-                dst.put_u16(*error_code as u16);
-            }
-            VariableHeader::UpdateExtentSealed {
-                stream_id,
-                epoch,
-                sealed_extent_id,
-                end_offset,
-                new_extent_id,
-                new_extent_capacity,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(sealed_extent_id.0);
-                dst.put_u64(end_offset.0);
-                dst.put_u32(new_extent_id.0);
-                dst.put_u32(*new_extent_capacity);
-            }
-            VariableHeader::UpdateExtentProgress {
-                stream_id,
-                epoch,
-                extent_id,
-                current_offset,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(current_offset.0);
-            }
-            VariableHeader::UpdateExtentFlushed {
-                stream_id,
-                epoch,
-                extent_id,
-                start_offset,
-                end_offset,
-            } => {
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u32(extent_id.0);
-                dst.put_u64(start_offset.0);
-                dst.put_u64(end_offset.0);
-            }
-            VariableHeader::ReportExtents {
-                request_id,
-                stream_id,
-                epoch,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-            }
-            VariableHeader::ReportExtentsResp {
-                request_id,
-                stream_id,
-                epoch,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-            }
-            VariableHeader::ReportExtentsRespError {
-                request_id,
-                stream_id,
-                epoch,
-                error_code,
-            } => {
-                dst.put_u32(*request_id);
-                dst.put_u32(stream_id.0);
-                dst.put_u32(epoch.0);
-                dst.put_u16(*error_code as u16);
-            }
-        }
+            } => (
+                fb::Message::SeekRespError,
+                fb::SeekRespError::create(
+                    fbb,
+                    &fb::SeekRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+        };
+        Ok(res)
     }
 }

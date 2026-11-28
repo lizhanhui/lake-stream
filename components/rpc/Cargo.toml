@@ -8,4 +8,5 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 tokio-util = { workspace = true }
 snafu = { workspace = true }
+flatbuffers = { workspace = true }
 common = { path = "../common" }
