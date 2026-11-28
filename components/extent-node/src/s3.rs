@@ -39,10 +39,11 @@ impl S3Client {
             return None;
         }
 
-        let aws_config = aws_config::from_env()
-            .profile_name(&config.s3_profile)
-            .load()
-            .await;
+        let mut loader = aws_config::from_env();
+        if !config.s3_profile.is_empty() {
+            loader = loader.profile_name(&config.s3_profile);
+        }
+        let aws_config = loader.load().await;
 
         let mut builder = s3::config::Builder::from(&aws_config);
         builder.set_force_path_style(Some(config.s3_path_style));
@@ -334,7 +335,7 @@ async fn multipart_upload(
             {
                 let err = CompleteMultipartFailedSnafu { key: key.clone() }.into_error(e.into());
                 warn!(
-                    "complete_multipart_upload failed for {}, aborting upload_id={}: {}",
+                    "complete_multipart_upload failed for {}, aborting upload_id={}: {:?}",
                     key, upload_id, err
                 );
                 let _ = client
@@ -352,7 +353,7 @@ async fn multipart_upload(
         Err(e) => {
             // 5. Abort on failure — clean up uploaded parts.
             warn!(
-                "multipart upload failed for {}, aborting upload_id={}: {}",
+                "multipart upload failed for {}, aborting upload_id={}: {:?}",
                 key, upload_id, e
             );
             let _ = client

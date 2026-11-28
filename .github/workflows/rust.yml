@@ -7,12 +7,14 @@ on:
     branches: [ "master", "develop" ]
 
 env:
-  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_ACCESS_SECRET }}
-  AWS_DEFAULT_REGION: ap-guangzhou
-  AWS_ENDPOINT_URL: https://cos.ap-guangzhou.myqcloud.com
-  AWS_S3_ADDRESSING_STYLE: virtual
-  CARGO_TERM_COLOR: always    
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://127.0.0.1:9000
+  AWS_S3_ADDRESSING_STYLE: path
+  S3_BUCKET: lake-stream-test
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
@@ -24,9 +26,26 @@ jobs:
     - name: Install flatc
       run: |
         curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
-        unzip -o /tmp/flatc.zip -d /usr/local/bin
-        chmod +x /usr/local/bin/flatc
+        sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
+        sudo chmod +x /usr/local/bin/flatc
         flatc --version
+    - name: Start MinIO and create test bucket
+      run: |
+        docker run -d --name minio \
+          -p 9000:9000 \
+          -e MINIO_ROOT_USER=minioadmin \
+          -e MINIO_ROOT_PASSWORD=minioadmin \
+          minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+        for i in $(seq 1 30); do
+          if curl -sf http://127.0.0.1:9000/minio/health/live; then
+            break
+          fi
+          sleep 1
+        done
+        docker run --rm --network host \
+          --entrypoint sh \
+          minio/mc:RELEASE.2025-04-16T18-13-26Z -c \
+          "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/lake-stream-test"
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"
@@ -51,9 +70,26 @@ jobs:
     - name: Install flatc
       run: |
         curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
-        unzip -o /tmp/flatc.zip -d /usr/local/bin
-        chmod +x /usr/local/bin/flatc
+        sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
+        sudo chmod +x /usr/local/bin/flatc
         flatc --version
+    - name: Start MinIO and create test bucket
+      run: |
+        docker run -d --name minio \
+          -p 9000:9000 \
+          -e MINIO_ROOT_USER=minioadmin \
+          -e MINIO_ROOT_PASSWORD=minioadmin \
+          minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+        for i in $(seq 1 30); do
+          if curl -sf http://127.0.0.1:9000/minio/health/live; then
+            break
+          fi
+          sleep 1
+        done
+        docker run --rm --network host \
+          --entrypoint sh \
+          minio/mc:RELEASE.2025-04-16T18-13-26Z -c \
+          "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/lake-stream-test"
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"

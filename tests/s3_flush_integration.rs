@@ -1,6 +1,7 @@
 //! S3 flush integration tests.
 //!
-//! Verifies that sealed extents are flushed to S3 (COS) correctly:
+//! Verifies that sealed extents are flushed to S3-compatible object storage (e.g. local MinIO
+//! in CI, AWS S3, or Tencent COS) correctly:
 //!
 //! 1. **Primary flushes sealed extent**: Normal seal → primary uploads to S3 → SM marks Flushed.
 //! 2. **DR flush after primary killed**: Primary dies after append, client-driven seal triggers
@@ -8,8 +9,9 @@
 //! 3. **Staleness scan triggers DR flush**: SM heartbeat checker detects stale sealed extent
 //!    and sends FlushExtent to secondaries.
 //!
-//! Requires S3/COS credentials configured under `~/.aws/config` and `~/.aws/credentials`
-//! for the profile specified by `AWS_PROFILE` (default: "dev").
+//! Configure via standard AWS env vars (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+//! `AWS_ENDPOINT_URL`, `AWS_REGION`, `AWS_S3_ADDRESSING_STYLE=path`, `S3_BUCKET`) or via
+//! `AWS_PROFILE` backed by `~/.aws/config` and `~/.aws/credentials`.
 //!
 //! MySQL connection: mysql://root:password@localhost:3306/lake_stream
 
@@ -68,12 +70,20 @@ async fn clean_database(mysql_url: &str) {
 }
 
 /// Read S3 test configuration from environment variables.
-fn s3_test_config() -> (String, String, String) {
-    let profile = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "dev".to_string());
-    let bucket =
-        std::env::var("COS_BUCKET").unwrap_or_else(|_| "stream-storage-1366919849".to_string());
+fn s3_test_config() -> (String, String, String, bool) {
+    let profile = std::env::var("AWS_PROFILE").unwrap_or_default();
+    let bucket = std::env::var("S3_BUCKET")
+        .or_else(|_| std::env::var("COS_BUCKET"))
+        .unwrap_or_else(|_| "lake-stream-test".to_string());
+    let path_style = std::env::var("S3_PATH_STYLE")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or_else(|_| {
+            std::env::var("AWS_S3_ADDRESSING_STYLE")
+                .map(|v| v.eq_ignore_ascii_case("path"))
+                .unwrap_or(false)
+        });
     let namespace = format!("s3-test-{}", std::process::id());
-    (profile, bucket, namespace)
+    (profile, bucket, namespace, path_style)
 }
 
 /// SM config with fast heartbeat checking and flush staleness threshold for tests.
@@ -94,6 +104,7 @@ fn en_config_with_s3(
     profile: &str,
     bucket: &str,
     namespace: &str,
+    path_style: bool,
 ) -> ExtentNodeConfig {
     ExtentNodeConfig {
         bind_ip: "127.0.0.1".into(),
@@ -103,7 +114,7 @@ fn en_config_with_s3(
         s3_profile: profile.to_string(),
         s3_bucket: bucket.to_string(),
         s3_namespace: namespace.to_string(),
-        s3_path_style: false,
+        s3_path_style: path_style,
         ..Default::default()
     }
 }
@@ -122,12 +133,17 @@ async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
 }
 
 /// Create a direct S3 client for verification (outside the EN process).
-async fn s3_client_for_test(profile: &str, bucket: &str, namespace: &str) -> S3Client {
+async fn s3_client_for_test(
+    profile: &str,
+    bucket: &str,
+    namespace: &str,
+    path_style: bool,
+) -> S3Client {
     let config = ExtentNodeConfig {
         s3_profile: profile.to_string(),
         s3_bucket: bucket.to_string(),
         s3_namespace: namespace.to_string(),
-        s3_path_style: false,
+        s3_path_style: path_style,
         ..Default::default()
     };
     S3Client::new(&config)
@@ -161,6 +177,7 @@ async fn setup_cluster_with_s3(
     profile: &str,
     bucket: &str,
     namespace: &str,
+    path_style: bool,
 ) -> (
     StreamManager,
     String,
@@ -183,7 +200,10 @@ async fn setup_cluster_with_s3(
     let sm_addrs = vec![sm_addr.clone()];
     let mut en_map = HashMap::new();
     for i in 0..en_count {
-        let en = ExtentNode::start(en_config_with_s3(&sm_addrs, profile, bucket, namespace)).await;
+        let en = ExtentNode::start(en_config_with_s3(
+            &sm_addrs, profile, bucket, namespace, path_style,
+        ))
+        .await;
         let addr = en.addr().to_string();
         info!("[setup] EN {i} started on {addr}");
         en_map.insert(addr, en);
@@ -226,16 +246,16 @@ async fn append_messages(
 #[serial]
 async fn primary_flushes_sealed_extent_to_s3() {
     init_tracing();
-    let (profile, bucket, namespace) = s3_test_config();
+    let (profile, bucket, namespace, path_style) = s3_test_config();
 
     // Verify S3 is reachable before setting up cluster.
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace).await;
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
     // Quick connectivity check: try to HEAD a non-existent key.
     // If credentials/endpoint are wrong, this will fail loudly.
     let _ = s3.exists("__connectivity_check__").await;
 
     let (sm, sm_addr, en_map, _store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace).await;
+        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2, StorageClass::S3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
@@ -304,11 +324,11 @@ async fn primary_flushes_sealed_extent_to_s3() {
 #[serial]
 async fn dr_flush_after_primary_killed() {
     init_tracing();
-    let (profile, bucket, namespace) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace).await;
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
 
     let (sm, sm_addr, mut en_map, _store) =
-        setup_cluster_with_s3(3, &profile, &bucket, &namespace).await;
+        setup_cluster_with_s3(3, &profile, &bucket, &namespace, path_style).await;
 
     // Create stream RF=3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
@@ -384,11 +404,11 @@ async fn dr_flush_after_primary_killed() {
 #[serial]
 async fn staleness_scan_triggers_dr_flush() {
     init_tracing();
-    let (profile, bucket, namespace) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace).await;
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
 
     let (sm, sm_addr, mut en_map, _store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace).await;
+        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2 with tiny extent capacity to trigger extent-full quickly.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();

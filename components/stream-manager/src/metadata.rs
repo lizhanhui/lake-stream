@@ -1335,10 +1335,10 @@ impl MetadataStore {
     ) -> Result<(), StorageError> {
         sqlx::query(
             "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state) \
-             VALUES (?, ?, ?, NOW(), ?) \
+             VALUES (?, ?, ?, NOW(3), ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
-             last_heartbeat = NOW(), state = VALUES(state)",
+             last_heartbeat = NOW(3), state = VALUES(state)",
         )
         .bind(node_id)
         .bind(addr)
@@ -1352,9 +1352,11 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// Update heartbeat timestamp for a node.
+    /// Update heartbeat timestamp for a node and restore it to Alive if it was
+    /// transiently marked Dead.
     pub async fn update_heartbeat(&self, node_id: &str) -> Result<(), StorageError> {
-        sqlx::query("UPDATE node SET last_heartbeat = NOW() WHERE node_id = ?")
+        sqlx::query("UPDATE node SET last_heartbeat = NOW(3), state = ? WHERE node_id = ?")
+            .bind(NodeState::Alive.as_u8())
             .bind(node_id)
             .execute(&self.pool)
             .await
@@ -1379,12 +1381,13 @@ impl MetadataStore {
         Ok(rows.into_iter().map(Self::map_node_row).collect())
     }
 
-    /// Get nodes whose last_heartbeat is older than 1.5x their declared interval.
+    /// Get nodes whose last_heartbeat is older than 1.5x their declared interval
+    /// using millisecond-accurate `NOW(3)` / `MICROSECOND` arithmetic.
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state FROM node \
              WHERE state = ? \
-             AND last_heartbeat < NOW() - INTERVAL (heartbeat_interval_ms * 1.5 / 1000) SECOND",
+             AND last_heartbeat < NOW(3) - INTERVAL (heartbeat_interval_ms * 1500) MICROSECOND",
         )
         .bind(NodeState::Alive.as_u8())
         .fetch_all(&self.pool)
@@ -1498,7 +1501,7 @@ impl MetadataStore {
              JOIN stream s ON e.stream_id = s.stream_id \
              WHERE e.state = ? \
                AND e.sealed_at IS NOT NULL \
-               AND e.sealed_at < NOW() - INTERVAL ? SECOND \
+               AND e.sealed_at < NOW(3) - INTERVAL ? SECOND \
                AND s.storage_class = 0 \
                AND s.replication_factor > 1 \
              ORDER BY e.sealed_at ASC",

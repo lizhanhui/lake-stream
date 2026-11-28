@@ -143,7 +143,7 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
             }
             Err(e) => {
                 warn!(
-                    "flush attempt {} failed for stream {} extent {}: {}, retrying in {:?}",
+                    "flush attempt {} failed for stream {} extent {}: {:?}, retrying in {:?}",
                     attempt, req.stream_id, req.extent_id, e, delay,
                 );
                 sleep(delay).await;
