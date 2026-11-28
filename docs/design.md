@@ -30,34 +30,16 @@ For **extent full**: handled autonomously by the Primary Extent Node within the 
 
 For **client timeout or failure recovery**: the `SEAL_STREAM_MANAGER` opcode (0x06) is used. The client sends `seal(stream_id, epoch)` to the Stream Manager, which:
 
-**Client Seal (`FLAG_EPOCH_PRESENT = 1`)**:
-1. Client sends `Seal(stream_id, epoch)` to Stream Manager (client seals by epoch, not extent_id).
-2. Stream Manager looks up the Primary for that epoch and forwards the Seal.
-3. Primary seals its current active extent and responds with `(extent_id, end_offset)`.
-4. Stream Manager reconciles metadata, bumps epoch, allocates a new replica set.
-5. Stream Manager responds to client with the new extent info and new epoch.
+**Client Seal (`SealStreamManagerRequest`)**:
+1. Client sends `Seal(stream_id, epoch)` to Stream Manager (client seals by epoch, not `extent_id`).
+2. **Phase 1 (Prepare)**: Stream Manager looks up the replica set for that epoch and sends `SealExtentNode` to the Primary with a short timeout (100ms). If the Primary responds, its local append frontier is used as the authoritative seal offset. Otherwise (fallback), SM seals all replicas concurrently and computes the recoverable offset from Secondary responses using quorum order statistics (sorts offsets descending, takes the k-th value where `k = RF/2`).
+3. **Phase 2 (Commit)**: Stream Manager broadcasts `SealExtentNodeCommit` (fire-and-forget) with the authoritative seal offset to old replicas so they correct their local seal point.
+4. Stream Manager executes a single-transaction MySQL `seal_and_allocate` with a fenced epoch CAS (`WHERE epoch = ?`), bumps the epoch, allocates a new active extent on healthy nodes, sends `RegisterExtent` to the new **Primary**, and **waits for its `RegisterExtent` ack** before proceeding.
+5. Stream Manager responds to the client with the new extent info (new epoch and Primary address). Writes resume immediately.
 
-**Client Seal (`FLAG_OFFSET_PRESENT = 0`, legacy extent-based)** — uses the 2-phase Prepare/Commit protocol (`SEAL_EXTENT_NODE` 0x07):
-1. Client sends `Seal(stream_id, extent_id)` to Stream Manager.
-2. **Prepare**: Stream Manager sends `SealExtentNode` (flag=0x00) to **each Extent Node holding a replica** (Primary and all Secondaries). Each Extent Node seals its last mutable extent and responds with its local append frontier.
-3. Stream Manager determines the authoritative seal offset: if the Primary responded, its local append frontier is used. Otherwise, SM computes the recoverable offset from Secondary responses using quorum math (sorts offsets descending, takes the k-th value where `k = RF/2`).
-4. **Commit**: Stream Manager broadcasts `SealExtentNode` (flag=0x02) with the authoritative seal offset to all replicas so they correct their local seal point. Commit is fire-and-forget.
-5. Stream Manager updates extent metadata to SEALED with the authoritative `end_offset`.
-6. Stream Manager allocates a **new** active extent on (potentially different) healthy nodes, sends `RegisterExtent` to the new **Primary** and **waits for its `RegisterExtent` ack (flag=0x01)** before proceeding. Secondaries are created by the Primary via in-band `ForwardInitExtent` before the first `Forward` (see "Lazy Secondary Extent Creation" below), so the SM does not register secondaries directly.
-6. Stream Manager responds to client with the new extent info (Primary address). Writes resume immediately.
+**Why SM waits for Primary RegisterExtent ack**: Multiple clients may seal the same epoch concurrently. SM may return the new extent info to the client (or the client may discover it via `DescribeStream`) before the target Primary has processed `RegisterExtent`. Waiting for the Primary's ack adds only one SM↔EN round-trip (negligible compared to the MySQL transaction already in the seal path) and guarantees the Primary is ready to accept appends by the time any client learns about the new extent.
 
-**Extent-node Seal** (`FLAG_OFFSET_PRESENT = 1`):
-1. Primary ExtentNode proactively seals (e.g. arena full) and sends `Seal(stream_id, extent_id, offset)` with `FLAG_OFFSET_PRESENT` set to Stream Manager. The `offset` is the Primary's local append frontier.
-2. Stream Manager trusts the reported offset and records it as the extent's `end_offset` in metadata.
-3. Stream Manager updates extent metadata to SEALED.
-4. Stream Manager **fire-and-forgets** Seal RPCs to secondary extent nodes only (`tokio::spawn` -- does not block the response), skipping the Primary (already sealed locally). This ensures secondaries learn about the seal asynchronously.
-5. Stream Manager allocates a new active extent, sends `RegisterExtent` to the new **Primary** and **waits for its `RegisterExtent` ack (flag=0x01)**, then responds to the Extent Node with the new extent info. Secondaries are created by the Primary via in-band `ForwardInitExtent` before the first `Forward`.
-
-Both paths share the same downstream procedure in Stream Manager: seal in MySQL (transaction), allocate new extent, wait for Primary `RegisterExtent` ack, respond to requester.
-
-**Why SM waits for Primary RegisterExtent ack**: Multiple clients may seal the same extent concurrently. SM may return the new extent info to the client (or the client may discover it via `DescribeStream`) before the target Primary has processed `RegisterExtent`. Waiting for the Primary's ack adds only one SM↔EN round-trip (negligible compared to the MySQL transaction already in the seal path) and guarantees the Primary is ready to accept appends by the time any client learns about the new extent. For EN-initiated seal (ExtentFull), this is especially important — clients that received `ExtentFull` are already spinning on `DescribeStream` and would fail repeatedly if the new Primary isn't registered yet.
-
-**Lazy Secondary Extent Creation**: Secondaries create extents on-demand when they receive the **first Forward frame** from the Primary, rather than requiring `RegisterExtent` to arrive first. The Primary sends a `ForwardInitExtent` (Forward opcode 0x05, flag=0x01) before the first Forward for a new extent, carrying `stream_id`, `extent_id`, `start_offset`, `extent_capacity`, and `cache_extents`. This eliminates the race where a secondary receives forwards before `RegisterExtent` arrives, and reduces the seal-and-new critical path to a single SM↔Primary round-trip. `RegisterExtent` to secondaries is still sent as a fire-and-forget hint for arena pre-allocation, but is **not required for correctness**.
+**Lazy Secondary Extent Creation**: Secondaries create extents on-demand when they receive the **first Forward frame** from the Primary, rather than requiring `RegisterExtent` from SM. Stream Manager sends `RegisterExtent` **only** to the Primary (with the full secondary replica list and authoritative `start_offset`) and never registers secondaries directly. Before the first `Forward` for a new extent, the Primary sends an in-band `ForwardInitExtent` carrying `stream_id`, `extent_id`, `start_offset`, `extent_capacity`, and `cache_extents`. This eliminates the race where a secondary receives forwards before registration arrives and reduces the seal-and-new critical path to a single SM↔Primary round-trip.
 
 **ExtentFull handling — Epoch-Based Autonomous Extent Creation**: When the Primary's arena is exhausted, the transition is handled **entirely within the Extent Node** — Stream Manager is not on the critical path. The system uses a **stream epoch** model:
 
@@ -67,8 +49,8 @@ Both paths share the same downstream procedure in Stream Manager: seal in MySQL 
    - Seals the current extent locally (atomic `limit` store)
    - Creates a new extent with the next sequential ID (same replica set, same epoch)
    - Retries the triggering append on the new extent — **the client never sees an error**
-   - Asynchronously notifies Stream Manager via `NOTIFY_SEALED_EXTENT` (fire-and-forget)
-   - Secondaries learn about the new extent via lazy creation on the first Forward frame
+   - Asynchronously notifies Stream Manager via `UpdateExtentSealed` (fire-and-forget with durable retry queue)
+   - Secondaries learn about the new extent via lazy creation (`ForwardInitExtent`) on the first Forward frame
 
 3. **Stream-Level Leader Election**: The pipelined group commit leader election (`in_flight` counter + follower channel) operates at the **Stream level**, not the Extent level. This means:
    - Only one thread writes to any extent in a stream at any time
@@ -76,7 +58,7 @@ Both paths share the same downstream procedure in Stream Manager: seal in MySQL 
    - Followers queued during the transition are processed on the new extent after it's created
    - Message ordering is preserved by construction (single writer + FIFO channel)
 
-4. **SM Metadata Catch-Up**: Stream Manager receives `NOTIFY_SEALED_EXTENT` notifications and updates MySQL metadata asynchronously. If notifications are lost, SM reconciles at the next epoch bump.
+4. **SM Metadata Catch-Up**: Stream Manager receives `UpdateExtentSealed` notifications and updates MySQL metadata asynchronously. If notifications are lost, SM reconciles at the next epoch bump.
 
 5. **Epoch Bump**: SM bumps the epoch when the replica set needs to change (node failure, rebalancing). SM sends `Seal(stream_id, epoch)` to the Primary, waits for it to seal, reconciles metadata, then allocates a new epoch with a new replica set.
 
@@ -195,9 +177,9 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 
 ### Custom TCP Wire Protocol
 
-**Fixed Header + Variable Header + Payload** format for minimal overhead and zero-copy forwarding. Each opcode defines its own variable header layout; only fields relevant to that operation are on the wire. The payload section carries arbitrary application data (e.g., message bytes for APPEND) and is always length-prefixed.
+**Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, and zero-copy bulk payload forwarding (e.g. `Append`, `Forward`, `ReadResp`).
 
-[Frame Format](frame-format.md) contains specific layout of frames, including fixed headers, variable header per opcode + flags.
+[Frame Format](frame-format.md) specifies the exact wire layout, FlatBuffers schema (`components/rpc/flatbuffers/protocol.fbs`), and per-opcode message variants.
 
 #### Connection Model
 
@@ -213,11 +195,17 @@ The Rust storage layer is organized as a **Cargo workspace** with multiple crate
 lake-stream/                           (Workspace root)
 ├── Cargo.toml                         -- Workspace definition + root package
 ├── Cargo.lock
-├── src/bin/
-│   ├── extent-node.rs                 -- Binary: Extent Node process (depends on extent-node crate)
-│   └── stream-manager.rs             -- Binary: Stream Manager process (depends on stream-manager crate)
+├── src/
+│   ├── lib.rs                         -- Root library exports
+│   ├── telemetry.rs                   -- logforth logging + fastrace OTLP/console tracing setup
+│   └── bin/
+│       ├── extent-node.rs             -- Binary: Extent Node process (depends on extent-node crate)
+│       └── stream-manager.rs          -- Binary: Stream Manager process (depends on stream-manager crate)
 │
 └── components/                        (All library crates, shared across the workspace)
+    │
+    ├── snafu-virtstack/               -- GreptimeDB-style StackError + virtual stack trace formatting
+    ├── snafu-virtstack-macro/         -- #[stack_trace_debug] proc macro for snafu errors
     │
     ├── common/                        -- Base types, config, errors (sqlx, serde, toml, nix)
     │   └── src/lib.rs
@@ -226,9 +214,10 @@ lake-stream/                           (Workspace root)
     │       ├── errors.rs              -- Error types and conversions
     │       └── hasher.rs              -- IdentityBuildHasher for StreamId maps
     │
-    ├── rpc/                           -- Custom TCP wire protocol (depends: common, tokio, bytes)
+    ├── rpc/                           -- Custom TCP wire protocol (FlatBuffers metadata + length-field framing)
+    │   ├── flatbuffers/protocol.fbs   -- FlatBuffers schema compiled by build.rs via flatc
     │   └── src/lib.rs
-    │       ├── frame/                 -- Wire format encode/decode: FixedHeader + VariableHeader enum + payload
+    │       ├── frame/                 -- Wire format encode/decode: length-field + FlatBuffers metadata + payload
     │       ├── codec.rs               -- Tokio Encoder/Decoder for frame framing
     │       └── payload.rs             -- Structured payload encode/decode helpers
     │
@@ -306,7 +295,10 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `sqlx` | Async MySQL client for Stream Manager metadata |
 | `parking_lot` | Low-overhead RwLock / Mutex for Stream internals and bounded S3 LRU read cache |
 | `tokio-util` | Codec framework for TCP frame encoding/decoding |
-| `tracing` | Structured logging and distributed tracing |
+| `flatbuffers` | Evolvable, verifier-backed RPC metadata serialization (`protocol.fbs`) |
+| `fastrace` + `fastrace-opentelemetry` | Low-overhead distributed tracing with OTLP/HTTP export (e.g. GreptimeDB) |
+| `log` + `logforth` | Structured logging bridged to `fastrace` trace/span diagnostics and events |
+| `snafu` + `snafu-virtstack` | Domain error types with virtual stack trace formatting |
 | `serde` + `toml` | Configuration file deserialization (TOML format) |
 | `crc32fast` | CRC32 checksums for extent data integrity (replication + S3) |
 | `zstd` | Zstandard compression for S3 extent chunks |
@@ -617,7 +609,7 @@ Only the leader runs the heartbeat checker (dead node detection + failover). Def
 | Concurrent seals | `SELECT ... FOR UPDATE` on extent row |
 | Concurrent epoch bumps | CAS guard: `UPDATE ... WHERE epoch = ?` |
 | Concurrent node registration | Upsert: `INSERT ... ON DUPLICATE KEY UPDATE` |
-| Concurrent heartbeat | Last-write-wins: `last_heartbeat = NOW()` |
+| Concurrent heartbeat | Last-write-wins: `last_heartbeat = NOW(3)` (millisecond precision, `MICROSECOND` expiry check) |
 | Double failover | Leader-only + fenced `bump_epoch` + idempotent `seal_and_allocate` |
 
 #### Failover Sequence
@@ -668,11 +660,11 @@ read(stream, offset=1050, count=10)
 - UpdateExtentFlushed notification: Primary → SM after successful upload; SM transitions Sealed → Flushed in MySQL
 - Per-stream StorageClass: S3 (sealed extents uploaded to S3, eviction only after flush) or Memory (no S3 upload, eviction on cache_extents limit)
 - S3 backpressure: when S3 flush is blocked (network/service issue), extent creation is refused and the client is redirected to seal via SM, which reallocates to different nodes
-- S3 Reader: range-read with local LRU cache (moka)
+- S3 Reader: range-read with bounded local LRU cache (`s3_reader.rs`)
 - Flush triggers: size, time, node failure
 - DR flush: SM detects stale sealed extents (Primary dead) and delegates all replicas to upload concurrently; immediate on fallback seal + periodic staleness scan catch-all
 - Post-flush memory eviction
-- Integration tests with MinIO container
+- Integration tests with PGSTY Silo (S3-compatible) container
 
 ## Key Design Decisions
 
