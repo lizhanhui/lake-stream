@@ -716,3 +716,91 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
     sm.stop().await;
     info!("[test] cold_read_succeeds_after_same_address_en_restart: PASSED");
 }
+
+// ─── Test 6: Graceful SIGTERM shutdown drains sealed S3 flushes before exit ─
+
+#[tokio::test]
+#[serial]
+async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    // Single RF=1 S3 node so there is NO secondary DR fallback: the ONLY way
+    // the sealed extents reach S3 and SM marks them Flushed is if Primary's
+    // graceful `stop()` drains its S3 flusher + UpdateExtentFlushed before Disconnect.
+    let (sm, sm_addr, mut en_map, _store) =
+        setup_cluster_with_s3(1, &profile, &bucket, &namespace, path_style).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _eid, _epoch, primary_addr) = sm_client
+        .create_stream(
+            "test-graceful-shutdown-s3-drain",
+            1,
+            StorageClass::S3,
+            ExtentPolicy {
+                min_capacity: 2048,
+                max_capacity: 2048,
+                cache: 4,
+                scale_factor: 2,
+            },
+        )
+        .await
+        .expect("create_stream");
+
+    // Append enough records to trigger multiple autonomous extent seals back-to-back,
+    // then seal via SM and IMMEDIATELY call `primary_en.stop().await` without waiting.
+    let en_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let payload = Bytes::from(vec![b'x'; 256]);
+    for _ in 0..20 {
+        en_client
+            .append(stream_id, Epoch(0), payload.clone())
+            .await
+            .expect("append");
+    }
+    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+
+    let primary_en = en_map.remove(&primary_addr).expect("primary EN in map");
+    primary_en.stop().await;
+
+    // Immediately after `stop()` returns, every sealed extent must ALREADY be
+    // Flushed in SM metadata and readable from S3 (no secondary exists to DR-flush).
+    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let flushed_extents: Vec<_> = extents
+        .iter()
+        .filter(|e| e.state == ExtentState::Flushed)
+        .collect();
+    let sealed_remaining: Vec<_> = extents
+        .iter()
+        .filter(|e| e.state == ExtentState::Sealed)
+        .collect();
+    assert!(
+        !flushed_extents.is_empty(),
+        "expected at least one flushed extent after graceful shutdown; extents={extents:?}"
+    );
+    assert!(
+        sealed_remaining.is_empty(),
+        "graceful shutdown must drain all sealed extents before exit; remaining sealed={sealed_remaining:?}"
+    );
+
+    let mut total_records = 0u32;
+    for ext in &flushed_extents {
+        let key = ext
+            .s3_key
+            .as_deref()
+            .expect("flushed extent must carry s3_key");
+        assert!(s3.exists(key).await, "S3 object {key} must exist");
+        let data = s3.get_object(key).await.expect("get_object");
+        let header = S3ExtentHeader::decode(&data).expect("decode header");
+        total_records += header.record_count;
+        let _ = s3.delete_object(key).await;
+    }
+    assert_eq!(
+        total_records, 20,
+        "all 20 appended records must be durably flushed to S3 before stop() returns"
+    );
+
+    sm.stop().await;
+    info!("[test] graceful_shutdown_drains_sealed_s3_flushes_before_exit: PASSED");
+}

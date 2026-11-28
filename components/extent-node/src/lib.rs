@@ -18,7 +18,7 @@ use common::config::{ExtentNodeConfig, resolve_advertise_ip};
 use log::info;
 use rpc::frame::Frame;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 
@@ -36,10 +36,16 @@ use server::RequestHandler;
 pub struct ExtentNode {
     /// The address this ExtentNode is listening on.
     addr: SocketAddr,
-    /// Shutdown signal sender — sending triggers graceful stop of non-heartbeat tasks.
+    /// Shared extent store (used on graceful shutdown to reconcile unflushed sealed extents).
+    store: Arc<ExtentNodeStore>,
+    /// Shutdown signal sender — stops accept loop and periodic tick task first.
     shutdown_tx: broadcast::Sender<()>,
-    /// JoinHandles for spawned background tasks (accept loop).
+    /// JoinHandles for accept loop and periodic tick task.
     task_handles: Vec<JoinHandle<()>>,
+    /// Dedicated shutdown trigger for the S3 flusher drain phase.
+    flusher_shutdown_tx: Option<oneshot::Sender<()>>,
+    /// JoinHandle for the S3 flusher task (drained before StreamManagerClient disconnects).
+    flusher_handle: Option<JoinHandle<()>>,
     /// RAII client managing the StreamManager connection lifecycle.
     /// Sends Disconnect on drop; call `stop()` for guaranteed delivery.
     stream_manager_client: StreamManagerClient,
@@ -111,21 +117,29 @@ impl ExtentNode {
         // Wire pool into store.
         store.set_downstream(Arc::clone(&downstream));
 
-        if let Some((s3_client, flush_rx)) = s3_setup {
+        let (flusher_shutdown_tx, flusher_handle) = if let Some((s3_client, flush_rx)) = s3_setup {
             store.set_s3_client(Arc::clone(&s3_client));
 
-            // Spawn the background S3 flusher task.
+            // Spawn the background S3 flusher task with a dedicated graceful-drain channel
+            // so SIGTERM finishes in-flight uploads and drains queued requests within
+            // `shutdown_flush_timeout_secs` before disconnecting from StreamManager.
             let flusher_store = Arc::clone(&store);
-            let mut flusher_shutdown = shutdown_tx.subscribe();
-            task_handles.push(tokio::spawn(async move {
-                tokio::select! {
-                    _ = crate::s3_flusher::run(s3_client, flusher_store, flush_rx) => {}
-                    _ = flusher_shutdown.recv() => {
-                        info!("S3 flusher received shutdown signal");
-                    }
-                }
-            }));
-        }
+            let (flusher_tx, flusher_rx) = oneshot::channel();
+            let shutdown_timeout = Duration::from_secs(config.shutdown_flush_timeout_secs);
+            let handle = tokio::spawn(async move {
+                crate::s3_flusher::run(
+                    s3_client,
+                    flusher_store,
+                    flush_rx,
+                    flusher_rx,
+                    shutdown_timeout,
+                )
+                .await;
+            });
+            (Some(flusher_tx), Some(handle))
+        } else {
+            (None, None)
+        };
 
         // Resolve advertise_addr: auto-detect IP if bind_ip is 0.0.0.0 and advertise_ip not set.
         // If port was 0 (OS-assigned), use the actual bound port instead.
@@ -192,10 +206,11 @@ impl ExtentNode {
         // Spawn accept loop (plain tokio::spawn — worker pinning is handled
         // at the runtime level via on_thread_start core affinity).
         let server_shutdown = shutdown_tx.subscribe();
+        let server_store = Arc::clone(&store);
         task_handles.push(tokio::spawn(async move {
             server::Server::builder("ExtentNode")
                 .listener(listener)
-                .handler(store)
+                .handler(server_store)
                 .deferred(true)
                 .shutdown(server_shutdown)
                 .build()
@@ -205,8 +220,11 @@ impl ExtentNode {
 
         ExtentNode {
             addr: local_addr,
+            store,
             shutdown_tx,
             task_handles,
+            flusher_shutdown_tx,
+            flusher_handle,
             stream_manager_client,
             downstream,
         }
@@ -217,19 +235,31 @@ impl ExtentNode {
         self.addr
     }
 
-    /// Gracefully stop the ExtentNode: signal all tasks and await their completion.
+    /// Gracefully stop the ExtentNode:
+    /// 1. Stop the TCP accept loop and periodic tick task.
+    /// 2. Re-enqueue any stranded sealed S3 extents and drain the S3 flusher within
+    ///    `shutdown_flush_timeout_secs` while StreamManager & downstream channels stay open.
+    /// 3. Drain pending StreamManager updates (`UpdateExtentFlushed`) and send `Disconnect`.
+    /// 4. Tear down downstream secondary connections.
     pub async fn stop(self) {
         info!("ExtentNode stopping...");
-        // 1. Signal non-heartbeat tasks (accept loop).
+        // 1. Stop accept loop and tick task first so no new writes arrive.
         let _ = self.shutdown_tx.send(());
-        // 2. Abort downstream reader tasks (they block on TCP reads indefinitely).
-        self.downstream.shutdown();
-        // 3. Stop StreamManagerClient (sends Disconnect, awaits task).
-        self.stream_manager_client.stop().await;
-        // 4. Await remaining task handles.
         for handle in self.task_handles {
             let _ = handle.await;
         }
+        // 2. Reconcile any stranded sealed S3 extents and drain S3 flusher.
+        self.store.reconcile_unflushed_extents();
+        if let Some(tx) = self.flusher_shutdown_tx {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.flusher_handle {
+            let _ = handle.await;
+        }
+        // 3. Stop StreamManagerClient (drains pending UpdateExtentFlushed, then sends Disconnect).
+        self.stream_manager_client.stop().await;
+        // 4. Abort downstream reader tasks (they block on TCP reads indefinitely).
+        self.downstream.shutdown();
         info!("ExtentNode stopped");
     }
 
@@ -240,6 +270,9 @@ impl ExtentNode {
     pub fn kill(self) {
         info!("ExtentNode killed (simulated crash)");
         for handle in self.task_handles {
+            handle.abort();
+        }
+        if let Some(handle) = self.flusher_handle {
             handle.abort();
         }
         self.stream_manager_client.abort();

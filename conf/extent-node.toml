@@ -54,6 +54,9 @@ heartbeat_interval_ms = 5000
 # Idle-shrink threshold (seconds) for under-utilized active extents. Default: 300
 # idle_shrink_threshold_secs = 300
 
+# Grace period (seconds) to drain in-flight and queued S3 flushes on SIGTERM. Default: 30
+# shutdown_flush_timeout_secs = 30
+
 # Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
 # Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
 # otlp_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/traces"

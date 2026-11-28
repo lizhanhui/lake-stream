@@ -116,16 +116,20 @@ impl StreamManagerClient {
     }
 
     /// Explicitly stop and wait for both background tasks to complete.
+    ///
+    /// Drains the update task first so pending durable notifications
+    /// (such as `UpdateExtentFlushed` from shutdown S3 flush drain) are
+    /// delivered to StreamManager before sending `Disconnect`.
     pub async fn stop(self) {
-        drop(self._heartbeat_shutdown_tx);
         drop(self._update_shutdown_tx);
+        match tokio::time::timeout(Duration::from_secs(3), self.update_handle).await {
+            Ok(_) => {}
+            Err(_) => warn!("update task stop timed out"),
+        }
+        drop(self._heartbeat_shutdown_tx);
         match tokio::time::timeout(Duration::from_secs(2), self.heartbeat_handle).await {
             Ok(_) => {}
             Err(_) => warn!("heartbeat task stop timed out"),
-        }
-        match tokio::time::timeout(Duration::from_secs(2), self.update_handle).await {
-            Ok(_) => {}
-            Err(_) => warn!("update task stop timed out"),
         }
     }
 
@@ -449,7 +453,57 @@ impl StreamManagerClient {
                     }
                 }
                 _ = &mut *shutdown_rx => {
-                    info!("update connection received shutdown signal");
+                    info!("update connection received shutdown signal; draining pending extent updates");
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while let Ok(update) = update_rx.try_recv() {
+                        if matches!(update, ExtentUpdate::Progress { .. }) {
+                            continue;
+                        }
+                        let remaining =
+                            drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            warn!("timed out draining pending extent updates on shutdown");
+                            break;
+                        }
+                        if let Err(e) = Self::send_extent_update(
+                            &mut framed,
+                            &update,
+                            remaining.min(rpc_request_timeout),
+                        )
+                        .await
+                        {
+                            warn!("failed to deliver pending extent update during shutdown: {e}");
+                            break;
+                        }
+                    }
+                    // Send a Heartbeat barrier on the same TCP connection and wait for
+                    // HeartbeatAck. Because SM processes frames sequentially per connection,
+                    // receiving HeartbeatAck guarantees all previously sent fire-and-forget
+                    // UpdateExtentFlushed / UpdateExtentSealed frames have been committed in MySQL.
+                    let remaining =
+                        drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !remaining.is_zero() {
+                        let barrier_payload = build_heartbeat_payload(node_id, &NodeMetrics::default());
+                        let barrier = Frame::new(
+                            VariableHeader::Heartbeat { request_id: 0 },
+                            Some(barrier_payload),
+                        );
+                        if tokio::time::timeout(
+                            remaining.min(rpc_request_timeout),
+                            framed.send(barrier),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        {
+                            let ack_remaining = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            let _ = tokio::time::timeout(
+                                ack_remaining.min(rpc_request_timeout),
+                                framed.next(),
+                            )
+                            .await;
+                        }
+                    }
                     return Ok(());
                 }
             }

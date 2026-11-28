@@ -47,6 +47,10 @@ pub const DEFAULT_IDLE_SHRINK_THRESHOLD_SECS: u64 = 300;
 /// Set to 0 to disable time-based sealing.
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 60;
 
+/// Default grace period (seconds) for draining in-flight and queued S3 flushes
+/// during graceful ExtentNode shutdown (`SIGTERM`).
+pub const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 30;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -149,6 +153,10 @@ pub struct ExtentNodeConfig {
     /// Threshold (seconds) before an under-utilized extent is shrunk. Defaults to 300s.
     pub idle_shrink_threshold_secs: u64,
 
+    /// Maximum grace period (seconds) to drain in-flight and queued S3 flushes
+    /// on graceful shutdown (`SIGTERM`). Defaults to 30s.
+    pub shutdown_flush_timeout_secs: u64,
+
     /// Optional OpenTelemetry OTLP/HTTP traces endpoint (e.g. GreptimeDB at
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
@@ -179,6 +187,7 @@ impl Default for ExtentNodeConfig {
             max_memory_bytes: 0,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
+            shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
             otlp_endpoint: String::new(),
         }
     }

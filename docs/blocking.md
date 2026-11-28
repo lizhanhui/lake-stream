@@ -26,21 +26,16 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 2. Graceful Shutdown (`SIGTERM`) Aborts In-Flight S3 Flushes and Drops Queued Flush Requests
-- **Status:** Open
+- **Status:** Resolved
 - **Files:**
-  - `components/extent-node/src/lib.rs` (`ExtentNode::start` lines 118–128, `ExtentNode::stop` lines 221–234)
-  - `components/extent-node/src/s3_flusher.rs` (`run`, lines 40–52)
-- **Problem:**
-  - `ExtentNode::stop()` broadcasts `shutdown_tx`, immediately cancelling `s3_flusher::run` via `tokio::select!`.
-  - Any in-progress S3 upload or queued `FlushRequest` in `flush_rx` is aborted mid-flight, and non-empty active extents are not drained/flushed.
-  - During a rolling deploy on RF=2, rolling two nodes faster than StreamManager's `flush_staleness_threshold_ms` (default 5 min) risks losing sealed-but-unflushed extents.
-- **Proposed Fix:**
-  - On shutdown:
-    1. Stop the TCP accept loop and notify StreamManager (`Disconnect`) so new writes move away.
-    2. Seal/enqueue any remaining unflushed sealed extents (and optionally non-empty active primary extents) into `flush_tx`.
-    3. Close `flush_tx` and let `s3_flusher::run` drain queued uploads to completion within a configurable bounded grace timeout (e.g. `shutdown_flush_timeout_secs`) instead of cancelling it immediately via `tokio::select!`.
-- **Acceptance Criteria:**
-  - An integration test queues/starts an S3 flush, triggers `ExtentNode::stop()`, and verifies the S3 object finishes uploading and SM marks the extent `Flushed` before `stop()` returns.
+  - `components/common/src/config.rs` (`DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS`, `ExtentNodeConfig::shutdown_flush_timeout_secs`) & `conf/extent-node.toml`
+  - `components/extent-node/src/s3_flusher.rs` (`run`, `drain_remaining`, bounded shutdown grace timeout + unit tests)
+  - `components/extent-node/src/stream_manager_client.rs` (`update_session` drain + stop update task before heartbeat `Disconnect`)
+  - `components/extent-node/src/lib.rs` (ordered shutdown sequence in `ExtentNode::stop`)
+  - `tests/s3_flush_integration.rs` (`graceful_shutdown_drains_sealed_s3_flushes_before_exit`)
+- **Resolution:**
+  - `ExtentNode::stop()` now executes an ordered shutdown: stops TCP accept & tick tasks → calls `reconcile_unflushed_extents()` → signals `s3_flusher` to finish in-flight uploads and drain queued `FlushRequest`s up to `shutdown_flush_timeout_secs` (default 30s) → drains pending `ExtentUpdate`s (`UpdateExtentFlushed`) in `StreamManagerClient` followed by a TCP-ordered `Heartbeat` commit barrier → sends `Disconnect` → shuts down `DownstreamPool`.
+  - Unit tests verify mid-upload + queued drain completion and bounded grace-timeout exit when S3 is unavailable; integration test verifies RF=1 sealed extents are flushed to Silo and marked `Flushed` in StreamManager before `stop()` returns.
 
 ---
 

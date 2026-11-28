@@ -3,7 +3,11 @@
 //! Runs as a background tokio task, receiving [`FlushRequest`]s from the seal
 //! path. Each request triggers an encode + upload of the sealed extent data.
 //! On successful upload, notifies SM via `ExtentUpdate::Flushed`.
+//!
+//! On graceful shutdown (`SIGTERM`), finishes any in-flight upload and drains
+//! remaining queued requests up to a configurable grace timeout before exiting.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,11 +17,11 @@ use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
 use fastrace::local::LocalSpan;
 use log::{info, warn};
-use tokio::sync::mpsc;
-use tokio::time::sleep;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep};
 
 use crate::s3::S3Client;
-use crate::s3_codec::{encode_extent_range, s3_key};
+use crate::s3_codec::{Compression, encode_extent_range, s3_key};
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
 use rpc::frame::{Frame, VariableHeader};
@@ -37,30 +41,187 @@ pub struct FlushRequest {
     pub end_offset: u64,
 }
 
+/// Abstract S3 uploader trait so `s3_flusher` shutdown/drain logic can be
+/// unit-tested with deterministic mock uploaders.
+trait S3Uploader: Send + Sync {
+    fn bucket(&self) -> &str;
+    fn namespace(&self) -> &str;
+    fn compression(&self) -> Compression;
+    fn exists(&self, key: &str) -> impl Future<Output = bool> + Send;
+    fn upload(&self, key: &str, data: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl S3Uploader for S3Client {
+    fn bucket(&self) -> &str {
+        S3Client::bucket(self)
+    }
+
+    fn namespace(&self) -> &str {
+        S3Client::namespace(self)
+    }
+
+    fn compression(&self) -> Compression {
+        S3Client::compression(self)
+    }
+
+    async fn exists(&self, key: &str) -> bool {
+        S3Client::exists(self, key).await
+    }
+
+    async fn upload(&self, key: &str, data: Vec<u8>) -> Result<(), String> {
+        S3Client::upload(self, key, data)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
 /// Background S3 flusher task.
 ///
 /// Receives sealed extent notifications and uploads them to S3 with retry.
-/// Runs until the channel is closed (shutdown).
+/// When `shutdown_rx` fires, finishes any in-flight upload and drains queued
+/// requests within `shutdown_timeout` before exiting cleanly.
 pub async fn run(
     s3_client: Arc<S3Client>,
     store: Arc<ExtentNodeStore>,
+    flush_rx: mpsc::Receiver<FlushRequest>,
+    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_timeout: Duration,
+) {
+    run_with_uploader(s3_client, store, flush_rx, shutdown_rx, shutdown_timeout).await;
+}
+
+async fn run_with_uploader<U: S3Uploader>(
+    uploader: Arc<U>,
+    store: Arc<ExtentNodeStore>,
     mut flush_rx: mpsc::Receiver<FlushRequest>,
+    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_timeout: Duration,
 ) {
     info!("S3 flusher started");
+    let mut shutdown_rx = Some(shutdown_rx);
+    let mut shutdown_deadline: Option<Instant> = None;
 
-    while let Some(req) = flush_rx.recv().await {
+    loop {
+        if let Some(deadline) = shutdown_deadline {
+            drain_remaining(uploader.as_ref(), &store, &mut flush_rx, deadline).await;
+            break;
+        }
+
+        let rx = shutdown_rx
+            .as_mut()
+            .expect("shutdown_rx present before deadline");
+        tokio::select! {
+            biased;
+            maybe_req = flush_rx.recv() => {
+                match maybe_req {
+                    Some(req) => {
+                        let span = Span::root("s3.flush_extent", SpanContext::random())
+                            .with_property(|| ("stream.id", req.stream_id.to_string()))
+                            .with_property(|| ("extent.id", req.extent_id.to_string()))
+                            .with_property(|| ("span.kind", "internal"));
+                        let completed = flush(
+                            uploader.as_ref(),
+                            &store,
+                            &req,
+                            &mut shutdown_rx,
+                            &mut shutdown_deadline,
+                            shutdown_timeout,
+                        )
+                        .in_span(span)
+                        .await;
+                        if !completed {
+                            break;
+                        }
+                    }
+                    None => {
+                        info!("S3 flusher stopped (channel closed)");
+                        break;
+                    }
+                }
+            }
+            _ = rx => {
+                shutdown_rx = None;
+                let deadline = Instant::now() + shutdown_timeout;
+                info!(
+                    "S3 flusher received shutdown signal; draining queued flushes (timeout={shutdown_timeout:?})"
+                );
+                shutdown_deadline = Some(deadline);
+            }
+        }
+    }
+
+    info!("S3 flusher stopped");
+}
+
+/// Drain all already-queued flush requests until `flush_rx` is empty or `deadline` expires.
+async fn drain_remaining<U: S3Uploader>(
+    uploader: &U,
+    store: &ExtentNodeStore,
+    flush_rx: &mut mpsc::Receiver<FlushRequest>,
+    deadline: Instant,
+) {
+    let mut drained = 0usize;
+    let mut no_shutdown_rx: Option<oneshot::Receiver<()>> = None;
+    let mut deadline_opt = Some(deadline);
+
+    while let Ok(req) = flush_rx.try_recv() {
+        if Instant::now() >= deadline {
+            let mut dropped = 1usize;
+            while flush_rx.try_recv().is_ok() {
+                dropped += 1;
+            }
+            warn!(
+                "S3 flusher shutdown grace timeout expired with {dropped} queued flush(es) remaining (drained {drained})"
+            );
+            return;
+        }
+
         let span = Span::root("s3.flush_extent", SpanContext::random())
             .with_property(|| ("stream.id", req.stream_id.to_string()))
             .with_property(|| ("extent.id", req.extent_id.to_string()))
             .with_property(|| ("span.kind", "internal"));
-        flush(&s3_client, &store, &req).in_span(span).await;
+        let completed = flush(
+            uploader,
+            store,
+            &req,
+            &mut no_shutdown_rx,
+            &mut deadline_opt,
+            Duration::ZERO,
+        )
+        .in_span(span)
+        .await;
+        if !completed {
+            let mut remaining = 0usize;
+            while flush_rx.try_recv().is_ok() {
+                remaining += 1;
+            }
+            if remaining > 0 {
+                warn!(
+                    "S3 flusher shutdown grace timeout expired with {remaining} additional queued flush(es) remaining"
+                );
+            }
+            return;
+        }
+        drained += 1;
     }
 
-    info!("S3 flusher stopped (channel closed)");
+    if drained > 0 {
+        info!("S3 flusher shutdown drain completed ({drained} extent(s) flushed)");
+    }
 }
 
 /// Encode and upload a single sealed extent to S3 with retry.
-async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest) {
+///
+/// Returns `true` if the extent was processed (uploaded, skipped, or already evicted),
+/// or `false` if the shutdown grace deadline expired before upload succeeded.
+async fn flush<U: S3Uploader>(
+    uploader: &U,
+    store: &ExtentNodeStore,
+    req: &FlushRequest,
+    shutdown_rx: &mut Option<oneshot::Receiver<()>>,
+    shutdown_deadline: &mut Option<Instant>,
+    shutdown_timeout: Duration,
+) -> bool {
     // Encode the sealed extent into S3 file format.
     // Returns (encoded_bytes, actual_end_offset). When local data < requested
     // end_offset, actual_end_offset < req.end_offset and the S3 key uses the
@@ -76,11 +237,11 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
                     "flush: stream {} not found, skipping extent {}",
                     req.stream_id, req.extent_id,
                 );
-                return;
+                return true;
             }
         };
         match stream.with_extent(req.extent_id, |ext| {
-            encode_extent_range(req.stream_id, ext, s3_client.compression(), req.end_offset)
+            encode_extent_range(req.stream_id, ext, uploader.compression(), req.end_offset)
         }) {
             Some(result) => result,
             None => {
@@ -91,59 +252,126 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
                 if let Some(s) = store.streams.pin().get(&req.stream_id) {
                     s.finish_flush(req.extent_id);
                 }
-                return;
+                return true;
             }
         }
     };
 
     // S3 key uses actual_end_offset: canonical if full data, distinct if partial.
     let key = s3_key(
-        s3_client.namespace(),
+        uploader.namespace(),
         req.stream_id,
         req.start_offset,
         actual_end_offset,
     );
     let data_len = encoded.len();
 
-    // Upload with indefinite retry. S3 is the durability layer — giving up
-    // means accepting data loss. Backoff exponentially up to MAX_RETRY_DELAY.
-    // On retry, check if a peer replica already uploaded (S3 HEAD) to avoid
-    // redundant work during concurrent DR flush.
+    // Upload with retry. In steady state retries indefinitely (S3 is the durability
+    // layer); once graceful shutdown starts, retries are bounded by `shutdown_deadline`.
     let mut attempt = 0u32;
     let mut delay = INITIAL_RETRY_DELAY;
     loop {
+        if let Some(deadline) = *shutdown_deadline
+            && Instant::now() >= deadline
+        {
+            warn!(
+                "S3 flusher shutdown grace timeout expired before flushing stream {} extent {}",
+                req.stream_id, req.extent_id,
+            );
+            if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                s.finish_flush(req.extent_id);
+            }
+            return false;
+        }
+
         attempt += 1;
 
         // On retries, check if another replica already uploaded this extent.
-        if attempt > 1 && s3_client.exists(&key).await {
-            info!(
-                "flush: extent {} for stream {} already exists at s3://{}/{}, skipping upload",
-                req.extent_id,
-                req.stream_id,
-                s3_client.bucket(),
-                key,
-            );
-            break;
+        if attempt > 1 {
+            let exists_res = match *shutdown_deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, uploader.exists(&key)).await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            warn!(
+                                "S3 flusher shutdown grace timeout expired during HEAD check for stream {} extent {}",
+                                req.stream_id, req.extent_id,
+                            );
+                            if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                                s.finish_flush(req.extent_id);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                None => uploader.exists(&key).await,
+            };
+            if exists_res {
+                info!(
+                    "flush: extent {} for stream {} already exists at s3://{}/{}, skipping upload",
+                    req.extent_id,
+                    req.stream_id,
+                    uploader.bucket(),
+                    key,
+                );
+                break;
+            }
         }
 
         let upload_span = Span::enter_with_local_parent("s3.upload")
-            .with_property(|| ("s3.bucket", s3_client.bucket().to_string()))
+            .with_property(|| ("s3.bucket", uploader.bucket().to_string()))
             .with_property(|| ("s3.key", key.clone()))
             .with_property(|| ("s3.bytes", data_len.to_string()))
             .with_property(|| ("s3.attempt", attempt.to_string()))
             .with_property(|| ("span.kind", "client"));
-        match s3_client
-            .upload(&key, encoded.clone())
-            .in_span(upload_span)
-            .await
-        {
-            Ok(()) => {
+
+        let upload_result = {
+            let upload_fut = uploader.upload(&key, encoded.clone()).in_span(upload_span);
+            tokio::pin!(upload_fut);
+
+            if let Some(deadline) = *shutdown_deadline {
+                tokio::time::timeout_at(deadline, &mut upload_fut)
+                    .await
+                    .ok()
+            } else if let Some(rx) = shutdown_rx.as_mut() {
+                tokio::select! {
+                    res = &mut upload_fut => Some(res),
+                    _ = rx => {
+                        *shutdown_rx = None;
+                        let deadline = Instant::now() + shutdown_timeout;
+                        *shutdown_deadline = Some(deadline);
+                        info!(
+                            "S3 flusher received shutdown signal mid-upload for stream {} extent {}; allowing up to {shutdown_timeout:?} to finish",
+                            req.stream_id, req.extent_id,
+                        );
+                        tokio::time::timeout_at(deadline, &mut upload_fut)
+                            .await
+                            .ok()
+                    }
+                }
+            } else {
+                Some(upload_fut.await)
+            }
+        };
+
+        match upload_result {
+            None => {
+                warn!(
+                    "S3 flusher shutdown grace timeout expired mid-upload for stream {} extent {}",
+                    req.stream_id, req.extent_id,
+                );
+                if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                    s.finish_flush(req.extent_id);
+                }
+                return false;
+            }
+            Some(Ok(())) => {
                 if attempt > 1 {
                     info!(
                         "flushed extent {} for stream {} to s3://{}/{} ({} bytes, after {} attempts)",
                         req.extent_id,
                         req.stream_id,
-                        s3_client.bucket(),
+                        uploader.bucket(),
                         key,
                         data_len,
                         attempt,
@@ -153,19 +381,48 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
                         "flushed extent {} for stream {} to s3://{}/{} ({} bytes)",
                         req.extent_id,
                         req.stream_id,
-                        s3_client.bucket(),
+                        uploader.bucket(),
                         key,
                         data_len,
                     );
                 }
                 break;
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 warn!(
-                    "flush attempt {} failed for stream {} extent {}: {:?}, retrying in {:?}",
+                    "flush attempt {} failed for stream {} extent {}: {}, retrying in {:?}",
                     attempt, req.stream_id, req.extent_id, e, delay,
                 );
-                sleep(delay).await;
+                if let Some(deadline) = *shutdown_deadline {
+                    if tokio::time::timeout_at(deadline, sleep(delay))
+                        .await
+                        .is_err()
+                    {
+                        warn!(
+                            "S3 flusher shutdown grace timeout expired while backing off for stream {} extent {}",
+                            req.stream_id, req.extent_id,
+                        );
+                        if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                            s.finish_flush(req.extent_id);
+                        }
+                        return false;
+                    }
+                } else if let Some(rx) = shutdown_rx.as_mut() {
+                    tokio::select! {
+                        _ = sleep(delay) => {}
+                        _ = rx => {
+                            *shutdown_rx = None;
+                            let deadline = Instant::now() + shutdown_timeout;
+                            *shutdown_deadline = Some(deadline);
+                            info!(
+                                "S3 flusher received shutdown signal during retry backoff for stream {} extent {}; grace timeout={shutdown_timeout:?}",
+                                req.stream_id, req.extent_id,
+                            );
+                        }
+                    }
+                } else {
+                    sleep(delay).await;
+                }
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             }
         }
@@ -225,5 +482,190 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
     // Clear DR flush dedup tracker (no-op if this was a Primary flush).
     if let Some(s) = store.streams.pin().get(&req.stream_id) {
         s.finish_flush(req.extent_id);
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use common::types::{Epoch, Offset, StorageClass};
+    use parking_lot::Mutex;
+
+    struct MockUploader {
+        uploaded_keys: Mutex<Vec<String>>,
+        delay: Duration,
+        fail_always: bool,
+    }
+
+    impl S3Uploader for MockUploader {
+        fn bucket(&self) -> &str {
+            "mock-bucket"
+        }
+
+        fn namespace(&self) -> &str {
+            "mock-ns"
+        }
+
+        fn compression(&self) -> Compression {
+            Compression::None
+        }
+
+        async fn exists(&self, _key: &str) -> bool {
+            false
+        }
+
+        async fn upload(&self, key: &str, _data: Vec<u8>) -> Result<(), String> {
+            if !self.delay.is_zero() {
+                sleep(self.delay).await;
+            }
+            if self.fail_always {
+                return Err("mock s3 unavailable".to_string());
+            }
+            self.uploaded_keys.lock().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    fn setup_store_with_sealed_extent(
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> (Arc<ExtentNodeStore>, mpsc::Receiver<ExtentUpdate>) {
+        let mut store = ExtentNodeStore::new();
+        let (update_tx, update_rx) = mpsc::channel(16);
+        store.set_update_tx(update_tx);
+        let store = Arc::new(store);
+
+        let stream = crate::stream::Stream::new(stream_id);
+        stream.set_storage_class(StorageClass::S3);
+        stream.register_extent_simple(extent_id, Offset(0), 1024, Epoch(0));
+        stream
+            .append(extent_id, Bytes::from_static(b"hello"))
+            .unwrap();
+        stream.seal(extent_id, Some(1));
+        store.streams.pin().insert(stream_id, stream);
+
+        (store, update_rx)
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_and_queued_flushes() {
+        let (store, mut update_rx) = setup_store_with_sealed_extent(StreamId(1), ExtentId(1));
+        // Add a second sealed extent on the same stream.
+        {
+            let guard = store.streams.pin();
+            let stream = guard.get(&StreamId(1)).unwrap();
+            stream.register_extent_simple(ExtentId(2), Offset(1), 1024, Epoch(0));
+            stream
+                .append(ExtentId(2), Bytes::from_static(b"world"))
+                .unwrap();
+            stream.seal(ExtentId(2), Some(2));
+        }
+
+        let uploader = Arc::new(MockUploader {
+            uploaded_keys: Mutex::new(Vec::new()),
+            delay: Duration::from_millis(40),
+            fail_always: false,
+        });
+
+        let (flush_tx, flush_rx) = mpsc::channel(16);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        // Enqueue both requests before signaling shutdown.
+        flush_tx
+            .send(FlushRequest {
+                stream_id: StreamId(1),
+                extent_id: ExtentId(1),
+                start_offset: 0,
+                end_offset: 1,
+            })
+            .await
+            .unwrap();
+        flush_tx
+            .send(FlushRequest {
+                stream_id: StreamId(1),
+                extent_id: ExtentId(2),
+                start_offset: 1,
+                end_offset: 2,
+            })
+            .await
+            .unwrap();
+
+        let handle = tokio::spawn(run_with_uploader(
+            Arc::clone(&uploader),
+            Arc::clone(&store),
+            flush_rx,
+            shutdown_rx,
+            Duration::from_secs(5),
+        ));
+
+        // Let the first upload start, then trigger graceful shutdown mid-upload.
+        sleep(Duration::from_millis(10)).await;
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
+
+        let keys = uploader.uploaded_keys.lock().clone();
+        assert_eq!(
+            keys,
+            vec![
+                "mock-ns/data/1/0_1.dat".to_string(),
+                "mock-ns/data/1/1_2.dat".to_string()
+            ]
+        );
+
+        // Both ExtentUpdate::Flushed notifications should have been emitted.
+        let mut flushed_ids = Vec::new();
+        while let Ok(ExtentUpdate::Flushed { extent_id, .. }) = update_rx.try_recv() {
+            flushed_ids.push(extent_id);
+        }
+        assert_eq!(flushed_ids, vec![ExtentId(1), ExtentId(2)]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_respects_grace_timeout_when_s3_fails() {
+        let (store, _update_rx) = setup_store_with_sealed_extent(StreamId(7), ExtentId(1));
+        let uploader = Arc::new(MockUploader {
+            uploaded_keys: Mutex::new(Vec::new()),
+            delay: Duration::from_millis(20),
+            fail_always: true,
+        });
+
+        let (flush_tx, flush_rx) = mpsc::channel(16);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        flush_tx
+            .send(FlushRequest {
+                stream_id: StreamId(7),
+                extent_id: ExtentId(1),
+                start_offset: 0,
+                end_offset: 1,
+            })
+            .await
+            .unwrap();
+
+        let handle = tokio::spawn(run_with_uploader(
+            Arc::clone(&uploader),
+            Arc::clone(&store),
+            flush_rx,
+            shutdown_rx,
+            Duration::from_millis(150),
+        ));
+
+        sleep(Duration::from_millis(10)).await;
+        let start = Instant::now();
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("flusher must exit within shutdown grace timeout")
+            .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "flusher should respect 150ms grace timeout, took {:?}",
+            start.elapsed()
+        );
+        assert!(uploader.uploaded_keys.lock().is_empty());
     }
 }
