@@ -601,3 +601,118 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
     sm.stop().await;
     info!("[test] cold_read_succeeds_after_all_original_replicas_replaced: PASSED");
 }
+
+// ─── Test 5: Stateless cold S3 read after same-address EN restart ───────────
+
+#[tokio::test]
+#[serial]
+async fn cold_read_succeeds_after_same_address_en_restart() {
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let (sm, sm_addr, en_map, store) =
+        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+
+    // 1. Create RF=2 S3 stream via ClusterClient and append 30 messages.
+    //    This populates ClusterClient's en_pool with a TCP connection to `primary_addr`.
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _eid, _epoch, primary_addr) = cluster
+        .create_stream(
+            "test-same-addr-restart-cold-read",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create_stream");
+
+    for i in 0..30usize {
+        cluster
+            .append(stream_id, Bytes::from(format!("restart-msg-{i}")))
+            .await
+            .expect("append");
+    }
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+
+    let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
+    assert!(flushed, "extent should be flushed within 30s");
+
+    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let persisted_key = extents
+        .iter()
+        .find(|e| e.state == ExtentState::Flushed)
+        .and_then(|e| e.s3_key.clone())
+        .expect("flushed ExtentInfo must carry s3_key");
+
+    // Record the exact port of the original primary so we can restart on the exact same address.
+    let primary_port: u16 = primary_addr
+        .rsplit_once(':')
+        .expect("host:port")
+        .1
+        .parse()
+        .expect("valid port");
+
+    // 2. Stop both ENs: wipes all in-memory state and closes ClusterClient's pooled socket.
+    for (_, en) in en_map {
+        en.stop().await;
+    }
+
+    let dead_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store.get_alive_nodes().await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dead_deadline,
+            "timed out waiting for ENs to disconnect"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Restart a fresh EN bound to the exact same ip:port as the original primary.
+    //    SM will report it as an `is_alive = true` historical replica, while its local
+    //    memory is empty and ClusterClient's pooled TCP connection to that address is stale.
+    let sm_addrs = vec![sm_addr.clone()];
+    let mut restart_cfg = en_config_with_s3(&sm_addrs, &profile, &bucket, &namespace, path_style);
+    restart_cfg.port = primary_port;
+    let restarted_en = ExtentNode::start(restart_cfg).await;
+    assert_eq!(restarted_en.addr().to_string(), primary_addr);
+
+    let alive_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store
+            .get_alive_nodes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.addr == primary_addr)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < alive_deadline,
+            "timed out waiting for restarted EN to register"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. First ClusterClient::read must transparently reconnect past the stale pooled socket
+    //    and serve all 30 records statelessly from S3.
+    let records = cluster
+        .read(stream_id, Offset(0), 30)
+        .await
+        .expect("cold read should succeed on first call after same-address EN restart");
+    assert_eq!(records.len(), 30);
+    for (i, rec) in records.iter().enumerate() {
+        assert_eq!(*rec, Bytes::from(format!("restart-msg-{i}")));
+    }
+
+    let _ = s3.delete_object(&persisted_key).await;
+    restarted_en.stop().await;
+    sm.stop().await;
+    info!("[test] cold_read_succeeds_after_same_address_en_restart: PASSED");
+}

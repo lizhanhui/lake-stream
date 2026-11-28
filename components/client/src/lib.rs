@@ -947,6 +947,45 @@ impl ClusterClient {
         self.en_pool.lock().await.remove(addr);
     }
 
+    /// Read from an ExtentNode via the connection pool, transparently reconnecting
+    /// once if a previously pooled TCP connection went stale (e.g. same-address EN restart).
+    async fn read_from_en_with_reconnect(
+        &self,
+        addr: &str,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        count: u16,
+        s3_key: Option<&str>,
+    ) -> Result<Vec<Bytes>, StorageError> {
+        let had_pooled = self.en_pool.lock().await.contains_key(addr);
+        let en = self.get_extent_node_client(addr).await?;
+        match en
+            .read_with_s3_key(stream_id, extent_id, offset, count, s3_key)
+            .await
+        {
+            Ok(msgs) => Ok(msgs),
+            Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
+                self.evict_extent_node_client(addr).await;
+                let fresh = self.get_extent_node_client(addr).await?;
+                match fresh
+                    .read_with_s3_key(stream_id, extent_id, offset, count, s3_key)
+                    .await
+                {
+                    Ok(msgs) => Ok(msgs),
+                    Err(retry_err) => {
+                        self.evict_extent_node_client(addr).await;
+                        Err(retry_err)
+                    }
+                }
+            }
+            Err(e) => {
+                self.evict_extent_node_client(addr).await;
+                Err(e)
+            }
+        }
+    }
+
     async fn refresh_route(&self, stream_id: StreamId) -> Result<StreamRoute, StorageError> {
         let sm = self.get_sm_client().await?;
         let extents = match sm.describe_stream(stream_id, 1).await {
@@ -1146,11 +1185,14 @@ impl ClusterClient {
         if live_addrs.len() >= 2 && !self.hedge_delay.is_zero() {
             let addr0 = live_addrs[0].clone();
             let addr1 = live_addrs[1].clone();
-            let f0 = async {
-                let en = self.get_extent_node_client(&addr0).await?;
-                en.read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
-                    .await
-            };
+            let f0 = self.read_from_en_with_reconnect(
+                &addr0,
+                stream_id,
+                extent_id,
+                offset,
+                count,
+                cold_s3_key,
+            );
             tokio::pin!(f0);
 
             tokio::select! {
@@ -1158,55 +1200,54 @@ impl ClusterClient {
                     if let Ok(msgs) = res0 {
                         return Ok(msgs);
                     }
-                    self.evict_extent_node_client(&addr0).await;
                 }
                 _ = tokio::time::sleep(self.hedge_delay) => {
                     // First replica exceeded hedge_delay — issue hedged read to second replica.
-                    let f1 = async {
-                        let en = self.get_extent_node_client(&addr1).await?;
-                        en.read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
-                            .await
-                    };
+                    let f1 = self.read_from_en_with_reconnect(
+                        &addr1,
+                        stream_id,
+                        extent_id,
+                        offset,
+                        count,
+                        cold_s3_key,
+                    );
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
                             if let Ok(msgs) = res0 {
                                 return Ok(msgs);
                             }
-                            self.evict_extent_node_client(&addr0).await;
                             if let Ok(msgs) = f1.await {
                                 return Ok(msgs);
                             }
-                            self.evict_extent_node_client(&addr1).await;
                         }
                         res1 = &mut f1 => {
                             if let Ok(msgs) = res1 {
                                 return Ok(msgs);
                             }
-                            self.evict_extent_node_client(&addr1).await;
                             if let Ok(msgs) = f0.await {
                                 return Ok(msgs);
                             }
-                            self.evict_extent_node_client(&addr0).await;
                         }
                     }
                 }
             }
 
-            // Fall through to any remaining replicas (index >= 1 or 2).
+            // Fall through to any remaining replicas (index >= 1).
             let mut last_err = None;
             for addr in &live_addrs[1..] {
-                match self.get_extent_node_client(addr).await {
-                    Ok(en) => match en
-                        .read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
-                        .await
-                    {
-                        Ok(msgs) => return Ok(msgs),
-                        Err(e) => {
-                            self.evict_extent_node_client(addr).await;
-                            last_err = Some(e);
-                        }
-                    },
+                match self
+                    .read_from_en_with_reconnect(
+                        addr,
+                        stream_id,
+                        extent_id,
+                        offset,
+                        count,
+                        cold_s3_key,
+                    )
+                    .await
+                {
+                    Ok(msgs) => return Ok(msgs),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -1224,17 +1265,11 @@ impl ClusterClient {
         // Single-replica or hedging-disabled sequential path.
         let mut last_err = None;
         for addr in &live_addrs {
-            match self.get_extent_node_client(addr).await {
-                Ok(en) => match en
-                    .read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
-                    .await
-                {
-                    Ok(msgs) => return Ok(msgs),
-                    Err(e) => {
-                        self.evict_extent_node_client(addr).await;
-                        last_err = Some(e);
-                    }
-                },
+            match self
+                .read_from_en_with_reconnect(addr, stream_id, extent_id, offset, count, cold_s3_key)
+                .await
+            {
+                Ok(msgs) => return Ok(msgs),
                 Err(e) => last_err = Some(e),
             }
         }
