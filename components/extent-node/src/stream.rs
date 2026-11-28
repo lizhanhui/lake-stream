@@ -764,6 +764,82 @@ impl Stream {
         self.inner.write().insert_evicted_meta(meta);
     }
 
+    /// Mark `extent_id` as flushed to S3 (optionally validating `expected_epoch`)
+    /// and immediately evict any oldest flushed extents exceeding `max_extents`.
+    ///
+    /// Returns:
+    /// - `Some(true)` if the extent was found, epoch matched (or wasn't checked), and marked flushed
+    /// - `Some(false)` if the extent was found but its epoch did not match `expected_epoch`
+    /// - `None` if `extent_id` does not exist on this stream
+    pub fn mark_extent_flushed(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Option<Epoch>,
+    ) -> Option<bool> {
+        let (outcome, to_drop) = {
+            let mut inner = self.inner.write();
+            let ext = inner.extents.iter().find(|e| e.id == extent_id)?;
+            if let Some(expected) = expected_epoch
+                && ext.epoch != expected
+            {
+                return Some(false);
+            }
+            ext.mark_flushed();
+            let to_drop = inner.evict_oldest_extents(self.id);
+            (Some(true), to_drop)
+        };
+        drop_extents_off_hot_path(to_drop);
+        outcome
+    }
+
+    /// Evict leading flushed S3 extents whose `flushed_at` age is at least `ttl`,
+    /// reclaiming arena memory on idle streams even when `extents.len() <= max_extents`.
+    ///
+    /// Never evicts `Active` or unflushed `Sealed` extents, and drops evicted arenas
+    /// directly off-lock (not re-pooling them) so memory is returned to the allocator.
+    /// Returns the number of extents evicted.
+    pub fn evict_expired_flushed_extents(&self, ttl: Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let now = Instant::now();
+        let (evicted_count, to_drop) = {
+            let mut inner = self.inner.write();
+            if inner.storage_class != StorageClass::S3 {
+                return 0;
+            }
+            let mut dropped = Vec::new();
+            while let Some(oldest) = inner.extents.first() {
+                if !oldest.is_flushed() || oldest.state() == ExtentState::Active {
+                    break;
+                }
+                let Some(flushed_at) = oldest.flushed_at() else {
+                    break;
+                };
+                if now.saturating_duration_since(flushed_at) < ttl {
+                    break;
+                }
+                let evicted = inner.extents.remove(0);
+                let start_offset = evicted.start_offset.0;
+                let end_offset = start_offset + evicted.message_count();
+                inner.insert_evicted_meta(EvictedExtentMeta {
+                    extent_id: evicted.id,
+                    start_offset,
+                    end_offset,
+                });
+                dropped.push(evicted);
+            }
+            let evicted_count = dropped.len();
+            // If we reclaimed idle flushed extents, also release idle pooled arenas.
+            if evicted_count > 0 {
+                dropped.extend(inner.extent_pool.drain(..));
+            }
+            (evicted_count, dropped)
+        };
+        drop_extents_off_hot_path(to_drop);
+        evicted_count
+    }
+
     /// Return all sealed extents on this stream that have not yet been flushed
     /// to S3: `(extent_id, start_offset, end_offset)`.
     pub fn unflushed_sealed_extents(&self) -> Vec<(ExtentId, u64, u64)> {
@@ -1953,5 +2029,101 @@ mod tests {
         stream
             .append(ExtentId(1), Bytes::from_static(b"still-writable"))
             .expect("appends must continue succeeding on active extent 1");
+    }
+
+    #[test]
+    fn mark_extent_flushed_triggers_immediate_count_eviction() {
+        let stream = Stream::new(StreamId(43));
+        stream.set_max_extents(2);
+
+        // Register 3 extents: 0 (sealed, unflushed), 1 (sealed, unflushed), 2 (active).
+        // Because extent 0 is not flushed yet, all 3 remain in memory.
+        stream.register_extent_simple(ExtentId(0), Offset(0), 1024, Epoch(0));
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"a"))
+            .unwrap();
+        stream.seal(ExtentId(0), None);
+
+        stream.register_extent_simple(ExtentId(1), Offset(1), 1024, Epoch(0));
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"b"))
+            .unwrap();
+        stream.seal(ExtentId(1), None);
+
+        stream.register_extent_simple(ExtentId(2), Offset(2), 1024, Epoch(0));
+        assert_eq!(stream.inner.read().extents.len(), 3);
+
+        // Epoch mismatch must be rejected without mutating or evicting.
+        assert_eq!(
+            stream.mark_extent_flushed(ExtentId(0), Some(Epoch(99))),
+            Some(false)
+        );
+        assert_eq!(stream.inner.read().extents.len(), 3);
+
+        // Marking extent 0 flushed immediately evicts it (len 3 -> 2) without needing a new extent.
+        assert_eq!(
+            stream.mark_extent_flushed(ExtentId(0), Some(Epoch(0))),
+            Some(true)
+        );
+        assert_eq!(stream.inner.read().extents.len(), 2);
+        assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());
+        assert_eq!(
+            stream.evicted_extent_meta(ExtentId(0)),
+            Some(EvictedExtentMeta {
+                extent_id: ExtentId(0),
+                start_offset: 0,
+                end_offset: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
+        let stream = Stream::new(StreamId(44));
+        stream.set_max_extents(4); // count limit would NOT evict 3 extents
+
+        // Extent 0: flushed 10 minutes ago (expired under 300s TTL).
+        stream.register_extent_simple(ExtentId(0), Offset(0), 2048, Epoch(0));
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"old"))
+            .unwrap();
+        stream.seal(ExtentId(0), None);
+        stream.with_extent(ExtentId(0), |e| {
+            e.mark_flushed_at(Instant::now() - Duration::from_secs(600));
+        });
+
+        // Extent 1: flushed just now (unexpired under 300s TTL).
+        stream.register_extent_simple(ExtentId(1), Offset(1), 2048, Epoch(0));
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"recent"))
+            .unwrap();
+        stream.seal(ExtentId(1), None);
+        stream.with_extent(ExtentId(1), |e| e.mark_flushed());
+
+        // Extent 2: active (must never be evicted).
+        stream.register_extent_simple(ExtentId(2), Offset(2), 2048, Epoch(0));
+
+        // 3 extents + 1 pre-warmed standby arena in extent_pool = 4 * 2048 bytes.
+        let bytes_before = stream.allocated_arena_bytes();
+        assert_eq!(bytes_before, 4 * 2048);
+
+        // TTL = 0 disables TTL eviction.
+        assert_eq!(stream.evict_expired_flushed_extents(Duration::ZERO), 0);
+        assert_eq!(stream.inner.read().extents.len(), 3);
+
+        // TTL = 300s evicts extent 0 and drains the idle pool arena,
+        // preserving extent 1 (fresh) and extent 2 (active).
+        let evicted = stream.evict_expired_flushed_extents(Duration::from_secs(300));
+        assert_eq!(evicted, 1);
+        assert_eq!(stream.inner.read().extents.len(), 2);
+        assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());
+        assert!(stream.with_extent(ExtentId(1), |_| ()).is_some());
+        assert!(stream.with_extent(ExtentId(2), |_| ()).is_some());
+        assert!(stream.evicted_extent_meta(ExtentId(0)).is_some());
+        assert_eq!(
+            stream.allocated_arena_bytes(),
+            2 * 2048,
+            "evicted idle extent and pooled standby arena must be freed"
+        );
     }
 }

@@ -3,7 +3,8 @@ use std::cell::UnsafeCell;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use bytes::Bytes;
 use common::errors::StorageError;
@@ -252,6 +253,10 @@ pub struct Extent {
     /// bytes during autonomous Primary transitions, even if no successor extent
     /// has arrived yet.
     expected_committed_bytes: AtomicU64,
+
+    /// Monotonic timestamp when this extent was marked flushed to S3 (set once).
+    /// Used by periodic memory TTL eviction on idle streams.
+    flushed_at: OnceLock<Instant>,
 }
 
 // SAFETY: The raw write pointer `buf` is derived from Arc<ArenaBuffer> and only
@@ -320,6 +325,7 @@ impl Extent {
             hasher: UnsafeCell::new(crc32fast::Hasher::new()),
             finalized_crc32: AtomicU32::new(0),
             expected_committed_bytes: AtomicU64::new(u64::MAX),
+            flushed_at: OnceLock::new(),
         }
     }
 
@@ -331,12 +337,25 @@ impl Extent {
 
     /// Mark this extent as flushed to S3 (eligible for memory eviction).
     pub fn mark_flushed(&self) {
+        let _ = self.flushed_at.set(Instant::now());
+        self.flags.fetch_or(FLAG_FLUSHED, Ordering::Release);
+    }
+
+    /// Test helper: mark this extent as flushed with a specific timestamp.
+    #[cfg(test)]
+    pub fn mark_flushed_at(&self, at: Instant) {
+        let _ = self.flushed_at.set(at);
         self.flags.fetch_or(FLAG_FLUSHED, Ordering::Release);
     }
 
     /// Whether this extent has been flushed to S3.
     pub fn is_flushed(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_FLUSHED != 0
+    }
+
+    /// Timestamp when this extent was marked flushed to S3, if flushed.
+    pub fn flushed_at(&self) -> Option<Instant> {
+        self.flushed_at.get().copied()
     }
 
     /// Whether this extent's arena buffer has no outstanding reader references
@@ -365,6 +384,7 @@ impl Extent {
         self.finalized_crc32.store(0, Ordering::Relaxed);
         self.expected_committed_bytes
             .store(u64::MAX, Ordering::Relaxed);
+        self.flushed_at = OnceLock::new();
         // SAFETY: exclusive access via &mut self — no concurrent readers/writers.
         unsafe {
             *self.hasher.get() = crc32fast::Hasher::new();

@@ -57,6 +57,10 @@ heartbeat_interval_ms = 5000
 # Grace period (seconds) to drain in-flight and queued S3 flushes on SIGTERM. Default: 30
 # shutdown_flush_timeout_secs = 30
 
+# Memory TTL (seconds) for flushed S3 extents on idle streams (0 = disabled). Default: 300
+# Note: S3 cold object retention/TTL is managed via S3 bucket lifecycle policies.
+# flushed_cache_ttl_secs = 300
+
 # Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
 # Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
 # otlp_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/traces"

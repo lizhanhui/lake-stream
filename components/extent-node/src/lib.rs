@@ -90,6 +90,7 @@ impl ExtentNode {
         store_inner
             .set_idle_shrink_threshold(Duration::from_secs(config.idle_shrink_threshold_secs));
         store_inner.set_flush_interval(Duration::from_secs(config.flush_interval_secs));
+        store_inner.set_flushed_cache_ttl(Duration::from_secs(config.flushed_cache_ttl_secs));
 
         // Wire up the extent update channel for autonomous extent creation
         // and periodic progress reporting. The receiver is passed to
@@ -188,6 +189,8 @@ impl ExtentNode {
                         // Re-enqueue any sealed S3 extents whose initial flush try_send
                         // was dropped due to transient channel backpressure (Finding 13).
                         tick_store.reconcile_unflushed_extents();
+                        // Reclaim flushed S3 extents past `flushed_cache_ttl_secs` on idle streams.
+                        tick_store.evict_expired_flushed_extents();
                         // Snapshot (StreamId, Epoch) pairs — lightweight read-only scan.
                         let streams = tick_store.stream_epochs();
                         for (stream_id, epoch) in streams {

@@ -468,7 +468,7 @@ async fn flush<U: S3Uploader>(
             None,
         );
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
-            stream.with_extent(req.extent_id, |ext| ext.mark_flushed());
+            let _ = stream.mark_extent_flushed(req.extent_id, None);
             stream.send_forward(flushed_frame);
         }
     } else {

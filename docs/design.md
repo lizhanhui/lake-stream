@@ -16,7 +16,7 @@ The unit of replication and the unit of S3 flush. A stream is composed of an ord
 
 - **Active (unsealed, mutable)**: At most one per stream. Accept appends. Replicated via broadcast replication across a configurable number of nodes (replication factor, per-stream, typically 2).
 - **Sealed**: Immutable. Eligible for S3 flush. Once flushed to S3, they can be evicted from memory. 
-- **Flushed**: Sealed + uploaded to S3.  Served from S3 (with read cache) on demand. Flushed extents are supposed to be evicted from memory to free up space for active extents and new appends. They are subject to TTL-based policy in memory and S3.
+- **Flushed**: Sealed + uploaded to S3. Served from S3 (with read cache) on demand. Flushed extents are evicted from memory to free up space for active extents and new appends — immediately on flush when exceeding `cache_extents`, and after `flushed_cache_ttl_secs` (default 300s) on idle streams. Cold S3 object retention/TTL is delegated to S3 bucket lifecycle policies.
 
 **Storage Class** — Each stream has a `storage_class` property set at creation time:
 - **S3** (0, default): Sealed extents are uploaded to S3 by the Primary. Eviction from memory only after the extent is flushed (uploaded). Data is durable in S3.
@@ -572,7 +572,7 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 1. Primary broadcasts `ForwardFlushed` to all secondaries after successful S3 upload.
 2. Primary sends `UpdateExtentFlushed` to Stream Manager.
 3. Stream Manager transitions extent state from Sealed to Flushed in MySQL (idempotent, epoch-validated).
-4. All replicas (Primary + secondaries) can evict the extent from memory (per-stream `cache_extents` policy, default 4).
+4. All replicas (Primary + secondaries) immediately evict excess flushed extents beyond per-stream `cache_extents` (default 4) upon flush / `ForwardFlushed`, and evict remaining idle flushed extents after `flushed_cache_ttl_secs` (default 300s). Cold S3 object retention/TTL is managed via S3 bucket lifecycle policies.
 
 ## Stream Manager Metadata
 

@@ -574,26 +574,19 @@ impl ExtentNodeStore {
             }
         };
 
-        let found = stream.with_extent(extent_id, |ext| {
-            if ext.epoch != epoch {
-                warn!(
-                    "ForwardFlushed epoch mismatch: stream={}, extent={}, frame_epoch={}, extent_epoch={}",
-                    stream_id, extent_id, epoch, ext.epoch,
-                );
-                return false;
-            }
-            ext.mark_flushed();
-            true
-        });
-
-        match found {
+        match stream.mark_extent_flushed(extent_id, Some(epoch)) {
             Some(true) => {
                 info!(
-                    "ForwardFlushed: stream={}, extent={} — marked flushed, eligible for eviction",
+                    "ForwardFlushed: stream={}, extent={} — marked flushed and evicted excess extents",
                     stream_id, extent_id,
                 );
             }
-            Some(false) => {}
+            Some(false) => {
+                warn!(
+                    "ForwardFlushed epoch mismatch: stream={}, extent={}, frame_epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+            }
             None => {
                 warn!(
                     "ForwardFlushed for unknown extent {} on stream {}",

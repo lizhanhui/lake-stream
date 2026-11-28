@@ -53,22 +53,18 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 ---
 
 ### 4. No Post-Flush Memory Eviction on Idle Streams or TTL Eviction Policy
-- **Status:** Open
+- **Status:** Resolved
 - **Files:**
-  - `components/extent-node/src/stream.rs` (`evict_oldest_extents`, lines 216–265)
-  - `components/extent-node/src/store/forward.rs` (`handle_forward_flushed`, lines 554–601)
-  - `components/extent-node/src/s3_flusher.rs` (post-flush bookkeeping, lines 185–196)
-- **Problem:**
-  - `evict_oldest_extents()` only runs when a **new** extent is created (`try_create_next_extent` / `register_extent`).
-  - Marking an extent `Flushed` (on Primary after upload, or on Secondaries via `ForwardFlushed`) never triggers eviction.
-  - Idle streams therefore retain up to `cache_extents` (default `4 × up to 256 MiB = 1 GiB` per stream) in memory indefinitely on both Primary and Secondaries.
-  - There is also no memory TTL eviction (and S3 cold retention relies on external bucket lifecycle rules, which should be documented explicitly).
-- **Proposed Fix:**
-  - Trigger `evict_oldest_extents` when an extent is marked `Flushed` (in `s3_flusher` and `handle_forward_flushed`), dropping evicted arenas off-lock via `drop_extents_off_hot_path`.
-  - Add an optional memory TTL (e.g. `flushed_cache_ttl_secs`) swept during the periodic system tick so flushed extents on idle streams are evicted even when total extents `<= cache_extents`.
-  - Document that S3 object TTL/retention is managed via S3 bucket lifecycle policies.
-- **Acceptance Criteria:**
-  - Unit tests verify flushed extents are evicted promptly upon `ForwardFlushed` / flush completion and after `flushed_cache_ttl_secs` on idle streams, freeing arena memory (`allocated_arena_bytes()` drops).
+  - `components/common/src/config.rs` (`DEFAULT_FLUSHED_CACHE_TTL_SECS`, `ExtentNodeConfig::flushed_cache_ttl_secs`) & `conf/extent-node.toml`
+  - `components/extent-node/src/extent.rs` (`Extent::flushed_at`, `flushed_at()`, reset in `Extent::reset`)
+  - `components/extent-node/src/stream.rs` (`Stream::mark_extent_flushed`, `Stream::evict_expired_flushed_extents` + unit tests)
+  - `components/extent-node/src/store/{mod,forward}.rs`, `components/extent-node/src/s3_flusher.rs`, `components/extent-node/src/lib.rs`
+  - `docs/design.md` (document memory TTL vs S3 bucket lifecycle policies)
+- **Resolution:**
+  - `Extent` now records `flushed_at: OnceLock<Instant>` on `mark_flushed()` (reset cleanly in `Extent::reset()`).
+  - Primary (`s3_flusher`) and Secondaries (`handle_forward_flushed`) call `Stream::mark_extent_flushed()`, which immediately triggers `evict_oldest_extents()` and drops evicted arenas off-lock via `drop_extents_off_hot_path`.
+  - Added configurable `flushed_cache_ttl_secs` (default `300s`, `0` = disabled) swept by `ExtentNodeStore::evict_expired_flushed_extents()` during the periodic tick task, releasing idle flushed extents (and idle pooled arenas) directly back to the allocator while retaining `EvictedExtentMeta`.
+  - Documented in `docs/design.md` and `conf/extent-node.toml` that S3 cold object TTL/retention is managed via S3 bucket lifecycle policies.
 
 ---
 

@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use common::config::{DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS};
+use common::config::{
+    DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_FLUSHED_CACHE_TTL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
+};
 use common::hasher::IdentityBuildHasher;
 use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
 use log::warn;
@@ -83,6 +85,8 @@ pub struct ExtentNodeStore {
     pub(crate) idle_shrink_threshold: Duration,
     /// Maximum age of a non-empty S3 active extent before time-based seal/flush (`0` = disabled).
     pub(crate) flush_interval: Duration,
+    /// Memory TTL for retaining flushed S3 extents on idle streams (`0` = disabled).
+    pub(crate) flushed_cache_ttl: Duration,
 }
 
 impl ExtentNodeStore {
@@ -105,12 +109,18 @@ impl ExtentNodeStore {
             max_memory_bytes: 0,
             idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
+            flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
         }
     }
 
     /// Configure the hard node-level arena memory budget in bytes (`0` = unlimited).
     pub fn set_max_memory_bytes(&mut self, max_bytes: u64) {
         self.max_memory_bytes = max_bytes;
+    }
+
+    /// Configure the memory TTL for flushed S3 extents (`Duration::ZERO` = disabled).
+    pub fn set_flushed_cache_ttl(&mut self, ttl: Duration) {
+        self.flushed_cache_ttl = ttl;
     }
 
     /// Configure the idle-shrink threshold duration.
@@ -371,6 +381,20 @@ impl ExtentNodeStore {
                 }
             }
         }
+    }
+
+    /// Evict flushed S3 extents across all streams whose in-memory age exceeds
+    /// `flushed_cache_ttl`, reclaiming arena memory on idle streams.
+    pub fn evict_expired_flushed_extents(&self) -> usize {
+        if self.flushed_cache_ttl.is_zero() {
+            return 0;
+        }
+        let guard = self.streams.pin();
+        let mut total = 0usize;
+        for (_, stream) in guard.iter() {
+            total += stream.evict_expired_flushed_extents(self.flushed_cache_ttl);
+        }
+        total
     }
 
     /// Lightweight iterator over (StreamId, Epoch) for all active streams.

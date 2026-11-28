@@ -51,6 +51,11 @@ pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 60;
 /// during graceful ExtentNode shutdown (`SIGTERM`).
 pub const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 30;
 
+/// Default TTL (seconds) for retaining flushed S3 extents in memory on idle streams.
+/// Flushed extents older than this are evicted during periodic ticks even when
+/// total extents <= `cache_extents`. Set to 0 to disable TTL-based memory eviction.
+pub const DEFAULT_FLUSHED_CACHE_TTL_SECS: u64 = 300;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -157,6 +162,10 @@ pub struct ExtentNodeConfig {
     /// on graceful shutdown (`SIGTERM`). Defaults to 30s.
     pub shutdown_flush_timeout_secs: u64,
 
+    /// TTL (seconds) for retaining flushed S3 extents in memory on idle streams
+    /// (`0` = disabled; only `cache_extents` count eviction applies). Defaults to 300s.
+    pub flushed_cache_ttl_secs: u64,
+
     /// Optional OpenTelemetry OTLP/HTTP traces endpoint (e.g. GreptimeDB at
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
@@ -188,6 +197,7 @@ impl Default for ExtentNodeConfig {
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
             shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
+            flushed_cache_ttl_secs: DEFAULT_FLUSHED_CACHE_TTL_SECS,
             otlp_endpoint: String::new(),
         }
     }
