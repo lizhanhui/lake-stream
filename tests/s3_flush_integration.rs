@@ -1,6 +1,6 @@
 //! S3 flush integration tests.
 //!
-//! Verifies that sealed extents are flushed to S3-compatible object storage (e.g. local MinIO
+//! Verifies that sealed extents are flushed to S3-compatible object storage (e.g. local Silo
 //! in CI, AWS S3, or Tencent COS) correctly:
 //!
 //! 1. **Primary flushes sealed extent**: Normal seal → primary uploads to S3 → SM marks Flushed.

@@ -21,22 +21,6 @@ jobs:
 
     runs-on: ubuntu-latest
 
-    services:
-      minio:
-        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
-        ports:
-          - 9000:9000
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
-          MINIO_DEFAULT_BUCKETS: lake-stream-test
-        options: >-
-          --health-cmd "curl -sf http://localhost:9000/minio/health/live"
-          --health-start-period 5s
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-
     steps:
     - uses: actions/checkout@v7
     - name: Install flatc
@@ -45,6 +29,21 @@ jobs:
         sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
         sudo chmod +x /usr/local/bin/flatc
         flatc --version
+    - name: Start Silo and create test bucket
+      run: |
+        docker run -d --name silo \
+          -p 9000:9000 \
+          -e MINIO_ROOT_USER=minioadmin \
+          -e MINIO_ROOT_PASSWORD=minioadmin \
+          pgsty/silo:RELEASE.2026-11-12T00-00-00Z server /data
+        for i in $(seq 1 30); do
+          if curl -sf http://127.0.0.1:9000/minio/health/live; then
+            break
+          fi
+          sleep 1
+        done
+        docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin minioadmin
+        docker exec silo mcli mb --ignore-existing local/lake-stream-test
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"
@@ -64,22 +63,6 @@ jobs:
 
     runs-on: ubuntu-latest
 
-    services:
-      minio:
-        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
-        ports:
-          - 9000:9000
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
-          MINIO_DEFAULT_BUCKETS: lake-stream-test
-        options: >-
-          --health-cmd "curl -sf http://localhost:9000/minio/health/live"
-          --health-start-period 5s
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-
     steps:
     - uses: actions/checkout@v7
     - name: Install flatc
@@ -88,6 +71,21 @@ jobs:
         sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
         sudo chmod +x /usr/local/bin/flatc
         flatc --version
+    - name: Start Silo and create test bucket
+      run: |
+        docker run -d --name silo \
+          -p 9000:9000 \
+          -e MINIO_ROOT_USER=minioadmin \
+          -e MINIO_ROOT_PASSWORD=minioadmin \
+          pgsty/silo:RELEASE.2026-11-12T00-00-00Z server /data
+        for i in $(seq 1 30); do
+          if curl -sf http://127.0.0.1:9000/minio/health/live; then
+            break
+          fi
+          sleep 1
+        done
+        docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin minioadmin
+        docker exec silo mcli mb --ignore-existing local/lake-stream-test
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"
