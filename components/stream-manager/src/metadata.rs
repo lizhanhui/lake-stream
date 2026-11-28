@@ -37,6 +37,7 @@ pub struct ExtentRow {
     pub end_offset: u64,
     pub state: ExtentState,
     pub epoch: Epoch,
+    pub s3_key: Option<String>,
 }
 
 /// A sealed extent that has been stuck past the staleness threshold.
@@ -1020,7 +1021,7 @@ impl MetadataStore {
         stream_id: StreamId,
     ) -> Result<Option<ExtentRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
              FROM extent WHERE stream_id = ? AND state = ? LIMIT 1",
         )
         .bind(stream_id.0)
@@ -1037,7 +1038,7 @@ impl MetadataStore {
     /// Get all extents for a stream, ordered by extent_id.
     pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
              FROM extent WHERE stream_id = ? ORDER BY extent_id",
         )
         .bind(stream_id.0)
@@ -1056,7 +1057,7 @@ impl MetadataStore {
         node_addr: &str,
     ) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.state, e.epoch \
+            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.state, e.epoch, e.s3_key \
              FROM extent e \
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
              WHERE r.node_addr = ? AND e.state = ?",
@@ -1105,6 +1106,11 @@ impl MetadataStore {
     /// Map a sqlx Row to an ExtentRow.
     fn map_extent_row(r: sqlx::mysql::MySqlRow) -> ExtentRow {
         let state_val = r.get::<i8, _>("state") as u8;
+        let s3_key = r
+            .try_get::<Option<String>, _>("s3_key")
+            .ok()
+            .flatten()
+            .filter(|k| !k.is_empty());
         ExtentRow {
             extent_id: ExtentId(r.get::<i64, _>("extent_id") as u32),
             stream_id: StreamId(r.get::<u32, _>("stream_id")),
@@ -1112,6 +1118,7 @@ impl MetadataStore {
             end_offset: r.get::<i64, _>("end_offset") as u64,
             state: ExtentState::from_u8(state_val).unwrap_or(ExtentState::Unspecified),
             epoch: Epoch(r.get::<i32, _>("epoch") as u32),
+            s3_key,
         }
     }
 
@@ -1164,7 +1171,7 @@ impl MetadataStore {
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let extent_rows = if count == 0 {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
                  FROM extent WHERE stream_id = ? ORDER BY extent_id DESC",
             )
             .bind(stream_id.0)
@@ -1172,7 +1179,7 @@ impl MetadataStore {
             .await
         } else {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
                  FROM extent WHERE stream_id = ? ORDER BY extent_id DESC LIMIT ?",
             )
             .bind(stream_id.0)
@@ -1197,6 +1204,7 @@ impl MetadataStore {
                 epoch: ext.epoch,
                 state: ext.state,
                 replicas,
+                s3_key: ext.s3_key,
             });
         }
         Ok(result)
@@ -1211,7 +1219,7 @@ impl MetadataStore {
         extent_id: ExtentId,
     ) -> Result<Option<ExtentInfo>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
              FROM extent WHERE stream_id = ? AND extent_id = ?",
         )
         .bind(stream_id.0)
@@ -1236,6 +1244,7 @@ impl MetadataStore {
                     epoch: ext.epoch,
                     state: ext.state,
                     replicas,
+                    s3_key: ext.s3_key,
                 }))
             }
         }
@@ -1248,6 +1257,9 @@ impl MetadataStore {
     /// 2. Active extent where `start_offset <= offset` (active extent's `end_offset` in
     ///    metadata equals `start_offset` until sealed, but it may contain data beyond that).
     ///
+    /// For `Flushed` extents whose historical replicas are all dead/replaced, appends
+    /// currently alive ExtentNodes so callers can serve stateless cold reads from S3.
+    ///
     /// Returns `None` if no extent can serve the offset (e.g., stream has no extents, or
     /// offset is negative/invalid).
     pub async fn seek_extent(
@@ -1257,7 +1269,7 @@ impl MetadataStore {
     ) -> Result<Option<ExtentInfo>, StorageError> {
         // Try sealed/flushed extents first: start_offset <= offset < end_offset.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
              FROM extent \
              WHERE stream_id = ? AND state IN (?, ?) \
                AND start_offset <= ? AND ? < end_offset \
@@ -1276,9 +1288,26 @@ impl MetadataStore {
 
         if let Some(r) = row {
             let ext = Self::map_extent_row(r);
-            let replicas = self
+            let mut replicas = self
                 .get_replicas_with_liveness(stream_id, ext.epoch)
                 .await?;
+            // Stateless S3 cold-read routing: if the extent is Flushed with an S3 key
+            // and all historical replicas are dead/replaced, route to any live ENs.
+            if ext.state == ExtentState::Flushed
+                && ext.s3_key.is_some()
+                && !replicas.iter().any(|r| r.is_alive)
+            {
+                let alive_nodes = self.get_alive_nodes().await?;
+                for node in alive_nodes {
+                    if !replicas.iter().any(|r| r.node_addr == node.addr) {
+                        replicas.push(ReplicaDetail {
+                            node_addr: node.addr,
+                            role: 1,
+                            is_alive: true,
+                        });
+                    }
+                }
+            }
             return Ok(Some(ExtentInfo {
                 extent_id: ext.extent_id.0,
                 start_offset: ext.start_offset,
@@ -1286,12 +1315,13 @@ impl MetadataStore {
                 epoch: ext.epoch,
                 state: ext.state,
                 replicas,
+                s3_key: ext.s3_key,
             }));
         }
 
         // Fall back to the Active extent where start_offset <= offset.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
              FROM extent \
              WHERE stream_id = ? AND state = ? AND start_offset <= ? \
              ORDER BY extent_id DESC LIMIT 1",
@@ -1319,6 +1349,7 @@ impl MetadataStore {
                     epoch: ext.epoch,
                     state: ext.state,
                     replicas,
+                    s3_key: ext.s3_key,
                 }))
             }
         }

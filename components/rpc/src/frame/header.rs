@@ -48,6 +48,9 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         offset: Offset,
         count: u32,
+        /// Optional S3 object key supplied by callers (e.g. `ClusterClient::read`)
+        /// for `Flushed` extents so any live ExtentNode can serve cold reads statelessly.
+        s3_key: Option<String>,
     },
     ReadResp {
         request_id: u32,

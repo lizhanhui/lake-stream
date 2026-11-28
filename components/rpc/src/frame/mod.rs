@@ -289,6 +289,14 @@ impl Frame {
         }
     }
 
+    /// Get the optional S3 object key carried by a `Read` frame for stateless cold reads.
+    pub fn s3_key(&self) -> Option<&str> {
+        match &self.variable_header {
+            VariableHeader::Read { s3_key, .. } => s3_key.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Get the error_code for this frame (0 for non-error frames).
     pub fn error_code(&self) -> u16 {
         match &self.variable_header {

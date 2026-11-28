@@ -24,9 +24,9 @@ use std::time::Duration;
 use serial_test::serial;
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{ClusterClient, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentPolicy, ExtentState, StorageClass, StreamId};
+use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
 use extent_node::s3_codec::{S3ExtentHeader, s3_key};
@@ -487,4 +487,117 @@ async fn staleness_scan_triggers_dr_flush() {
     }
     sm.stop().await;
     info!("[test] staleness_scan_triggers_dr_flush: PASSED");
+}
+
+// ─── Test 4: Stateless cold S3 read after all original replicas are replaced ─
+
+#[tokio::test]
+#[serial]
+async fn cold_read_succeeds_after_all_original_replicas_replaced() {
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let (sm, sm_addr, en_map, store) =
+        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+
+    // 1. Create RF=2 S3 stream, append 50 messages, seal, and wait until Flushed.
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _eid, _epoch, _primary_addr) = cluster
+        .create_stream(
+            "test-stateless-cold-read",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create_stream");
+
+    for i in 0..50usize {
+        cluster
+            .append(stream_id, Bytes::from(format!("cold-msg-{i}")))
+            .await
+            .expect("append");
+    }
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+
+    let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
+    assert!(flushed, "extent should be flushed within 30s");
+
+    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let flushed_ext = extents
+        .iter()
+        .find(|e| e.state == ExtentState::Flushed)
+        .expect("flushed extent must exist");
+    let persisted_key = flushed_ext
+        .s3_key
+        .clone()
+        .expect("flushed ExtentInfo must carry s3_key");
+    assert!(s3.exists(&persisted_key).await, "S3 object must exist");
+
+    // 2. Stop BOTH original ExtentNodes so zero historical replicas remain alive
+    //    and all local in-memory state + evicted_extents are completely gone.
+    for (_, en) in en_map {
+        en.stop().await;
+    }
+
+    let dead_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store.get_alive_nodes().await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dead_deadline,
+            "timed out waiting for original ENs to disconnect"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Start a brand-new replacement ExtentNode that has never owned this stream.
+    let sm_addrs = vec![sm_addr.clone()];
+    let replacement_en = ExtentNode::start(en_config_with_s3(
+        &sm_addrs, &profile, &bucket, &namespace, path_style,
+    ))
+    .await;
+
+    let alive_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !store.get_alive_nodes().await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < alive_deadline,
+            "timed out waiting for replacement EN to register"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. Read the flushed extent via ClusterClient: seek routes to replacement_en
+    //    with s3_key, and replacement_en serves all 50 records statelessly from S3.
+    let records = cluster
+        .read(stream_id, Offset(0), 50)
+        .await
+        .expect("stateless cold read via replacement EN should succeed");
+    assert_eq!(records.len(), 50);
+    for (i, rec) in records.iter().enumerate() {
+        assert_eq!(*rec, Bytes::from(format!("cold-msg-{i}")));
+    }
+
+    // 5. Verify range read from the middle also succeeds (exercising S3ReadCache).
+    let mid_records = cluster
+        .read(stream_id, Offset(20), 10)
+        .await
+        .expect("cached cold range read should succeed");
+    assert_eq!(mid_records.len(), 10);
+    for (idx, rec) in mid_records.iter().enumerate() {
+        assert_eq!(*rec, Bytes::from(format!("cold-msg-{}", 20 + idx)));
+    }
+
+    let _ = s3.delete_object(&persisted_key).await;
+    replacement_en.stop().await;
+    sm.stop().await;
+    info!("[test] cold_read_succeeds_after_all_original_replicas_replaced: PASSED");
 }

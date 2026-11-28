@@ -154,14 +154,33 @@ impl S3ReadCache {
         }
 
         let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
+        self.read_extent_by_key(fetcher, &key, stream_id, meta.extent_id, offset, count)
+            .await
+    }
+
+    /// Statelessly read up to `count` records starting at logical `offset` from an
+    /// S3 object identified by its explicit `s3_key`, using range requests and the
+    /// local LRU cache. Does not require the stream or extent to exist in memory.
+    pub async fn read_extent_by_key<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        key: &str,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: u64,
+        count: u32,
+    ) -> Result<Vec<Bytes>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
 
         // 1. Load header + chunk index (cache-first).
-        let maybe_cached = self.headers.lock().get(&(stream_id, meta.extent_id));
+        let maybe_cached = self.headers.lock().get(&(stream_id, extent_id));
         let cached_index = match maybe_cached {
             Some(idx) => idx,
             None => {
                 let initial = fetcher
-                    .fetch_range(&key, 0, INITIAL_INDEX_RANGE_BYTES - 1)
+                    .fetch_range(key, 0, INITIAL_INDEX_RANGE_BYTES - 1)
                     .await?;
                 let header = S3ExtentHeader::decode(&initial).map_err(|e| {
                     InternalSnafu {
@@ -175,7 +194,7 @@ impl S3ReadCache {
                     initial[S3_EXTENT_HEADER_SIZE..index_end].to_vec()
                 } else {
                     fetcher
-                        .fetch_range(&key, S3_EXTENT_HEADER_SIZE, index_end - 1)
+                        .fetch_range(key, S3_EXTENT_HEADER_SIZE, index_end - 1)
                         .await?
                 };
                 let chunk_offsets = decode_chunk_index(&header, &index_buf).map_err(|e| {
@@ -191,13 +210,17 @@ impl S3ReadCache {
                 });
                 self.headers
                     .lock()
-                    .insert((stream_id, meta.extent_id), Arc::clone(&idx));
+                    .insert((stream_id, extent_id), Arc::clone(&idx));
                 idx
             }
         };
 
         let header = &cached_index.header;
-        if header.record_count == 0 || header.index_interval == 0 {
+        if header.record_count == 0
+            || header.index_interval == 0
+            || offset < header.start_offset
+            || offset >= header.end_offset
+        {
             return Ok(Vec::new());
         }
 
@@ -216,10 +239,7 @@ impl S3ReadCache {
 
         // 2. Load only the chunks intersecting [start_seq, end_seq_exclusive).
         for chunk_idx in first_chunk..=last_chunk {
-            let maybe_chunk = self
-                .chunks
-                .lock()
-                .get(&(stream_id, meta.extent_id, chunk_idx));
+            let maybe_chunk = self.chunks.lock().get(&(stream_id, extent_id, chunk_idx));
             let chunk_records = match maybe_chunk {
                 Some(recs) => recs,
                 None => {
@@ -233,7 +253,7 @@ impl S3ReadCache {
                             },
                         )?;
                     let compressed = if byte_end > byte_start {
-                        fetcher.fetch_range(&key, byte_start, byte_end - 1).await?
+                        fetcher.fetch_range(key, byte_start, byte_end - 1).await?
                     } else {
                         Vec::new()
                     };
@@ -251,7 +271,7 @@ impl S3ReadCache {
                     let arc = Arc::new(decoded);
                     self.chunks
                         .lock()
-                        .insert((stream_id, meta.extent_id, chunk_idx), Arc::clone(&arc));
+                        .insert((stream_id, extent_id, chunk_idx), Arc::clone(&arc));
                     arc
                 }
             };

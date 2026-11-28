@@ -206,17 +206,21 @@ pub fn parse_register_extent_payload(payload: &[u8]) -> Option<Vec<String>> {
 ///     [num_replicas:u16]
 ///       per replica:
 ///         [addr_len:u16][addr_bytes][role:u8][is_alive:u8]
+///     [s3_key_len:u16][s3_key_bytes]
 /// ```
 pub fn encode_extent_info_vec(extents: &[ExtentInfo]) -> Bytes {
-    // Pre-compute capacity: 4 (num_extents) + per extent: 4+8+8+1+4+2 = 27 + replica data
+    // Pre-compute capacity: 4 (num_extents) + per extent: 4+8+8+1+4+2 = 27 + replicas + 2 + s3_key
     let extent_size: usize = extents
         .iter()
         .map(|ext| {
-            27 + ext
-                .replicas
-                .iter()
-                .map(|r| 2 + r.node_addr.len() + 1 + 1)
-                .sum::<usize>()
+            let key_len = ext.s3_key.as_deref().map_or(0, str::len);
+            27 + 2
+                + key_len
+                + ext
+                    .replicas
+                    .iter()
+                    .map(|r| 2 + r.node_addr.len() + 1 + 1)
+                    .sum::<usize>()
         })
         .sum();
     let mut buf = BytesMut::with_capacity(4 + extent_size);
@@ -233,6 +237,15 @@ pub fn encode_extent_info_vec(extents: &[ExtentInfo]) -> Bytes {
             buf.extend_from_slice(r.node_addr.as_bytes());
             buf.put_u8(r.role);
             buf.put_u8(if r.is_alive { 1 } else { 0 });
+        }
+        match ext.s3_key.as_deref() {
+            Some(key) if !key.is_empty() => {
+                buf.put_u16(key.len() as u16);
+                buf.extend_from_slice(key.as_bytes());
+            }
+            _ => {
+                buf.put_u16(0);
+            }
         }
     }
     buf.freeze()
@@ -289,6 +302,22 @@ pub fn parse_extent_info_vec(payload: &[u8]) -> Option<Vec<ExtentInfo>> {
             });
         }
 
+        if payload.len() < pos + 2 {
+            return None;
+        }
+        let key_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+        pos += 2;
+        if payload.len() < pos + key_len {
+            return None;
+        }
+        let s3_key = if key_len > 0 {
+            let key = String::from_utf8_lossy(&payload[pos..pos + key_len]).to_string();
+            pos += key_len;
+            Some(key)
+        } else {
+            None
+        };
+
         extents.push(ExtentInfo {
             extent_id,
             start_offset,
@@ -296,6 +325,7 @@ pub fn parse_extent_info_vec(payload: &[u8]) -> Option<Vec<ExtentInfo>> {
             state,
             epoch,
             replicas,
+            s3_key,
         });
     }
     Some(extents)
@@ -425,6 +455,7 @@ mod tests {
                         is_alive: false,
                     },
                 ],
+                s3_key: None,
             },
             ExtentInfo {
                 extent_id: 4,
@@ -437,6 +468,7 @@ mod tests {
                     role: 0,
                     is_alive: true,
                 }],
+                s3_key: None,
             },
         ];
 
@@ -454,6 +486,7 @@ mod tests {
             state: ExtentState::Flushed,
             epoch: Epoch(0),
             replicas: vec![],
+            s3_key: Some("default/data/1/0_50.dat".to_string()),
         }];
 
         let payload = encode_extent_info_vec(&extents);

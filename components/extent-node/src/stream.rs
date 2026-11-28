@@ -71,14 +71,19 @@ pub struct EvictedExtentMeta {
     pub end_offset: u64,
 }
 
+/// Maximum number of evicted S3 extent metadata entries retained per stream in memory
+/// for direct (non-`ClusterClient`) cold reads without an explicit `s3_key`.
+const MAX_EVICTED_EXTENT_META: usize = 1024;
+
 /// Mutable state protected by `RwLock`. Grouped here so that a single
 /// lock acquisition covers all fields that need coordinated mutation.
 struct StreamInner {
     extents: Vec<Extent>,
 
-    /// Metadata of flushed S3 extents that have been evicted from memory,
-    /// enabling cold reads directly from S3 via range requests + LRU cache.
+    /// Bounded metadata of flushed S3 extents that have been evicted from memory,
+    /// enabling fallback cold reads when callers omit `s3_key`.
     evicted_extents: HashMap<ExtentId, EvictedExtentMeta>,
+    evicted_extents_order: VecDeque<ExtentId>,
 
     /// Next extent ID for autonomous creation within the current epoch.
     /// Initialized to `first_extent_id + 1` when SM sends RegisterExtent.
@@ -238,14 +243,11 @@ impl StreamInner {
             if is_s3 && evicted.is_flushed() {
                 let start_offset = evicted.start_offset.0;
                 let end_offset = start_offset + evicted.message_count();
-                self.evicted_extents.insert(
-                    evicted.id,
-                    EvictedExtentMeta {
-                        extent_id: evicted.id,
-                        start_offset,
-                        end_offset,
-                    },
-                );
+                self.insert_evicted_meta(EvictedExtentMeta {
+                    extent_id: evicted.id,
+                    start_offset,
+                    end_offset,
+                });
             }
             // Only pool extents that already match the target capacity.
             // Mismatched extents (from growth transitions) are dropped off the
@@ -261,6 +263,19 @@ impl StreamInner {
             }
         }
         to_drop
+    }
+
+    fn insert_evicted_meta(&mut self, meta: EvictedExtentMeta) {
+        if self.evicted_extents.insert(meta.extent_id, meta).is_none() {
+            self.evicted_extents_order.push_back(meta.extent_id);
+            while self.evicted_extents.len() > MAX_EVICTED_EXTENT_META {
+                if let Some(oldest) = self.evicted_extents_order.pop_front() {
+                    self.evicted_extents.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -340,6 +355,7 @@ impl Stream {
             inner: RwLock::new(StreamInner {
                 extents: Vec::new(),
                 evicted_extents: HashMap::new(),
+                evicted_extents_order: VecDeque::new(),
                 next_extent_id: ExtentId(0),
                 min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
@@ -741,10 +757,7 @@ impl Stream {
 
     /// Record metadata for an evicted S3 extent (used by recovery/tests).
     pub fn record_evicted_extent(&self, meta: EvictedExtentMeta) {
-        self.inner
-            .write()
-            .evicted_extents
-            .insert(meta.extent_id, meta);
+        self.inner.write().insert_evicted_meta(meta);
     }
 
     /// Return all sealed extents on this stream that have not yet been flushed

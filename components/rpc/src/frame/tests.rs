@@ -222,6 +222,7 @@ fn read_with_count() {
             extent_id: ExtentId(2),
             offset: Offset(50),
             count: 20,
+            s3_key: None,
         },
         None,
     );
@@ -232,6 +233,30 @@ fn read_with_count() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.count(), 20);
     assert_eq!(decoded.offset(), Offset(50));
+    assert_eq!(decoded.s3_key(), None);
+}
+
+#[test]
+fn read_with_s3_key_round_trip() {
+    let frame = Frame::new(
+        VariableHeader::Read {
+            request_id: 9,
+            stream_id: StreamId(12),
+            extent_id: ExtentId(3),
+            offset: Offset(100),
+            count: 15,
+            s3_key: Some("prod/data/12/100_200.dat".to_string()),
+        },
+        None,
+    );
+
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.count(), 15);
+    assert_eq!(decoded.offset(), Offset(100));
+    assert_eq!(decoded.s3_key(), Some("prod/data/12/100_200.dat"));
 }
 
 #[test]

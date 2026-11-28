@@ -62,6 +62,7 @@ table Read {
     extent_id: uint32;
     offset: uint64;
     count: uint32;
+    s3_key: string;
 }
 
 table ReadResp {

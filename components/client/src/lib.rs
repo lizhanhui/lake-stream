@@ -380,6 +380,20 @@ impl StreamClient {
         offset: Offset,
         count: u16,
     ) -> Result<Vec<Bytes>, StorageError> {
+        self.read_with_s3_key(stream_id, extent_id, offset, count, None)
+            .await
+    }
+
+    /// Read `count` messages from a stream starting at `offset`, optionally supplying
+    /// an authoritative `s3_key` for stateless cold S3 reads on any live ExtentNode.
+    pub async fn read_with_s3_key(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        count: u16,
+        s3_key: Option<&str>,
+    ) -> Result<Vec<Bytes>, StorageError> {
         let req = Frame::new(
             VariableHeader::Read {
                 request_id: self.alloc_request_id(),
@@ -387,6 +401,7 @@ impl StreamClient {
                 extent_id,
                 offset,
                 count: count as u32,
+                s3_key: s3_key.map(str::to_string),
             },
             None,
         );
@@ -1105,6 +1120,11 @@ impl ClusterClient {
         let sm = self.get_sm_client().await?;
         let extent_info = sm.seek(stream_id, offset).await?;
         let extent_id = ExtentId(extent_info.extent_id);
+        let cold_s3_key = if extent_info.state == ExtentState::Flushed {
+            extent_info.s3_key.as_deref()
+        } else {
+            None
+        };
         let live_addrs: Vec<String> = extent_info
             .replicas
             .iter()
@@ -1128,7 +1148,8 @@ impl ClusterClient {
             let addr1 = live_addrs[1].clone();
             let f0 = async {
                 let en = self.get_extent_node_client(&addr0).await?;
-                en.read(stream_id, extent_id, offset, count).await
+                en.read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
+                    .await
             };
             tokio::pin!(f0);
 
@@ -1143,7 +1164,8 @@ impl ClusterClient {
                     // First replica exceeded hedge_delay — issue hedged read to second replica.
                     let f1 = async {
                         let en = self.get_extent_node_client(&addr1).await?;
-                        en.read(stream_id, extent_id, offset, count).await
+                        en.read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
+                            .await
                     };
                     tokio::pin!(f1);
                     tokio::select! {
@@ -1175,7 +1197,10 @@ impl ClusterClient {
             let mut last_err = None;
             for addr in &live_addrs[1..] {
                 match self.get_extent_node_client(addr).await {
-                    Ok(en) => match en.read(stream_id, extent_id, offset, count).await {
+                    Ok(en) => match en
+                        .read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
+                        .await
+                    {
                         Ok(msgs) => return Ok(msgs),
                         Err(e) => {
                             self.evict_extent_node_client(addr).await;
@@ -1200,7 +1225,10 @@ impl ClusterClient {
         let mut last_err = None;
         for addr in &live_addrs {
             match self.get_extent_node_client(addr).await {
-                Ok(en) => match en.read(stream_id, extent_id, offset, count).await {
+                Ok(en) => match en
+                    .read_with_s3_key(stream_id, extent_id, offset, count, cold_s3_key)
+                    .await
+                {
                     Ok(msgs) => return Ok(msgs),
                     Err(e) => {
                         self.evict_extent_node_client(addr).await;

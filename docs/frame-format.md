@@ -882,9 +882,11 @@ For sealed/flushed extents: `start_offset <= offset < end_offset`. For the activ
     [num_replicas:u16]
       per replica:
         [addr_len:u16][addr_bytes][role:u8][is_alive:u8]
+    [s3_key_len:u16][s3_key_bytes]
 ```
 
 Fields:
 - `state`: ExtentState (0=Unspecified, 1=Active, 2=Sealed, 3=Flushed)
 - `role`: 0=Primary, 1+=Secondary
 - `is_alive`: 1 if the ExtentNode's heartbeat is current (node.state=Alive), 0 otherwise
+- `s3_key_len` / `s3_key_bytes`: UTF-8 canonical S3 object key when `state == Flushed` (0 length if absent)

@@ -332,6 +332,9 @@ pub struct ExtentInfo {
     pub state: ExtentState,
     pub epoch: Epoch,
     pub replicas: Vec<ReplicaDetail>,
+    /// Authoritative S3 object key when `state == ExtentState::Flushed`, enabling
+    /// stateless cold reads on any live ExtentNode regardless of replica restarts.
+    pub s3_key: Option<String>,
 }
 
 /// One replica of an extent with node health info.

@@ -190,12 +190,14 @@ impl Frame {
             }
             fb::Message::Read => {
                 let m = meta.message_as_read().ok_or_else(missing)?;
+                let s3_key = m.s3_key().filter(|s| !s.is_empty()).map(|s| s.to_string());
                 VariableHeader::Read {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     extent_id: ExtentId(m.extent_id()),
                     offset: Offset(m.offset()),
                     count: m.count(),
+                    s3_key,
                 }
             }
             fb::Message::ReadResp => {

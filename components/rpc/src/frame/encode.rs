@@ -199,20 +199,25 @@ impl Frame {
                 extent_id,
                 offset,
                 count,
-            } => (
-                fb::Message::Read,
-                fb::Read::create(
-                    fbb,
-                    &fb::ReadArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                        extent_id: extent_id.0,
-                        offset: offset.0,
-                        count: *count,
-                    },
+                s3_key,
+            } => {
+                let key = s3_key.as_deref().map(|k| fbb.create_string(k));
+                (
+                    fb::Message::Read,
+                    fb::Read::create(
+                        fbb,
+                        &fb::ReadArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            extent_id: extent_id.0,
+                            offset: offset.0,
+                            count: *count,
+                            s3_key: key,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::ReadResp {
                 request_id,
                 stream_id,
