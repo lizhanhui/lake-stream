@@ -1,12 +1,80 @@
-# Pre-Production Blocking Issues & Operational Gaps
+# Pre-Production Blocking Issues, Design Backlog & Operational Gaps
 
-Tracked discrepancies between `docs/design.md` and the current implementation to resolve before rolling Lake Stream to production.
+Single consolidated tracker for open operational gaps, storage lifecycle backlog items, and remaining documentation drift in Lake Stream.
+
+> **Architectural note (stream cardinality):** The upper protocol layer plans to adopt EMQX's **Learned Topic Structure (LTS)** algorithm to map high-cardinality MQTT topics onto a bounded number of `lake-stream` streams. As a result, `lake-stream` does not need to support tens of thousands or millions of streams (existing adaptive extent capacity, `IdleShrink`, `flushed_cache_ttl_secs`, `max_memory_bytes`, and 0..25% per-stream tick jitter are sufficient).
 
 ---
 
-## High Priority (Production Blockers)
+## Priority Summary (Open Items)
 
-### 1. Stateless S3 Cold Reads Fail After ExtentNode Restart or Replica Replacement
+| Priority | Category | Issue | Rationale |
+|----------|----------|-------|-----------|
+| **P0** | Storage Lifecycle | [TTL / Retention Policy & MySQL Metadata GC](#1-ttl-and-retention-policy--mysql-metadata-gc) | Without durable retention GC, MySQL metadata grows forever and per-stream TTL/size limits cannot be enforced |
+| **P1** | Operations | [Production Observability & Transport Security](#2-production-observability--transport-security-checklist) | Required before production rollout (Prometheus metrics + TLS/mTLS boundary decision) |
+| **P2** | Storage Lifecycle | [Small-Extent S3 Compaction](#3-small-extent-compaction-under-time-based-flush) | Reduces S3 small-object count and cold-read amplification on long-lived low-traffic streams |
+| **P3** | Documentation | [Remaining Documentation Drift](#4-remaining-documentation-drift) | Minor doc/spec discrepancies in `docs/design.md` and `docs/frame-format.md` |
+
+---
+
+## Open Issues
+
+### 1. TTL and Retention Policy & MySQL Metadata GC
+- **Status:** Open (P0)
+- **Problem:** In-memory flushed extent eviction supports a TTL (`flushed_cache_ttl_secs`, default 300s), and [`design.md`](design.md) currently delegates cold S3 object expiry to S3 bucket lifecycle policies. However, there is no per-stream retention policy (time-based or size-based) and no garbage collection for expired MySQL `extent` / `stream_replica` rows. Without retention GC, metadata grows unboundedly and per-stream retention cannot be enforced.
+- **Proposed Solution:**
+  - Add per-stream retention columns:
+    ```sql
+    ALTER TABLE stream ADD COLUMN retention_seconds BIGINT DEFAULT -1;  -- -1 = infinite
+    ALTER TABLE stream ADD COLUMN retention_bytes   BIGINT DEFAULT -1;
+    ```
+  - Run a leader-only **GC background task** (like the heartbeat checker) that periodically scans sealed/flushed extents and deletes those past retention:
+    - **Time-based:** delete extents where `sealed_at + retention_seconds < NOW(3)`.
+    - **Size-based:** for a stream exceeding `retention_bytes`, delete oldest extents until within budget.
+  - Deletion sequence: remove S3 object (if flushed) → remove MySQL metadata (`extent`, `stream_replica`).
+- **Open Questions:**
+  - How does retention interact with compaction (#3)? Compacted extents should inherit the latest `sealed_at` of their constituents.
+
+---
+
+### 2. Production Observability & Transport Security Checklist
+- **Status:** Open (P1 — Architecture / Ops Decision)
+- **Items:**
+  - **Metrics:** Expose a Prometheus `/metrics` HTTP endpoint on `extent-node` and `stream-manager` (append QPS/latency histograms, replication quorum lag, `PendingAck` timeouts, arena memory bytes vs `max_memory_bytes`, S3 flush queue depth/errors/latency, S3 read cache hit ratio).
+  - **Transport Security:** Decide whether client/internal TCP RPCs will run inside a trusted VPC/mTLS service mesh or require native TLS (`tokio-rustls`) + token/mTLS auth directly in `server` and `client`.
+
+---
+
+### 3. Small-Extent Compaction Under Time-Based Flush
+- **Status:** Open (P2 — Storage Lifecycle)
+- **Problem:** Time-based sealing (`flush_interval_secs`, default 60s via `SealReason::TimeBasedFlush`) bounds RPO, but for a low-traffic stream with long retention it produces up to 1,440 tiny S3 objects/day (~43K objects/month per stream). Even with bounded stream counts under LTS, accumulating thousands of tiny S3 objects increases S3 request overhead and cold-read amplification when scanning historical ranges.
+- **Proposed Solution:**
+  - Leader-only background compaction task merges consecutive small flushed extents into larger S3 objects (target 64–256 MB).
+  - Atomically updates MySQL metadata (insert merged extent, delete old extents and replicas), then deletes old S3 objects.
+- **Open Questions:**
+  - Should compaction run asynchronously (allowing reads from old extents during merge)?
+  - Trigger policy: consecutive small-extent count per stream vs scheduled interval?
+  - How does `extent_id` replacement interact with consumer offset bookmarks (logical offsets remain stable)?
+
+---
+
+### 4. Remaining Documentation Drift
+- **Status:** Open (P3 — Documentation)
+- **Items:**
+  1. **`ForwardFlushed` broadcast attribution:** Commit `747e568` consolidated `ForwardFlushed` broadcasting in Stream Manager (`components/stream-manager/src/store.rs:1700-1755`); `s3_flusher.rs` only notifies SM via `UpdateExtentFlushed`. While `docs/design.md:565, 573` reflect this, `docs/design.md:175, 283, 658` and `docs/frame-format.md:198` still state that the Primary / S3 Flusher broadcasts `ForwardFlushed` to secondaries.
+  2. **Recent FlatBuffers fields/variants omitted in `docs/frame-format.md`:**
+     - `Read` includes `s3_key: string` (`components/rpc/flatbuffers/protocol.fbs:65`) for stateless S3 cold reads, omitted from `docs/frame-format.md:369-376`.
+     - `SealExtentNodeCommit` carries `request_id: uint32` and returns `SealExtentNodeCommitResp` (`FLAG_SEAL_COMMIT_RESP = 0x03`, `protocol.fbs:189-202`, `components/extent-node/src/store/seal.rs:481-553`), whereas `docs/frame-format.md:308-319` still describes Commit as fire-and-forget with no `request_id` or response.
+  3. **Minor inaccuracies in `docs/design.md`:**
+     - `docs/design.md:454` writes `index[seq].store(byte_pos as u32, Release)` instead of `(byte_pos + 1) as u32` (contradicting line 449 and `components/extent-node/src/extent.rs:21`).
+     - `docs/design.md:598-599` shows `NOW()` in leadership lease SQL, whereas `components/stream-manager/src/metadata.rs:1628-1629` and migration `V5` use millisecond-precision `NOW(3)`.
+     - `docs/design.md:290-305` (Key Rust Dependencies) omits `lru` (used by `S3ReadCache` in `s3_reader.rs`) and `papaya` (used by `ExtentNodeStore`).
+
+---
+
+## Resolved Pre-Production Issues
+
+### R1. Stateless S3 Cold Reads Fail After ExtentNode Restart or Replica Replacement
 - **Status:** Resolved
 - **Files:**
   - `components/common/src/types.rs` (`ExtentInfo::s3_key`)
@@ -25,7 +93,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 2. Graceful Shutdown (`SIGTERM`) Aborts In-Flight S3 Flushes and Drops Queued Flush Requests
+### R2. Graceful Shutdown (`SIGTERM`) Aborts In-Flight S3 Flushes and Drops Queued Flush Requests
 - **Status:** Resolved
 - **Files:**
   - `components/common/src/config.rs` (`DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS`, `ExtentNodeConfig::shutdown_flush_timeout_secs`) & `conf/extent-node.toml`
@@ -39,7 +107,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 3. S3 Backpressure / Memory Budget Failure in `seal_and_create_next` Discards Sealed Extent Notifications
+### R3. S3 Backpressure / Memory Budget Failure in `seal_and_create_next` Discards Sealed Extent Notifications
 - **Status:** Resolved
 - **Files:**
   - `components/extent-node/src/stream.rs` (`SealOutcome`, `StreamInner::is_s3_backpressured`, `seal_and_create_next`, `seal_active_only`)
@@ -52,7 +120,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 4. No Post-Flush Memory Eviction on Idle Streams or TTL Eviction Policy
+### R4. No Post-Flush Memory Eviction on Idle Streams or TTL Eviction Policy
 - **Status:** Resolved
 - **Files:**
   - `components/common/src/config.rs` (`DEFAULT_FLUSHED_CACHE_TTL_SECS`, `ExtentNodeConfig::flushed_cache_ttl_secs`) & `conf/extent-node.toml`
@@ -68,9 +136,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-## Medium Priority (Operational & Correctness Improvements)
-
-### 5. `ClusterClient::read` Does Not Continue Across Extent Boundaries
+### R5. `ClusterClient::read` Does Not Continue Across Extent Boundaries
 - **Status:** Resolved
 - **Files:**
   - `components/client/src/lib.rs` (`ClusterClient::read`, `read_single_extent`)
@@ -80,7 +146,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 6. Standardize MySQL Timestamp Precision (`NOW(3)` vs `NOW()`)
+### R6. Standardize MySQL Timestamp Precision (`NOW(3)` vs `NOW()`)
 - **Status:** Resolved
 - **Files:**
   - `components/stream-manager/migrations/V5__leadership_lease_millisecond_precision.sql`
@@ -91,7 +157,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 7. O(N) LRU Eviction Lookup Under Mutex in `S3ReadCache`
+### R7. O(N) LRU Eviction Lookup Under Mutex in `S3ReadCache`
 - **Status:** Resolved
 - **Files:**
   - `Cargo.toml`, `components/extent-node/Cargo.toml` (`lru = "0.18"`)
@@ -101,7 +167,7 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 
 ---
 
-### 8. Deduplicate Redundant `ForwardFlushed` Broadcast on Primary Flush Path
+### R8. Deduplicate Redundant `ForwardFlushed` Broadcast on Primary Flush Path
 - **Status:** Resolved
 - **Files:**
   - `components/extent-node/src/s3_flusher.rs`
@@ -111,11 +177,3 @@ Tracked discrepancies between `docs/design.md` and the current implementation to
 - **Resolution:**
   - Removed the duplicate `stream.send_forward(ForwardFlushed)` from `s3_flusher.rs`; the uploader marks its own extent flushed locally and notifies StreamManager via `UpdateExtentFlushed`.
   - StreamManager is now the single authoritative broadcaster of `ForwardFlushed` (after committing `Flushed` in MySQL) and filters out dead replicas via `get_replicas_with_liveness()` to avoid futile connects during DR flushes.
-
----
-
-### 9. Production Observability & Transport Security Checklist
-- **Status:** Open (Architecture / Ops Decision)
-- **Items:**
-  - **Metrics:** Expose a Prometheus `/metrics` HTTP endpoint on `extent-node` and `stream-manager` (append QPS/latency histograms, replication quorum lag, `PendingAck` timeouts, arena memory bytes vs `max_memory_bytes`, S3 flush queue depth/errors/latency, S3 read cache hit ratio).
-  - **Transport Security:** Decide whether client/internal TCP RPCs will run inside a trusted VPC/mTLS service mesh or require native TLS (`tokio-rustls`) + token/mTLS auth directly in `server` and `client`.

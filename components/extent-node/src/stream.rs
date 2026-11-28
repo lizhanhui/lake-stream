@@ -35,7 +35,7 @@ pub enum SealReason {
 }
 
 /// Deterministic per-stream jitter (0..25% of `base`) to prevent synchronized
-/// seal storms when thousands of streams age out together (`docs/issues.md` Issue 4).
+/// seal storms when streams age out together.
 pub fn jittered_threshold(stream_id: StreamId, base: Duration) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;

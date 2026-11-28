@@ -206,7 +206,7 @@ Contributions are welcome! This project is under active development. Here's how 
 - **Feature requests** -- Open an issue with a clear description of the proposed feature and its use case.
 - **Pull requests** -- Fork the repository, create a feature branch, and submit a PR. Please include tests for new functionality and ensure existing tests pass.
 
-Before contributing, please read [docs/design.md](docs/design.md) for the full architectural design and [docs/issues.md](docs/issues.md) for known issues and the improvement backlog.
+Before contributing, please read [docs/design.md](docs/design.md) for the full architectural design and [docs/blocking.md](docs/blocking.md) for open issues and the improvement backlog.
 
 ### Development Setup
 
