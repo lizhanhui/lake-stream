@@ -1,19 +1,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
-use common::config::DEFAULT_IDLE_SHRINK_THRESHOLD_SECS;
 use common::errors::StorageError;
 use common::types::{Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{AppendJob, ExtentNodeStore, ExtentUpdate};
 use crate::ack_queue::PendingAck;
-use crate::stream::{SealNotification, SealReason, Stream};
+use crate::stream::{SealNotification, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
     /// Handle Append — pipelined group commit with stream-level leader election.
@@ -46,7 +45,7 @@ impl ExtentNodeStore {
             extent_full,
             remaining,
             is_tick,
-            should_shrink,
+            tick_seal_reason,
             payload,
             request_id,
         ) = {
@@ -114,8 +113,15 @@ impl ExtentNodeStore {
             // FAST PATH: I'm the active writer (prev == 0).
 
             if is_tick {
-                let should_shrink = stream
-                    .should_idle_shrink(Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS));
+                let shrink_threshold = jittered_threshold(stream_id, self.idle_shrink_threshold);
+                let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
+                let tick_reason = if stream.should_idle_shrink(shrink_threshold) {
+                    Some(SealReason::IdleShrink)
+                } else if stream.should_time_based_flush(flush_threshold) {
+                    Some(SealReason::TimeBasedFlush)
+                } else {
+                    None
+                };
                 let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                 (
                     epoch,
@@ -123,7 +129,7 @@ impl ExtentNodeStore {
                     false,
                     remaining,
                     true,
-                    should_shrink,
+                    tick_reason,
                     Bytes::new(),
                     0,
                 )
@@ -141,13 +147,11 @@ impl ExtentNodeStore {
                 if extent_full {
                     // Don't decrement in_flight — we're still the leader.
                     // Will decrement after seal+create+retry below.
-                    (
-                        epoch, own_result, true, 0, false, false, payload, request_id,
-                    )
+                    (epoch, own_result, true, 0, false, None, payload, request_id)
                 } else {
                     let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                     (
-                        epoch, own_result, false, remaining, false, false, payload, request_id,
+                        epoch, own_result, false, remaining, false, None, payload, request_id,
                     )
                 }
             }
@@ -164,15 +168,15 @@ impl ExtentNodeStore {
                     self.send_flush_request(stream_id, notification);
                 }
             }
-            if should_shrink
-                && let Some(ref notification) =
-                    self.seal_and_create(stream_id, SealReason::IdleShrink)
+            if let Some(reason) = tick_seal_reason
+                && let Some(ref notification) = self.seal_and_create(stream_id, reason)
             {
                 self.send_extent_update(stream_id, notification);
                 self.send_forward_checksum(stream_id, notification.sealed_extent_id);
                 self.send_flush_request(stream_id, notification);
                 info!(
-                    "idle-shrink: stream={}, sealed={}, new={}, capacity={}",
+                    "tick seal ({:?}): stream={}, sealed={}, new={}, capacity={}",
+                    reason,
                     stream_id,
                     notification.sealed_extent_id,
                     notification.new_extent_id,
@@ -226,7 +230,7 @@ impl ExtentNodeStore {
                 let guard = self.streams.pin();
                 match guard.get(&stream_id) {
                     Some(stream) => {
-                        let (retry_result, _) = self.do_append_and_respond(
+                        let (mut retry_result, retry_full) = self.do_append_and_respond(
                             stream,
                             request_id,
                             stream_id,
@@ -234,6 +238,22 @@ impl ExtentNodeStore {
                             payload,
                             response_tx.cloned(),
                         );
+                        if retry_full {
+                            let err = Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::InternalError,
+                                "payload exceeds extent capacity after seal and retry",
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                                retry_result = None;
+                            } else {
+                                retry_result = Some(err);
+                            }
+                        }
                         let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                         (retry_result, remaining)
                     }
@@ -262,6 +282,7 @@ impl ExtentNodeStore {
             let batch_seals = self.drain_follower_jobs(stream_id).await;
             for notification in &batch_seals {
                 self.send_extent_update(stream_id, notification);
+                self.send_forward_checksum(stream_id, notification.sealed_extent_id);
                 self.send_flush_request(stream_id, notification);
             }
         }
@@ -317,6 +338,22 @@ impl ExtentNodeStore {
         };
 
         let payload_len = payload.len();
+        let (_, max_cap, _) = stream.capacity_bounds();
+        if max_cap > 0 && 4usize.saturating_add(payload_len) > max_cap as usize {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::InternalError,
+                "payload exceeds max_extent_capacity",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
         let payload_for_forward = payload.clone();
 
         // Write locally via single-writer append on the active extent.
@@ -475,79 +512,98 @@ impl ExtentNodeStore {
 
             // ── Phase 2: Process the batch ──
             let batch_len = batch.len();
-            let mut extent_full_idx: Option<usize> = None;
+            let mut cursor = 0usize;
+            let mut just_sealed = false;
 
-            // Process each job (scoped pin guard).
-            {
-                let guard = self.streams.pin();
-                let stream = match guard.get(&stream_id) {
-                    Some(s) => s,
-                    None => break,
-                };
-                for (i, job) in batch.iter().enumerate() {
-                    let (_, extent_full) = self.do_append_and_respond(
-                        stream,
-                        job.request_id,
-                        job.stream_id,
-                        job.epoch,
-                        job.payload.clone(),
-                        job.response_tx.clone(),
-                    );
-                    if extent_full {
-                        extent_full_idx = Some(i);
-                        break;
+            while cursor < batch_len {
+                let mut extent_full_at: Option<usize> = None;
+
+                // Process jobs starting from `cursor` (scoped pin guard).
+                {
+                    let guard = self.streams.pin();
+                    let stream = match guard.get(&stream_id) {
+                        Some(s) => s,
+                        None => break,
+                    };
+                    for (offset, job) in batch[cursor..].iter().enumerate() {
+                        let (_, extent_full) = self.do_append_and_respond(
+                            stream,
+                            job.request_id,
+                            job.stream_id,
+                            job.epoch,
+                            job.payload.clone(),
+                            job.response_tx.clone(),
+                        );
+                        if extent_full {
+                            if just_sealed && offset == 0 {
+                                // Still full immediately after seal+create: payload
+                                // cannot fit in the newly created extent. Fail it
+                                // explicitly instead of looping or dropping it.
+                                let err = Frame::append_ack_error(
+                                    job.request_id,
+                                    job.stream_id,
+                                    job.epoch,
+                                    ExtentId(0),
+                                    ErrorCode::InternalError,
+                                    "payload exceeds extent capacity after seal and retry",
+                                );
+                                if let Some(ref tx) = job.response_tx {
+                                    let _ = tx.try_send(err);
+                                }
+                                cursor += 1;
+                                just_sealed = false;
+                                continue;
+                            }
+                            extent_full_at = Some(cursor + offset);
+                            break;
+                        }
+                        just_sealed = false;
                     }
                 }
-            }
-            // Pin guard dropped.
+                // Pin guard dropped.
 
-            if let Some(index) = extent_full_idx {
-                let seal_notification = self.seal_and_create(stream_id, SealReason::ExtentFull);
-                if let Some(ref notification) = seal_notification {
-                    notifications.push(notification.clone());
-                }
-
-                // Retry the failed job and remaining jobs on the new extent.
-                let done = {
-                    let guard = self.streams.pin();
-                    if let Some(stream) = guard.get(&stream_id) {
+                if let Some(index) = extent_full_at {
+                    let seal_notification = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                    if let Some(ref notification) = seal_notification {
+                        notifications.push(notification.clone());
+                        cursor = index;
+                        just_sealed = true;
+                    } else {
+                        // Backpressure or stream sealed: respond with ExtentSealed
+                        // to every unprocessed job so no client hangs.
                         for job in &batch[index..] {
-                            let (_, _) = self.do_append_and_respond(
-                                stream,
+                            let err = Frame::append_ack_error(
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
-                                job.payload.clone(),
-                                job.response_tx.clone(),
+                                ExtentId(0),
+                                ErrorCode::ExtentSealed,
+                                "extent full: eviction blocked, seal required",
                             );
+                            if let Some(ref tx) = job.response_tx {
+                                let _ = tx.try_send(err);
+                            }
                         }
-                        let remaining = stream
-                            .in_flight()
-                            .fetch_sub(batch_len as u64, Ordering::Release);
-                        remaining <= batch_len as u64
-                    } else {
-                        true
+                        break;
                     }
-                };
-                if done {
+                } else {
                     break;
                 }
-            } else {
-                // All jobs processed without ExtentFull.
-                let done = {
-                    let guard = self.streams.pin();
-                    if let Some(stream) = guard.get(&stream_id) {
-                        let remaining = stream
-                            .in_flight()
-                            .fetch_sub(batch_len as u64, Ordering::Release);
-                        remaining <= batch_len as u64
-                    } else {
-                        true
-                    }
-                };
-                if done {
-                    break;
+            }
+
+            let done = {
+                let guard = self.streams.pin();
+                if let Some(stream) = guard.get(&stream_id) {
+                    let remaining = stream
+                        .in_flight()
+                        .fetch_sub(batch_len as u64, Ordering::Release);
+                    remaining <= batch_len as u64
+                } else {
+                    true
                 }
+            };
+            if done {
+                break;
             }
             // More followers arrived during processing — loop again.
         }
@@ -568,12 +624,43 @@ impl ExtentNodeStore {
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             let epoch = stream.epoch();
             self.primary_replica_at(stream_id, epoch)?;
-            // For IdleShrink, re-check eligibility under write guard.
-            if matches!(reason, SealReason::IdleShrink)
-                && !stream
-                    .should_idle_shrink(Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS))
-            {
-                return None;
+            // Re-check tick eligibility under read guard before sealing.
+            match reason {
+                SealReason::IdleShrink => {
+                    let shrink_threshold =
+                        jittered_threshold(stream_id, self.idle_shrink_threshold);
+                    if !stream.should_idle_shrink(shrink_threshold) {
+                        return None;
+                    }
+                }
+                SealReason::TimeBasedFlush => {
+                    let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
+                    if !stream.should_time_based_flush(flush_threshold) {
+                        return None;
+                    }
+                }
+                SealReason::ExtentFull => {}
+            }
+            // Enforce hard node-level arena memory budget (except on IdleShrink which reclaims memory).
+            if !matches!(reason, SealReason::IdleShrink) {
+                let (_, max_cap, growth) = stream.capacity_bounds();
+                let planned = match reason {
+                    SealReason::ExtentFull => stream
+                        .next_extent_capacity()
+                        .saturating_mul(growth as u32)
+                        .min(max_cap),
+                    _ => stream.next_extent_capacity(),
+                };
+                if !self.within_memory_budget(planned as u64) {
+                    warn!(
+                        "seal_and_create backpressure: memory budget exceeded for stream={} (allocated={}, planned={}, max={})",
+                        stream_id,
+                        self.allocated_arena_bytes(),
+                        planned,
+                        self.max_memory_bytes,
+                    );
+                    return None;
+                }
             }
             let t0 = std::time::Instant::now();
             let notification = stream.seal_and_create_next(reason);
@@ -818,6 +905,7 @@ impl ExtentNodeStore {
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
+            let (_, max_cap, _) = stream.capacity_bounds();
             for frame in frames {
                 let request_id = frame.request_id();
                 let payload = frame.payload.clone().unwrap_or_default();
@@ -829,6 +917,23 @@ impl ExtentNodeStore {
                         request_id,
                         payload,
                     });
+                    continue;
+                }
+
+                if max_cap > 0 && 4usize.saturating_add(payload_len) > max_cap as usize {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::InternalError,
+                        "payload exceeds max_extent_capacity",
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                    } else {
+                        responses.push(err);
+                    }
                     continue;
                 }
 
@@ -1013,14 +1118,43 @@ impl ExtentNodeStore {
 
         // ── Extent-full: seal+create, retry failed frames, then drain ──
         if extent_full {
-            let seal_notification = self.seal_and_create(stream_id, SealReason::ExtentFull);
+            let mut seal_notifications: SmallVec<[SealNotification; 1]> = SmallVec::new();
+            let mut cursor = 0usize;
 
-            // Retry failed frames on the new extent (scoped pin guard).
-            let remaining = {
-                let guard = self.streams.pin();
-                if let Some(stream) = guard.get(&stream_id) {
-                    for ff in &failed_frames {
-                        let (_, _) = self.do_append_and_respond(
+            while cursor < failed_frames.len() {
+                match self.seal_and_create(stream_id, SealReason::ExtentFull) {
+                    Some(notif) => {
+                        seal_notifications.push(notif);
+                    }
+                    None => {
+                        for ff in &failed_frames[cursor..] {
+                            let err = Frame::append_ack_error(
+                                ff.request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::ExtentSealed,
+                                "extent full: eviction blocked, seal required",
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                            } else {
+                                responses.push(err);
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                let mut just_sealed = true;
+                let mut retry_full_at: Option<usize> = None;
+                {
+                    let guard = self.streams.pin();
+                    let Some(stream) = guard.get(&stream_id) else {
+                        break;
+                    };
+                    for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
+                        let (resp, retry_full) = self.do_append_and_respond(
                             stream,
                             ff.request_id,
                             stream_id,
@@ -1028,7 +1162,45 @@ impl ExtentNodeStore {
                             ff.payload.clone(),
                             response_tx.cloned(),
                         );
+                        if let Some(frame) = resp {
+                            responses.push(frame);
+                        }
+                        if retry_full {
+                            if just_sealed && offset == 0 {
+                                let err = Frame::append_ack_error(
+                                    ff.request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    ErrorCode::InternalError,
+                                    "payload exceeds extent capacity after seal and retry",
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                } else {
+                                    responses.push(err);
+                                }
+                                cursor += 1;
+                                just_sealed = false;
+                                continue;
+                            }
+                            retry_full_at = Some(cursor + offset);
+                            break;
+                        }
+                        just_sealed = false;
                     }
+                }
+
+                if let Some(idx) = retry_full_at {
+                    cursor = idx;
+                } else {
+                    break;
+                }
+            }
+
+            let remaining = {
+                let guard = self.streams.pin();
+                if let Some(stream) = guard.get(&stream_id) {
                     stream.in_flight().fetch_sub(batch_len, Ordering::Release)
                 } else {
                     0
@@ -1043,7 +1215,7 @@ impl ExtentNodeStore {
                     self.send_flush_request(stream_id, notif);
                 }
             }
-            if let Some(ref notif) = seal_notification {
+            for notif in &seal_notifications {
                 self.send_extent_update(stream_id, notif);
                 self.send_forward_checksum(stream_id, notif.sealed_extent_id);
                 self.send_flush_request(stream_id, notif);

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use common::config::{DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS};
 use common::hasher::IdentityBuildHasher;
 use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
 use rpc::frame::{Frame, VariableHeader};
@@ -28,6 +29,7 @@ use crate::ack_queue::DEFAULT_REPLICATION_TIMEOUT;
 use crate::downstream::DownstreamPool;
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
+use crate::s3_reader::S3ReadCache;
 use crate::stream::Stream;
 
 // ── ExtentNodeStore ──────────────────────────────────────────────────────────
@@ -73,6 +75,14 @@ pub struct ExtentNodeStore {
     /// Channel to send sealed extent flush requests to the S3 flusher task.
     /// None when S3 is not configured.
     pub(crate) flush_tx: Option<Sender<FlushRequest>>,
+    /// Local bounded LRU read cache for cold reads of evicted S3 extents.
+    pub(crate) s3_read_cache: S3ReadCache,
+    /// Optional hard node-level arena memory budget in bytes (`0` = unlimited).
+    pub(crate) max_memory_bytes: u64,
+    /// Threshold before an under-utilized active extent is shrunk.
+    pub(crate) idle_shrink_threshold: Duration,
+    /// Maximum age of a non-empty S3 active extent before time-based seal/flush (`0` = disabled).
+    pub(crate) flush_interval: Duration,
 }
 
 impl ExtentNodeStore {
@@ -91,7 +101,43 @@ impl ExtentNodeStore {
             append_count: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             flush_tx: None,
+            s3_read_cache: S3ReadCache::default(),
+            max_memory_bytes: 0,
+            idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
+            flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
         }
+    }
+
+    /// Configure the hard node-level arena memory budget in bytes (`0` = unlimited).
+    pub fn set_max_memory_bytes(&mut self, max_bytes: u64) {
+        self.max_memory_bytes = max_bytes;
+    }
+
+    /// Configure the idle-shrink threshold duration.
+    pub fn set_idle_shrink_threshold(&mut self, threshold: Duration) {
+        self.idle_shrink_threshold = threshold;
+    }
+
+    /// Configure the time-based S3 flush interval (`Duration::ZERO` disables it).
+    pub fn set_flush_interval(&mut self, interval: Duration) {
+        self.flush_interval = interval;
+    }
+
+    /// Total arena bytes currently allocated across all streams on this node.
+    pub fn allocated_arena_bytes(&self) -> u64 {
+        let guard = self.streams.pin();
+        guard.iter().map(|(_, s)| s.allocated_arena_bytes()).sum()
+    }
+
+    /// Check whether allocating `additional_bytes` fits within `max_memory_bytes`
+    /// (always returns `true` when `max_memory_bytes == 0`).
+    pub(crate) fn within_memory_budget(&self, additional_bytes: u64) -> bool {
+        if self.max_memory_bytes == 0 {
+            return true;
+        }
+        self.allocated_arena_bytes()
+            .saturating_add(additional_bytes)
+            <= self.max_memory_bytes
     }
 
     /// Set the replication timeout (from config). Called once at startup.
@@ -291,6 +337,42 @@ impl ExtentNodeStore {
             .collect()
     }
 
+    /// Scan all Primary S3 streams for sealed extents that have not yet been
+    /// flushed to S3 and enqueue any that are not already in progress.
+    ///
+    /// Prevents sealed extents from remaining permanently unflushed if an
+    /// earlier `try_send` failed due to a momentarily full flush channel (Finding 13).
+    pub fn reconcile_unflushed_extents(&self) {
+        let Some(ref tx) = self.flush_tx else {
+            return;
+        };
+        let _transition = self.role_transition.read().unwrap();
+        let guard = self.streams.pin();
+        for (stream_id, stream) in guard.iter() {
+            let epoch = stream.epoch();
+            if self.primary_replica_at(*stream_id, epoch).is_none() {
+                continue;
+            }
+            for (extent_id, start_offset, end_offset) in stream.unflushed_sealed_extents() {
+                if !stream.start_flush(extent_id) {
+                    continue;
+                }
+                if tx
+                    .try_send(FlushRequest {
+                        stream_id: *stream_id,
+                        extent_id,
+                        start_offset,
+                        end_offset,
+                    })
+                    .is_err()
+                {
+                    stream.finish_flush(extent_id);
+                    break; // Channel still saturated — retry on next tick.
+                }
+            }
+        }
+    }
+
     /// Lightweight iterator over (StreamId, Epoch) for all active streams.
     ///
     /// Used by the idle-shrink tick task to construct system tick frames.
@@ -333,7 +415,7 @@ impl RequestHandler for ExtentNodeStore {
                     _ => self.handle_forward(frame),
                 }
             }
-            Opcode::Read => Some(self.handle_read(frame)),
+            Opcode::Read => Some(self.handle_read(frame).await),
             Opcode::QueryOffset => Some(self.handle_query_offset(frame)),
             Opcode::SealExtentNode => match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit { .. } => Some(self.handle_seal_commit(frame)),
@@ -347,7 +429,7 @@ impl RequestHandler for ExtentNodeStore {
                 None,
             )),
             Opcode::Heartbeat => Some(Frame::new(
-                VariableHeader::Heartbeat {
+                VariableHeader::HeartbeatAck {
                     request_id: frame.request_id(),
                 },
                 None,

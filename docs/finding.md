@@ -34,157 +34,115 @@ Consequently, locally appended records that have not reached quorum can be inclu
 
 **Documentation resolution:** `design.md` now distinguishes the Primary's local seal frontier from the quorum-confirmed client ACK frontier and documents the duplicate and hole trade-offs. No implementation change is required.
 
-### 5. Epoch CAS does not fence the epoch observed by the client request
+### 5. Epoch CAS does not fence the epoch observed by the client request — Resolved
 
-`handle_epoch_seal` reads and validates the requested epoch early (`components/stream-manager/src/store.rs:1488-1503`). Later, `bump_epoch` rereads the current database value and CASes that value instead of accepting the originally observed epoch (`components/stream-manager/src/metadata.rs:1133-1157`).
+**Resolution:** `MetadataStore::bump_epoch` now takes `expected_epoch` directly and fences `WHERE stream_id = ? AND epoch = ?` without re-reading. Furthermore, `handle_epoch_seal` / `seal_and_advance_epoch` execute the epoch fence, bump, seal, successor allocation, and replica insertion inside a single atomic transaction (`bump_epoch_and_seal_allocate`), returning `EpochAlreadyAdvanced` if another caller already bumped the epoch and rejecting future epochs (`epoch > current_epoch`) with `EpochStale`.
 
-Two requests that both passed the initial check can consequently perform consecutive bumps. The second request can advance the stream to an epoch for which no corresponding active extent or replica set exists.
+### 6. Epoch bump and successor allocation are separate transactions — Resolved
 
-### 6. Epoch bump and successor allocation are separate transactions
+**Resolution:** `MetadataStore::bump_epoch_and_seal_allocate` combines the `SELECT epoch ... FOR UPDATE` fence, `UPDATE stream SET epoch = ?`, target extent sealing, `stream_sequence` increment, successor `extent` insertion, and `stream_replica` insertion in one MySQL transaction. Node placement happens before starting the transaction, so allocation or database failures cannot leave `stream.epoch` advanced without a matching active extent and replica set.
 
-The stream epoch is committed before `seal_allocate_register` is called (`components/stream-manager/src/store.rs:1711-1729`). The later transaction covers sealing, successor insertion, and replica rows, but not the earlier epoch update (`components/stream-manager/src/metadata.rs:484-647`).
+### 7. Seal predecessor payload is incompatible with its parser — Resolved
 
-An allocation or database failure after the bump can leave `stream.epoch` advanced while the active extent and replica set remain in the old epoch. This conflicts with the single transition described in `design.md:38-43`, `design.md:60`, and `design.md:85`.
-
-### 7. Seal predecessor payload is incompatible with its parser
-
-The documented payload contains `[extent_id][start_offset][end_offset][state]` (`design.md:482-501`). The Stream Manager parser expects the state byte (`components/stream-manager/src/store.rs:89-112`), but the Extent Node encoder emits only the first three fields (`components/extent-node/src/store/seal.rs:246-287`).
-
-The parser returns `None`, and the caller silently skips reconciliation. Lost autonomous-seal notifications therefore cannot be recovered through the intended epoch-seal path.
+**Resolution:** `ExtentNodeStore::build_seal_predecessor_payload` now encodes `[extent_id:u32][start_offset:u64][end_offset:u64][state:u8]` (21 bytes per entry), matching `ReportExtentsResp`, `design.md`, and Stream Manager's `parse_seal_predecessor_payload`. Regression tested in `seal_predecessor_payload_includes_state_byte`.
 
 ## P1: Recovery, Availability, and Durability
 
-### 8. Primary `RegisterExtent` failures are ignored
+### 8. Primary `RegisterExtent` failures are ignored — Resolved
 
-The design says the Stream Manager waits for the Primary registration ACK before exposing a new extent (`design.md:50-62`, `design.md:710-747`). Although `register_primary` waits for a response, its error is logged and suppressed during seal-and-new (`components/stream-manager/src/store.rs:1240-1262`). Initial stream creation similarly suppresses registration failure (`components/stream-manager/src/store.rs:590-594`).
+**Resolution:** `handle_create_stream`, `seal_and_advance_epoch`, and `seal_allocate_register` now propagate `register_primary` errors instead of suppressing them. During `CreateStream`, a `register_primary` failure triggers compensating `MetadataStore::delete_stream` cleanup so no orphaned stream name remains reserved without a live Primary.
 
-Clients may receive successful metadata pointing to a Primary that has not registered the extent.
+### 9. Automatic dead-node failover is not implemented — Resolved
 
-### 9. Automatic dead-node failover is not implemented
+**Resolution:** `heartbeat_checker::check_expired_nodes` now marks all expired nodes DEAD first, gathers affected active extents via `get_active_extents_on_node`, and proactively invokes `StreamManagerStore::seal_and_advance_epoch` whenever the dead node was the Primary or surviving replicas fell below quorum (`alive < rf / 2 + 1`). Streams that retain a live Primary and quorum (e.g. RF=3 with one dead secondary) are intentionally left undisturbed.
 
-The design assigns dead-node detection and proactive failover to the Stream Manager leader (`design.md:184-186`, `design.md:1341-1346`, `design.md:1555-1563`). The heartbeat checker only marks the node dead and explicitly leaves recovery to a future client-triggered seal (`components/stream-manager/src/heartbeat_checker.rs:91-115`).
+### 10. Secondary extents are not sealed during autonomous transitions — Resolved
 
-Existing streams can remain assigned to a dead Primary until a client encounters the failure and initiates recovery.
+**Resolution:** `Extent` now records `expected_committed_bytes` from `ForwardChecksum` (`store_primary_checksum_with_bytes`) and seals locally inside `try_verify_checksum()` once all committed bytes arrive. Additionally, `handle_forward_init_extent` seals the previous same-epoch extent at `start_offset` and runs `try_verify_checksum()` when creating an autonomous successor extent. Regression tested in `autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes` and `secondary_seals_predecessor_on_successor_forward_init`.
 
-### 10. Secondary extents are not sealed during autonomous transitions
+### 11. Forward and Watermark epochs are not validated — Resolved
 
-The design permits at most one active extent per stream (`design.md:22`). On receipt of `ForwardChecksum`, the Secondary stores and attempts to verify the checksum but never seals the old extent (`components/extent-node/src/store/forward.rs:291-340`). Checksum verification itself refuses to run until the extent is sealed (`components/extent-node/src/extent.rs:805-819`).
+**Resolution:** `Forward`, `ForwardChecksum`, `Watermark`, `ForwardFlushed`, `SealExtentNodeCommit`, and `FlushExtent` all validate the frame epoch against the local role/stream/extent epoch before mutating state or advancing quorum accounting.
 
-A Secondary can retain multiple extents in the Active state, report incorrect lifecycle metadata, and never complete normal checksum verification.
+### 12. Flushed extents can be evicted but cannot be read from S3 — Resolved
 
-### 11. Forward and Watermark epochs are not validated
+**Resolution:** `Stream` retains lightweight `EvictedExtentMeta` when a flushed S3 extent is evicted. `S3Client::get_object_range`, chunk-index/chunk-record decoders in `s3_codec.rs`, and the bounded concurrent LRU cache in `s3_reader.rs` (`S3ReadCache`) are integrated into `async fn ExtentNodeStore::handle_read` to serve evicted extents transparently via S3 range requests. Regression tested across None, Zstd, and LZ4 compression in `cold_read_range_and_lru_cache_all_compressions`.
 
-Forward and Watermark frames carry epochs for data integrity (`design.md:367-371`, `design.md:770-775`). `handle_forward` extracts but does not validate the epoch (`components/extent-node/src/store/forward.rs:189-228`). The Primary watermark reader uses the stream and offset while ignoring the frame's extent and epoch (`components/extent-node/src/downstream.rs:296-326`).
+### 13. Flush scheduling can silently lose sealed extents — Resolved
 
-Delayed frames from an old Primary or epoch can mutate current state or advance current ACK accounting.
+**Resolution:** Flush channel capacity was increased to 1024, `ExtentNode::start` only wires `flush_tx` when S3 is configured (preventing closed-channel errors), and `ExtentNodeStore::reconcile_unflushed_extents()` runs periodically on the background tick loop to rediscover and enqueue any sealed S3 extent whose initial `try_send` encountered backpressure. Regression tested in `reconcile_unflushed_extents_recovers_dropped_flush`.
 
-### 12. Flushed extents can be evicted but cannot be read from S3
+### 14. Post-flush notifications are lossy — Resolved
 
-The design promises S3-backed cold reads with a local read cache (`design.md:24`, `design.md:197-198`, `design.md:1194-1197`, `design.md:1603`). Eviction of flushed extents is active, but `handle_read` only searches in-memory streams and extents (`components/extent-node/src/store/read.rs:8-49`).
+**Resolution:** `s3_flusher` now delivers `ExtentUpdate::Flushed` asynchronously via `.send().await` (carrying `s3_key`) rather than dropping on `try_send`. `StreamManagerClient::update_session` propagates send failures to trigger reconnect/SM failover and buffers failed `Flushed` and `Sealed` notifications in a bounded `pending_retry` queue across reconnects.
 
-`S3Client::get_object` is not integrated into the read path, does not implement range reads, and there is no `moka` cache dependency. Data remains in S3 but becomes inaccessible through the Extent Node after eviction.
+### 15. Memory-class streams can be uploaded during SM-driven seal — Resolved
 
-### 13. Flush scheduling can silently lose sealed extents
+**Resolution:** Both `handle_seal` and `handle_flush_extent` now enforce `storage_class != StorageClass::Memory` before queueing S3 flush requests. Regression tested in `memory_stream_does_not_flush_on_sm_seal`.
 
-The flush queue is bounded (`components/extent-node/src/lib.rs:90-93`). Autonomous and SM-driven seal paths use `try_send` and discard its result (`components/extent-node/src/store/append.rs:620-655`, `components/extent-node/src/store/seal.rs:177-193`).
+### 16. Oversized appends can be abandoned after the second `ExtentFull` — Resolved
 
-When the queue is full or disconnected, no retry or reconciliation process rediscovers the sealed extent. It can remain permanently unflushed and keep the stream in S3 backpressure.
+**Resolution:** `do_append_and_respond` and `handle_append_batch_inner` reject payloads where `4 + payload.len() > max_extent_capacity` immediately with `AppendAckError` without sealing. All retry paths (`handle_append`, `drain_follower_jobs`, `handle_append_batch_inner`) also handle backpressure (`seal_and_create == None`) and second-`ExtentFull` responses by explicitly sending error frames so no client ever hangs. Regression tested in `oversized_append_returns_error_promptly_without_hanging`.
 
-### 14. Post-flush notifications are lossy
+### 17. CreateStream is not atomic — Resolved
 
-After upload, the Stream Manager notification uses an ignored `try_send`, and `ForwardFlushed` uses the lossy downstream path (`components/extent-node/src/s3_flusher.rs:111-134`, `components/extent-node/src/stream.rs:544-570`). Stream Manager socket-send failures are also dropped rather than retried (`components/extent-node/src/stream_manager_client.rs:496-566`).
+**Resolution:** `handle_create_stream` picks healthy nodes before touching MySQL, executes `stream` + `stream_sequence` + initial `extent` + `stream_replica` creation in one MySQL transaction (`create_stream_with_initial_extent`), and deletes the stream metadata if `register_primary` fails. `MetadataStore::create_stream` also wraps its inserts in a transaction.
 
-MySQL can remain in Sealed state and Secondaries can remain ineligible for eviction after the Primary has successfully uploaded and locally marked the extent Flushed.
+### 18. Reconciliation can retain an incorrect zero start offset — Resolved
 
-### 15. Memory-class streams can be uploaded during SM-driven seal
-
-The storage-class contract says Memory streams are not uploaded (`design.md:26-28`, `design.md:1601`). Autonomous sealing checks the storage class, but the SM-driven seal handler queues every Primary extent for flushing without that check (`components/extent-node/src/store/seal.rs:177-194`).
-
-### 16. Oversized appends can be abandoned after the second `ExtentFull`
-
-The extent-full path seals, creates a larger extent, and retries as documented. The retry result's second `extent_full` flag is ignored (`components/extent-node/src/store/append.rs:205-238`, `components/extent-node/src/store/append.rs:516-530`, `components/extent-node/src/store/append.rs:963-1000`).
-
-A payload larger than the maximum extent capacity can therefore receive neither a success response nor an error response.
-
-### 17. CreateStream is not atomic
-
-The stream and sequence rows are inserted using separate autocommitted statements (`components/stream-manager/src/metadata.rs:164-188`). Initial extent allocation occurs later in another transaction (`components/stream-manager/src/store.rs:849-855`).
-
-If sequence initialization, placement, allocation, or registration fails, the unique stream name can remain reserved without a usable initial extent, preventing a normal retry.
-
-### 18. Reconciliation can retain an incorrect zero start offset
-
-Unknown sealed extents can be inserted with `start_offset = 0` (`components/stream-manager/src/metadata.rs:1291-1303`). Later duplicate-update reconciliation updates state and end offset but not start offset (`components/stream-manager/src/metadata.rs:1533-1550`).
-
-The placeholder can become permanent and cause overlapping ranges or incorrect `Seek` resolution.
+**Resolution:** `reconcile_extents` and `record_extent_flushed_with_key` now overwrite zero `start_offset` placeholders whenever authoritative metadata provides `start_offset > 0`, and `record_extent_sealed` infers a missing sealed extent's `start_offset` from its immediate predecessor when present.
 
 ## P2: Protocol and API Robustness
 
-### 19. Decoder trusts unbounded and malformed frame lengths
+### 19. Decoder trusts unbounded and malformed frame lengths — Resolved
 
-The decoder reserves capacity directly from the wire-provided 32-bit remaining length without enforcing a maximum (`components/rpc/src/frame/decode.rs:16-27`). Per-opcode parsing then uses unchecked `get_*` and `split_to` operations.
+**Resolution:** `Frame::decode` now enforces `MAX_FRAME_BODY_LEN` (64 MiB) and validates magic, version, opcode, and flag combinations before reserving memory. All per-opcode body reads use checked helpers returning `StorageError::InvalidFrame` instead of panicking on truncated/malformed input, trailing bytes are rejected, and `Frame::error_from_request` no longer panics on unexpected variants. Regression tested in `rpc::frame::tests`.
 
-A remote peer can request very large allocations or provide a complete but undersized opcode body that panics the connection task. The protocol also lacks a documented maximum frame or payload size.
+### 20. Heartbeat success response does not follow the response convention — Resolved
 
-### 20. Heartbeat success response does not follow the response convention
+**Resolution:** Added `VariableHeader::HeartbeatAck { request_id }` encoded with `FLAG_RESPONSE = 0x01` and no payload section. Stream Manager, Extent Node, `StreamManagerClient`, and `StreamClient::heartbeat` all emit and validate `HeartbeatAck`. Regression tested in `heartbeat_ack_uses_response_flag_and_no_payload`.
 
-The design specifies `FLAG_RESPONSE = 0x01` and a response containing only `request_id` (`design.md:246-252`, `design.md:701-707`). The implementation has no distinct Heartbeat ACK variant; it emits a Heartbeat frame with request flags and a zero-length payload field.
+### 21. Several documented wire layouts differ from implementation — Resolved
 
-Internal Rust peers tolerate this shared representation, but an independent protocol implementation following the design can reject or misparse it.
+**Resolution:** Updated `docs/frame-format.md` to document big-endian byte order, `MAX_FRAME_BODY_LEN`, `ReadRespError` (`extent_id`, `offset`), `ReportExtentsRespError` (`epoch`), `UpdateExtentSealed` (`new_extent_capacity`), `UpdateExtentFlushed` (optional `s3_key` payload), `FlushExtent` request-response variants, and exact variable-header byte counts.
 
-### 21. Several documented wire layouts differ from implementation
+### 22. Public frame construction does not enforce valid flag combinations — Resolved
 
-- READ errors include undocumented `extent_id` and `offset` fields in code (`components/rpc/src/frame/header.rs:56-62`, `components/rpc/src/frame/encode.rs:243-255`; compare `design.md:589-600`).
-- REPORT_EXTENTS errors include an undocumented epoch (`components/rpc/src/frame/header.rs:241-246`, `components/rpc/src/frame/encode.rs:668-677`; compare `design.md:853-864`).
-- `UpdateExtentSealed` includes `new_extent_capacity`, which is missing from the listed fields (`components/rpc/src/frame/header.rs:203-213`; compare `design.md:782-792`).
-- The documented byte counts for Forward, ForwardChecksum, ForwardFlushed, Watermark, UpdateExtentProgress, and UpdateExtentFlushed are each four bytes larger than the sum of their fields (`design.md:358-416`, `design.md:764-815`).
-- Integer byte order is not documented, although the implementation consistently uses big-endian/network order.
+**Resolution:** `Frame::flags()` now derives wire flags strictly from `VariableHeader` (permitting caller-supplied `FLAG_SYSTEM_TICK` only on `VariableHeader::Append`), and `Frame::decode` rejects frames with both `FLAG_RESPONSE` and `FLAG_RESPONSE_ERROR` set. Regression tested in `flags_ignore_caller_injected_invalid_bits` and `decode_rejects_invalid_response_and_error_flag_combo`.
 
-These discrepancies can break non-Rust clients even when internal peers agree.
+### 23. Length-prefixed strings can overflow their `u16` length — Resolved
 
-### 22. Public frame construction does not enforce valid flag combinations
+**Resolution:** Added `Frame::try_encode` (invoked by `FrameCodec::encode`) to validate all `u16`-prefixed fields and total body size before encoding, returning `StorageError::InvalidFrame` on overflow. Payload builders enforce `u16::try_from`, and `StreamClient` validates string arguments upfront. Regression tested in `try_encode_rejects_u16_overflow_stream_name` and `validate_u16_str_rejects_oversized_strings`.
 
-The design says flags are derived from the variable-header shape and invalid combinations are rejected at compile time (`design.md:232-236`). `FixedHeader.flags` and `Frame.header` are public, and encoding ORs caller-provided flags into computed flags (`components/rpc/src/frame/header.rs:9-16`, `components/rpc/src/frame/mod.rs:296-350`).
+### 24. Client response validation is inconsistent — Resolved
 
-Callers can construct ambiguous combinations such as a success body with the error flag set.
+**Resolution:** `StreamClient::{create_stream, append, read, query_offset, connect_extent_node, heartbeat, disconnect_extent_node, describe_stream, describe_extent, seek, describe_stream_by_name}` now strictly match their expected `VariableHeader` response variants, and `StreamClient::read` rejects truncated or trailing-garbage `ReadResp` payloads with `StorageError::InvalidFrame`.
 
-### 23. Length-prefixed strings can overflow their `u16` length
+### 25. The documented client connection pool/router is absent — Resolved
 
-Protocol strings use `u16` lengths. Encoding casts an unrestricted Rust string length with `as u16` and still writes all bytes (`components/rpc/src/frame/encode.rs:325-343`, `components/rpc/src/payload.rs:64-69`). Values over 65,535 bytes wrap the declared length and shift subsequent fields.
-
-### 24. Client response validation is inconsistent
-
-`create_stream` validates the response opcode and variant, while append, read, and query methods accept generic non-error frames and extract fields through defaulting accessors (`components/client/src/lib.rs:301-318`, `components/client/src/lib.rs:345-410`). A mismatched response can become a plausible success containing zero-valued IDs or offsets.
-
-Malformed READ payloads are also returned as successful partial results: decoding stops on truncation instead of validating the advertised count (`components/client/src/lib.rs:379-396`).
-
-### 25. The documented client connection pool/router is absent
-
-The design describes one connection pool per Extent Node and automatic use of discovered Primary addresses (`design.md:1035-1039`). `StreamClient` owns one TCP connection, while discovered addresses are cached but not used to route append/read operations (`components/client/src/lib.rs:66-121`, `components/client/src/lib.rs:728-754`).
-
-Callers must manually create and select separate clients.
+**Resolution:** Added `client::ClusterClient`, providing multi-SM failover, a pooled per-ExtentNode `StreamClient` cache, per-stream `(Epoch, primary_addr)` route caching, automatic `append` routing with rediscovery/seal retry on `NotPrimary`/`EpochStale`/`ExtentSealed`/network errors, and `seek`-backed `read` routing across live replicas.
 
 ## P3: Smaller Correctness Issues
 
-### 26. Internal index capacity does not account for empty payloads
+### 26. Internal index capacity does not account for empty payloads — Resolved
 
-The index is sized as `extent_capacity / 5`, assuming a minimum record size of a four-byte header plus one payload byte (`design.md:1287-1291`, `components/extent-node/src/extent.rs:21-24`). Empty payloads are valid four-byte records. Once the number of records exceeds the index length, insertion is silently skipped and logical reads of the tail fail.
+**Resolution:** Reduced `MIN_RECORD_SIZE` in `components/extent-node/src/extent.rs` from `5` to `4` (4-byte length prefix + 0-byte payload) and bounded `try_advance_committed` by `record_count`. Regression tested in `empty_payloads_fit_in_internal_index_without_tail_loss`.
 
-### 27. Zero growth factor is not normalized on RegisterExtent
+### 27. Zero growth factor is not normalized on RegisterExtent — Resolved
 
-The protocol defines growth factor zero as the default value two (`design.md:264`, `design.md:726-729`). `ForwardInitExtent` normalizes it, but `RegisterExtent` passes zero through (`components/extent-node/src/store/register.rs:63-99`). The next extent capacity can consequently be multiplied by zero (`components/extent-node/src/stream.rs:752-760`).
+**Resolution:** `handle_register_extent` now normalizes `scale_factor == 0` to `DEFAULT_EXTENT_GROWTH_FACTOR` (2) and ensures `max_capacity >= min_capacity`. Regression tested in `memory_stream_does_not_flush_on_sm_seal`.
 
-### 28. One follower-triggered transition omits ForwardChecksum
+### 28. One follower-triggered transition omits ForwardChecksum — Resolved
 
-Most autonomous transition paths send the metadata update, checksum, and flush request. When a drained follower triggers extent-full after the leader's own append succeeds, the final notification loop sends only the update and flush request (`components/extent-node/src/store/append.rs:241-247`). Integrity behavior therefore depends on which append in the leader batch crosses the extent boundary.
+**Resolution:** Added the missing `self.send_forward_checksum(stream_id, notification.sealed_extent_id)` call in `handle_append`'s normal-path follower drain loop.
 
-### 29. Multipart completion failure does not abort the upload
+### 29. Multipart completion failure does not abort the upload — Resolved
 
-Part-upload failures trigger `abort_multipart_upload`, but a failure from `complete_multipart_upload` returns directly without cleanup (`components/extent-node/src/s3.rs:270-305`). This can leave incomplete multipart uploads in object storage.
+**Resolution:** `multipart_upload` in `components/extent-node/src/s3.rs` now calls `abort_multipart_upload` to clean up uploaded parts whenever `complete_multipart_upload` fails.
 
-### 30. S3 metadata fields are not maintained
+### 30. S3 metadata fields are not maintained — Resolved
 
-The extent schema contains `s3_key` and `flushed_at` (`design.md:1458-1468`, `components/stream-manager/migrations/V2__create_extent_table.sql:1-13`). The normal flush update changes only state (`components/stream-manager/src/metadata.rs:1481-1494`). Neither field records the successful upload.
+**Resolution:** `UpdateExtentFlushed` carries the uploaded `s3_key` in its optional payload, and `MetadataStore::record_extent_flushed_with_key` persists both `s3_key` and `flushed_at = NOW(3)` across all state transitions. Regression tested in `update_extent_flushed_with_s3_key_round_trip`.
 
 ## Documentation Drift and Internal Contradictions
 

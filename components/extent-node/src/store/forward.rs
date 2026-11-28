@@ -173,6 +173,7 @@ impl ExtentNodeStore {
             return;
         }
 
+        let mut prev_extent_to_seal: Option<ExtentId> = None;
         if let Some(replica) = existing
             .as_ref()
             .filter(|replica| !replica.is_primary() && replica.epoch == epoch)
@@ -190,6 +191,7 @@ impl ExtentNodeStore {
                 self.quarantine_forwarding(stream_id, epoch);
                 return;
             }
+            prev_extent_to_seal = Some(replica.extent_id);
         }
 
         if self
@@ -230,6 +232,34 @@ impl ExtentNodeStore {
                 scale_factor: extent_growth_factor,
             },
         );
+        // Finding 10: Seal the predecessor extent on autonomous same-epoch
+        // transitions so at most one extent remains Active per stream and any
+        // already-received ForwardChecksum can verify immediately.
+        if let Some(prev_eid) = prev_extent_to_seal
+            && let Some(stream) = self.streams.pin().get(&stream_id)
+        {
+            stream.with_extent(prev_eid, |ext| {
+                if !ext.is_sealed() {
+                    ext.seal(Some(start_offset.0));
+                }
+                match ext.try_verify_checksum() {
+                    Some(true) => {
+                        info!(
+                            "CRC32 checksum verified (on successor init): stream={}, extent={}",
+                            stream_id, prev_eid,
+                        );
+                    }
+                    Some(false) => {
+                        warn!(
+                            "CRC32 checksum mismatch (on successor init): stream={}, extent={}",
+                            stream_id, prev_eid,
+                        );
+                    }
+                    None => {}
+                }
+            });
+        }
+
         self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity);
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             stream.set_epoch(epoch);
@@ -488,7 +518,7 @@ impl ExtentNodeStore {
             return;
         }
         let found = stream.with_extent(extent_id, |extent| {
-            extent.store_primary_checksum(primary_crc32);
+            extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             extent.try_advance_committed();
             match extent.try_verify_checksum() {
                 Some(true) => {
@@ -523,12 +553,12 @@ impl ExtentNodeStore {
 
     /// Handle ForwardFlushed (0x05, flag=0x03) — extent flushed to S3 notification.
     pub(crate) fn handle_forward_flushed(&self, frame: Frame) {
-        let (stream_id, extent_id) = match &frame.variable_header {
+        let (stream_id, extent_id, epoch) = match &frame.variable_header {
             VariableHeader::ForwardFlushed {
                 stream_id,
                 extent_id,
-                ..
-            } => (*stream_id, *extent_id),
+                epoch,
+            } => (*stream_id, *extent_id, *epoch),
             _ => return,
         };
 
@@ -545,19 +575,31 @@ impl ExtentNodeStore {
         };
 
         let found = stream.with_extent(extent_id, |ext| {
+            if ext.epoch != epoch {
+                warn!(
+                    "ForwardFlushed epoch mismatch: stream={}, extent={}, frame_epoch={}, extent_epoch={}",
+                    stream_id, extent_id, epoch, ext.epoch,
+                );
+                return false;
+            }
             ext.mark_flushed();
+            true
         });
 
-        if found.is_some() {
-            info!(
-                "ForwardFlushed: stream={}, extent={} — marked flushed, eligible for eviction",
-                stream_id, extent_id,
-            );
-        } else {
-            warn!(
-                "ForwardFlushed for unknown extent {} on stream {}",
-                extent_id, stream_id,
-            );
+        match found {
+            Some(true) => {
+                info!(
+                    "ForwardFlushed: stream={}, extent={} — marked flushed, eligible for eviction",
+                    stream_id, extent_id,
+                );
+            }
+            Some(false) => {}
+            None => {
+                warn!(
+                    "ForwardFlushed for unknown extent {} on stream {}",
+                    extent_id, stream_id,
+                );
+            }
         }
     }
 }

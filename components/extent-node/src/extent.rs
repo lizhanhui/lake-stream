@@ -23,7 +23,8 @@ const INDEX_UNSET: u32 = 0;
 
 /// Sentinel value for `limit`: extent is not sealed.
 const LIMIT_OPEN: u64 = u64::MAX;
-const MIN_RECORD_SIZE: u32 = 5;
+/// Minimum record size in bytes: 4-byte length prefix + 0-byte (empty) payload.
+const MIN_RECORD_SIZE: u32 = 4;
 
 /// Forward-flags bitmap: checked inline during `send_forward()`
 /// to guarantee ordering relative to Forward frames.
@@ -245,6 +246,12 @@ pub struct Extent {
     /// - **Secondary**: stores the primary's CRC32 from ForwardChecksum, used as
     ///   the expected value for verification.
     finalized_crc32: AtomicU32,
+
+    /// Primary's committed byte count received in `ForwardChecksum` (`u64::MAX` if unset).
+    /// Allows a Secondary to seal the extent once it has replicated all committed
+    /// bytes during autonomous Primary transitions, even if no successor extent
+    /// has arrived yet.
+    expected_committed_bytes: AtomicU64,
 }
 
 // SAFETY: The raw write pointer `buf` is derived from Arc<ArenaBuffer> and only
@@ -273,7 +280,7 @@ impl Extent {
         // Allocate the index with alloc_zeroed: the OS provides pre-zeroed pages
         // (MAP_ANONYMOUS) at near-zero cost, avoiding a 13M+ iteration init loop
         // that caused ~80ms stalls. INDEX_UNSET == 0, so zeroed memory is correct.
-        let index_capacity = (capacity / MIN_RECORD_SIZE) as usize;
+        let index_capacity = (capacity / MIN_RECORD_SIZE).max(1) as usize;
         let index = {
             let index_layout = Layout::from_size_align(
                 index_capacity * std::mem::size_of::<AtomicU32>(),
@@ -312,6 +319,7 @@ impl Extent {
             replication_lock: Mutex::new(()),
             hasher: UnsafeCell::new(crc32fast::Hasher::new()),
             finalized_crc32: AtomicU32::new(0),
+            expected_committed_bytes: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -355,6 +363,8 @@ impl Extent {
         self.limit.store(LIMIT_OPEN, Ordering::Relaxed);
         self.flags.store(FLAG_INIT_FORWARD, Ordering::Relaxed);
         self.finalized_crc32.store(0, Ordering::Relaxed);
+        self.expected_committed_bytes
+            .store(u64::MAX, Ordering::Relaxed);
         // SAFETY: exclusive access via &mut self — no concurrent readers/writers.
         unsafe {
             *self.hasher.get() = crc32fast::Hasher::new();
@@ -382,7 +392,7 @@ impl Extent {
         self.capacity = new_capacity;
 
         // Reallocate the index array for the new capacity.
-        let index_capacity = (new_capacity / MIN_RECORD_SIZE) as usize;
+        let index_capacity = (new_capacity / MIN_RECORD_SIZE).max(1) as usize;
         let index_layout = Layout::from_size_align(
             index_capacity * std::mem::size_of::<AtomicU32>(),
             std::mem::align_of::<AtomicU32>(),
@@ -807,9 +817,13 @@ impl Extent {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let h = unsafe { &mut *self.hasher.get() };
+        let record_count = self.record_count.load(Ordering::Acquire);
         let mut seq = self.committed_offset.load(Ordering::Relaxed) - self.start_offset.0;
 
         loop {
+            if seq >= record_count {
+                break;
+            }
             let idx = seq as usize;
             if idx >= self.index.len() {
                 break;
@@ -859,6 +873,20 @@ impl Extent {
             .fetch_or(FLAG_CHECKSUM_RECEIVED, Ordering::Release);
     }
 
+    /// Store the primary's CRC32 checksum and committed byte count from a
+    /// `ForwardChecksum` frame.
+    ///
+    /// When the Secondary reaches `committed_bytes`, `try_verify_checksum()`
+    /// can automatically seal the extent (autonomous transition) and verify
+    /// the checksum without waiting for an SM seal RPC.
+    pub fn store_primary_checksum_with_bytes(&self, crc32: u32, committed_bytes: u64) {
+        self.finalized_crc32.store(crc32, Ordering::Release);
+        self.expected_committed_bytes
+            .store(committed_bytes, Ordering::Release);
+        self.flags
+            .fetch_or(FLAG_CHECKSUM_RECEIVED, Ordering::Release);
+    }
+
     /// Attempt to verify the CRC32 checksum against the primary's value.
     ///
     /// Returns:
@@ -866,7 +894,11 @@ impl Extent {
     /// - `Some(true)` if CRC32 matches the primary's value
     /// - `Some(false)` if mismatch detected
     ///
-    /// When ready, finalizes the local hasher and compares with the stored primary CRC32.
+    /// During autonomous Primary extent transitions, a Secondary receives
+    /// `ForwardChecksum(crc32, committed_bytes)` without an SM seal RPC. If the
+    /// extent is still unsealed and its local `committed_bytes` has reached
+    /// `expected_committed_bytes`, this method seals it locally at its committed
+    /// record count before verifying the checksum.
     pub fn try_verify_checksum(&self) -> Option<bool> {
         let _replication_guard = self
             .replication_lock
@@ -879,12 +911,30 @@ impl Extent {
             return None;
         }
 
-        // Check if we've committed all records up to the sealed limit.
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit == LIMIT_OPEN {
-            return None; // not sealed
-        }
+        // Check if sealed; if not, check whether we have received all bytes
+        // advertised by ForwardChecksum (autonomous Primary seal).
+        let mut limit = self.limit.load(Ordering::Acquire);
         let committed = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
+        if limit == LIMIT_OPEN {
+            let expected_bytes = self.expected_committed_bytes.load(Ordering::Acquire);
+            if expected_bytes == u64::MAX {
+                return None; // not sealed and no byte boundary provided
+            }
+            let local_bytes = self.committed_bytes.load(Ordering::Acquire);
+            if local_bytes < expected_bytes {
+                return None; // still waiting for remaining forwarded records
+            }
+            // All bytes up to the Primary's seal frontier have arrived — seal locally.
+            match self.limit.compare_exchange(
+                LIMIT_OPEN,
+                committed,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => limit = committed,
+                Err(existing) => limit = existing,
+            }
+        }
         if committed < limit {
             return None; // still have gaps
         }
@@ -917,23 +967,45 @@ impl Extent {
         }
     }
 
-    /// Number of committed (fully written, readable) messages in this extent.
+    /// Number of locally written (committed to arena) messages in this extent.
+    ///
+    /// Note: if `correct_seal_offset` lowered `limit` below the locally written
+    /// count during DR seal commit, use [`Extent::readable_count`] for the
+    /// externally visible committed prefix (WAS §4.3.2).
     pub fn message_count(&self) -> u64 {
         self.committed_offset.load(Ordering::Acquire) - self.start_offset.0
     }
 
-    /// The next logical offset that would be assigned by an append.
+    /// Number of externally readable messages in this extent, bounded by the
+    /// sealed `limit` when sealed (WAS §4.3.2).
+    pub fn readable_count(&self) -> u64 {
+        let committed = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
+        let limit = self.limit.load(Ordering::Acquire);
+        if limit == LIMIT_OPEN {
+            committed
+        } else {
+            committed.min(limit)
+        }
+    }
+
+    /// Exclusive upper bound of readable logical offsets in this extent (bounded
+    /// by the sealed `limit` per WAS §4.3.2).
+    pub fn readable_end_offset(&self) -> Offset {
+        Offset(self.start_offset.0 + self.readable_count())
+    }
+
+    /// The next logical offset (exclusive upper bound of readable records).
     pub fn next_offset(&self) -> Offset {
-        Offset(self.committed_offset.load(Ordering::Acquire))
+        self.readable_end_offset()
     }
 
     /// The last valid offset in this extent (inclusive), or None if empty.
     pub fn last_offset(&self) -> Option<Offset> {
-        let offset = self.committed_offset.load(Ordering::Acquire);
-        if offset <= self.start_offset.0 {
+        let count = self.readable_count();
+        if count == 0 {
             None
         } else {
-            Some(Offset(offset - 1))
+            Some(Offset(self.start_offset.0 + count - 1))
         }
     }
 
@@ -954,10 +1026,22 @@ impl Extent {
     }
 
     /// Return a contiguous `Bytes` view of all committed record data in the arena.
-    /// Useful for S3 flush -- the sealed extent can be uploaded as a single blob
-    /// (after prepending header and appending footer/index).
+    /// Respects any downward seal-offset correction (WAS §4.3.2) so S3 flush
+    /// never includes records truncated by `SealExtentNodeCommit`.
     pub fn committed_data(&self) -> Bytes {
-        let cb = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let committed_count = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
+        let limit = self.limit.load(Ordering::Acquire);
+        let cb = if limit != LIMIT_OPEN && limit < committed_count {
+            if limit == 0 {
+                0
+            } else {
+                self.index_lookup(limit)
+                    .map(|bp| bp as usize)
+                    .unwrap_or_else(|| self.committed_bytes.load(Ordering::Acquire) as usize)
+            }
+        } else {
+            self.committed_bytes.load(Ordering::Acquire) as usize
+        };
         if cb == 0 {
             return Bytes::new();
         }
@@ -1627,5 +1711,53 @@ mod tests {
         }
         // After all corrections, limit should be 50 (the lowest)
         assert!(extent.is_sealed());
+    }
+
+    #[test]
+    fn empty_payloads_fit_in_internal_index_without_tail_loss() {
+        // Capacity = 100 bytes => 25 empty records (4 bytes each).
+        // Previously MIN_RECORD_SIZE=5 sized the index to 20, dropping records 20..24.
+        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 100, Epoch(0));
+        for i in 0..25u64 {
+            let res = extent
+                .append(Bytes::new())
+                .expect("empty append should fit");
+            assert_eq!(res.offset, Offset(i));
+            assert_eq!(res.byte_pos, i * 4);
+        }
+        assert!(extent.append(Bytes::new()).is_err());
+
+        // Every single record including the tail (20..24) must resolve via index_lookup.
+        for i in 0..25u64 {
+            assert_eq!(extent.index_lookup(i), Some(i * 4));
+            let recs = extent.read(i * 4, 1).unwrap();
+            assert_eq!(recs, vec![Bytes::new()]);
+        }
+    }
+
+    #[test]
+    fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
+        let primary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+        let r0 = primary.append(Bytes::from_static(b"alpha")).unwrap();
+        let r1 = primary.append(Bytes::from_static(b"beta")).unwrap();
+        primary.seal(None);
+        let crc = primary.finalized_crc32().unwrap();
+        let bytes = primary.committed_data().len() as u64;
+
+        let secondary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+        secondary
+            .replicate(r0.offset, r0.byte_pos, Bytes::from_static(b"alpha"))
+            .unwrap();
+        // ForwardChecksum arrives before the last record.
+        secondary.store_primary_checksum_with_bytes(crc, bytes);
+        assert_eq!(secondary.try_verify_checksum(), None);
+        assert!(!secondary.is_sealed());
+
+        // Final record arrives — secondary automatically seals and verifies CRC32.
+        secondary
+            .replicate(r1.offset, r1.byte_pos, Bytes::from_static(b"beta"))
+            .unwrap();
+        assert_eq!(secondary.try_verify_checksum(), Some(true));
+        assert!(secondary.is_sealed());
     }
 }

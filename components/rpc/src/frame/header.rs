@@ -173,6 +173,9 @@ pub enum VariableHeader {
     Heartbeat {
         request_id: u32,
     },
+    HeartbeatAck {
+        request_id: u32,
+    },
     HeartbeatError {
         request_id: u32,
         error_code: ErrorCode,
@@ -412,9 +415,9 @@ impl VariableHeader {
             VariableHeader::Disconnect { .. }
             | VariableHeader::DisconnectAck { .. }
             | VariableHeader::DisconnectAckError { .. } => Opcode::Disconnect,
-            VariableHeader::Heartbeat { .. } | VariableHeader::HeartbeatError { .. } => {
-                Opcode::Heartbeat
-            }
+            VariableHeader::Heartbeat { .. }
+            | VariableHeader::HeartbeatAck { .. }
+            | VariableHeader::HeartbeatError { .. } => Opcode::Heartbeat,
             VariableHeader::RegisterExtent { .. }
             | VariableHeader::RegisterExtentAck { .. }
             | VariableHeader::RegisterExtentAckError { .. } => Opcode::RegisterExtent,

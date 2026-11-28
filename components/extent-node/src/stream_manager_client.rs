@@ -291,11 +291,13 @@ impl StreamManagerClient {
                 })??;
 
             match tokio::time::timeout(rpc_request_timeout, framed.next()).await {
-                Ok(Some(Ok(resp))) if resp.opcode() == Opcode::Heartbeat => {
+                Ok(Some(Ok(resp)))
+                    if matches!(resp.variable_header, VariableHeader::HeartbeatAck { .. }) =>
+                {
                     // Heartbeat acknowledged.
                 }
                 Ok(Some(Ok(resp))) => {
-                    warn!("unexpected heartbeat response: {:?}", resp.opcode());
+                    warn!("unexpected heartbeat response: {:?}", resp.variable_header);
                 }
                 Ok(Some(Err(e))) => return Err(e),
                 Ok(None) => {
@@ -317,6 +319,10 @@ impl StreamManagerClient {
     // ── Update connection ───────────────────────────────────────────────
 
     /// Reconnection loop for the extent update connection.
+    ///
+    /// Maintains a bounded retry buffer (`pending_retry`) across reconnects so
+    /// critical `Flushed` and `Sealed` notifications are never silently dropped
+    /// when a socket write fails or SM fails over (Finding 14).
     #[allow(clippy::too_many_arguments)]
     async fn update_loop(
         store: Arc<ExtentNodeStore>,
@@ -330,6 +336,8 @@ impl StreamManagerClient {
         mut update_rx: mpsc::Receiver<ExtentUpdate>,
     ) {
         let mut addr_index: usize = 0;
+        let mut pending_retry: std::collections::VecDeque<ExtentUpdate> =
+            std::collections::VecDeque::new();
         loop {
             let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
             match Self::update_session(
@@ -342,6 +350,7 @@ impl StreamManagerClient {
                 rpc_connect_timeout,
                 rpc_request_timeout,
                 &mut update_rx,
+                &mut pending_retry,
             )
             .await
             {
@@ -364,7 +373,9 @@ impl StreamManagerClient {
         }
     }
 
-    /// Single update session: Connect, drain extent updates, send progress.
+    /// Single update session: Connect, replay any pending retries, drain extent updates,
+    /// and send periodic progress updates. Returns `Err` on send failure so `update_loop`
+    /// reconnects / fails over and retries queued durable notifications.
     #[allow(clippy::too_many_arguments)]
     async fn update_session(
         store: &Arc<ExtentNodeStore>,
@@ -376,7 +387,10 @@ impl StreamManagerClient {
         rpc_connect_timeout: Duration,
         rpc_request_timeout: Duration,
         update_rx: &mut mpsc::Receiver<ExtentUpdate>,
+        pending_retry: &mut std::collections::VecDeque<ExtentUpdate>,
     ) -> Result<(), StorageError> {
+        const MAX_PENDING_RETRY: usize = 4096;
+
         let mut framed = Self::connect_and_handshake(
             node_id,
             advertise_addr,
@@ -388,6 +402,16 @@ impl StreamManagerClient {
         .await?;
         info!("update connection established to StreamManager at {stream_manager_addr}");
 
+        // Replay any critical updates that failed on the previous connection.
+        while let Some(update) = pending_retry.pop_front() {
+            if let Err(e) =
+                Self::send_extent_update(&mut framed, &update, rpc_request_timeout).await
+            {
+                pending_retry.push_front(update);
+                return Err(e);
+            }
+        }
+
         // Use the heartbeat interval for periodic progress updates too.
         let interval_duration = Duration::from_millis(heartbeat_interval_ms as u64);
         let mut progress_interval = tokio::time::interval(interval_duration);
@@ -396,26 +420,32 @@ impl StreamManagerClient {
         loop {
             tokio::select! {
                 Some(update) = update_rx.recv() => {
-                    Self::send_extent_update(&mut framed, update, rpc_request_timeout).await;
+                    if let Err(e) = Self::send_extent_update(&mut framed, &update, rpc_request_timeout).await {
+                        if !matches!(update, ExtentUpdate::Progress { .. }) && pending_retry.len() < MAX_PENDING_RETRY {
+                            pending_retry.push_back(update);
+                        }
+                        return Err(e);
+                    }
                     // Drain any additional queued updates to batch them.
                     while let Ok(update) = update_rx.try_recv() {
-                        Self::send_extent_update(&mut framed, update, rpc_request_timeout).await;
+                        if let Err(e) = Self::send_extent_update(&mut framed, &update, rpc_request_timeout).await {
+                            if !matches!(update, ExtentUpdate::Progress { .. }) && pending_retry.len() < MAX_PENDING_RETRY {
+                                pending_retry.push_back(update);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
                 _ = progress_interval.tick() => {
                     // Periodic progress updates for all active extents.
                     for (stream_id, extent_id, current_offset, epoch) in store.snapshot_active_extents() {
-                        Self::send_extent_update(
-                            &mut framed,
-                            ExtentUpdate::Progress {
-                                stream_id,
-                                extent_id,
-                                current_offset,
-                                epoch,
-                            },
-                            rpc_request_timeout,
-                        )
-                        .await;
+                        let update = ExtentUpdate::Progress {
+                            stream_id,
+                            extent_id,
+                            current_offset,
+                            epoch,
+                        };
+                        Self::send_extent_update(&mut framed, &update, rpc_request_timeout).await?;
                     }
                 }
                 _ = &mut *shutdown_rx => {
@@ -499,12 +529,13 @@ impl StreamManagerClient {
     }
 
     /// Send a single UPDATE_EXTENT frame on an SM connection.
-    /// Fire-and-forget: logs and drops on failure.
+    /// Returns an error on timeout or transport failure so the caller can
+    /// reconnect / fail over and retry durable notifications.
     async fn send_extent_update(
         framed: &mut Framed<TcpStream, FrameCodec>,
-        update: ExtentUpdate,
+        update: &ExtentUpdate,
         rpc_request_timeout: Duration,
-    ) {
+    ) -> Result<(), StorageError> {
         let (frame, desc) = match update {
             ExtentUpdate::Sealed {
                 stream_id,
@@ -516,12 +547,12 @@ impl StreamManagerClient {
             } => (
                 Frame::new(
                     VariableHeader::UpdateExtentSealed {
-                        stream_id,
-                        epoch,
-                        sealed_extent_id,
-                        end_offset: Offset(end_offset),
-                        new_extent_id,
-                        new_extent_capacity,
+                        stream_id: *stream_id,
+                        epoch: *epoch,
+                        sealed_extent_id: *sealed_extent_id,
+                        end_offset: Offset(*end_offset),
+                        new_extent_id: *new_extent_id,
+                        new_extent_capacity: *new_extent_capacity,
                     },
                     None,
                 ),
@@ -535,10 +566,10 @@ impl StreamManagerClient {
             } => (
                 Frame::new(
                     VariableHeader::UpdateExtentProgress {
-                        stream_id,
-                        epoch,
-                        extent_id,
-                        current_offset: Offset(current_offset),
+                        stream_id: *stream_id,
+                        epoch: *epoch,
+                        extent_id: *extent_id,
+                        current_offset: Offset(*current_offset),
                     },
                     None,
                 ),
@@ -550,27 +581,37 @@ impl StreamManagerClient {
                 epoch,
                 start_offset,
                 end_offset,
+                s3_key,
             } => (
                 Frame::new(
                     VariableHeader::UpdateExtentFlushed {
-                        stream_id,
-                        epoch,
-                        extent_id,
-                        start_offset: Offset(start_offset),
-                        end_offset: Offset(end_offset),
+                        stream_id: *stream_id,
+                        epoch: *epoch,
+                        extent_id: *extent_id,
+                        start_offset: Offset(*start_offset),
+                        end_offset: Offset(*end_offset),
                     },
-                    None,
+                    if s3_key.is_empty() {
+                        None
+                    } else {
+                        Some(bytes::Bytes::copy_from_slice(s3_key.as_bytes()))
+                    },
                 ),
                 format!("UpdateExtentFlushed stream={stream_id} extent={extent_id}"),
             ),
         };
         match tokio::time::timeout(rpc_request_timeout, framed.send(frame)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 warn!("failed to send {desc}: {e}");
+                Err(e)
             }
             Err(_) => {
                 warn!("timeout sending {desc}");
+                Err(InternalSnafu {
+                    message: format!("timeout sending {desc}"),
+                }
+                .build())
             }
         }
     }

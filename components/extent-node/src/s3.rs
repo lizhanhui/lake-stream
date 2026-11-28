@@ -153,6 +153,44 @@ impl S3Client {
         Ok(data.into())
     }
 
+    /// Download an inclusive byte range `[start, end_inclusive]` of an object from S3.
+    pub async fn get_object_range(
+        &self,
+        key: &str,
+        start: usize,
+        end_inclusive: usize,
+    ) -> Result<Vec<u8>, S3Error> {
+        let range = format!("bytes={start}-{end_inclusive}");
+        let resp = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .range(range)
+            .send()
+            .await
+            .map_err(|e| {
+                GetFailedSnafu {
+                    key: key.to_string(),
+                }
+                .into_error(e.into())
+            })?;
+
+        let data = resp
+            .body
+            .collect()
+            .await
+            .map_err(|e| {
+                BodyReadFailedSnafu {
+                    key: key.to_string(),
+                }
+                .into_error(e)
+            })?
+            .into_bytes();
+
+        Ok(data.into())
+    }
+
     /// Delete an object from S3 by key.
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.client
@@ -285,7 +323,7 @@ async fn multipart_upload(
                 .set_parts(Some(completed_parts))
                 .build();
 
-            client
+            if let Err(e) = client
                 .complete_multipart_upload()
                 .bucket(&bucket)
                 .key(&key)
@@ -293,9 +331,21 @@ async fn multipart_upload(
                 .multipart_upload(completed)
                 .send()
                 .await
-                .map_err(|e| {
-                    CompleteMultipartFailedSnafu { key: key.clone() }.into_error(e.into())
-                })?;
+            {
+                let err = CompleteMultipartFailedSnafu { key: key.clone() }.into_error(e.into());
+                warn!(
+                    "complete_multipart_upload failed for {}, aborting upload_id={}: {}",
+                    key, upload_id, err
+                );
+                let _ = client
+                    .abort_multipart_upload()
+                    .bucket(&bucket)
+                    .key(&key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await;
+                return Err(err);
+            }
 
             Ok(())
         }

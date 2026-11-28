@@ -374,10 +374,13 @@ impl Frame {
                 error_code,
                 message,
             ),
-            _ => panic!(
-                "no error response mapping for opcode {:?}",
-                request.opcode()
-            ),
+            VariableHeader::SealExtentNodeCommit {
+                request_id,
+                stream_id,
+                ..
+            } => Self::seal_extent_node_resp_error(*request_id, *stream_id, error_code, message),
+            // Never panic on unexpected/non-request frames received from a remote peer.
+            _ => Self::connect_ack_error(request.request_id(), error_code, message),
         }
     }
 }

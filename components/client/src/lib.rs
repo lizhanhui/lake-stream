@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
-    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, NetworkSnafu, NotPrimarySnafu, StorageError,
-    UnknownStreamSnafu,
+    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, NetworkSnafu,
+    NotPrimarySnafu, StorageError, UnknownStreamSnafu,
 };
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, Offset, Opcode,
@@ -272,6 +272,16 @@ impl StreamClient {
         })
     }
 
+    fn validate_u16_str(field: &str, value: &str) -> Result<(), StorageError> {
+        if value.len() > u16::MAX as usize {
+            return Err(InvalidFrameSnafu {
+                message: format!("{field} length {} exceeds u16::MAX", value.len()),
+            }
+            .build());
+        }
+        Ok(())
+    }
+
     /// Create a new stream on the StreamManager.
     /// Variable header carries stream name, per-stream replication factor, storage class,
     /// and the stream's extent-sizing policy.
@@ -285,6 +295,7 @@ impl StreamClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        Self::validate_u16_str("stream_name", name)?;
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
@@ -297,26 +308,24 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::CreateStream {
-            return Err(InternalSnafu {
-                message: format!("expected CreateStream response, got {:?}", resp.opcode()),
+
+        match &resp.variable_header {
+            VariableHeader::CreateStreamResp {
+                stream_id,
+                extent_id,
+                epoch,
+                primary_addr,
+                ..
+            } => {
+                let addr = String::from_utf8_lossy(primary_addr).to_string();
+                self.cache_primary(*stream_id, &addr).await;
+                Ok((*stream_id, *extent_id, *epoch, addr))
             }
-            .build());
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected CreateStreamResp, got {:?}", other.opcode()),
+            }
+            .build()),
         }
-
-        let addr =
-            if let VariableHeader::CreateStreamResp { primary_addr, .. } = &resp.variable_header {
-                String::from_utf8_lossy(primary_addr).to_string()
-            } else {
-                return Err(InternalSnafu {
-                    message: "unexpected variable header in CreateStreamResp",
-                }
-                .build());
-            };
-
-        let stream_id = resp.stream_id();
-        self.cache_primary(stream_id, &addr).await;
-        Ok((stream_id, resp.extent_id(), resp.epoch(), addr))
     }
 
     /// Append a message to a stream. Returns the assigned offset and diagnostics.
@@ -342,11 +351,22 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        Ok(AppendResult {
-            offset: resp.offset(),
-            extent_id: resp.extent_id(),
-            epoch: resp.epoch(),
-        })
+        match &resp.variable_header {
+            VariableHeader::AppendAck {
+                extent_id,
+                epoch,
+                offset,
+                ..
+            } => Ok(AppendResult {
+                offset: *offset,
+                extent_id: *extent_id,
+                epoch: *epoch,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected AppendAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
     }
 
     /// Read `count` messages from a stream starting at `offset`.
@@ -373,21 +393,53 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        // Decode payload: [u32 len][bytes] repeated.
-        let msg_count = resp.count() as usize;
+        let msg_count = match &resp.variable_header {
+            VariableHeader::ReadResp { count, .. } => *count as usize,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected ReadResp, got {:?}", other.opcode()),
+                }
+                .build());
+            }
+        };
+
+        // Decode payload: [u32 len][bytes] repeated. Validate that every
+        // advertised record is present and complete instead of silently
+        // returning a truncated partial batch (Finding 24).
         let mut messages = Vec::with_capacity(msg_count);
         let mut buf: &[u8] = resp.payload.as_deref().unwrap_or_default();
 
-        for _ in 0..msg_count {
+        for idx in 0..msg_count {
             if buf.remaining() < 4 {
-                break;
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "truncated ReadResp payload: expected {msg_count} records, truncated at record {idx} length prefix"
+                    ),
+                }
+                .build());
             }
             let len = buf.get_u32() as usize;
             if buf.remaining() < len {
-                break;
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "truncated ReadResp payload: record {idx} declares {len} bytes, only {} remaining",
+                        buf.remaining()
+                    ),
+                }
+                .build());
             }
             messages.push(Bytes::copy_from_slice(&buf[..len]));
             buf.advance(len);
+        }
+
+        if buf.has_remaining() {
+            return Err(InvalidFrameSnafu {
+                message: format!(
+                    "malformed ReadResp payload: {} unexpected trailing byte(s) after {msg_count} record(s)",
+                    buf.remaining()
+                ),
+            }
+            .build());
         }
 
         Ok(messages)
@@ -404,7 +456,13 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        Ok(resp.offset())
+        match &resp.variable_header {
+            VariableHeader::QueryOffsetResp { offset, .. } => Ok(*offset),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected QueryOffsetResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
     }
 
     // ── Lifecycle operations (ExtentNode -> StreamManager) ──
@@ -416,6 +474,8 @@ impl StreamClient {
         addr: &str,
         heartbeat_interval_ms: u32,
     ) -> Result<(), StorageError> {
+        Self::validate_u16_str("node_id", node_id)?;
+        Self::validate_u16_str("addr", addr)?;
         let req = Frame::new(
             VariableHeader::Connect {
                 request_id: self.alloc_request_id(),
@@ -424,13 +484,13 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::Connect {
-            return Err(InternalSnafu {
-                message: format!("expected Connect response, got {:?}", resp.opcode()),
+        match &resp.variable_header {
+            VariableHeader::ConnectAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected ConnectAck, got {:?}", other.opcode()),
             }
-            .build());
+            .build()),
         }
-        Ok(())
     }
 
     /// Send Heartbeat to StreamManager with runtime metrics.
@@ -439,6 +499,7 @@ impl StreamClient {
         node_id: &str,
         metrics: &NodeMetrics,
     ) -> Result<(), StorageError> {
+        Self::validate_u16_str("node_id", node_id)?;
         let req = Frame::new(
             VariableHeader::Heartbeat {
                 request_id: self.alloc_request_id(),
@@ -447,11 +508,18 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        Ok(())
+        match &resp.variable_header {
+            VariableHeader::HeartbeatAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected HeartbeatAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
     }
 
     /// Send Disconnect to StreamManager.
     pub async fn disconnect_extent_node(&self, node_id: &str) -> Result<(), StorageError> {
+        Self::validate_u16_str("node_id", node_id)?;
         let req = Frame::new(
             VariableHeader::Disconnect {
                 request_id: self.alloc_request_id(),
@@ -460,13 +528,13 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::Disconnect {
-            return Err(InternalSnafu {
-                message: format!("expected Disconnect response, got {:?}", resp.opcode()),
+        match &resp.variable_header {
+            VariableHeader::DisconnectAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DisconnectAck, got {:?}", other.opcode()),
             }
-            .build());
+            .build()),
         }
-        Ok(())
     }
 
     // ── Control operations (StreamManager) ──
@@ -550,9 +618,12 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::DescribeStream {
-            return Err(InternalSnafu {
-                message: format!("expected DescribeStream response, got {:?}", resp.opcode()),
+        if !matches!(
+            resp.variable_header,
+            VariableHeader::DescribeStreamResp { .. }
+        ) {
+            return Err(InvalidFrameSnafu {
+                message: format!("expected DescribeStreamResp, got {:?}", resp.opcode()),
             }
             .build());
         }
@@ -583,9 +654,12 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::DescribeExtent {
-            return Err(InternalSnafu {
-                message: format!("expected DescribeExtent response, got {:?}", resp.opcode()),
+        if !matches!(
+            resp.variable_header,
+            VariableHeader::DescribeExtentResp { .. }
+        ) {
+            return Err(InvalidFrameSnafu {
+                message: format!("expected DescribeExtentResp, got {:?}", resp.opcode()),
             }
             .build());
         }
@@ -623,9 +697,9 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::Seek {
-            return Err(InternalSnafu {
-                message: format!("expected Seek response, got {:?}", resp.opcode()),
+        if !matches!(resp.variable_header, VariableHeader::SeekResp { .. }) {
+            return Err(InvalidFrameSnafu {
+                message: format!("expected SeekResp, got {:?}", resp.opcode()),
             }
             .build());
         }
@@ -652,6 +726,7 @@ impl StreamClient {
         name: &str,
         count: u32,
     ) -> Result<(StreamId, Vec<ExtentInfo>), StorageError> {
+        Self::validate_u16_str("stream_name", name)?;
         let req = Frame::new(
             VariableHeader::DescribeStream {
                 request_id: self.alloc_request_id(),
@@ -663,13 +738,15 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if resp.opcode() != Opcode::DescribeStream {
-            return Err(InternalSnafu {
-                message: format!("expected DescribeStream response, got {:?}", resp.opcode()),
+        let stream_id = match &resp.variable_header {
+            VariableHeader::DescribeStreamResp { stream_id, .. } => *stream_id,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                }
+                .build());
             }
-            .build());
-        }
-        let stream_id = resp.stream_id();
+        };
         let extents = parse_extent_info_vec(resp.payload.as_deref().unwrap_or_default())
             .ok_or_else(|| {
                 InternalSnafu {
@@ -741,6 +818,410 @@ impl StreamClient {
     }
 }
 
+/// Cached routing entry for a stream's active Primary replica.
+#[derive(Debug, Clone)]
+struct StreamRoute {
+    epoch: Epoch,
+    primary_addr: String,
+}
+
+/// Default hedged-read delay ("The Tail at Scale", Dean & Barroso 2013).
+/// If the first live replica hasn't answered within this duration and a second
+/// live replica exists, a concurrent hedged read is fired to cut p99 tail latency.
+const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(10);
+
+/// Pooled, routing client for a Stream Store cluster (Finding 25).
+///
+/// Manages:
+/// - Failover across one or more Stream Manager addresses
+/// - A per-ExtentNode connection pool (`HashMap<String, Arc<StreamClient>>`)
+/// - Per-stream `(Epoch, primary_addr)` route caching
+/// - Automatic rediscovery / retry on `NotPrimary`, `EpochStale`, `ExtentSealed`,
+///   or broken ExtentNode connections
+/// - Hedged reads across live replicas for tail-latency tolerance.
+pub struct ClusterClient {
+    sm_addrs: Vec<String>,
+    sm_client: Mutex<Option<Arc<StreamClient>>>,
+    en_pool: Mutex<HashMap<String, Arc<StreamClient>>>,
+    routes: Mutex<HashMap<StreamId, StreamRoute>>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    hedge_delay: Duration,
+}
+
+impl ClusterClient {
+    /// Create a new cluster client configured with one or more Stream Manager addresses.
+    pub fn new(sm_addrs: Vec<String>) -> Self {
+        Self {
+            sm_addrs,
+            sm_client: Mutex::new(None),
+            en_pool: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
+            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
+            request_timeout: Duration::from_millis(DEFAULT_SM_REQUEST_TIMEOUT_MS),
+            hedge_delay: DEFAULT_HEDGE_DELAY,
+        }
+    }
+
+    /// Configure the hedged-read delay (`Duration::ZERO` disables hedging).
+    pub fn with_hedge_delay(mut self, delay: Duration) -> Self {
+        self.hedge_delay = delay;
+        self
+    }
+
+    /// Connect to a single Stream Manager address.
+    pub async fn connect(sm_addr: &str) -> Result<Self, StorageError> {
+        let client = Self::new(vec![sm_addr.to_string()]);
+        let _ = client.get_sm_client().await?;
+        Ok(client)
+    }
+
+    async fn get_sm_client(&self) -> Result<Arc<StreamClient>, StorageError> {
+        if let Some(existing) = self.sm_client.lock().await.clone() {
+            return Ok(existing);
+        }
+        let mut last_err = None;
+        for addr in &self.sm_addrs {
+            match StreamClient::connect_with_timeouts(
+                addr,
+                self.connect_timeout,
+                self.request_timeout,
+            )
+            .await
+            {
+                Ok(c) => {
+                    let arc = Arc::new(c);
+                    *self.sm_client.lock().await = Some(Arc::clone(&arc));
+                    return Ok(arc);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            NetworkSnafu {
+                message: "no StreamManager addresses configured",
+            }
+            .build()
+        }))
+    }
+
+    async fn invalidate_sm_client(&self) {
+        *self.sm_client.lock().await = None;
+    }
+
+    /// Get or create a pooled `StreamClient` for the given ExtentNode address.
+    pub async fn get_extent_node_client(
+        &self,
+        addr: &str,
+    ) -> Result<Arc<StreamClient>, StorageError> {
+        if let Some(existing) = self.en_pool.lock().await.get(addr).cloned() {
+            return Ok(existing);
+        }
+        let client = Arc::new(
+            StreamClient::connect_with_timeouts(addr, self.connect_timeout, self.request_timeout)
+                .await?,
+        );
+        self.en_pool
+            .lock()
+            .await
+            .insert(addr.to_string(), Arc::clone(&client));
+        Ok(client)
+    }
+
+    async fn evict_extent_node_client(&self, addr: &str) {
+        self.en_pool.lock().await.remove(addr);
+    }
+
+    async fn refresh_route(&self, stream_id: StreamId) -> Result<StreamRoute, StorageError> {
+        let sm = self.get_sm_client().await?;
+        let extents = match sm.describe_stream(stream_id, 1).await {
+            Ok(e) => e,
+            Err(StorageError::Network { .. }) => {
+                self.invalidate_sm_client().await;
+                let sm = self.get_sm_client().await?;
+                sm.describe_stream(stream_id, 1).await?
+            }
+            Err(e) => return Err(e),
+        };
+        let target = extents
+            .iter()
+            .find(|e| e.state == ExtentState::Active)
+            .or_else(|| extents.first())
+            .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
+        let primary = target
+            .replicas
+            .iter()
+            .find(|r| r.role == 0)
+            .ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("no primary replica for stream {stream_id}"),
+                }
+                .build()
+            })?;
+        let route = StreamRoute {
+            epoch: target.epoch,
+            primary_addr: primary.node_addr.clone(),
+        };
+        self.routes.lock().await.insert(stream_id, route.clone());
+        Ok(route)
+    }
+
+    /// Create a stream and cache its initial Primary route.
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        let sm = self.get_sm_client().await?;
+        let (stream_id, extent_id, epoch, primary_addr) = sm
+            .create_stream(name, replication_factor, storage_class, policy)
+            .await?;
+        self.routes.lock().await.insert(
+            stream_id,
+            StreamRoute {
+                epoch,
+                primary_addr: primary_addr.clone(),
+            },
+        );
+        Ok((stream_id, extent_id, epoch, primary_addr))
+    }
+
+    /// Open a stream by name (describe or create) and cache its Primary route.
+    pub async fn open(
+        &self,
+        stream_name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        policy: ExtentPolicy,
+    ) -> Result<StreamId, StorageError> {
+        let sm = self.get_sm_client().await?;
+        let stream_id = sm
+            .open(stream_name, replication_factor, storage_class, policy)
+            .await?;
+        let _ = self.refresh_route(stream_id).await?;
+        Ok(stream_id)
+    }
+
+    /// Append a record to `stream_id`, automatically routing to the cached
+    /// Primary ExtentNode and refreshing/retrying on epoch or topology changes.
+    pub async fn append(
+        &self,
+        stream_id: StreamId,
+        payload: Bytes,
+    ) -> Result<AppendResult, StorageError> {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = None;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let route = match self.routes.lock().await.get(&stream_id).cloned() {
+                Some(r) => r,
+                None => self.refresh_route(stream_id).await?,
+            };
+            let en = match self.get_extent_node_client(&route.primary_addr).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let sm = self.get_sm_client().await?;
+                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                        && !new_primary.is_empty()
+                    {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: new_epoch,
+                                primary_addr: new_primary,
+                            },
+                        );
+                    } else {
+                        self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            match en.append(stream_id, route.epoch, payload.clone()).await {
+                Ok(res) => return Ok(res),
+                Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
+                    let _ = self.refresh_route(stream_id).await;
+                    last_err = Some(
+                        EpochStaleSnafu {
+                            stream_id,
+                            epoch: route.epoch,
+                        }
+                        .build(),
+                    );
+                }
+                Err(StorageError::ExtentSealed { .. }) | Err(StorageError::Network { .. }) => {
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let sm = self.get_sm_client().await?;
+                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                        && !new_primary.is_empty()
+                    {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: new_epoch,
+                                primary_addr: new_primary,
+                            },
+                        );
+                    } else {
+                        self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(
+                        NetworkSnafu {
+                            message: format!("append to {} failed, retrying", route.primary_addr),
+                        }
+                        .build(),
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("append failed after {MAX_ATTEMPTS} attempts"),
+            }
+            .build()
+        }))
+    }
+
+    /// Read records starting at logical `offset` by resolving the owning extent
+    /// via `seek` on Stream Manager and reading from pooled alive replicas.
+    ///
+    /// When multiple live replicas exist and `hedge_delay > 0`, implements
+    /// hedged reads (*The Tail at Scale*): fires a backup read to the second
+    /// live replica if the first has not responded within `hedge_delay`, taking
+    /// whichever valid response completes first.
+    pub async fn read(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        count: u16,
+    ) -> Result<Vec<Bytes>, StorageError> {
+        let sm = self.get_sm_client().await?;
+        let extent_info = sm.seek(stream_id, offset).await?;
+        let extent_id = ExtentId(extent_info.extent_id);
+        let live_addrs: Vec<String> = extent_info
+            .replicas
+            .iter()
+            .filter(|r| r.is_alive)
+            .map(|r| r.node_addr.clone())
+            .collect();
+
+        if live_addrs.is_empty() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "no live replica available to read stream {stream_id} extent {}",
+                    extent_info.extent_id
+                ),
+            }
+            .build());
+        }
+
+        // Fast hedged path across the first two live replicas when enabled.
+        if live_addrs.len() >= 2 && !self.hedge_delay.is_zero() {
+            let addr0 = live_addrs[0].clone();
+            let addr1 = live_addrs[1].clone();
+            let f0 = async {
+                let en = self.get_extent_node_client(&addr0).await?;
+                en.read(stream_id, extent_id, offset, count).await
+            };
+            tokio::pin!(f0);
+
+            tokio::select! {
+                res0 = &mut f0 => {
+                    if let Ok(msgs) = res0 {
+                        return Ok(msgs);
+                    }
+                    self.evict_extent_node_client(&addr0).await;
+                }
+                _ = tokio::time::sleep(self.hedge_delay) => {
+                    // First replica exceeded hedge_delay — issue hedged read to second replica.
+                    let f1 = async {
+                        let en = self.get_extent_node_client(&addr1).await?;
+                        en.read(stream_id, extent_id, offset, count).await
+                    };
+                    tokio::pin!(f1);
+                    tokio::select! {
+                        res0 = &mut f0 => {
+                            if let Ok(msgs) = res0 {
+                                return Ok(msgs);
+                            }
+                            self.evict_extent_node_client(&addr0).await;
+                            if let Ok(msgs) = f1.await {
+                                return Ok(msgs);
+                            }
+                            self.evict_extent_node_client(&addr1).await;
+                        }
+                        res1 = &mut f1 => {
+                            if let Ok(msgs) = res1 {
+                                return Ok(msgs);
+                            }
+                            self.evict_extent_node_client(&addr1).await;
+                            if let Ok(msgs) = f0.await {
+                                return Ok(msgs);
+                            }
+                            self.evict_extent_node_client(&addr0).await;
+                        }
+                    }
+                }
+            }
+
+            // Fall through to any remaining replicas (index >= 1 or 2).
+            let mut last_err = None;
+            for addr in &live_addrs[1..] {
+                match self.get_extent_node_client(addr).await {
+                    Ok(en) => match en.read(stream_id, extent_id, offset, count).await {
+                        Ok(msgs) => return Ok(msgs),
+                        Err(e) => {
+                            self.evict_extent_node_client(addr).await;
+                            last_err = Some(e);
+                        }
+                    },
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                InternalSnafu {
+                    message: format!(
+                        "hedged read failed on all replicas for stream {stream_id} extent {}",
+                        extent_info.extent_id
+                    ),
+                }
+                .build()
+            }));
+        }
+
+        // Single-replica or hedging-disabled sequential path.
+        let mut last_err = None;
+        for addr in &live_addrs {
+            match self.get_extent_node_client(addr).await {
+                Ok(en) => match en.read(stream_id, extent_id, offset, count).await {
+                    Ok(msgs) => return Ok(msgs),
+                    Err(e) => {
+                        self.evict_extent_node_client(addr).await;
+                        last_err = Some(e);
+                    }
+                },
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!(
+                    "no live replica available to read stream {stream_id} extent {}",
+                    extent_info.extent_id
+                ),
+            }
+            .build()
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,5 +1246,12 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validate_u16_str_rejects_oversized_strings() {
+        let huge = "a".repeat((u16::MAX as usize) + 1);
+        let err = StreamClient::validate_u16_str("stream_name", &huge).unwrap_err();
+        assert!(matches!(err, StorageError::InvalidFrame { .. }));
     }
 }

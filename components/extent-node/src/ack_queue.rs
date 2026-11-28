@@ -231,7 +231,7 @@ impl AckQueueInner {
         // Collect offsets from secondaries that have reported (not u64::MAX).
         let mut offsets = [0u64; MAX_SECONDARIES];
         let mut count = 0;
-        for (_, &value) in self.acked.iter().enumerate() {
+        for &value in self.acked.iter() {
             if value != u64::MAX {
                 offsets[count] = value;
                 count += 1;

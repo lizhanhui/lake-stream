@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use common::types::{ErrorCode, ExtentId};
+use common::types::{ErrorCode, ExtentId, StorageClass};
 use rpc::frame::{Frame, VariableHeader};
 use tracing::{info, warn};
 
@@ -174,10 +174,17 @@ impl ExtentNodeStore {
                 // Primary seals finalize CRC32 — send checksum to secondaries inline.
                 self.send_forward_checksum(stream_id, sealed_extent_id);
 
-                // Queue sealed extent for S3 flush (Primary only).
+                // Queue sealed extent for S3 flush (Primary only, S3 storage class only).
                 // The Primary uploads to S3 and broadcasts ForwardFlushed to
                 // secondaries on completion, enabling eviction across all replicas.
-                if let Some(ref tx) = self.flush_tx
+                let is_s3 = self
+                    .streams
+                    .pin()
+                    .get(&stream_id)
+                    .map(|s| s.storage_class() == StorageClass::S3)
+                    .unwrap_or(false);
+                if is_s3
+                    && let Some(ref tx) = self.flush_tx
                     && self.primary_replica_at(stream_id, epoch).is_some()
                 {
                     // Deduplicate: mark flush-in-progress before enqueuing.
@@ -254,7 +261,8 @@ impl ExtentNodeStore {
     /// Build a payload containing predecessor extents for a seal response.
     ///
     /// Returns extent info for extents with `extent_id >= extent_id_from AND < sealed_extent_id`.
-    /// Payload format: [num_extents:u32] then for each: [extent_id:u32][start_offset:u64][end_offset:u64]
+    /// Payload format (matches `ReportExtentsResp` and SM's `parse_seal_predecessor_payload`):
+    /// `[num_extents:u32]` then for each: `[extent_id:u32][start_offset:u64][end_offset:u64][state:u8]`
     pub(crate) fn build_seal_predecessor_payload(
         &self,
         stream_id: common::types::StreamId,
@@ -264,16 +272,16 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let stream = guard.get(&stream_id)?;
 
-        let mut predecessors: Vec<(ExtentId, u64, u64)> = Vec::new();
+        let mut predecessors: Vec<(ExtentId, u64, u64, common::types::ExtentState)> = Vec::new();
         // Iterate over all known extents to find predecessors.
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
-            if let Some((start, end)) = stream.with_extent(eid, |ext| {
+            if let Some((start, end, state)) = stream.with_extent(eid, |ext| {
                 let start = ext.start_offset.0;
                 let end = start + ext.message_count();
-                (start, end)
+                (start, end, ext.state())
             }) {
-                predecessors.push((eid, start, end));
+                predecessors.push((eid, start, end, state));
             }
             eid = ExtentId(eid.0 + 1);
         }
@@ -282,12 +290,13 @@ impl ExtentNodeStore {
             return None;
         }
 
-        let mut buf = BytesMut::with_capacity(4 + predecessors.len() * (4 + 8 + 8));
+        let mut buf = BytesMut::with_capacity(4 + predecessors.len() * (4 + 8 + 8 + 1));
         buf.put_u32(predecessors.len() as u32);
-        for (eid, start, end) in &predecessors {
+        for (eid, start, end, state) in &predecessors {
             buf.put_u32(eid.0);
             buf.put_u64(*start);
             buf.put_u64(*end);
+            buf.put_u8(state.as_u8());
         }
         Some(buf.freeze())
     }
@@ -297,7 +306,7 @@ impl ExtentNodeStore {
     ///
     /// Returns FlushExtentResp on success (accepted), FlushExtentRespError on skip/error.
     pub(crate) fn handle_flush_extent(&self, frame: Frame) -> Frame {
-        let (request_id, stream_id, extent_id, _epoch, start_offset, end_offset) =
+        let (request_id, stream_id, extent_id, epoch, start_offset, end_offset) =
             match &frame.variable_header {
                 VariableHeader::FlushExtent {
                     request_id,
@@ -342,7 +351,8 @@ impl ExtentNodeStore {
             }
         };
 
-        // Guard: extent must exist, be sealed, and not already flushed.
+        // Guard: extent must exist, belong to an S3 stream at matching epoch,
+        // be sealed, and not already flushed.
         // Phase 2 (SealExtentNodeCommit) should have already sealed and
         // committed the offset. Warn if the extent is Active (unexpected)
         // or if local offset differs from SM's authoritative offset.
@@ -351,7 +361,17 @@ impl ExtentNodeStore {
             .pin()
             .get(&stream_id)
             .and_then(|s| {
+                if s.storage_class() == StorageClass::Memory {
+                    return Some(false);
+                }
                 s.with_extent(extent_id, |ext| {
+                    if ext.epoch != epoch {
+                        warn!(
+                            "FlushExtent: epoch mismatch for stream={} extent={}: frame={}, extent={}",
+                            stream_id, extent_id, epoch, ext.epoch,
+                        );
+                        return false;
+                    }
                     if ext.is_flushed() {
                         return false;
                     }
@@ -460,7 +480,7 @@ impl ExtentNodeStore {
     /// Handle SealExtentNode phase 2: commit local seal point to SM's
     /// authoritative committed offset. Returns SealExtentNodeCommitResp.
     pub(crate) fn handle_seal_commit(&self, frame: Frame) -> Frame {
-        let (request_id, stream_id, extent_id, _epoch, _start_offset, end_offset) =
+        let (request_id, stream_id, extent_id, epoch, _start_offset, end_offset) =
             match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit {
                     request_id,
@@ -503,6 +523,13 @@ impl ExtentNodeStore {
         };
 
         stream.with_extent(extent_id, |ext| {
+            if ext.epoch != epoch {
+                warn!(
+                    "SealCommit: epoch mismatch for stream={} extent={}: frame={}, extent={}",
+                    stream_id, extent_id, epoch, ext.epoch,
+                );
+                return;
+            }
             if !ext.is_sealed() {
                 // Not yet sealed — seal with SM's authoritative offset.
                 ext.seal(Some(end_offset));

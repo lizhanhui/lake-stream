@@ -26,7 +26,9 @@
 | Version | 1B | Protocol version (currently 2) |
 | Opcode | 1B | Operation type (see below) |
 | Flags | 1B | Per-opcode flags. `0x01` = `FLAG_RESPONSE` (success response), `0x80` = `FLAG_RESPONSE_ERROR` (error response). Lower bits (`0x02`, `0x04`) available for per-opcode request-side semantics. |
-| Remaining Length | 4B | Total bytes of variable header + payload section that follow the fixed header |
+| Remaining Length | 4B | Total bytes of variable header + payload section that follow the fixed header (maximum 64 MiB / `MAX_FRAME_BODY_LEN`) |
+
+**Byte Order**: All multi-byte integer fields across the fixed header, variable headers, and structured payloads are encoded in **big-endian (network) byte order**.
 
 **Variable Header**: Determined entirely by the Opcode (and sometimes Flags). Each opcode section below specifies the exact fields and their order. Fields carry protocol-level metadata specific to the operation (stream IDs, offsets, extent IDs, counts, request IDs, etc.). Only the fields meaningful for that opcode appear on the wire. Request ID is a variable header field present in request-response opcodes, absent in fire-and-forget opcodes (e.g., WATERMARK, SM_MEMBERSHIP_CHANGE).
 
@@ -162,7 +164,7 @@ Dedicated opcode for Primary→Secondary broadcast replication. Uses flags to di
 
 ```
 Fixed Header (8B)    -- flags=0x00
-Variable Header (32B):
+Variable Header (28B):
   [stream_id    : u32]    -- target stream
   [extent_id    : u32]    -- target extent
   [epoch        : u32]    -- stream epoch
@@ -195,7 +197,7 @@ No Payload.
 
 ```
 Fixed Header (8B)    -- flags=0x02
-Variable Header (28B):
+Variable Header (24B):
   [stream_id        : u32]    -- target stream
   [extent_id        : u32]    -- sealed extent
   [epoch            : u32]    -- stream epoch
@@ -208,7 +210,7 @@ No Payload.
 
 ```
 Fixed Header (8B)    -- flags=0x03
-Variable Header (16B):
+Variable Header (12B):
   [stream_id    : u32]    -- target stream
   [extent_id    : u32]    -- flushed extent
   [epoch        : u32]    -- stream epoch
@@ -407,6 +409,8 @@ Fixed Header (8B)
 Variable Header:
   [request_id  : u32]
   [stream_id   : u32]
+  [extent_id   : u32]
+  [offset      : u64]
   [error_code  : u16]
 Payload:
   [payload_len : u32]
@@ -583,7 +587,7 @@ Extent-qualified cumulative ACK from Secondary to Primary. The Primary computes 
 
 ```
 Fixed Header (8B)
-Variable Header (24B):
+Variable Header (20B):
   [stream_id    : u32]    -- stream the watermark applies to
   [extent_id    : u32]    -- extent the watermark applies to
   [epoch        : u32]    -- stream epoch for data integrity
@@ -605,6 +609,7 @@ Variable Header (28B):
   [sealed_extent_id    : u32]    -- extent that was sealed
   [end_offset          : u64]    -- committed end_offset of sealed extent
   [new_extent_id       : u32]    -- newly created extent (same epoch, same replica set)
+  [new_extent_capacity : u32]    -- capacity of newly created extent
 No Payload.
 ```
 
@@ -612,7 +617,7 @@ No Payload.
 
 ```
 Fixed Header (8B)    -- flags=0x01
-Variable Header (24B):
+Variable Header (20B):
   [stream_id        : u32]    -- stream being reported
   [epoch            : u32]    -- current epoch
   [extent_id        : u32]    -- active extent
@@ -620,7 +625,7 @@ Variable Header (24B):
 No Payload.
 ```
 
-**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded a sealed extent to S3. Normally the Primary; in disaster recovery, a secondary delegated by SM. SM transitions extent state from Sealed to Flushed. Carries `start_offset` / `end_offset` so SM can materialize a `Flushed` row even when the preceding `UpdateExtentSealed` has not yet arrived — the two notifications are independent fire-and-forget frames whose relative ordering is not guaranteed (channel backpressure `try_send` drops, SM reconnect between frames, SM failover splitting the pair across instances).
+**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded a sealed extent to S3. Normally the Primary; in disaster recovery, a secondary delegated by SM. SM transitions extent state from Sealed to Flushed. Carries `start_offset` / `end_offset` and optional `s3_key` payload so SM can materialize a `Flushed` row and record `s3_key` + `flushed_at` even when the preceding `UpdateExtentSealed` has not yet arrived.
 
 ```
 Fixed Header (8B)    -- flags=0x02
@@ -630,7 +635,9 @@ Variable Header (28B):
   [extent_id    : u32]    -- flushed extent
   [start_offset : u64]    -- extent start offset
   [end_offset   : u64]    -- committed end offset (canonical: actual_end_offset)
-No Payload.
+Payload (optional):
+  [payload_len  : u32]    -- length of UTF-8 s3_key (0 if omitted)
+  [s3_key       : bytes]  -- canonical S3 object key
 ```
 
 ##### 0x19 REPORT_EXTENTS (Stream Manager <-> Extent Node)
@@ -675,27 +682,54 @@ Fixed Header (8B)
 Variable Header:
   [request_id  : u32]
   [stream_id   : u32]
+  [epoch       : u32]
   [error_code  : u16]
 Payload:
   [payload_len : u32]
   [payload     : bytes]  -- human-readable error message
 ```
 
-##### 0x1B FLUSH_EXTENT (Stream Manager -> Extent Node)
+##### 0x1B FLUSH_EXTENT (Stream Manager <-> Extent Node)
 
-SM commands an EN to upload a sealed extent to S3 (disaster recovery). Fire-and-forget: no response. The EN queues the upload on its background S3 flusher and sends `UpdateExtentFlushed` (0x18, flag=0x02) back to SM on success. EN deduplicates concurrent FlushExtent requests via a per-stream in-progress tracking set (`Stream::flush_in_progress`), checked via `start_flush`/`finish_flush`. SM may send this to ALL replicas concurrently — S3 PUT is idempotent.
+SM commands an EN to upload a sealed extent to S3 (disaster recovery). Request-response (`FlushExtent` flag=0x00, `FlushExtentResp` flag=0x01, `FlushExtentRespError` flag=0x80). The EN queues the upload on its background S3 flusher and sends `UpdateExtentFlushed` (0x18, flag=0x02) back to SM on success. EN deduplicates concurrent FlushExtent requests via a per-stream in-progress tracking set (`Stream::flush_in_progress`), checked via `start_flush`/`finish_flush`. SM may send this to ALL replicas concurrently — S3 PUT is idempotent.
 
 **Request (flag=0x00): SM -> EN**
 
 ```
 Fixed Header (8B)
-Variable Header (28B):
+Variable Header (32B):
+  [request_id    : u32]    -- correlates request/response
   [stream_id     : u32]    -- stream whose extent should be flushed
   [extent_id     : u32]    -- sealed extent to upload
   [epoch         : u32]    -- stream epoch
   [start_offset  : u64]    -- extent start offset (for S3 key)
   [end_offset    : u64]    -- extent end offset (for S3 key)
 No Payload.
+```
+
+**Response (flag=0x01): EN -> SM**
+
+```
+Fixed Header (8B)
+Variable Header (12B):
+  [request_id    : u32]
+  [stream_id     : u32]
+  [extent_id     : u32]
+No Payload.
+```
+
+**Error (flag=0x80): EN -> SM**
+
+```
+Fixed Header (8B)
+Variable Header (14B):
+  [request_id    : u32]
+  [stream_id     : u32]
+  [extent_id     : u32]
+  [error_code    : u16]
+Payload:
+  [payload_len   : u32]
+  [payload       : bytes]  -- human-readable error message
 ```
 
 **Cluster management (0x20-0x2F) -- Stream Manager -> Extent Node/Client**

@@ -64,10 +64,7 @@ fn invalid_magic_returns_error() {
     buf.put_u32(0); // request_id
 
     let result = Frame::decode(&mut buf);
-    assert!(matches!(
-        result,
-        Err(StorageError::InvalidFrame { message: _, .. })
-    ));
+    assert!(matches!(result, Err(StorageError::InvalidFrame { .. })));
 }
 
 #[test]
@@ -749,4 +746,131 @@ fn register_extent_round_trip() {
         _ => panic!("expected RegisterExtent"),
     }
     assert!(buf.is_empty());
+}
+
+#[test]
+fn decode_rejects_oversized_remaining_length_without_allocating() {
+    use bytes::BufMut;
+    use common::errors::StorageError;
+    use common::types::{MAGIC, PROTOCOL_VERSION};
+
+    let mut buf = BytesMut::new();
+    buf.put_u8(MAGIC);
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u8(Opcode::Append as u8);
+    buf.put_u8(0);
+    // Declare remaining_length > MAX_FRAME_BODY_LEN.
+    buf.put_u32((crate::frame::MAX_FRAME_BODY_LEN as u32) + 1);
+
+    let err = Frame::decode(&mut buf).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidFrame { .. }));
+}
+
+#[test]
+fn decode_rejects_truncated_body_without_panicking() {
+    use bytes::BufMut;
+    use common::errors::StorageError;
+    use common::types::{MAGIC, PROTOCOL_VERSION};
+
+    let mut buf = BytesMut::new();
+    buf.put_u8(MAGIC);
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u8(Opcode::Append as u8);
+    buf.put_u8(0);
+    // Append requires at least 12 bytes of variable header + 4 bytes payload len,
+    // provide only 4 bytes.
+    buf.put_u32(4);
+    buf.put_u32(123);
+
+    let err = Frame::decode(&mut buf).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidFrame { .. }));
+}
+
+#[test]
+fn decode_rejects_invalid_response_and_error_flag_combo() {
+    use bytes::BufMut;
+    use common::errors::StorageError;
+    use common::types::{FLAG_RESPONSE, FLAG_RESPONSE_ERROR, MAGIC, PROTOCOL_VERSION};
+
+    let mut buf = BytesMut::new();
+    buf.put_u8(MAGIC);
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u8(Opcode::Heartbeat as u8);
+    buf.put_u8(FLAG_RESPONSE | FLAG_RESPONSE_ERROR);
+    buf.put_u32(4);
+    buf.put_u32(7);
+
+    let err = Frame::decode(&mut buf).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidFrame { .. }));
+}
+
+#[test]
+fn heartbeat_ack_uses_response_flag_and_no_payload() {
+    use common::types::FLAG_RESPONSE;
+
+    let frame = Frame::new(VariableHeader::HeartbeatAck { request_id: 55 }, None);
+    assert_eq!(frame.flags(), FLAG_RESPONSE);
+
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    // 8-byte fixed header + 4-byte request_id only (no payload length prefix).
+    assert_eq!(buf.len(), 12);
+
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.flags(), FLAG_RESPONSE);
+    assert!(matches!(
+        decoded.variable_header,
+        VariableHeader::HeartbeatAck { request_id: 55 }
+    ));
+    assert!(decoded.payload.is_none());
+}
+
+#[test]
+fn flags_ignore_caller_injected_invalid_bits() {
+    use common::types::{FLAG_RESPONSE, FLAG_RESPONSE_ERROR};
+
+    let mut frame = Frame::new(VariableHeader::ConnectAck { request_id: 1 }, None);
+    // Caller attempts to inject FLAG_RESPONSE_ERROR onto a success variant.
+    frame.header.flags = FLAG_RESPONSE_ERROR;
+    assert_eq!(frame.flags(), FLAG_RESPONSE);
+    assert!(!frame.is_error_response());
+}
+
+#[test]
+fn try_encode_rejects_u16_overflow_stream_name() {
+    use common::errors::StorageError;
+
+    let huge_name = Bytes::from(vec![b'a'; (u16::MAX as usize) + 1]);
+    let frame = Frame::new(
+        VariableHeader::CreateStream {
+            request_id: 1,
+            stream_name: huge_name,
+            replication_factor: 1,
+            storage_class: StorageClass::S3,
+            policy: ExtentPolicy::default(),
+        },
+        None,
+    );
+    let mut buf = BytesMut::new();
+    let err = frame.try_encode(&mut buf).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidFrame { .. }));
+}
+
+#[test]
+fn update_extent_flushed_with_s3_key_round_trip() {
+    let key = Bytes::from_static(b"prod/data/91/1234_9999.dat");
+    let frame = Frame::new(
+        VariableHeader::UpdateExtentFlushed {
+            stream_id: StreamId(91),
+            epoch: Epoch(5),
+            extent_id: ExtentId(17),
+            start_offset: Offset(1_234),
+            end_offset: Offset(9_999),
+        },
+        Some(key.clone()),
+    );
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.payload, Some(key));
 }

@@ -4,6 +4,7 @@ pub mod extent;
 pub mod s3;
 pub mod s3_codec;
 pub mod s3_flusher;
+pub mod s3_reader;
 pub mod store;
 pub mod stream;
 pub mod stream_manager_client;
@@ -79,18 +80,29 @@ impl ExtentNode {
         // Create store first (OnceLock for downstream breaks circular dep).
         let mut store_inner = ExtentNodeStore::new();
         store_inner.set_replication_timeout(Duration::from_millis(config.replication_timeout_ms));
+        store_inner.set_max_memory_bytes(config.max_memory_bytes);
+        store_inner
+            .set_idle_shrink_threshold(Duration::from_secs(config.idle_shrink_threshold_secs));
+        store_inner.set_flush_interval(Duration::from_secs(config.flush_interval_secs));
 
         // Wire up the extent update channel for autonomous extent creation
         // and periodic progress reporting. The receiver is passed to
         // StreamManagerClient which sends UPDATE_EXTENT frames on a
         // dedicated connection, separate from heartbeats.
-        let (update_tx, update_rx) = mpsc::channel::<ExtentUpdate>(64);
+        let (update_tx, update_rx) = mpsc::channel::<ExtentUpdate>(1024);
         store_inner.set_update_tx(update_tx);
 
-        // Wire up the S3 flush channel. The flusher task is spawned below
-        // after the S3 client is initialized.
-        let (flush_tx, flush_rx) = mpsc::channel::<FlushRequest>(64);
-        store_inner.set_flush_tx(flush_tx);
+        // Initialize S3 client eagerly (async: reads ~/.aws/config and ~/.aws/credentials).
+        // Returns None if s3_bucket is empty (S3 flush disabled).
+        // Only wire flush_tx when S3 is actually configured so flush_rx is never
+        // dropped while flush_tx remains Some(closed_sender).
+        let s3_setup = if let Some(s3_client) = S3Client::new(&config).await {
+            let (flush_tx, flush_rx) = mpsc::channel::<FlushRequest>(1024);
+            store_inner.set_flush_tx(flush_tx);
+            Some((Arc::new(s3_client), flush_rx))
+        } else {
+            None
+        };
 
         let store = Arc::new(store_inner);
 
@@ -99,10 +111,7 @@ impl ExtentNode {
         // Wire pool into store.
         store.set_downstream(Arc::clone(&downstream));
 
-        // Initialize S3 client eagerly (async: reads ~/.aws/config and ~/.aws/credentials).
-        // Returns None if s3_bucket is empty (S3 flush disabled).
-        if let Some(s3_client) = S3Client::new(&config).await {
-            let s3_client = Arc::new(s3_client);
+        if let Some((s3_client, flush_rx)) = s3_setup {
             store.set_s3_client(Arc::clone(&s3_client));
 
             // Spawn the background S3 flusher task.
@@ -162,6 +171,9 @@ impl ExtentNode {
                         // Replication timeout must progress even when a lost init/gap
                         // produces neither Watermarks nor a socket disconnect.
                         tick_store.expire_pending_acks();
+                        // Re-enqueue any sealed S3 extents whose initial flush try_send
+                        // was dropped due to transient channel backpressure (Finding 13).
+                        tick_store.reconcile_unflushed_extents();
                         // Snapshot (StreamId, Epoch) pairs — lightweight read-only scan.
                         let streams = tick_store.stream_epochs();
                         for (stream_id, epoch) in streams {

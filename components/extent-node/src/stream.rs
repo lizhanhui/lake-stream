@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -24,17 +24,61 @@ use crate::store::AppendJob;
 /// Controls the capacity scaling heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealReason {
-    /// Extent arena is full — stream needs more space. Scale up: double capacity.
+    /// Extent arena is full — stream needs more space. Scale up: multiply capacity.
     ExtentFull,
     /// System tick detected an under-utilized extent (idle > threshold, < 50% full).
     /// Scale down: halve capacity (or jump to min if completely empty).
     IdleShrink,
+    /// Time-based flush trigger for a non-empty S3 active extent (bounds RPO).
+    /// Keeps capacity unchanged.
+    TimeBasedFlush,
+}
+
+/// Deterministic per-stream jitter (0..25% of `base`) to prevent synchronized
+/// seal storms when thousands of streams age out together (`docs/issues.md` Issue 4).
+pub fn jittered_threshold(stream_id: StreamId, base: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    // Knuth multiplicative hash mapped to [0, 250) parts-per-thousand (0..25%).
+    let permille = (stream_id.0.wrapping_mul(2_654_435_761) >> 24) as u64 % 250;
+    let extra_ms = (base.as_millis() as u64).saturating_mul(permille) / 1000;
+    base + Duration::from_millis(extra_ms)
+}
+
+/// Drop evicted/reclaimed extents outside locks and off the hot append thread.
+/// Large arenas (>= 1 MiB) are handed to `tokio::task::spawn_blocking` when a
+/// Tokio runtime is active so `munmap`/TLB shootdowns do not spike append tail
+/// latency (`docs/memory-direct-reclaim-latency.pdf`).
+fn drop_extents_off_hot_path(extents: Vec<Extent>) {
+    if extents.is_empty() {
+        return;
+    }
+    let has_large = extents.iter().any(|e| e.capacity() >= 1024 * 1024);
+    if has_large && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(extents));
+    } else {
+        drop(extents);
+    }
+}
+
+/// Lightweight metadata retained after a flushed S3 extent is evicted from
+/// memory, allowing cold reads to locate and range-read the object from S3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictedExtentMeta {
+    pub extent_id: ExtentId,
+    pub start_offset: u64,
+    pub end_offset: u64,
 }
 
 /// Mutable state protected by `RwLock`. Grouped here so that a single
 /// lock acquisition covers all fields that need coordinated mutation.
 struct StreamInner {
     extents: Vec<Extent>,
+
+    /// Metadata of flushed S3 extents that have been evicted from memory,
+    /// enabling cold reads directly from S3 via range requests + LRU cache.
+    evicted_extents: HashMap<ExtentId, EvictedExtentMeta>,
 
     /// Next extent ID for autonomous creation within the current epoch.
     /// Initialized to `first_extent_id + 1` when SM sends RegisterExtent.
@@ -124,7 +168,7 @@ impl StreamInner {
         &mut self,
         stream_id: StreamId,
         epoch: Epoch,
-    ) -> Option<(ExtentId, Offset)> {
+    ) -> Option<(ExtentId, Offset, Vec<Extent>)> {
         // S3 backpressure: refuse to allocate if eviction is blocked.
         if self.max_extents > 0
             && self.extents.len() >= self.max_extents
@@ -162,23 +206,15 @@ impl StreamInner {
         }
 
         self.active_extent_created_at = Some(Instant::now());
-        self.evict_oldest_extents(stream_id);
-        Some((new_id, end_offset))
+        let to_drop = self.evict_oldest_extents(stream_id);
+        Some((new_id, end_offset, to_drop))
     }
 
     /// Recycle oldest extents into the pool when count exceeds `max_extents`.
-    ///
-    /// Evicts from the front of the extent list (oldest first). The last extent
-    /// (active/current) is never evicted. Recycled extents are pushed to the
-    /// pool for O(1) reuse by `try_create_next_extent`. If an extent has outstanding
-    /// reader references (Arc refcount > 1), it is dropped instead of recycled.
-    ///
-    /// **S3 streams**: Only flushed extents are eligible for eviction. Sealed-but-
-    /// not-flushed extents are skipped — they must remain in memory until the S3
-    /// upload completes and `mark_flushed()` is called.
-    ///
-    /// **Memory streams**: All sealed extents are eligible (no S3 upload).
-    fn evict_oldest_extents(&mut self, stream_id: StreamId) {
+    /// Returns any non-recycled evicted extents so the caller can drop them
+    /// AFTER releasing the write lock and off the hot append thread.
+    fn evict_oldest_extents(&mut self, stream_id: StreamId) -> Vec<Extent> {
+        let mut to_drop = Vec::new();
         if self.max_extents == 0 {
             if self.extents.len() > 4 {
                 tracing::warn!(
@@ -188,7 +224,7 @@ impl StreamInner {
                     self.extents.len(),
                 );
             }
-            return;
+            return to_drop;
         }
         let is_s3 = self.storage_class == StorageClass::S3;
         while self.extents.len() > self.max_extents && self.extents.len() > 1 {
@@ -199,16 +235,32 @@ impl StreamInner {
                 break;
             }
             let evicted = self.extents.remove(0);
+            if is_s3 && evicted.is_flushed() {
+                let start_offset = evicted.start_offset.0;
+                let end_offset = start_offset + evicted.message_count();
+                self.evicted_extents.insert(
+                    evicted.id,
+                    EvictedExtentMeta {
+                        extent_id: evicted.id,
+                        start_offset,
+                        end_offset,
+                    },
+                );
+            }
             // Only pool extents that already match the target capacity.
-            // Mismatched extents (from growth transitions) are dropped to avoid
-            // blocking resize on the hot append path.
+            // Mismatched extents (from growth transitions) are dropped off the
+            // hot path to avoid blocking resize or TLB shootdowns while holding
+            // the write lock.
             if evicted.can_recycle()
                 && self.extent_pool.len() < 2
                 && evicted.capacity() == self.next_extent_capacity
             {
                 self.extent_pool.push_back(evicted);
+            } else {
+                to_drop.push(evicted);
             }
         }
+        to_drop
     }
 }
 
@@ -287,6 +339,7 @@ impl Stream {
             flush_in_progress: papaya::HashMap::new(),
             inner: RwLock::new(StreamInner {
                 extents: Vec::new(),
+                evicted_extents: HashMap::new(),
                 next_extent_id: ExtentId(0),
                 min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
@@ -439,8 +492,9 @@ impl Stream {
             .build()
         })?;
 
-        // Check offset is within this extent's range.
-        if offset.0 < extent.start_offset.0 || offset.0 >= extent.next_offset().0 {
+        // Check offset is within this extent's readable range (bounded by seal limit).
+        let end_offset = extent.next_offset().0;
+        if offset.0 < extent.start_offset.0 || offset.0 >= end_offset {
             return Ok(Vec::new());
         }
 
@@ -451,7 +505,9 @@ impl Stream {
             }
             .build()
         })?;
-        extent.read(byte_pos, count)
+        // Never return records beyond the committed seal limit (WAS §4.3.2).
+        let max_readable = (end_offset - offset.0).min(count as u64) as u32;
+        extent.read(byte_pos, max_readable)
     }
 
     /// Whether this stream can accept appends (its last extent is active/unsealed).
@@ -625,6 +681,44 @@ impl Stream {
         extent.bytes_written() < (extent.capacity() as u64) / 2
     }
 
+    /// Whether this stream's active extent should be sealed for a time-based S3 flush.
+    ///
+    /// Returns `true` when the stream uses `StorageClass::S3`, has a non-empty
+    /// active extent, and the extent's age has reached `threshold` (bounds RPO
+    /// per `docs/design.md`).
+    pub fn should_time_based_flush(&self, threshold: Duration) -> bool {
+        if threshold.is_zero() {
+            return false;
+        }
+        let inner = self.inner.read();
+        if inner.storage_class != StorageClass::S3 {
+            return false;
+        }
+        let extent = match inner.extents.last() {
+            Some(e) if e.state() == ExtentState::Active => e,
+            _ => return false,
+        };
+        if extent.bytes_written() == 0 {
+            return false;
+        }
+        inner
+            .active_extent_created_at
+            .is_some_and(|t| t.elapsed() >= threshold)
+    }
+
+    /// Total arena bytes currently allocated by this stream (active/cached extents + pool).
+    pub fn allocated_arena_bytes(&self) -> u64 {
+        let inner = self.inner.read();
+        let active_bytes: u64 = inner.extents.iter().map(|e| e.capacity() as u64).sum();
+        let pool_bytes: u64 = inner.extent_pool.iter().map(|e| e.capacity() as u64).sum();
+        active_bytes + pool_bytes
+    }
+
+    /// The planned arena capacity for the next autonomously created extent.
+    pub fn next_extent_capacity(&self) -> u32 {
+        self.inner.read().next_extent_capacity
+    }
+
     /// Return the maximum number of extents to retain (0 = no limit).
     pub fn max_extents(&self) -> usize {
         self.inner.read().max_extents
@@ -638,6 +732,34 @@ impl Stream {
             inner.max_extent_capacity,
             inner.growth_factor,
         )
+    }
+
+    /// Return metadata for a flushed S3 extent that has been evicted from memory.
+    pub fn evicted_extent_meta(&self, extent_id: ExtentId) -> Option<EvictedExtentMeta> {
+        self.inner.read().evicted_extents.get(&extent_id).copied()
+    }
+
+    /// Record metadata for an evicted S3 extent (used by recovery/tests).
+    pub fn record_evicted_extent(&self, meta: EvictedExtentMeta) {
+        self.inner
+            .write()
+            .evicted_extents
+            .insert(meta.extent_id, meta);
+    }
+
+    /// Return all sealed extents on this stream that have not yet been flushed
+    /// to S3: `(extent_id, start_offset, end_offset)`.
+    pub fn unflushed_sealed_extents(&self) -> Vec<(ExtentId, u64, u64)> {
+        let inner = self.inner.read();
+        if inner.storage_class != StorageClass::S3 {
+            return Vec::new();
+        }
+        inner
+            .extents
+            .iter()
+            .filter(|e| e.is_sealed() && !e.is_flushed())
+            .map(|e| (e.id, e.start_offset.0, e.start_offset.0 + e.message_count()))
+            .collect()
     }
 
     /// Return the storage class for this stream.
@@ -706,28 +828,32 @@ impl Stream {
         extent_capacity: u32,
     ) {
         self.epoch.store(epoch.0, Ordering::Release);
-        let mut inner = self.inner.write();
-        inner.next_extent_capacity = extent_capacity;
-        inner.next_extent_id = ExtentId(id.0 + 1);
-        inner.active_extent_created_at = Some(Instant::now());
-        inner.extents.push(Extent::with_capacity(
-            id,
-            start_offset,
-            extent_capacity,
-            epoch,
-        ));
-        inner.evict_oldest_extents(self.id);
-
-        // Pre-allocate one spare extent for the pool so the first
-        // seal-and-create can recycle instead of allocating fresh.
-        if inner.max_extents > 0 && inner.extent_pool.is_empty() {
-            inner.extent_pool.push_back(Extent::with_capacity(
-                ExtentId(0), // placeholder — reset() overwrites on use
-                Offset(0),
+        let to_drop = {
+            let mut inner = self.inner.write();
+            inner.next_extent_capacity = extent_capacity;
+            inner.next_extent_id = ExtentId(id.0 + 1);
+            inner.active_extent_created_at = Some(Instant::now());
+            inner.extents.push(Extent::with_capacity(
+                id,
+                start_offset,
                 extent_capacity,
-                Epoch(0),
+                epoch,
             ));
-        }
+            let dropped = inner.evict_oldest_extents(self.id);
+
+            // Pre-allocate one spare extent for the pool so the first
+            // seal-and-create can recycle instead of allocating fresh.
+            if inner.max_extents > 0 && inner.extent_pool.is_empty() {
+                inner.extent_pool.push_back(Extent::with_capacity(
+                    ExtentId(0), // placeholder — reset() overwrites on use
+                    Offset(0),
+                    extent_capacity,
+                    Epoch(0),
+                ));
+            }
+            dropped
+        };
+        drop_extents_off_hot_path(to_drop);
     }
 
     /// Register an extent only if it does not already exist.
@@ -746,36 +872,40 @@ impl Stream {
         epoch: Epoch,
         extent_capacity: u32,
     ) -> Option<Offset> {
-        let mut inner = self.inner.write();
-        if inner.extents.iter().any(|e| e.id == id) {
-            let existing = inner
-                .extents
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.start_offset);
-            return existing;
-        }
+        let to_drop = {
+            let mut inner = self.inner.write();
+            if inner.extents.iter().any(|e| e.id == id) {
+                let existing = inner
+                    .extents
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.start_offset);
+                return existing;
+            }
 
-        self.epoch.store(epoch.0, Ordering::Release);
-        inner.next_extent_capacity = extent_capacity;
-        inner.next_extent_id = ExtentId(id.0 + 1);
-        inner.active_extent_created_at = Some(Instant::now());
-        inner.extents.push(Extent::with_capacity(
-            id,
-            start_offset,
-            extent_capacity,
-            epoch,
-        ));
-        inner.evict_oldest_extents(self.id);
-
-        if inner.max_extents > 0 && inner.extent_pool.is_empty() {
-            inner.extent_pool.push_back(Extent::with_capacity(
-                ExtentId(0), // placeholder — reset() overwrites on use
-                Offset(0),
+            self.epoch.store(epoch.0, Ordering::Release);
+            inner.next_extent_capacity = extent_capacity;
+            inner.next_extent_id = ExtentId(id.0 + 1);
+            inner.active_extent_created_at = Some(Instant::now());
+            inner.extents.push(Extent::with_capacity(
+                id,
+                start_offset,
                 extent_capacity,
-                Epoch(0),
+                epoch,
             ));
-        }
+            let dropped = inner.evict_oldest_extents(self.id);
+
+            if inner.max_extents > 0 && inner.extent_pool.is_empty() {
+                inner.extent_pool.push_back(Extent::with_capacity(
+                    ExtentId(0), // placeholder — reset() overwrites on use
+                    Offset(0),
+                    extent_capacity,
+                    Epoch(0),
+                ));
+            }
+            dropped
+        };
+        drop_extents_off_hot_path(to_drop);
         None
     }
 
@@ -821,54 +951,74 @@ impl Stream {
     /// backpressure blocks creation (S3 flush backlog).
     pub fn create_next_extent(&self) -> Option<(ExtentId, Offset)> {
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-        let mut inner = self.inner.write();
-        inner.try_create_next_extent(self.id, epoch)
+        let (new_id, start_offset, to_drop) = {
+            let mut inner = self.inner.write();
+            inner.try_create_next_extent(self.id, epoch)?
+        };
+        drop_extents_off_hot_path(to_drop);
+        Some((new_id, start_offset))
     }
 
     /// Seal the active extent and create a new one with adaptive capacity.
     ///
-    /// Acquires the write lock internally. Returns the seal notification
-    /// if a seal+create occurred, or None if already sealed / no active extent.
+    /// Acquires the write lock internally, then drops any evicted or cleared
+    /// pool extents outside the lock and off the hot append thread.
     pub fn seal_and_create_next(&self, reason: SealReason) -> Option<SealNotification> {
-        let mut inner = self.inner.write();
-        let active_id = inner.extents.last().map(|e| e.id)?;
-        let active_bytes_written = inner.extents.last().map(|e| e.bytes_written()).unwrap_or(0);
-        let (_, end_offset) = inner.seal_extent(active_id, None)?;
+        let (notification, to_drop) = {
+            let mut inner = self.inner.write();
+            let active_id = inner.extents.last().map(|e| e.id)?;
+            let active_bytes_written = inner.extents.last().map(|e| e.bytes_written()).unwrap_or(0);
+            let (_, end_offset) = inner.seal_extent(active_id, None)?;
+            let mut to_drop: Vec<Extent> = Vec::new();
 
-        // Compute next extent capacity based on seal reason.
-        match reason {
-            SealReason::ExtentFull => {
-                // Scale up: multiply capacity by growth_factor (capped at max).
-                inner.next_extent_capacity = (inner
-                    .next_extent_capacity
-                    .saturating_mul(inner.growth_factor as u32))
-                .min(inner.max_extent_capacity);
-            }
-            SealReason::IdleShrink => {
-                if active_bytes_written == 0 {
-                    // Completely empty — jump to floor and free pool memory.
-                    inner.next_extent_capacity = inner.min_extent_capacity;
-                    inner.extent_pool.clear();
-                } else {
-                    // Partially filled — gradual halve (pool kept, resized on use).
-                    inner.next_extent_capacity =
-                        (inner.next_extent_capacity / 2).max(inner.min_extent_capacity);
+            // Compute next extent capacity based on seal reason.
+            match reason {
+                SealReason::ExtentFull => {
+                    // Scale up: multiply capacity by growth_factor (capped at max).
+                    inner.next_extent_capacity = (inner
+                        .next_extent_capacity
+                        .saturating_mul(inner.growth_factor as u32))
+                    .min(inner.max_extent_capacity);
+                }
+                SealReason::IdleShrink => {
+                    if active_bytes_written == 0 {
+                        // Completely empty — jump to floor and free pool memory off-lock.
+                        inner.next_extent_capacity = inner.min_extent_capacity;
+                        to_drop.extend(inner.extent_pool.drain(..));
+                    } else {
+                        // Partially filled — gradual halve (pool kept, resized on use).
+                        inner.next_extent_capacity =
+                            (inner.next_extent_capacity / 2).max(inner.min_extent_capacity);
+                    }
+                }
+                SealReason::TimeBasedFlush => {
+                    // Preserve current steady-state capacity when sealing purely to bound RPO.
                 }
             }
-        }
 
-        // try_create_next_extent runs eviction first, then allocates.
-        // Returns None on backpressure (S3 flush backlog blocking eviction).
-        let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-        let (new_id, _) = inner.try_create_next_extent(self.id, epoch)?;
-        let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
-        Some(SealNotification {
-            sealed_extent_id: active_id,
-            end_offset,
-            new_extent_id: new_id,
-            epoch,
-            new_extent_capacity: new_capacity,
-        })
+            // try_create_next_extent runs eviction first, then allocates.
+            // Returns None on backpressure (S3 flush backlog blocking eviction).
+            let epoch = Epoch(self.epoch.load(Ordering::Acquire));
+            let Some((new_id, _, evicted)) = inner.try_create_next_extent(self.id, epoch) else {
+                drop(inner);
+                drop_extents_off_hot_path(to_drop);
+                return None;
+            };
+            to_drop.extend(evicted);
+            let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
+            (
+                SealNotification {
+                    sealed_extent_id: active_id,
+                    end_offset,
+                    new_extent_id: new_id,
+                    epoch,
+                    new_extent_capacity: new_capacity,
+                },
+                to_drop,
+            )
+        };
+        drop_extents_off_hot_path(to_drop);
+        Some(notification)
     }
 
     /// Set cached downstream senders (Primary only, called at RegisterExtent time).
@@ -1575,5 +1725,75 @@ mod tests {
             .with_extent(notif.new_extent_id, |e| e.capacity())
             .unwrap();
         assert_eq!(capacity, min_cap * 2);
+    }
+
+    #[test]
+    fn sealed_replica_read_respects_downward_seal_correction() {
+        // WAS §4.3.2: after SM's SealExtentNodeCommit lowers a replica's seal point
+        // from 10 to 6, records 6..10 must never be exposed by reads, message_count,
+        // next_offset, or committed_data.
+        let stream = Stream::new(StreamId(7));
+        stream.register_extent_simple(ExtentId(1), Offset(100), 4096, Epoch(0));
+        for i in 0..10u64 {
+            stream
+                .append(ExtentId(1), Bytes::from(format!("rec-{i}")))
+                .unwrap();
+        }
+        stream.seal(ExtentId(1), None);
+        stream.with_extent(ExtentId(1), |ext| ext.correct_seal_offset(106));
+
+        assert_eq!(stream.max_offset(), Offset(106));
+        assert_eq!(
+            stream.with_extent(ExtentId(1), |ext| ext.readable_count()),
+            Some(6)
+        );
+        // Local written count remains 10, while readable_count is bounded to 6.
+        assert_eq!(
+            stream.with_extent(ExtentId(1), |ext| ext.message_count()),
+            Some(10)
+        );
+        // Reading from offset 104 with count 10 must return ONLY offsets 104 and 105.
+        let msgs = stream.read(ExtentId(1), Offset(104), 10).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].as_ref(), b"rec-4");
+        assert_eq!(msgs[1].as_ref(), b"rec-5");
+        // Reading at or past the corrected seal boundary returns empty.
+        assert!(stream.read(ExtentId(1), Offset(106), 5).unwrap().is_empty());
+        // committed_data() must match exact byte length of the first 6 records.
+        let expected_bytes: usize = (0..6).map(|i| 4 + format!("rec-{i}").len()).sum();
+        assert_eq!(
+            stream.with_extent(ExtentId(1), |ext| ext.committed_data().len()),
+            Some(expected_bytes)
+        );
+    }
+
+    #[test]
+    fn time_based_flush_preserves_capacity_and_jitter_spreads_streams() {
+        let stream = Stream::new(StreamId(12));
+        stream.set_storage_class(StorageClass::S3);
+        stream.set_capacity_bounds(512, 4096, 2);
+        stream.register_extent(ExtentId(1), Offset(0), Epoch(0), 1024);
+
+        // Empty extent should NOT trigger time-based flush.
+        stream.set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(120)));
+        assert!(!stream.should_time_based_flush(Duration::from_secs(60)));
+
+        // Non-empty aged S3 extent triggers time-based flush while keeping capacity unchanged.
+        stream
+            .append(ExtentId(1), Bytes::from_static(b"dirty"))
+            .unwrap();
+        assert!(stream.should_time_based_flush(Duration::from_secs(60)));
+        let notif = stream
+            .seal_and_create_next(SealReason::TimeBasedFlush)
+            .unwrap();
+        assert_eq!(notif.new_extent_capacity, 1024);
+
+        // Jitter produces deterministic values within [base, 1.25 * base) across stream IDs.
+        let base = Duration::from_secs(60);
+        let j1 = jittered_threshold(StreamId(1), base);
+        let j2 = jittered_threshold(StreamId(2), base);
+        assert!(j1 >= base && j1 < Duration::from_secs(75));
+        assert!(j2 >= base && j2 < Duration::from_secs(75));
+        assert_ne!(j1, j2);
     }
 }

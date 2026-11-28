@@ -2711,3 +2711,406 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
         Some(Offset(1_000))
     );
 }
+
+#[tokio::test]
+async fn seal_predecessor_payload_includes_state_byte() {
+    use bytes::Buf;
+    use common::types::ExtentState;
+
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(77);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 1024 * 1024,
+                    max_capacity: 1024 * 1024,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+    // Append 2 records to extent 1, seal it, and create extent 2.
+    {
+        let streams = store.streams.pin();
+        let s = streams.get(&stream_id).unwrap();
+        s.append(ExtentId(1), Bytes::from_static(b"a")).unwrap();
+        s.append(ExtentId(1), Bytes::from_static(b"b")).unwrap();
+        s.seal(ExtentId(1), None);
+        s.register_extent(ExtentId(2), Offset(2), Epoch(0), 1024 * 1024);
+    }
+
+    let payload = store
+        .build_seal_predecessor_payload(stream_id, ExtentId(1), ExtentId(2))
+        .expect("predecessor payload should exist");
+    // 4 (count) + 1 * (4 + 8 + 8 + 1) = 25 bytes
+    assert_eq!(payload.len(), 25);
+    let mut buf = &payload[..];
+    assert_eq!(buf.get_u32(), 1);
+    assert_eq!(buf.get_u32(), 1);
+    assert_eq!(buf.get_u64(), 0);
+    assert_eq!(buf.get_u64(), 2);
+    assert_eq!(buf.get_u8(), ExtentState::Sealed.as_u8());
+}
+
+#[tokio::test]
+async fn memory_stream_does_not_flush_on_sm_seal() {
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_flush_tx(flush_tx);
+
+    let stream_id = StreamId(88);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 0, // also exercises Finding 27 normalization
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // Verify Finding 27: scale_factor=0 was normalized to default (2).
+    {
+        let streams = store.streams.pin();
+        let (_, _, growth) = streams.get(&stream_id).unwrap().capacity_bounds();
+        assert_eq!(growth, common::config::DEFAULT_EXTENT_GROWTH_FACTOR);
+    }
+
+    let seal = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 2,
+            stream_id,
+            epoch: Epoch(0),
+            extent_id_from: ExtentId(1),
+            start_offset: 0,
+        },
+        None,
+    );
+    let resp = store.handle_frame(seal, None).await.unwrap();
+    assert!(!resp.is_error_response());
+    // Memory stream must NOT enqueue any S3 flush request.
+    assert!(flush_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn oversized_append_returns_error_promptly_without_hanging() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(99);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64,
+                    max_capacity: 128,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // 200-byte payload exceeds max_capacity (128).
+    let append = Frame::new(
+        VariableHeader::Append {
+            request_id: 2,
+            stream_id,
+            epoch: Epoch(0),
+        },
+        Some(Bytes::from(vec![b'x'; 200])),
+    );
+    let resp = store
+        .handle_frame(append, None)
+        .await
+        .expect("oversized append must return an error response, not None");
+    assert!(resp.is_error_response());
+}
+
+#[tokio::test]
+async fn reconcile_unflushed_extents_recovers_dropped_flush() {
+    let mut store = ExtentNodeStore::new();
+    // Capacity 1 channel that we pre-fill to simulate backpressure.
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);
+    store.set_flush_tx(flush_tx.clone());
+
+    let stream_id = StreamId(105);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // Saturate the flush channel before sealing.
+    flush_tx
+        .try_send(crate::s3_flusher::FlushRequest {
+            stream_id: StreamId(999),
+            extent_id: ExtentId(999),
+            start_offset: 0,
+            end_offset: 0,
+        })
+        .unwrap();
+
+    let seal = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 2,
+            stream_id,
+            epoch: Epoch(0),
+            extent_id_from: ExtentId(1),
+            start_offset: 0,
+        },
+        None,
+    );
+    store.handle_frame(seal, None).await;
+
+    // Drain the dummy blocker from the channel.
+    let dummy = flush_rx.try_recv().unwrap();
+    assert_eq!(dummy.stream_id, StreamId(999));
+    // Channel is now empty because the initial try_send failed.
+    assert!(flush_rx.try_recv().is_err());
+
+    // Reconciler must rediscover and enqueue the sealed extent.
+    store.reconcile_unflushed_extents();
+    let recovered = flush_rx
+        .try_recv()
+        .expect("reconcile_unflushed_extents should enqueue stranded sealed extent");
+    assert_eq!(recovered.stream_id, stream_id);
+    assert_eq!(recovered.extent_id, ExtentId(1));
+}
+
+#[tokio::test]
+async fn secondary_seals_predecessor_on_successor_forward_init() {
+    use common::types::ExtentState;
+
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(110);
+
+    let init1 = Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: Offset(0),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 8192,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+        },
+        None,
+    );
+    store.handle_forward_init_extent(init1);
+
+    let fwd = Frame::new(
+        VariableHeader::Forward {
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            offset: Offset(0),
+            byte_pos: 0,
+        },
+        Some(Bytes::from_static(b"hello")),
+    );
+    assert!(store.handle_forward(fwd).is_some());
+
+    // Autonomous successor init for extent 2 at start_offset=1.
+    let init2 = Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id,
+            extent_id: ExtentId(2),
+            epoch: Epoch(0),
+            start_offset: Offset(1),
+            extent_capacity: 8192,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 8192,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+        },
+        None,
+    );
+    store.handle_forward_init_extent(init2);
+
+    let streams = store.streams.pin();
+    let stream = streams.get(&stream_id).unwrap();
+    assert_eq!(
+        stream.with_extent(ExtentId(1), |e| e.state()),
+        Some(ExtentState::Sealed)
+    );
+    assert_eq!(
+        stream.with_extent(ExtentId(2), |e| e.state()),
+        Some(ExtentState::Active)
+    );
+}
+
+#[tokio::test]
+async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
+    let mut store = ExtentNodeStore::new();
+    // Allow 4096 bytes total — enough for 1 extent (cache=0 so no pool), not 2.
+    store.set_max_memory_bytes(4096);
+
+    let reg1 = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id: StreamId(200),
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 0,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    let resp1 = store.handle_frame(reg1, None).await.unwrap();
+    assert!(!resp1.is_error_response());
+
+    // Registering a second stream requiring another 4096 bytes exceeds the budget.
+    let reg2 = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 2,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id: StreamId(201),
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 0,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    let resp2 = store.handle_frame(reg2, None).await.unwrap();
+    assert!(
+        resp2.is_error_response(),
+        "RegisterExtent exceeding max_memory_bytes must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn system_tick_triggers_time_based_flush_for_s3_stream() {
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_flush_tx(flush_tx);
+    store.set_flush_interval(Duration::from_secs(30));
+    store.set_idle_shrink_threshold(Duration::from_secs(300));
+
+    let stream_id = StreamId(210);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    // Append one record and age the extent past flush_interval + max jitter (37.5s).
+    let append = Frame::new(
+        VariableHeader::Append {
+            request_id: 2,
+            stream_id,
+            epoch: Epoch(0),
+        },
+        Some(Bytes::from_static(b"needs-s3-flush")),
+    );
+    store.handle_frame(append, None).await;
+    {
+        let streams = store.streams.pin();
+        streams
+            .get(&stream_id)
+            .unwrap()
+            .set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(60)));
+    }
+
+    // Inject system tick -> triggers TimeBasedFlush seal + S3 flush enqueue.
+    store
+        .handle_frame(Frame::system_tick(stream_id, Epoch(0)), None)
+        .await;
+    let flush_req = flush_rx
+        .try_recv()
+        .expect("aged non-empty S3 extent should be sealed and queued for flush on tick");
+    assert_eq!(flush_req.stream_id, stream_id);
+    assert_eq!(flush_req.extent_id, ExtentId(1));
+    assert_eq!(flush_req.end_offset, 1);
+}

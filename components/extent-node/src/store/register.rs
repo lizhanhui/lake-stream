@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use common::config::{DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY};
+use common::config::{
+    DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY,
+};
 use common::types::{ErrorCode, ExtentId, ExtentPolicy};
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{ROLE_PRIMARY, parse_register_extent_payload};
@@ -44,20 +46,28 @@ impl ExtentNodeStore {
         let epoch = config.epoch;
         let replication_factor = config.replication_factor;
 
-        // Normalize capacity bounds: 0 means use default.
+        // Normalize capacity bounds and growth factor: 0 means use default.
+        let min_capacity = if config.policy.min_capacity == 0 {
+            DEFAULT_MIN_EXTENT_CAPACITY
+        } else {
+            config.policy.min_capacity
+        };
+        let max_capacity = if config.policy.max_capacity == 0 {
+            DEFAULT_MAX_EXTENT_CAPACITY
+        } else {
+            config.policy.max_capacity
+        }
+        .max(min_capacity);
+        let scale_factor = if config.policy.scale_factor == 0 {
+            DEFAULT_EXTENT_GROWTH_FACTOR
+        } else {
+            config.policy.scale_factor
+        };
         let policy = ExtentPolicy {
             cache: config.policy.cache,
-            min_capacity: if config.policy.min_capacity == 0 {
-                DEFAULT_MIN_EXTENT_CAPACITY
-            } else {
-                config.policy.min_capacity
-            },
-            max_capacity: if config.policy.max_capacity == 0 {
-                DEFAULT_MAX_EXTENT_CAPACITY
-            } else {
-                config.policy.max_capacity
-            },
-            scale_factor: config.policy.scale_factor,
+            min_capacity,
+            max_capacity,
+            scale_factor,
         };
 
         // Parse replica addresses from the payload.
@@ -87,6 +97,22 @@ impl ExtentNodeStore {
                 &frame,
                 ErrorCode::EpochStale,
                 "stale RegisterExtent epoch",
+                extent_id,
+            );
+        }
+
+        // Enforce hard node-level memory budget before allocating a brand-new extent.
+        let already_exists = self
+            .streams
+            .pin()
+            .get(&stream_id)
+            .and_then(|s| s.with_extent(extent_id, |_| true))
+            .unwrap_or(false);
+        if !already_exists && !self.within_memory_budget(policy.min_capacity as u64) {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::InternalError,
+                "extent node memory budget exceeded",
                 extent_id,
             );
         }

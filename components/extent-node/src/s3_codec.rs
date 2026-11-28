@@ -449,6 +449,128 @@ pub fn encode_extent_range(
     (out, actual_end_offset)
 }
 
+// ── Decode / Cold-Read Helpers ──────────────────────────────────────────────
+
+/// Maximum decompressed size for a single 64-record chunk (64 MiB safety cap).
+pub const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decode the chunk offset index from the bytes starting at `header.index_offset()`.
+///
+/// `index_bytes` must contain at least `header.chunk_count * 4` bytes.
+pub fn decode_chunk_index(
+    header: &S3ExtentHeader,
+    index_bytes: &[u8],
+) -> Result<Vec<u32>, CodecError> {
+    let needed = header.chunk_count as usize * 4;
+    if index_bytes.len() < needed {
+        return Err(CorruptDataSnafu {
+            message: format!(
+                "chunk index truncated: got {} bytes, need {needed}",
+                index_bytes.len()
+            ),
+        }
+        .build());
+    }
+    let mut offsets = Vec::with_capacity(header.chunk_count as usize);
+    for i in 0..header.chunk_count as usize {
+        let pos = i * 4;
+        let off = u32::from_be_bytes([
+            index_bytes[pos],
+            index_bytes[pos + 1],
+            index_bytes[pos + 2],
+            index_bytes[pos + 3],
+        ]);
+        if off > header.data_size {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "chunk {i} offset {off} exceeds data_size {}",
+                    header.data_size
+                ),
+            }
+            .build());
+        }
+        if let Some(&prev) = offsets.last()
+            && off < prev
+        {
+            return Err(CorruptDataSnafu {
+                message: format!("chunk index not monotonic at chunk {i}: {off} < {prev}"),
+            }
+            .build());
+        }
+        offsets.push(off);
+    }
+    Ok(offsets)
+}
+
+/// Compute the byte range `(start, end_exclusive)` within the full S3 object
+/// for chunk `chunk_idx`.
+pub fn chunk_byte_range(
+    header: &S3ExtentHeader,
+    chunk_offsets: &[u32],
+    chunk_idx: u32,
+) -> Result<(usize, usize), CodecError> {
+    let idx = chunk_idx as usize;
+    if idx >= chunk_offsets.len() {
+        return Err(CorruptDataSnafu {
+            message: format!(
+                "chunk index {chunk_idx} out of bounds (chunk_count={})",
+                chunk_offsets.len()
+            ),
+        }
+        .build());
+    }
+    let data_base = header.data_offset();
+    let rel_start = chunk_offsets[idx] as usize;
+    let rel_end = if idx + 1 < chunk_offsets.len() {
+        chunk_offsets[idx + 1] as usize
+    } else {
+        header.data_size as usize
+    };
+    if rel_end < rel_start {
+        return Err(CorruptDataSnafu {
+            message: format!("invalid chunk {chunk_idx} range: {rel_start}..{rel_end}"),
+        }
+        .build());
+    }
+    Ok((data_base + rel_start, data_base + rel_end))
+}
+
+/// Decompress a single chunk and parse its `[len:u32 BE][payload]` records.
+pub fn decode_chunk_records(
+    compression: Compression,
+    compressed_chunk: &[u8],
+    max_decompressed_size: usize,
+) -> Result<Vec<Bytes>, CodecError> {
+    let raw = compression.decompress(compressed_chunk, max_decompressed_size)?;
+    let mut records = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if pos + 4 > raw.len() {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "truncated record length prefix at byte {pos} of {}",
+                    raw.len()
+                ),
+            }
+            .build());
+        }
+        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > raw.len() {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "truncated record payload at byte {pos}: need {len}, have {}",
+                    raw.len() - pos
+                ),
+            }
+            .build());
+        }
+        records.push(Bytes::copy_from_slice(&raw[pos..pos + len]));
+        pos += len;
+    }
+    Ok(records)
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 /// Errors from S3 extent codec operations.
@@ -493,6 +615,13 @@ pub enum CodecError {
 
     #[snafu(display("decompression failed: {message}"))]
     DecompressFailed {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("corrupt S3 extent data: {message}"))]
+    CorruptData {
         message: String,
         #[snafu(implicit)]
         location: snafu::Location,

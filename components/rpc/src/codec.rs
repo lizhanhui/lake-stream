@@ -21,8 +21,7 @@ impl Encoder<Frame> for FrameCodec {
     type Error = StorageError;
 
     fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), StorageError> {
-        item.encode(dst);
-        Ok(())
+        item.try_encode(dst)
     }
 }
 

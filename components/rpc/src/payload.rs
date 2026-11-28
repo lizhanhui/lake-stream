@@ -5,10 +5,12 @@ use common::types::{Epoch, ExtentInfo, ExtentState, NodeMetrics, ReplicaDetail};
 
 /// Build a Connect payload: [node_id_len:u16][node_id][addr_len:u16][addr][interval_ms:u32]
 pub fn build_connect_payload(node_id: &str, addr: &str, interval_ms: u32) -> Bytes {
+    let id_len = u16::try_from(node_id.len()).expect("node_id length exceeds u16::MAX");
+    let addr_len = u16::try_from(addr.len()).expect("addr length exceeds u16::MAX");
     let mut buf = BytesMut::with_capacity(2 + node_id.len() + 2 + addr.len() + 4);
-    buf.put_u16(node_id.len() as u16);
+    buf.put_u16(id_len);
     buf.extend_from_slice(node_id.as_bytes());
-    buf.put_u16(addr.len() as u16);
+    buf.put_u16(addr_len);
     buf.extend_from_slice(addr.as_bytes());
     buf.put_u32(interval_ms);
     buf.freeze()
@@ -63,8 +65,9 @@ pub fn build_disconnect_payload(node_id: &str) -> Bytes {
 
 /// Build a simple string payload: [len:u16][string]
 pub fn build_string_payload(s: &str) -> Bytes {
+    let len = u16::try_from(s.len()).expect("string payload length exceeds u16::MAX");
     let mut buf = BytesMut::with_capacity(2 + s.len());
-    buf.put_u16(s.len() as u16);
+    buf.put_u16(len);
     buf.extend_from_slice(s.as_bytes());
     buf.freeze()
 }
@@ -86,8 +89,9 @@ pub fn parse_string_payload(payload: &[u8]) -> Option<String> {
 /// Wire format:
 /// `[node_id_len:u16][node_id][available_memory_bytes:u64][total_memory_bytes:u64][appends_per_sec:u32][active_extent_count:u32][bytes_written_per_sec:u64]`
 pub fn build_heartbeat_payload(node_id: &str, metrics: &NodeMetrics) -> Bytes {
+    let id_len = u16::try_from(node_id.len()).expect("node_id length exceeds u16::MAX");
     let mut buf = BytesMut::with_capacity(2 + node_id.len() + 8 + 8 + 4 + 4 + 8);
-    buf.put_u16(node_id.len() as u16);
+    buf.put_u16(id_len);
     buf.extend_from_slice(node_id.as_bytes());
     buf.put_u64(metrics.available_memory_bytes);
     buf.put_u64(metrics.total_memory_bytes);
@@ -149,11 +153,14 @@ pub const ROLE_SECONDARY: u8 = 1;
 ///
 /// `replica_addrs`: all secondary addresses (for Primary); empty for Secondaries.
 pub fn build_register_extent_payload(replica_addrs: &[&str]) -> Bytes {
+    let num_addrs =
+        u16::try_from(replica_addrs.len()).expect("replica_addrs count exceeds u16::MAX");
     let addrs_size: usize = replica_addrs.iter().map(|a| 2 + a.len()).sum();
     let mut buf = BytesMut::with_capacity(2 + addrs_size);
-    buf.put_u16(replica_addrs.len() as u16);
+    buf.put_u16(num_addrs);
     for addr in replica_addrs {
-        buf.put_u16(addr.len() as u16);
+        let addr_len = u16::try_from(addr.len()).expect("replica addr length exceeds u16::MAX");
+        buf.put_u16(addr_len);
         buf.extend_from_slice(addr.as_bytes());
     }
     buf.freeze()

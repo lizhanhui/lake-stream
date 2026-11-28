@@ -17,6 +17,12 @@ use common::types::{
 
 pub use header::{FixedHeader, VariableHeader};
 
+/// Maximum permitted frame body length (`remaining_length`, 64 MiB).
+///
+/// Enforced on both encode and decode so a malformed or malicious peer cannot
+/// trigger multi-gigabyte allocations from a 32-bit wire length prefix.
+pub const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
+
 /// A wire protocol frame.
 ///
 /// Layout: 8-byte fixed header + opcode-specific variable header + optional payload.
@@ -122,6 +128,7 @@ impl Frame {
             | VariableHeader::DisconnectAck { request_id }
             | VariableHeader::DisconnectAckError { request_id, .. }
             | VariableHeader::Heartbeat { request_id }
+            | VariableHeader::HeartbeatAck { request_id }
             | VariableHeader::HeartbeatError { request_id, .. }
             | VariableHeader::RegisterExtent { request_id, .. }
             | VariableHeader::RegisterExtentAck { request_id, .. }
@@ -342,6 +349,7 @@ impl Frame {
             | VariableHeader::QueryOffsetResp { .. }
             | VariableHeader::ConnectAck { .. }
             | VariableHeader::DisconnectAck { .. }
+            | VariableHeader::HeartbeatAck { .. }
             | VariableHeader::RegisterExtentAck { .. }
             | VariableHeader::ReportExtentsResp { .. }
             | VariableHeader::DescribeStreamResp { .. }
@@ -365,6 +373,12 @@ impl Frame {
             // ── Requests and fire-and-forget: 0x00 ──
             _ => 0,
         };
-        self.header.flags | computed
+        // Only Append supports the caller-set FLAG_SYSTEM_TICK bit. All other
+        // variants derive their wire flags strictly from VariableHeader so
+        // callers cannot emit invalid combinations (e.g. success + error flag).
+        match &self.variable_header {
+            VariableHeader::Append { .. } => computed | (self.header.flags & FLAG_SYSTEM_TICK),
+            _ => computed,
+        }
     }
 }

@@ -38,9 +38,18 @@ heartbeat_interval_ms = 5000
 # s3_profile = "dev"
 
 # S3 bucket name for flushed extent storage.
-# Default: "stream-storage-1366919849"
+# Default: "" (empty string disables S3 flush; set a bucket name to enable).
 # s3_bucket = "stream-storage-1366919849"
 
 # Use path-style S3 addressing (s3.amazonaws.com/bucket/key).
 # Set true for AWS S3; false (default) for COS and most S3-compatible services.
 # s3_path_style = false
+
+# Hard node-level arena memory budget in bytes (0 = unlimited).
+# max_memory_bytes = 0
+
+# Time-based S3 flush trigger (seconds) for non-empty S3 active extents (0 = disabled). Default: 60
+# flush_interval_secs = 60
+
+# Idle-shrink threshold (seconds) for under-utilized active extents. Default: 300
+# idle_shrink_threshold_secs = 300

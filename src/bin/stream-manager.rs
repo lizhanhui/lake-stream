@@ -21,12 +21,35 @@ async fn main() {
 
     let mgr = StreamManager::start(config).await;
 
-    // Wait for Ctrl+C, then gracefully shut down.
-    tokio::signal::ctrl_c()
-        .await
-        .expect("failed to listen for ctrl_c");
+    // Wait for SIGINT (Ctrl+C) or SIGTERM (Kubernetes/Docker pod stop),
+    // then gracefully shut down so leadership lease is released immediately.
+    shutdown_signal().await;
 
     mgr.stop().await;
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for ctrl_c");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => { tracing::info!("received SIGINT, initiating graceful shutdown"); }
+        _ = terminate => { tracing::info!("received SIGTERM, initiating graceful shutdown"); }
+    }
 }
 
 fn parse_config_path() -> Option<String> {

@@ -37,6 +37,7 @@ pub enum ExtentUpdate {
         epoch: Epoch,
         start_offset: u64,
         end_offset: u64,
+        s3_key: String,
     },
 }
 

@@ -219,15 +219,16 @@ stream-store/                          (Workspace root)
 │
 └── components/                        (All library crates, shared across the workspace)
     │
-    ├── common/                        -- Base types, config, errors (no runtime deps)
+    ├── common/                        -- Base types, config, errors (sqlx, serde, toml, nix)
     │   └── src/lib.rs
     │       ├── types.rs               -- StreamId, ExtentId, Offset, Opcode, ErrorCode, NodeState, ExtentState
     │       ├── config.rs              -- ExtentNodeConfig, StreamManagerConfig
-    │       └── errors.rs              -- Error types and conversions
+    │       ├── errors.rs              -- Error types and conversions
+    │       └── hasher.rs              -- IdentityBuildHasher for StreamId maps
     │
     ├── rpc/                           -- Custom TCP wire protocol (depends: common, tokio, bytes)
     │   └── src/lib.rs
-    │       ├── frame.rs               -- Wire format encode/decode: FixedHeader + VariableHeader enum + payload
+    │       ├── frame/                 -- Wire format encode/decode: FixedHeader + VariableHeader enum + payload
     │       ├── codec.rs               -- Tokio Encoder/Decoder for frame framing
     │       └── payload.rs             -- Structured payload encode/decode helpers
     │
@@ -236,8 +237,7 @@ stream-store/                          (Workspace root)
     │       └── handler.rs             -- RequestHandler trait, serve_connection, accept_loop
     │
     ├── client/                        -- Client library (depends: common, rpc)
-    │   └── src/lib.rs                 -- StreamClient: connect/disconnect to Extent Node and Stream Manager,
-    │                                     append, read, seal, create_stream
+    │   └── src/lib.rs                 -- StreamClient (single connection) + ClusterClient (pooled router)
     │
     ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client)
     │   └── src/
@@ -248,17 +248,18 @@ stream-store/                          (Workspace root)
     │       │   ├── mod.rs             -- ExtentNodeStore struct, construction, accessors, RequestHandler dispatch
     │       │   ├── types.rs           -- ExtentUpdate, ReplicaInfo, AppendJob
     │       │   ├── append.rs          -- Write/append path, pipelined group commit, seal_and_create
-    │       │   ├── forward.rs         -- Replication receive: Forward, ForwardInitExtent, ForwardChecksum
+    │       │   ├── forward.rs         -- Replication receive: Forward, ForwardInitExtent, ForwardChecksum, ForwardFlushed
     │       │   ├── register.rs        -- RegisterExtent handler (SM → EN)
-    │       │   ├── read.rs            -- Read and QueryOffset handlers
-    │       │   ├── seal.rs            -- Seal, ReportExtents, build_seal_predecessor_payload
+    │       │   ├── read.rs            -- Read (hot memory + S3 cold fallback) and QueryOffset handlers
+    │       │   ├── seal.rs            -- Seal, ReportExtents, FlushExtent, build_seal_predecessor_payload
     │       │   └── tests.rs           -- Unit tests for store operations
-    │       ├── stream_manager_client.rs -- StreamManagerClient: RAII connection + heartbeat lifecycle
+    │       ├── stream_manager_client.rs -- StreamManagerClient: RAII connection + heartbeat + durable update retry
     │       ├── downstream.rs          -- DownstreamManager: per-node-addr TCP for broadcast forwarding
     │       ├── ack_queue.rs           -- AckQueue: per-stream quorum tracking (lives on Stream via OnceLock), PendingAck, timeout expiry
-    │       ├── s3.rs                  -- S3Client: aws-sdk-s3 wrapper with namespace and compression config
+    │       ├── s3.rs                  -- S3Client: aws-sdk-s3 wrapper with range reads and multipart upload
     │       ├── s3_codec.rs            -- S3 extent file codec: chunk-compressed encode/decode with sparse index
-    │       └── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
+    │       ├── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
+    │       └── s3_reader.rs           -- S3 cold reader: range requests + bounded concurrent LRU header/chunk cache
     │
     └── stream-manager/                -- Stream Manager library (depends: common, rpc, server, client)
         └── src/
@@ -286,7 +287,7 @@ src/bin/stream-manager.rs ──> stream-manager (lib) ──┬──> server �
 
 | Crate | Type | Role |
 |-------|------|------|
-| **common** | lib | Shared types (StreamId, ExtentId, Opcode, NodeState, ExtentState), config structs, error types. Zero runtime dependencies. |
+| **common** | lib | Shared types (StreamId, ExtentId, Opcode, NodeState, ExtentState), config structs, error types, identity hasher (`sqlx`, `serde`, `toml`, `nix`). |
 | **rpc** | lib | Custom TCP wire protocol: frame codec, payload helpers. |
 | **server** | lib | Server infrastructure: RequestHandler trait with deferred response support, connection accept loop. |
 | **client** | lib | Client for talking to Extent Node and Stream Manager: append/read messages, seal/create streams. Used by Extent Node (keepalive heartbeat to Stream Manager) and Stream Manager (seal commands to Extent Nodes). |
@@ -303,7 +304,7 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `bytes` | Zero-copy byte buffers for broadcast replication forwarding |
 | `aws-sdk-s3` | S3-compatible object storage client |
 | `sqlx` | Async MySQL client for Stream Manager metadata |
-| `moka` | Concurrent LRU cache for S3 read cache |
+| `parking_lot` | Low-overhead RwLock / Mutex for Stream internals and bounded S3 LRU read cache |
 | `tokio-util` | Codec framework for TCP frame encoding/decoding |
 | `tracing` | Structured logging and distributed tracing |
 | `serde` + `toml` | Configuration file deserialization (TOML format) |
@@ -452,10 +453,10 @@ Why not AcqRel everywhere? The `fetch_sub` doesn't need Acquire — the draining
 Each extent maintains an **internal index** — a lock-free array mapping sequence numbers to byte positions within the arena. The index is populated atomically inside `append_inner()` after the commit stores succeed, and used during reads to resolve logical offsets to physical byte positions. There is no separate `IndexExtent` struct; the index is absorbed directly into `Extent`.
 
 **Index structure:**
-- `Box<[AtomicU32]>` — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 64 MiB arenas, max byte_pos < 2^32).
-- Entry `i` stores the byte_pos for the `i`-th record (where `i = offset - extent.start_offset`).
-- Capacity = `extent_capacity / 5` (minimum record = 4 byte header + 1 byte payload).
-- Sentinel value `u32::MAX` distinguishes unwritten entries from byte_pos=0.
+- `Box<[AtomicU32]>` — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 256 MiB arenas, max byte_pos < 2^32).
+- Entry `i` stores `byte_pos + 1` for the `i`-th record (where `i = offset - extent.start_offset`).
+- Capacity = `extent_capacity / 4` (minimum record = 4-byte length prefix + 0-byte empty payload).
+- Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`, enabling near-zero-cost `alloc_zeroed` page allocation.
 - Memory savings: 4 bytes per entry vs 8 bytes with `AtomicU64` — halves index memory overhead.
 
 **Write path:** Inside `append_inner()`, after `committed_bytes.store(Release)`, the writer records `index[seq].store(byte_pos as u32, Release)`. Single-writer guarantee means no contention.

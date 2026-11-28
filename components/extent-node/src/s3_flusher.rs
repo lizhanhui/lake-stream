@@ -171,13 +171,16 @@ async fn flush(s3_client: &S3Client, store: &ExtentNodeStore, req: &FlushRequest
             .unwrap_or(common::types::Epoch(0));
 
         if let Some(ref tx) = store.update_tx {
-            let _ = tx.try_send(ExtentUpdate::Flushed {
-                stream_id: req.stream_id,
-                extent_id: req.extent_id,
-                epoch,
-                start_offset: req.start_offset,
-                end_offset: req.end_offset,
-            });
+            let _ = tx
+                .send(ExtentUpdate::Flushed {
+                    stream_id: req.stream_id,
+                    extent_id: req.extent_id,
+                    epoch,
+                    start_offset: req.start_offset,
+                    end_offset: req.end_offset,
+                    s3_key: key.clone(),
+                })
+                .await;
         }
 
         let flushed_frame = Frame::new(

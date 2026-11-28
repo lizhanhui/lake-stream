@@ -56,8 +56,64 @@ impl Allocator {
             + 0.15 * append_load.min(1.0)
     }
 
+    /// Extract the host/fault-domain key from a `host:port` address (WAS §4.1).
+    fn fault_domain(addr: &str) -> &str {
+        if let Some(rest) = addr.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            return &rest[..end];
+        }
+        addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+    }
+
+    /// Select up to `count` least-loaded nodes while maximizing fault-domain
+    /// (distinct host) diversity across replicas (WAS §4.1).
+    ///
+    /// First pass picks the least-loaded node from each distinct host; if fewer
+    /// distinct hosts than `count` exist (e.g. local multi-EN cluster on
+    /// `127.0.0.1`), a second pass fills remaining slots in load-score order.
+    fn select_fault_domain_diverse(
+        alive: &[NodeRow],
+        scored: &[(usize, f64)],
+        count: usize,
+    ) -> Vec<NodeRow> {
+        let mut selected_indices = Vec::with_capacity(count);
+        let mut used_domains = std::collections::HashSet::with_capacity(count);
+        let mut picked = vec![false; alive.len()];
+
+        // Pass 1: pick the least-loaded node in each distinct fault domain.
+        for &(i, _) in scored {
+            if selected_indices.len() == count {
+                break;
+            }
+            let domain = Self::fault_domain(&alive[i].addr);
+            if used_domains.insert(domain) {
+                selected_indices.push(i);
+                picked[i] = true;
+            }
+        }
+
+        // Pass 2: if fewer distinct domains than requested replicas, fill remaining
+        // slots with the next least-loaded nodes.
+        for &(i, _) in scored {
+            if selected_indices.len() == count {
+                break;
+            }
+            if !picked[i] {
+                selected_indices.push(i);
+                picked[i] = true;
+            }
+        }
+
+        selected_indices
+            .into_iter()
+            .map(|i| alive[i].clone())
+            .collect()
+    }
+
     /// Pick up to `desired` distinct least-loaded alive nodes for replica set placement.
-    /// Returns nodes sorted by load (least loaded first): [Primary, Secondary_1, ...].
+    /// Returns nodes sorted by load (least loaded first): [Primary, Secondary_1, ...],
+    /// preferring distinct hosts/fault domains to avoid correlated single-host failures.
     ///
     /// If fewer than `desired` nodes are alive but at least `min_count` are,
     /// returns the available nodes (degraded RF). This allows writes to continue
@@ -95,14 +151,7 @@ impl Allocator {
             .collect();
         scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Pick top-`count` distinct nodes.
-        let result: Vec<NodeRow> = scored
-            .iter()
-            .take(count)
-            .map(|(i, _)| alive[*i].clone())
-            .collect();
-
-        Ok(result)
+        Ok(Self::select_fault_domain_diverse(&alive, &scored, count))
     }
 }
 
@@ -174,5 +223,60 @@ mod tests {
             light_score < heavy_score,
             "light node ({light_score}) should score lower than heavy node ({heavy_score})"
         );
+    }
+
+    #[test]
+    fn select_fault_domain_diverse_prefers_distinct_hosts() {
+        use common::types::NodeState;
+        let nodes = vec![
+            NodeRow {
+                node_id: "h1-a".into(),
+                addr: "10.0.0.1:9801".into(),
+                heartbeat_interval_ms: 5000,
+                state: NodeState::Alive,
+            },
+            NodeRow {
+                node_id: "h1-b".into(),
+                addr: "10.0.0.1:9802".into(),
+                heartbeat_interval_ms: 5000,
+                state: NodeState::Alive,
+            },
+            NodeRow {
+                node_id: "h2-a".into(),
+                addr: "10.0.0.2:9801".into(),
+                heartbeat_interval_ms: 5000,
+                state: NodeState::Alive,
+            },
+        ];
+        // h1-a and h1-b are lightest, but h2-a is on a distinct host.
+        let scored = vec![(0, 0.1), (1, 0.2), (2, 0.4)];
+        let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 2);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].node_id, "h1-a");
+        assert_eq!(picked[1].node_id, "h2-a");
+    }
+
+    #[test]
+    fn select_fault_domain_diverse_falls_back_when_single_host() {
+        use common::types::NodeState;
+        let nodes = vec![
+            NodeRow {
+                node_id: "local-1".into(),
+                addr: "127.0.0.1:9801".into(),
+                heartbeat_interval_ms: 5000,
+                state: NodeState::Alive,
+            },
+            NodeRow {
+                node_id: "local-2".into(),
+                addr: "127.0.0.1:9802".into(),
+                heartbeat_interval_ms: 5000,
+                state: NodeState::Alive,
+            },
+        ];
+        let scored = vec![(0, 0.1), (1, 0.2)];
+        let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 2);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].node_id, "local-1");
+        assert_eq!(picked[1].node_id, "local-2");
     }
 }

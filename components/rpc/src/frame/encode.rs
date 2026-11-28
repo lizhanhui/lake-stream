@@ -1,18 +1,74 @@
 use bytes::{BufMut, BytesMut};
+use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{HEADER_LEN, MAGIC, PROTOCOL_VERSION};
 
-use super::{Frame, VariableHeader};
+use super::{Frame, MAX_FRAME_BODY_LEN, VariableHeader};
 
 impl Frame {
-    /// Compute the remaining length (variable header + payload) for this frame.
-    pub(super) fn remaining_length(&self) -> u32 {
+    /// Validate that all length-prefixed fields fit in their wire integer widths
+    /// and that the total body length does not exceed `MAX_FRAME_BODY_LEN`.
+    fn validate_for_encode(&self) -> Result<u32, StorageError> {
+        match &self.variable_header {
+            VariableHeader::CreateStream { stream_name, .. }
+                if stream_name.len() > u16::MAX as usize =>
+            {
+                return Err(InvalidFrameSnafu {
+                    message: format!("stream_name length {} exceeds u16::MAX", stream_name.len()),
+                }
+                .build());
+            }
+            VariableHeader::CreateStreamResp { primary_addr, .. }
+            | VariableHeader::SealStreamManagerResp { primary_addr, .. }
+                if primary_addr.len() > u16::MAX as usize =>
+            {
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "primary_addr length {} exceeds u16::MAX",
+                        primary_addr.len()
+                    ),
+                }
+                .build());
+            }
+            VariableHeader::DescribeStream {
+                stream_name: Some(name),
+                ..
+            } if name.len() > u16::MAX as usize => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("stream_name length {} exceeds u16::MAX", name.len()),
+                }
+                .build());
+            }
+            _ => {}
+        }
+
         let vh = self.variable_header_len();
         let pl = if self.has_payload_section() {
-            4 + self.payload.as_ref().map_or(0, |p| p.len()) // u32 length prefix + payload bytes
+            4usize
+                .checked_add(self.payload.as_ref().map_or(0, |p| p.len()))
+                .ok_or_else(|| {
+                    InvalidFrameSnafu {
+                        message: "frame payload length overflow",
+                    }
+                    .build()
+                })?
         } else {
             0
         };
-        (vh + pl) as u32
+        let total = vh.checked_add(pl).ok_or_else(|| {
+            InvalidFrameSnafu {
+                message: "frame remaining_length overflow",
+            }
+            .build()
+        })?;
+        if total > MAX_FRAME_BODY_LEN {
+            return Err(InvalidFrameSnafu {
+                message: format!(
+                    "frame body length {total} exceeds MAX_FRAME_BODY_LEN ({MAX_FRAME_BODY_LEN})"
+                ),
+            }
+            .build());
+        }
+        Ok(total as u32)
     }
 
     /// Variable header size in bytes for this frame's opcode+flags.
@@ -69,7 +125,8 @@ impl Frame {
             | VariableHeader::ConnectAck { .. }
             | VariableHeader::Disconnect { .. }
             | VariableHeader::DisconnectAck { .. }
-            | VariableHeader::Heartbeat { .. } => 4,
+            | VariableHeader::Heartbeat { .. }
+            | VariableHeader::HeartbeatAck { .. } => 4,
             // request_id(4) + error_code(2)
             VariableHeader::ConnectAckError { .. }
             | VariableHeader::DisconnectAckError { .. }
@@ -164,12 +221,14 @@ impl Frame {
                 | VariableHeader::DisconnectAckError { .. }
                 | VariableHeader::RegisterExtentAckError { .. }
                 | VariableHeader::FlushExtentRespError { .. }
+                | VariableHeader::UpdateExtentFlushed { .. }
         )
     }
 
-    /// Encode this frame into the destination buffer.
-    pub fn encode(&self, dst: &mut BytesMut) {
-        let remaining = self.remaining_length();
+    /// Fallibly encode this frame into the destination buffer, rejecting oversized
+    /// frames or length-prefixed strings that exceed their wire integer bounds.
+    pub fn try_encode(&self, dst: &mut BytesMut) -> Result<(), StorageError> {
+        let remaining = self.validate_for_encode()?;
         dst.reserve(HEADER_LEN + remaining as usize);
 
         // Fixed header (8 bytes).
@@ -188,6 +247,17 @@ impl Frame {
             dst.put_u32(payload_bytes.len() as u32);
             dst.extend_from_slice(payload_bytes);
         }
+        Ok(())
+    }
+
+    /// Encode this frame into the destination buffer.
+    ///
+    /// Panics if the frame violates wire length limits (e.g. a `u16`-prefixed string
+    /// longer than 65,535 bytes or body > `MAX_FRAME_BODY_LEN`). Network callers
+    /// should use [`Frame::try_encode`] (via [`crate::codec::FrameCodec`]).
+    pub fn encode(&self, dst: &mut BytesMut) {
+        self.try_encode(dst)
+            .expect("frame violates wire encoding length limits");
     }
 
     fn encode_variable_header(&self, dst: &mut BytesMut) {
@@ -446,7 +516,8 @@ impl Frame {
                 dst.put_u8(config.storage_class.as_u8());
             }
             VariableHeader::ConnectAck { request_id }
-            | VariableHeader::DisconnectAck { request_id } => {
+            | VariableHeader::DisconnectAck { request_id }
+            | VariableHeader::HeartbeatAck { request_id } => {
                 dst.put_u32(*request_id);
             }
             VariableHeader::ConnectAckError {

@@ -42,6 +42,11 @@ pub const DEFAULT_IDLE_SHRINK_INTERVAL_SECS: u64 = 60;
 /// triggers seal-and-create with a smaller capacity.
 pub const DEFAULT_IDLE_SHRINK_THRESHOLD_SECS: u64 = 300;
 
+/// Default time-based flush interval (seconds) for non-empty S3 active extents.
+/// Bounds the data-at-risk window (RPO) per `docs/design.md` (30-60s).
+/// Set to 0 to disable time-based sealing.
+pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 60;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -130,6 +135,19 @@ pub struct ExtentNodeConfig {
     /// Maximum number of concurrent part uploads during multipart upload.
     /// Defaults to 8.
     pub s3_multipart_concurrency: usize,
+
+    /// Hard node-level arena memory budget in bytes (`0` = unlimited).
+    /// When set, new extent allocations that would exceed this budget are
+    /// rejected with backpressure rather than triggering kernel direct reclaim
+    /// or OOM kills.
+    pub max_memory_bytes: u64,
+
+    /// Maximum age (seconds) of a non-empty S3 active extent before a time-based
+    /// seal + S3 flush is triggered (`0` = disabled). Defaults to 60s.
+    pub flush_interval_secs: u64,
+
+    /// Threshold (seconds) before an under-utilized extent is shrunk. Defaults to 300s.
+    pub idle_shrink_threshold_secs: u64,
 }
 
 impl Default for ExtentNodeConfig {
@@ -153,6 +171,9 @@ impl Default for ExtentNodeConfig {
             s3_multipart_threshold: 64 * 1024 * 1024,
             s3_multipart_part_size: 8 * 1024 * 1024,
             s3_multipart_concurrency: 8,
+            max_memory_bytes: 0,
+            flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
+            idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
         }
     }
 }
