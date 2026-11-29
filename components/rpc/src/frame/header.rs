@@ -173,6 +173,11 @@ pub enum VariableHeader {
     },
     Connect {
         request_id: u32,
+        node_id: String,
+        addr: String,
+        heartbeat_interval_ms: u32,
+        availability_zone: String,
+        placement_group: String,
     },
     ConnectAck {
         request_id: u32,

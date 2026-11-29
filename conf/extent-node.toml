@@ -5,6 +5,12 @@
 # If omitted or empty, defaults to the advertise address ({advertise_ip}:{port}).
 # node_id = "extent-node-1"
 
+# Availability zone (e.g. "ap-guangzhou-3", "us-east-1a") for cross-AZ replica spreading.
+# availability_zone = ""
+
+# Placement group / rack ID within the AZ (e.g. "pg-rack-1") for rack/switch fault isolation.
+# placement_group = ""
+
 # IP to bind the TCP listener on. Defaults to 0.0.0.0 (all interfaces).
 bind_ip = "0.0.0.0"
 

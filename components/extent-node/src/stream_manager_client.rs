@@ -26,7 +26,7 @@ use futures_util::{SinkExt, StreamExt};
 use log::{error, info, warn};
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{build_connect_payload, build_disconnect_payload, build_heartbeat_payload};
+use rpc::payload::{build_disconnect_payload, build_heartbeat_payload};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -49,6 +49,15 @@ pub struct StreamManagerClient {
     update_handle: JoinHandle<()>,
 }
 
+/// Static registration metadata sent by an ExtentNode in `Connect`.
+#[derive(Debug, Clone)]
+struct NodeRegistration {
+    node_id: String,
+    advertise_addr: String,
+    availability_zone: String,
+    placement_group: String,
+}
+
 impl StreamManagerClient {
     /// Spawn both background tasks: heartbeat and extent update.
     ///
@@ -59,6 +68,8 @@ impl StreamManagerClient {
         store: Arc<ExtentNodeStore>,
         node_id: String,
         advertise_addr: String,
+        availability_zone: String,
+        placement_group: String,
         stream_manager_addrs: Vec<String>,
         heartbeat_interval_ms: u32,
         rpc_connect_timeout: Duration,
@@ -67,17 +78,21 @@ impl StreamManagerClient {
     ) -> Self {
         let (hb_shutdown_tx, hb_shutdown_rx) = oneshot::channel::<()>();
         let (upd_shutdown_tx, upd_shutdown_rx) = oneshot::channel::<()>();
+        let registration = NodeRegistration {
+            node_id,
+            advertise_addr,
+            availability_zone,
+            placement_group,
+        };
 
         // Heartbeat task — dedicated connection, no extent updates.
         let hb_store = Arc::clone(&store);
-        let hb_node_id = node_id.clone();
-        let hb_addr = advertise_addr.clone();
+        let hb_reg = registration.clone();
         let hb_sm_addrs = stream_manager_addrs.clone();
         let heartbeat_handle = tokio::spawn(async move {
             Self::heartbeat_loop(
                 hb_store,
-                hb_node_id,
-                hb_addr,
+                hb_reg,
                 hb_sm_addrs,
                 heartbeat_interval_ms,
                 hb_shutdown_rx,
@@ -89,14 +104,12 @@ impl StreamManagerClient {
 
         // Update task — dedicated connection for extent updates.
         let upd_store = Arc::clone(&store);
-        let upd_node_id = node_id;
-        let upd_addr = advertise_addr;
+        let upd_reg = registration;
         let upd_sm_addrs = stream_manager_addrs;
         let update_handle = tokio::spawn(async move {
             Self::update_loop(
                 upd_store,
-                upd_node_id,
-                upd_addr,
+                upd_reg,
                 upd_sm_addrs,
                 heartbeat_interval_ms,
                 upd_shutdown_rx,
@@ -145,8 +158,7 @@ impl StreamManagerClient {
     #[allow(clippy::too_many_arguments)]
     async fn heartbeat_loop(
         store: Arc<ExtentNodeStore>,
-        node_id: String,
-        advertise_addr: String,
+        registration: NodeRegistration,
         stream_manager_addrs: Vec<String>,
         heartbeat_interval_ms: u32,
         mut shutdown_rx: oneshot::Receiver<()>,
@@ -158,8 +170,7 @@ impl StreamManagerClient {
             let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
             match Self::heartbeat_session(
                 &store,
-                &node_id,
-                &advertise_addr,
+                &registration,
                 addr,
                 heartbeat_interval_ms,
                 &mut shutdown_rx,
@@ -194,17 +205,16 @@ impl StreamManagerClient {
     #[allow(clippy::too_many_arguments)]
     async fn heartbeat_session(
         store: &Arc<ExtentNodeStore>,
-        node_id: &str,
-        advertise_addr: &str,
+        registration: &NodeRegistration,
         stream_manager_addr: &str,
         heartbeat_interval_ms: u32,
         shutdown_rx: &mut oneshot::Receiver<()>,
         rpc_connect_timeout: Duration,
         rpc_request_timeout: Duration,
     ) -> Result<bool, StorageError> {
+        let node_id = registration.node_id.as_str();
         let mut framed = Self::connect_and_handshake(
-            node_id,
-            advertise_addr,
+            registration,
             stream_manager_addr,
             heartbeat_interval_ms,
             rpc_connect_timeout,
@@ -330,8 +340,7 @@ impl StreamManagerClient {
     #[allow(clippy::too_many_arguments)]
     async fn update_loop(
         store: Arc<ExtentNodeStore>,
-        node_id: String,
-        advertise_addr: String,
+        registration: NodeRegistration,
         stream_manager_addrs: Vec<String>,
         heartbeat_interval_ms: u32,
         mut shutdown_rx: oneshot::Receiver<()>,
@@ -346,8 +355,7 @@ impl StreamManagerClient {
             let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
             match Self::update_session(
                 &store,
-                &node_id,
-                &advertise_addr,
+                &registration,
                 addr,
                 heartbeat_interval_ms,
                 &mut shutdown_rx,
@@ -383,8 +391,7 @@ impl StreamManagerClient {
     #[allow(clippy::too_many_arguments)]
     async fn update_session(
         store: &Arc<ExtentNodeStore>,
-        node_id: &str,
-        advertise_addr: &str,
+        registration: &NodeRegistration,
         stream_manager_addr: &str,
         heartbeat_interval_ms: u32,
         shutdown_rx: &mut oneshot::Receiver<()>,
@@ -394,10 +401,10 @@ impl StreamManagerClient {
         pending_retry: &mut std::collections::VecDeque<ExtentUpdate>,
     ) -> Result<(), StorageError> {
         const MAX_PENDING_RETRY: usize = 4096;
+        let node_id = registration.node_id.as_str();
 
         let mut framed = Self::connect_and_handshake(
-            node_id,
-            advertise_addr,
+            registration,
             stream_manager_addr,
             heartbeat_interval_ms,
             rpc_connect_timeout,
@@ -514,8 +521,7 @@ impl StreamManagerClient {
 
     /// TCP connect + Connect handshake. Shared by both connections.
     async fn connect_and_handshake(
-        node_id: &str,
-        advertise_addr: &str,
+        registration: &NodeRegistration,
         stream_manager_addr: &str,
         heartbeat_interval_ms: u32,
         rpc_connect_timeout: Duration,
@@ -538,11 +544,17 @@ impl StreamManagerClient {
         })?;
         let mut framed = Framed::new(stream, FrameCodec);
 
-        // Send Connect.
-        let connect_payload = build_connect_payload(node_id, advertise_addr, heartbeat_interval_ms);
+        // Send Connect with node identity and AZ / placement-group topology in FlatBuffers metadata.
         let connect_frame = Frame::new(
-            VariableHeader::Connect { request_id: 0 },
-            Some(connect_payload),
+            VariableHeader::Connect {
+                request_id: 0,
+                node_id: registration.node_id.clone(),
+                addr: registration.advertise_addr.clone(),
+                heartbeat_interval_ms,
+                availability_zone: registration.availability_zone.clone(),
+                placement_group: registration.placement_group.clone(),
+            },
+            None,
         );
         tokio::time::timeout(rpc_request_timeout, framed.send(connect_frame))
             .await

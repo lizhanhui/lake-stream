@@ -120,7 +120,7 @@ impl Frame {
             | VariableHeader::QueryOffset { request_id, .. }
             | VariableHeader::QueryOffsetResp { request_id, .. }
             | VariableHeader::QueryOffsetRespError { request_id, .. }
-            | VariableHeader::Connect { request_id }
+            | VariableHeader::Connect { request_id, .. }
             | VariableHeader::ConnectAck { request_id }
             | VariableHeader::ConnectAckError { request_id, .. }
             | VariableHeader::Disconnect { request_id }

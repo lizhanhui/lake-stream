@@ -408,6 +408,11 @@ impl Frame {
                 let m = meta.message_as_connect().ok_or_else(missing)?;
                 VariableHeader::Connect {
                     request_id: m.request_id(),
+                    node_id: m.node_id().unwrap_or_default().to_string(),
+                    addr: m.addr().unwrap_or_default().to_string(),
+                    heartbeat_interval_ms: m.heartbeat_interval_ms(),
+                    availability_zone: m.availability_zone().unwrap_or_default().to_string(),
+                    placement_group: m.placement_group().unwrap_or_default().to_string(),
                 }
             }
             fb::Message::ConnectAck => {

@@ -461,20 +461,19 @@ Payload:
 
 ##### 0x10 CONNECT (Extent Node <-> Stream Manager)
 
-First frame after an Extent Node connects to Stream Manager. Stream Manager uses 1.5x `interval_ms` as the dead-node timeout.
+First frame after an Extent Node connects to Stream Manager. Registers the node's identity, advertise address, heartbeat interval, and optional topology (`availability_zone`, `placement_group`) directly in FlatBuffers `Message::Connect` metadata. Stream Manager uses 1.5x `heartbeat_interval_ms` as the dead-node timeout and persists `availability_zone` + `placement_group` in the `node` table for hierarchical fault-domain replica spreading.
 
 **Request (flag=0x00): EN -> SM**
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id    : u32]
-Payload:
-  [node_id_len  : u16]
-  [node_id      : bytes]  -- unique node identifier
-  [addr_len     : u16]
-  [addr         : bytes]  -- listen address (host:port)
-  [interval_ms  : u32]    -- heartbeat interval in milliseconds
+FlatBuffers Message::Connect (flags=0x00):
+  request_id            : uint32    -- correlates request/response
+  node_id               : string    -- unique node identifier
+  addr                  : string    -- advertised listen address (host:port)
+  heartbeat_interval_ms : uint32    -- heartbeat interval in milliseconds
+  availability_zone     : string    -- optional AZ identifier (e.g. "ap-guangzhou-3")
+  placement_group       : string    -- optional placement group / rack ID (e.g. "pg-rack-1")
+No Bulk Payload.
 ```
 
 **Ack (flag=0x01): SM -> EN**

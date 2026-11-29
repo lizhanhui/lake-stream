@@ -88,6 +88,16 @@ pub struct ExtentNodeConfig {
     /// Unique node identifier for registration with StreamManager.
     /// If empty, defaults to the advertise address (`{advertise_ip}:{port}`).
     pub node_id: String,
+    /// Availability zone where this ExtentNode runs (e.g. `"ap-guangzhou-3"`,
+    /// `"us-east-1a"`). Sent to StreamManager on `Connect` so replica sets
+    /// spread across distinct AZs to survive zone-level power/network outages.
+    /// Defaults to `""` (unspecified).
+    pub availability_zone: String,
+    /// Placement group / rack identifier within the availability zone (e.g.
+    /// `"pg-rack-1"`). Sent to StreamManager on `Connect` so replica sets
+    /// spread across distinct placement groups / racks to mitigate switch/PDU
+    /// outages. Defaults to `""` (unspecified).
+    pub placement_group: String,
     /// IP to bind the TCP listener on. Defaults to `0.0.0.0` (all interfaces).
     pub bind_ip: String,
     /// Port to listen on. Defaults to 9801.
@@ -195,6 +205,8 @@ impl Default for ExtentNodeConfig {
     fn default() -> Self {
         Self {
             node_id: String::new(),
+            availability_zone: String::new(),
+            placement_group: String::new(),
             bind_ip: "0.0.0.0".to_string(),
             port: 9801,
             advertise_ip: String::new(),
