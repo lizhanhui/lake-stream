@@ -301,6 +301,8 @@ pub struct StreamManagerConfig {
     pub mysql_password: String,
     /// MySQL database name.
     pub mysql_database: String,
+    /// Maximum MySQL connection pool size. Defaults to 32.
+    pub mysql_max_connections: u32,
     /// How often the heartbeat checker polls for expired nodes, in milliseconds.
     pub heartbeat_check_interval_ms: u32,
     /// Timeout (ms) for establishing an RPC TCP connection to ExtentNodes. Defaults to 500ms.
@@ -331,6 +333,7 @@ impl std::fmt::Debug for StreamManagerConfig {
             .field("mysql_username", &self.mysql_username)
             .field("mysql_password", &"<redacted>")
             .field("mysql_database", &self.mysql_database)
+            .field("mysql_max_connections", &self.mysql_max_connections)
             .field(
                 "heartbeat_check_interval_ms",
                 &self.heartbeat_check_interval_ms,
@@ -361,6 +364,7 @@ impl Default for StreamManagerConfig {
             mysql_username: "root".to_string(),
             mysql_password: "password".to_string(),
             mysql_database: "lake_stream".to_string(),
+            mysql_max_connections: 32,
             heartbeat_check_interval_ms: 3000,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_SM_REQUEST_TIMEOUT_MS,

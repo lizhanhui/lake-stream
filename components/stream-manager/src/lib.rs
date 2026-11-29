@@ -45,13 +45,19 @@ impl StreamManager {
         let mut task_handles = Vec::new();
 
         // 1. Connect to MySQL metadata store.
-        let store = MetadataStore::connect(&config.mysql_url())
-            .await
-            .expect("failed to connect to MySQL");
+        let store = MetadataStore::connect_with_max_connections(
+            &config.mysql_url(),
+            config.mysql_max_connections,
+        )
+        .await
+        .expect("failed to connect to MySQL");
         store.migrate().await.expect("failed to run migrations");
         info!(
-            "StreamManager connected to MySQL: {}:{} (database={})",
-            config.mysql_host, config.mysql_port, config.mysql_database
+            "StreamManager connected to MySQL: {}:{} (database={}, max_connections={})",
+            config.mysql_host,
+            config.mysql_port,
+            config.mysql_database,
+            config.mysql_max_connections
         );
 
         // 2. Bind TCP listener and get the actual bound address.
@@ -66,11 +72,25 @@ impl StreamManager {
         // 3. Create StreamManagerStore (stateless — all state lives in MySQL).
         let stream_manager_store = Arc::new(StreamManagerStore::new(store));
 
-        // 4. Reconcile metadata with EN state (catch up on missed UPDATE_EXTENT
-        //    notifications from any prior SM downtime).
+        // 4. Spawn accept loop BEFORE startup reconciliation so the bound port
+        //    actively serves requests without blocking behind unreachable ENs (#12).
+        let server_sm_store = Arc::clone(&stream_manager_store);
+        let server_shutdown = shutdown_tx.subscribe();
+        task_handles.push(tokio::spawn(async move {
+            server::Server::builder("StreamManager")
+                .listener(listener)
+                .handler(server_sm_store)
+                .shutdown(server_shutdown)
+                .build()
+                .run()
+                .await;
+        }));
+
+        // 5. Reconcile metadata with EN state concurrently with bounded parallelism
+        //    (repair unready extents and catch up on missed UPDATE_EXTENT notifications).
         stream_manager_store.reconcile_on_startup().await;
 
-        // 5. Start heartbeat checker with leadership lease (only the leader
+        // 6. Start heartbeat checker with leadership lease (only the leader
         //    runs failover; all SMs compete for the lease).
         let heartbeat_sm_store = Arc::clone(&stream_manager_store);
         let effective_port = if config.port == 0 {
@@ -95,18 +115,6 @@ impl StreamManager {
                 heartbeat_shutdown,
             )
             .await;
-        }));
-
-        // 6. Spawn accept loop.
-        let server_shutdown = shutdown_tx.subscribe();
-        task_handles.push(tokio::spawn(async move {
-            server::Server::builder("StreamManager")
-                .listener(listener)
-                .handler(stream_manager_store)
-                .shutdown(server_shutdown)
-                .build()
-                .run()
-                .await;
         }));
 
         StreamManager {

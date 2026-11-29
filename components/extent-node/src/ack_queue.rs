@@ -335,8 +335,18 @@ impl AckQueueInner {
                     None,
                 )
             };
-            // Best-effort send — if the client disconnected, the channel is closed.
-            let _ = ack.response_tx.try_send(frame);
+            // Log explicit warning on response queue overflow instead of silently
+            // dropping ACKs (#10); Closed simply means the client disconnected.
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                ack.response_tx.try_send(frame)
+            {
+                log::warn!(
+                    "response channel full for stream={} extent={} request_id={}, dropping deferred AppendAck",
+                    ack.stream_id,
+                    ack.extent_id,
+                    ack.request_id,
+                );
+            }
         }
 
         // Timeout sweep: only check clock when unresolved PendingAcks remain.

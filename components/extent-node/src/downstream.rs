@@ -163,7 +163,10 @@ impl DownstreamSender {
             .map_or(0, |p| p.len())
             .max(MIN_QUEUED_FRAME_BYTES);
         let prev = self.queued_bytes.fetch_add(frame_bytes, Ordering::AcqRel);
-        if prev.saturating_add(frame_bytes) > self.max_bytes {
+        // Allow a single valid frame into an empty queue (`prev == 0`) even if it
+        // exceeds `max_bytes` (e.g. a 33..64 MiB Append), so large single records
+        // can replicate without unconditionally quarantining secondaries (#9).
+        if prev > 0 && prev.saturating_add(frame_bytes) > self.max_bytes {
             self.queued_bytes.fetch_sub(frame_bytes, Ordering::Release);
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return Err(DownstreamSendError::Full);

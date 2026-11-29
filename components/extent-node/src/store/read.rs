@@ -100,7 +100,22 @@ impl ExtentNodeStore {
 
         match messages {
             Ok(messages) => {
-                let payload_bytes: u64 = messages.iter().map(|m| m.len() as u64).sum();
+                // Cap ReadResp payload to 32 MiB (safely below MAX_FRAME_BODY_LEN = 64 MiB)
+                // while always emitting at least 1 record so large multi-record reads never
+                // exceed the wire limit and drop the client TCP connection (#9).
+                const MAX_READ_RESP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+                let mut emit_count = 0usize;
+                let mut total_size = 0usize;
+                for msg in &messages {
+                    let rec_bytes = 4 + msg.len();
+                    if emit_count > 0 && total_size + rec_bytes > MAX_READ_RESP_PAYLOAD_BYTES {
+                        break;
+                    }
+                    total_size += rec_bytes;
+                    emit_count += 1;
+                }
+                let emitted = &messages[..emit_count];
+                let payload_bytes: u64 = emitted.iter().map(|m| m.len() as u64).sum();
                 if from_s3 {
                     self.metrics
                         .reads_s3_total
@@ -114,9 +129,8 @@ impl ExtentNodeStore {
                     .read_bytes_total
                     .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
 
-                let total_size: usize = messages.iter().map(|m| 4 + m.len()).sum();
                 let mut payload = BytesMut::with_capacity(total_size);
-                for msg in &messages {
+                for msg in emitted {
                     payload.put_u32(msg.len() as u32);
                     payload.extend_from_slice(msg);
                 }
@@ -125,7 +139,7 @@ impl ExtentNodeStore {
                         request_id: frame.request_id(),
                         stream_id,
                         offset,
-                        count: messages.len() as u32,
+                        count: emitted.len() as u32,
                     },
                     Some(payload.freeze()),
                 )

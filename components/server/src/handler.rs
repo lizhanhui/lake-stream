@@ -330,7 +330,9 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
     info!("[peer={peer} mode=deferred] accepted");
 
     let (read_half, mut write_half) = stream.into_split();
-    let (response_tx, mut response_rx) = mpsc::channel::<Frame>(1024);
+    // Generous per-connection response queue to prevent ACK drops under burst
+    // multiplexing across many streams (#10).
+    let (response_tx, mut response_rx) = mpsc::channel::<Frame>(16_384);
 
     // Write task: drain response channel and transmit via zero-copy scatter-gather `writev`.
     let writer_peer = peer.clone();
@@ -375,17 +377,30 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
         };
 
         if matches!(frame.variable_header, VariableHeader::Append { .. }) {
+            // Cap server-side coalesced batch size so downstream ForwardBatch frames
+            // stay well below DownstreamSender's 32 MiB byte budget (#9).
+            const MAX_COALESCED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+            const MAX_COALESCED_BATCH_FRAMES: usize = 1024;
+
             let batch_stream_id = frame.stream_id();
             let batch_epoch = frame.epoch();
+            let mut batch_bytes = frame.payload.as_ref().map_or(0, |p| p.len());
             batch.clear();
             batch.push(frame);
 
             // Greedily extend: only same-stream, same-client-epoch appends
-            // may share one optimized authorization decision.
-            while let Some(result) = framed_read.next().now_or_never() {
+            // may share one optimized authorization decision, bounded by bytes & count.
+            while batch.len() < MAX_COALESCED_BATCH_FRAMES
+                && batch_bytes < MAX_COALESCED_BATCH_BYTES
+                && let Some(result) = framed_read.next().now_or_never()
+            {
                 match result {
                     Some(Ok(next)) => {
-                        if same_append_batch(batch_stream_id, batch_epoch, &next) {
+                        let next_bytes = next.payload.as_ref().map_or(0, |p| p.len());
+                        if same_append_batch(batch_stream_id, batch_epoch, &next)
+                            && batch_bytes.saturating_add(next_bytes) <= MAX_COALESCED_BATCH_BYTES
+                        {
+                            batch_bytes += next_bytes;
                             batch.push(next);
                         } else {
                             // Save for next iteration — don't process inline.
@@ -428,15 +443,25 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             // Secondary replication fast path: greedily batch consecutive Forward
             // frames for the same (stream_id, extent_id, epoch) and emit a single
             // cumulative Watermark frame for the entire batch.
+            const MAX_COALESCED_FWD_BYTES: usize = 8 * 1024 * 1024;
+            const MAX_COALESCED_FWD_FRAMES: usize = 1024;
+
+            let mut fwd_bytes = frame.payload.as_ref().map_or(0, |p| p.len());
             batch.clear();
             batch.push(frame);
 
-            while let Some(result) = framed_read.next().now_or_never() {
+            while batch.len() < MAX_COALESCED_FWD_FRAMES
+                && fwd_bytes < MAX_COALESCED_FWD_BYTES
+                && let Some(result) = framed_read.next().now_or_never()
+            {
                 match result {
                     Some(Ok(next)) => {
+                        let next_bytes = next.payload.as_ref().map_or(0, |p| p.len());
                         if forward_batch_key(&next)
                             == Some((fwd_stream_id, fwd_extent_id, fwd_epoch))
+                            && fwd_bytes.saturating_add(next_bytes) <= MAX_COALESCED_FWD_BYTES
                         {
+                            fwd_bytes += next_bytes;
                             batch.push(next);
                         } else {
                             look_ahead = Some(next);

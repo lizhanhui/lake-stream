@@ -373,4 +373,49 @@ async fn record_extent_flushed_ordering_variants() {
     );
     let snap8_2 = get_extent(&store, s8, e8_2).await;
     assert_eq!(snap8_2.start_offset, 1000);
+
+    // ── Scenario 9: blocking.md #13 — empty 0-record sealed extent marked Flushed ──
+    let (s9, e9_1) = store
+        .create_stream_with_initial_extent(
+            "scenario9-empty-sealed",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:1".to_string(), 0),
+                ("127.0.0.1:2".to_string(), 1),
+            ],
+            Epoch(0),
+        )
+        .await
+        .expect("create RF=2 stream s9");
+    store
+        .bump_epoch_and_seal_allocate(
+            s9,
+            Epoch(0),
+            e9_1,
+            0,
+            &[
+                ("127.0.0.1:2".to_string(), 0),
+                ("127.0.0.1:3".to_string(), 1),
+            ],
+            &[],
+        )
+        .await
+        .expect("seal 0-record extent");
+    let snap9_1 = get_extent(&store, s9, e9_1).await;
+    assert_eq!(
+        snap9_1.state,
+        ExtentState::Flushed,
+        "0-record sealed extent must transition directly to Flushed (s3_key=None)"
+    );
+    assert!(snap9_1.s3_key.is_none());
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let stale9 = store.get_stale_sealed_extents(0).await.unwrap();
+    assert!(
+        stale9.iter().all(|r| r.stream_id != s9),
+        "0-record sealed extent must never be selected by get_stale_sealed_extents: {stale9:?}"
+    );
 }

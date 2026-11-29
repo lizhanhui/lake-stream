@@ -1163,13 +1163,20 @@ impl ClusterClient {
                 {
                     Ok(msgs) => Ok(msgs),
                     Err(retry_err) => {
-                        self.evict_extent_node_client(addr).await;
+                        if matches!(retry_err, StorageError::Network { .. }) {
+                            self.evict_extent_node_client(addr).await;
+                        }
                         Err(retry_err)
                     }
                 }
             }
             Err(e) => {
-                self.evict_extent_node_client(addr).await;
+                // Only evict the shared pooled TCP connection on transport errors;
+                // domain errors (UnknownStream, InvalidOffset, InternalError) leave
+                // the healthy socket intact for concurrent streams (#10).
+                if matches!(e, StorageError::Network { .. }) {
+                    self.evict_extent_node_client(addr).await;
+                }
                 Err(e)
             }
         }
@@ -1298,8 +1305,8 @@ impl ClusterClient {
                         .build(),
                     );
                 }
-                Err(StorageError::ExtentSealed { .. }) | Err(StorageError::Network { .. }) => {
-                    self.evict_extent_node_client(&route.primary_addr).await;
+                Err(StorageError::ExtentSealed { .. }) => {
+                    // Connection is healthy; seal via SM without evicting shared EN socket (#10).
                     let sm = self.get_sm_client().await?;
                     if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
                         && !new_primary.is_empty()
@@ -1313,6 +1320,37 @@ impl ClusterClient {
                         );
                     } else {
                         self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(
+                        NetworkSnafu {
+                            message: format!("extent sealed on {}, retrying", route.primary_addr),
+                        }
+                        .build(),
+                    );
+                }
+                Err(StorageError::Network { .. }) => {
+                    // Refresh route first: if SM already moved the stream to a new epoch/primary,
+                    // switch cleanly without triggering a false sm.seal() storm (#10).
+                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let route_changed = refreshed.as_ref().is_some_and(|r| {
+                        r.epoch != route.epoch || r.primary_addr != route.primary_addr
+                    });
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    if !route_changed {
+                        let sm = self.get_sm_client().await?;
+                        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                            && !new_primary.is_empty()
+                        {
+                            self.routes.lock().await.insert(
+                                stream_id,
+                                StreamRoute {
+                                    epoch: new_epoch,
+                                    primary_addr: new_primary,
+                                },
+                            );
+                        } else {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
                     }
                     last_err = Some(
                         NetworkSnafu {
@@ -1385,8 +1423,7 @@ impl ClusterClient {
                         .build(),
                     );
                 }
-                Err(StorageError::ExtentSealed { .. }) | Err(StorageError::Network { .. }) => {
-                    self.evict_extent_node_client(&route.primary_addr).await;
+                Err(StorageError::ExtentSealed { .. }) => {
                     let sm = self.get_sm_client().await?;
                     if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
                         && !new_primary.is_empty()
@@ -1400,6 +1437,38 @@ impl ClusterClient {
                         );
                     } else {
                         self.routes.lock().await.remove(&stream_id);
+                    }
+                    last_err = Some(
+                        NetworkSnafu {
+                            message: format!(
+                                "extent sealed on {} during append_batch, retrying",
+                                route.primary_addr
+                            ),
+                        }
+                        .build(),
+                    );
+                }
+                Err(StorageError::Network { .. }) => {
+                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let route_changed = refreshed.as_ref().is_some_and(|r| {
+                        r.epoch != route.epoch || r.primary_addr != route.primary_addr
+                    });
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    if !route_changed {
+                        let sm = self.get_sm_client().await?;
+                        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                            && !new_primary.is_empty()
+                        {
+                            self.routes.lock().await.insert(
+                                stream_id,
+                                StreamRoute {
+                                    epoch: new_epoch,
+                                    primary_addr: new_primary,
+                                },
+                            );
+                        } else {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
                     }
                     last_err = Some(
                         NetworkSnafu {

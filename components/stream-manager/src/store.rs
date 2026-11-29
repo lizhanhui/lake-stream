@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::allocator::Allocator;
@@ -45,32 +47,118 @@ pub struct SealResolution {
     pub reconciled_extents: Vec<(ExtentId, u64, u64, common::types::ExtentState)>,
 }
 
-/// Sends SealExtentNodePrepare to the EN and parses SealExtentNodeResp.
-async fn seal_extent_node_static(
+/// Persistent per-ExtentNode TCP connection pool for StreamManager control RPCs.
+///
+/// Eliminates ephemeral `TIME_WAIT` socket churn during failovers/flushes and
+/// keeps `StreamClient` writer tasks alive for fire-and-forget `ForwardFlushed`
+/// frames (fixing the 10ms sleep-and-abort race — blocking.md #12).
+#[derive(Clone, Default)]
+struct EnClientPool {
+    clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<client::StreamClient>>>>,
+    next_request_id: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl EnClientPool {
+    fn alloc_request_id(&self) -> u32 {
+        self.next_request_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+    async fn get(&self, addr: &str) -> Result<Arc<client::StreamClient>, StorageError> {
+        if let Some(existing) = self.clients.lock().await.get(addr).cloned() {
+            return Ok(existing);
+        }
+        let fresh = Arc::new(client::StreamClient::connect(addr).await?);
+        let mut map = self.clients.lock().await;
+        let entry = map
+            .entry(addr.to_string())
+            .or_insert_with(|| Arc::clone(&fresh));
+        Ok(Arc::clone(entry))
+    }
+
+    async fn evict(&self, addr: &str, failed: &Arc<client::StreamClient>) {
+        let mut map = self.clients.lock().await;
+        if map.get(addr).is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            map.remove(addr);
+        }
+    }
+
+    /// Send a request-response frame over a pooled connection, retrying once on
+    /// stale pooled `StorageError::Network`.
+    async fn send_request(&self, addr: &str, frame: Frame) -> Result<Frame, StorageError> {
+        let had_pooled = self.clients.lock().await.contains_key(addr);
+        let c = self.get(addr).await?;
+        match c.send_frame(frame.clone()).await {
+            Ok(resp) => Ok(resp),
+            Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
+                self.evict(addr, &c).await;
+                let fresh = self.get(addr).await?;
+                match fresh.send_frame(frame).await {
+                    Ok(resp) => Ok(resp),
+                    Err(retry_err) => {
+                        if matches!(retry_err, StorageError::Network { .. }) {
+                            self.evict(addr, &fresh).await;
+                        }
+                        Err(retry_err)
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(e, StorageError::Network { .. }) {
+                    self.evict(addr, &c).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Send a fire-and-forget frame over a persistent pooled connection (no
+    /// immediate `Drop`/abort race on the writer task), retrying once on error.
+    async fn send_no_response(&self, addr: &str, frame: Frame) -> Result<(), StorageError> {
+        let had_pooled = self.clients.lock().await.contains_key(addr);
+        let c = self.get(addr).await?;
+        match c.send_frame_no_response(frame.clone()).await {
+            Ok(()) => Ok(()),
+            Err(_) if had_pooled => {
+                self.evict(addr, &c).await;
+                let fresh = self.get(addr).await?;
+                let res = fresh.send_frame_no_response(frame).await;
+                if res.is_err() {
+                    self.evict(addr, &fresh).await;
+                }
+                res
+            }
+            Err(e) => {
+                self.evict(addr, &c).await;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Sends SealExtentNodePrepare to the EN using a pooled connection and parses SealExtentNodeResp.
+async fn seal_extent_node_pooled(
+    pool: &EnClientPool,
     addr: &str,
     stream_id: StreamId,
     epoch: Epoch,
     extent_id_from: ExtentId,
     start_offset: u64,
 ) -> Result<SealPrepareReply, StorageError> {
-    let client = client::StreamClient::connect(addr).await.map_err(|e| {
-        InternalSnafu {
-            message: format!("connect to ExtentNode {addr} for Seal: {e}"),
-        }
-        .build()
-    })?;
-
-    let resp = client
-        .send_frame(Frame::new(
-            VariableHeader::SealExtentNodePrepare {
-                request_id: 0,
-                stream_id,
-                epoch,
-                extent_id_from,
-                start_offset,
-            },
-            None,
-        ))
+    let resp = pool
+        .send_request(
+            addr,
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: pool.alloc_request_id(),
+                    stream_id,
+                    epoch,
+                    extent_id_from,
+                    start_offset,
+                },
+                None,
+            ),
+        )
         .await
         .map_err(|e| {
             InternalSnafu {
@@ -113,27 +201,24 @@ async fn seal_extent_node_static(
 }
 
 /// Query an ExtentNode for all extents it holds for a stream (used during recovery/reconciliation).
-async fn report_extents_from_node_static(
+async fn report_extents_from_node_pooled(
+    pool: &EnClientPool,
     addr: &str,
     stream_id: StreamId,
     epoch: Epoch,
 ) -> Result<Vec<(ExtentId, u64, u64, common::types::ExtentState)>, StorageError> {
-    let client = client::StreamClient::connect(addr).await.map_err(|e| {
-        InternalSnafu {
-            message: format!("connect to ExtentNode {addr} for ReportExtents: {e}"),
-        }
-        .build()
-    })?;
-
-    let resp = client
-        .send_frame(Frame::new(
-            VariableHeader::ReportExtents {
-                request_id: 0,
-                stream_id,
-                epoch,
-            },
-            None,
-        ))
+    let resp = pool
+        .send_request(
+            addr,
+            Frame::new(
+                VariableHeader::ReportExtents {
+                    request_id: pool.alloc_request_id(),
+                    stream_id,
+                    epoch,
+                },
+                None,
+            ),
+        )
         .await
         .map_err(|e| {
             InternalSnafu {
@@ -169,12 +254,17 @@ async fn report_extents_from_node_static(
 pub struct StreamManagerStore {
     store: MetadataStore,
     allocator: Allocator,
+    en_pool: EnClientPool,
 }
 
 impl StreamManagerStore {
     pub fn new(store: MetadataStore) -> Self {
         let allocator = Allocator::new(store.clone());
-        Self { store, allocator }
+        Self {
+            store,
+            allocator,
+            en_pool: EnClientPool::default(),
+        }
     }
 
     /// Access the underlying MetadataStore (e.g., for heartbeat checker).
@@ -221,98 +311,95 @@ impl StreamManagerStore {
             streams.len()
         );
 
+        const MAX_CONCURRENT_RECONCILE: usize = 16;
         let mut reconciled = 0u32;
         let mut skipped = 0u32;
 
-        for (stream_id, epoch) in &streams {
-            // Find the active extent to look up the Primary's address.
-            let active = match self.store.get_active_extent(*stream_id).await {
-                Ok(Some(ext)) => ext,
-                Ok(None) => {
-                    // Active extent may have been sealed between our query and now.
-                    continue;
-                }
-                Err(e) => {
-                    warn!(
-                        "startup reconciliation: get_active_extent for stream {:?}: {e}",
-                        stream_id
-                    );
-                    skipped += 1;
-                    continue;
-                }
-            };
+        for batch in streams.chunks(MAX_CONCURRENT_RECONCILE) {
+            let futs = batch.iter().map(|&(stream_id, epoch)| async move {
+                let active = match self.store.get_active_extent(stream_id).await {
+                    Ok(Some(ext)) => ext,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        warn!(
+                            "startup reconciliation: get_active_extent for stream {:?}: {e}",
+                            stream_id
+                        );
+                        return Some(false);
+                    }
+                };
 
-            let replicas = match self.store.get_replicas(*stream_id, active.epoch).await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(
-                        "startup reconciliation: get_replicas for stream {:?}: {e}",
-                        stream_id
-                    );
-                    skipped += 1;
-                    continue;
-                }
-            };
+                let replicas = match self.store.get_replicas(stream_id, active.epoch).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(
+                            "startup reconciliation: get_replicas for stream {:?}: {e}",
+                            stream_id
+                        );
+                        return Some(false);
+                    }
+                };
 
-            let primary_addr = match replicas.iter().find(|r| r.role == 0) {
-                Some(r) => r.node_addr.clone(),
-                None => {
-                    warn!(
-                        "startup reconciliation: no primary replica for stream {:?}",
-                        stream_id
-                    );
-                    skipped += 1;
-                    continue;
-                }
-            };
+                let primary_addr = match replicas.iter().find(|r| r.role == 0) {
+                    Some(r) => r.node_addr.clone(),
+                    None => {
+                        warn!(
+                            "startup reconciliation: no primary replica for stream {:?}",
+                            stream_id
+                        );
+                        return Some(false);
+                    }
+                };
 
-            // Query the Primary EN for all extents at this epoch.
-            let en_extents = match tokio::time::timeout(
-                Duration::from_secs(2),
-                report_extents_from_node_static(&primary_addr, *stream_id, *epoch),
-            )
-            .await
-            {
-                Ok(Ok(extents)) => extents,
-                Ok(Err(e)) => {
-                    warn!(
-                        "startup reconciliation: REPORT_EXTENTS to {primary_addr} for stream {:?}: {e}",
-                        stream_id
-                    );
-                    skipped += 1;
-                    continue;
-                }
-                Err(_) => {
-                    warn!(
-                        "startup reconciliation: REPORT_EXTENTS to {primary_addr} timed out for stream {:?}",
-                        stream_id
-                    );
-                    skipped += 1;
-                    continue;
-                }
-            };
-
-            if en_extents.is_empty() {
-                continue;
-            }
-
-            // Reconcile: upsert any missing extents into MySQL, copy replicas.
-            if let Err(e) = self
-                .store
-                .reconcile_extents(*stream_id, *epoch, &en_extents)
+                let en_extents = match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    report_extents_from_node_pooled(&self.en_pool, &primary_addr, stream_id, epoch),
+                )
                 .await
-            {
-                warn!(
-                    "startup reconciliation: reconcile_extents for stream {:?}: {e}",
-                    stream_id
-                );
-                skipped += 1;
-                continue;
+                {
+                    Ok(Ok(extents)) => extents,
+                    Ok(Err(e)) => {
+                        warn!(
+                            "startup reconciliation: REPORT_EXTENTS to {primary_addr} for stream {:?}: {e}",
+                            stream_id
+                        );
+                        return Some(false);
+                    }
+                    Err(_) => {
+                        warn!(
+                            "startup reconciliation: REPORT_EXTENTS to {primary_addr} timed out for stream {:?}",
+                            stream_id
+                        );
+                        return Some(false);
+                    }
+                };
+
+                if en_extents.is_empty() {
+                    return None;
+                }
+
+                if let Err(e) = self
+                    .store
+                    .reconcile_extents(stream_id, epoch, &en_extents)
+                    .await
+                {
+                    warn!(
+                        "startup reconciliation: reconcile_extents for stream {:?}: {e}",
+                        stream_id
+                    );
+                    return Some(false);
+                }
+
+                Some(true)
+            });
+
+            for res in future::join_all(futs).await {
+                match res {
+                    Some(true) => reconciled += 1,
+                    Some(false) => skipped += 1,
+                    None => {}
+                }
             }
-
-            // No per-extent replica copy needed — replicas are at (stream, epoch) level.
-
-            reconciled += 1;
         }
 
         info!(
@@ -347,27 +434,22 @@ impl StreamManagerStore {
         let eid = extent_id;
 
         let result = tokio::time::timeout(Duration::from_millis(1000), async {
-            let client = client::StreamClient::connect(&addr).await.map_err(|e| {
-                InternalSnafu {
-                    message: format!(
-                        "connect to Primary ExtentNode {addr} for RegisterExtent: {e}"
+            let resp = self
+                .en_pool
+                .send_request(
+                    &addr,
+                    Frame::new(
+                        VariableHeader::RegisterExtent {
+                            request_id: self.en_pool.alloc_request_id(),
+                            extent_id: eid,
+                            role: 0, // Primary
+                            start_offset: Offset(start_offset),
+                            config,
+                            replica_addrs,
+                        },
+                        None,
                     ),
-                }
-                .build()
-            })?;
-
-            let resp = client
-                .send_frame(Frame::new(
-                    VariableHeader::RegisterExtent {
-                        request_id: 0,
-                        extent_id: eid,
-                        role: 0, // Primary
-                        start_offset: Offset(start_offset),
-                        config,
-                        replica_addrs,
-                    },
-                    None,
-                ))
+                )
                 .await
                 .map_err(|e| {
                     InternalSnafu {
@@ -880,7 +962,14 @@ impl StreamManagerStore {
         if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
                 primary_probe_timeout,
-                seal_extent_node_static(addr, stream_id, epoch, extent_id, start_offset),
+                seal_extent_node_pooled(
+                    &self.en_pool,
+                    addr,
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    start_offset,
+                ),
             )
             .await
             {
@@ -947,11 +1036,19 @@ impl StreamManagerStore {
         // seal Secondaries ONLY (never re-probe the failed Primary — ISSUE3-004).
         let mut seal_futures = Vec::with_capacity(secondary_replicas.len());
         for (addr, role) in &secondary_replicas {
+            let pool = self.en_pool.clone();
             let addr = addr.clone();
             let role = *role;
             seal_futures.push(async move {
-                let result =
-                    seal_extent_node_static(&addr, stream_id, epoch, extent_id, start_offset).await;
+                let result = seal_extent_node_pooled(
+                    &pool,
+                    &addr,
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    start_offset,
+                )
+                .await;
                 (addr, role, result)
             });
         }
@@ -1207,35 +1304,29 @@ impl StreamManagerStore {
         end_offset: u64,
     ) {
         for replica in replicas {
+            let pool = self.en_pool.clone();
             let addr = replica.node_addr.clone();
             tokio::spawn(async move {
-                match client::StreamClient::connect(&addr).await {
-                    Ok(c) => {
-                        let frame = rpc::frame::Frame::new(
-                            rpc::frame::VariableHeader::SealExtentNodeCommit {
-                                request_id: 0,
-                                stream_id,
-                                extent_id,
-                                epoch,
-                                start_offset,
-                                end_offset,
-                            },
-                            None,
+                let frame = rpc::frame::Frame::new(
+                    rpc::frame::VariableHeader::SealExtentNodeCommit {
+                        request_id: pool.alloc_request_id(),
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        start_offset,
+                        end_offset,
+                    },
+                    None,
+                );
+                match pool.send_request(&addr, frame).await {
+                    Ok(resp) => {
+                        log::debug!(
+                            "seal phase 2 commit to {addr} succeeded: {:?}",
+                            resp.opcode()
                         );
-                        match c.send_frame(frame).await {
-                            Ok(resp) => {
-                                log::debug!(
-                                    "seal phase 2 commit to {addr} succeeded: {:?}",
-                                    resp.opcode()
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!("seal phase 2 commit to {addr} failed: {e}");
-                            }
-                        }
                     }
                     Err(e) => {
-                        log::warn!("seal phase 2 commit connect to {addr} failed: {e}");
+                        log::warn!("seal phase 2 commit to {addr} failed: {e}");
                     }
                 }
             });
@@ -1819,36 +1910,23 @@ impl StreamManagerStore {
             }
         };
         for replica in replicas.into_iter().filter(|r| r.is_alive) {
+            let pool = self.en_pool.clone();
             let addr = replica.node_addr;
             let sid = stream_id;
             let eid = extent_id;
             let ep = epoch;
             tokio::spawn(async move {
-                match client::StreamClient::connect(&addr).await {
-                    Ok(c) => {
-                        let frame = Frame::new(
-                            VariableHeader::ForwardFlushed {
-                                stream_id: sid,
-                                extent_id: eid,
-                                epoch: ep,
-                            },
-                            None,
-                        );
-                        if let Err(e) = c.send_frame_no_response(frame).await {
-                            log::warn!(
-                                "broadcast_forward_flushed: failed to send to {}: {e}",
-                                addr
-                            );
-                        }
-                        // Brief sleep to let the writer flush before drop.
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "broadcast_forward_flushed: failed to connect to {}: {e}",
-                            addr
-                        );
-                    }
+                let frame = Frame::new(
+                    VariableHeader::ForwardFlushed {
+                        stream_id: sid,
+                        extent_id: eid,
+                        epoch: ep,
+                    },
+                    None,
+                );
+                // Sent over the persistent pooled EN client — no 10ms sleep/abort race (#12).
+                if let Err(e) = pool.send_no_response(&addr, frame).await {
+                    log::warn!("broadcast_forward_flushed: failed to send to {addr}: {e}");
                 }
             });
         }
@@ -1923,6 +2001,7 @@ impl StreamManagerStore {
     ) {
         let mut sent_count = 0u32;
         for replica in replicas {
+            let pool = self.en_pool.clone();
             let addr = replica.node_addr.clone();
             let sid = stream_id;
             let eid = extent_id;
@@ -1931,33 +2010,26 @@ impl StreamManagerStore {
             let eo = end_offset;
             let tag = caller.to_string();
             tokio::spawn(async move {
-                match client::StreamClient::connect(&addr).await {
-                    Ok(c) => {
-                        let frame = rpc::frame::Frame::new(
-                            rpc::frame::VariableHeader::FlushExtent {
-                                request_id: 0,
-                                stream_id: sid,
-                                extent_id: eid,
-                                epoch: ep,
-                                start_offset: so,
-                                end_offset: eo,
-                            },
-                            None,
+                let frame = rpc::frame::Frame::new(
+                    rpc::frame::VariableHeader::FlushExtent {
+                        request_id: pool.alloc_request_id(),
+                        stream_id: sid,
+                        extent_id: eid,
+                        epoch: ep,
+                        start_offset: so,
+                        end_offset: eo,
+                    },
+                    None,
+                );
+                match pool.send_request(&addr, frame).await {
+                    Ok(resp) => {
+                        log::info!(
+                            "{tag}: FlushExtent to {addr} for stream={sid} extent={eid} responded: {:?}",
+                            resp.opcode(),
                         );
-                        match c.send_frame(frame).await {
-                            Ok(resp) => {
-                                log::info!(
-                                    "{tag}: FlushExtent to {addr} for stream={sid} extent={eid} responded: {:?}",
-                                    resp.opcode(),
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!("{tag}: FlushExtent send to {addr} failed: {e}",);
-                            }
-                        }
                     }
                     Err(e) => {
-                        log::warn!("{tag}: FlushExtent connect to {addr} failed: {e}",);
+                        log::warn!("{tag}: FlushExtent send to {addr} failed: {e}",);
                     }
                 }
             });

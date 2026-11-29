@@ -38,7 +38,10 @@ CREATE TABLE extent (
     sealed_at     DATETIME(3) NULL,
     flushed_at    DATETIME(3) NULL,
     PRIMARY KEY (stream_id, extent_id),
-    INDEX idx_stream_state (stream_id, state)
+    INDEX idx_stream_state (stream_id, state),
+    INDEX idx_state_sealed_at (state, sealed_at),
+    INDEX idx_state_ready (state, primary_ready),
+    INDEX idx_stream_end_offset (stream_id, end_offset)
 );
 
 CREATE TABLE stream_sequence (
@@ -56,7 +59,8 @@ CREATE TABLE node (
     state                 TINYINT NOT NULL DEFAULT 1,
     availability_zone     VARCHAR(128) NOT NULL DEFAULT '',
     placement_group       VARCHAR(128) NOT NULL DEFAULT '',
-    incarnation_id        BIGINT UNSIGNED NOT NULL DEFAULT 0
+    incarnation_id        BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    INDEX idx_node_addr (addr)
 );
 
 CREATE TABLE node_metrics (

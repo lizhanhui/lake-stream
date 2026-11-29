@@ -100,8 +100,16 @@ pub struct MetadataStore {
 }
 
 impl MetadataStore {
-    /// Connect to MySQL and return a MetadataStore.
+    /// Connect to MySQL with the default pool size (32) and return a MetadataStore.
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
+        Self::connect_with_max_connections(url, 32).await
+    }
+
+    /// Connect to MySQL with an explicit `max_connections` pool limit (#11).
+    pub async fn connect_with_max_connections(
+        url: &str,
+        max_connections: u32,
+    ) -> Result<Self, StorageError> {
         // MySQL servers with binary collation (e.g. utf8mb4_0900_bin) return
         // VARCHAR columns as VARBINARY, which sqlx cannot decode into Rust
         // String. Append charset to URL and set on options for belt-and-suspenders.
@@ -119,7 +127,7 @@ impl MetadataStore {
         let options = options.charset("utf8mb4");
 
         let pool = MySqlPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_connections.max(1))
             .connect_with(options)
             .await
             .context(DatabaseSnafu {
@@ -685,6 +693,23 @@ impl MetadataStore {
             message: "seal remaining active extents at old epoch",
         })?;
 
+        // Step 3c: Empty (0-record) sealed extents have nothing to upload to S3;
+        // mark them Flushed directly (s3_key = NULL) so the stale-flush DR scanner
+        // never retries them indefinitely (#13).
+        sqlx::query(
+            "UPDATE extent SET state = ?, flushed_at = NOW(3) \
+             WHERE stream_id = ? AND epoch = ? AND state = ? AND start_offset = end_offset",
+        )
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "mark empty sealed extents flushed",
+        })?;
+
         // Step 4: Lock and increment stream_sequence atomically.
         sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ? FOR UPDATE")
             .bind(stream_id.0)
@@ -1042,12 +1067,48 @@ impl MetadataStore {
             message: "describe_stream_extents",
         })?;
 
+        // Batch-fetch replicas for all epochs of `stream_id` in a single query
+        // instead of N+1 per-extent queries (#11).
+        let replica_rows = sqlx::query(
+            "SELECT r.epoch, r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
+                    r.node_incarnation, n.incarnation_id AS current_incarnation \
+             FROM stream_replica r \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+             WHERE r.stream_id = ? \
+             ORDER BY r.epoch, r.role",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(stream_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_stream_extents (replicas)",
+        })?;
+
+        let mut replicas_by_epoch: HashMap<Epoch, Vec<ReplicaDetail>> = HashMap::new();
+        for r in replica_rows {
+            let epoch = Epoch(r.get::<i32, _>("epoch") as u32);
+            let state_val = r.get::<i8, _>("node_state") as u8;
+            let replica_inc = r.get::<u64, _>("node_incarnation");
+            let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
+            let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
+            replicas_by_epoch
+                .entry(epoch)
+                .or_default()
+                .push(ReplicaDetail {
+                    node_addr: r.get("node_addr"),
+                    role: r.get::<i8, _>("role") as u8,
+                    is_alive: state_val == NodeState::Alive.as_u8() && incarnation_matches,
+                });
+        }
+
         let mut result = Vec::with_capacity(extent_rows.len());
         for row in extent_rows {
             let ext = Self::map_extent_row(row);
-            let replicas = self
-                .get_replicas_with_liveness(stream_id, ext.epoch)
-                .await?;
+            let replicas = replicas_by_epoch
+                .get(&ext.epoch)
+                .cloned()
+                .unwrap_or_default();
             result.push(ExtentInfo {
                 extent_id: ext.extent_id.0,
                 start_offset: ext.start_offset,
@@ -1457,6 +1518,7 @@ impl MetadataStore {
              FROM extent e \
              JOIN stream s ON e.stream_id = s.stream_id \
              WHERE e.state = ? \
+               AND e.start_offset < e.end_offset \
                AND e.sealed_at IS NOT NULL \
                AND e.sealed_at < NOW(3) - INTERVAL ? SECOND \
                AND s.storage_class = 0 \
@@ -1756,6 +1818,11 @@ impl MetadataStore {
     ///
     /// Updates end_offset for the extent if the reported offset is larger than
     /// the current value. Only updates Active extents. Idempotent and epoch-validated.
+    /// Update periodic write progress for an active extent (observability).
+    ///
+    /// Executed as a single lock-free monotonic `UPDATE` filtered by `(stream_id,
+    /// extent_id, epoch, state = Active)` — avoiding `SELECT ... FROM stream FOR UPDATE`
+    /// lock contention every 5s across active streams (#11).
     pub async fn record_extent_progress(
         &self,
         stream_id: StreamId,
@@ -1763,58 +1830,21 @@ impl MetadataStore {
         extent_id: ExtentId,
         current_offset: u64,
     ) -> Result<(), StorageError> {
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection",
-        })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "begin transaction",
-        })?;
-
-        // Validate epoch matches current stream epoch.
-        let row = sqlx::query("SELECT epoch FROM stream WHERE stream_id = ? FOR UPDATE")
-            .bind(stream_id.0)
-            .fetch_optional(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "lock stream",
-            })?;
-
-        if let Some(row) = row {
-            let current_epoch = Epoch(row.get::<i32, _>("epoch") as u32);
-            if epoch != current_epoch {
-                // Stale notification from an old epoch — skip.
-                tx.commit()
-                    .await
-                    .context(DatabaseSnafu { message: "commit" })?;
-                return Ok(());
-            }
-        } else {
-            return InternalSnafu {
-                message: format!("stream {:?} not found", stream_id),
-            }
-            .fail();
-        }
-
-        // Update end_offset only if the new value is larger (monotonic progress).
         sqlx::query(
             "UPDATE extent SET end_offset = ? \
-             WHERE stream_id = ? AND extent_id = ? AND state = ? AND end_offset < ?",
+             WHERE stream_id = ? AND extent_id = ? AND epoch = ? AND state = ? AND end_offset < ?",
         )
         .bind(current_offset as i64)
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
+        .bind(epoch.0 as i32)
         .bind(ExtentState::Active.as_u8())
         .bind(current_offset as i64)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
             message: "update extent progress",
         })?;
-
-        tx.commit()
-            .await
-            .context(DatabaseSnafu { message: "commit" })?;
-
         Ok(())
     }
 
