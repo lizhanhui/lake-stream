@@ -1,0 +1,33 @@
+{{- if .Values.streamManager.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-stream-manager
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: stream-manager
+spec:
+  minAvailable: {{ .Values.streamManager.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: stream-manager
+{{- end }}
+{{- if and .Values.streamManager.pdb.enabled .Values.extentNode.pdb.enabled }}
+---
+{{- end }}
+{{- if .Values.extentNode.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-extent-node
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: extent-node
+spec:
+  maxUnavailable: {{ .Values.extentNode.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: extent-node
+{{- end }}

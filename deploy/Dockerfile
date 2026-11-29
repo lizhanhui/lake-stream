@@ -1,33 +1,69 @@
 # ── Builder stage ─────────────────────────────────────────────────────────────
-FROM rust:latest AS builder
+# Pin explicit base image versions instead of mutable `latest` tags.
+ARG RUST_IMAGE=rust:1.93-trixie
+ARG RUNTIME_IMAGE=debian:trixie-slim
+ARG FLATC_VERSION=25.2.10
+ARG BUILD_BENCHMARK=false
+
+FROM ${RUST_IMAGE} AS builder
+
+ARG FLATC_VERSION
+ARG BUILD_BENCHMARK
+ARG TARGETARCH
+
+# Install flatc (exact version matching flatbuffers crate in Cargo.toml) and build deps.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl unzip pkg-config libssl-dev \
+    && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+        curl -fsSL "https://github.com/google/flatbuffers/releases/download/v${FLATC_VERSION}/Linux.flatc.binary.g++-13.zip" -o /tmp/flatc.zip \
+        && unzip -o /tmp/flatc.zip -d /usr/local/bin \
+        && rm -f /tmp/flatc.zip; \
+       else \
+        apt-get install -y --no-install-recommends cmake g++ make \
+        && curl -fsSL "https://github.com/google/flatbuffers/archive/refs/tags/v${FLATC_VERSION}.tar.gz" -o /tmp/flatbuffers.tar.gz \
+        && tar -xzf /tmp/flatbuffers.tar.gz -C /tmp \
+        && cmake -S "/tmp/flatbuffers-${FLATC_VERSION}" -B /tmp/flatbuffers-build \
+            -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=OFF \
+        && cmake --build /tmp/flatbuffers-build --target flatc -j "$(nproc)" \
+        && install -m 0755 /tmp/flatbuffers-build/flatc /usr/local/bin/flatc \
+        && rm -rf /tmp/flatbuffers.tar.gz "/tmp/flatbuffers-${FLATC_VERSION}" /tmp/flatbuffers-build; \
+       fi \
+    && chmod +x /usr/local/bin/flatc \
+    && flatc --version \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY . .
 
-COPY deploy/config.toml $HOME/.cargo/config.toml
+# Official rust images set CARGO_HOME=/usr/local/cargo.
+COPY deploy/config.toml /usr/local/cargo/config.toml
 
-# Build release binaries and benchmark.
-RUN cargo build --release --bin stream-manager --bin extent-node \
-    && cargo build --release --bench pipeline_append_cluster
+# Build release binaries (and optionally the cluster benchmark binary).
+RUN mkdir -p /out \
+    && cargo build --release --bin stream-manager --bin extent-node \
+    && cp /build/target/release/stream-manager /out/stream-manager \
+    && cp /build/target/release/extent-node /out/extent-node \
+    && if [ "${BUILD_BENCHMARK}" = "true" ]; then \
+        cargo build --release --bench pipeline_append_cluster \
+        && bench_bin="$(find /build/target/release/deps -maxdepth 1 -type f -executable -name 'pipeline_append_cluster-*' | head -n 1)" \
+        && cp "${bench_bin}" /out/pipeline_append_cluster; \
+       fi
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-FROM debian:trixie-slim
+FROM ${RUNTIME_IMAGE}
 
+# netcat-openbsd provides `nc` used by Helm init containers / health checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+        ca-certificates libssl3 netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 --system lakestream \
+    && useradd --uid 10001 --gid 10001 --system --create-home --shell /bin/bash lakestream
 
 WORKDIR /app
 
-# Copy binaries from builder.
-COPY --from=builder /build/target/release/stream-manager /app/stream-manager
-COPY --from=builder /build/target/release/extent-node /app/extent-node
+COPY --from=builder --chown=10001:10001 /out/ /app/
 
-# Benchmark binary lives under target/release/deps/ with a hash suffix;
-# the build also produces a symlink-like name under target/release/.
-# Copy all matching benchmark binaries.
-COPY --from=builder /build/target/release/deps/pipeline_append_cluster-* /app/
-RUN ln -sf /app/pipeline_append_cluster-* /app/pipeline_append_cluster || true
+USER 10001:10001
 
 # Default entrypoint — overridden per container in Helm templates.
 ENTRYPOINT ["/bin/bash"]

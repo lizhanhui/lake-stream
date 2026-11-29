@@ -8,6 +8,7 @@ metadata:
 spec:
   serviceName: {{ .Release.Name }}-extent-node
   replicas: {{ .Values.extentNode.replicas }}
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
@@ -15,13 +16,57 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "lake-stream.labels" . | nindent 8 }}
         app.kubernetes.io/component: extent-node
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-en.yaml") . | sha256sum }}
+        {{- if and .Values.extentNode.observability.prometheusScrapeAnnotations (gt (int .Values.extentNode.metricsPort) 0) }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.extentNode.metricsPort | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.extentNode.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.extentNode.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      {{- if .Values.extentNode.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range .Values.extentNode.topologySpreadConstraints }}
+        - maxSkew: {{ .maxSkew }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              app.kubernetes.io/component: extent-node
+        {{- end }}
+      {{- end }}
+      {{- with .Values.extentNode.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.extentNode.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.extentNode.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       initContainers:
         - name: wait-for-sm
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - sh
             - -c
@@ -35,21 +80,61 @@ spec:
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/bash", "/etc/lake-stream/entrypoint.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
-            - containerPort: {{ .Values.extentNode.port }}
+            - name: rpc
+              containerPort: {{ .Values.extentNode.port }}
+            {{- if gt (int .Values.extentNode.metricsPort) 0 }}
+            - name: metrics
+              containerPort: {{ .Values.extentNode.metricsPort }}
+            {{- end }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: POD_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- if .Values.extentNode.availabilityZone }}
+            - name: AVAILABILITY_ZONE
+              value: {{ .Values.extentNode.availabilityZone | quote }}
+            {{- end }}
+            {{- if .Values.extentNode.placementGroup }}
+            - name: PLACEMENT_GROUP
+              value: {{ .Values.extentNode.placementGroup | quote }}
+            {{- end }}
+            {{- if .Values.extentNode.s3.region }}
+            - name: AWS_REGION
+              value: {{ .Values.extentNode.s3.region | quote }}
+            {{- end }}
+            {{- if .Values.extentNode.s3.endpointUrl }}
+            - name: AWS_ENDPOINT_URL
+              value: {{ .Values.extentNode.s3.endpointUrl | quote }}
+            {{- end }}
+          {{- if .Values.extentNode.s3.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.extentNode.s3.existingSecret }}
+          {{- end }}
           volumeMounts:
             - name: entrypoint
               mountPath: /etc/lake-stream
+              readOnly: true
           readinessProbe:
             tcpSocket:
-              port: {{ .Values.extentNode.port }}
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 15
+            periodSeconds: 10
           {{- with .Values.extentNode.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -73,5 +158,11 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: extent-node
   ports:
-    - port: {{ .Values.extentNode.port }}
-      targetPort: {{ .Values.extentNode.port }}
+    - name: rpc
+      port: {{ .Values.extentNode.port }}
+      targetPort: rpc
+    {{- if gt (int .Values.extentNode.metricsPort) 0 }}
+    - name: metrics
+      port: {{ .Values.extentNode.metricsPort }}
+      targetPort: metrics
+    {{- end }}

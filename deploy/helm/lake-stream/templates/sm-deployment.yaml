@@ -14,32 +14,89 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "lake-stream.labels" . | nindent 8 }}
         app.kubernetes.io/component: stream-manager
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-sm.yaml") . | sha256sum }}
+        {{- with .Values.streamManager.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.streamManager.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      {{- if .Values.streamManager.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range .Values.streamManager.topologySpreadConstraints }}
+        - maxSkew: {{ .maxSkew }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              app.kubernetes.io/component: stream-manager
+        {{- end }}
+      {{- end }}
+      {{- with .Values.streamManager.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.streamManager.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.streamManager.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: stream-manager
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/stream-manager", "--config", "/etc/lake-stream/config.toml"]
+          command: ["/bin/bash", "/etc/lake-stream/entrypoint.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
-            - containerPort: {{ .Values.streamManager.port }}
+            - name: rpc
+              containerPort: {{ .Values.streamManager.port }}
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "lake-stream.mysqlSecretName" . }}
+                  key: {{ .Values.mysql.existingSecretPasswordKey }}
           volumeMounts:
-            - name: config
+            - name: entrypoint
               mountPath: /etc/lake-stream
+              readOnly: true
           readinessProbe:
             tcpSocket:
-              port: {{ .Values.streamManager.port }}
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 15
+            periodSeconds: 10
           {{- with .Values.streamManager.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
-        - name: config
+        - name: entrypoint
           configMap:
-            name: {{ .Release.Name }}-sm-config
+            name: {{ .Release.Name }}-sm-entrypoint
+            defaultMode: 0755
 ---
 apiVersion: v1
 kind: Service
@@ -53,5 +110,6 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: stream-manager
   ports:
-    - port: {{ .Values.streamManager.port }}
-      targetPort: {{ .Values.streamManager.port }}
+    - name: rpc
+      port: {{ .Values.streamManager.port }}
+      targetPort: rpc

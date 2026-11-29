@@ -1,19 +1,31 @@
 image:
   repository: ccr.ccs.tencentyun.com/zhanhuili/lake-stream
-  tag: latest
+  # Defaults to Chart.appVersion when empty (avoid mutable `latest` in production).
+  tag: ""
+  # Optional immutable digest (e.g. "sha256:..."); takes precedence over tag when set.
+  digest: ""
   pullPolicy: IfNotPresent
 
 mysql:
-  host: ""          # REQUIRED: external MySQL host (e.g., mysql.cdb.myqcloud.com)
+  host: ""                        # REQUIRED: external MySQL host
   port: 3306
   username: root
-  password: password
+  # Used only when existingSecret is empty; stored in a Kubernetes Secret (not a ConfigMap).
+  password: ""
+  # Recommended for production: reference a pre-existing Secret containing the DB password.
+  existingSecret: ""
+  existingSecretPasswordKey: password
   database: lake_stream
 
 streamManager:
-  replicas: 1
+  replicas: 2
   port: 9800
   heartbeatCheckIntervalMs: 3000
+  leadershipLeaseDurationSecs: 10
+  flushStalenessThresholdMs: 300000
+  otlpEndpoint: ""
+  terminationGracePeriodSeconds: 30
+  podAnnotations: {}
   resources:
     requests:
       cpu: "2"
@@ -21,11 +33,64 @@ streamManager:
     limits:
       cpu: "2"
       memory: 4Gi
+  pdb:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+  affinity: {}
+  nodeSelector: {}
+  tolerations: []
 
 extentNode:
   replicas: 3
   port: 9801
+  # Prometheus scrape port (`0` disables the /metrics HTTP endpoint).
+  metricsPort: 9811
   heartbeatIntervalMs: 5000
+  # Hard node-level arena memory cap in bytes (default 6 GiB for an 8 GiB pod limit,
+  # reserving ~2 GiB for S3 cold-read chunk cache, encoding buffers, and runtime overhead).
+  maxMemoryBytes: 6442450944
+  flushIntervalSecs: 60
+  idleShrinkThresholdSecs: 300
+  # Graceful SIGTERM S3 flush drain timeout (must be < terminationGracePeriodSeconds).
+  shutdownFlushTimeoutSecs: 30
+  flushedCacheTtlSecs: 300
+  downstreamConnsPerPeer: 4
+  # Must exceed shutdownFlushTimeoutSecs (30s) + SM update drain + Disconnect + safety headroom.
+  terminationGracePeriodSeconds: 60
+  # Optional fault-domain labels forwarded to StreamManager for cross-AZ / cross-rack placement.
+  availabilityZone: ""
+  placementGroup: ""
+  s3:
+    # S3 bucket for durable flushed extents. Set to a non-empty bucket in production
+    # (empty disables S3 persistence).
+    bucket: ""
+    # Leave empty in Kubernetes so the AWS SDK resolves credentials from env / IRSA / Secret.
+    profile: ""
+    pathStyle: false
+    namespace: default
+    compression: lz4
+    multipartThreshold: 67108864
+    multipartPartSize: 8388608
+    multipartConcurrency: 8
+    flushConcurrency: 4
+    region: ""
+    endpointUrl: ""
+    # Optional Kubernetes Secret injected via envFrom (e.g. AWS_ACCESS_KEY_ID,
+    # AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT_URL).
+    existingSecret: ""
+  observability:
+    otlpEndpoint: ""
+    otlpMetricsEndpoint: ""
+    metricsExportIntervalSecs: 5
+    prometheusScrapeAnnotations: true
+  podAnnotations: {}
   resources:
     requests:
       cpu: "4"
@@ -33,9 +98,34 @@ extentNode:
     limits:
       cpu: "4"
       memory: 8Gi
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+  affinity: {}
+  nodeSelector: {}
+  tolerations: []
+
+networkPolicy:
+  # Enable in clusters with a NetworkPolicy-enforcing CNI and tailor CIDRs to your environment.
+  enabled: false
+  # Optional namespace selector for external client pods allowed to connect to SM and EN RPC ports.
+  clientNamespaceSelector: {}
+  # Optional CIDR blocks for Prometheus scrapers hitting ExtentNode metricsPort.
+  metricsCidrs: []
+  # Optional CIDR blocks for external MySQL and S3 egress (empty allows egress on configured ports).
+  mysqlCidrs: []
+  s3Cidrs: []
 
 benchmark:
-  enabled: true
+  # Disabled by default; enable explicitly in disposable benchmark environments.
+  enabled: false
   durationSecs: 300
   resources:
     requests:

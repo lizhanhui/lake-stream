@@ -1,0 +1,136 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-stream-manager
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: stream-manager
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: stream-manager
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.networkPolicy.clientNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.clientNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.port }}
+  egress:
+    # DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # RPC to ExtentNodes
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: extent-node
+      ports:
+        - protocol: TCP
+          port: {{ .Values.extentNode.port }}
+    # External MySQL metadata store
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.mysql.port }}
+      {{- if .Values.networkPolicy.mysqlCidrs }}
+      to:
+        {{- range .Values.networkPolicy.mysqlCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-extent-node
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: extent-node
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: extent-node
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.networkPolicy.clientNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.clientNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.extentNode.port }}
+    {{- if gt (int .Values.extentNode.metricsPort) 0 }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.extentNode.metricsPort }}
+      {{- if .Values.networkPolicy.metricsCidrs }}
+      from:
+        {{- range .Values.networkPolicy.metricsCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  egress:
+    # DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # RPC to StreamManager
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: stream-manager
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.port }}
+    # Peer-to-peer replication between ExtentNodes
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: extent-node
+      ports:
+        - protocol: TCP
+          port: {{ .Values.extentNode.port }}
+    # S3 object storage egress (HTTPS / S3-compatible HTTP)
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 9000
+      {{- if .Values.networkPolicy.s3Cidrs }}
+      to:
+        {{- range .Values.networkPolicy.s3Cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+{{- end }}

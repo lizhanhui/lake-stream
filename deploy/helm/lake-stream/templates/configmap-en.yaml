@@ -8,12 +8,34 @@ metadata:
 data:
   entrypoint.sh: |
     #!/bin/bash
-    set -e
+    set -euo pipefail
     cat > /tmp/config.toml <<EOF
+    node_id = "${POD_NAME}"
+    availability_zone = "${AVAILABILITY_ZONE:-}"
+    placement_group = "${PLACEMENT_GROUP:-}"
     bind_ip = "0.0.0.0"
-    port = {{ .Values.extentNode.port }}
+    port = {{ .Values.extentNode.port | int64 }}
     advertise_ip = "${POD_IP}"
-    stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port }}"]
-    heartbeat_interval_ms = {{ .Values.extentNode.heartbeatIntervalMs }}
+    stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port | int64 }}"]
+    heartbeat_interval_ms = {{ .Values.extentNode.heartbeatIntervalMs | int64 }}
+    downstream_conns_per_peer = {{ .Values.extentNode.downstreamConnsPerPeer | int64 }}
+    max_memory_bytes = {{ .Values.extentNode.maxMemoryBytes | int64 }}
+    flush_interval_secs = {{ .Values.extentNode.flushIntervalSecs | int64 }}
+    idle_shrink_threshold_secs = {{ .Values.extentNode.idleShrinkThresholdSecs | int64 }}
+    shutdown_flush_timeout_secs = {{ .Values.extentNode.shutdownFlushTimeoutSecs | int64 }}
+    flushed_cache_ttl_secs = {{ .Values.extentNode.flushedCacheTtlSecs | int64 }}
+    s3_profile = {{ .Values.extentNode.s3.profile | quote }}
+    s3_bucket = {{ .Values.extentNode.s3.bucket | quote }}
+    s3_path_style = {{ .Values.extentNode.s3.pathStyle }}
+    s3_namespace = {{ .Values.extentNode.s3.namespace | quote }}
+    s3_compression = {{ .Values.extentNode.s3.compression | quote }}
+    s3_multipart_threshold = {{ .Values.extentNode.s3.multipartThreshold | int64 }}
+    s3_multipart_part_size = {{ .Values.extentNode.s3.multipartPartSize | int64 }}
+    s3_multipart_concurrency = {{ .Values.extentNode.s3.multipartConcurrency | int64 }}
+    s3_flush_concurrency = {{ .Values.extentNode.s3.flushConcurrency | int64 }}
+    metrics_port = {{ .Values.extentNode.metricsPort | int64 }}
+    otlp_endpoint = {{ .Values.extentNode.observability.otlpEndpoint | quote }}
+    otlp_metrics_endpoint = {{ .Values.extentNode.observability.otlpMetricsEndpoint | quote }}
+    metrics_export_interval_secs = {{ .Values.extentNode.observability.metricsExportIntervalSecs | int64 }}
     EOF
     exec /app/extent-node --config /tmp/config.toml

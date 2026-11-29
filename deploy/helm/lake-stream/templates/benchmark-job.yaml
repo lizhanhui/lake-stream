@@ -11,14 +11,22 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "lake-stream.labels" . | nindent 8 }}
         app.kubernetes.io/component: benchmark
     spec:
       restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
       initContainers:
         - name: wait-for-cluster
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - sh
             - -c
@@ -34,6 +42,10 @@ spec:
         - name: benchmark
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["/app/pipeline_append_cluster"]
           env:
             - name: STREAM_MANAGER_ADDR
