@@ -25,6 +25,7 @@ use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -34,10 +35,169 @@ use tokio_util::codec::FramedRead;
 
 use crate::store::ExtentNodeStore;
 
+/// Minimum accounting weight (bytes) for metadata-only frames in the byte-bounded
+/// downstream channel so even zero-payload control frames consume byte budget.
+const MIN_QUEUED_FRAME_BYTES: usize = 64;
+
+/// Default frame-count cap per sharded downstream channel.
+const DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Default queued payload byte cap per sharded downstream channel (32 MiB).
+///
+/// With 4 shards per peer, worst-case buffered replication memory per slow
+/// secondary is capped at 128 MiB regardless of payload/batch size — preventing
+/// RF=3 slow-secondary lag from pinning gigabytes of `BytesMut` slabs outside
+/// `ExtentNodeConfig::max_memory_bytes`.
+const DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum frames drained per `writev` batch in `downstream_writer_task`.
+const MAX_WRITEV_BATCH: usize = 256;
+
+/// A frame held inside a bounded downstream channel with RAII byte accounting.
+///
+/// Dropping a `QueuedFrame` (on normal send, channel close, TCP disconnect, or
+/// unwind) automatically releases its reserved bytes back to `queued_bytes`.
+pub(crate) struct QueuedFrame {
+    pub(crate) frame: Option<Frame>,
+    bytes: usize,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl QueuedFrame {
+    /// Extract the inner `Frame` and its accounted byte size, transferring
+    /// byte-release responsibility to the caller (e.g. a batch RAII guard).
+    fn take_with_bytes(mut self) -> (Frame, usize) {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        let frame = self.frame.take().expect("QueuedFrame already taken");
+        (frame, bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_frame(mut self) -> Frame {
+        self.frame.take().expect("QueuedFrame already taken")
+    }
+}
+
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.queued_bytes.fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
+}
+
+/// RAII guard that releases a batch's accounted bytes once `write_frames_vectored`
+/// finishes, errors, or is cancelled.
+struct BatchBytesGuard<'a> {
+    queued_bytes: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl<'a> BatchBytesGuard<'a> {
+    fn new(queued_bytes: &'a AtomicUsize) -> Self {
+        Self {
+            queued_bytes,
+            bytes: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+}
+
+impl Drop for BatchBytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.queued_bytes.fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
+}
+
+/// Error returned by [`DownstreamSender::try_send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownstreamSendError {
+    Full,
+    Closed,
+}
+
+/// Frame- and byte-bounded sender handle to a dedicated per-(peer, shard) writer task.
+#[derive(Clone)]
+pub(crate) struct DownstreamSender {
+    tx: mpsc::Sender<QueuedFrame>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl DownstreamSender {
+    /// Create a bounded `(DownstreamSender, Receiver, queued_bytes)` triple.
+    pub(crate) fn channel(
+        capacity: usize,
+        max_bytes: usize,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let sender = Self {
+            tx,
+            queued_bytes: Arc::clone(&queued_bytes),
+            max_bytes,
+        };
+        (sender, rx, queued_bytes)
+    }
+
+    /// Create a test channel with default byte budget and explicit frame capacity.
+    #[cfg(test)]
+    pub(crate) fn test_channel(capacity: usize) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        let (sender, rx, _) = Self::channel(capacity, DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES);
+        (sender, rx)
+    }
+
+    /// Non-blocking enqueue enforcing both the byte budget and the frame-count cap.
+    pub(crate) fn try_send(&self, frame: Frame) -> Result<(), DownstreamSendError> {
+        let frame_bytes = frame
+            .payload
+            .as_ref()
+            .map_or(0, |p| p.len())
+            .max(MIN_QUEUED_FRAME_BYTES);
+        let prev = self.queued_bytes.fetch_add(frame_bytes, Ordering::AcqRel);
+        if prev.saturating_add(frame_bytes) > self.max_bytes {
+            self.queued_bytes.fetch_sub(frame_bytes, Ordering::Release);
+            return Err(DownstreamSendError::Full);
+        }
+
+        let item = QueuedFrame {
+            frame: Some(frame),
+            bytes: frame_bytes,
+            queued_bytes: Arc::clone(&self.queued_bytes),
+        };
+        // On error, `item` drops immediately and refunds `frame_bytes`.
+        match self.tx.try_send(item) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(DownstreamSendError::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(DownstreamSendError::Closed),
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+}
+
 /// Handle to a dedicated per-address writer task.
 struct WriterHandle {
     /// Bounded sender — leader pushes frames via try_send (never blocks).
-    tx: mpsc::Sender<Frame>,
+    tx: DownstreamSender,
 }
 
 /// Channel-based TCP connection pool for broadcast replication.
@@ -65,9 +225,6 @@ pub struct DownstreamPool {
 /// Reconnect backoff: start at 100ms, double each attempt, cap at 5s.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Default capacity per sharded downstream channel.
-const DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY: usize = 262_144;
 
 impl DownstreamPool {
     /// Create a new pool with the default per-peer connection shard count.
@@ -107,7 +264,7 @@ impl DownstreamPool {
     ///
     /// All frames for a given `stream_id` always route through the same
     /// `(addr, shard)` TCP connection, preserving strict per-stream FIFO order.
-    pub fn get_or_create_sender(&self, addr: &str, stream_id: StreamId) -> mpsc::Sender<Frame> {
+    pub(crate) fn get_or_create_sender(&self, addr: &str, stream_id: StreamId) -> DownstreamSender {
         let shard = self.shard_for_stream(stream_id);
         let key = (addr.to_string(), shard);
         let mut map = self.writers.lock().unwrap();
@@ -120,14 +277,17 @@ impl DownstreamPool {
         }
         // Channel closed (shouldn't happen unless shutdown) — recreate.
 
-        // Create bounded channel + spawn writer task.
-        let (tx, rx) = mpsc::channel::<Frame>(DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY);
+        // Create frame- and byte-bounded channel + spawn writer task.
+        let (tx, rx, queued_bytes) = DownstreamSender::channel(
+            DEFAULT_DOWNSTREAM_CHANNEL_CAPACITY,
+            DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES,
+        );
 
         let addr_owned = addr.to_string();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let store = Arc::clone(&self.store);
         tokio::spawn(async move {
-            downstream_writer_task(addr_owned, rx, shutdown_rx, store).await;
+            downstream_writer_task(addr_owned, rx, queued_bytes, shutdown_rx, store).await;
         });
 
         let sender = tx.clone();
@@ -170,7 +330,8 @@ async fn connect_tcp(addr: &str) -> Result<TcpStream, std::io::Error> {
 /// before a single `flush()`.
 async fn downstream_writer_task(
     addr: String,
-    mut rx: mpsc::Receiver<Frame>,
+    mut rx: mpsc::Receiver<QueuedFrame>,
+    queued_bytes: Arc<AtomicUsize>,
     mut shutdown_rx: broadcast::Receiver<()>,
     store: Arc<ExtentNodeStore>,
 ) {
@@ -239,14 +400,23 @@ async fn downstream_writer_task(
             };
 
             pending_frames.clear();
-            pending_frames.push(first);
-            while let Ok(frame) = rx.try_recv() {
+            let mut batch_guard = BatchBytesGuard::new(&queued_bytes);
+            let (first_frame, first_bytes) = first.take_with_bytes();
+            pending_frames.push(first_frame);
+            batch_guard.add(first_bytes);
+            while pending_frames.len() < MAX_WRITEV_BATCH
+                && let Ok(item) = rx.try_recv()
+            {
+                let (frame, bytes) = item.take_with_bytes();
                 pending_frames.push(frame);
+                batch_guard.add(bytes);
             }
 
-            if let Err(e) =
-                write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await
-            {
+            let write_res =
+                write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await;
+            pending_frames.clear();
+            drop(batch_guard);
+            if let Err(e) = write_res {
                 warn!("writer to {addr} writev error: {e}");
                 break; // TCP error → reconnect
             }
@@ -450,5 +620,90 @@ mod tests {
         assert_eq!(pool.writers.lock().unwrap().len(), 2);
 
         pool.shutdown();
+    }
+
+    #[test]
+    fn downstream_sender_enforces_byte_budget_and_releases_on_drop() {
+        use bytes::Bytes;
+
+        let (tx, mut rx, _) = DownstreamSender::channel(64, 2048);
+
+        let f1 = Frame::new(
+            VariableHeader::ForwardChecksum {
+                stream_id: StreamId(1),
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                checksum: 1,
+                committed_bytes: 1024,
+            },
+            Some(Bytes::from(vec![0u8; 1024])),
+        );
+        let f2 = f1.clone();
+        let f3 = f1.clone();
+
+        tx.try_send(f1).expect("first 1024B fits in 2048B budget");
+        tx.try_send(f2).expect("second 1024B fills 2048B budget");
+        assert_eq!(tx.queued_bytes(), 2048);
+
+        // Third frame exceeds 2048B budget — must be rejected without leaking budget.
+        assert_eq!(tx.try_send(f3), Err(DownstreamSendError::Full));
+        assert_eq!(tx.queued_bytes(), 2048);
+
+        // Receiving and dropping one item frees 1024B for a new frame.
+        let item = rx.try_recv().unwrap();
+        assert_eq!(tx.queued_bytes(), 2048);
+        drop(item);
+        assert_eq!(tx.queued_bytes(), 1024);
+
+        let f4 = Frame::new(
+            VariableHeader::ForwardChecksum {
+                stream_id: StreamId(1),
+                extent_id: ExtentId(2),
+                epoch: Epoch(0),
+                checksum: 2,
+                committed_bytes: 1024,
+            },
+            Some(Bytes::from(vec![0u8; 1024])),
+        );
+        tx.try_send(f4)
+            .expect("budget restored after QueuedFrame drop");
+        assert_eq!(tx.queued_bytes(), 2048);
+
+        // Dropping receiver releases all remaining queued frames.
+        drop(rx);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn downstream_sender_enforces_frame_cap_and_restores_bytes() {
+        use bytes::Bytes;
+
+        let (tx, mut rx, _) = DownstreamSender::channel(2, 1024 * 1024);
+        let make_frame = || {
+            Frame::new(
+                VariableHeader::ForwardChecksum {
+                    stream_id: StreamId(1),
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    checksum: 0,
+                    committed_bytes: 512,
+                },
+                Some(Bytes::from(vec![1u8; 512])),
+            )
+        };
+
+        tx.try_send(make_frame()).unwrap();
+        tx.try_send(make_frame()).unwrap();
+        assert_eq!(tx.queued_bytes(), 1024);
+
+        // Channel frame capacity (2) hit — byte budget must NOT leak.
+        assert_eq!(tx.try_send(make_frame()), Err(DownstreamSendError::Full));
+        assert_eq!(tx.queued_bytes(), 1024);
+
+        let (frame, bytes) = rx.try_recv().unwrap().take_with_bytes();
+        assert_eq!(bytes, 512);
+        assert_eq!(frame.payload.as_ref().unwrap().len(), 512);
+        // Caller owns `bytes` until released.
+        assert_eq!(tx.queued_bytes(), 1024);
     }
 }

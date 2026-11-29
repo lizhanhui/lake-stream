@@ -3114,7 +3114,7 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
     store.handle_frame(reg, None).await;
 
     // Attach a downstream channel to verify ForwardChecksum is sent on SealedOnly.
-    let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::channel(16);
+    let (fwd_tx, mut fwd_rx) = crate::downstream::DownstreamSender::test_channel(16);
     {
         let guard = store.streams.pin();
         guard
@@ -3179,7 +3179,8 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
     assert_eq!(flush2.end_offset, 2);
 
     let mut saw_checksum_ext2 = false;
-    while let Ok(frame) = fwd_rx.try_recv() {
+    while let Ok(item) = fwd_rx.try_recv() {
+        let frame = item.into_frame();
         if let VariableHeader::ForwardChecksum { extent_id, .. } = frame.variable_header
             && extent_id == ExtentId(2)
         {
@@ -3636,7 +3637,7 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
     let store = Arc::new(ExtentNodeStore::new());
     let stream = Arc::new(Stream::new(StreamId(77)));
     stream.set_max_extents(4);
-    let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+    let (tx, mut rx) = crate::downstream::DownstreamSender::test_channel(1024);
     stream.set_downstream_txs(vec![tx]);
     for i in 1..=200u32 {
         stream.register_extent(ExtentId(i), Offset(i as u64 * 10), Epoch(1), 4096);
@@ -3669,7 +3670,8 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
 
     let mut init_count = 0usize;
     let mut checksum_count = 0usize;
-    while let Ok(frame) = rx.try_recv() {
+    while let Ok(item) = rx.try_recv() {
+        let frame = item.into_frame();
         match frame.variable_header {
             VariableHeader::ForwardInitExtent {
                 cache_extents: 4, ..

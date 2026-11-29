@@ -14,9 +14,9 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use log::error;
 use parking_lot::RwLock;
 use rpc::frame::Frame;
-use tokio::sync::mpsc;
 
 use crate::ack_queue::AckQueue;
+use crate::downstream::{DownstreamSendError, DownstreamSender};
 use crate::extent::{AppendResult, Extent};
 use crate::store::AppendJob;
 
@@ -116,7 +116,7 @@ struct StreamInner {
     /// Cached per-secondary Sender clones (Primary only).
     /// Populated at RegisterExtent time from DownstreamPool.
     /// Vec since RF is small (1-3); iteration is the hot path.
-    downstream_txs: Vec<mpsc::Sender<Frame>>,
+    downstream_txs: Vec<DownstreamSender>,
 
     /// Pool of recycled extents ready for reuse. Avoids ~5ms allocation
     /// on extent-full transitions. Pre-populated at register_extent time;
@@ -748,6 +748,28 @@ impl Stream {
         ))
     }
 
+    /// Push `frame` to every secondary channel in `txs` (cloning for all but the last).
+    fn send_frame_to_all(&self, txs: &[DownstreamSender], frame: Frame, label: &str) {
+        let n = txs.len();
+        if n == 0 {
+            return;
+        }
+        for tx in &txs[..n - 1] {
+            if let Err(DownstreamSendError::Full) = tx.try_send(frame.clone()) {
+                log::error!(
+                    "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
+                    self.id,
+                );
+            }
+        }
+        if let Err(DownstreamSendError::Full) = txs[n - 1].try_send(frame) {
+            log::error!(
+                "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
+                self.id,
+            );
+        }
+    }
+
     /// Push a single replication event to all secondary channels under a single
     /// `stream.inner.read()` lock, prepending the one-shot `ForwardInitExtent`
     /// if needed. Returns immediately with no allocation when there are no secondaries.
@@ -758,49 +780,14 @@ impl Stream {
         event: Frame,
     ) {
         let inner = self.inner.read();
-        let n = inner.downstream_txs.len();
-        if n == 0 {
+        if inner.downstream_txs.is_empty() {
             return;
         }
 
         if let Some(init) = self.build_init_forward_locked(&inner, extent_id, epoch) {
-            for tx in &inner.downstream_txs[..n - 1] {
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
-                    log::error!(
-                        "downstream channel full for stream={} extent={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
-                        self.id,
-                        extent_id,
-                    );
-                }
-            }
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                inner.downstream_txs[n - 1].try_send(init)
-            {
-                log::error!(
-                    "downstream channel full for stream={} extent={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
-                    self.id,
-                    extent_id,
-                );
-            }
+            self.send_frame_to_all(&inner.downstream_txs, init, "ForwardInitExtent");
         }
-
-        for tx in &inner.downstream_txs[..n - 1] {
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event.clone()) {
-                log::error!(
-                    "downstream channel full for stream={} extent={}, dropping forward frame (secondary will quarantine until epoch seal)",
-                    self.id,
-                    extent_id,
-                );
-            }
-        }
-        if let Err(mpsc::error::TrySendError::Full(_)) = inner.downstream_txs[n - 1].try_send(event)
-        {
-            log::error!(
-                "downstream channel full for stream={} extent={}, dropping forward frame (secondary will quarantine until epoch seal)",
-                self.id,
-                extent_id,
-            );
-        }
+        self.send_frame_to_all(&inner.downstream_txs, event, "forward frame");
     }
 
     /// Push a batch of `Forward` frames for a single `(extent_id, epoch)` to all
@@ -813,56 +800,17 @@ impl Stream {
         frames: impl IntoIterator<Item = Frame>,
     ) {
         let inner = self.inner.read();
-        let n = inner.downstream_txs.len();
-        if n == 0 {
+        if inner.downstream_txs.is_empty() {
             return;
         }
 
         // Prepend ForwardInitExtent once if this extent hasn't been initialized yet.
         if let Some(init) = self.build_init_forward_locked(&inner, extent_id, Some(epoch)) {
-            for tx in &inner.downstream_txs[..n - 1] {
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
-                    log::error!(
-                        "downstream channel full for stream={} extent={} epoch={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
-                        self.id,
-                        extent_id,
-                        epoch
-                    );
-                }
-            }
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                inner.downstream_txs[n - 1].try_send(init)
-            {
-                log::error!(
-                    "downstream channel full for stream={} extent={} epoch={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
-                    self.id,
-                    extent_id,
-                    epoch
-                );
-            }
+            self.send_frame_to_all(&inner.downstream_txs, init, "ForwardInitExtent");
         }
 
         for frame in frames {
-            for tx in &inner.downstream_txs[..n - 1] {
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
-                    log::error!(
-                        "downstream channel full for stream={} extent={} epoch={}, dropping forward frame (secondary will quarantine until epoch seal)",
-                        self.id,
-                        extent_id,
-                        epoch
-                    );
-                }
-            }
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                inner.downstream_txs[n - 1].try_send(frame)
-            {
-                log::error!(
-                    "downstream channel full for stream={} extent={} epoch={}, dropping forward frame (secondary will quarantine until epoch seal)",
-                    self.id,
-                    extent_id,
-                    epoch
-                );
-            }
+            self.send_frame_to_all(&inner.downstream_txs, frame, "forward frame");
         }
     }
 
@@ -1050,26 +998,7 @@ impl Stream {
     /// appear in the channel before frames from the current leader.
     pub(crate) fn send_forward(&self, frame: Frame) {
         let inner = self.inner.read();
-        let n = inner.downstream_txs.len();
-        if n == 0 {
-            return;
-        }
-        // Send clones to all but the last, move the original to the last.
-        for tx in &inner.downstream_txs[..n - 1] {
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
-                log::error!(
-                    "downstream channel full for stream {}, dropping forward frame (secondary will quarantine until epoch seal)",
-                    self.id,
-                );
-            }
-        }
-        if let Err(mpsc::error::TrySendError::Full(_)) = inner.downstream_txs[n - 1].try_send(frame)
-        {
-            log::error!(
-                "downstream channel full for stream {}, dropping forward frame (secondary will quarantine until epoch seal)",
-                self.id,
-            );
-        }
+        self.send_frame_to_all(&inner.downstream_txs, frame, "forward frame");
     }
 
     /// Whether this stream's active extent should be idle-shrunk.
@@ -1613,7 +1542,7 @@ impl Stream {
     }
 
     /// Set cached downstream senders (Primary only, called at RegisterExtent time).
-    pub(crate) fn set_downstream_txs(&self, txs: Vec<mpsc::Sender<Frame>>) {
+    pub(crate) fn set_downstream_txs(&self, txs: Vec<DownstreamSender>) {
         self.inner.write().downstream_txs = txs;
     }
 
