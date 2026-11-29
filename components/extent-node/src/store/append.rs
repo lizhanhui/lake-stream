@@ -477,6 +477,12 @@ impl ExtentNodeStore {
         self.append_count.fetch_add(1, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(payload_len as u64, Ordering::Relaxed);
+        self.metrics
+            .primary_appends_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .primary_append_bytes_total
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
 
         if replica.is_standalone() {
             // RF=1: no secondaries, ACK immediately.
@@ -635,6 +641,12 @@ impl ExtentNodeStore {
             .fetch_add(record_count as u64, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(payload_bytes, Ordering::Relaxed);
+        self.metrics
+            .primary_appends_total
+            .fetch_add(record_count as u64, Ordering::Relaxed);
+        self.metrics
+            .primary_append_bytes_total
+            .fetch_add(payload_bytes, Ordering::Relaxed);
 
         let base_offset = append_result.offset;
         let last_offset = base_offset.0 + (record_count - 1) as u64;
@@ -783,6 +795,12 @@ impl ExtentNodeStore {
                         Ok((res, eid)) => {
                             self.append_count.fetch_add(1, Ordering::Relaxed);
                             self.bytes_written
+                                .fetch_add(rec_for_fwd.len() as u64, Ordering::Relaxed);
+                            self.metrics
+                                .primary_appends_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.metrics
+                                .primary_append_bytes_total
                                 .fetch_add(rec_for_fwd.len() as u64, Ordering::Relaxed);
                             if !replica.is_standalone() {
                                 let fwd = Frame::new(
@@ -1670,6 +1688,12 @@ impl ExtentNodeStore {
                 self.append_count
                     .fetch_add(entries.len() as u64, Ordering::Relaxed);
                 self.bytes_written.fetch_add(total_bytes, Ordering::Relaxed);
+                self.metrics
+                    .primary_appends_total
+                    .fetch_add(entries.len() as u64, Ordering::Relaxed);
+                self.metrics
+                    .primary_append_bytes_total
+                    .fetch_add(total_bytes, Ordering::Relaxed);
 
                 let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
 

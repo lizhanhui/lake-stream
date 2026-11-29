@@ -175,16 +175,16 @@ impl AckQueue {
         extent_id: ExtentId,
         secondary_index: u8,
         offset: u64,
-    ) {
+    ) -> usize {
         if !self.is_active_at(epoch) {
-            return;
+            return 0;
         }
         let mut inner = self.inner.lock();
         if !self.is_active_at(epoch) {
-            return;
+            return 0;
         }
         inner.update_watermark(secondary_index, extent_id, offset);
-        inner.drain_quorum();
+        inner.drain_quorum()
     }
 
     /// Lock the consumer-side state for watermark processing.
@@ -298,7 +298,8 @@ impl AckQueueInner {
     ///
     /// After the normal quorum drain, sweeps the front of the queue for expired
     /// entries (older than the configured replication timeout) and sends error responses.
-    pub fn drain_quorum(&mut self) {
+    pub fn drain_quorum(&mut self) -> usize {
+        let mut expired = 0usize;
         while let Some(front) = self.pending.front() {
             let Some(quorum_offset) = self.quorum_offset() else {
                 break;
@@ -357,11 +358,13 @@ impl AckQueueInner {
                         "replication timeout",
                     );
                     let _ = ack.response_tx.try_send(frame);
+                    expired += 1;
                 } else {
                     break;
                 }
             }
         }
+        expired
     }
 }
 

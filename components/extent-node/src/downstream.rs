@@ -25,7 +25,7 @@ use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -128,6 +128,7 @@ pub(crate) struct DownstreamSender {
     tx: mpsc::Sender<QueuedFrame>,
     queued_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
+    dropped_frames: Arc<AtomicU64>,
 }
 
 impl DownstreamSender {
@@ -142,6 +143,7 @@ impl DownstreamSender {
             tx,
             queued_bytes: Arc::clone(&queued_bytes),
             max_bytes,
+            dropped_frames: Arc::new(AtomicU64::new(0)),
         };
         (sender, rx, queued_bytes)
     }
@@ -163,6 +165,7 @@ impl DownstreamSender {
         let prev = self.queued_bytes.fetch_add(frame_bytes, Ordering::AcqRel);
         if prev.saturating_add(frame_bytes) > self.max_bytes {
             self.queued_bytes.fetch_sub(frame_bytes, Ordering::Release);
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return Err(DownstreamSendError::Full);
         }
 
@@ -174,7 +177,10 @@ impl DownstreamSender {
         // On error, `item` drops immediately and refunds `frame_bytes`.
         match self.tx.try_send(item) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(DownstreamSendError::Full),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                Err(DownstreamSendError::Full)
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(DownstreamSendError::Closed),
         }
     }
@@ -226,6 +232,15 @@ pub struct DownstreamPool {
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Aggregated resource snapshot for [`DownstreamPool`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DownstreamPoolStats {
+    pub active_shards: usize,
+    pub queued_bytes: u64,
+    pub max_bytes: u64,
+    pub dropped_frames: u64,
+}
+
 impl DownstreamPool {
     /// Create a new pool with the default per-peer connection shard count.
     pub fn new(store: Arc<ExtentNodeStore>) -> Self {
@@ -241,6 +256,27 @@ impl DownstreamPool {
             shutdown_tx,
             store,
         }
+    }
+
+    /// Snapshot current downstream buffer usage across all active `(peer, shard)` writers.
+    pub fn stats(&self) -> DownstreamPoolStats {
+        let map = self.writers.lock().unwrap();
+        let mut stats = DownstreamPoolStats {
+            active_shards: map.len(),
+            queued_bytes: 0,
+            max_bytes: 0,
+            dropped_frames: 0,
+        };
+        for handle in map.values() {
+            stats.queued_bytes = stats
+                .queued_bytes
+                .saturating_add(handle.tx.queued_bytes.load(Ordering::Relaxed) as u64);
+            stats.max_bytes = stats.max_bytes.saturating_add(handle.tx.max_bytes as u64);
+            stats.dropped_frames = stats
+                .dropped_frames
+                .saturating_add(handle.tx.dropped_frames.load(Ordering::Relaxed));
+        }
+        stats
     }
 
     /// Shut down the pool: signal all tasks and clear writer handles.
@@ -576,7 +612,18 @@ async fn downstream_reader_inline(
 
                 if let Some(stream) = streams_guard.get(&stream_id) {
                     if let Some(ack_queue) = stream.ack_queue() {
-                        ack_queue.update_watermark(epoch, extent_id, secondary_index, acked_offset);
+                        let expired = ack_queue.update_watermark(
+                            epoch,
+                            extent_id,
+                            secondary_index,
+                            acked_offset,
+                        );
+                        if expired > 0 {
+                            store
+                                .metrics
+                                .ack_timeouts_total
+                                .fetch_add(expired as u64, Ordering::Relaxed);
+                        }
                     } else {
                         warn!(
                             "received watermark for stream {:?} but no ack_queue exists",

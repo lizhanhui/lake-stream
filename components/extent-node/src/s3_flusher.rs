@@ -108,6 +108,20 @@ fn spawn_flush_task<U: S3Uploader>(
 ) {
     in_flight.spawn(async move {
         let _permit = permit;
+        struct InFlightGuard(Arc<ExtentNodeStore>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0
+                    .metrics
+                    .s3_flushes_in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        store
+            .metrics
+            .s3_flushes_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _guard = InFlightGuard(Arc::clone(&store));
         let span = Span::root("s3.flush_extent", SpanContext::random())
             .with_property(|| ("stream.id", req.stream_id.to_string()))
             .with_property(|| ("extent.id", req.extent_id.to_string()))
@@ -451,6 +465,14 @@ async fn flush<U: S3Uploader>(
                 return false;
             }
             Some(Ok(())) => {
+                store
+                    .metrics
+                    .s3_flushes_ok_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                store
+                    .metrics
+                    .s3_flushed_bytes_total
+                    .fetch_add(data_len as u64, std::sync::atomic::Ordering::Relaxed);
                 if attempt > 1 {
                     info!(
                         "flushed extent {} for stream {} to s3://{}/{} ({} bytes, after {} attempts)",
@@ -474,6 +496,10 @@ async fn flush<U: S3Uploader>(
                 break;
             }
             Some(Err(e)) => {
+                store
+                    .metrics
+                    .s3_flushes_err_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 warn!(
                     "flush attempt {} failed for stream {} extent {}: {}, retrying in {:?}",
                     attempt, req.stream_id, req.extent_id, e, delay,

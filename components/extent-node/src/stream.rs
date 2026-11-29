@@ -20,6 +20,20 @@ use crate::downstream::{DownstreamSendError, DownstreamSender};
 use crate::extent::{AppendResult, Extent};
 use crate::store::AppendJob;
 
+/// Per-stream resource breakdown returned by [`Stream::resource_stats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamResourceStats {
+    pub active_extents: u64,
+    pub sealed_extents: u64,
+    pub flushed_extents: u64,
+    pub unflushed_sealed_extents: u64,
+    pub pool_extents: u64,
+    pub arena_active_bytes: u64,
+    pub arena_pool_bytes: u64,
+    pub arena_written_bytes: u64,
+    pub backpressured: bool,
+}
+
 /// Reason for sealing the active extent and creating a new one.
 /// Controls the capacity scaling heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,6 +1081,38 @@ impl Stream {
         let active_bytes: u64 = inner.extents.iter().map(|e| e.capacity() as u64).sum();
         let pool_bytes: u64 = inner.extent_pool.iter().map(|e| e.capacity() as u64).sum();
         active_bytes + pool_bytes
+    }
+
+    /// Detailed resource breakdown for this stream under a single `inner.read()`.
+    pub fn resource_stats(&self) -> StreamResourceStats {
+        let inner = self.inner.read();
+        let mut stats = StreamResourceStats {
+            pool_extents: inner.extent_pool.len() as u64,
+            arena_pool_bytes: inner.extent_pool.iter().map(|e| e.capacity() as u64).sum(),
+            backpressured: inner.deferred_successor.is_some() || inner.is_s3_backpressured(),
+            ..Default::default()
+        };
+        let is_s3 = inner.storage_class == StorageClass::S3;
+        for ext in &inner.extents {
+            stats.arena_active_bytes = stats
+                .arena_active_bytes
+                .saturating_add(ext.capacity() as u64);
+            stats.arena_written_bytes = stats
+                .arena_written_bytes
+                .saturating_add(ext.bytes_written());
+            match ext.state() {
+                ExtentState::Active => stats.active_extents += 1,
+                ExtentState::Sealed => {
+                    stats.sealed_extents += 1;
+                    if is_s3 && !ext.is_flushed() {
+                        stats.unflushed_sealed_extents += 1;
+                    }
+                }
+                ExtentState::Flushed => stats.flushed_extents += 1,
+                ExtentState::Unspecified => {}
+            }
+        }
+        stats
     }
 
     /// The planned arena capacity for the next autonomously created extent.

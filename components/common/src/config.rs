@@ -65,6 +65,9 @@ pub const DEFAULT_DOWNSTREAM_CONNS_PER_PEER: usize = 4;
 /// Default maximum number of concurrent S3 extent flushes per ExtentNode.
 pub const DEFAULT_S3_FLUSH_CONCURRENCY: usize = 4;
 
+/// Default interval (seconds) between OTLP metrics exports.
+pub const DEFAULT_METRICS_EXPORT_INTERVAL_SECS: u64 = 5;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -199,6 +202,19 @@ pub struct ExtentNodeConfig {
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
     pub otlp_endpoint: String,
+
+    /// Optional Prometheus HTTP scrape port (`0` = disabled, e.g. `9811` serves
+    /// `GET /metrics` on `{bind_ip}:{metrics_port}`).
+    pub metrics_port: u16,
+
+    /// Optional OpenTelemetry OTLP/HTTP metrics endpoint (e.g. GreptimeDB at
+    /// `http://127.0.0.1:4000/v1/otlp/v1/metrics`). Empty disables OTLP metrics
+    /// push unless overridden by `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    pub otlp_metrics_endpoint: String,
+
+    /// Interval (seconds) between OTLP metrics exports. Defaults to 5s.
+    pub metrics_export_interval_secs: u64,
 }
 
 impl Default for ExtentNodeConfig {
@@ -232,6 +248,9 @@ impl Default for ExtentNodeConfig {
             shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
             flushed_cache_ttl_secs: DEFAULT_FLUSHED_CACHE_TTL_SECS,
             otlp_endpoint: String::new(),
+            metrics_port: 0,
+            otlp_metrics_endpoint: String::new(),
+            metrics_export_interval_secs: DEFAULT_METRICS_EXPORT_INTERVAL_SECS,
         }
     }
 }

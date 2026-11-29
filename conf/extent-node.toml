@@ -70,3 +70,13 @@ heartbeat_interval_ms = 5000
 # Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
 # Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
 # otlp_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/traces"
+
+# Optional Prometheus /metrics HTTP scrape port (0 = disabled, e.g. 9811).
+# metrics_port = 9811
+
+# Optional OTLP/HTTP metrics endpoint (e.g. local GreptimeDB).
+# Can also be set via OTEL_EXPORTER_OTLP_METRICS_ENDPOINT.
+# otlp_metrics_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/metrics"
+
+# OTLP metrics export interval in seconds. Default: 5
+# metrics_export_interval_secs = 5

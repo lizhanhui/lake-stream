@@ -30,6 +30,7 @@ impl ExtentNodeStore {
             }
         };
 
+        let mut from_s3 = false;
         let messages = match in_memory_result {
             Some(Ok(msgs)) => Ok(msgs),
             other => {
@@ -39,6 +40,7 @@ impl ExtentNodeStore {
                 if let Some(ref key) = explicit_s3_key
                     && let Some(s3_client) = self.s3_client.get()
                 {
+                    from_s3 = true;
                     self.s3_read_cache
                         .read_extent_by_key(
                             s3_client.as_ref(),
@@ -53,6 +55,7 @@ impl ExtentNodeStore {
                     && let Some(s3_client) = self.s3_client.get()
                 {
                     // Cold path 2: fallback for direct StreamClient::read callers without s3_key.
+                    from_s3 = true;
                     self.s3_read_cache
                         .read_extent(
                             s3_client.as_ref(),
@@ -81,6 +84,20 @@ impl ExtentNodeStore {
 
         match messages {
             Ok(messages) => {
+                let payload_bytes: u64 = messages.iter().map(|m| m.len() as u64).sum();
+                if from_s3 {
+                    self.metrics
+                        .reads_s3_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.metrics
+                        .reads_memory_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.metrics
+                    .read_bytes_total
+                    .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+
                 let total_size: usize = messages.iter().map(|m| 4 + m.len()).sum();
                 let mut payload = BytesMut::with_capacity(total_size);
                 for msg in &messages {

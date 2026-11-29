@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fastrace::Span;
 use fastrace::collector::SpanContext;
@@ -117,6 +118,7 @@ pub struct Server<H: RequestHandler> {
     handler: Arc<H>,
     deferred: bool,
     shutdown_rx: Option<broadcast::Receiver<()>>,
+    active_connections: Option<Arc<AtomicU64>>,
 }
 
 impl<H: RequestHandler> Server<H> {
@@ -131,6 +133,7 @@ impl<H: RequestHandler> Server<H> {
             handler: None,
             deferred: false,
             shutdown_rx: None,
+            active_connections: None,
         }
     }
 
@@ -164,7 +167,20 @@ impl<H: RequestHandler> Server<H> {
                     let _ = stream.set_nodelay(true);
                     let handler = Arc::clone(&self.handler);
                     let deferred = self.deferred;
+                    let active_conns = self.active_connections.clone();
+                    if let Some(ref counter) = active_conns {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
                     tokio::spawn(async move {
+                        struct ConnGuard(Option<Arc<AtomicU64>>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                if let Some(ref counter) = self.0 {
+                                    counter.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        let _conn_guard = ConnGuard(active_conns);
                         if deferred {
                             serve_connection_with_deferred(stream, handler).await;
                         } else {
@@ -190,6 +206,7 @@ pub struct ServerBuilder<H: RequestHandler> {
     handler: Option<Arc<H>>,
     deferred: bool,
     shutdown_rx: Option<broadcast::Receiver<()>>,
+    active_connections: Option<Arc<AtomicU64>>,
 }
 
 impl<H: RequestHandler> ServerBuilder<H> {
@@ -222,6 +239,12 @@ impl<H: RequestHandler> ServerBuilder<H> {
         self
     }
 
+    /// Optional shared atomic gauge tracking active accepted TCP connections.
+    pub fn active_connections(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.active_connections = Some(counter);
+        self
+    }
+
     /// Build the [`Server`]. Panics if `listener` or `handler` is not set.
     pub fn build(self) -> Server<H> {
         Server {
@@ -230,6 +253,7 @@ impl<H: RequestHandler> ServerBuilder<H> {
             handler: self.handler.expect("Server requires a handler"),
             deferred: self.deferred,
             shutdown_rx: self.shutdown_rx,
+            active_connections: self.active_connections,
         }
     }
 }

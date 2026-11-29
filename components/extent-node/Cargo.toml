@@ -18,6 +18,9 @@ tokio-util = { workspace = true }
 futures-util = { workspace = true }
 log = { workspace = true }
 fastrace = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 sysinfo = "0.39"
 papaya = { workspace = true }
 parking_lot = { workspace = true }

@@ -1,6 +1,7 @@
 pub mod ack_queue;
 pub mod downstream;
 pub mod extent;
+pub mod metrics;
 pub mod s3;
 pub mod s3_codec;
 pub mod s3_flusher;
@@ -23,6 +24,10 @@ use tokio::task::JoinHandle;
 use tokio::time::interval;
 
 use crate::downstream::DownstreamPool;
+use crate::metrics::{
+    NodeMetricLabels, OtlpMetricsHandle, ResourceSampler, init_otlp_metrics,
+    spawn_prometheus_server,
+};
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
 use crate::store::{ExtentNodeStore, ExtentUpdate};
@@ -51,6 +56,8 @@ pub struct ExtentNode {
     stream_manager_client: StreamManagerClient,
     /// Downstream connection pool — needs explicit shutdown to abort reader tasks.
     downstream: Arc<DownstreamPool>,
+    /// Optional OTLP/HTTP metrics provider flushed on graceful shutdown.
+    otlp_metrics: Option<OtlpMetricsHandle>,
 }
 
 impl ExtentNode {
@@ -168,7 +175,7 @@ impl ExtentNode {
         // Manages two connections: heartbeat (dedicated) and extent updates (dedicated).
         let stream_manager_client = StreamManagerClient::spawn(
             Arc::clone(&store),
-            node_id,
+            node_id.clone(),
             advertise_addr,
             config.availability_zone.clone(),
             config.placement_group.clone(),
@@ -177,6 +184,38 @@ impl ExtentNode {
             Duration::from_millis(config.connect_timeout_ms),
             Duration::from_millis(config.request_timeout_ms),
             update_rx,
+        );
+
+        // Initialize resource metrics exporters (Prometheus /metrics + OTLP/HTTP push).
+        let metric_labels = NodeMetricLabels {
+            node_id,
+            availability_zone: config.availability_zone.clone(),
+            placement_group: config.placement_group.clone(),
+        };
+        let resource_sampler = Arc::new(ResourceSampler::new());
+        if config.metrics_port > 0 {
+            let metrics_bind = format!("{}:{}", config.bind_ip, config.metrics_port);
+            match spawn_prometheus_server(
+                &metrics_bind,
+                Arc::clone(&store),
+                Arc::clone(&resource_sampler),
+                metric_labels.clone(),
+                shutdown_tx.subscribe(),
+            )
+            .await
+            {
+                Ok((_addr, handle)) => task_handles.push(handle),
+                Err(e) => {
+                    log::warn!("failed to bind Prometheus metrics server on {metrics_bind}: {e}");
+                }
+            }
+        }
+        let otlp_metrics = init_otlp_metrics(
+            &config.otlp_metrics_endpoint,
+            config.metrics_export_interval_secs,
+            Arc::clone(&store),
+            resource_sampler,
+            &metric_labels,
         );
 
         // Spawn idle-shrink task: injects system tick appends for idle streams.
@@ -221,11 +260,13 @@ impl ExtentNode {
         // at the runtime level via on_thread_start core affinity).
         let server_shutdown = shutdown_tx.subscribe();
         let server_store = Arc::clone(&store);
+        let active_conns = Arc::clone(&store.metrics.active_tcp_connections);
         task_handles.push(tokio::spawn(async move {
             server::Server::builder("ExtentNode")
                 .listener(listener)
                 .handler(server_store)
                 .deferred(true)
+                .active_connections(active_conns)
                 .shutdown(server_shutdown)
                 .build()
                 .run()
@@ -241,6 +282,7 @@ impl ExtentNode {
             flusher_handle,
             stream_manager_client,
             downstream,
+            otlp_metrics,
         }
     }
 
@@ -274,6 +316,10 @@ impl ExtentNode {
         self.stream_manager_client.stop().await;
         // 4. Abort downstream reader tasks (they block on TCP reads indefinitely).
         self.downstream.shutdown();
+        // 5. Flush and shut down OTLP metrics provider if enabled.
+        if let Some(otlp) = self.otlp_metrics {
+            otlp.shutdown();
+        }
         info!("ExtentNode stopped");
     }
 

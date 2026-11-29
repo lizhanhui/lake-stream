@@ -397,11 +397,15 @@ impl ExtentNodeStore {
         };
 
         // Update metrics counters.
+        let payload_len = frame.payload.as_ref().map_or(0, |p| p.len()) as u64;
         self.append_count.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written.fetch_add(
-            frame.payload.as_ref().map_or(0, |p| p.len()) as u64,
-            Ordering::Relaxed,
-        );
+        self.bytes_written.fetch_add(payload_len, Ordering::Relaxed);
+        self.metrics
+            .secondary_appends_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .secondary_append_bytes_total
+            .fetch_add(payload_len, Ordering::Relaxed);
 
         // Check if deferred CRC32 verification can now complete.
         // Also read the contiguous watermark for the response.
@@ -533,6 +537,12 @@ impl ExtentNodeStore {
                     .fetch_add(res.count as u64, Ordering::Relaxed);
                 self.bytes_written
                     .fetch_add(res.total_bytes, Ordering::Relaxed);
+                self.metrics
+                    .secondary_appends_total
+                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                self.metrics
+                    .secondary_append_bytes_total
+                    .fetch_add(res.total_bytes, Ordering::Relaxed);
 
                 match res.checksum_status {
                     Some(true) => {
@@ -662,6 +672,12 @@ impl ExtentNodeStore {
                 self.append_count
                     .fetch_add(res.count as u64, Ordering::Relaxed);
                 self.bytes_written
+                    .fetch_add(res.total_bytes, Ordering::Relaxed);
+                self.metrics
+                    .secondary_appends_total
+                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                self.metrics
+                    .secondary_append_bytes_total
                     .fetch_add(res.total_bytes, Ordering::Relaxed);
 
                 match res.checksum_status {

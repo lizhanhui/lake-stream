@@ -73,10 +73,38 @@ struct CachedIndex {
 type HeaderCacheKey = (StreamId, ExtentId);
 type ChunkCacheKey = (StreamId, ExtentId, u32);
 
+/// Aggregated resource snapshot for [`S3ReadCache`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct S3ReadCacheStats {
+    pub cached_headers: usize,
+    pub cached_chunks: usize,
+    pub cached_bytes: u64,
+}
+
 /// Concurrent O(1) bounded LRU read cache for S3 cold reads.
 pub struct S3ReadCache {
     headers: Mutex<LruCache<HeaderCacheKey, Arc<CachedIndex>>>,
     chunks: Mutex<LruCache<ChunkCacheKey, Arc<Vec<Bytes>>>>,
+}
+
+impl S3ReadCache {
+    /// Snapshot cached header/chunk counts and approximate cached payload bytes.
+    pub fn stats(&self) -> S3ReadCacheStats {
+        let cached_headers = self.headers.lock().len();
+        let chunks = self.chunks.lock();
+        let cached_chunks = chunks.len();
+        let mut cached_bytes = 0u64;
+        for (_, records) in chunks.iter() {
+            for rec in records.iter() {
+                cached_bytes = cached_bytes.saturating_add(rec.len() as u64);
+            }
+        }
+        S3ReadCacheStats {
+            cached_headers,
+            cached_chunks,
+            cached_bytes,
+        }
+    }
 }
 
 impl Default for S3ReadCache {

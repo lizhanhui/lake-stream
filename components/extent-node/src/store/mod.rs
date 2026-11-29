@@ -28,6 +28,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::DEFAULT_REPLICATION_TIMEOUT;
 use crate::downstream::DownstreamPool;
+use crate::metrics::{ExtentNodeMetrics, ResourceMetricsSnapshot, ResourceSampler};
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
 use crate::s3_reader::S3ReadCache;
@@ -75,6 +76,8 @@ pub struct ExtentNodeStore {
     pub(crate) append_count: AtomicU64,
     /// Total bytes written since last snapshot (atomic, no lock needed).
     pub(crate) bytes_written: AtomicU64,
+    /// Monotonic counters & gauges for OTLP / Prometheus resource metrics.
+    pub(crate) metrics: ExtentNodeMetrics,
     /// Channel to send sealed extent flush requests to the S3 flusher task.
     /// None when S3 is not configured.
     pub(crate) flush_tx: Option<Sender<FlushRequest>>,
@@ -104,6 +107,7 @@ impl ExtentNodeStore {
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             append_count: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            metrics: ExtentNodeMetrics::default(),
             flush_tx: None,
             s3_read_cache: S3ReadCache::default(),
             max_memory_bytes: 0,
@@ -286,7 +290,12 @@ impl ExtentNodeStore {
             if let Some(aq) = stream.ack_queue() {
                 let mut inner = aq.lock_inner();
                 inner.receive_pending();
-                inner.drain_quorum();
+                let expired = inner.drain_quorum();
+                if expired > 0 {
+                    self.metrics
+                        .ack_timeouts_total
+                        .fetch_add(expired as u64, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -323,6 +332,103 @@ impl ExtentNodeStore {
             .count() as u32;
 
         (appends, bytes, active_count)
+    }
+
+    /// Collect a complete point-in-time resource & utilization snapshot for
+    /// Prometheus `/metrics` scraping and OTLP/HTTP export.
+    ///
+    /// Called off the hot path on periodic export/scrape ticks.
+    pub fn collect_resource_metrics(&self, sampler: &ResourceSampler) -> ResourceMetricsSnapshot {
+        let sys = sampler.sample();
+        let mut snap = ResourceMetricsSnapshot {
+            host_memory_total_bytes: sys.host_memory_total_bytes,
+            host_memory_available_bytes: sys.host_memory_available_bytes,
+            process_rss_bytes: sys.process_rss_bytes,
+            memory_budget_bytes: self.max_memory_bytes,
+            cpu_cores: sys.cpu_cores,
+            host_cpu_usage_ratio: sys.host_cpu_usage_ratio,
+            process_cpu_usage_ratio: sys.process_cpu_usage_ratio,
+            streams_quarantined: self.forward_quarantine.len() as u64,
+            primary_appends_total: self.metrics.primary_appends_total.load(Ordering::Relaxed),
+            primary_append_bytes_total: self
+                .metrics
+                .primary_append_bytes_total
+                .load(Ordering::Relaxed),
+            secondary_appends_total: self.metrics.secondary_appends_total.load(Ordering::Relaxed),
+            secondary_append_bytes_total: self
+                .metrics
+                .secondary_append_bytes_total
+                .load(Ordering::Relaxed),
+            reads_memory_total: self.metrics.reads_memory_total.load(Ordering::Relaxed),
+            reads_s3_total: self.metrics.reads_s3_total.load(Ordering::Relaxed),
+            read_bytes_total: self.metrics.read_bytes_total.load(Ordering::Relaxed),
+            ack_timeouts_total: self.metrics.ack_timeouts_total.load(Ordering::Relaxed),
+            s3_flush_in_flight: self.metrics.s3_flushes_in_flight.load(Ordering::Relaxed),
+            s3_flush_queued: self.flush_tx.as_ref().map_or(0, |tx| {
+                (tx.max_capacity().saturating_sub(tx.capacity())) as u64
+            }),
+            s3_flushes_ok_total: self.metrics.s3_flushes_ok_total.load(Ordering::Relaxed),
+            s3_flushes_err_total: self.metrics.s3_flushes_err_total.load(Ordering::Relaxed),
+            s3_flushed_bytes_total: self.metrics.s3_flushed_bytes_total.load(Ordering::Relaxed),
+            active_tcp_connections: self.metrics.active_tcp_connections.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+
+        // Stream & extent inventory
+        {
+            let streams_guard = self.streams.pin();
+            let replicas_guard = self.replicas.pin();
+            for (stream_id, stream) in streams_guard.iter() {
+                if replicas_guard
+                    .get(stream_id)
+                    .is_some_and(|ri| ri.is_primary())
+                {
+                    snap.streams_primary += 1;
+                } else {
+                    snap.streams_secondary += 1;
+                }
+                let st = stream.resource_stats();
+                snap.arena_active_bytes = snap
+                    .arena_active_bytes
+                    .saturating_add(st.arena_active_bytes);
+                snap.arena_pool_bytes = snap.arena_pool_bytes.saturating_add(st.arena_pool_bytes);
+                snap.arena_written_bytes = snap
+                    .arena_written_bytes
+                    .saturating_add(st.arena_written_bytes);
+                snap.extents_active += st.active_extents;
+                snap.extents_sealed += st.sealed_extents;
+                snap.extents_flushed += st.flushed_extents;
+                snap.extents_unflushed_sealed += st.unflushed_sealed_extents;
+                snap.extents_pool += st.pool_extents;
+                if st.backpressured {
+                    snap.streams_backpressured += 1;
+                }
+            }
+        }
+
+        if self.max_memory_bytes > 0 {
+            let total_arena = snap
+                .arena_active_bytes
+                .saturating_add(snap.arena_pool_bytes);
+            snap.memory_budget_remaining_bytes = self.max_memory_bytes.saturating_sub(total_arena);
+        }
+
+        // Downstream replication pool stats
+        if let Some(pool) = self.downstream.get() {
+            let ds = pool.stats();
+            snap.downstream_active_shards = ds.active_shards as u64;
+            snap.downstream_queued_bytes = ds.queued_bytes;
+            snap.downstream_budget_bytes = ds.max_bytes;
+            snap.downstream_dropped_frames_total = ds.dropped_frames;
+        }
+
+        // S3 cold-read cache stats
+        let cache_stats = self.s3_read_cache.stats();
+        snap.s3_read_cache_headers = cache_stats.cached_headers as u64;
+        snap.s3_read_cache_chunks = cache_stats.cached_chunks as u64;
+        snap.s3_read_cache_bytes = cache_stats.cached_bytes;
+
+        snap
     }
 
     /// Snapshot active extent info for progress reporting to SM.
