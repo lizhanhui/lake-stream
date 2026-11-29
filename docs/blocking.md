@@ -13,7 +13,6 @@ Single consolidated tracker for open operational gaps, storage lifecycle backlog
 | **P0** | Storage Lifecycle | [TTL / Retention Policy & MySQL Metadata GC](#1-ttl-and-retention-policy--mysql-metadata-gc) | Without durable retention GC, MySQL metadata grows forever and per-stream TTL/size limits cannot be enforced |
 | **P1** | Operations | [Production Observability & Transport Security](#2-production-observability--transport-security-checklist) | Required before production rollout (Prometheus metrics + TLS/mTLS boundary decision) |
 | **P2** | Storage Lifecycle | [Small-Extent S3 Compaction](#3-small-extent-compaction-under-time-based-flush) | Reduces S3 small-object count and cold-read amplification on long-lived low-traffic streams |
-| **P3** | Documentation | [Remaining Documentation Drift](#4-remaining-documentation-drift) | Minor doc/spec discrepancies in `docs/design.md` and `docs/frame-format.md` |
 
 ---
 
@@ -55,20 +54,6 @@ Single consolidated tracker for open operational gaps, storage lifecycle backlog
   - Should compaction run asynchronously (allowing reads from old extents during merge)?
   - Trigger policy: consecutive small-extent count per stream vs scheduled interval?
   - How does `extent_id` replacement interact with consumer offset bookmarks (logical offsets remain stable)?
-
----
-
-### 4. Remaining Documentation Drift
-- **Status:** Open (P3 — Documentation)
-- **Items:**
-  1. **`ForwardFlushed` broadcast attribution:** Commit `747e568` consolidated `ForwardFlushed` broadcasting in Stream Manager (`components/stream-manager/src/store.rs:1700-1755`); `s3_flusher.rs` only notifies SM via `UpdateExtentFlushed`. While `docs/design.md:565, 573` reflect this, `docs/design.md:175, 283, 658` and `docs/frame-format.md:198` still state that the Primary / S3 Flusher broadcasts `ForwardFlushed` to secondaries.
-  2. **Recent FlatBuffers fields/variants omitted in `docs/frame-format.md`:**
-     - `Read` includes `s3_key: string` (`components/rpc/flatbuffers/protocol.fbs:65`) for stateless S3 cold reads, omitted from `docs/frame-format.md:369-376`.
-     - `SealExtentNodeCommit` carries `request_id: uint32` and returns `SealExtentNodeCommitResp` (`FLAG_SEAL_COMMIT_RESP = 0x03`, `protocol.fbs:189-202`, `components/extent-node/src/store/seal.rs:481-553`), whereas `docs/frame-format.md:308-319` still describes Commit as fire-and-forget with no `request_id` or response.
-  3. **Minor inaccuracies in `docs/design.md`:**
-     - `docs/design.md:454` writes `index[seq].store(byte_pos as u32, Release)` instead of `(byte_pos + 1) as u32` (contradicting line 449 and `components/extent-node/src/extent.rs:21`).
-     - `docs/design.md:598-599` shows `NOW()` in leadership lease SQL, whereas `components/stream-manager/src/metadata.rs:1628-1629` and migration `V5` use millisecond-precision `NOW(3)`.
-     - `docs/design.md:290-305` (Key Rust Dependencies) omits `lru` (used by `S3ReadCache` in `s3_reader.rs`) and `papaya` (used by `ExtentNodeStore`).
 
 ---
 
@@ -177,3 +162,13 @@ Single consolidated tracker for open operational gaps, storage lifecycle backlog
 - **Resolution:**
   - Removed the duplicate `stream.send_forward(ForwardFlushed)` from `s3_flusher.rs`; the uploader marks its own extent flushed locally and notifies StreamManager via `UpdateExtentFlushed`.
   - StreamManager is now the single authoritative broadcaster of `ForwardFlushed` (after committing `Flushed` in MySQL) and filters out dead replicas via `get_replicas_with_liveness()` to avoid futile connects during DR flushes.
+
+---
+
+### R9. Documentation Drift Across `docs/design.md` and `docs/frame-format.md`
+- **Status:** Resolved
+- **Files:** `docs/design.md`, `docs/frame-format.md`, `docs/blocking.md`
+- **Resolution:**
+  - Updated all remaining `ForwardFlushed` attributions in `docs/design.md` and `docs/frame-format.md` to reflect Stream Manager as the single authoritative broadcaster.
+  - Documented `Read.s3_key`, `SealExtentNodeCommit.request_id` + `SealExtentNodeCommitResp` (`flag=0x03`), and batch write/replication frames (`AppendBatch`, `AppendBatchAck`, `ForwardBatch`) in `docs/frame-format.md`.
+  - Synced `docs/design.md` with the `mmap`-backed `ExtentIndex`, sharded `DownstreamPool`, concurrent `s3_flusher`, `PendingAck`-before-forward ordering, intersecting RF≥3 fallback seal quorum + Phase-2 deferred Primary S3 flush, and self-healing `DeferredSuccessor` backpressure recovery.

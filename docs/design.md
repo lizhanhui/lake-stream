@@ -32,8 +32,8 @@ For **client timeout or failure recovery**: the `SEAL_STREAM_MANAGER` opcode (0x
 
 **Client Seal (`SealStreamManagerRequest`)**:
 1. Client sends `Seal(stream_id, epoch)` to Stream Manager (client seals by epoch, not `extent_id`).
-2. **Phase 1 (Prepare)**: Stream Manager looks up the replica set for that epoch and sends `SealExtentNode` to the Primary with a short timeout (100ms). If the Primary responds, its local append frontier is used as the authoritative seal offset. Otherwise (fallback), SM seals all replicas concurrently and computes the recoverable offset from Secondary responses using quorum order statistics (sorts offsets descending, takes the k-th value where `k = RF/2`).
-3. **Phase 2 (Commit)**: Stream Manager broadcasts `SealExtentNodeCommit` (fire-and-forget) with the authoritative seal offset to old replicas so they correct their local seal point.
+2. **Phase 1 (Prepare)**: Stream Manager looks up the replica set for that epoch and sends `SealExtentNodePrepare` to the Primary with a short timeout (100ms). If the Primary responds, its sealed extent and local append frontier are used as the authoritative seal point (Primary defers S3 flush until Phase 2 Commit). Otherwise (fallback), SM seals all replicas concurrently, requires a strict intersecting seal quorum of `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` sealed secondaries (`RF=2 → 1`, `RF=3 → 2`, `RF=5 → 3`), and commits the highest `(extent_id, end_offset)` across sealed secondaries (reconciling any unpersisted autonomous rollover extents into MySQL).
+3. **Phase 2 (Commit)**: Stream Manager broadcasts `SealExtentNodeCommit` (returning `SealExtentNodeCommitResp`) with the authoritative seal offset to old replicas so they correct their local seal point, cancel any deferred backpressure successor, deactivate `AckQueue`, and trigger the Primary's S3 flush with SM's authoritative `end_offset`.
 4. Stream Manager executes a single-transaction MySQL `seal_and_allocate` with a fenced epoch CAS (`WHERE epoch = ?`), bumps the epoch, allocates a new active extent on healthy nodes, sends `RegisterExtent` to the new **Primary**, and **waits for its `RegisterExtent` ack** before proceeding.
 5. Stream Manager responds to the client with the new extent info (new epoch and Primary address). Writes resume immediately.
 
@@ -283,7 +283,7 @@ src/bin/stream-manager.rs ──> stream-manager (lib) ──┬──> server �
 | **rpc** | lib | Custom TCP wire protocol: frame codec, payload helpers. |
 | **server** | lib | Server infrastructure: RequestHandler trait with deferred response support, connection accept loop. |
 | **client** | lib | Client for talking to Extent Node and Stream Manager: append/read messages, seal/create streams. Used by Extent Node (keepalive heartbeat to Stream Manager) and Stream Manager (seal commands to Extent Nodes). |
-| **extent-node** | lib | Extent Node logic. Holds in-memory extent replicas, participates in broadcast replication (Primary broadcasts to secondaries, receives watermark ACKs, computes quorum), serves APPEND/READ/SEAL requests. Primary runs background S3 flusher for sealed extents (indefinite retry, S3 HEAD dedup) and broadcasts ForwardFlushed to secondaries. Handles DR flush requests from SM when Primary is dead. Uses client to heartbeat to Stream Manager. Built into a binary via `src/bin/extent-node.rs`. |
+| **extent-node** | lib | Extent Node logic. Holds in-memory extent replicas, participates in broadcast replication over sharded per-stream FIFO TCP channels (`downstream_conns_per_peer`, default 4), receives watermark ACKs, computes quorum, and serves APPEND/READ/SEAL requests. Primary runs a concurrent background S3 flusher (`s3_flush_concurrency`, default 4; off-lock `spawn_blocking` encoding, indefinite retry, S3 HEAD dedup) and notifies Stream Manager via `UpdateExtentFlushed` (SM then authoritatively broadcasts `ForwardFlushed` to alive replicas). Handles DR flush requests from SM when Primary is dead. Uses client to heartbeat to Stream Manager. Built into a binary via `src/bin/extent-node.rs`. |
 | **stream-manager** | lib | Stream Manager logic. Manages stream->extent mappings, orchestrates seal-and-new, allocates extents across Extent Nodes, persists metadata to MySQL. Uses client to issue seal/allocate to Extent Nodes. Built into a binary via `src/bin/stream-manager.rs`. |
 
 The `client` crate is used internally by both process types: Extent Node uses it to send keepalive heartbeats to Stream Manager, and Stream Manager uses it to issue seal/allocate commands to Extent Nodes. It is also the protocol interface for external consumers -- any client can re-implement the same wire format in their language of choice.
@@ -432,7 +432,7 @@ Detailed steps:
 
 4. **Replication / ACK**: After append, the leader checks `ReplicaInfo`:
    - **RF=1 / standalone / no replica**: Send immediate `AppendAck` via `response_tx`.
-   - **RF≥2 Primary**: Broadcast `Forward` to all secondaries with the **actual extent_id** the record landed on (may differ from the client's request if transition happened), queue `PendingAck`.
+   - **RF≥2 Primary**: Enqueue `PendingAck` in `AckQueue` **first** (so a fast Secondary `Watermark` cannot race ahead of enqueue), then broadcast `Forward` / `ForwardBatch` to all secondaries with the **actual extent_id** the record landed on (may differ from the client's request if transition happened).
 
 5. **Batch drain**: After own append, `in_flight.fetch_sub(1, Release)`. If `remaining > 1`, drain `stream.job_rx` and process each follower's payload through `try_append_active` (which handles extent-full inline). `in_flight.fetch_sub(batch_size, Release)` after each batch. Loop until `remaining ≤ batch_size`.
 
@@ -451,10 +451,10 @@ Why not AcqRel everywhere? The `fetch_sub` doesn't need Acquire — the draining
 Each extent maintains an **internal index** — a lock-free array mapping sequence numbers to byte positions within the arena. The index is populated atomically inside `append_inner()` after the commit stores succeed, and used during reads to resolve logical offsets to physical byte positions. There is no separate `IndexExtent` struct; the index is absorbed directly into `Extent`.
 
 **Index structure:**
-- `Box<[AtomicU32]>` — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 256 MiB arenas, max byte_pos < 2^32).
-- Entry `i` stores `byte_pos + 1` for the `i`-th record (where `i = offset - extent.start_offset`).
+- `ExtentIndex` (dereferencing to `[AtomicU32]`) — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 256 MiB arenas, max `byte_pos < 2^32`).
+- Entry `i` stores `(byte_pos + 1) as u32` for the `i`-th record (where `i = offset - extent.start_offset`).
 - Capacity = `extent_capacity / 4` (minimum record = 4-byte length prefix + 0-byte empty payload).
-- Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`, enabling near-zero-cost `alloc_zeroed` page allocation.
+- Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`. On Unix, `ExtentIndex` allocates directly via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` (`munmap` on `Drop`, `alloc_zeroed` fallback on non-Unix) so the kernel provides demand-paged zero pages in ~20 µs with physical RSS proportional only to written records (avoiding synchronous 256 MiB `memset` stalls under jemalloc).
 - Memory savings: 4 bytes per entry vs 8 bytes with `AtomicU64` — halves index memory overhead.
 
 **Write path:** Inside `append_inner()` / `append_raw_batch()`, after `committed_bytes.store(Release)`, the writer records `index[seq].store((byte_pos + 1) as u32, Release)`. Single-writer guarantee means no contention.
@@ -659,12 +659,12 @@ read(stream, offset=1050, count=10)
 
 ### Phase 3: S3 Flush and Read
 - S3 extent codec: chunk-compressed binary format with 64-byte header, sparse chunk index, and independently compressible 64-record chunks (zstd/lz4/none)
-- S3 Flusher: background task on Primary encodes sealed extents and uploads via aws-sdk-s3 with indefinite retry (exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
+- S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents in ~20 µs under `stream.inner.read()`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `aws-sdk-s3` with indefinite retry (exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
 - S3 multipart upload: objects above `s3_multipart_threshold` (default 64 MiB) are split into `s3_multipart_part_size` chunks (default 8 MiB) and uploaded concurrently (up to `s3_multipart_concurrency` parts in flight, default 8). Each part has independent retry with exponential backoff. On failure, uploaded parts are cleaned up via `abort_multipart_upload`.
-- ForwardFlushed broadcast: Primary → Secondaries after successful upload, enabling eviction across all replicas
-- UpdateExtentFlushed notification: Primary → SM after successful upload; SM transitions Sealed → Flushed in MySQL
+- UpdateExtentFlushed notification: uploader (Primary on normal flush, or Secondary on DR flush) → SM after successful upload; SM transitions Sealed → Flushed in MySQL
+- ForwardFlushed broadcast: Stream Manager → all alive replicas after committing `UpdateExtentFlushed` in MySQL, enabling coordinated memory eviction across all replicas
 - Per-stream StorageClass: S3 (sealed extents uploaded to S3, eviction only after flush) or Memory (no S3 upload, eviction on cache_extents limit)
-- S3 backpressure: when S3 flush is blocked (network/service issue), extent creation is refused and the client is redirected to seal via SM, which reallocates to different nodes
+- S3 backpressure: when S3 flush is blocked (`cache_extents` full of unflushed extents) or node `max_memory_bytes` is reached, `ExtentFull` returns `SealOutcome::SealedOnly` (sealing + flushing the full extent and recording a `DeferredSuccessor`); once `ForwardFlushed` or memory relief clears backpressure, the Primary self-heals autonomously within the same epoch (or clients can seal via SM to reallocate to healthier nodes)
 - S3 Reader: range-read with bounded local LRU cache (`s3_reader.rs`)
 - Flush triggers: size, time, node failure
 - DR flush: SM detects stale sealed extents (Primary dead) and delegates all replicas to upload concurrently; immediate on fallback seal + periodic staleness scan catch-all

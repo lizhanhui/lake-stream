@@ -130,6 +130,33 @@ Variable Header:
 No Payload.
 ```
 
+**Batch Request (`AppendBatch`, flag=0x00): Client -> Primary**
+
+Contiguous batch append carrying `record_count` arena-formatted records (`[len: u32 BE][payload]...`) in the bulk payload section (used by `StreamClient::append_batch()` and zero-linger auto-coalescing).
+
+```
+FlatBuffers Message::AppendBatch:
+  request_id   : uint32    -- correlates request/response
+  stream_id    : uint32    -- target stream
+  epoch        : uint32    -- target epoch (0 = accept any epoch)
+  record_count : uint32    -- number of [len: u32 BE][payload] records in bulk payload
+Bulk Payload:
+  [len_0: u32 BE][payload_0]...[len_{N-1}: u32 BE][payload_{N-1}]
+```
+
+**Batch Ack (`AppendBatchAck`, flag=0x01): Primary -> Client**
+
+```
+FlatBuffers Message::AppendBatchAck:
+  request_id   : uint32    -- correlates with AppendBatch request
+  stream_id    : uint32    -- stream that was appended to
+  epoch        : uint32    -- epoch at append time
+  extent_id    : uint32    -- extent that was appended to
+  base_offset  : uint64    -- assigned logical offset of first record in batch
+  record_count : uint32    -- number of committed records
+No Bulk Payload.
+```
+
 **Error (flag=0x80): Primary -> Client**
 
 ```
@@ -145,9 +172,9 @@ Payload:
   [payload      : bytes]  -- human-readable error message
 ```
 
-##### 0x05 FORWARD (Primary -> Secondary)
+##### 0x05 FORWARD (Primary -> Secondary / Stream Manager -> Replica)
 
-Dedicated opcode for Primary→Secondary broadcast replication. Uses flags to distinguish three variants:
+Dedicated opcode for replication and eviction notifications. Uses FlatBuffers message variants and flags to distinguish five variants (`Forward`, `ForwardBatch`, `ForwardInitExtent`, `ForwardChecksum`, `ForwardFlushed`):
 
 **flag=0x00 Forward** — Per-record replication. Carries the primary-assigned `byte_pos` so the secondary writes each record at the exact same arena position, enabling bit-for-bit identical replicas. A receiver accepts it only with an explicit Secondary assignment for the same epoch and an existing target extent at that epoch. Any role/epoch/extent mismatch is rejected without mutation or `Watermark`. Fire-and-forget: no `request_id`; secondary responds with cumulative `Watermark`.
 
@@ -162,6 +189,20 @@ Variable Header (28B):
 Payload:
   [payload_len  : u32]    -- length of message bytes
   [payload      : bytes]  -- message body
+```
+
+**flag=0x00 ForwardBatch** — Contiguous zero-copy arena slice replication from Primary to Secondary. Secondary validates all record lengths, performs a single `memcpy` + single SIMD CRC32 update under `replication_lock`, and emits a single cumulative `Watermark`.
+
+```
+FlatBuffers Message::ForwardBatch (flags=0x00):
+  stream_id      : uint32    -- target stream
+  extent_id      : uint32    -- target extent
+  epoch          : uint32    -- stream epoch
+  start_offset   : uint64    -- primary-assigned logical offset of first record
+  start_byte_pos : uint64    -- primary-assigned arena byte offset of first record
+  record_count   : uint32    -- number of [len: u32 BE][payload] records in bulk payload
+Bulk Payload:
+  contiguous zero-copy slice of Primary's Arc<ArenaBuffer>
 ```
 
 **flag=0x01 ForwardInitExtent** — Sent once by the Primary before the first Forward frame for a new extent, on the same FIFO channel. It installs/advances the receiver's explicit Secondary role for the epoch and creates the extent with the authoritative start offset, capacity, and adaptive sizing config. Delivery is best-effort and is not replayed: if this frame is lost, or any Forward is rejected as a gap, that Secondary is quarantined for the rest of the epoch and withholds Watermarks. A same-epoch successor init cannot make it rejoin; only a newer epoch clears quarantine. With RF=3, the stream may continue temporarily on the remaining quorum. No payload, no response.
@@ -195,7 +236,7 @@ Variable Header (24B):
 No Payload.
 ```
 
-**flag=0x03 ForwardFlushed** — Sent by the Primary after a sealed extent is successfully uploaded to S3. Secondaries mark the extent as eligible for memory eviction. No response.
+**flag=0x03 ForwardFlushed** — Authoritatively broadcast by **Stream Manager** to all alive replicas after committing `UpdateExtentFlushed` in MySQL. Replicas mark the extent flushed and immediately evict excess flushed extents beyond `cache_extents` (and resume any `DeferredSuccessor` waiting on S3 backpressure). No response.
 
 ```
 Fixed Header (8B)    -- flags=0x03
@@ -305,17 +346,27 @@ Payload:
 
 **Commit (flag=0x02): SM -> EN**
 
-Fire-and-forget. SM broadcasts the authoritative quorum-committed offset after computing it from Prepare responses. ENs correct their local seal point (which may differ if they sealed at their own local offset during Prepare).
+SM broadcasts the authoritative quorum-committed offset after computing it from Prepare responses. ENs fence the sealed epoch, clear any deferred backpressure successor, correct their local seal point (which may differ if they sealed at their own local offset during Prepare), and on the S3 Primary trigger the deferred S3 flush with SM's authoritative `end_offset`. Returns `SealExtentNodeCommitResp` (`flag=0x03`).
 
 ```
-Fixed Header (8B)    -- flags=0x02
-Variable Header (28B):
-  [stream_id     : u32]    -- stream whose extent was sealed
-  [extent_id     : u32]    -- sealed extent
-  [epoch         : u32]    -- stream epoch
-  [start_offset  : u64]    -- extent start offset
-  [end_offset    : u64]    -- authoritative committed end offset
-No Payload.
+FlatBuffers Message::SealExtentNodeCommit (flags=0x02):
+  request_id   : uint32    -- correlates request/response
+  stream_id    : uint32    -- stream whose extent was sealed
+  extent_id    : uint32    -- sealed extent
+  epoch        : uint32    -- stream epoch
+  start_offset : uint64    -- extent start offset
+  end_offset   : uint64    -- authoritative committed end offset
+No Bulk Payload.
+```
+
+**Commit Response (flag=0x03): EN -> SM**
+
+```
+FlatBuffers Message::SealExtentNodeCommitResp (flags=0x03):
+  request_id   : uint32    -- correlates with SealExtentNodeCommit
+  stream_id    : uint32    -- stream whose extent was sealed
+  extent_id    : uint32    -- committed sealed extent
+No Bulk Payload.
 ```
 
 ##### 0x08 QUERY_OFFSET (Client <-> Extent Node / Stream Manager)
@@ -365,14 +416,14 @@ Read messages from a stream starting at a given logical offset. The server resol
 **Request (flag=0x00): Client -> EN**
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates request/response
-  [stream_id    : u32]    -- target stream
-  [extent_id    : u32]    -- target extent
-  [offset       : u64]    -- start logical offset
-  [count        : u32]    -- number of messages to read
-No Payload.
+FlatBuffers Message::Read (flags=0x00):
+  request_id   : uint32    -- correlates request/response
+  stream_id    : uint32    -- target stream
+  extent_id    : uint32    -- target extent
+  offset       : uint64    -- start logical offset
+  count        : uint32    -- number of messages to read
+  s3_key       : string    -- optional canonical S3 object key for stateless S3 cold reads
+No Bulk Payload.
 ```
 
 **Response (flag=0x01): EN -> Client**
