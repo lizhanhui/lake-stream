@@ -1178,31 +1178,10 @@ impl ExtentNodeStore {
                 }
                 SealReason::ExtentFull => {}
             }
-            // Enforce hard node-level arena memory budget (except on IdleShrink which reclaims memory).
-            if !matches!(reason, SealReason::IdleShrink) {
-                let (_, max_cap, growth) = stream.capacity_bounds();
-                let planned = match reason {
-                    SealReason::ExtentFull => stream
-                        .next_extent_capacity()
-                        .saturating_mul(growth as u32)
-                        .min(max_cap),
-                    _ => stream.next_extent_capacity(),
-                };
-                if !self.within_memory_budget(planned as u64) {
-                    warn!(
-                        "seal_and_create backpressure: memory budget exceeded for stream={} (allocated={}, planned={}, max={})",
-                        stream_id,
-                        self.allocated_arena_bytes(),
-                        planned,
-                        self.max_memory_bytes,
-                    );
-                    return if matches!(reason, SealReason::ExtentFull) {
-                        stream.seal_active_only()
-                    } else {
-                        SealOutcome::Skipped
-                    };
-                }
-            }
+            // Admission against the node's hard `max_memory_bytes` budget is
+            // enforced atomically inside `Stream::seal_and_create_next` AFTER
+            // standby reuse and eviction so exact-budget rollovers never stall
+            // on a pre-eviction / pre-reuse check (OPEN-001).
             let t0 = std::time::Instant::now();
             let outcome = stream.seal_and_create_next(reason);
             let seal_us = t0.elapsed().as_micros();
@@ -1265,10 +1244,8 @@ impl ExtentNodeStore {
         if self.primary_replica_at(stream_id, stream.epoch()).is_none() {
             return false;
         }
-        let planned = stream.next_extent_capacity();
-        if !self.within_memory_budget(planned as u64) {
-            return false;
-        }
+        // Admission is enforced atomically inside `try_create_deferred_successor`
+        // after standby reuse and eviction (OPEN-001).
         if let Some(n) = stream.try_create_deferred_successor() {
             info!(
                 "resumed stream {} after backpressure: sealed={}, new={}, capacity={}, epoch={}",

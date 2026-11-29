@@ -4130,3 +4130,142 @@ async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby()
         "budget-rejected Secondary ForwardInitExtent must quarantine the stream epoch"
     );
 }
+
+#[tokio::test]
+async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
+    // Regression test for OPEN-001:
+    // 1. Memory stream with fixed 4096B capacity, cache=2, enable_extent_pool=true,
+    //    and exact node budget = 8192B (fits active 4096B + standby 4096B).
+    // 2. Appending through multiple ExtentFull rollovers MUST reuse the standby
+    //    and recycled evicted arenas without stalling or exceeding 8192B.
+    // 3. RegisterExtent at a new epoch on the full-budget stream MUST recycle
+    //    an eligible cached arena rather than failing on a pre-eviction precheck.
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(8192);
+    let store = Arc::new(store);
+
+    let stream_id = StreamId(600);
+    let cfg = StreamConfig {
+        stream_id,
+        replication_factor: 1,
+        epoch: Epoch(0),
+        storage_class: StorageClass::Memory,
+        policy: ExtentPolicy {
+            cache: 2,
+            min_capacity: 4096,
+            max_capacity: 4096,
+            scale_factor: 1,
+            enable_extent_pool: true,
+        },
+    };
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!resp.is_error_response());
+
+    // Wait for standby prealloc to fill the exact 8192B budget (4096 active + 4096 standby).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(store.allocated_arena_bytes(), 8192);
+
+    // Append 12 x 1024B records -> triggers multiple full rollovers at exact 8192B budget.
+    let payload = Bytes::from(vec![b'Z'; 1024]);
+    for i in 0..12u64 {
+        let r = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 10 + i as u32,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(payload.clone()),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !r.is_error_response(),
+            "append {i} failed under exact active+standby budget: {}",
+            r.error_message()
+        );
+        assert!(
+            store.allocated_arena_bytes() <= 8192,
+            "budget exceeded during rollover at append {i}: {}",
+            store.allocated_arena_bytes()
+        );
+    }
+
+    // Verify rollover actually occurred (multiple extents created).
+    {
+        let streams = store.streams.pin();
+        let s = streams.get(&stream_id).unwrap();
+        assert!(
+            s.active_extent_id().unwrap().0 >= 3,
+            "expected >= 3 extents after 12 KiB of appends on 4 KiB arenas"
+        );
+    }
+
+    // Seal epoch 0 and register epoch 1 at exact 8192B budget: must succeed by
+    // recycling an eligible cached/pooled arena without exceeding 8192B!
+    let _ = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 99,
+                    stream_id,
+                    extent_id_from: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut cfg1 = cfg;
+    cfg1.epoch = Epoch(1);
+    let reg1 = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 100,
+                    extent_id: ExtentId(10),
+                    role: 0,
+                    start_offset: Offset(12),
+                    config: cfg1,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !reg1.is_error_response(),
+        "RegisterExtent at full budget must recycle eligible cached arena, got: {}",
+        reg1.error_message()
+    );
+    assert!(
+        store.allocated_arena_bytes() <= 8192,
+        "reserved bytes {} exceeded budget 8192 after RegisterExtent recycle",
+        store.allocated_arena_bytes()
+    );
+}

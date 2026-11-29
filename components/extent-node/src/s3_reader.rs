@@ -18,7 +18,7 @@ use common::errors::{InternalSnafu, StorageError};
 use common::types::{ExtentId, StreamId};
 use lru::LruCache;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Semaphore, watch};
 
 use crate::s3::S3Client;
 use crate::s3_codec::{
@@ -135,7 +135,7 @@ impl ByteBoundedChunkCache {
 pub struct S3ReadCache {
     headers: Mutex<LruCache<HeaderCacheKey, Arc<CachedIndex>>>,
     chunks: Mutex<ByteBoundedChunkCache>,
-    in_flight_chunks: Mutex<HashMap<ChunkCacheKey, Arc<Notify>>>,
+    in_flight_chunks: Mutex<HashMap<ChunkCacheKey, watch::Receiver<bool>>>,
     fetch_sem: Arc<Semaphore>,
 }
 
@@ -227,39 +227,52 @@ impl S3ReadCache {
 
             // Single-flight: either join an existing leader fetching this chunk,
             // or become the leader for `cache_key`.
-            let waiter = {
+            //
+            // Uses `tokio::sync::watch<bool>` instead of `Notify::notify_waiters`
+            // so a follower can never miss completion/cancellation that happens
+            // between releasing `in_flight_chunks` and polling the wait future
+            // (OPEN-002).
+            let leader_tx = {
                 let mut inflight = self.in_flight_chunks.lock();
                 if let Some(recs) = self.chunks.lock().get(&cache_key) {
                     return Ok(recs);
                 }
-                if let Some(existing) = inflight.get(&cache_key) {
-                    Some(Arc::clone(existing))
+                if let Some(existing_rx) = inflight.get(&cache_key) {
+                    Err(existing_rx.clone())
                 } else {
-                    inflight.insert(cache_key, Arc::new(Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(cache_key, rx);
+                    Ok(tx)
                 }
             };
 
-            if let Some(notify) = waiter {
-                notify.notified().await;
-                continue;
-            }
+            let tx = match leader_tx {
+                Ok(tx) => tx,
+                Err(mut rx) => {
+                    // Resolves immediately if leader already signaled `true` or
+                    // dropped `tx` before this await was polled.
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                }
+            };
 
-            // Leader path: ensure in-flight entry is always removed and waiters notified.
+            // Leader path: ensure in-flight entry is always removed and waiters
+            // signaled on success, error, or task cancellation.
             struct SingleFlightGuard<'a> {
-                map: &'a Mutex<HashMap<ChunkCacheKey, Arc<Notify>>>,
+                map: &'a Mutex<HashMap<ChunkCacheKey, watch::Receiver<bool>>>,
                 key: ChunkCacheKey,
+                tx: watch::Sender<bool>,
             }
             impl Drop for SingleFlightGuard<'_> {
                 fn drop(&mut self) {
-                    if let Some(notify) = self.map.lock().remove(&self.key) {
-                        notify.notify_waiters();
-                    }
+                    self.map.lock().remove(&self.key);
+                    let _ = self.tx.send(true);
                 }
             }
             let _sf_guard = SingleFlightGuard {
                 map: &self.in_flight_chunks,
                 key: cache_key,
+                tx,
             };
 
             let _permit = self.fetch_sem.acquire().await.map_err(|_| {
@@ -625,5 +638,163 @@ mod tests {
             "cached_bytes {} must stay within 48 KiB budget",
             cache.stats().cached_bytes
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_flight_no_lost_wakeup_on_success_failure_and_cancellation() {
+        // Regression test for OPEN-002:
+        // Multi-threaded timeout-bounded test verifying followers never hang on
+        // a lost wakeup across (1) rapid leader completion, (2) leader error,
+        // and (3) leader task cancellation mid-fetch.
+        use std::sync::atomic::AtomicBool;
+
+        let ext = Extent::with_capacity(ExtentId(7), Offset(0), 64 * 1024, Epoch(0));
+        for i in 0..10u32 {
+            ext.append(Bytes::from(format!("sf-rec-{i}"))).unwrap();
+        }
+        ext.seal(None);
+        let encoded = encode_extent(StreamId(8), &ext, Compression::None);
+        let key = s3_key("ns", StreamId(8), 0, 10);
+
+        struct ControllableFetcher {
+            data: Vec<u8>,
+            fail_chunk: AtomicBool,
+            block_first_chunk: AtomicBool,
+            first_chunk_started: tokio::sync::Notify,
+            calls: AtomicUsize,
+        }
+        impl RangeFetcher for ControllableFetcher {
+            async fn fetch_range(
+                &self,
+                _key: &str,
+                start: usize,
+                end: usize,
+            ) -> Result<Vec<u8>, StorageError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                // Chunk fetches start after the 64-byte header (start > 0).
+                if start > 0 {
+                    if self.fail_chunk.load(Ordering::Acquire) {
+                        return Err(InternalSnafu {
+                            message: "injected S3 chunk fetch failure",
+                        }
+                        .build());
+                    }
+                    if self.block_first_chunk.swap(false, Ordering::AcqRel) {
+                        self.first_chunk_started.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                }
+                let e = (end + 1).min(self.data.len());
+                Ok(self.data[start..e].to_vec())
+            }
+        }
+
+        // 1. Rapid multi-threaded completion across 50 fresh caches (0 delay -> hammers
+        //    the lock-release / await-registration window).
+        for round in 0..50u32 {
+            let cache = Arc::new(S3ReadCache::default());
+            let fetcher = Arc::new(ControllableFetcher {
+                data: encoded.clone(),
+                fail_chunk: AtomicBool::new(false),
+                block_first_chunk: AtomicBool::new(false),
+                first_chunk_started: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+            });
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let c = Arc::clone(&cache);
+                let f = Arc::clone(&fetcher);
+                let k = key.clone();
+                tasks.push(tokio::spawn(async move {
+                    c.read_extent_by_key(f.as_ref(), &k, StreamId(8), ExtentId(7), 0, 10)
+                        .await
+                        .unwrap()
+                }));
+            }
+            for t in tasks {
+                let recs = tokio::time::timeout(std::time::Duration::from_secs(3), t)
+                    .await
+                    .unwrap_or_else(|_| panic!("round {round}: follower hung on lost wakeup"))
+                    .unwrap();
+                assert_eq!(recs.len(), 10);
+            }
+        }
+
+        // 2. Leader failure wakes followers promptly without hanging.
+        {
+            let cache = Arc::new(S3ReadCache::default());
+            let fetcher = Arc::new(ControllableFetcher {
+                data: encoded.clone(),
+                fail_chunk: AtomicBool::new(true),
+                block_first_chunk: AtomicBool::new(false),
+                first_chunk_started: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+            });
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let c = Arc::clone(&cache);
+                let f = Arc::clone(&fetcher);
+                let k = key.clone();
+                tasks.push(tokio::spawn(async move {
+                    c.read_extent_by_key(f.as_ref(), &k, StreamId(8), ExtentId(7), 0, 10)
+                        .await
+                }));
+            }
+            for t in tasks {
+                let res = tokio::time::timeout(std::time::Duration::from_secs(3), t)
+                    .await
+                    .expect("follower must wake when leader fails")
+                    .unwrap();
+                assert!(res.is_err());
+            }
+        }
+
+        // 3. Leader task cancellation mid-fetch wakes follower, which succeeds as new leader.
+        {
+            let cache = Arc::new(S3ReadCache::default());
+            let fetcher = Arc::new(ControllableFetcher {
+                data: encoded.clone(),
+                fail_chunk: AtomicBool::new(false),
+                block_first_chunk: AtomicBool::new(true),
+                first_chunk_started: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+            });
+
+            let c1 = Arc::clone(&cache);
+            let f1 = Arc::clone(&fetcher);
+            let k1 = key.clone();
+            let leader = tokio::spawn(async move {
+                c1.read_extent_by_key(f1.as_ref(), &k1, StreamId(8), ExtentId(7), 0, 10)
+                    .await
+            });
+            // Wait until leader has entered the blocked chunk fetch.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                fetcher.first_chunk_started.notified(),
+            )
+            .await
+            .expect("leader should start blocked chunk fetch");
+
+            // Spawn follower that joins the leader's in-flight watch receiver.
+            let c2 = Arc::clone(&cache);
+            let f2 = Arc::clone(&fetcher);
+            let k2 = key.clone();
+            let follower = tokio::spawn(async move {
+                c2.read_extent_by_key(f2.as_ref(), &k2, StreamId(8), ExtentId(7), 0, 10)
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            // Cancel leader mid-fetch! SingleFlightGuard::drop must signal the watch channel.
+            leader.abort();
+            let _ = leader.await;
+
+            let recs = tokio::time::timeout(std::time::Duration::from_secs(3), follower)
+                .await
+                .expect("follower must wake when leader is cancelled")
+                .unwrap()
+                .expect("follower should succeed as new leader after cancellation");
+            assert_eq!(recs.len(), 10);
+        }
     }
 }

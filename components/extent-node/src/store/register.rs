@@ -102,22 +102,10 @@ impl ExtentNodeStore {
             );
         }
 
-        // Enforce hard node-level memory budget before allocating a brand-new extent.
-        let already_exists = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .and_then(|s| s.with_extent(extent_id, |_| true))
-            .unwrap_or(false);
-        if !already_exists && !self.within_memory_budget(policy.min_capacity as u64) {
-            return Frame::error_from_request(
-                &frame,
-                ErrorCode::InternalError,
-                "extent node memory budget exceeded",
-                extent_id,
-            );
-        }
-
+        // Hard node-level memory budget is enforced atomically inside
+        // `Stream::try_register_extent_if_absent` AFTER eligible eviction and
+        // pool recycling (OPEN-001).
+        let stream_existed = self.streams.pin().contains_key(&stream_id);
         self.try_create_stream(stream_id, config.storage_class, &policy);
 
         let streams_guard = self.streams.pin();
@@ -150,6 +138,9 @@ impl ExtentNodeStore {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    if !stream_existed && stream.active_extent_id().is_none() {
+                        streams_guard.remove(&stream_id);
+                    }
                     return Frame::error_from_request(
                         &frame,
                         ErrorCode::InternalError,

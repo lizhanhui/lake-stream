@@ -1204,7 +1204,7 @@ impl StreamManagerStore {
         &self,
         stream_id: StreamId,
         mut epoch: Epoch,
-    ) -> Result<String, StorageError> {
+    ) -> Result<(Epoch, String), StorageError> {
         for _ in 0..4 {
             let replicas = self.store.get_replicas(stream_id, epoch).await?;
             let primary_addr = replicas
@@ -1217,7 +1217,7 @@ impl StreamManagerStore {
             match active {
                 Some(ext) if ext.epoch == epoch => {
                     if ext.primary_ready {
-                        return Ok(primary_addr);
+                        return Ok((epoch, primary_addr));
                     }
                     if primary_addr.is_empty() {
                         return Err(InternalSnafu {
@@ -1291,7 +1291,7 @@ impl StreamManagerStore {
                         "primary readiness confirmed for stream {} epoch {} extent {} on {}",
                         stream_id, epoch, ext.extent_id, primary_addr
                     );
-                    return Ok(primary_addr);
+                    return Ok((epoch, primary_addr));
                 }
                 Some(ext) if ext.epoch.0 > epoch.0 => {
                     epoch = ext.epoch;
@@ -1303,7 +1303,7 @@ impl StreamManagerStore {
                         epoch = latest;
                         continue;
                     }
-                    return Ok(primary_addr);
+                    return Ok((epoch, primary_addr));
                 }
             }
         }
@@ -1332,10 +1332,10 @@ impl StreamManagerStore {
                 .ensure_epoch_primary_ready(ext.stream_id, ext.epoch)
                 .await
             {
-                Ok(primary_addr) => {
+                Ok((confirmed_epoch, primary_addr)) => {
                     info!(
                         "repair_unready_extents: stream {} epoch {} extent {} now ready on {}",
-                        ext.stream_id, ext.epoch, ext.extent_id, primary_addr
+                        ext.stream_id, confirmed_epoch, ext.extent_id, primary_addr
                     );
                     repaired += 1;
                 }
@@ -1378,10 +1378,9 @@ impl StreamManagerStore {
                 "Epoch seal: requested epoch {} is stale (current={}), confirming primary readiness",
                 expected_epoch, current_epoch
             );
-            let primary_addr = self
+            let (effective_epoch, primary_addr) = self
                 .ensure_epoch_primary_ready(stream_id, current_epoch)
                 .await?;
-            let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
             return Ok((effective_epoch, Offset(0), primary_addr));
         }
         if expected_epoch.0 > current_epoch.0 {
@@ -1399,10 +1398,9 @@ impl StreamManagerStore {
                 // Re-check epoch in case a concurrent seal just advanced it.
                 let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
                 if latest_epoch.0 > expected_epoch.0 {
-                    let primary_addr = self
+                    let (effective_epoch, primary_addr) = self
                         .ensure_epoch_primary_ready(stream_id, latest_epoch)
                         .await?;
-                    let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
                     return Ok((effective_epoch, Offset(0), primary_addr));
                 }
                 return Err(InternalSnafu {
@@ -1416,10 +1414,9 @@ impl StreamManagerStore {
             // Active extent already belongs to a newer epoch; confirm readiness and return.
             let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
             if latest_epoch.0 > expected_epoch.0 {
-                let primary_addr = self
+                let (effective_epoch, primary_addr) = self
                     .ensure_epoch_primary_ready(stream_id, latest_epoch)
                     .await?;
-                let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
                 return Ok((effective_epoch, Offset(0), primary_addr));
             }
         }
@@ -1546,10 +1543,9 @@ impl StreamManagerStore {
                     "Epoch seal: stream {} already advanced to epoch {} (concurrent seal); confirming primary readiness",
                     stream_id, current_epoch
                 );
-                let primary_addr = self
+                let (effective_epoch, primary_addr) = self
                     .ensure_epoch_primary_ready(stream_id, current_epoch)
                     .await?;
-                let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
                 Ok((effective_epoch, Offset(0), primary_addr))
             }
             EpochSealResult::Sealed {

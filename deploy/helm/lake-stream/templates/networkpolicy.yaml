@@ -53,6 +53,21 @@ spec:
             cidr: {{ . | quote }}
         {{- end }}
       {{- end }}
+    {{- if or .Values.streamManager.otlpEndpoint .Values.networkPolicy.otlpCidrs }}
+    # OpenTelemetry OTLP traces egress
+    - ports:
+        {{- range .Values.networkPolicy.otlpPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      {{- if .Values.networkPolicy.otlpCidrs }}
+      to:
+        {{- range .Values.networkPolicy.otlpCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -118,14 +133,12 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.extentNode.port }}
-    # S3 object storage egress (HTTPS / S3-compatible HTTP)
+    # S3 object storage egress (configurable ports for HTTPS / S3-compatible services)
     - ports:
+        {{- range .Values.networkPolicy.s3Ports }}
         - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 80
-        - protocol: TCP
-          port: 9000
+          port: {{ . }}
+        {{- end }}
       {{- if .Values.networkPolicy.s3Cidrs }}
       to:
         {{- range .Values.networkPolicy.s3Cidrs }}
@@ -133,4 +146,19 @@ spec:
             cidr: {{ . | quote }}
         {{- end }}
       {{- end }}
+    {{- if or .Values.extentNode.observability.otlpEndpoint .Values.extentNode.observability.otlpMetricsEndpoint .Values.networkPolicy.otlpCidrs }}
+    # OpenTelemetry OTLP traces/metrics egress
+    - ports:
+        {{- range .Values.networkPolicy.otlpPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      {{- if .Values.networkPolicy.otlpCidrs }}
+      to:
+        {{- range .Values.networkPolicy.otlpCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
 {{- end }}

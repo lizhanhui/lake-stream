@@ -119,9 +119,18 @@ networkPolicy:
   clientNamespaceSelector: {}
   # Optional CIDR blocks for Prometheus scrapers hitting ExtentNode metricsPort.
   metricsCidrs: []
-  # Optional CIDR blocks for external MySQL and S3 egress (empty allows egress on configured ports).
+  # Optional CIDR blocks for external MySQL, S3, and OTLP egress (empty allows egress on configured ports).
   mysqlCidrs: []
   s3Cidrs: []
+  s3Ports:
+    - 443
+    - 80
+    - 9000
+  otlpCidrs: []
+  otlpPorts:
+    - 4317
+    - 4318
+    - 4000
 
 benchmark:
   # Disabled by default; enable explicitly in disposable benchmark environments.

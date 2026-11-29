@@ -218,6 +218,37 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert_eq!(r3.epoch, Epoch(1));
     assert_eq!(r3.offset, Offset(1));
 
+    // ── Case 4 (OPEN-004): Concurrent seals & stale retries always pair epoch with its own Primary ──
+    let mut seal_tasks = Vec::new();
+    for i in 0..6u32 {
+        let addr = sm_addr.clone();
+        let req_epoch = if i % 2 == 0 { Epoch(1) } else { Epoch(0) };
+        seal_tasks.push(tokio::spawn(async move {
+            let c = StreamClient::connect(&addr).await.unwrap();
+            c.seal(s3, req_epoch).await.unwrap()
+        }));
+    }
+    let addr_bump = sm2.addr().to_string();
+    let bump_task = tokio::spawn(async move {
+        let c = StreamClient::connect(&addr_bump).await.unwrap();
+        let _ = c.seal(s3, Epoch(1)).await;
+        let _ = c.seal(s3, Epoch(2)).await;
+    });
+    for t in seal_tasks {
+        let (ep, primary) = t.await.unwrap();
+        let replicas = meta.get_replicas(s3, ep).await.unwrap();
+        let expected_primary = replicas
+            .iter()
+            .find(|r| r.role == 0)
+            .map(|r| r.node_addr.clone())
+            .expect("returned epoch must have a primary in stream_replica");
+        assert_eq!(
+            primary, expected_primary,
+            "returned primary {primary} must belong to returned epoch {ep} (expected {expected_primary})"
+        );
+    }
+    bump_task.await.unwrap();
+
     sm2.stop().await;
     sm.stop().await;
     en1.stop().await;

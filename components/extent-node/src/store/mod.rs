@@ -154,17 +154,6 @@ impl ExtentNodeStore {
         self.arena_budget.reserved_bytes()
     }
 
-    /// Check whether allocating `additional_bytes` fits within `max_memory_bytes`
-    /// (always returns `true` when `max_memory_bytes == 0`).
-    pub(crate) fn within_memory_budget(&self, additional_bytes: u64) -> bool {
-        if self.max_memory_bytes == 0 {
-            return true;
-        }
-        self.allocated_arena_bytes()
-            .saturating_add(additional_bytes)
-            <= self.max_memory_bytes
-    }
-
     /// Set the replication timeout (from config). Called once at startup.
     pub fn set_replication_timeout(&mut self, timeout: Duration) {
         self.replication_timeout = timeout;

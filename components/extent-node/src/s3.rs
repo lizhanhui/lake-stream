@@ -378,7 +378,6 @@ async fn multipart_upload(
                     "complete_multipart_upload failed for {}, aborting upload_id={}: {:?}",
                     key, upload_id, err
                 );
-                abort_guard.armed = false;
                 let _ = client
                     .abort_multipart_upload()
                     .bucket(&bucket)
@@ -386,6 +385,7 @@ async fn multipart_upload(
                     .upload_id(&upload_id)
                     .send()
                     .await;
+                abort_guard.armed = false;
                 return Err(err);
             }
 
@@ -398,7 +398,6 @@ async fn multipart_upload(
                 "multipart upload failed for {}, aborting upload_id={}: {:?}",
                 key, upload_id, e
             );
-            abort_guard.armed = false;
             let _ = client
                 .abort_multipart_upload()
                 .bucket(&bucket)
@@ -406,6 +405,7 @@ async fn multipart_upload(
                 .upload_id(&upload_id)
                 .send()
                 .await;
+            abort_guard.armed = false;
             Err(e)
         }
     }

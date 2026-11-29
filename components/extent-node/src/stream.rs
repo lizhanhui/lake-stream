@@ -17,7 +17,7 @@ use rpc::frame::Frame;
 
 use crate::ack_queue::AckQueue;
 use crate::downstream::{DownstreamSendError, DownstreamSender};
-use crate::extent::{AppendResult, ArenaBudget, Extent};
+use crate::extent::{AppendResult, ArenaBudget, ArenaReservation, Extent};
 use crate::store::AppendJob;
 
 /// Per-stream resource breakdown returned by [`Stream::resource_stats`].
@@ -250,6 +250,7 @@ impl StreamInner {
     ///
     /// Returns `None` if `budget` cannot accommodate `target_capacity` (after
     /// dropping any stale pool entries and `evicted_candidates`).
+    #[allow(clippy::too_many_arguments)]
     fn take_or_alloc_extent(
         &mut self,
         id: ExtentId,
@@ -258,12 +259,16 @@ impl StreamInner {
         epoch: Epoch,
         budget: &Arc<ArenaBudget>,
         evicted_candidates: &mut Vec<Extent>,
+        pre_reservation: Option<ArenaReservation>,
     ) -> Option<(Extent, Vec<Extent>)> {
         if let Some(pos) = self
             .extent_pool
             .iter()
             .position(|e| e.capacity() == target_capacity)
         {
+            // Release any pre-acquired reservation since we're recycling an
+            // already-budgeted arena from the pool.
+            drop(pre_reservation);
             let mut recycled = self.extent_pool.remove(pos).unwrap();
             recycled.reset(id, start_offset, epoch);
             return Some((recycled, Vec::new()));
@@ -284,18 +289,19 @@ impl StreamInner {
             }
         }
 
-        let reservation = match budget.try_reserve(target_capacity as u64) {
-            Some(r) => r,
-            None => {
-                // Synchronously release any just-evicted / stale reservations
-                // so freed budget is immediately available for this allocation.
-                stale.clear();
-                evicted_candidates.clear();
-                // Also release any remaining pooled arenas on this stream if tight.
-                self.extent_pool.clear();
-                budget.try_reserve(target_capacity as u64)?
-            }
-        };
+        let reservation =
+            match pre_reservation.or_else(|| budget.try_reserve(target_capacity as u64)) {
+                Some(r) => r,
+                None => {
+                    // Synchronously release any just-evicted / stale reservations
+                    // so freed budget is immediately available for this allocation.
+                    stale.clear();
+                    evicted_candidates.clear();
+                    // Also release any remaining pooled arenas on this stream if tight.
+                    self.extent_pool.clear();
+                    budget.try_reserve(target_capacity as u64)?
+                }
+            };
 
         Some((
             Extent::with_capacity_and_budget(
@@ -324,6 +330,7 @@ impl StreamInner {
         stream_id: StreamId,
         epoch: Epoch,
         budget: &Arc<ArenaBudget>,
+        pre_reservation: Option<ArenaReservation>,
     ) -> Option<(ExtentId, Offset, Vec<Extent>)> {
         // S3 backpressure: refuse to allocate if eviction is blocked.
         if self.is_s3_backpressured() {
@@ -348,6 +355,7 @@ impl StreamInner {
             epoch,
             budget,
             &mut to_drop,
+            pre_reservation,
         ) else {
             drop_extents_off_hot_path(to_drop);
             return None;
@@ -1425,6 +1433,7 @@ impl Stream {
                 epoch,
                 &self.arena_budget,
                 &mut dropped,
+                None,
             ) else {
                 drop(inner);
                 drop_extents_off_hot_path(dropped);
@@ -1481,6 +1490,7 @@ impl Stream {
                 epoch,
                 &self.arena_budget,
                 &mut dropped,
+                None,
             ) else {
                 drop(inner);
                 drop_extents_off_hot_path(dropped);
@@ -1578,17 +1588,68 @@ impl Stream {
                 return SealOutcome::Skipped;
             };
             // Discretionary tick seals must not brick an active writable extent
-            // when S3 backpressure prevents allocating its successor.
-            if matches!(reason, SealReason::IdleShrink | SealReason::TimeBasedFlush)
-                && inner.is_s3_backpressured()
-            {
-                return SealOutcome::Skipped;
-            }
+            // when S3 backpressure or the atomic arena budget prevents obtaining
+            // a successor extent (via pool reuse, eviction, or fresh reservation).
             let active_bytes_written = inner.extents.last().map(|e| e.bytes_written()).unwrap_or(0);
+            let mut to_drop: Vec<Extent> = Vec::new();
+            let mut pre_reservation: Option<ArenaReservation> = None;
+
+            if matches!(reason, SealReason::IdleShrink | SealReason::TimeBasedFlush) {
+                if inner.is_s3_backpressured()
+                    || inner
+                        .extents
+                        .last()
+                        .is_none_or(|e| e.state() != ExtentState::Active)
+                {
+                    return SealOutcome::Skipped;
+                }
+                let planned_cap = match reason {
+                    SealReason::IdleShrink => {
+                        if active_bytes_written == 0 {
+                            inner.min_extent_capacity
+                        } else {
+                            (inner.next_extent_capacity / 2).max(inner.min_extent_capacity)
+                        }
+                    }
+                    SealReason::TimeBasedFlush => inner.next_extent_capacity,
+                    SealReason::ExtentFull => unreachable!(),
+                };
+                // Pre-evict any already-evictable sealed extents (never touches
+                // the active extent) so freed arenas can be recycled or dropped
+                // before checking the atomic budget.
+                let mut pre_evicted = inner.pre_evict_before_push(self.id);
+                let has_pool_match = inner
+                    .extent_pool
+                    .iter()
+                    .any(|e| e.capacity() == planned_cap);
+                if !has_pool_match {
+                    match self.arena_budget.try_reserve(planned_cap as u64) {
+                        Some(res) => pre_reservation = Some(res),
+                        None => {
+                            // Release just-evicted extents synchronously and retry.
+                            pre_evicted.clear();
+                            if matches!(reason, SealReason::IdleShrink) {
+                                inner.extent_pool.clear();
+                            }
+                            match self.arena_budget.try_reserve(planned_cap as u64) {
+                                Some(res) => pre_reservation = Some(res),
+                                None => {
+                                    drop(inner);
+                                    drop_extents_off_hot_path(pre_evicted);
+                                    return SealOutcome::Skipped;
+                                }
+                            }
+                        }
+                    }
+                }
+                to_drop.extend(pre_evicted);
+            }
+
             let Some((_, end_offset)) = inner.seal_extent(active_id, None) else {
+                drop(inner);
+                drop_extents_off_hot_path(to_drop);
                 return SealOutcome::Skipped;
             };
-            let mut to_drop: Vec<Extent> = Vec::new();
 
             // Compute next extent capacity based on seal reason.
             match reason {
@@ -1619,11 +1680,11 @@ impl Stream {
                 }
             }
 
-            // try_create_next_extent runs eviction first, then allocates.
-            // Returns None on backpressure (S3 flush backlog blocking eviction).
+            // try_create_next_extent runs eviction first, then reuses standby/pool
+            // or allocates against the atomic ArenaBudget.
             let epoch = Epoch(self.epoch.load(Ordering::Acquire));
             let Some((new_id, _, evicted)) =
-                inner.try_create_next_extent(self.id, epoch, &self.arena_budget)
+                inner.try_create_next_extent(self.id, epoch, &self.arena_budget, pre_reservation)
             else {
                 inner.deferred_successor = Some(DeferredSuccessor {
                     sealed_extent_id: active_id,
@@ -1715,7 +1776,7 @@ impl Stream {
                 return None;
             }
             let (new_id, _, evicted) =
-                inner.try_create_next_extent(self.id, deferred.epoch, &self.arena_budget)?;
+                inner.try_create_next_extent(self.id, deferred.epoch, &self.arena_budget, None)?;
             inner.deferred_successor = None;
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
             let predicted_cap = inner.next_extent_capacity;
