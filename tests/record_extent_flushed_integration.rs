@@ -418,4 +418,65 @@ async fn record_extent_flushed_ordering_variants() {
         stale9.iter().all(|r| r.stream_id != s9),
         "0-record sealed extent must never be selected by get_stale_sealed_extents: {stale9:?}"
     );
+
+    // ── Scenario 10: ISSUE5-001 — reject longer flush & deleted old-epoch resurrection ──
+    //
+    // E1 rolled over autonomously to [0, 10) + E2 [10, 10); fallback seal lowered E1
+    // to [0, 4), pruned E2, and bumped epoch 0 -> 1.
+    // 1. Late flush for E1 with wider range [0, 10) MUST be rejected (Ok(false)).
+    // 2. Late flush for deleted E2 in old epoch 0 MUST NOT re-insert E2 (Ok(false)).
+    // 3. Authoritative flush for E1 [0, 4) succeeds (Ok(true)).
+    let (s10, e10_1, ep10) = setup_stream_with_active_extent(&store, "scenario10-issue5").await;
+    let e10_2 = ExtentId(e10_1.0 + 1);
+    store
+        .record_extent_sealed(s10, ep10, e10_1, 10, e10_2)
+        .await
+        .unwrap();
+    store
+        .bump_epoch_and_seal_allocate(s10, ep10, e10_1, 4, &[("127.0.0.1:2".to_string(), 0)], &[])
+        .await
+        .unwrap();
+
+    // 1. Longer flush [0, 10) != DB [0, 4) -> rejected!
+    let wider_accepted = store
+        .record_extent_flushed(s10, ep10, e10_1, 0, 10, Some("ns/data/10/0_10.dat"))
+        .await
+        .unwrap();
+    assert!(
+        !wider_accepted,
+        "ISSUE5-001: flush longer than lowered DB end_offset (10 > 4) must be rejected"
+    );
+    let snap10_1 = get_extent(&store, s10, e10_1).await;
+    assert_eq!(snap10_1.state, ExtentState::Sealed);
+    assert_eq!(snap10_1.end_offset, 4);
+    assert!(snap10_1.s3_key.is_none());
+
+    // 2. Deleted E2 in old epoch 0 (< stream current epoch 1) -> NOT re-inserted!
+    let zombie_accepted = store
+        .record_extent_flushed(s10, ep10, e10_2, 10, 12, Some("ns/data/10/10_12.dat"))
+        .await
+        .unwrap();
+    assert!(
+        !zombie_accepted,
+        "ISSUE5-001: missing old-epoch extent E2 must NOT be re-inserted by flush notification"
+    );
+    assert!(
+        store
+            .get_extents(s10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.extent_id != e10_2),
+        "deleted E2 must remain absent from extent table"
+    );
+
+    // 3. Exact authoritative flush [0, 4) -> accepted!
+    let exact_accepted = store
+        .record_extent_flushed(s10, ep10, e10_1, 0, 4, Some("ns/data/10/0_4.dat"))
+        .await
+        .unwrap();
+    assert!(exact_accepted);
+    let snap10_final = get_extent(&store, s10, e10_1).await;
+    assert_eq!(snap10_final.state, ExtentState::Flushed);
+    assert_eq!(snap10_final.s3_key.as_deref(), Some("ns/data/10/0_4.dat"));
 }

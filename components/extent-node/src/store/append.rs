@@ -1382,12 +1382,20 @@ impl ExtentNodeStore {
         if is_memory {
             return;
         }
-        let start_offset = self
+        let (start_offset, ext_epoch) = self
             .streams
             .pin()
             .get(&stream_id)
-            .and_then(|s| s.with_extent(sealed_extent_id, |e| e.start_offset.0))
-            .unwrap_or(0);
+            .and_then(|s| {
+                s.with_extent(sealed_extent_id, |e| (e.start_offset.0, e.epoch))
+                    .or_else(|| Some((0, s.epoch())))
+            })
+            .unwrap_or((0, Epoch(0)));
+
+        // ISSUE5-001: Do not enqueue autonomous Primary flushes for a sealed epoch.
+        if self.is_epoch_sealed(stream_id, ext_epoch) {
+            return;
+        }
 
         // Deduplicate: mark flush-in-progress before enqueuing.
         let started = self
@@ -1406,6 +1414,8 @@ impl ExtentNodeStore {
                 extent_id: sealed_extent_id,
                 start_offset,
                 end_offset,
+                epoch: ext_epoch,
+                sm_directed: false,
             })
             .is_err()
         {

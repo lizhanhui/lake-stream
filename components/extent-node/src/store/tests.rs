@@ -2875,27 +2875,39 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
     );
     store.handle_frame(reg, None).await;
 
-    // Saturate the flush channel before sealing.
+    // Saturate the flush channel before an autonomous ExtentFull rollover
+    // within active (unsealed) epoch 0.
     flush_tx
         .try_send(crate::s3_flusher::FlushRequest {
             stream_id: StreamId(999),
             extent_id: ExtentId(999),
             start_offset: 0,
             end_offset: 0,
+            epoch: Epoch(0),
+            sm_directed: false,
         })
         .unwrap();
 
-    let seal = Frame::new(
-        VariableHeader::SealExtentNodePrepare {
-            request_id: 2,
-            stream_id,
-            epoch: Epoch(0),
-            extent_id_from: ExtentId(1),
-            start_offset: 0,
-        },
-        None,
-    );
-    store.handle_frame(seal, None).await;
+    // Fill the 4096B extent to trigger an autonomous ExtentFull rollover whose
+    // initial flush enqueue is dropped by the saturated channel.
+    let payload = Bytes::from(vec![b'a'; 2048]);
+    for i in 0..3u32 {
+        let resp = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 2 + i,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(payload.clone()),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!resp.is_error_response());
+    }
 
     // Drain the dummy blocker from the channel.
     let dummy = flush_rx.try_recv().unwrap();
@@ -2903,7 +2915,7 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
     // Channel is now empty because the initial try_send failed.
     assert!(flush_rx.try_recv().is_err());
 
-    // Reconciler must rediscover and enqueue the sealed extent.
+    // Reconciler must rediscover and enqueue the autonomously sealed extent.
     store.reconcile_unflushed_extents();
     let recovered = flush_rx
         .try_recv()
@@ -4490,4 +4502,111 @@ async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
         r_huge.is_error_response(),
         "max_capacity=512MiB must be rejected"
     );
+}
+
+#[tokio::test]
+async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flush() {
+    // Regression test for ISSUE5-001:
+    // 1. Once epoch 0 is sealed, reconcile_unflushed_extents MUST NOT enqueue
+    //    autonomous Primary flushes for epoch 0.
+    // 2. An in-flight autonomous FlushRequest (sm_directed=false) in s3_flusher
+    //    is skipped if epoch 0 is sealed.
+    // 3. Phase 2 SealExtentNodeCommit(end_offset=2) lowers local seal offset to 2
+    //    and enqueues an SM-directed FlushRequest(end_offset=2, sm_directed=true).
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_flush_tx(flush_tx);
+
+    let stream_id = StreamId(720);
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: test_config(stream_id.0, 1),
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reg.is_error_response());
+
+    for i in 0..4u32 {
+        let r = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 10 + i,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(Bytes::from(format!("rec-{i}"))),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!r.is_error_response());
+    }
+
+    // Seal epoch 0 via SealExtentNodePrepare -> marks sealed_epochs[stream] = 0.
+    let seal_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 20,
+                    stream_id,
+                    epoch: Epoch(0),
+                    extent_id_from: ExtentId(1),
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!seal_resp.is_error_response());
+    assert!(flush_rx.try_recv().is_err());
+
+    // reconcile_unflushed_extents MUST skip sealed epoch 0!
+    store.reconcile_unflushed_extents();
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "reconcile_unflushed_extents must not enqueue autonomous flushes for sealed epoch"
+    );
+
+    // Phase 2 SealExtentNodeCommit(end_offset=2) lowers local limit to 2 AND
+    // enqueues an SM-directed flush with end_offset=2!
+    let commit_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodeCommit {
+                    request_id: 21,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                    end_offset: 2,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!commit_resp.is_error_response());
+
+    let req = flush_rx
+        .try_recv()
+        .expect("SealExtentNodeCommit must enqueue SM-directed flush");
+    assert_eq!(req.extent_id, ExtentId(1));
+    assert_eq!(req.end_offset, 2);
+    assert!(req.sm_directed);
 }

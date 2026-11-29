@@ -1041,3 +1041,220 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     en_live_1.stop().await;
     en_live_2.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
+    // End-to-end regression test for ISSUE5-001:
+    // 1. Old Primary EN1 holds unacknowledged tail records 4..10 on E1 [0, 10)
+    //    (Phase 2 Commit not yet delivered); DB lowered E1 to [0, 4) with
+    //    commit_pending=1 and created E2 [4, ..) on EN2 at epoch 1 containing
+    //    acknowledged records "new-4".."new-9".
+    // 2. ClusterClient::read(0, 10) MUST clamp E1's read to metadata end_offset=4
+    //    and return ["old-0".."old-3", "new-4".."new-9"] (never "old-4".."old-9").
+    // 3. Heartbeat checker retries pending Phase 2 SealExtentNodeCommit(E1, 4)
+    //    to EN1, clears commit_pending=0, and lowers EN1's local E1 seal limit to 4.
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000, // paused during Part 1 read-clamp check
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let make_en_cfg = || ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 60_000,
+        ..Default::default()
+    };
+    let en1 = ExtentNode::start(make_en_cfg()).await;
+    let en2 = ExtentNode::start(make_en_cfg()).await;
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, e1, _, primary_addr) = cluster
+        .create_stream(
+            "issue5-001-e2e",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    // Write 10 records "old-0".."old-9" onto old Primary (EN1 or EN2).
+    for i in 0..10u64 {
+        cluster
+            .append(stream_id, Bytes::from(format!("old-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let other_addr = if primary_addr == en1.addr().to_string() {
+        en2.addr().to_string()
+    } else {
+        en1.addr().to_string()
+    };
+
+    // Simulate fallback seal lowering E1 to [0, 4) (commit_pending=1) and
+    // allocating E2 on `other_addr` at epoch 1 WITHOUT yet delivering Phase 2 Commit
+    // to `primary_addr` (so `primary_addr` still holds all 10 "old-*" records!).
+    let res = meta
+        .bump_epoch_and_seal_allocate(stream_id, Epoch(0), e1, 4, &[(other_addr.clone(), 0)], &[])
+        .await
+        .unwrap();
+    let e2 = match res {
+        stream_manager::metadata::EpochSealResult::Sealed { new_extent_id, .. } => new_extent_id,
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    // Register E2 directly on `other_addr` and mark primary_ready=1 (simulating an
+    // SM that succeeded in RegisterExtent but crashed BEFORE delivering Phase 2 Commit
+    // to `primary_addr`).
+    let other_client = StreamClient::connect(&other_addr).await.unwrap();
+    let reg_resp = other_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::RegisterExtent {
+                request_id: 99,
+                extent_id: e2,
+                role: 0,
+                start_offset: Offset(4),
+                config: common::types::StreamConfig {
+                    stream_id,
+                    replication_factor: 1,
+                    epoch: Epoch(1),
+                    storage_class: StorageClass::Memory,
+                    policy: ExtentPolicy::default(),
+                },
+                replica_addrs: Vec::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!reg_resp.is_error_response());
+    meta.mark_extent_primary_ready(stream_id, e2).await.unwrap();
+
+    // Confirm old Primary STILL holds discarded records 4..10 in memory before Phase 2 Commit!
+    // Also send a late SealExtentNodePrepare so old Primary seals E1 locally at 10
+    // (the exact ISSUE5-001 state before Phase 2 Commit arrives and lowers it to 4).
+    let old_primary_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let _ = old_primary_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::SealExtentNodePrepare {
+                request_id: 98,
+                stream_id,
+                epoch: Epoch(0),
+                extent_id_from: e1,
+                start_offset: 0,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let pre_commit_tail = old_primary_client
+        .read(stream_id, e1, Offset(4), 6)
+        .await
+        .unwrap();
+    assert_eq!(
+        pre_commit_tail.len(),
+        6,
+        "pre-condition: old Primary still holds discarded records 4..10 before Phase 2 Commit"
+    );
+
+    // Use a fresh ClusterClient (discovers epoch 1 on `other_addr`) to append "new-4".."new-9".
+    let cluster_new = ClusterClient::connect(&sm_addr).await.unwrap();
+    for i in 4..10u64 {
+        let r = cluster_new
+            .append(stream_id, Bytes::from(format!("new-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Even while old Primary STILL has "old-4".."old-9" in RAM, ClusterClient::read(0, 10)
+    // MUST clamp E1 at metadata end_offset=4 and read 4..10 from E2!
+    let records = cluster_new.read(stream_id, Offset(0), 10).await.unwrap();
+    assert_eq!(records.len(), 10);
+    for (i, rec) in records.iter().enumerate() {
+        let expected = if i < 4 {
+            format!("old-{i}")
+        } else {
+            format!("new-{i}")
+        };
+        assert_eq!(
+            rec.as_ref(),
+            expected.as_bytes(),
+            "offset {i} returned discarded old-epoch data instead of authoritative history"
+        );
+    }
+
+    // Verify commit_pending=1 is still set in DB until Phase 2 Commit is delivered.
+    assert!(
+        meta.get_commit_pending_extents()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.stream_id == stream_id && r.extent_id == e1),
+        "E1 must be marked commit_pending=1 before Phase 2 Commit completes"
+    );
+
+    // Start a second SM with fast tick (reconcile_on_startup + leader tick) to
+    // retry pending Phase 2 Commit against old Primary!
+    let sm2 = StreamManager::start(StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    })
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if meta
+            .get_commit_pending_extents()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !(r.stream_id == stream_id && r.extent_id == e1))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        meta.get_commit_pending_extents()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !(r.stream_id == stream_id && r.extent_id == e1)),
+        "retried Phase 2 Commit must clear commit_pending=0 once old Primary ACKs"
+    );
+
+    // Direct read on old Primary at offset 4 MUST now return empty (its local seal
+    // limit on E1 was lowered from 10 down to 4 by Phase 2 Commit!).
+    let tail = old_primary_client
+        .read(stream_id, e1, Offset(4), 6)
+        .await
+        .unwrap();
+    assert!(
+        tail.is_empty(),
+        "old Primary must truncate E1 at offset 4 after retried Phase 2 Commit; got {} records",
+        tail.len()
+    );
+    let _ = e2;
+
+    sm2.stop().await;
+    sm.stop().await;
+    en1.stop().await;
+    en2.stop().await;
+}

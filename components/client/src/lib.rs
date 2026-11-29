@@ -1543,6 +1543,21 @@ impl ClusterClient {
         let extent_info = sm.seek(stream_id, offset).await?;
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
+        // ISSUE5-001: Clamp per-extent reads for non-Active extents to the
+        // authoritative metadata end_offset so reads never spill into discarded
+        // unacknowledged suffixes on an old Primary or a wider S3 object.
+        let effective_count = if state != ExtentState::Active {
+            if offset.0 >= extent_info.end_offset {
+                return Ok((Vec::new(), state));
+            }
+            let max_in_extent = extent_info.end_offset - offset.0;
+            max_in_extent.min(count as u64) as u16
+        } else {
+            count
+        };
+        if effective_count == 0 {
+            return Ok((Vec::new(), state));
+        }
         let cold_s3_key = if state == ExtentState::Flushed {
             extent_info.s3_key.as_deref()
         } else {
@@ -1565,6 +1580,8 @@ impl ClusterClient {
             .build());
         }
 
+        let limit = effective_count as usize;
+
         // Fast hedged path across the first two live replicas when enabled.
         if live_addrs.len() >= 2 && !self.hedge_delay.is_zero() {
             let addr0 = live_addrs[0].clone();
@@ -1574,14 +1591,15 @@ impl ClusterClient {
                 stream_id,
                 extent_id,
                 offset,
-                count,
+                effective_count,
                 cold_s3_key,
             );
             tokio::pin!(f0);
 
             tokio::select! {
                 res0 = &mut f0 => {
-                    if let Ok(msgs) = res0 {
+                    if let Ok(mut msgs) = res0 {
+                        msgs.truncate(limit);
                         return Ok((msgs, state));
                     }
                 }
@@ -1592,24 +1610,28 @@ impl ClusterClient {
                         stream_id,
                         extent_id,
                         offset,
-                        count,
+                        effective_count,
                         cold_s3_key,
                     );
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
-                            if let Ok(msgs) = res0 {
+                            if let Ok(mut msgs) = res0 {
+                                msgs.truncate(limit);
                                 return Ok((msgs, state));
                             }
-                            if let Ok(msgs) = f1.await {
+                            if let Ok(mut msgs) = f1.await {
+                                msgs.truncate(limit);
                                 return Ok((msgs, state));
                             }
                         }
                         res1 = &mut f1 => {
-                            if let Ok(msgs) = res1 {
+                            if let Ok(mut msgs) = res1 {
+                                msgs.truncate(limit);
                                 return Ok((msgs, state));
                             }
-                            if let Ok(msgs) = f0.await {
+                            if let Ok(mut msgs) = f0.await {
+                                msgs.truncate(limit);
                                 return Ok((msgs, state));
                             }
                         }
@@ -1626,12 +1648,15 @@ impl ClusterClient {
                         stream_id,
                         extent_id,
                         offset,
-                        count,
+                        effective_count,
                         cold_s3_key,
                     )
                     .await
                 {
-                    Ok(msgs) => return Ok((msgs, state)),
+                    Ok(mut msgs) => {
+                        msgs.truncate(limit);
+                        return Ok((msgs, state));
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -1650,10 +1675,20 @@ impl ClusterClient {
         let mut last_err = None;
         for addr in &live_addrs {
             match self
-                .read_from_en_with_reconnect(addr, stream_id, extent_id, offset, count, cold_s3_key)
+                .read_from_en_with_reconnect(
+                    addr,
+                    stream_id,
+                    extent_id,
+                    offset,
+                    effective_count,
+                    cold_s3_key,
+                )
                 .await
             {
-                Ok(msgs) => return Ok((msgs, state)),
+                Ok(mut msgs) => {
+                    msgs.truncate(limit);
+                    return Ok((msgs, state));
+                }
                 Err(e) => last_err = Some(e),
             }
         }

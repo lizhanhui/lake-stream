@@ -333,6 +333,13 @@ impl StreamManagerStore {
             info!("startup reconciliation: repaired {repaired} unready active extent(s)");
         }
 
+        // Also re-drive any interrupted Phase 2 SealExtentNodeCommit deliveries
+        // whose `commit_pending` flag is still 1 (ISSUE5-001).
+        let committed = self.repair_pending_seal_commits().await;
+        if committed > 0 {
+            info!("startup reconciliation: completed {committed} pending Phase 2 seal commit(s)");
+        }
+
         let streams = match self.store.get_streams_with_active_extents().await {
             Ok(s) => s,
             Err(e) => {
@@ -1407,48 +1414,199 @@ impl StreamManagerStore {
         }
     }
 
-    /// Broadcast Phase 2 `SealExtentNodeCommit` to every replica of a sealed extent.
+    /// Deliver Phase 2 `SealExtentNodeCommit` to every live replica of a sealed
+    /// extent with inline retries, clearing `extent.commit_pending = 0` only once
+    /// every still-live replica has acknowledged (ISSUE5-001).
     ///
-    /// Idempotent on ExtentNodes; invoked immediately after metadata commit (before
-    /// `register_primary`) and re-driven by [`ensure_epoch_primary_ready`] if an
-    /// earlier manager crashed mid-seal.
+    /// Returns `true` if commit delivery is complete (and `commit_pending` cleared).
+    async fn deliver_seal_phase2_commits(
+        store: MetadataStore,
+        pool: EnClientPool,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+    ) -> bool {
+        let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!(
+                    "seal phase 2 commit: get_replicas_with_liveness({}, {}) failed: {e}",
+                    stream_id,
+                    epoch
+                );
+                return false;
+            }
+        };
+
+        let alive_addrs: Vec<String> = replicas
+            .into_iter()
+            .filter(|r| r.is_alive)
+            .map(|r| r.node_addr)
+            .collect();
+
+        if alive_addrs.is_empty() {
+            // No live replicas remain from that epoch/incarnation — nothing left to commit.
+            let _ = store
+                .clear_extent_commit_pending(stream_id, extent_id)
+                .await;
+            return true;
+        }
+
+        let futs = alive_addrs.into_iter().map(|addr| {
+            let pool = pool.clone();
+            async move {
+                const MAX_ATTEMPTS: usize = 3;
+                for attempt in 0..MAX_ATTEMPTS {
+                    let frame = rpc::frame::Frame::new(
+                        rpc::frame::VariableHeader::SealExtentNodeCommit {
+                            request_id: pool.alloc_request_id(),
+                            stream_id,
+                            extent_id,
+                            epoch,
+                            start_offset,
+                            end_offset,
+                        },
+                        None,
+                    );
+                    match pool.send_request(&addr, frame).await {
+                        Ok(resp) if !resp.is_error_response() => {
+                            log::debug!(
+                                "seal phase 2 commit to {addr} succeeded (stream={}, extent={}, end_offset={})",
+                                stream_id,
+                                extent_id,
+                                end_offset
+                            );
+                            return (addr, true);
+                        }
+                        Ok(resp) => {
+                            log::warn!(
+                                "seal phase 2 commit to {addr} returned error (attempt {}/{}): {}",
+                                attempt + 1,
+                                MAX_ATTEMPTS,
+                                resp.error_message()
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "seal phase 2 commit to {addr} failed (attempt {}/{}): {e}",
+                                attempt + 1,
+                                MAX_ATTEMPTS
+                            );
+                        }
+                    }
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(100 * (1u64 << attempt))).await;
+                    }
+                }
+                (addr, false)
+            }
+        });
+
+        let results = future::join_all(futs).await;
+        let failed_addrs: Vec<String> = results
+            .into_iter()
+            .filter_map(|(addr, ok)| (!ok).then_some(addr))
+            .collect();
+
+        if !failed_addrs.is_empty() {
+            // Re-check liveness: if every failed replica is now Dead/restarted,
+            // commit delivery to all surviving live replicas is complete.
+            let still_alive_failed = match store.get_replicas_with_liveness(stream_id, epoch).await
+            {
+                Ok(latest) => failed_addrs
+                    .iter()
+                    .any(|addr| latest.iter().any(|r| r.node_addr == *addr && r.is_alive)),
+                Err(_) => true,
+            };
+            if still_alive_failed {
+                log::warn!(
+                    "seal phase 2 commit still pending for stream={} extent={} epoch={} (unacked live replicas: {:?}); will retry",
+                    stream_id,
+                    extent_id,
+                    epoch,
+                    failed_addrs
+                );
+                return false;
+            }
+        }
+
+        if let Err(e) = store
+            .clear_extent_commit_pending(stream_id, extent_id)
+            .await
+        {
+            log::warn!(
+                "clear_extent_commit_pending failed for stream={} extent={}: {e}",
+                stream_id,
+                extent_id
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Spawn durable Phase 2 `SealExtentNodeCommit` delivery for a sealed extent.
+    ///
+    /// Runs inline retries and clears `extent.commit_pending = 0` once all live
+    /// replicas acknowledge; any surviving failure stays `commit_pending = 1` and
+    /// is automatically retried by [`repair_pending_seal_commits`].
     fn spawn_seal_phase2_commits(
         &self,
-        replicas: &[crate::metadata::StreamReplicaRow],
+        _replicas: &[crate::metadata::StreamReplicaRow],
         stream_id: StreamId,
         extent_id: ExtentId,
         epoch: Epoch,
         start_offset: u64,
         end_offset: u64,
     ) {
-        for replica in replicas {
-            let pool = self.en_pool.clone();
-            let addr = replica.node_addr.clone();
-            tokio::spawn(async move {
-                let frame = rpc::frame::Frame::new(
-                    rpc::frame::VariableHeader::SealExtentNodeCommit {
-                        request_id: pool.alloc_request_id(),
-                        stream_id,
-                        extent_id,
-                        epoch,
-                        start_offset,
-                        end_offset,
-                    },
-                    None,
-                );
-                match pool.send_request(&addr, frame).await {
-                    Ok(resp) => {
-                        log::debug!(
-                            "seal phase 2 commit to {addr} succeeded: {:?}",
-                            resp.opcode()
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!("seal phase 2 commit to {addr} failed: {e}");
-                    }
-                }
-            });
+        let store = self.store.clone();
+        let pool = self.en_pool.clone();
+        tokio::spawn(async move {
+            Self::deliver_seal_phase2_commits(
+                store,
+                pool,
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+            )
+            .await;
+        });
+    }
+
+    /// Re-drive Phase 2 `SealExtentNodeCommit` for every extent with
+    /// `commit_pending = 1` until all live replicas acknowledge (ISSUE5-001).
+    /// Returns the number of extents whose pending commit completed.
+    pub async fn repair_pending_seal_commits(&self) -> usize {
+        let pending = match self.store.get_commit_pending_extents().await {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("repair_pending_seal_commits: query failed: {e}");
+                return 0;
+            }
+        };
+        if pending.is_empty() {
+            return 0;
         }
+        let mut completed = 0usize;
+        for ext in pending {
+            if Self::deliver_seal_phase2_commits(
+                self.store.clone(),
+                self.en_pool.clone(),
+                ext.stream_id,
+                ext.extent_id,
+                ext.epoch,
+                ext.start_offset,
+                ext.end_offset,
+            )
+            .await
+            {
+                completed += 1;
+            }
+        }
+        completed
     }
 
     /// Ensure that `stream_id`'s active extent for `epoch` has been registered on

@@ -287,8 +287,13 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Step 4: Re-drive Primary registration for any active extent whose metadata
-    // committed but whose Primary has not yet acknowledged RegisterExtent.
+    // committed but whose Primary has not yet acknowledged RegisterExtent, and
+    // retry any pending Phase 2 SealExtentNodeCommit deliveries (ISSUE5-001).
     let repaired_count = sm_store.repair_unready_extents().await;
+    let committed_count = sm_store.repair_pending_seal_commits().await;
+    if committed_count > 0 {
+        info!("heartbeat checker: completed {committed_count} pending Phase 2 seal commit(s)");
+    }
 
     Ok((dead_count, recovered_count, repaired_count, true))
 }

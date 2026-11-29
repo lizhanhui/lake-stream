@@ -446,6 +446,8 @@ impl ExtentNodeStore {
                 extent_id,
                 start_offset,
                 end_offset,
+                epoch,
+                sm_directed: true,
             })
             .is_err()
         {
@@ -539,6 +541,8 @@ impl ExtentNodeStore {
         let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;
         let mut flush_start_offset = start_offset;
+        let is_primary_now = self.primary_replica_at(stream_id, epoch).is_some();
+        let mut was_primary_for_epoch = is_primary_now;
         stream.with_extent(extent_id, |ext| {
             if ext.epoch != epoch {
                 warn!(
@@ -558,25 +562,62 @@ impl ExtentNodeStore {
                 ext.correct_seal_offset(end_offset);
             }
             flush_start_offset = ext.start_offset.0;
-            if is_s3 && !ext.is_flushed() && ext.take_seal_flush_pending() {
+            let was_pending = ext.take_seal_flush_pending();
+            if was_pending {
+                was_primary_for_epoch = true;
+            }
+            // Trigger SM-directed flush on Primary both for Prepare-deferred extents
+            // AND for any previously autonomously-sealed extent whose earlier flush
+            // was suppressed/rejected after fallback lowered `end_offset` (ISSUE5-001).
+            if is_s3
+                && !ext.is_flushed()
+                && (was_pending || (was_primary_for_epoch && end_offset > flush_start_offset))
+            {
                 should_flush = true;
             }
         });
 
-        // Enqueue Primary S3 flush now with SM's authoritative committed `end_offset`.
-        if should_flush
-            && let Some(ref tx) = self.flush_tx
-            && stream.start_flush(extent_id)
-            && tx
-                .try_send(FlushRequest {
-                    stream_id,
-                    extent_id,
-                    start_offset: flush_start_offset,
-                    end_offset,
-                })
-                .is_err()
-        {
-            stream.finish_flush(extent_id);
+        // Enqueue SM-directed Primary S3 flush for the committed extent AND any
+        // confirmed unflushed predecessor extents (`eid < extent_id`) of the same
+        // epoch whose autonomous flushes were paused when `epoch` was sealed.
+        // Extents strictly *after* `extent_id` (`eid > extent_id`, e.g. discarded
+        // unreplicated rollovers) are intentionally NOT flushed (ISSUE5-001).
+        if let Some(ref tx) = self.flush_tx {
+            if is_s3 && was_primary_for_epoch {
+                for (pred_eid, pred_start, pred_end) in stream.unflushed_sealed_extents(epoch) {
+                    if pred_eid.0 < extent_id.0
+                        && pred_end > pred_start
+                        && stream.start_flush(pred_eid)
+                        && tx
+                            .try_send(FlushRequest {
+                                stream_id,
+                                extent_id: pred_eid,
+                                start_offset: pred_start,
+                                end_offset: pred_end,
+                                epoch,
+                                sm_directed: true,
+                            })
+                            .is_err()
+                    {
+                        stream.finish_flush(pred_eid);
+                    }
+                }
+            }
+            if should_flush
+                && stream.start_flush(extent_id)
+                && tx
+                    .try_send(FlushRequest {
+                        stream_id,
+                        extent_id,
+                        start_offset: flush_start_offset,
+                        end_offset,
+                        epoch,
+                        sm_directed: true,
+                    })
+                    .is_err()
+            {
+                stream.finish_flush(extent_id);
+            }
         }
 
         Frame::new(

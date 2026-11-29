@@ -493,6 +493,12 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
             let epoch = stream.epoch();
+            // ISSUE5-001: Never autonomously flush extents in an epoch that SM
+            // has already sealed; SM controls recovery flushes via Phase 2
+            // Commit or DR `FlushExtent` with authoritative offsets.
+            if self.is_epoch_sealed(*stream_id, epoch) {
+                continue;
+            }
             if self.primary_replica_at(*stream_id, epoch).is_none() {
                 continue;
             }
@@ -506,6 +512,8 @@ impl ExtentNodeStore {
                         extent_id,
                         start_offset,
                         end_offset,
+                        epoch,
+                        sm_directed: false,
                     })
                     .is_err()
                 {
