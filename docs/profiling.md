@@ -276,3 +276,37 @@ After adding AZ + placement-group topology registration & hierarchical replica s
   - Single-stream RF=3 @ 1 KiB: **`140.0k`** active avg / **`148.3k` (`144.9 MB/s`)** peak, `avg 442 µs`, `p99 724 µs`, `max 1.4–2.5 ms` steady, `0` errors.
   - 9-stream (`3 + 3 + 3`) RF=2 @ 1 KiB: **`388,836 ops/s` (`379.72 MB/s`)**, `avg 565–905 µs`, `0` errors, `0` reconnects (`-0.04%` vs pre-migration `388,990 ops/s`).
   - 9-stream (`3 + 3 + 3`) RF=3 @ 4 KiB (32 MiB extents): **`96.7k ops/s` (`377.9 MB/s` logical / `1.13 GB/s` replicated)**, `avg 2.7–3.0 ms`.
+
+---
+
+## Post-Hardening Profile (`e1f0f2e`: Single-Lock Forward Init + Bounded `DownstreamSender` + Lock-Free `forward_quarantine`)
+
+Changes profiled relative to `fb5e355`:
+1. **`56305c4`**: Squashed MySQL migrations (`V1`–`V6` → `V1__initial_schema.sql`) and removed ~846 net lines of dead/legacy code.
+2. **`2d9bdd9`**: Eliminated re-entrant `parking_lot::RwLock::read()` deadlock in `maybe_build_init_forward` by unifying one-shot `ForwardInitExtent` + event send into `Stream::send_forward_with_init` under a single `stream.inner.read()` lock (cutting per-forward lock acquisitions from 5 to 1 and short-circuiting RF=1).
+3. **`0ae68ba`**: Replaced raw `mpsc::channel(262_144)` in `DownstreamPool` with byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard, RAII `QueuedFrame` + `BatchBytesGuard`, `MAX_WRITEV_BATCH = 256`), preventing RF=3 slow-secondary lag from pinning gigabytes of `BytesMut` slabs outside `max_memory_bytes`.
+4. **`e1f0f2e`**: Replaced the last global hot-path `Mutex` (`forward_quarantine`) with lock-free `papaya::HashMap<StreamId, Epoch, IdentityBuildHasher>`.
+
+### In-Process Benchmarks (Node 1, `tx1`)
+
+- **Micro-benchmarks (`store_append_single`):**
+  - `64 B`: `1.53 µs` (`39.86 MiB/s`); `256 B`: `1.53 µs` (`159.97 MiB/s`, `-3.0%`); `1 KiB`: `1.86 µs` (`525.64 MiB/s`); `4 KiB`: `3.20 µs` (`1.19 GiB/s`).
+- **Loopback end-to-end (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects):**
+  - `pipeline_append` **1 KiB** (20s, `4×16`): **`342,714 ops/s`** active avg / **`363.6k` steady**, peak **`372,623 ops/s` (`363.89 MB/s`)**, `avg 157–168 µs`, `p99 246–266 µs`, steady `max 486 µs – 1.0 ms`.
+  - `pipeline_append` **4 KiB** (20s, `4×16`): **`182,457 ops/s` (`712.73 MB/s`)** steady, peak **`184,446 ops/s` (`720.49 MB/s`)**, `avg 332–343 µs`, `p99 453–470 µs`, steady `max 907–956 µs`.
+  - `concurrent_multi_stream` **1 KiB** (15s, `8×2`, `pipeline=2`): **`153,469 ops/s` (`149.87 MB/s`)**, peak **`156,240 ops/s`**, `avg 206 µs`, `p99 328 µs`, **`max 1.7 ms`** (improved from `2.3 ms`).
+
+### Real-Network 3-Node Cross-Machine Matrix (`az-1` / `az-2` / `az-3`, `pg-1`, `max_memory_bytes = 12 / 8 / 8 GiB`, `flushed_cache_ttl_secs = 60`)
+
+Clean DB + fresh capped ExtentNodes per cell; all multi-stream cells ran 9 S3 streams balanced **`3 + 3 + 3`** across `tx1 / tx2 / tx3` (`2 writers/stream × 16 pipeline`, 30s):
+
+| Scenario | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | Per-Host Avg | Per-Host p99 | Errors | S3 Flushed | Peak EN RSS (`tx1 / tx2 / tx3`) |
+|----------|------------------------:|-----------------------:|-------------|--------------|--------------|-------:|-----------:|---------------------------------|
+| Single-Stream RF=3 @ 1 KiB (25s, remote primary `tx3`) | `92,704` active | `90.53 MB/s` | `98.4k` (`96.1 MB/s`) | `677 µs` | `1.0 ms` | **`0`** | `12 / 12` (`100%`) | `1.27 / 1.27 / 1.29 GiB` |
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | **`368,665`** | **`360.03 MB/s`** | **`398.5k` (`389.2 MB/s`)** | `490 µs / 904 µs / 1.0 ms` | `1.3 / 3.5 / 3.3 ms` | **`0`** | `173 / 173` (`100%`) | `2.16 / 2.03 / 1.91 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | **`295,186`** | **`288.27 MB/s`** (`864.8 MB/s` repl.) | `324.6k` (`317.0 MB/s`) | `881 µs / 1.2 ms / 923 µs` | `3.3 / 4.5 / 4.5 ms` | **`0`** | `138 / 138` (`100%`) | **`2.92 / 2.76 / 3.19 GiB`** |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | **`118,472`** | **`462.78 MB/s`** | **`540.3 MB/s`** | `1.6 / 1.9 / 2.6 ms` | `5.9 / 5.2 / 5.5 ms` | `4` | `443 / 443` (`100%`) | **`0.91 / 1.24 / 0.84 GiB`** |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | **`94,755`** | **`370.14 MB/s`** (`1.11 GB/s` repl.) | `411.6 MB/s` | `3.0 / 2.8 / 3.3 ms` | `11.0 / 10.6 / 13.0 ms` | `10` | `358 / 358` (`100%`) | **`1.35 / 1.23 / 1.79 GiB`** |
+
+- **RSS Impact of Bounded `DownstreamSender` (`0ae68ba`):** Under `RF=3 @ 4 KiB`, `en-tx3` peak RSS dropped **-83%** (`10.46 GiB → 1.79 GiB`); under `RF=3 @ 1 KiB`, `en-tx3` peak RSS dropped **-35%** (`4.92 GiB → 3.19 GiB`).
+- **Durability:** **`1,124 / 1,124` (`100%`)** sealed extents across all 5 cluster runs flushed to S3 with valid `s3_key`.
