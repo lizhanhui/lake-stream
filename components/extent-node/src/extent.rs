@@ -62,28 +62,6 @@ struct ArenaBuffer {
 unsafe impl Send for ArenaBuffer {}
 unsafe impl Sync for ArenaBuffer {}
 
-impl ArenaBuffer {
-    /// Resize the arena buffer to a new capacity via `realloc`.
-    ///
-    /// # Safety
-    /// Must only be called on buffers with no outstanding `Bytes` references
-    /// (i.e., `Arc::strong_count == 1`). The caller must update any derived
-    /// pointers (`buf`) after this call since `realloc` may move the allocation.
-    fn resize(&mut self, new_capacity: u32) {
-        let new_layout = Layout::from_size_align(new_capacity as usize, 8).expect("invalid layout");
-        // SAFETY: ptr and layout were produced by alloc() in with_capacity().
-        // new_capacity > 0 (enforced by caller).
-        let new_ptr =
-            unsafe { std::alloc::realloc(self.ptr.as_ptr(), self.layout, new_capacity as usize) };
-        if new_ptr.is_null() {
-            std::alloc::handle_alloc_error(new_layout);
-        }
-        self.ptr = NonNull::new(new_ptr).unwrap();
-        self.capacity = new_capacity;
-        self.layout = new_layout;
-    }
-}
-
 impl Drop for ArenaBuffer {
     fn drop(&mut self) {
         // SAFETY: ptr and layout were produced by alloc() in ArenaBuffer::new().
@@ -502,31 +480,6 @@ impl Extent {
         unsafe {
             *self.hasher.get() = crc32fast::Hasher::new();
         }
-    }
-
-    /// Resize this extent's arena and index for a new capacity.
-    ///
-    /// Uses `realloc` for the arena (may extend in-place) and reallocates
-    /// the index array. Must only be called on pool extents (not in the active
-    /// extent list, no outstanding `Bytes` references). Requires `&mut self`.
-    ///
-    /// After resize, the extent must be `reset()` before use — stale data
-    /// from the old capacity is not cleared (overwritten on use).
-    pub fn resize(&mut self, new_capacity: u32) {
-        debug_assert!(
-            Arc::strong_count(&self.arena) == 1,
-            "cannot resize arena with outstanding references"
-        );
-        // Resize the arena buffer via realloc.
-        Arc::get_mut(&mut self.arena)
-            .expect("arena has outstanding references")
-            .resize(new_capacity);
-        self.buf = self.arena.ptr.as_ptr();
-        self.capacity = new_capacity;
-
-        // Reallocate the index array for the new capacity.
-        let index_capacity = (new_capacity / MIN_RECORD_SIZE).max(1) as usize;
-        self.index = ExtentIndex::new(index_capacity);
     }
 
     /// Append a message. Returns the assigned logical offset and the byte
@@ -1221,85 +1174,6 @@ impl Extent {
         self.finalized_crc32.store(crc, Ordering::Release);
     }
 
-    /// Advance `committed_offset`, `committed_bytes`, and incremental CRC32 by
-    /// walking the index in sequence order from the current `committed_offset`.
-    ///
-    /// For each consecutive populated index entry, reads the record at that
-    /// byte_pos from the arena, hashes `[len:u32 BE][payload]`, and advances
-    /// both committed cursors. Stops at the first gap (unpopulated entry).
-    ///
-    /// No longer called from the normal `replicate()` path — with in-order
-    /// Forward delivery, `replicate()` advances committed state and CRC32
-    /// inline (matching `append_inner`). Retained for edge cases such as
-    /// post-seal late writes with `accepts_post_seal_writes`.
-    ///
-    /// Amortized O(1) per replicate call.
-    ///
-    /// # Safety contract
-    ///
-    /// Same as `replicate()` — single connection read loop on secondaries.
-    pub fn try_advance_committed(&self) {
-        let _replication_guard = self
-            .replication_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let h = unsafe { &mut *self.hasher.get() };
-        let record_count = self.record_count.load(Ordering::Acquire);
-        let mut seq = self.committed_offset.load(Ordering::Relaxed) - self.start_offset.0;
-
-        loop {
-            if seq >= record_count {
-                break;
-            }
-            let idx = seq as usize;
-            if idx >= self.index.len() {
-                break;
-            }
-            let val = self.index[idx].load(Ordering::Acquire);
-            if val == INDEX_UNSET {
-                break; // gap — record not yet replicated
-            }
-            let byte_pos = (val - 1) as usize;
-
-            // Read [len:4 BE][payload] from arena at byte_pos.
-            let len = u32::from_be_bytes(unsafe {
-                [
-                    *self.buf.add(byte_pos),
-                    *self.buf.add(byte_pos + 1),
-                    *self.buf.add(byte_pos + 2),
-                    *self.buf.add(byte_pos + 3),
-                ]
-            });
-            h.update(&len.to_be_bytes());
-            if len > 0 {
-                let payload =
-                    unsafe { std::slice::from_raw_parts(self.buf.add(byte_pos + 4), len as usize) };
-                h.update(payload);
-            }
-
-            let record_end = byte_pos as u64 + 4 + len as u64;
-            seq += 1;
-
-            // Advance committed state.
-            self.committed_bytes.store(record_end, Ordering::Release);
-            self.committed_offset
-                .store(self.start_offset.0 + seq, Ordering::Release);
-        }
-    }
-
-    /// Store the primary's CRC32 checksum from a ForwardChecksum frame.
-    ///
-    /// Sets `FLAG_CHECKSUM_RECEIVED` on `flags` to indicate the primary
-    /// checksum has been received on this secondary.
-    ///
-    /// committed_bytes is not stored separately — if CRC32 matches, byte layout
-    /// is guaranteed identical (same byte_pos assignments, same record format).
-    pub fn store_primary_checksum(&self, crc32: u32) {
-        self.finalized_crc32.store(crc32, Ordering::Release);
-        self.flags
-            .fetch_or(FLAG_CHECKSUM_RECEIVED, Ordering::Release);
-    }
-
     /// Store the primary's CRC32 checksum and committed byte count from a
     /// `ForwardChecksum` frame.
     ///
@@ -1371,18 +1245,6 @@ impl Extent {
         let primary_crc = self.finalized_crc32.load(Ordering::Acquire);
 
         Some(local_crc == primary_crc)
-    }
-
-    /// Whether this sealed extent can still accept post-seal forwarded writes.
-    /// Returns true when sealed and committed record count < limit,
-    /// meaning there are still outstanding writes that haven't landed yet.
-    pub fn accepts_post_seal_writes(&self) -> bool {
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit == LIMIT_OPEN {
-            return false;
-        }
-        let count = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
-        count < limit
     }
 
     /// The extent state (Active or Sealed).
@@ -1838,7 +1700,6 @@ mod tests {
         // SM seals with committed_offset=3 (primary committed 3 records).
         ext.seal(Some(3));
         assert!(ext.is_sealed());
-        assert!(ext.accepts_post_seal_writes()); // committed count(1) < limit(3)
 
         // Late contiguous forwards within the sealed range should succeed.
         let r1 = ext
@@ -1851,7 +1712,6 @@ mod tests {
         assert_eq!(r2.offset, Offset(2));
 
         // Now at the limit — further forwards should be rejected.
-        assert!(!ext.accepts_post_seal_writes());
         let result = ext.replicate(Offset(3), 24, Bytes::from_static(b"should-fail"));
         assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
     }
@@ -1866,23 +1726,8 @@ mod tests {
         ext.seal(None);
         assert!(ext.is_sealed());
         // limit = record_count = 2, committed count = 2 → no room.
-        assert!(!ext.accepts_post_seal_writes());
         let result = ext.append(Bytes::from_static(b"should-fail"));
         assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
-    }
-
-    #[test]
-    fn accepts_post_seal_writes_flag() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
-        // Not sealed → false.
-        assert!(!ext.accepts_post_seal_writes());
-
-        ext.append(Bytes::from_static(b"msg0")).unwrap();
-        ext.seal(None);
-
-        // Sealed with local count, committed count == limit → false.
-        assert!(!ext.accepts_post_seal_writes());
     }
 
     #[test]
@@ -1958,13 +1803,11 @@ mod tests {
             .replicate(Offset(2), r2.byte_pos, Bytes::from_static(b"!"))
             .unwrap();
 
-        // After in-order replicate, try_advance_committed (called inside replicate)
-        // should have hashed all 3 records.
         // Seal the secondary to set the limit, then store primary checksum.
         secondary.seal(Some(3));
         let primary_crc = primary.finalized_crc32().unwrap();
-        secondary.store_primary_checksum(primary_crc);
-        secondary.try_advance_committed();
+        let primary_bytes = primary.committed_data().len() as u64;
+        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
 
         // Verification should succeed.
         assert_eq!(secondary.try_verify_checksum(), Some(true));
@@ -1999,7 +1842,8 @@ mod tests {
         // Seal and store primary checksum.
         secondary.seal(Some(3));
         let primary_crc = primary.finalized_crc32().unwrap();
-        secondary.store_primary_checksum(primary_crc);
+        let primary_bytes = primary.committed_data().len() as u64;
+        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
 
         // CRC32 was computed inline — verification should succeed immediately.
         assert_eq!(secondary.try_verify_checksum(), Some(true));
@@ -2026,50 +1870,11 @@ mod tests {
         // Seal and store primary checksum.
         secondary.seal(Some(2));
         let primary_crc = primary.finalized_crc32().unwrap();
-        secondary.store_primary_checksum(primary_crc);
+        let primary_bytes = primary.committed_data().len() as u64;
+        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
 
         // All records present, CRC32 hashed inline — verification succeeds.
         assert_eq!(secondary.try_verify_checksum(), Some(true));
-    }
-
-    #[test]
-    fn resize_basic() {
-        // Create a small extent and resize it larger.
-        let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 1024, Epoch(0));
-        assert_eq!(ext.capacity(), 1024);
-
-        // Resize to 4096.
-        ext.resize(4096);
-        assert_eq!(ext.capacity(), 4096);
-        // Index should be resized too.
-        let expected_index_len = (4096 / MIN_RECORD_SIZE) as usize;
-        assert_eq!(ext.index.len(), expected_index_len);
-
-        // After resize + reset, the extent should work normally.
-        ext.reset(ExtentId(2), Offset(100), Epoch(1));
-        let r0 = ext.append(Bytes::from_static(b"after-resize")).unwrap();
-        assert_eq!(r0.offset, Offset(100));
-        let msgs = ext.read(r0.byte_pos, 1).unwrap();
-        assert_eq!(msgs[0], Bytes::from_static(b"after-resize"));
-    }
-
-    #[test]
-    fn resize_shrink() {
-        // Create a larger extent and resize it smaller.
-        let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 8192, Epoch(0));
-        assert_eq!(ext.capacity(), 8192);
-
-        ext.resize(2048);
-        assert_eq!(ext.capacity(), 2048);
-        let expected_index_len = (2048 / MIN_RECORD_SIZE) as usize;
-        assert_eq!(ext.index.len(), expected_index_len);
-
-        // After resize + reset, the extent should work with reduced capacity.
-        ext.reset(ExtentId(3), Offset(0), Epoch(0));
-        let r = ext.append(Bytes::from_static(b"shrunk")).unwrap();
-        assert_eq!(r.offset, Offset(0));
-        let msgs = ext.read(r.byte_pos, 1).unwrap();
-        assert_eq!(msgs[0], Bytes::from_static(b"shrunk"));
     }
 
     #[test]
@@ -2217,17 +2022,5 @@ mod tests {
         let msgs = ext.read(r2.byte_pos, 10).unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0], Bytes::from_static(b"recycled"));
-        drop(msgs);
-
-        // Resizing replaces the mmap index with a freshly zero-initialized mapping.
-        ext.resize(128 * 1024);
-        ext.reset(ExtentId(2), Offset(200), Epoch(2));
-        assert_eq!(ext.index.len(), (128 * 1024 / MIN_RECORD_SIZE) as usize);
-        assert_eq!(ext.index[0].load(Ordering::Acquire), INDEX_UNSET);
-        let r3 = ext.append(Bytes::from_static(b"resized")).unwrap();
-        assert_eq!(ext.index_lookup(0), Some(r3.byte_pos));
-        let msgs = ext.read(r3.byte_pos, 10).unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0], Bytes::from_static(b"resized"));
     }
 }

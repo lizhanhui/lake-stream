@@ -1075,14 +1075,14 @@ fn flags_ignore_caller_injected_invalid_bits() {
 }
 
 #[test]
-fn try_encode_rejects_u16_overflow_stream_name() {
+fn try_encode_rejects_invalid_utf8_stream_name() {
     use common::errors::StorageError;
 
-    let huge_name = Bytes::from(vec![b'a'; (u16::MAX as usize) + 1]);
+    let bad_utf8 = Bytes::from_static(&[0xFF, 0xFE, 0xFD]);
     let frame = Frame::new(
         VariableHeader::CreateStream {
             request_id: 1,
-            stream_name: huge_name,
+            stream_name: bad_utf8,
             replication_factor: 1,
             storage_class: StorageClass::S3,
             policy: ExtentPolicy::default(),

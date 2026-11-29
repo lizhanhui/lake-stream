@@ -378,7 +378,6 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         error_code: ErrorCode,
     },
-    StreamManagerMembershipChange,
     DescribeStream {
         request_id: u32,
         stream_id: StreamId,
@@ -487,7 +486,6 @@ impl VariableHeader {
             VariableHeader::FlushExtent { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::FlushExtentRespError { .. } => Opcode::FlushExtent,
-            VariableHeader::StreamManagerMembershipChange => Opcode::StreamManagerMembershipChange,
             VariableHeader::DescribeStream { .. }
             | VariableHeader::DescribeStreamResp { .. }
             | VariableHeader::DescribeStreamRespError { .. } => Opcode::DescribeStream,

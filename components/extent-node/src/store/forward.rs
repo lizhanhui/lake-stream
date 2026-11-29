@@ -811,7 +811,6 @@ impl ExtentNodeStore {
         let mut crc_mismatch = false;
         let found = stream.with_extent(extent_id, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
-            extent.try_advance_committed();
             match extent.try_verify_checksum() {
                 Some(true) => {
                     info!(

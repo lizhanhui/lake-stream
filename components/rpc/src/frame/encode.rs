@@ -155,12 +155,6 @@ fn to_fb_policy(p: ExtentPolicy) -> fb::ExtentPolicy {
 }
 
 fn checked_str<'a>(field: &str, bytes: &'a [u8]) -> Result<&'a str, StorageError> {
-    if bytes.len() > u16::MAX as usize {
-        return Err(InvalidFrameSnafu {
-            message: format!("{field} length {} exceeds u16::MAX", bytes.len()),
-        }
-        .build());
-    }
     std::str::from_utf8(bytes).map_err(|e| {
         InvalidFrameSnafu {
             message: format!("{field} is not valid UTF-8: {e}"),
@@ -1196,14 +1190,6 @@ impl Frame {
                         extent_id: extent_id.0,
                         error_code: to_fb_error_code(*error_code),
                     },
-                )
-                .as_union_value(),
-            ),
-            VariableHeader::StreamManagerMembershipChange => (
-                fb::Message::StreamManagerMembershipChange,
-                fb::StreamManagerMembershipChange::create(
-                    fbb,
-                    &fb::StreamManagerMembershipChangeArgs {},
                 )
                 .as_union_value(),
             ),

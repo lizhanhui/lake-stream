@@ -59,20 +59,6 @@ pub struct StreamReplicaRow {
     pub role: u8,
 }
 
-/// Result of a transactional seal-and-allocate operation.
-#[derive(Debug, Clone)]
-pub enum SealResult {
-    /// The extent was active and has been sealed; a new extent was allocated.
-    Sealed { new_extent_id: ExtentId },
-    /// The extent was already sealed by another client. Returns the successor extent
-    /// that was already allocated (the next Active extent after the sealed one).
-    AlreadySealed {
-        new_extent_id: ExtentId,
-        new_start_offset: u64,
-        primary_addr: String,
-    },
-}
-
 /// Result of an atomic epoch-bump + seal + successor allocation transaction.
 #[derive(Debug, Clone)]
 pub enum EpochSealResult {
@@ -175,54 +161,6 @@ impl MetadataStore {
     }
 
     // ── Stream operations ──
-
-    /// Create a new stream with a per-stream replication factor. Returns the assigned StreamId.
-    /// Runs `stream` and `stream_sequence` inserts in a single MySQL transaction.
-    pub async fn create_stream(
-        &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        policy: ExtentPolicy,
-    ) -> Result<StreamId, StorageError> {
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection",
-        })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "begin transaction",
-        })?;
-
-        let result = sqlx::query(
-            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, storage_class) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(name)
-        .bind(replication_factor)
-        .bind(policy.min_capacity as i32)
-        .bind(policy.max_capacity as i32)
-        .bind(policy.cache)
-        .bind(policy.scale_factor)
-        .bind(storage_class.as_u8())
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu { message: "create_stream" })?;
-
-        let stream_id = StreamId(result.last_insert_id() as u32);
-
-        // Initialize stream_sequence for per-stream extent_id generation.
-        sqlx::query("INSERT INTO stream_sequence (stream_id, next_extent_id) VALUES (?, 0)")
-            .bind(stream_id.0)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "init stream_sequence",
-            })?;
-
-        tx.commit()
-            .await
-            .context(DatabaseSnafu { message: "commit" })?;
-
-        Ok(stream_id)
-    }
 
     /// Atomically create a stream, initialize its sequence row, allocate its initial
     /// extent (extent_id = 1), and insert its initial replica set in a single MySQL
@@ -502,151 +440,7 @@ impl MetadataStore {
         Ok(row.get::<u8, _>("extent_growth_factor"))
     }
 
-    /// Get the minimum extent capacity for a stream.
-    pub async fn get_stream_min_capacity(&self, stream_id: StreamId) -> Result<u32, StorageError> {
-        let row = sqlx::query("SELECT min_extent_capacity FROM stream WHERE stream_id = ?")
-            .bind(stream_id.0)
-            .fetch_one(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "get_stream_min_capacity",
-            })?;
-
-        Ok(row.get::<i32, _>("min_extent_capacity") as u32)
-    }
-
-    /// Get the maximum extent capacity for a stream.
-    pub async fn get_stream_max_capacity(&self, stream_id: StreamId) -> Result<u32, StorageError> {
-        let row = sqlx::query("SELECT max_extent_capacity FROM stream WHERE stream_id = ?")
-            .bind(stream_id.0)
-            .fetch_one(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "get_stream_max_capacity",
-            })?;
-
-        Ok(row.get::<i32, _>("max_extent_capacity") as u32)
-    }
-
     // ── Extent operations ──
-
-    /// Allocate a new extent for a stream on a replica set. Returns ExtentId.
-    ///
-    /// `nodes` is ordered: [(primary_addr, 0), (secondary_1_addr, 1), ...].
-    /// This method runs in a single MySQL transaction to prevent race conditions:
-    /// 1. Locks the stream_sequence row with SELECT ... FOR UPDATE.
-    /// 2. Increments next_extent_id and reads the new value atomically.
-    /// 3. Inserts the extent row.
-    /// 4. Inserts stream_replica rows for the (stream, epoch) if not already present.
-    pub async fn allocate_extent(
-        &self,
-        stream_id: StreamId,
-        start_offset: u64,
-        nodes: &[(String, u8)],
-        epoch: Epoch,
-    ) -> Result<ExtentId, StorageError> {
-        if nodes.is_empty() {
-            return InternalSnafu {
-                message: "allocate_extent: empty node list",
-            }
-            .fail();
-        }
-
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection",
-        })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "begin transaction",
-        })?;
-
-        // Step 1: Lock and increment stream_sequence atomically within the transaction.
-        sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ? FOR UPDATE")
-            .bind(stream_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "lock stream_sequence",
-            })?;
-
-        sqlx::query(
-            "UPDATE stream_sequence SET next_extent_id = next_extent_id + 1 WHERE stream_id = ?",
-        )
-        .bind(stream_id.0)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "increment stream_sequence",
-        })?;
-
-        let row = sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ?")
-            .bind(stream_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "read stream_sequence",
-            })?;
-
-        // next_extent_id was already incremented, so the allocated ID is next_extent_id (post-increment value).
-        let extent_id = ExtentId(row.get::<i64, _>("next_extent_id") as u32);
-
-        // Step 2: Insert extent row.
-        sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(stream_id.0)
-        .bind(extent_id.0 as i64)
-        .bind(start_offset as i64)
-        .bind(start_offset as i64) // end_offset = start_offset for new active extent
-        .bind(ExtentState::Active.as_u8())
-        .bind(epoch.0 as i32)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu { message: "insert extent" })?;
-
-        // Step 3: Insert stream_replica rows keyed by (stream_id, epoch).
-        // INSERT IGNORE — within an epoch the replica set is written once.
-        for (addr, role) in nodes {
-            sqlx::query(
-                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role) VALUES (?, ?, ?, ?)",
-            )
-            .bind(stream_id.0)
-            .bind(epoch.0 as i32)
-            .bind(addr)
-            .bind(*role)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu { message: "insert stream_replica" })?;
-        }
-
-        tx.commit()
-            .await
-            .context(DatabaseSnafu { message: "commit" })?;
-
-        Ok(extent_id)
-    }
-
-    /// Seal an extent: update state to SEALED and record end_offset.
-    pub async fn seal_extent(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        end_offset: u64,
-    ) -> Result<(), StorageError> {
-        sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
-             WHERE stream_id = ? AND extent_id = ?",
-        )
-        .bind(ExtentState::Sealed.as_u8())
-        .bind(end_offset as i64)
-        .bind(stream_id.0)
-        .bind(extent_id.0 as i64)
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "seal_extent",
-        })?;
-        Ok(())
-    }
 
     /// Atomically fence the expected stream epoch, bump it by 1, seal the
     /// target extent (plus any other active extent at `expected_epoch`),
@@ -844,177 +638,6 @@ impl MetadataStore {
             new_epoch,
             new_extent_id,
         })
-    }
-
-    /// Seal an extent and allocate a new one in a single MySQL transaction.
-    ///
-    /// Uses `SELECT ... FOR UPDATE` to ensure concurrent safety:
-    /// - If the extent is Active: seal it, allocate a new extent, return `Sealed`.
-    /// - If the extent is already Sealed: find the successor extent and return `AlreadySealed`.
-    pub async fn seal_and_allocate_transaction(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        end_offset: u64,
-        nodes: &[(String, u8)],
-        epoch: Epoch,
-    ) -> Result<SealResult, StorageError> {
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection",
-        })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "begin transaction",
-        })?;
-
-        // Step 1: Lock the target extent row and check state.
-        let row = sqlx::query(
-            "SELECT state, start_offset \
-             FROM extent WHERE stream_id = ? AND extent_id = ? FOR UPDATE",
-        )
-        .bind(stream_id.0)
-        .bind(extent_id.0 as i64)
-        .fetch_optional(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "lock extent",
-        })?;
-
-        let row = row.ok_or_else(|| {
-            InternalSnafu {
-                message: format!(
-                    "extent not found: stream={}, extent={}",
-                    stream_id, extent_id
-                ),
-            }
-            .build()
-        })?;
-
-        let state_val = row.get::<i8, _>("state") as u8;
-        let state = ExtentState::from_u8(state_val).unwrap_or(ExtentState::Unspecified);
-
-        if state == ExtentState::Sealed {
-            // Already sealed — find the successor (next extent with higher extent_id).
-            let successor = sqlx::query(
-                "SELECT extent_id, start_offset FROM extent \
-                 WHERE stream_id = ? AND extent_id > ? \
-                 ORDER BY extent_id ASC LIMIT 1",
-            )
-            .bind(stream_id.0)
-            .bind(extent_id.0 as i64)
-            .fetch_optional(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "find successor",
-            })?;
-
-            if let Some(successor) = successor {
-                let new_extent_id = ExtentId(successor.get::<i64, _>("extent_id") as u32);
-                let new_start_offset = successor.get::<i64, _>("start_offset") as u64;
-
-                // Get primary replica address from the stream-level replica set.
-                let replica = sqlx::query(
-                    "SELECT node_addr FROM stream_replica \
-                     WHERE stream_id = ? AND epoch = ? AND role = 0",
-                )
-                .bind(stream_id.0)
-                .bind(epoch.0 as i32)
-                .fetch_optional(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "find successor primary",
-                })?;
-
-                let primary_addr = replica
-                    .map(|r| r.get::<String, _>("node_addr"))
-                    .unwrap_or_default();
-
-                tx.commit()
-                    .await
-                    .context(DatabaseSnafu { message: "commit" })?;
-
-                return Ok(SealResult::AlreadySealed {
-                    new_extent_id,
-                    new_start_offset,
-                    primary_addr,
-                });
-            }
-
-            // No successor — fall through to allocate a new extent.
-            // Use the sealed extent's end_offset as the new start_offset.
-        }
-
-        // Step 2: Seal the active extent (idempotent if already sealed).
-        sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
-             WHERE stream_id = ? AND extent_id = ? AND state = ?",
-        )
-        .bind(ExtentState::Sealed.as_u8())
-        .bind(end_offset as i64)
-        .bind(stream_id.0)
-        .bind(extent_id.0 as i64)
-        .bind(ExtentState::Active.as_u8())
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "seal extent",
-        })?;
-
-        // Step 3: Allocate new extent_id.
-        sqlx::query(
-            "UPDATE stream_sequence SET next_extent_id = next_extent_id + 1 WHERE stream_id = ?",
-        )
-        .bind(stream_id.0)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "increment stream_sequence",
-        })?;
-
-        let seq_row = sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ?")
-            .bind(stream_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "read stream_sequence",
-            })?;
-
-        let new_extent_id = ExtentId(seq_row.get::<i64, _>("next_extent_id") as u32);
-        let new_start_offset = end_offset;
-
-        // Step 4: Insert new extent row.
-        sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(stream_id.0)
-        .bind(new_extent_id.0 as i64)
-        .bind(new_start_offset as i64)
-        .bind(new_start_offset as i64) // end_offset = start_offset for new active extent
-        .bind(ExtentState::Active.as_u8())
-        .bind(epoch.0 as i32)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu { message: "insert extent" })?;
-
-        // Step 5: Insert stream_replica rows for this (stream, epoch).
-        // INSERT IGNORE — within an epoch the replica set is written once.
-        for (addr, role) in nodes {
-            sqlx::query(
-                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role) VALUES (?, ?, ?, ?)",
-            )
-            .bind(stream_id.0)
-            .bind(epoch.0 as i32)
-            .bind(addr)
-            .bind(*role)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu { message: "insert stream_replica" })?;
-        }
-
-        tx.commit()
-            .await
-            .context(DatabaseSnafu { message: "commit" })?;
-
-        Ok(SealResult::Sealed { new_extent_id })
     }
 
     /// Get the active extent for a stream (there should be at most one).
@@ -1623,37 +1246,6 @@ impl MetadataStore {
         Ok(Epoch(row.get::<i32, _>("epoch") as u32))
     }
 
-    /// Bump the epoch for a stream using a fenced compare-and-swap against
-    /// `expected_epoch`. Returns the new epoch, or an error if a concurrent
-    /// bump has already moved the stream past `expected_epoch`.
-    pub async fn bump_epoch(
-        &self,
-        stream_id: StreamId,
-        expected_epoch: Epoch,
-    ) -> Result<Epoch, StorageError> {
-        let result =
-            sqlx::query("UPDATE stream SET epoch = epoch + 1 WHERE stream_id = ? AND epoch = ?")
-                .bind(stream_id.0)
-                .bind(expected_epoch.0 as i32)
-                .execute(&self.pool)
-                .await
-                .context(DatabaseSnafu {
-                    message: "bump_epoch",
-                })?;
-
-        if result.rows_affected() == 0 {
-            return InternalSnafu {
-                message: format!(
-                    "epoch CAS failed for stream {}: expected epoch {}",
-                    stream_id, expected_epoch
-                ),
-            }
-            .fail();
-        }
-
-        Ok(Epoch(expected_epoch.0 + 1))
-    }
-
     // ── Leadership lease operations ──
 
     /// Try to acquire the leadership lease. Returns true if acquired.
@@ -1985,6 +1577,8 @@ impl MetadataStore {
     /// epoch against the *extent row's* stored epoch only (after the seeding
     /// INSERT IGNORE + re-read). A mismatch is a stale/bogus notification and is
     /// skipped.
+    /// Record that an extent was flushed to S3, storing `s3_key` (or a default
+    /// canonical key when `None`) and `flushed_at` alongside the state transition.
     pub async fn record_extent_flushed(
         &self,
         stream_id: StreamId,
@@ -1992,30 +1586,16 @@ impl MetadataStore {
         extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
+        s3_key: Option<&str>,
     ) -> Result<(), StorageError> {
-        let default_key = format!("data/{}/{}_{}.dat", stream_id.0, start_offset, end_offset);
-        self.record_extent_flushed_with_key(
-            stream_id,
-            epoch,
-            extent_id,
-            start_offset,
-            end_offset,
-            &default_key,
-        )
-        .await
-    }
-
-    /// Record that an extent was flushed to S3, storing the S3 object key and
-    /// `flushed_at` timestamp alongside the state transition.
-    pub async fn record_extent_flushed_with_key(
-        &self,
-        stream_id: StreamId,
-        epoch: Epoch,
-        extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
-        s3_key: &str,
-    ) -> Result<(), StorageError> {
+        let owned_default;
+        let s3_key = match s3_key.filter(|k| !k.is_empty()) {
+            Some(k) => k,
+            None => {
+                owned_default = format!("data/{}/{}_{}.dat", stream_id.0, start_offset, end_offset);
+                &owned_default
+            }
+        };
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "acquire connection",
         })?;

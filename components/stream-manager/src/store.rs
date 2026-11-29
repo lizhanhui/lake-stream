@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::allocator::Allocator;
-use crate::metadata::{EpochSealResult, MetadataStore, SealResult};
+use crate::metadata::{EpochSealResult, MetadataStore};
 use bytes::Bytes;
 use common::config::{
     DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY,
@@ -392,12 +392,11 @@ impl RequestHandler for StreamManagerStore {
                     Opcode::DescribeStream => self.handle_describe_stream(frame).await,
                     Opcode::DescribeExtent => self.handle_describe_extent(frame).await,
                     Opcode::Seek => self.handle_seek(frame).await,
-                    Opcode::ReportExtents => self.handle_report_extents(frame).await,
-                    Opcode::RegisterExtent
+                    Opcode::ReportExtents
+                    | Opcode::RegisterExtent
                     | Opcode::Watermark
                     | Opcode::UpdateExtent
-                    | Opcode::SealExtentNode
-                    | Opcode::StreamManagerMembershipChange => {
+                    | Opcode::SealExtentNode => {
                         warn!(
                             "SM received unexpected response/fire-and-forget opcode {:?}",
                             frame.opcode()
@@ -937,104 +936,6 @@ impl StreamManagerStore {
             sealed_eid, stream_id
         );
         Ok((sealed_eid, sealed_start, committed))
-    }
-
-    /// Shared logic for both seal paths: pick new nodes, seal-and-allocate in DB,
-    /// register new replica set, and return (new_extent_id, primary_addr).
-    pub async fn seal_allocate_register(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        end_offset: u64,
-        epoch: Epoch,
-    ) -> Result<(ExtentId, String), StorageError> {
-        // Pick nodes for new extent replica set using per-stream replication factor.
-        let replication_factor =
-            self.store.get_stream_replication_factor(stream_id).await? as usize;
-        let cache_extents = self.store.get_stream_cache_extents(stream_id).await?;
-        let (min_extent_capacity, max_extent_capacity) =
-            self.store.get_stream_capacity_bounds(stream_id).await?;
-        let extent_growth_factor = self.store.get_stream_growth_factor(stream_id).await?;
-        let stream_row = self.store.get_stream(stream_id).await?;
-        let storage_class = stream_row
-            .map(|r| r.storage_class)
-            .unwrap_or(StorageClass::S3);
-        // Failover allocation: degrade RF if necessary, as long as quorum is preserved.
-        // Quorum = floor(RF/2) + 1. E.g., RF=3 → quorum=2, so degraded RF=2 is acceptable.
-        let quorum = replication_factor / 2 + 1;
-        let nodes = self
-            .allocator
-            .pick_nodes(replication_factor, quorum)
-            .await?;
-
-        let new_replicas: Vec<(String, u8)> = nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.addr.clone(), i as u8))
-            .collect();
-
-        // Transactional seal + allocate (idempotent for already-sealed extents).
-        let seal_result = self
-            .store
-            .seal_and_allocate_transaction(stream_id, extent_id, end_offset, &new_replicas, epoch)
-            .await?;
-
-        let (new_extent_id, primary_addr) = match seal_result {
-            SealResult::Sealed { new_extent_id } => {
-                let primary_addr = new_replicas[0].0.clone();
-                let node_addrs: Vec<String> = new_replicas.iter().map(|(a, _)| a.clone()).collect();
-                let secondary_addrs: Vec<&str> =
-                    node_addrs[1..].iter().map(|s| s.as_str()).collect();
-                // Effective RF may be degraded below the requested count during failover
-                // allocation; use the actual replica count we just picked.
-                let config = StreamConfig {
-                    stream_id,
-                    replication_factor: node_addrs.len() as u8,
-                    epoch,
-                    storage_class,
-                    policy: ExtentPolicy {
-                        cache: cache_extents,
-                        min_capacity: min_extent_capacity,
-                        max_capacity: max_extent_capacity,
-                        scale_factor: extent_growth_factor,
-                    },
-                };
-
-                info!(
-                    "new extent {} allocated for stream {}, primary={primary_addr}",
-                    new_extent_id, stream_id
-                );
-
-                // Register new extent on the new Primary and wait for its ACK.
-                // Finding 8: do NOT suppress Primary registration failures — clients
-                // must never receive success metadata pointing to an unregistered Primary.
-                // The new extent's start_offset is the sealed extent's end_offset,
-                // matching what seal_and_allocate_transaction persisted.
-                self.register_primary(
-                    config,
-                    new_extent_id,
-                    end_offset,
-                    &primary_addr,
-                    &secondary_addrs,
-                )
-                .await?;
-
-                (new_extent_id, primary_addr)
-            }
-            SealResult::AlreadySealed {
-                new_extent_id,
-                new_start_offset: _,
-                primary_addr,
-            } => {
-                info!(
-                    "extent {} already sealed for stream {}; returning successor {}",
-                    extent_id, stream_id, new_extent_id
-                );
-                (new_extent_id, primary_addr)
-            }
-        };
-
-        Ok((new_extent_id, primary_addr))
     }
 
     /// QueryOffset on StreamManager: return the total logical end offset for a stream.
@@ -1621,31 +1522,17 @@ impl StreamManagerStore {
                     "UpdateExtentFlushed: stream={}, epoch={}, extent={}, start_offset={}, end_offset={}",
                     stream_id, epoch, extent_id, start_offset.0, end_offset.0
                 );
-                let record_res = match s3_key.as_deref().filter(|k| !k.is_empty()) {
-                    Some(key) => {
-                        self.store
-                            .record_extent_flushed_with_key(
-                                *stream_id,
-                                *epoch,
-                                *extent_id,
-                                start_offset.0,
-                                end_offset.0,
-                                key,
-                            )
-                            .await
-                    }
-                    None => {
-                        self.store
-                            .record_extent_flushed(
-                                *stream_id,
-                                *epoch,
-                                *extent_id,
-                                start_offset.0,
-                                end_offset.0,
-                            )
-                            .await
-                    }
-                };
+                let record_res = self
+                    .store
+                    .record_extent_flushed(
+                        *stream_id,
+                        *epoch,
+                        *extent_id,
+                        start_offset.0,
+                        end_offset.0,
+                        s3_key.as_deref(),
+                    )
+                    .await;
                 if let Err(e) = record_res {
                     warn!(
                         "Failed to record extent flushed for stream {:?}: {e}",
@@ -1840,18 +1727,6 @@ impl StreamManagerStore {
         } else {
             log::warn!("{caller}: no replicas available for stream={stream_id} extent={extent_id}",);
         }
-    }
-
-    /// ReportExtents: SM queries an EN for all extents it holds for a stream (recovery path).
-    ///
-    /// Not yet implemented — returns an error response.
-    async fn handle_report_extents(&self, frame: Frame) -> Frame {
-        Frame::error_from_request(
-            &frame,
-            ErrorCode::InternalError,
-            "ReportExtents not yet implemented",
-            ExtentId(0),
-        )
     }
 }
 

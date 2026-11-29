@@ -185,8 +185,7 @@ impl Frame {
             | VariableHeader::ForwardFlushed { .. }
             | VariableHeader::UpdateExtentSealed { .. }
             | VariableHeader::UpdateExtentProgress { .. }
-            | VariableHeader::UpdateExtentFlushed { .. }
-            | VariableHeader::StreamManagerMembershipChange => 0,
+            | VariableHeader::UpdateExtentFlushed { .. } => 0,
         }
     }
 

@@ -407,9 +407,6 @@ table UpdateExtentFlushed {
     s3_key: string;
 }
 
-table StreamManagerMembershipChange {
-}
-
 // ── Management API (Client <-> StreamManager) ────────────────────────────────
 
 table CreateStream {
@@ -540,7 +537,6 @@ union Message {
     FlushExtent,
     FlushExtentResp,
     FlushExtentRespError,
-    StreamManagerMembershipChange,
     DescribeStream,
     DescribeStreamResp,
     DescribeStreamRespError,

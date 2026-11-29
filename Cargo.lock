@@ -1297,7 +1297,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "bytes",
- "client",
  "common",
  "core_affinity",
  "crc32fast",

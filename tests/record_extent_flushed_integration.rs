@@ -55,17 +55,19 @@ async fn setup_stream_with_active_extent(
     store: &MetadataStore,
     name: &str,
 ) -> (StreamId, ExtentId, Epoch) {
-    let stream_id = store
-        .create_stream(name, 1, StorageClass::S3, ExtentPolicy::default())
-        .await
-        .expect("create_stream");
-
-    // Epoch 0 is the initial stream epoch written by create_stream.
     let epoch = Epoch(0);
-    let extent_id = store
-        .allocate_extent(stream_id, 0, &[("127.0.0.1:1".to_string(), 0)], epoch)
+    let (stream_id, extent_id) = store
+        .create_stream_with_initial_extent(
+            name,
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[("127.0.0.1:1".to_string(), 0)],
+            epoch,
+        )
         .await
-        .expect("allocate_extent");
+        .expect("create_stream_with_initial_extent");
     (stream_id, extent_id, epoch)
 }
 
@@ -87,7 +89,7 @@ async fn record_extent_flushed_ordering_variants() {
         .await
         .expect("sealed s1");
     store
-        .record_extent_flushed(s1, ep1, e1, 0, 1000)
+        .record_extent_flushed(s1, ep1, e1, 0, 1000, None)
         .await
         .expect("flushed s1");
 
@@ -110,7 +112,7 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Active);
 
     store
-        .record_extent_flushed(s2, ep2, e2, 0, 2048)
+        .record_extent_flushed(s2, ep2, e2, 0, 2048, None)
         .await
         .expect("flushed s2 out-of-order");
 
@@ -142,11 +144,11 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 3: flushed_twice — idempotent ──────────────────────────────
     let (s3, e3, ep3) = setup_stream_with_active_extent(&store, "scenario3").await;
     store
-        .record_extent_flushed(s3, ep3, e3, 0, 512)
+        .record_extent_flushed(s3, ep3, e3, 0, 512, None)
         .await
         .expect("flushed s3 first");
     store
-        .record_extent_flushed(s3, ep3, e3, 0, 512)
+        .record_extent_flushed(s3, ep3, e3, 0, 512, None)
         .await
         .expect("flushed s3 second (idempotent)");
 
@@ -165,7 +167,7 @@ async fn record_extent_flushed_ordering_variants() {
     let (s4, e4, _ep4) = setup_stream_with_active_extent(&store, "scenario4").await;
     let wrong_epoch = Epoch(99);
     store
-        .record_extent_flushed(s4, wrong_epoch, e4, 0, 777)
+        .record_extent_flushed(s4, wrong_epoch, e4, 0, 777, None)
         .await
         .expect("flushed s4 wrong-epoch must not error");
 

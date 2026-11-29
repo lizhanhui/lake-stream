@@ -160,9 +160,9 @@ async fn cluster_client_and_sm_atomicity() {
         "reconcile_extents must replace zero start_offset placeholder"
     );
 
-    // ── 5. record_extent_flushed_with_key persists s3_key and flushed_at ──
+    // ── 5. record_extent_flushed persists s3_key and flushed_at ──
     let expected_key = format!("prod/data/{}/0_5.dat", stream_id.0);
-    meta.record_extent_flushed_with_key(stream_id, Epoch(0), extent_id, 0, 5, &expected_key)
+    meta.record_extent_flushed(stream_id, Epoch(0), extent_id, 0, 5, Some(&expected_key))
         .await
         .unwrap();
 

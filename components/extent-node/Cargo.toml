@@ -26,7 +26,6 @@ socket2 = "0.6"
 common = { path = "../common" }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
-client = { path = "../client" }
 fastant = { workspace = true }
 crossbeam-channel = { workspace = true }
 crc32fast = { workspace = true }

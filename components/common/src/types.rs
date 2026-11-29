@@ -159,9 +159,6 @@ pub enum Opcode {
     /// Fire-and-forget: no response.
     FlushExtent = 0x1B,
 
-    // -- Cluster management (0x20-0x2F): StreamManager -> ExtentNode/Client --
-    StreamManagerMembershipChange = 0x20,
-
     // -- Management (0x30-0x3F): Client <-> StreamManager --
     /// Describe stream extents. Flags: 0x00=request, 0x01=response, 0x80=error.
     /// Request flag 0x02=by-name lookup (FLAG_DESCRIBE_STREAM_BY_NAME).
@@ -192,8 +189,6 @@ impl Opcode {
             0x18 => Some(Opcode::UpdateExtent),
             0x19 => Some(Opcode::ReportExtents),
             0x1B => Some(Opcode::FlushExtent),
-            // Cluster management
-            0x20 => Some(Opcode::StreamManagerMembershipChange),
             // Management
             0x30 => Some(Opcode::DescribeStream),
             0x32 => Some(Opcode::DescribeExtent),

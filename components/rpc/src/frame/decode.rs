@@ -742,12 +742,6 @@ impl Frame {
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }
-            fb::Message::StreamManagerMembershipChange => {
-                let _ = meta
-                    .message_as_stream_manager_membership_change()
-                    .ok_or_else(missing)?;
-                VariableHeader::StreamManagerMembershipChange
-            }
             fb::Message::DescribeStream => {
                 let m = meta.message_as_describe_stream().ok_or_else(missing)?;
                 VariableHeader::DescribeStream {

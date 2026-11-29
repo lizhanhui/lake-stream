@@ -434,16 +434,6 @@ impl StreamClient {
         })
     }
 
-    fn validate_u16_str(field: &str, value: &str) -> Result<(), StorageError> {
-        if value.len() > u16::MAX as usize {
-            return Err(InvalidFrameSnafu {
-                message: format!("{field} length {} exceeds u16::MAX", value.len()),
-            }
-            .build());
-        }
-        Ok(())
-    }
-
     /// Create a new stream on the StreamManager.
     /// Variable header carries stream name, per-stream replication factor, storage class,
     /// and the stream's extent-sizing policy.
@@ -457,7 +447,6 @@ impl StreamClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
-        Self::validate_u16_str("stream_name", name)?;
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
@@ -699,19 +688,8 @@ impl StreamClient {
 
     // ── Lifecycle operations (ExtentNode -> StreamManager) ──
 
-    /// Send Connect to StreamManager to register an ExtentNode node.
+    /// Send Connect to StreamManager to register an ExtentNode with optional AZ and placement-group topology.
     pub async fn connect_extent_node(
-        &self,
-        node_id: &str,
-        addr: &str,
-        heartbeat_interval_ms: u32,
-    ) -> Result<(), StorageError> {
-        self.connect_extent_node_with_topology(node_id, addr, heartbeat_interval_ms, "", "")
-            .await
-    }
-
-    /// Send Connect to StreamManager to register an ExtentNode with AZ and placement-group topology.
-    pub async fn connect_extent_node_with_topology(
         &self,
         node_id: &str,
         addr: &str,
@@ -957,7 +935,6 @@ impl StreamClient {
         name: &str,
         count: u32,
     ) -> Result<(StreamId, Vec<ExtentInfo>), StorageError> {
-        Self::validate_u16_str("stream_name", name)?;
         let req = Frame::new(
             VariableHeader::DescribeStream {
                 request_id: self.alloc_request_id(),
@@ -1644,12 +1621,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn validate_u16_str_rejects_oversized_strings() {
-        let huge = "a".repeat((u16::MAX as usize) + 1);
-        let err = StreamClient::validate_u16_str("stream_name", &huge).unwrap_err();
-        assert!(matches!(err, StorageError::InvalidFrame { .. }));
     }
 }

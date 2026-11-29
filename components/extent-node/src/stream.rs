@@ -1370,29 +1370,6 @@ impl Stream {
         inner.seal_extent(extent_id, committed_offset)
     }
 
-    /// Autonomously create the next extent on extent-full (Primary only, within same epoch).
-    ///
-    /// Uses `next_extent_capacity` for the new extent (adaptive sizing).
-    /// Extent ID is incremented locally — no SM round-trip needed.
-    ///
-    /// Returns `Some((new_extent_id, start_offset))` on success, `None` if
-    /// backpressure blocks creation (S3 flush backlog).
-    pub fn create_next_extent(&self) -> Option<(ExtentId, Offset)> {
-        let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-        let (new_id, start_offset, to_drop, prealloc_cap) = {
-            let mut inner = self.inner.write();
-            let (id, off, dropped) = inner.try_create_next_extent(self.id, epoch)?;
-            let next_cap = inner.next_extent_capacity;
-            let prealloc = inner.needs_standby_prealloc(next_cap).then_some(next_cap);
-            (id, off, dropped, prealloc)
-        };
-        drop_extents_off_hot_path(to_drop);
-        if let Some(cap) = prealloc_cap {
-            self.maybe_prealloc_standby(cap);
-        }
-        Some((new_id, start_offset))
-    }
-
     /// Seal the active extent and create a new one with adaptive capacity.
     ///
     /// - For discretionary tick seals (`IdleShrink`, `TimeBasedFlush`), defers
