@@ -1221,9 +1221,15 @@ impl Stream {
         evicted_count
     }
 
-    /// Return all sealed extents on this stream that have not yet been flushed
-    /// to S3: `(extent_id, start_offset, end_offset)`.
-    pub fn unflushed_sealed_extents(&self) -> Vec<(ExtentId, u64, u64)> {
+    /// Return all sealed extents created in `epoch` on this stream that have not
+    /// yet been flushed to S3 and are safe for Primary autonomous reconciliation:
+    /// `(extent_id, start_offset, end_offset)`.
+    ///
+    /// Scoped to `e.epoch == epoch` so a newly promoted Primary never flushes an
+    /// older-epoch extent where this node may have been a lagging Secondary
+    /// (older-epoch DR flushes are driven exclusively by SM's `FlushExtent` with
+    /// SM's authoritative `end_offset`). Also skips corrupt extents.
+    pub fn unflushed_sealed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
         let inner = self.inner.read();
         if inner.storage_class != StorageClass::S3 {
             return Vec::new();
@@ -1231,8 +1237,14 @@ impl Stream {
         inner
             .extents
             .iter()
-            .filter(|e| e.is_sealed() && !e.is_flushed())
-            .map(|e| (e.id, e.start_offset.0, e.start_offset.0 + e.message_count()))
+            .filter(|e| e.epoch == epoch && e.is_sealed() && !e.is_flushed() && !e.is_corrupt())
+            .map(|e| {
+                (
+                    e.id,
+                    e.start_offset.0,
+                    e.start_offset.0 + e.readable_count(),
+                )
+            })
             .collect()
     }
 

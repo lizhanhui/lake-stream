@@ -465,7 +465,7 @@ impl ExtentNodeStore {
             if self.primary_replica_at(*stream_id, epoch).is_none() {
                 continue;
             }
-            for (extent_id, start_offset, end_offset) in stream.unflushed_sealed_extents() {
+            for (extent_id, start_offset, end_offset) in stream.unflushed_sealed_extents(epoch) {
                 if !stream.start_flush(extent_id) {
                     continue;
                 }

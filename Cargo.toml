@@ -85,6 +85,7 @@ aws-sdk-s3 = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 env_logger = { workspace = true }
+crc32fast = { workspace = true }
 
 [[bench]]
 name = "concurrent_multi_stream"

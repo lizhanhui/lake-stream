@@ -1651,7 +1651,7 @@ impl MetadataStore {
         // If the row pre-existed, this returns its original state (Active / Sealed /
         // Flushed). If we just inserted it, this returns Flushed and we no-op.
         let row = sqlx::query(
-            "SELECT epoch, state FROM extent WHERE stream_id = ? AND extent_id = ? FOR UPDATE",
+            "SELECT epoch, state, end_offset FROM extent WHERE stream_id = ? AND extent_id = ? FOR UPDATE",
         )
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
@@ -1663,6 +1663,7 @@ impl MetadataStore {
 
         let extent_epoch = Epoch(row.get::<i32, _>("epoch") as u32);
         let state_raw = row.get::<i8, _>("state") as u8;
+        let db_end_offset = row.get::<i64, _>("end_offset").max(0) as u64;
         let extent_state = ExtentState::from_u8(state_raw).unwrap_or_else(|| {
             log::error!(
                 "record_extent_flushed: unknown extent state {} for stream {} extent {}, treating as Active",
@@ -1694,60 +1695,87 @@ impl MetadataStore {
         match extent_state {
             ExtentState::Flushed => {
                 // Either we just inserted a terminal row, or a racing caller already
-                // finalized it. Backfill s3_key / start_offset if missing.
-                sqlx::query(
-                    "UPDATE extent SET \
-                        s3_key = IFNULL(s3_key, ?), \
-                        start_offset = IF(start_offset = 0 AND ? > 0, ?, start_offset), \
-                        flushed_at = IFNULL(flushed_at, NOW(3)) \
-                     WHERE stream_id = ? AND extent_id = ? AND state = ?",
-                )
-                .bind(s3_key)
-                .bind(start_offset as i64)
-                .bind(start_offset as i64)
-                .bind(stream_id.0)
-                .bind(extent_id.0 as i64)
-                .bind(ExtentState::Flushed.as_u8())
-                .execute(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "backfill flushed extent metadata",
-                })?;
-                log::debug!(
-                    "record_extent_flushed: stream {} extent {} already Flushed \
-                     (epoch={}), idempotent",
-                    stream_id,
-                    extent_id,
-                    epoch.0,
-                );
+                // finalized it. Backfill s3_key / start_offset if missing, but never
+                // accept a truncated flush shorter than the authoritative end_offset.
+                if db_end_offset > 0 && end_offset < db_end_offset {
+                    log::warn!(
+                        "record_extent_flushed: ignoring truncated backfill for Flushed stream {} extent {}: \
+                         reported end_offset={} < DB end_offset={}",
+                        stream_id,
+                        extent_id,
+                        end_offset,
+                        db_end_offset,
+                    );
+                } else {
+                    sqlx::query(
+                        "UPDATE extent SET \
+                            s3_key = IFNULL(s3_key, ?), \
+                            start_offset = IF(start_offset = 0 AND ? > 0, ?, start_offset), \
+                            flushed_at = IFNULL(flushed_at, NOW(3)) \
+                         WHERE stream_id = ? AND extent_id = ? AND state = ?",
+                    )
+                    .bind(s3_key)
+                    .bind(start_offset as i64)
+                    .bind(start_offset as i64)
+                    .bind(stream_id.0)
+                    .bind(extent_id.0 as i64)
+                    .bind(ExtentState::Flushed.as_u8())
+                    .execute(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "backfill flushed extent metadata",
+                    })?;
+                    log::debug!(
+                        "record_extent_flushed: stream {} extent {} already Flushed \
+                         (epoch={}), idempotent",
+                        stream_id,
+                        extent_id,
+                        epoch.0,
+                    );
+                }
             }
             ExtentState::Sealed => {
-                // Normal in-order path: Sealed → Flushed.
-                sqlx::query(
-                    "UPDATE extent SET state = ?, s3_key = ?, flushed_at = NOW(3), \
-                        start_offset = IF(start_offset = 0 AND ? > 0, ?, start_offset) \
-                     WHERE stream_id = ? AND extent_id = ? AND state = ?",
-                )
-                .bind(ExtentState::Flushed.as_u8())
-                .bind(s3_key)
-                .bind(start_offset as i64)
-                .bind(start_offset as i64)
-                .bind(stream_id.0)
-                .bind(extent_id.0 as i64)
-                .bind(ExtentState::Sealed.as_u8())
-                .execute(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "update extent flushed (from Sealed)",
-                })?;
-                log::info!(
-                    "record_extent_flushed: stream {} extent {} Sealed→Flushed \
-                     (epoch={}, s3_key={})",
-                    stream_id,
-                    extent_id,
-                    epoch.0,
-                    s3_key,
-                );
+                // Reject partial/truncated flushes from lagging replicas so they
+                // never poison MySQL with an incomplete s3_key and block the
+                // complete replica's canonical flush.
+                if db_end_offset > 0 && end_offset < db_end_offset {
+                    log::warn!(
+                        "record_extent_flushed: rejecting truncated flush for Sealed stream {} extent {}: \
+                         reported end_offset={} < DB authoritative end_offset={} (s3_key={:?}) — keeping Sealed",
+                        stream_id,
+                        extent_id,
+                        end_offset,
+                        db_end_offset,
+                        s3_key,
+                    );
+                } else {
+                    // Normal in-order path: Sealed → Flushed.
+                    sqlx::query(
+                        "UPDATE extent SET state = ?, s3_key = ?, flushed_at = NOW(3), \
+                            start_offset = IF(start_offset = 0 AND ? > 0, ?, start_offset) \
+                         WHERE stream_id = ? AND extent_id = ? AND state = ?",
+                    )
+                    .bind(ExtentState::Flushed.as_u8())
+                    .bind(s3_key)
+                    .bind(start_offset as i64)
+                    .bind(start_offset as i64)
+                    .bind(stream_id.0)
+                    .bind(extent_id.0 as i64)
+                    .bind(ExtentState::Sealed.as_u8())
+                    .execute(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "update extent flushed (from Sealed)",
+                    })?;
+                    log::info!(
+                        "record_extent_flushed: stream {} extent {} Sealed→Flushed \
+                         (epoch={}, s3_key={})",
+                        stream_id,
+                        extent_id,
+                        epoch.0,
+                        s3_key,
+                    );
+                }
             }
             ExtentState::Active => {
                 // Out-of-order: flushed notification beat the seal notification.

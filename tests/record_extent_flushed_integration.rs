@@ -38,6 +38,7 @@ async fn get_extent(
         start_offset: row.start_offset,
         end_offset: row.end_offset,
         epoch: row.epoch,
+        s3_key: row.s3_key,
     }
 }
 
@@ -47,6 +48,7 @@ struct ExtentRowSnapshot {
     start_offset: u64,
     end_offset: u64,
     epoch: Epoch,
+    s3_key: Option<String>,
 }
 
 /// Create a stream and allocate its first extent so Active-state tests have
@@ -180,5 +182,47 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(
         snap4.end_offset, 0,
         "s4 end_offset unchanged under wrong epoch"
+    );
+
+    // ── Scenario 5: truncated flush on Sealed extent rejected ───────────────
+    //
+    // Regression test for ChaosBlade P2: a lagging Secondary promoted to Primary
+    // in a newer epoch must never mark a Sealed extent Flushed with a truncated
+    // end_offset < authoritative DB end_offset; only the canonical flush may
+    // finalize Sealed → Flushed.
+    let (s5, e5, ep5) = setup_stream_with_active_extent(&store, "scenario5").await;
+    store
+        .record_extent_sealed(s5, ep5, e5, 1000, ExtentId(e5.0 + 1))
+        .await
+        .expect("seal s5 at 1000");
+
+    // Truncated flush (992 < 1000) must be rejected — extent remains Sealed.
+    store
+        .record_extent_flushed(s5, ep5, e5, 0, 992, Some("chaos/data/5/0_992.dat"))
+        .await
+        .expect("truncated flush should be ignored without error");
+    let snap5_truncated = get_extent(&store, s5, e5).await;
+    assert_eq!(
+        snap5_truncated.state,
+        ExtentState::Sealed,
+        "truncated flush must leave extent Sealed"
+    );
+    assert_eq!(snap5_truncated.end_offset, 1000);
+    assert!(
+        snap5_truncated.s3_key.is_none(),
+        "truncated s3_key must not be stored"
+    );
+
+    // Canonical flush (1000 == 1000) succeeds and stores canonical s3_key.
+    store
+        .record_extent_flushed(s5, ep5, e5, 0, 1000, Some("chaos/data/5/0_1000.dat"))
+        .await
+        .expect("canonical flush should succeed");
+    let snap5_final = get_extent(&store, s5, e5).await;
+    assert_eq!(snap5_final.state, ExtentState::Flushed);
+    assert_eq!(snap5_final.end_offset, 1000);
+    assert_eq!(
+        snap5_final.s3_key.as_deref(),
+        Some("chaos/data/5/0_1000.dat")
     );
 }

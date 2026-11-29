@@ -3683,3 +3683,77 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
     assert_eq!(init_count, 200);
     assert_eq!(checksum_count, 200);
 }
+
+#[tokio::test]
+async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
+    // Regression test for ChaosBlade P2: when a node was a lagging Secondary in
+    // epoch 0 and is promoted to Primary in epoch 1, `reconcile_unflushed_extents()`
+    // must NOT enqueue a local flush for the epoch-0 Secondary extent (whose
+    // local end_offset may be shorter than SM's authoritative end_offset).
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
+    store.set_flush_tx(flush_tx);
+
+    let stream_id = StreamId(88);
+
+    // 1. Node acts as Secondary in epoch 0 and receives 2 records on extent 1.
+    store.handle_forward_init_extent(Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: Offset(0),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 8192,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+        },
+        None,
+    ));
+    for i in 0..2u64 {
+        let _ = store.handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                offset: Offset(i),
+                byte_pos: i * 8,
+            },
+            Some(Bytes::from_static(b"1234")),
+        ));
+    }
+    // SM seals epoch-0 extent 1 (suppose Primary actually committed 5 records).
+    {
+        let guard = store.streams.pin();
+        guard.get(&stream_id).unwrap().seal(ExtentId(1), Some(5));
+    }
+
+    // 2. Node is promoted to Primary in epoch 1 on extent 2 (start_offset=5).
+    let mut cfg = test_config(stream_id.0, 1);
+    cfg.epoch = Epoch(1);
+    store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 10,
+                    extent_id: ExtentId(2),
+                    role: 0,
+                    start_offset: Offset(5),
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await;
+
+    // 3. Reconcile must skip epoch-0 extent 1 (prior epoch!).
+    store.reconcile_unflushed_extents();
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "newly promoted epoch-1 Primary must never reconcile epoch-0 Secondary extent 1"
+    );
+}

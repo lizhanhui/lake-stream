@@ -527,6 +527,7 @@ impl ExtentNodeStore {
             stream.deactivate_ack_queue();
         }
 
+        let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;
         let mut flush_start_offset = start_offset;
         stream.with_extent(extent_id, |ext| {
@@ -548,10 +549,7 @@ impl ExtentNodeStore {
                 ext.correct_seal_offset(end_offset);
             }
             flush_start_offset = ext.start_offset.0;
-            if stream.storage_class() == StorageClass::S3
-                && !ext.is_flushed()
-                && ext.take_seal_flush_pending()
-            {
+            if is_s3 && !ext.is_flushed() && ext.take_seal_flush_pending() {
                 should_flush = true;
             }
         });

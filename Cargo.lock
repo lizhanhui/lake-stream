@@ -2175,6 +2175,7 @@ dependencies = [
  "bytes",
  "client",
  "common",
+ "crc32fast",
  "env_logger",
  "extent-node",
  "fastant",
