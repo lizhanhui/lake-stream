@@ -310,3 +310,39 @@ Clean DB + fresh capped ExtentNodes per cell; all multi-stream cells ran 9 S3 st
 
 - **RSS Impact of Bounded `DownstreamSender` (`0ae68ba`):** Under `RF=3 @ 4 KiB`, `en-tx3` peak RSS dropped **-83%** (`10.46 GiB → 1.79 GiB`); under `RF=3 @ 1 KiB`, `en-tx3` peak RSS dropped **-35%** (`4.92 GiB → 3.19 GiB`).
 - **Durability:** **`1,124 / 1,124` (`100%`)** sealed extents across all 5 cluster runs flushed to S3 with valid `s3_key`.
+
+---
+
+## Post-Remediation Regression Profile (`9dbc2c4`: Lock-Free Audit + Full Production-Readiness Hardening)
+
+Profiled after completing all four production-readiness review rounds (`b03366b..9dbc2c4`, covering lock-free `sealed_epochs` epoch fencing, atomic `ArenaBudget`/`ArenaReservation`, recycled-extent `index_lookup` bounds + `FinishFlushGuard`, mandatory per-chunk CRC32 + `watch`-based single-flight `S3ReadCache`, `has_primary_state` + `incarnation_id` restart-safe failover, atomic seal reconciliation + disjoint range clamping, SM `EnClientPool`, MySQL indexes/lock-free progress updates, bounded `ReadResp`/batch coalescing, and Fibonacci-mixed `IdentityHasher`).
+
+### Hot-Path Lock-Freedom Verification
+
+- **Zero global `Mutex`es on the append, forward, watermark, or read hot paths:** `streams`, `replicas`, `forward_quarantine`, and `sealed_epochs` are all lock-free `papaya::HashMap<StreamId, ..., IdentityBuildHasher>`.
+- `ArenaBudget` uses lock-free `AtomicU64` CAS on extent allocation/drop only (zero per-record append/forward overhead).
+- `Extent::append_inner`, `append_raw_batch`, `index_lookup`, and `DownstreamSender::try_send` remain lock-free; `IdentityHasher` adds a 1-cycle Fibonacci multiply (`0x9E37_79B9_7F4A_7C15`) to eliminate SwissTable `h2 == 0` collisions.
+
+### In-Process Benchmarks (Node 1, `tx1`, vs `e1f0f2e`)
+
+- **Micro-benchmarks (`store_append_single`):**
+  - `64 B`: `1.59 µs` (`38.32 MiB/s`, `+60 ns` vs `1.53 µs`); `256 B`: `1.63 µs` (`150.20 MiB/s`); `1 KiB`: `1.92 µs` (`507.87 MiB/s`, within noise); `4 KiB`: `3.24 µs` (`1.18 GiB/s`, no change, `p = 0.58`).
+- **Loopback end-to-end (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects):**
+  - `pipeline_append` **1 KiB** (20s, `4×16`): **`342,595 ops/s`** active avg / **`366.8k` steady**, peak **`375,331 ops/s` (`366.53 MB/s`)** (`+0.7%` vs `e1f0f2e`), `avg 156–163 µs`, `p99 242–257 µs`, steady **`max 417–438 µs`** (tighter than `e1f0f2e`'s `486 µs – 1.0 ms`).
+  - `pipeline_append` **4 KiB** (20s, `4×16`): **`183,232 ops/s` (`715.75 MB/s`)** steady (`+0.4%` vs `e1f0f2e`), peak `183,362 ops/s`, `avg 335–336 µs`, `p99 455–463 µs`, steady `max 931 µs – 1.1 ms`.
+  - `concurrent_multi_stream` **1 KiB** (15s, `8×4 = 32` writers, `pipeline=2`): **`179,736 ops/s`** active avg (`175.5 MB/s`), peak **`183,623 ops/s`**, `avg 342 µs`, `p99 634 µs`, `0` errors.
+  - `concurrent_multi_stream` **1 KiB** (15s, `32×4 = 128` writers, `pipeline=2`): **`290,946 ops/s`** active avg (`284.1 MB/s`), peak **`294,634 ops/s`**, `avg 882 µs`, `p99 2.0 ms`, `0` errors.
+
+### Real-Network 3-Node Cross-Machine Matrix (`9dbc2c4`, `az-1` / `az-2` / `az-3`, `pg-1`, `max_memory_bytes = 12 / 8 / 8 GiB`, `flushed_cache_ttl_secs = 60`)
+
+Clean DB + fresh capped ExtentNodes per cell; 9 S3 streams balanced **`3 + 3 + 3`** across `tx1 / tx2 / tx3` (`2 writers/stream × 16 pipeline`, 30s).  
+*(Note: `en-tx1` and `en-tx2` shared `tx1`'s single Silo container (~200 MB/s disk ceiling across 6 primary streams), while `en-tx3` flushed to its dedicated local Silo.)*
+
+| Scenario (30s) | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | `tx3` (Dedicated Silo) Avg / Peak | Errors | S3 Flushed (`with_s3_key`) | Peak EN RSS (`tx1 / tx2 / tx3`) |
+|----------|------------------------:|-----------------------:|-------------|-----------------------------------|-------:|---------------------------:|---------------------------------|
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | `351,523` | `343.28 MB/s` | **`409.1k` (`399.5 MB/s`)** | `165.0k` / **`171.5k`** (`577 µs` avg, `2.1 ms` p99) | **`0`** | `153 / 153` (`100%`) | `2.12 / 2.16 / 2.16 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | `286,124` | `279.42 MB/s` (`838.3 MB/s` repl.) | **`322.8k` (`315.2 MB/s`)** | `107.9k` / **`115.6k`** (`888 µs` avg, `4.4 ms` p99) | **`0`** | `133 / 133` (`100%`) | `3.21 / 2.88 / 3.01 GiB` |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | `89,590`\* | `350.00 MB/s`\* | `491.4 MB/s`\* | `36.1k` / **`51.3k` (`200.5 MB/s`)** (`2.1 ms` avg) | `4` | `172 / 172` (`100%`) | `2.30 / 1.97 / 2.05 GiB` |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | `69,067`\* | `269.80 MB/s`\* (`809.4 MB/s` repl.) | `363.8 MB/s`\* | `26.7k` / **`32.5k` (`127.0 MB/s`)** (`3.4 ms` avg) | `15` | `141 / 141` (`100%`) | `2.58 / 1.84 / 1.98 GiB` |
+
+\* 4 KiB sustained rate on `tx1` + `tx2` was bounded by both nodes sharing `tx1`'s single Silo disk (~200 MB/s combined); `tx3` on its dedicated local Silo matched pre-remediation throughput (`200.5 MB/s` RF=2 peak, `171.5k ops/s` 1 KiB peak), and all **`599 / 599` (`100%`)** flushed extents persisted valid `s3_key` entries with RSS bounded well below node caps.

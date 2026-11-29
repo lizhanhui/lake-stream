@@ -31,8 +31,9 @@ Configurable replication factor (default RF=2) with quorum-based durability:
 - **Quorum ACK**: Primary waits for a quorum (itself + `RF/2` secondaries) before ACKing clients, tolerating minority failures.
 - **Deferred ACK** via per-connection channels for efficient async notification.
 - **Lock-free append & replicate hot paths** -- zero global `Mutex`es on either Primary append or Secondary replicate paths. Key techniques:
-  - `papaya::HashMap` with `IdentityBuildHasher` (epoch-based reclamation) for lock-free stream, replica, and `forward_quarantine` lookups
+  - `papaya::HashMap` with Fibonacci-mixed `IdentityBuildHasher` (epoch-based reclamation) for lock-free stream, replica, `forward_quarantine`, and `sealed_epochs` lookups
   - `parking_lot::RwLock` on `Stream` internals -- non-reentrant read lock (~1 uncontended atomic, amortized once per batch) for append/forward/replicate, write lock only for rare lifecycle ops (seal, register)
+  - Lock-free `ArenaBudget` (`AtomicU64` CAS with RAII `ArenaReservation`) enforcing hard `max_memory_bytes` only on extent allocation/drop (zero per-record overhead)
   - `Arc<ReplicaInfo>` for zero-copy replica info access (one atomic refcount vs Mutex + deep clone)
   - `crossbeam_channel` for lock-free PendingAck handoff from append leader to watermark reader
   - Byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard with RAII byte accounting) to bound slow-secondary replication memory under RF≥3
@@ -107,28 +108,29 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 ### Micro-benchmark (`ExtentNodeStore::handle_frame`, RF=1, single-threaded)
 
-`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path: `papaya` stream lookup, epoch check, leader election, arena write, incremental CRC32, and `AppendAck` creation):
+`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path at `9dbc2c4`: `papaya` stream & `sealed_epochs` lookup, epoch check, leader election, arena write, incremental CRC32, and `AppendAck` creation):
 
 | Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
 |---------|------------------|--------------------|--------------------|
-| 64 B | **1.54 µs** | ~650k ops/s | 39.7 MiB/s |
-| 256 B | **1.56 µs** | ~643k ops/s | 156.9 MiB/s |
-| 1 KiB | **1.63 µs** | ~613k ops/s | 599.0 MiB/s |
-| 4 KiB | **3.08 µs** | ~325k ops/s | **1.24 GiB/s** |
+| 64 B | **1.59 µs** | ~628k ops/s | 38.3 MiB/s |
+| 256 B | **1.63 µs** | ~615k ops/s | 150.2 MiB/s |
+| 1 KiB | **1.92 µs** | ~520k ops/s | 507.9 MiB/s |
+| 4 KiB | **3.24 µs** | ~309k ops/s | **1.18 GiB/s** |
 
 Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec single-threaded (~10ns/append) and ~950M compressed `AtomicU32` index lookups/sec.
 
 ### End-to-end Loopback (`pipeline_append` & `concurrent_multi_stream`, RF=2 broadcast replication)
 
-`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs: 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
+`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs at `9dbc2c4`: 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
 | Benchmark | Payload | Run | Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
 |-----------|---------|-----|-----------------------|---------------|-------------|-----|-------|------------|
-| `pipeline_append` (4×16) | **1 KiB** | 20s | **342,714 ops/s (334.68 MB/s)** (`363.6k` steady) | **372,623 ops/s (363.89 MB/s)** | **172 µs** (`157 µs` steady) | **246–266 µs** | **292–363 µs** | **486 µs – 1.0 ms** |
-| `pipeline_append` (4×16) | **4 KiB** | 20s | **182,457 ops/s (712.73 MB/s)** steady (`171.9k` 30s avg) | **184,446 ops/s (720.49 MB/s)** | **332–343 µs** | **453–470 µs** | **530–546 µs** | **907–956 µs** |
-| `concurrent_multi_stream` (8×2, pipe=2) | **1 KiB** | 15s | **153,469 ops/s (149.87 MB/s)** (`2.30M` appends) | **156,240 ops/s (152.58 MB/s)** | **206 µs** | **328 µs** | **660 µs** | **433 µs – 1.7 ms** |
+| `pipeline_append` (4×16) | **1 KiB** | 20s | **342,595 ops/s (334.57 MB/s)** (`366.8k` steady) | **375,331 ops/s (366.53 MB/s)** | **172 µs** (`156–163 µs` steady) | **242–257 µs** | **276–309 µs** | **417–438 µs** |
+| `pipeline_append` (4×16) | **4 KiB** | 20s | **183,232 ops/s (715.75 MB/s)** steady | **183,362 ops/s (716.26 MB/s)** | **335–336 µs** | **455–463 µs** | **508–563 µs** | **931 µs – 1.1 ms** |
+| `concurrent_multi_stream` (8×4, pipe=2) | **1 KiB** | 15s | **179,736 ops/s (175.52 MB/s)** (`2.79M` appends) | **183,623 ops/s (179.32 MB/s)** | **342 µs** | **634 µs** | **1.5 ms** | **2.4–2.6 ms** |
+| `concurrent_multi_stream` (32×4, pipe=2) | **1 KiB** | 15s | **290,946 ops/s (284.13 MB/s)** (`4.34M` appends) | **294,634 ops/s (287.73 MB/s)** | **882 µs** | **2.0 ms** | **3.0 ms** | **3.5–4.2 ms** |
 
-End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, unified FlatBuffers control-plane metadata (`bulk_payload` exclusively for zero-copy user data), `mmap`-backed `ExtentIndex`, pool recycling, and lock-free `forward_quarantine` — lifted 1 KiB loopback throughput from `130.3k` to **`342.7k ops/s`** (**+163% / 2.63×**, peaking at **`372.6k ops/s`**) and 4 KiB peak to **`720.5 MB/s`**, while cutting 1 KiB avg latency from `453 µs` to **`157–172 µs`** (**-62%**) and p99.9 latency from `1.2 ms` to **`292–363 µs`** (**-70%+**).
+End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, unified FlatBuffers control-plane metadata (`bulk_payload` exclusively for zero-copy user data), `mmap`-backed `ExtentIndex`, pool recycling, lock-free `forward_quarantine` & `sealed_epochs`, and Fibonacci-mixed `IdentityHasher` — lifted 1 KiB loopback throughput from `130.3k` to **`342.6k ops/s`** (**+163% / 2.63×**, peaking at **`375.3k ops/s`** with **`417–438 µs`** steady max) and 4 KiB steady throughput to **`715.8 MB/s`**, while cutting 1 KiB avg latency from `453 µs` to **`156–172 µs`** (**-62%**) and p99.9 latency from `1.2 ms` to **`276–309 µs`** (**-74%+**).
 
 ### Multi-Node Cross-Machine S3 Cluster (`pipeline_append_cluster` & `concurrent_multi_stream_cluster`)
 
