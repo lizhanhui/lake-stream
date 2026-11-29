@@ -276,6 +276,46 @@ async fn multipart_upload(
         })?
         .to_string();
 
+    // Best-effort cancellation cleanup: if this future is dropped/cancelled mid-flight
+    // (e.g. during graceful shutdown timeout), spawn abort_multipart_upload.
+    struct MultipartAbortGuard {
+        client: s3::Client,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        armed: bool,
+    }
+    impl Drop for MultipartAbortGuard {
+        fn drop(&mut self) {
+            if self.armed
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let client = self.client.clone();
+                let bucket = std::mem::take(&mut self.bucket);
+                let key = std::mem::take(&mut self.key);
+                let upload_id = std::mem::take(&mut self.upload_id);
+                handle.spawn(async move {
+                    warn!("multipart upload cancelled for {key}, aborting upload_id={upload_id}");
+                    let _ = client
+                        .abort_multipart_upload()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .send()
+                        .await;
+                });
+            }
+        }
+    }
+
+    let mut abort_guard = MultipartAbortGuard {
+        client: client.clone(),
+        bucket: bucket.clone(),
+        key: key.clone(),
+        upload_id: upload_id.clone(),
+        armed: true,
+    };
+
     // 2. Build part descriptors (zero-copy slices of the Bytes buffer).
     let num_parts = data_len.div_ceil(part_size);
     let parts: Vec<(i32, Bytes)> = (0..num_parts)
@@ -293,30 +333,29 @@ async fn multipart_upload(
     );
 
     // 3. Upload parts concurrently with per-part retry.
-    let result: Result<Vec<s3::types::CompletedPart>, S3Error> = {
-        let num_parts = parts.len();
-        let results: Vec<Result<s3::types::CompletedPart, S3Error>> =
-            stream::iter(parts.into_iter().map(|(part_number, body)| {
-                let client = client.clone();
-                let bucket = bucket.clone();
-                let key = key.clone();
-                let upload_id = upload_id.clone();
-                async move {
-                    upload_part_with_retry(&client, &bucket, &key, &upload_id, part_number, body)
-                        .await
-                }
-            }))
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
+    // Note: collect into Result without `?` so part failures flow into the
+    // `Err(e)` arm below and trigger `abort_multipart_upload`.
+    let results: Vec<Result<s3::types::CompletedPart, S3Error>> =
+        stream::iter(parts.into_iter().map(|(part_number, body)| {
+            let client = client.clone();
+            let bucket = bucket.clone();
+            let key = key.clone();
+            let upload_id = upload_id.clone();
+            async move {
+                upload_part_with_retry(&client, &bucket, &key, &upload_id, part_number, body).await
+            }
+        }))
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
 
-        let mut completed: Vec<s3::types::CompletedPart> = Vec::with_capacity(num_parts);
-        for r in results {
-            completed.push(r?);
-        }
-        completed.sort_by_key(|p| p.part_number());
-        Ok(completed)
-    };
+    let result: Result<Vec<s3::types::CompletedPart>, S3Error> = results
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map(|mut completed| {
+            completed.sort_by_key(|p| p.part_number());
+            completed
+        });
 
     match result {
         Ok(completed_parts) => {
@@ -339,6 +378,7 @@ async fn multipart_upload(
                     "complete_multipart_upload failed for {}, aborting upload_id={}: {:?}",
                     key, upload_id, err
                 );
+                abort_guard.armed = false;
                 let _ = client
                     .abort_multipart_upload()
                     .bucket(&bucket)
@@ -349,6 +389,7 @@ async fn multipart_upload(
                 return Err(err);
             }
 
+            abort_guard.armed = false;
             Ok(())
         }
         Err(e) => {
@@ -357,6 +398,7 @@ async fn multipart_upload(
                 "multipart upload failed for {}, aborting upload_id={}: {:?}",
                 key, upload_id, e
             );
+            abort_guard.armed = false;
             let _ = client
                 .abort_multipart_upload()
                 .bucket(&bucket)

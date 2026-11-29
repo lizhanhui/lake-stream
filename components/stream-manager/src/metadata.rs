@@ -1869,16 +1869,22 @@ impl MetadataStore {
                 ExtentState::Sealed
             };
 
-            // Insert if not exists; if exists, fix any zero start_offset placeholder
-            // and transition Active → Sealed with authoritative end_offset.
+            // Insert if not exists (populating sealed_at when already Sealed);
+            // on duplicate key, evaluate end_offset and sealed_at BEFORE updating
+            // `state` because MySQL evaluates ON DUPLICATE KEY UPDATE assignments
+            // left-to-right and later expressions observe the updated column value.
             sqlx::query(
-                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) \
-                 VALUES (?, ?, ?, ?, ?, ?) \
+                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, sealed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, IF(? = 2, NOW(3), NULL)) \
                  ON DUPLICATE KEY UPDATE \
                    start_offset = IF(start_offset = 0 AND VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
                    end_offset = IF(state = 1 AND VALUES(state) = 2, VALUES(end_offset), end_offset), \
-                   state = IF(state = 1 AND VALUES(state) = 2, VALUES(state), state), \
-                   sealed_at = IF(state = 1 AND VALUES(state) = 2, NOW(3), sealed_at)",
+                   sealed_at = IF( \
+                       (state = 1 AND VALUES(state) = 2) OR (VALUES(state) = 2 AND sealed_at IS NULL), \
+                       NOW(3), \
+                       sealed_at \
+                   ), \
+                   state = IF(state = 1 AND VALUES(state) = 2, VALUES(state), state)",
             )
             .bind(stream_id.0)
             .bind(extent_id.0 as i64)
@@ -1886,6 +1892,7 @@ impl MetadataStore {
             .bind(*end_offset as i64)
             .bind(db_state.as_u8())
             .bind(epoch.0 as i32)
+            .bind(db_state.as_u8())
             .execute(&mut *tx)
             .await
             .context(DatabaseSnafu { message: "reconcile extent" })?;

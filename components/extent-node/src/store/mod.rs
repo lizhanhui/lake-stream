@@ -58,6 +58,10 @@ pub struct ExtentNodeStore {
     /// Lock-free `papaya::HashMap` with identity hashing so Secondary hot-path
     /// checks never contend on a global Mutex across streams/cores.
     pub(crate) forward_quarantine: papaya::HashMap<StreamId, Epoch, IdentityBuildHasher>,
+    /// Store-level monotonic highest sealed epoch per stream (persisted even for
+    /// absent streams so fallback seals on uninitialized Secondaries permanently
+    /// fence delayed old-epoch `ForwardInitExtent` / `Forward*` frames).
+    pub(crate) sealed_epochs: papaya::HashMap<StreamId, u64, IdentityBuildHasher>,
     /// Cold transitions take write ownership; runtime mutations take read ownership.
     pub(crate) role_transition: RwLock<()>,
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
@@ -100,6 +104,7 @@ impl ExtentNodeStore {
             streams: papaya::HashMap::with_hasher(IdentityBuildHasher),
             replicas: papaya::HashMap::with_hasher(IdentityBuildHasher),
             forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
+            sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),
             role_transition: RwLock::new(()),
             downstream: OnceLock::new(),
             s3_client: OnceLock::new(),
@@ -252,6 +257,35 @@ impl ExtentNodeStore {
             .forward_quarantine
             .pin()
             .remove_if(&stream_id, |_, quarantined| quarantined.0 < epoch.0);
+    }
+
+    /// Monotonically fence `epoch` (and all lower epochs) for `stream_id` at the
+    /// store level, even if `stream_id` has never been initialized locally.
+    pub(crate) fn mark_epoch_sealed(&self, stream_id: StreamId, epoch: Epoch) {
+        let ep = epoch.0 as u64;
+        self.sealed_epochs
+            .pin()
+            .update_or_insert(stream_id, |current| (*current).max(ep), ep);
+        if let Some(stream) = self.streams.pin().get(&stream_id) {
+            stream.mark_epoch_sealed(epoch);
+        }
+    }
+
+    /// Returns `true` if `epoch` (or any higher epoch) has been fenced by an
+    /// explicit SM seal for `stream_id`.
+    pub(crate) fn is_epoch_sealed(&self, stream_id: StreamId, epoch: Epoch) -> bool {
+        if self
+            .sealed_epochs
+            .pin()
+            .get(&stream_id)
+            .is_some_and(|&sealed| (epoch.0 as u64) <= sealed)
+        {
+            return true;
+        }
+        self.streams
+            .pin()
+            .get(&stream_id)
+            .is_some_and(|s| s.is_epoch_sealed(epoch))
     }
 
     /// Get a reference to the S3 client, if configured.

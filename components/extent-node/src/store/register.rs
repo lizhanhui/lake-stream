@@ -80,6 +80,14 @@ impl ExtentNodeStore {
         // Serialize role transitions with ForwardInitExtent. This is a cold path
         // and must atomically publish the role/epoch together with extent state.
         let _transition = self.role_transition.write().unwrap();
+        if self.is_epoch_sealed(stream_id, epoch) {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::EpochStale,
+                "epoch has already been sealed",
+                extent_id,
+            );
+        }
         if self
             .replicas
             .pin()

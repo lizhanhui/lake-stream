@@ -300,3 +300,74 @@ async fn topology_aware_connect_and_replica_spreading() {
     }
     sm.stop().await;
 }
+
+/// Regression test for ISSUE-002 (P1): `ClusterClient::append` and `append_batch`
+/// must not self-deadlock on an uncached stream route (cold lookup calling `refresh_route`).
+#[tokio::test]
+#[serial]
+async fn cluster_client_cold_route_append_does_not_deadlock() {
+    lake_stream::telemetry::init_logging("warn");
+    let mysql_url = StreamManagerConfig::default().mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(StreamManagerConfig {
+        port: 0,
+        ..Default::default()
+    })
+    .await;
+    let sm_addr = sm.addr().to_string();
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "en-cold-route".to_string(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        s3_bucket: String::new(),
+        ..Default::default()
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // Create stream via SM directly so a fresh ClusterClient has NO cached route.
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _, _, _) = sm_client
+        .create_stream(
+            "cold-route-stream",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create_stream");
+
+    let cold_client = ClusterClient::connect(&sm_addr).await.unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        cold_client.append(stream_id, Bytes::from_static(b"cold-single")),
+    )
+    .await
+    .expect("cold-route append must not self-deadlock")
+    .expect("cold-route append should succeed");
+    assert_eq!(res.offset, Offset(0));
+
+    let cold_batch_client = ClusterClient::connect(&sm_addr).await.unwrap();
+    let batch_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        cold_batch_client.append_batch(
+            stream_id,
+            &[
+                Bytes::from_static(b"cold-batch-0"),
+                Bytes::from_static(b"cold-batch-1"),
+            ],
+        ),
+    )
+    .await
+    .expect("cold-route append_batch must not self-deadlock")
+    .expect("cold-route append_batch should succeed");
+    assert_eq!(batch_res.base_offset, Offset(1));
+    assert_eq!(batch_res.record_count, 2);
+
+    en.stop().await;
+    sm.stop().await;
+}

@@ -1257,7 +1257,8 @@ impl ClusterClient {
         let mut last_err = None;
 
         for _ in 0..MAX_ATTEMPTS {
-            let route = match self.routes.lock().await.get(&stream_id).cloned() {
+            let cached_route = self.routes.lock().await.get(&stream_id).cloned();
+            let route = match cached_route {
                 Some(r) => r,
                 None => self.refresh_route(stream_id).await?,
             };
@@ -1343,7 +1344,8 @@ impl ClusterClient {
         let mut last_err = None;
 
         for _ in 0..MAX_ATTEMPTS {
-            let route = match self.routes.lock().await.get(&stream_id).cloned() {
+            let cached_route = self.routes.lock().await.get(&stream_id).cloned();
+            let route = match cached_route {
                 Some(r) => r,
                 None => self.refresh_route(stream_id).await?,
             };

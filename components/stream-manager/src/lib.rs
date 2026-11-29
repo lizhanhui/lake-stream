@@ -49,7 +49,10 @@ impl StreamManager {
             .await
             .expect("failed to connect to MySQL");
         store.migrate().await.expect("failed to run migrations");
-        info!("StreamManager connected to MySQL: {}", config.mysql_url());
+        info!(
+            "StreamManager connected to MySQL: {}:{} (database={})",
+            config.mysql_host, config.mysql_port, config.mysql_database
+        );
 
         // 2. Bind TCP listener and get the actual bound address.
         let listener = TcpListener::bind(&config.listen_addr())

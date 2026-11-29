@@ -91,35 +91,36 @@ impl ExtentNodeStore {
                 }
             };
 
-        // Fence `epoch` immediately BEFORE draining in-flight writers so no new
-        // append or concurrent `seal_and_create` can enter or allocate a new
-        // extent in `epoch` while we drain.
-        {
-            let guard = self.streams.pin();
-            match guard.get(&stream_id) {
-                Some(stream) => stream.mark_epoch_sealed(epoch),
-                None => {
-                    // Stream not found. The SM is sealing a secondary that never received
-                    // any Forward frames — respond with start_offset to indicate zero
-                    // committed records for quorum.
-                    info!(
-                        "seal for absent stream {} epoch {}: responding with start_offset={req_start_offset}",
-                        stream_id, epoch
-                    );
-                    return Frame::new(
-                        VariableHeader::SealExtentNodeResp {
-                            request_id,
-                            stream_id,
-                            epoch,
-                            extent_id: extent_id_from,
-                            start_offset: req_start_offset,
-                            end_offset: req_start_offset,
-                            predecessors: Vec::new(),
-                        },
-                        None,
-                    );
-                }
-            }
+        // Fence `epoch` immediately at the store level (even for absent streams!)
+        // BEFORE draining in-flight writers so no new append, concurrent
+        // `seal_and_create`, or delayed `ForwardInitExtent` can enter `epoch`.
+        let stream_present = {
+            let _transition = self.role_transition.write().unwrap();
+            self.mark_epoch_sealed(stream_id, epoch);
+            self.streams.pin().get(&stream_id).is_some()
+        };
+        if !stream_present {
+            // Stream not found. The SM is sealing a secondary that never received
+            // any Forward frames — respond with start_offset to indicate zero
+            // committed records for quorum. The store-level `sealed_epochs`
+            // tombstone recorded above permanently fences any delayed init/forward
+            // for `epoch` (and lower epochs).
+            info!(
+                "seal for absent stream {} epoch {}: fenced epoch and responding with start_offset={req_start_offset}",
+                stream_id, epoch
+            );
+            return Frame::new(
+                VariableHeader::SealExtentNodeResp {
+                    request_id,
+                    stream_id,
+                    epoch,
+                    extent_id: extent_id_from,
+                    start_offset: req_start_offset,
+                    end_offset: req_start_offset,
+                    predecessors: Vec::new(),
+                },
+                None,
+            );
         }
 
         // Drain any already-active stream-level writers asynchronously without
@@ -504,6 +505,11 @@ impl ExtentNodeStore {
                 }
             };
 
+        // Always record the store-level epoch fence even when the stream is absent
+        // so delayed ForwardInitExtent / Forward frames for this epoch are rejected.
+        let _transition = self.role_transition.write().unwrap();
+        self.mark_epoch_sealed(stream_id, epoch);
+
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
@@ -519,9 +525,8 @@ impl ExtentNodeStore {
             }
         };
 
-        // Explicit SM seal commit must fence the epoch and cancel any deferred
-        // backpressure successor so this sealed epoch can never auto-resume.
-        stream.mark_epoch_sealed(epoch);
+        // Explicit SM seal commit must cancel any deferred backpressure successor
+        // so this sealed epoch can never auto-resume.
         stream.clear_deferred_successor();
         if stream.epoch() == epoch {
             stream.deactivate_ack_queue();

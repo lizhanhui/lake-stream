@@ -107,6 +107,13 @@ impl ExtentNodeStore {
         };
 
         let _transition = self.role_transition.write().unwrap();
+        if self.is_epoch_sealed(stream_id, epoch) {
+            warn!(
+                "ignoring ForwardInitExtent for sealed epoch: stream={}, extent={}, epoch={}",
+                stream_id, extent_id, epoch,
+            );
+            return;
+        }
         if self.forwarding_quarantined(stream_id, epoch) {
             warn!(
                 "ignoring ForwardInitExtent for quarantined epoch: stream={}, extent={}, epoch={}",
@@ -316,7 +323,7 @@ impl ExtentNodeStore {
         };
         let _transition = self.role_transition.read().unwrap();
 
-        if self.forwarding_quarantined(stream_id, epoch) {
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
 
@@ -475,7 +482,7 @@ impl ExtentNodeStore {
 
         let _transition = self.role_transition.read().unwrap();
 
-        if self.forwarding_quarantined(stream_id, epoch) {
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
 
@@ -624,7 +631,7 @@ impl ExtentNodeStore {
 
         let _transition = self.role_transition.read().unwrap();
 
-        if self.forwarding_quarantined(stream_id, epoch) {
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
 
@@ -747,7 +754,7 @@ impl ExtentNodeStore {
                 _ => return,
             };
         let _transition = self.role_transition.read().unwrap();
-        if self.forwarding_quarantined(stream_id, epoch) {
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return;
         }
 

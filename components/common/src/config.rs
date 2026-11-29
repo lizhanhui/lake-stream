@@ -275,7 +275,7 @@ impl ExtentNodeConfig {
 }
 
 /// Configuration for a StreamManager process.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct StreamManagerConfig {
     /// IP to bind the TCP listener on. Defaults to `0.0.0.0` (all interfaces).
@@ -313,6 +313,36 @@ pub struct StreamManagerConfig {
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
     pub otlp_endpoint: String,
+}
+
+impl std::fmt::Debug for StreamManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamManagerConfig")
+            .field("bind_ip", &self.bind_ip)
+            .field("port", &self.port)
+            .field("advertise_ip", &self.advertise_ip)
+            .field("mysql_host", &self.mysql_host)
+            .field("mysql_port", &self.mysql_port)
+            .field("mysql_username", &self.mysql_username)
+            .field("mysql_password", &"<redacted>")
+            .field("mysql_database", &self.mysql_database)
+            .field(
+                "heartbeat_check_interval_ms",
+                &self.heartbeat_check_interval_ms,
+            )
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field(
+                "leadership_lease_duration_secs",
+                &self.leadership_lease_duration_secs,
+            )
+            .field(
+                "flush_staleness_threshold_ms",
+                &self.flush_staleness_threshold_ms,
+            )
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .finish()
+    }
 }
 
 impl Default for StreamManagerConfig {
@@ -465,4 +495,24 @@ pub fn resolve_advertise_ip(bind_ip: &str, advertise_ip: &str) -> String {
         return bind_ip.to_string();
     }
     detect_local_ip().unwrap_or_else(|| bind_ip.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_manager_config_debug_redacts_mysql_password() {
+        let cfg = StreamManagerConfig {
+            mysql_username: "prod_user".to_string(),
+            mysql_password: "super-secret-password-999".to_string(),
+            ..Default::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("super-secret-password-999"),
+            "Debug output must never disclose mysql_password: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+    }
 }

@@ -225,4 +225,56 @@ async fn record_extent_flushed_ordering_variants() {
         snap5_final.s3_key.as_deref(),
         Some("chaos/data/5/0_1000.dat")
     );
+
+    // ── Scenario 6: ISSUE-008 — reconcile_extents populates sealed_at ───────
+    //
+    // Both a newly inserted missing Sealed predecessor AND an existing Active
+    // extent transitioned Active → Sealed via reconcile_extents must have a
+    // non-NULL `sealed_at` so `get_stale_sealed_extents` selects them for DR flush.
+    let (s6, e6_active) = store
+        .create_stream_with_initial_extent(
+            "scenario6-rf2",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:1".to_string(), 0),
+                ("127.0.0.1:2".to_string(), 1),
+            ],
+            Epoch(0),
+        )
+        .await
+        .expect("create RF=2 stream s6");
+    let e6_missing_sealed = ExtentId(e6_active.0 + 1);
+    store
+        .reconcile_extents(
+            s6,
+            Epoch(0),
+            &[
+                (e6_active, 0, 50, ExtentState::Sealed),
+                (e6_missing_sealed, 50, 120, ExtentState::Sealed),
+            ],
+        )
+        .await
+        .expect("reconcile_extents");
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let stale = store
+        .get_stale_sealed_extents(0)
+        .await
+        .expect("get_stale_sealed_extents");
+    let s6_stale_ids: Vec<ExtentId> = stale
+        .into_iter()
+        .filter(|r| r.stream_id == s6)
+        .map(|r| r.extent_id)
+        .collect();
+    assert!(
+        s6_stale_ids.contains(&e6_active),
+        "Active→Sealed reconciled extent must have sealed_at set for DR scan; got {s6_stale_ids:?}"
+    );
+    assert!(
+        s6_stale_ids.contains(&e6_missing_sealed),
+        "Newly inserted Sealed reconciled extent must have sealed_at set for DR scan; got {s6_stale_ids:?}"
+    );
 }
