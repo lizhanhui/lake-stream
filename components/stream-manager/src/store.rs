@@ -786,20 +786,23 @@ impl StreamManagerStore {
         self.handle_epoch_seal(request_id, stream_id, epoch).await
     }
 
-    /// Resolve the committed offset for a client-initiated seal.
+    /// Resolve the committed `(sealed_extent_id, sealed_start_offset, end_offset)`
+    /// for a client-initiated or failover seal.
     ///
     /// **Phase 1** — Seal primary with a short timeout (100ms). If the primary is
-    /// alive (common case), it returns its committed offset immediately.
+    /// alive (common case), it returns its sealed extent and committed offset.
     ///
     /// **Fallback** — If the primary is unreachable (timeout/error), seal ALL
-    /// replicas concurrently and compute the committed offset from secondary quorum.
+    /// replicas concurrently and require a strict intersecting seal quorum of
+    /// `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` secondaries (preventing
+    /// split-brain for RF >= 3 and recovering the highest autonomous extent/offset).
     pub async fn resolve_committed_offset(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
         start_offset: u64,
         epoch: Epoch,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<(ExtentId, u64, u64), StorageError> {
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
         if replicas.is_empty() {
             return Err(InternalSnafu {
@@ -835,12 +838,36 @@ impl StreamManagerStore {
             )
             .await
             {
-                Ok(Ok((_sealed_eid, _start, end_offset, _payload))) => {
+                Ok(Ok((sealed_eid, sealed_start, end_offset, payload))) => {
+                    if let Some(ref payload) = payload
+                        && let Some(extents) = parse_seal_predecessor_payload(payload)
+                        && !extents.is_empty()
+                    {
+                        let _ = self
+                            .store
+                            .reconcile_extents(stream_id, epoch, &extents)
+                            .await;
+                    }
+                    if sealed_eid.0 > extent_id.0 {
+                        let _ = self
+                            .store
+                            .reconcile_extents(
+                                stream_id,
+                                epoch,
+                                &[(
+                                    sealed_eid,
+                                    sealed_start,
+                                    end_offset,
+                                    common::types::ExtentState::Sealed,
+                                )],
+                            )
+                            .await;
+                    }
                     info!(
-                        "Primary {addr} reports committed offset {end_offset} for stream {} (fast path)",
-                        stream_id
+                        "Primary {addr} reports committed extent={} offset={end_offset} for stream {} (fast path)",
+                        sealed_eid, stream_id
                     );
-                    return Ok(end_offset);
+                    return Ok((sealed_eid, sealed_start, end_offset));
                 }
                 Ok(Err(e)) => {
                     warn!("Primary {addr} seal failed for stream {}: {e}", stream_id);
@@ -860,8 +887,7 @@ impl StreamManagerStore {
         }
 
         // Fallback: primary unreachable — seal ALL replicas concurrently.
-        let rf = replicas.len() as u8;
-        let required_secondary_acks = (rf as u32) / 2;
+        let rf = replicas.len();
 
         let mut seal_futures = Vec::new();
         for replica in &replicas {
@@ -878,25 +904,25 @@ impl StreamManagerStore {
         }
         let seal_results = future::join_all(seal_futures).await;
 
-        // Determine committed offset from responses.
-        let mut primary_offset: Option<u64> = None;
-        let mut secondary_offsets: Vec<u64> = Vec::new();
+        // Determine committed (sealed_eid, start_offset, end_offset) from responses.
+        let mut primary_resp: Option<(ExtentId, u64, u64)> = None;
+        let mut secondary_resps: Vec<(ExtentId, u64, u64)> = Vec::new();
 
         for (addr, role, result) in &seal_results {
             match result {
-                Ok((_sealed_eid, _start, end_offset, payload)) => {
+                Ok((sealed_eid, sealed_start, end_offset, payload)) => {
                     if *role == 0 {
                         info!(
-                            "Primary {addr} reports committed offset {end_offset} for stream {:?} (fallback)",
-                            stream_id
+                            "Primary {addr} reports committed extent={} offset={end_offset} for stream {:?} (fallback)",
+                            sealed_eid, stream_id
                         );
-                        primary_offset = Some(*end_offset);
+                        primary_resp = Some((*sealed_eid, *sealed_start, *end_offset));
                     } else {
                         info!(
-                            "Secondary {addr} reports offset {end_offset} for stream {:?}",
-                            stream_id
+                            "Secondary {addr} reports extent={} offset={end_offset} for stream {:?}",
+                            sealed_eid, stream_id
                         );
-                        secondary_offsets.push(*end_offset);
+                        secondary_resps.push((*sealed_eid, *sealed_start, *end_offset));
                     }
                     // Reconcile predecessor extents from the SealExtentNodeResp payload.
                     if let Some(payload) = payload
@@ -919,49 +945,36 @@ impl StreamManagerStore {
             }
         }
 
-        let committed = if let Some(offset) = primary_offset {
-            offset
+        let (sealed_eid, sealed_start, committed) = if let Some(resp) = primary_resp {
+            resp
         } else {
-            // Primary completely unreachable: compute from secondary quorum.
-            if (secondary_offsets.len() as u32) < required_secondary_acks {
-                return Err(InternalSnafu {
-                    message: format!(
-                        "insufficient replicas for seal: need {} secondary ACKs, got {}",
-                        required_secondary_acks,
-                        secondary_offsets.len()
-                    ),
-                }
-                .build());
-            }
-            if secondary_offsets.is_empty() {
-                return Err(InternalSnafu {
-                    message: "no ExtentNodes responded to seal",
-                }
-                .build());
-            }
-            // Take kth largest, where k = required_secondary_acks.
-            secondary_offsets.sort_unstable_by(|a, b| b.cmp(a));
-            let k = required_secondary_acks as usize;
-            if k == 0 {
-                secondary_offsets[0]
-            } else if k <= secondary_offsets.len() {
-                secondary_offsets[k - 1]
-            } else {
-                return Err(InternalSnafu {
-                    message: format!(
-                        "insufficient secondary offsets for quorum: need {k}, have {}",
-                        secondary_offsets.len()
-                    ),
-                }
-                .build());
-            }
+            resolve_secondary_seal_quorum(rf, &secondary_resps)?
         };
+
+        // If the sealed replica autonomously rolled over beyond DB's `extent_id`,
+        // persist the sealed extent row itself so `bump_epoch_and_seal_allocate`
+        // seals the real tail extent instead of orphaning it.
+        if sealed_eid.0 > extent_id.0 {
+            let _ = self
+                .store
+                .reconcile_extents(
+                    stream_id,
+                    epoch,
+                    &[(
+                        sealed_eid,
+                        sealed_start,
+                        committed,
+                        common::types::ExtentState::Sealed,
+                    )],
+                )
+                .await;
+        }
 
         info!(
             "seal_extent: resolved committed offset for extent {} stream {}: committed={committed}",
-            extent_id, stream_id
+            sealed_eid, stream_id
         );
-        Ok(committed)
+        Ok((sealed_eid, sealed_start, committed))
     }
 
     /// Shared logic for both seal paths: pick new nodes, seal-and-allocate in DB,
@@ -1387,7 +1400,7 @@ impl StreamManagerStore {
                     warn!(
                         "Epoch seal: primary unreachable at {primary_addr}, falling back to quorum seal: {e}"
                     );
-                    let end = self
+                    let (sealed_eid, sealed_start, end) = self
                         .resolve_committed_offset(
                             stream_id,
                             active.extent_id,
@@ -1395,18 +1408,7 @@ impl StreamManagerStore {
                             expected_epoch,
                         )
                         .await?;
-                    // Re-read the active extent in case predecessor reconciliation advanced it.
-                    let resolved_active = self
-                        .store
-                        .get_active_extent(stream_id)
-                        .await?
-                        .unwrap_or(active);
-                    (
-                        resolved_active.extent_id,
-                        resolved_active.start_offset,
-                        end,
-                        true,
-                    )
+                    (sealed_eid, sealed_start, end, true)
                 }
             };
 
@@ -1897,5 +1899,79 @@ impl StreamManagerStore {
             "ReportExtents not yet implemented",
             ExtentId(0),
         )
+    }
+}
+
+/// Minimum number of replicas that must be sealed when the Primary is
+/// unreachable to guarantee quorum intersection with EVERY possible write quorum.
+///
+/// Write quorum is `Q_w = rf / 2 + 1` (Primary + `rf / 2` secondaries).
+/// By pigeonhole principle, sealing `Q_s = rf - Q_w + 1` replicas guarantees:
+/// 1. No split-brain: remaining unsealed replicas (`Q_w - 1`) cannot form a
+///    write quorum even if the Primary is partitioned rather than dead.
+/// 2. Zero ACKed data loss: every ACKed record is on at least one sealed replica,
+///    so `max(sealed_offsets)` recovers all committed data.
+///
+/// Examples: RF=1 -> 1, RF=2 -> 1, RF=3 -> 2, RF=4 -> 2, RF=5 -> 3.
+pub(crate) fn fallback_seal_quorum(rf: usize) -> usize {
+    let write_quorum = rf / 2 + 1;
+    rf.saturating_sub(write_quorum) + 1
+}
+
+/// Resolve `(sealed_extent_id, sealed_start_offset, committed_end_offset)` from
+/// secondary seal responses when the Primary is unreachable.
+pub(crate) fn resolve_secondary_seal_quorum(
+    rf: usize,
+    secondary_responses: &[(ExtentId, u64, u64)],
+) -> Result<(ExtentId, u64, u64), StorageError> {
+    let required = fallback_seal_quorum(rf);
+    if secondary_responses.len() < required {
+        return Err(InternalSnafu {
+            message: format!(
+                "insufficient replicas for seal quorum (RF={rf}): need {required} sealed secondaries, got {}",
+                secondary_responses.len()
+            ),
+        }
+        .build());
+    }
+    secondary_responses
+        .iter()
+        .copied()
+        .max_by_key(|&(eid, _, end_offset)| (eid.0, end_offset))
+        .ok_or_else(|| {
+            InternalSnafu {
+                message: "no ExtentNodes responded to seal",
+            }
+            .build()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_seal_quorum_intersects_every_write_quorum() {
+        assert_eq!(fallback_seal_quorum(1), 1);
+        assert_eq!(fallback_seal_quorum(2), 1);
+        assert_eq!(fallback_seal_quorum(3), 2);
+        assert_eq!(fallback_seal_quorum(4), 2);
+        assert_eq!(fallback_seal_quorum(5), 3);
+    }
+
+    #[test]
+    fn rf3_fallback_seal_rejects_single_secondary_to_prevent_split_brain() {
+        // Under RF=3, sealing only 1 secondary leaves {Primary, Secondary2}
+        // able to form a 2-node write quorum — must fail closed.
+        let res = resolve_secondary_seal_quorum(3, &[(ExtentId(1), 0, 100)]);
+        assert!(res.is_err());
+
+        // Sealing both secondaries intersects every RF=3 write quorum and picks
+        // the highest (extent_id, end_offset), preserving all ACKed writes and
+        // autonomous extent rollovers.
+        let picked =
+            resolve_secondary_seal_quorum(3, &[(ExtentId(1), 0, 900), (ExtentId(2), 1000, 1050)])
+                .expect("2 sealed secondaries satisfy RF=3 seal quorum");
+        assert_eq!(picked, (ExtentId(2), 1000, 1050));
     }
 }

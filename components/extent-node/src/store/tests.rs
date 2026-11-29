@@ -2231,18 +2231,9 @@ async fn flush_extent_corrects_sealed_extent() {
     let end = seal_via_rpc(&store, sid, ExtentId(1)).await;
     assert_eq!(end, 5);
 
-    // Drain the FlushRequest enqueued by handle_seal (Primary, RF=1 auto-flush).
-    let seal_req = flush_rx
-        .try_recv()
-        .expect("seal should have enqueued FlushRequest");
-    assert_eq!(seal_req.end_offset, 5);
-
-    // Simulate s3_flusher completing: clear the flush-in-progress marker.
-    {
-        let guard = store.streams.pin();
-        let stream = guard.get(&sid).unwrap();
-        stream.finish_flush(ExtentId(1));
-    }
+    // Phase 1 (SealExtentNodePrepare) defers S3 flush until Phase 2 Commit or
+    // DR FlushExtent delivers SM's authoritative offset.
+    assert!(flush_rx.try_recv().is_err());
 
     // SM says quorum committed offset is 3 (lower than local 5).
     let result = store
@@ -2296,17 +2287,8 @@ async fn flush_extent_skips_flushed() {
     append_n(&store, sid, 2).await;
     seal_via_rpc(&store, sid, ExtentId(1)).await;
 
-    // Drain the FlushRequest enqueued by handle_seal (Primary, RF=1 auto-flush).
-    let _seal_req = flush_rx
-        .try_recv()
-        .expect("seal should have enqueued FlushRequest");
-
-    // Simulate s3_flusher completing: clear the flush-in-progress marker.
-    {
-        let guard = store.streams.pin();
-        let stream = guard.get(&sid).unwrap();
-        stream.finish_flush(ExtentId(1));
-    }
+    // Phase 1 does not enqueue flush prematurely before Phase 2 Commit.
+    assert!(flush_rx.try_recv().is_err());
 
     // Mark as flushed.
     {
@@ -2417,17 +2399,8 @@ async fn flush_extent_dedup() {
     append_n(&store, sid, 3).await;
     seal_via_rpc(&store, sid, ExtentId(1)).await;
 
-    // Drain the FlushRequest enqueued by handle_seal (Primary, RF=1 auto-flush).
-    let _seal_req = flush_rx
-        .try_recv()
-        .expect("seal should have enqueued FlushRequest");
-
-    // Simulate s3_flusher completing: clear the flush-in-progress marker.
-    {
-        let guard = store.streams.pin();
-        let stream = guard.get(&sid).unwrap();
-        stream.finish_flush(ExtentId(1));
-    }
+    // Phase 1 does not enqueue flush prematurely before Phase 2 Commit.
+    assert!(flush_rx.try_recv().is_err());
 
     let flush_frame = Frame::new(
         VariableHeader::FlushExtent {
@@ -3333,4 +3306,151 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
         .expect("ExtentFull under memory budget must still seal and enqueue S3 flush");
     assert_eq!(flush_req.extent_id, ExtentId(1));
     assert_eq!(flush_req.end_offset, 1);
+}
+
+#[tokio::test]
+async fn phase1_seal_defers_s3_flush_until_phase2_commit_with_authoritative_offset() {
+    let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_tx(flush_tx);
+
+    let sid = register_stream(&store, 42, 1).await;
+    append_n(&store, sid, 5).await;
+
+    // Phase 1 (Prepare): seals locally at 5, must NOT flush uncommitted data yet.
+    let end = seal_via_rpc(&store, sid, ExtentId(1)).await;
+    assert_eq!(end, 5);
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "Phase 1 Prepare must defer S3 flush until Phase 2 Commit"
+    );
+
+    // Phase 2 (Commit): SM delivers authoritative committed offset = 3.
+    let commit = Frame::new(
+        VariableHeader::SealExtentNodeCommit {
+            request_id: 99,
+            stream_id: sid,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: 0,
+            end_offset: 3,
+        },
+        None,
+    );
+    let resp = store.handle_frame(commit, None).await.unwrap();
+    assert!(!resp.is_error_response());
+
+    let req = flush_rx
+        .try_recv()
+        .expect("Phase 2 Commit must enqueue Primary S3 flush with authoritative offset");
+    assert_eq!(req.stream_id, sid);
+    assert_eq!(req.extent_id, ExtentId(1));
+    assert_eq!(req.end_offset, 3);
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "duplicate Commit must not enqueue duplicate flush"
+    );
+
+    // Readable count on the extent must also be capped at 3.
+    let readable = store
+        .streams
+        .pin()
+        .get(&sid)
+        .and_then(|s| s.with_extent(ExtentId(1), |e| e.readable_count()))
+        .unwrap();
+    assert_eq!(readable, 3);
+}
+
+#[tokio::test]
+async fn seal_commit_clears_deferred_backpressure_successor() {
+    let (flush_tx, _flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_tx(flush_tx);
+    // Tight budget: fits 1 x 4096 extent, blocks 2nd extent -> SealedOnly + deferred_successor.
+    store.set_max_memory_bytes(5000);
+
+    let stream_id = StreamId(43);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    store.handle_frame(reg, None).await;
+
+    let payload = Bytes::from(vec![b'x'; 2500]);
+    store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 2,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await;
+    // Second append overflows -> SealedOnly -> sets deferred_successor.
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 3,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert!(
+        store
+            .streams
+            .pin()
+            .get(&stream_id)
+            .unwrap()
+            .has_deferred_successor()
+    );
+
+    // Explicit SM Phase 2 SealExtentNodeCommit MUST clear deferred_successor.
+    let commit = Frame::new(
+        VariableHeader::SealExtentNodeCommit {
+            request_id: 4,
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: 0,
+            end_offset: 1,
+        },
+        None,
+    );
+    store.handle_frame(commit, None).await;
+    assert!(
+        !store
+            .streams
+            .pin()
+            .get(&stream_id)
+            .unwrap()
+            .has_deferred_successor()
+    );
 }

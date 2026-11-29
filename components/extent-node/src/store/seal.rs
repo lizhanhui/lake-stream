@@ -174,9 +174,9 @@ impl ExtentNodeStore {
                 // Primary seals finalize CRC32 — send checksum to secondaries inline.
                 self.send_forward_checksum(stream_id, sealed_extent_id);
 
-                // Queue sealed extent for S3 flush (Primary only, S3 storage class only).
-                // The Primary uploads to S3 and broadcasts ForwardFlushed to
-                // secondaries on completion, enabling eviction across all replicas.
+                // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
+                // authoritative committed `end_offset` so local uncommitted records
+                // beyond quorum are never flushed to S3 under a mismatched key.
                 let is_s3 = self
                     .streams
                     .pin()
@@ -184,29 +184,10 @@ impl ExtentNodeStore {
                     .map(|s| s.storage_class() == StorageClass::S3)
                     .unwrap_or(false);
                 if is_s3
-                    && let Some(ref tx) = self.flush_tx
                     && self.primary_replica_at(stream_id, epoch).is_some()
+                    && let Some(s) = self.streams.pin().get(&stream_id)
                 {
-                    // Deduplicate: mark flush-in-progress before enqueuing.
-                    let started = self
-                        .streams
-                        .pin()
-                        .get(&stream_id)
-                        .map(|s| s.start_flush(sealed_extent_id))
-                        .unwrap_or(false);
-                    if started
-                        && tx
-                            .try_send(FlushRequest {
-                                stream_id,
-                                extent_id: sealed_extent_id,
-                                start_offset,
-                                end_offset,
-                            })
-                            .is_err()
-                        && let Some(s) = self.streams.pin().get(&stream_id)
-                    {
-                        s.finish_flush(sealed_extent_id);
-                    }
+                    s.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
                 }
 
                 // Build payload with predecessor extents (extent_id >= extent_id_from AND < sealed).
@@ -480,7 +461,7 @@ impl ExtentNodeStore {
     /// Handle SealExtentNode phase 2: commit local seal point to SM's
     /// authoritative committed offset. Returns SealExtentNodeCommitResp.
     pub(crate) fn handle_seal_commit(&self, frame: Frame) -> Frame {
-        let (request_id, stream_id, extent_id, epoch, _start_offset, end_offset) =
+        let (request_id, stream_id, extent_id, epoch, start_offset, end_offset) =
             match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit {
                     request_id,
@@ -522,6 +503,12 @@ impl ExtentNodeStore {
             }
         };
 
+        // Explicit SM seal commit must cancel any deferred backpressure successor
+        // so this sealed epoch can never auto-resume.
+        stream.clear_deferred_successor();
+
+        let mut should_flush = false;
+        let mut flush_start_offset = start_offset;
         stream.with_extent(extent_id, |ext| {
             if ext.epoch != epoch {
                 warn!(
@@ -540,7 +527,30 @@ impl ExtentNodeStore {
             } else {
                 ext.correct_seal_offset(end_offset);
             }
+            flush_start_offset = ext.start_offset.0;
+            if stream.storage_class() == StorageClass::S3
+                && !ext.is_flushed()
+                && ext.take_seal_flush_pending()
+            {
+                should_flush = true;
+            }
         });
+
+        // Enqueue Primary S3 flush now with SM's authoritative committed `end_offset`.
+        if should_flush
+            && let Some(ref tx) = self.flush_tx
+            && stream.start_flush(extent_id)
+            && tx
+                .try_send(FlushRequest {
+                    stream_id,
+                    extent_id,
+                    start_offset: flush_start_offset,
+                    end_offset,
+                })
+                .is_err()
+        {
+            stream.finish_flush(extent_id);
+        }
 
         Frame::new(
             VariableHeader::SealExtentNodeCommitResp {

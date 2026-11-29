@@ -39,6 +39,11 @@ const FLAG_CHECKSUM_RECEIVED: u8 = 0x02;
 /// Set by Primary locally after upload, and by Secondaries on ForwardFlushed.
 pub const FLAG_FLUSHED: u8 = 0x04;
 
+/// Extent was sealed on the Primary during SM Phase 1 (`SealExtentNodePrepare`)
+/// and is awaiting Phase 2 (`SealExtentNodeCommit`) to enqueue its S3 flush
+/// with SM's authoritative committed `end_offset`.
+const FLAG_SEAL_FLUSH_PENDING: u8 = 0x08;
+
 /// Owns the raw heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
 /// even after the `Extent` is dropped.
@@ -429,6 +434,22 @@ impl Extent {
     /// Whether this extent has been flushed to S3.
     pub fn is_flushed(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_FLUSHED != 0
+    }
+
+    /// Mark that this Primary extent was sealed in SM Phase 1 (`Prepare`) and
+    /// should enqueue its S3 flush when Phase 2 (`Commit`) delivers SM's
+    /// authoritative committed `end_offset`.
+    pub fn mark_seal_flush_pending(&self) {
+        self.flags
+            .fetch_or(FLAG_SEAL_FLUSH_PENDING, Ordering::Release);
+    }
+
+    /// Atomically take the `FLAG_SEAL_FLUSH_PENDING` marker (returns `true` once).
+    pub fn take_seal_flush_pending(&self) -> bool {
+        self.flags
+            .fetch_and(!FLAG_SEAL_FLUSH_PENDING, Ordering::AcqRel)
+            & FLAG_SEAL_FLUSH_PENDING
+            != 0
     }
 
     /// Timestamp when this extent was marked flushed to S3, if flushed.

@@ -183,14 +183,18 @@ impl ExtentNode {
         let tick_store = Arc::clone(&store);
         let mut tick_shutdown = shutdown_tx.subscribe();
         let tick_interval_ms = config.heartbeat_interval_ms; // Same cadence as heartbeats
+        let ack_sweep_ms = (config.replication_timeout_ms / 2).clamp(25, 100);
         task_handles.push(tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(tick_interval_ms as u64));
+            let mut ack_sweeper = interval(Duration::from_millis(ack_sweep_ms));
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => {
-                        // Replication timeout must progress even when a lost init/gap
-                        // produces neither Watermarks nor a socket disconnect.
+                    _ = ack_sweeper.tick() => {
+                        // Sweep replication timeouts promptly (~25-100ms) instead of
+                        // waiting up to `heartbeat_interval_ms` (5s).
                         tick_store.expire_pending_acks();
+                    }
+                    _ = ticker.tick() => {
                         // Re-enqueue any sealed S3 extents whose initial flush try_send
                         // was dropped due to transient channel backpressure (Finding 13).
                         tick_store.reconcile_unflushed_extents();

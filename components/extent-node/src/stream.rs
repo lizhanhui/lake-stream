@@ -1471,6 +1471,12 @@ impl Stream {
         self.inner.read().deferred_successor.is_some()
     }
 
+    /// Clear any pending deferred successor (called on explicit SM seal commit
+    /// so an SM-sealed stream cannot auto-resume within the sealed epoch).
+    pub fn clear_deferred_successor(&self) {
+        self.inner.write().deferred_successor = None;
+    }
+
     /// Attempt to allocate a deferred successor extent once S3 flush or memory
     /// backpressure clears. Returns `Some(SealNotification)` if created so the
     /// caller can report `ExtentUpdate::Sealed` to StreamManager.

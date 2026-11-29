@@ -485,22 +485,8 @@ impl ExtentNodeStore {
                 (Some(ack), false)
             }
         } else {
-            // RF≥2: push Forward frames inline into per-stream channels.
-            if stream.has_secondaries() {
-                let forward_frame = Frame::new(
-                    VariableHeader::Forward {
-                        stream_id,
-                        extent_id,
-                        epoch,
-                        offset,
-                        byte_pos: append_result.byte_pos,
-                    },
-                    Some(payload_for_forward),
-                );
-                self.send_forward_with_init(stream, forward_frame);
-            }
-
-            // Queue deferred ACK — lock-free, no contention with watermark readers.
+            // Enqueue PendingAck BEFORE pushing Forward so Secondary's Watermark
+            // can never race ahead of `aq.enqueue()` and leave PendingAck stranded.
             if let Some(ref resp_tx) = response_tx {
                 let aq = stream.init_ack_queue(
                     epoch,
@@ -517,6 +503,21 @@ impl ExtentNodeStore {
                     epoch,
                     created_at: Instant::now(),
                 });
+            }
+
+            // RF≥2: push Forward frames inline into per-stream channels.
+            if stream.has_secondaries() {
+                let forward_frame = Frame::new(
+                    VariableHeader::Forward {
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        offset,
+                        byte_pos: append_result.byte_pos,
+                    },
+                    Some(payload_for_forward),
+                );
+                self.send_forward_with_init(stream, forward_frame);
             }
 
             (None, false)
@@ -553,6 +554,7 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
 
+        let _transition = self.role_transition.read().unwrap();
         let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
             let err = Frame::append_ack_error(
                 request_id,
@@ -644,19 +646,8 @@ impl ExtentNodeStore {
                 (Some(ack), false)
             }
         } else {
-            let forward_batch = Frame::new(
-                VariableHeader::ForwardBatch {
-                    stream_id,
-                    extent_id,
-                    epoch,
-                    start_offset: base_offset,
-                    start_byte_pos: append_result.byte_pos,
-                    record_count,
-                },
-                Some(raw_payload),
-            );
-            stream.send_forward_batch_with_init(extent_id, epoch, std::iter::once(forward_batch));
-
+            // Enqueue PendingAck BEFORE pushing ForwardBatch so Secondary's Watermark
+            // can never race ahead of `aq.enqueue()` and leave PendingAck stranded.
             if let Some(ref resp_tx) = response_tx {
                 let aq = stream.init_ack_queue(
                     epoch,
@@ -674,6 +665,20 @@ impl ExtentNodeStore {
                     created_at: Instant::now(),
                 });
             }
+
+            let forward_batch = Frame::new(
+                VariableHeader::ForwardBatch {
+                    stream_id,
+                    extent_id,
+                    epoch,
+                    start_offset: base_offset,
+                    start_byte_pos: append_result.byte_pos,
+                    record_count,
+                },
+                Some(raw_payload),
+            );
+            stream.send_forward_batch_with_init(extent_id, epoch, std::iter::once(forward_batch));
+
             (None, false)
         }
     }
@@ -895,6 +900,12 @@ impl ExtentNodeStore {
                     epoch,
                     created_at: Instant::now(),
                 });
+                // Individual Forward frames were already dispatched inside the
+                // split loop above, so drain immediately in case the Secondary's
+                // Watermark already arrived.
+                let mut inner = aq.lock_inner();
+                inner.receive_pending();
+                inner.drain_quorum();
             }
             None
         }
@@ -1197,6 +1208,7 @@ impl ExtentNodeStore {
     /// `ExtentFull`. Returns `true` if a successor extent was created and
     /// reported to StreamManager.
     pub(crate) fn try_resume_deferred_successor(&self, stream_id: StreamId) -> bool {
+        let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return false;
@@ -1204,12 +1216,16 @@ impl ExtentNodeStore {
         self.try_resume_deferred_successor_on_stream(stream_id, stream)
     }
 
+    /// Resume a deferred backpressure successor on `stream`.
+    ///
+    /// **Caller must already hold `self.role_transition.read()`** — avoids
+    /// re-entrant `std::sync::RwLock::read()` deadlocks when a concurrent
+    /// `RegisterExtent` / `ForwardInitExtent` is waiting on `write()`.
     pub(crate) fn try_resume_deferred_successor_on_stream(
         &self,
         stream_id: StreamId,
         stream: &Stream,
     ) -> bool {
-        let _transition = self.role_transition.read().unwrap();
         if !stream.has_deferred_successor() {
             return false;
         }
@@ -1225,7 +1241,18 @@ impl ExtentNodeStore {
                 "resumed stream {} after backpressure: sealed={}, new={}, capacity={}, epoch={}",
                 stream_id, n.sealed_extent_id, n.new_extent_id, n.new_extent_capacity, n.epoch,
             );
-            self.send_extent_update(stream_id, &n);
+            // Send ExtentUpdate directly without re-acquiring `role_transition.read()`
+            // (already held by caller).
+            if let Some(ref tx) = self.update_tx {
+                let _ = tx.try_send(ExtentUpdate::Sealed {
+                    stream_id,
+                    sealed_extent_id: n.sealed_extent_id,
+                    end_offset: n.end_offset,
+                    new_extent_id: n.new_extent_id,
+                    new_extent_capacity: n.new_extent_capacity,
+                    epoch: n.epoch,
+                });
+            }
             true
         } else {
             false
@@ -1651,25 +1678,8 @@ impl ExtentNodeStore {
                                 }
                             }
                         } else {
-                            // Forward the entire batch as a single zero-copy ForwardBatch frame
-                            // sliced directly from the Primary's arena buffer.
-                            let batch_extent_id = entries[0].extent_id;
-                            let forward_batch = Frame::new(
-                                VariableHeader::ForwardBatch {
-                                    stream_id,
-                                    extent_id: batch_extent_id,
-                                    epoch,
-                                    start_offset: entries[0].offset,
-                                    start_byte_pos: entries[0].byte_pos,
-                                    record_count: entries.len() as u32,
-                                },
-                                batch_arena_slice,
-                            );
-                            stream.send_forward_batch_with_init(
-                                batch_extent_id,
-                                epoch,
-                                std::iter::once(forward_batch),
-                            );
+                            // Enqueue PendingAcks BEFORE pushing ForwardBatch so Secondary's
+                            // Watermark can never beat `aq.enqueue()` into the queue.
                             if let Some(resp_tx) = response_tx {
                                 let aq = stream.init_ack_queue(
                                     epoch,
@@ -1690,6 +1700,25 @@ impl ExtentNodeStore {
                                     });
                                 }
                             }
+                            // Forward the entire batch as a single zero-copy ForwardBatch frame
+                            // sliced directly from the Primary's arena buffer.
+                            let batch_extent_id = entries[0].extent_id;
+                            let forward_batch = Frame::new(
+                                VariableHeader::ForwardBatch {
+                                    stream_id,
+                                    extent_id: batch_extent_id,
+                                    epoch,
+                                    start_offset: entries[0].offset,
+                                    start_byte_pos: entries[0].byte_pos,
+                                    record_count: entries.len() as u32,
+                                },
+                                batch_arena_slice,
+                            );
+                            stream.send_forward_batch_with_init(
+                                batch_extent_id,
+                                epoch,
+                                std::iter::once(forward_batch),
+                            );
                         }
                     }
                     Some(_) => {
