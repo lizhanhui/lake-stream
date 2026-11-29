@@ -652,6 +652,7 @@ fn create_stream_round_trip() {
                 min_capacity: 8_388_608,
                 max_capacity: 268_435_456,
                 scale_factor: 8,
+                enable_extent_pool: true,
             },
         },
         None,
@@ -676,6 +677,7 @@ fn create_stream_round_trip() {
             assert_eq!(policy.max_capacity, 268_435_456);
             assert_eq!(policy.cache, 4);
             assert_eq!(policy.scale_factor, 8);
+            assert!(policy.enable_extent_pool);
         }
         _ => panic!("expected CreateStream"),
     }
@@ -930,6 +932,7 @@ fn register_extent_round_trip() {
                     min_capacity: 8 * 1024 * 1024,
                     max_capacity: 256 * 1024 * 1024,
                     scale_factor: 2,
+                    enable_extent_pool: true,
                 },
             },
             replica_addrs: vec!["127.0.0.1:9802".to_string()],

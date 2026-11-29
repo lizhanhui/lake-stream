@@ -49,6 +49,7 @@ async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_i
                             min_capacity: 8 * 1024 * 1024,
                             max_capacity: 256 * 1024 * 1024,
                             scale_factor: 2,
+                            enable_extent_pool: true,
                         },
                     },
                     replica_addrs: Vec::new(),

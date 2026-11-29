@@ -625,6 +625,7 @@ impl StreamManagerStore {
             } else {
                 policy.scale_factor
             },
+            enable_extent_pool: policy.enable_extent_pool,
         };
 
         let result = async {
@@ -1279,9 +1280,9 @@ impl StreamManagerStore {
             self.store.get_stream_capacity_bounds(stream_id).await?;
         let extent_growth_factor = self.store.get_stream_growth_factor(stream_id).await?;
         let stream_row = self.store.get_stream(stream_id).await?;
-        let storage_class = stream_row
-            .map(|r| r.storage_class)
-            .unwrap_or(StorageClass::S3);
+        let (storage_class, enable_extent_pool) = stream_row
+            .map(|r| (r.storage_class, r.enable_extent_pool))
+            .unwrap_or((StorageClass::S3, false));
         let quorum = replication_factor / 2 + 1;
         let nodes = self
             .allocator
@@ -1336,6 +1337,7 @@ impl StreamManagerStore {
                         min_capacity: min_extent_capacity,
                         max_capacity: max_extent_capacity,
                         scale_factor: extent_growth_factor,
+                        enable_extent_pool,
                     },
                 };
 

@@ -59,6 +59,7 @@ impl ExtentNodeStore {
             max_extent_capacity,
             extent_growth_factor,
             storage_class,
+            enable_extent_pool,
         ) = match &frame.variable_header {
             VariableHeader::ForwardInitExtent {
                 stream_id,
@@ -71,6 +72,7 @@ impl ExtentNodeStore {
                 max_extent_capacity,
                 extent_growth_factor,
                 storage_class,
+                enable_extent_pool,
             } => (
                 *stream_id,
                 *extent_id,
@@ -82,6 +84,7 @@ impl ExtentNodeStore {
                 *max_extent_capacity,
                 *extent_growth_factor,
                 *storage_class,
+                *enable_extent_pool,
             ),
             _ => return,
         };
@@ -196,6 +199,7 @@ impl ExtentNodeStore {
                 min_capacity: min_extent_capacity,
                 max_capacity: max_extent_capacity,
                 scale_factor: extent_growth_factor,
+                enable_extent_pool,
             },
         );
         // Finding 10: Seal the predecessor extent on autonomous same-epoch

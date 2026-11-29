@@ -235,6 +235,7 @@ async fn main() {
         min_capacity: min_extent_mb * 1024 * 1024,
         max_capacity: max_extent_mb * 1024 * 1024,
         scale_factor: 2,
+        enable_extent_pool: true,
     };
 
     let sm = StreamClient::connect(&sm_addr)

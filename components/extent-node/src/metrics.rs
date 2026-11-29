@@ -1065,6 +1065,7 @@ mod tests {
                         min_capacity: 4096,
                         max_capacity: 8192,
                         scale_factor: 2,
+                        enable_extent_pool: false,
                     },
                 },
                 replica_addrs: Vec::new(),

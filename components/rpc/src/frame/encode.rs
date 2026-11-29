@@ -151,7 +151,13 @@ fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
 
 #[inline]
 fn to_fb_policy(p: ExtentPolicy) -> fb::ExtentPolicy {
-    fb::ExtentPolicy::new(p.cache, p.min_capacity, p.max_capacity, p.scale_factor)
+    fb::ExtentPolicy::new(
+        p.cache,
+        p.min_capacity,
+        p.max_capacity,
+        p.scale_factor,
+        p.enable_extent_pool,
+    )
 }
 
 fn checked_str<'a>(field: &str, bytes: &'a [u8]) -> Result<&'a str, StorageError> {
@@ -1082,6 +1088,7 @@ impl Frame {
                 max_extent_capacity,
                 extent_growth_factor,
                 storage_class,
+                enable_extent_pool,
             } => (
                 fb::Message::ForwardInitExtent,
                 fb::ForwardInitExtent::create(
@@ -1097,6 +1104,7 @@ impl Frame {
                         max_extent_capacity: *max_extent_capacity,
                         extent_growth_factor: *extent_growth_factor,
                         storage_class: to_fb_storage_class(*storage_class),
+                        enable_extent_pool: *enable_extent_pool,
                     },
                 )
                 .as_union_value(),

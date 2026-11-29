@@ -133,9 +133,11 @@ struct StreamInner {
     downstream_txs: Vec<DownstreamSender>,
 
     /// Pool of recycled extents ready for reuse. Avoids ~5ms allocation
-    /// on extent-full transitions. Pre-populated at register_extent time;
-    /// replenished by evict_oldest_extents.
+    /// on extent-full transitions. Only populated when `enable_extent_pool` is true.
     extent_pool: VecDeque<Extent>,
+
+    /// Whether extent-pool recycling and background standby pre-allocation are enabled.
+    enable_extent_pool: bool,
 
     /// Storage class for sealed extents: S3 or Memory.
     storage_class: StorageClass,
@@ -216,10 +218,26 @@ impl StreamInner {
         }
     }
 
+    /// Whether this stream should currently use `extent_pool` recycling and
+    /// background standby pre-allocation.
+    ///
+    /// - Always `true` when explicitly requested via `ExtentPolicy::enable_extent_pool`.
+    /// - Otherwise heuristic: off while starting small or ramping up
+    ///   (`next_extent_capacity < max_extent_capacity`, avoiding standby memory
+    ///   overhead on warm/low-rate streams), and automatically engaged once the
+    ///   stream scales up to `max_extent_capacity` (and automatically disengaged
+    ///   if `IdleShrink` shrinks it back below `max_extent_capacity`).
+    fn extent_pool_active(&self) -> bool {
+        self.enable_extent_pool
+            || (self.max_extent_capacity > self.min_extent_capacity
+                && self.next_extent_capacity >= self.max_extent_capacity)
+    }
+
     /// Whether the stream should asynchronously pre-warm one standby arena of
     /// `target_capacity` in `extent_pool`.
     fn needs_standby_prealloc(&self, target_capacity: u32) -> bool {
-        self.max_extents > 0
+        self.extent_pool_active()
+            && self.max_extents > 0
             && target_capacity > 0
             && !self
                 .extent_pool
@@ -353,7 +371,8 @@ impl StreamInner {
             // Mismatched extents (from growth transitions) are dropped off the
             // hot path to avoid blocking resize or TLB shootdowns while holding
             // the write lock.
-            if evicted.can_recycle()
+            if self.extent_pool_active()
+                && evicted.can_recycle()
                 && self.extent_pool.len() < 2
                 && evicted.capacity() == self.next_extent_capacity
             {
@@ -476,6 +495,7 @@ impl Stream {
                 max_extents: DEFAULT_CACHE_EXTENTS as usize,
                 downstream_txs: Vec::new(),
                 extent_pool: VecDeque::new(),
+                enable_extent_pool: false,
                 storage_class: StorageClass::S3,
                 deferred_successor: None,
             })),
@@ -546,7 +566,8 @@ impl Stream {
             let spare = Extent::with_capacity(ExtentId(0), Offset(0), target_capacity, Epoch(0));
             if let Some(inner_arc) = weak_inner.upgrade() {
                 let mut inner = inner_arc.write();
-                if inner.max_extents > 0
+                if inner.extent_pool_active()
+                    && inner.max_extents > 0
                     && inner.extent_pool.len() < 2
                     && !inner
                         .extent_pool
@@ -757,6 +778,7 @@ impl Stream {
                 max_extent_capacity: inner.max_extent_capacity,
                 extent_growth_factor: inner.growth_factor,
                 storage_class: inner.storage_class,
+                enable_extent_pool: inner.enable_extent_pool,
             },
             None,
         ))
@@ -1283,6 +1305,27 @@ impl Stream {
         self.inner.write().storage_class = class;
     }
 
+    /// Enable or disable extent-pool recycling and background standby arena
+    /// pre-allocation. Disabling immediately drains any existing pooled arenas
+    /// off the lock.
+    pub fn set_enable_extent_pool(&self, enabled: bool) {
+        let to_drop = {
+            let mut inner = self.inner.write();
+            inner.enable_extent_pool = enabled;
+            if !enabled {
+                inner.extent_pool.drain(..).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        drop_extents_off_hot_path(to_drop);
+    }
+
+    /// Whether extent-pool recycling and standby pre-allocation are enabled.
+    pub fn extent_pool_enabled(&self) -> bool {
+        self.inner.read().enable_extent_pool
+    }
+
     /// Set the adaptive capacity bounds for this stream.
     /// Called by `try_create_stream` to apply SM-configured capacity policy.
     pub fn set_capacity_bounds(&self, min: u32, max: u32, growth_factor: u8) {
@@ -1470,9 +1513,13 @@ impl Stream {
                         inner.next_extent_capacity = inner.min_extent_capacity;
                         to_drop.extend(inner.extent_pool.drain(..));
                     } else {
-                        // Partially filled — gradual halve (pool kept, resized on use).
+                        // Partially filled — gradual halve; release standby pool if heuristic
+                        // drops back below max_extent_capacity.
                         inner.next_extent_capacity =
                             (inner.next_extent_capacity / 2).max(inner.min_extent_capacity);
+                        if !inner.extent_pool_active() {
+                            to_drop.extend(inner.extent_pool.drain(..));
+                        }
                     }
                 }
                 SealReason::TimeBasedFlush => {
@@ -2597,6 +2644,7 @@ mod tests {
         let stream = Stream::new(StreamId(77));
         stream.set_max_extents(2);
         stream.set_storage_class(StorageClass::S3);
+        stream.set_enable_extent_pool(true);
 
         // Register extents 0 and 1 (fills max_extents = 2).
         assert_eq!(
@@ -2636,6 +2684,7 @@ mod tests {
         let stream = Stream::new(StreamId(88));
         stream.set_max_extents(2);
         stream.set_storage_class(StorageClass::S3);
+        stream.set_enable_extent_pool(true);
         stream.register_extent_simple(ExtentId(0), Offset(0), 4096, Epoch(0));
         let ext0_ptr = stream
             .with_extent(ExtentId(0), |e| e.committed_data().as_ptr() as usize)
@@ -2678,6 +2727,7 @@ mod tests {
     async fn async_standby_prealloc_warms_extent_pool_off_lock() {
         let stream = Stream::new(StreamId(99));
         stream.set_max_extents(4);
+        stream.set_enable_extent_pool(true);
         stream.register_extent_if_absent(ExtentId(0), Offset(0), Epoch(0), 4096);
 
         // Wait briefly for the background spawn_blocking pre-allocation to populate extent_pool.
@@ -2697,6 +2747,78 @@ mod tests {
         assert_eq!(
             ext1_ptr, standby_ptr,
             "next extent must consume the background-preallocated standby arena"
+        );
+    }
+
+    #[tokio::test]
+    async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shrink() {
+        // Without explicit `enable_extent_pool`, a stream follows the 3-stage heuristic:
+        //   1. Small initial extent (min=1024): NO standby pool allocated.
+        //   2. Ramping up (1024 -> 2048 < max=4096): still NO standby pool allocated.
+        //   3. Hot steady-state (2048 -> 4096 == max): standby 4096 arena pre-allocated.
+        //   4. Idle shrink (4096 -> 2048 < max): standby pool drained immediately.
+        let stream = Stream::new(StreamId(101));
+        stream.set_max_extents(4);
+        stream.set_storage_class(StorageClass::Memory);
+        stream.set_capacity_bounds(1024, 4096, 2);
+        assert!(!stream.extent_pool_enabled());
+
+        // Stage 1: Initial 1024B extent — no standby pool.
+        stream.register_extent(ExtentId(0), Offset(0), Epoch(0), 1024);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            stream.inner.read().extent_pool.is_empty(),
+            "stage 1 (min capacity) must not pre-allocate a standby arena"
+        );
+
+        // Stage 2: Roll over 1024 -> 2048 (< max=4096) — still no standby pool.
+        stream
+            .append(ExtentId(0), Bytes::from_static(b"a"))
+            .unwrap();
+        let n1 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n1.new_extent_capacity, 2048);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            stream.inner.read().extent_pool.is_empty(),
+            "stage 2 (ramping < max_capacity) must not pre-allocate a standby arena"
+        );
+
+        // Stage 3: Roll over 2048 -> 4096 (== max) — heuristic engages standby pre-allocation!
+        stream
+            .append(n1.new_extent_id, Bytes::from_static(b"b"))
+            .unwrap();
+        let n2 = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n2.new_extent_capacity, 4096);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stream.inner.read().extent_pool.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            stream.inner.read().extent_pool.len(),
+            1,
+            "stage 3 (at max_capacity) must pre-warm a standby arena heuristically"
+        );
+        assert_eq!(stream.inner.read().extent_pool[0].capacity(), 4096);
+
+        // Stage 4: Partial IdleShrink (4096 -> 2048 < max) — drains standby pool!
+        stream
+            .append(n2.new_extent_id, Bytes::from_static(b"c"))
+            .unwrap();
+        let n3 = stream
+            .seal_and_create_next(SealReason::IdleShrink)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n3.new_extent_capacity, 2048);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            stream.inner.read().extent_pool.is_empty(),
+            "stage 4 (idle shrink below max_capacity) must drain standby pool"
         );
     }
 

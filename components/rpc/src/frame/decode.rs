@@ -108,6 +108,7 @@ fn from_fb_policy(p: Option<&fb::ExtentPolicy>) -> ExtentPolicy {
             min_capacity: p.min_capacity(),
             max_capacity: p.max_capacity(),
             scale_factor: p.scale_factor(),
+            enable_extent_pool: p.enable_extent_pool(),
         },
         None => ExtentPolicy::default(),
     }
@@ -692,6 +693,7 @@ impl Frame {
                     max_extent_capacity: m.max_extent_capacity(),
                     extent_growth_factor: m.extent_growth_factor(),
                     storage_class: from_fb_storage_class(m.storage_class())?,
+                    enable_extent_pool: m.enable_extent_pool(),
                 }
             }
             fb::Message::ForwardChecksum => {

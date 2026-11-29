@@ -72,6 +72,7 @@ async fn register_extent(
                         min_capacity: 8 * 1024 * 1024,
                         max_capacity: 256 * 1024 * 1024,
                         scale_factor: 2,
+                        enable_extent_pool: false,
                     },
                 },
                 replica_addrs: replica_addrs.iter().map(|s| (*s).to_string()).collect(),

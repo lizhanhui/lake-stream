@@ -183,6 +183,7 @@ impl ExtentNodeStore {
                 stream.set_max_extents(policy.cache as usize);
             }
             stream.set_storage_class(storage_class);
+            stream.set_enable_extent_pool(policy.enable_extent_pool);
             stream.set_capacity_bounds(
                 policy.min_capacity,
                 policy.max_capacity,
@@ -195,6 +196,7 @@ impl ExtentNodeStore {
                 stream.set_max_extents(policy.cache as usize);
             }
             stream.set_storage_class(storage_class);
+            stream.set_enable_extent_pool(policy.enable_extent_pool);
             stream.set_capacity_bounds(
                 policy.min_capacity,
                 policy.max_capacity,

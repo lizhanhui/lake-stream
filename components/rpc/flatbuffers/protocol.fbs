@@ -68,6 +68,7 @@ struct ExtentPolicy {
     min_capacity: uint32;
     max_capacity: uint32;
     scale_factor: ubyte;
+    enable_extent_pool: bool;
 }
 
 // ── Data path ────────────────────────────────────────────────────────────────
@@ -181,6 +182,7 @@ table ForwardInitExtent {
     max_extent_capacity: uint32;
     extent_growth_factor: ubyte;
     storage_class: StorageClass = S3;
+    enable_extent_pool: bool = false;
 }
 
 table ForwardChecksum {

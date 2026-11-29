@@ -25,6 +25,7 @@ pub struct StreamRow {
     pub max_extent_capacity: u32,
     pub cache_extents: u16,
     pub extent_growth_factor: u8,
+    pub enable_extent_pool: bool,
     pub storage_class: StorageClass,
 }
 
@@ -194,7 +195,7 @@ impl MetadataStore {
         })?;
 
         let result = sqlx::query(
-            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, storage_class, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
         .bind(replication_factor)
@@ -202,6 +203,7 @@ impl MetadataStore {
         .bind(policy.max_capacity as i32)
         .bind(policy.cache)
         .bind(policy.scale_factor)
+        .bind(u8::from(policy.enable_extent_pool))
         .bind(storage_class.as_u8())
         .bind(epoch.0 as i32)
         .execute(&mut *tx)
@@ -305,7 +307,7 @@ impl MetadataStore {
     /// Get a stream by ID.
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, storage_class FROM stream WHERE stream_id = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class FROM stream WHERE stream_id = ?",
         )
         .bind(id.0 as i64)
         .fetch_optional(&self.pool)
@@ -320,6 +322,7 @@ impl MetadataStore {
             max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
             cache_extents: r.get::<u16, _>("cache_extents"),
             extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
+            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
             storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
                 .unwrap_or(StorageClass::S3),
         }))
@@ -328,12 +331,14 @@ impl MetadataStore {
     /// Get a stream by name.
     pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, storage_class FROM stream WHERE stream_name = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class FROM stream WHERE stream_name = ?",
         )
         .bind(name)
         .fetch_optional(&self.pool)
         .await
-        .context(DatabaseSnafu { message: "get_stream_by_name" })?;
+        .context(DatabaseSnafu {
+            message: "get_stream_by_name",
+        })?;
 
         Ok(row.map(|r| StreamRow {
             stream_id: StreamId(r.get::<u32, _>("stream_id")),
@@ -343,6 +348,7 @@ impl MetadataStore {
             max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
             cache_extents: r.get::<u16, _>("cache_extents"),
             extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
+            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
             storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
                 .unwrap_or(StorageClass::S3),
         }))

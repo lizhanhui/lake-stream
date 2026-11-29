@@ -29,6 +29,7 @@ fn test_config(stream_id: u32, replication_factor: u8) -> StreamConfig {
             min_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
             max_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             scale_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
+            enable_extent_pool: false,
         },
     }
 }
@@ -333,6 +334,7 @@ async fn forward_init_extent_creates_secondary_extent() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -477,6 +479,7 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -580,6 +583,7 @@ async fn lazy_secondary_rejects_client_append_without_mutation() {
                         max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
                         extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
                         storage_class: StorageClass::S3,
+                        enable_extent_pool: false,
                     },
                     None,
                 ),
@@ -653,6 +657,7 @@ async fn forward_init_newer_epoch_demotes_former_primary() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -751,6 +756,7 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
                 extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
                 storage_class: StorageClass::S3,
+                enable_extent_pool: false,
             },
             None,
         ));
@@ -829,6 +835,7 @@ async fn batch_append_secondary_returns_not_primary_without_mutation() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -911,6 +918,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -942,6 +950,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -969,6 +978,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -998,6 +1008,7 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -1029,6 +1040,7 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -1250,6 +1262,7 @@ async fn secondary_returns_watermark() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -1295,6 +1308,7 @@ async fn secondary_withholds_watermark_after_forward_gap() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -1852,6 +1866,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));
@@ -2639,6 +2654,7 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     );
@@ -2700,6 +2716,7 @@ async fn seal_predecessor_payload_includes_state_byte() {
                     min_capacity: 1024 * 1024,
                     max_capacity: 1024 * 1024,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -2748,6 +2765,7 @@ async fn memory_stream_does_not_flush_on_sm_seal() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 0, // also exercises Finding 27 normalization
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -2799,6 +2817,7 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
                     min_capacity: 64,
                     max_capacity: 128,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -2847,6 +2866,7 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -2911,6 +2931,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     );
@@ -2941,6 +2962,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     );
@@ -2980,6 +3002,7 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3006,6 +3029,7 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3044,6 +3068,7 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3105,6 +3130,7 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                     min_capacity: 64,
                     max_capacity: 64,
                     scale_factor: 1,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3220,6 +3246,7 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                     min_capacity: 64,
                     max_capacity: 64,
                     scale_factor: 1,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3374,6 +3401,7 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3493,6 +3521,7 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                     min_capacity: 4096,
                     max_capacity: 4096,
                     scale_factor: 2,
+                    enable_extent_pool: false,
                 },
             },
             replica_addrs: Vec::new(),
@@ -3539,6 +3568,7 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
             max_extent_capacity: 4096,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     );
@@ -3709,6 +3739,7 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            enable_extent_pool: false,
         },
         None,
     ));

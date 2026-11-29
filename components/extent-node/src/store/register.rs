@@ -74,6 +74,7 @@ impl ExtentNodeStore {
             min_capacity,
             max_capacity,
             scale_factor,
+            enable_extent_pool: config.policy.enable_extent_pool,
         };
 
         // Serialize role transitions with ForwardInitExtent. This is a cold path

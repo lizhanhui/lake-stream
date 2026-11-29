@@ -118,6 +118,7 @@ async fn multi_sm_leadership_failover() {
                 max_capacity: 256 * 1024 * 1024,
                 cache: 4,
                 scale_factor: 0,
+                enable_extent_pool: false,
             },
         )
         .await

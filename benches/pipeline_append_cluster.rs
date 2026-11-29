@@ -210,6 +210,7 @@ async fn main() {
                 max_capacity: MAX_EXTENT_CAPACITY,
                 cache: DEFAULT_CACHE_EXTENTS,
                 scale_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
+                enable_extent_pool: true,
             },
         )
         .await

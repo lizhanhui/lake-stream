@@ -744,6 +744,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
                 max_capacity: 2048,
                 cache: 4,
                 scale_factor: 2,
+                enable_extent_pool: false,
             },
         )
         .await

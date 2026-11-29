@@ -260,6 +260,7 @@ async fn async_main() {
         max_capacity: max_cap,
         scale_factor: GROWTH_FACTOR,
         cache: DEFAULT_CACHE_EXTENTS,
+        enable_extent_pool: true,
     };
 
     let mut all_streams = Vec::with_capacity(n_streams);

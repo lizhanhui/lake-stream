@@ -237,6 +237,10 @@ pub struct ExtentPolicy {
     pub max_capacity: u32,
     /// Adaptive-growth multiplier on extent-full (0 = default).
     pub scale_factor: u8,
+    /// Whether to retain recycled extents in `extent_pool` and eagerly pre-allocate
+    /// a background standby arena for low-latency rollovers. Defaults to `false`
+    /// to halve per-stream memory footprint on high-density / warm workloads.
+    pub enable_extent_pool: bool,
 }
 
 /// Full per-stream configuration threaded through replica registration,

@@ -336,6 +336,8 @@ pub enum VariableHeader {
         extent_growth_factor: u8,
         /// Storage class for sealed extents: S3 (0) or Memory (1).
         storage_class: StorageClass,
+        /// Whether extent-pool recycling and background standby arena pre-allocation are enabled.
+        enable_extent_pool: bool,
     },
     /// CRC32 checksum verification (Forward, flag=0x02). Fire-and-forget.
     /// Sent by primary after sealing an extent so secondaries can verify
