@@ -11,9 +11,8 @@ mod tests;
 pub(crate) use types::AppendJob;
 pub use types::{ExtentUpdate, ReplicaInfo};
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use common::config::{
@@ -55,7 +54,9 @@ pub struct ExtentNodeStore {
     /// Immutable within an epoch — wrapped in Arc for cheap hot-path cloning.
     pub(crate) replicas: papaya::HashMap<StreamId, Arc<ReplicaInfo>, IdentityBuildHasher>,
     /// Epoch in which a Secondary rejected replication and must remain excluded.
-    pub(crate) forward_quarantine: Mutex<HashMap<StreamId, Epoch>>,
+    /// Lock-free `papaya::HashMap` with identity hashing so Secondary hot-path
+    /// checks never contend on a global Mutex across streams/cores.
+    pub(crate) forward_quarantine: papaya::HashMap<StreamId, Epoch, IdentityBuildHasher>,
     /// Cold transitions take write ownership; runtime mutations take read ownership.
     pub(crate) role_transition: RwLock<()>,
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
@@ -94,9 +95,8 @@ impl ExtentNodeStore {
     pub fn new() -> Self {
         Self {
             streams: papaya::HashMap::with_hasher(IdentityBuildHasher),
-
             replicas: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            forward_quarantine: Mutex::new(HashMap::new()),
+            forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
             role_transition: RwLock::new(()),
             downstream: OnceLock::new(),
             s3_client: OnceLock::new(),
@@ -227,29 +227,25 @@ impl ExtentNodeStore {
     }
 
     pub(crate) fn quarantine_forwarding(&self, stream_id: StreamId, epoch: Epoch) {
-        let mut quarantine = self.forward_quarantine.lock().unwrap();
-        let current = quarantine.entry(stream_id).or_insert(epoch);
-        if current.0 < epoch.0 {
-            *current = epoch;
-        }
+        self.forward_quarantine.pin().update_or_insert(
+            stream_id,
+            |current| Epoch(current.0.max(epoch.0)),
+            epoch,
+        );
     }
 
     pub(crate) fn forwarding_quarantined(&self, stream_id: StreamId, epoch: Epoch) -> bool {
         self.forward_quarantine
-            .lock()
-            .unwrap()
+            .pin()
             .get(&stream_id)
             .is_some_and(|quarantined| *quarantined == epoch)
     }
 
     pub(crate) fn clear_older_forward_quarantine(&self, stream_id: StreamId, epoch: Epoch) {
-        let mut quarantine = self.forward_quarantine.lock().unwrap();
-        if quarantine
-            .get(&stream_id)
-            .is_some_and(|quarantined| quarantined.0 < epoch.0)
-        {
-            quarantine.remove(&stream_id);
-        }
+        let _ = self
+            .forward_quarantine
+            .pin()
+            .remove_if(&stream_id, |_, quarantined| quarantined.0 < epoch.0);
     }
 
     /// Get a reference to the S3 client, if configured.
