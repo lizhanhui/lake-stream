@@ -40,6 +40,22 @@ impl ExtentNodeStore {
                 if let Some(ref key) = explicit_s3_key
                     && let Some(s3_client) = self.s3_client.get()
                 {
+                    let expected_prefix =
+                        format!("{}/data/{}/", s3_client.namespace(), stream_id.0);
+                    if !key.starts_with(&expected_prefix)
+                        || key.contains("..")
+                        || key.contains('\0')
+                    {
+                        return Frame::error_from_request(
+                            &frame,
+                            ErrorCode::InvalidOffset,
+                            &format!(
+                                "invalid s3_key for stream {}: must start with '{}'",
+                                stream_id, expected_prefix
+                            ),
+                            extent_id,
+                        );
+                    }
                     from_s3 = true;
                     self.s3_read_cache
                         .read_extent_by_key(

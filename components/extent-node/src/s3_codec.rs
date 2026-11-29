@@ -279,12 +279,17 @@ impl ExtentFlushSnapshot {
             Bytes::new()
         } else {
             let full_data = extent.committed_data();
-            let local_end_seq = record_count as u64;
-            let byte_end = extent
-                .index_lookup(local_end_seq)
-                .map(|bp| bp as usize)
-                .unwrap_or(full_data.len());
-            full_data.slice(0..byte_end)
+            if record_count < local_count {
+                let local_end_seq = record_count as u64;
+                let byte_end = extent
+                    .index_lookup(local_end_seq)
+                    .map(|bp| bp as usize)
+                    .unwrap_or(full_data.len())
+                    .min(full_data.len());
+                full_data.slice(0..byte_end)
+            } else {
+                full_data
+            }
         };
 
         // Choose `index_interval` (starting at 64, halving down to 1) so no
@@ -1121,5 +1126,74 @@ mod tests {
         assert_eq!(actual_end, 2);
         assert!(canonical_key.contains("0_5.dat"));
         assert!(partial_key.contains("0_2.dat"));
+    }
+
+    #[test]
+    fn recycled_extent_stale_index_does_not_truncate_or_panic_s3_flush() {
+        // Regression test for blocking.md #4:
+        // Gen 1 writes 20 small records; Gen 2 reuses the arena via reset() and
+        // writes 5 larger records (stale index[5] < Gen 2 committed bytes -> previously
+        // silently truncated S3 object!); Gen 3 writes 3 tiny records (stale index[3]
+        // > Gen 3 committed bytes -> previously panicked inside full_data.slice!).
+        let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+        for i in 0..20u32 {
+            ext.append(Bytes::from(format!("g1-{i:07}"))).unwrap();
+        }
+        ext.seal(None);
+
+        // Gen 2: 5 larger records (200B each) -> total 1020B; Gen 1's index[5] was ~70B!
+        ext.reset(ExtentId(2), Offset(20), Epoch(0));
+        for i in 0..5u32 {
+            ext.append(Bytes::from(vec![b'A' + i as u8; 200])).unwrap();
+        }
+        ext.seal(None);
+        assert_eq!(
+            ext.index_lookup(5),
+            None,
+            "index_lookup past committed_count must return None on recycled extent"
+        );
+        let snap2 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 25);
+        assert_eq!(snap2.record_count, 5);
+        assert_eq!(snap2.data.len(), 5 * (4 + 200));
+        let encoded2 = snap2.encode(Compression::None);
+        let header2 = S3ExtentHeader::decode(&encoded2).unwrap();
+        let idx2 = decode_chunk_index(&header2, &encoded2[header2.index_offset()..]).unwrap();
+        let (s, e) = chunk_byte_range(&header2, &idx2, 0).unwrap();
+        let recs2 = decode_chunk_records(
+            Compression::None,
+            &encoded2[s..e],
+            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
+            header2.has_chunk_crc32(),
+        )
+        .unwrap();
+        assert_eq!(recs2.len(), 5);
+        for (i, rec) in recs2.iter().enumerate() {
+            assert_eq!(rec.as_ref(), vec![b'A' + i as u8; 200].as_slice());
+        }
+
+        // Gen 3: 3 tiny records (4B each) -> total 24B; Gen 2's index[3] was 612B > 24B!
+        ext.reset(ExtentId(3), Offset(25), Epoch(0));
+        for i in 0..3u32 {
+            ext.append(Bytes::from(format!("t{i:03}"))).unwrap();
+        }
+        ext.seal(None);
+        assert_eq!(ext.index_lookup(3), None);
+        let snap3 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 28);
+        assert_eq!(snap3.record_count, 3);
+        assert_eq!(snap3.data.len(), 3 * (4 + 4));
+        let encoded3 = snap3.encode(Compression::Lz4);
+        let header3 = S3ExtentHeader::decode(&encoded3).unwrap();
+        let idx3 = decode_chunk_index(&header3, &encoded3[header3.index_offset()..]).unwrap();
+        let (s3, e3) = chunk_byte_range(&header3, &idx3, 0).unwrap();
+        let recs3 = decode_chunk_records(
+            Compression::Lz4,
+            &encoded3[s3..e3],
+            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
+            header3.has_chunk_crc32(),
+        )
+        .unwrap();
+        assert_eq!(recs3.len(), 3);
+        assert_eq!(recs3[0].as_ref(), b"t000");
+        assert_eq!(recs3[2].as_ref(), b"t002");
     }
 }

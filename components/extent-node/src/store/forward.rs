@@ -89,16 +89,33 @@ impl ExtentNodeStore {
             _ => return,
         };
 
-        // Normalize: 0 means use default.
+        // Validate extent_capacity before entering allocation to prevent UB on
+        // zero-capacity layouts or oversized allocations (#7).
+        if !(common::config::MIN_EXTENT_CAPACITY_FLOOR..=DEFAULT_MAX_EXTENT_CAPACITY)
+            .contains(&extent_capacity)
+        {
+            warn!(
+                "invalid ForwardInitExtent extent_capacity={extent_capacity} for stream={}, extent={}, epoch={} — quarantining",
+                stream_id, extent_id, epoch,
+            );
+            let _transition = self.role_transition.write().unwrap();
+            self.quarantine_forwarding(stream_id, epoch);
+            return;
+        }
+
+        // Normalize: 0 means use default; clamp bounds into valid range.
         let min_extent_capacity = if min_extent_capacity == 0 {
             DEFAULT_MIN_EXTENT_CAPACITY
         } else {
-            min_extent_capacity
+            min_extent_capacity.clamp(
+                common::config::MIN_EXTENT_CAPACITY_FLOOR,
+                DEFAULT_MAX_EXTENT_CAPACITY,
+            )
         };
         let max_extent_capacity = if max_extent_capacity == 0 {
             DEFAULT_MAX_EXTENT_CAPACITY
         } else {
-            max_extent_capacity
+            max_extent_capacity.clamp(min_extent_capacity, DEFAULT_MAX_EXTENT_CAPACITY)
         };
         let extent_growth_factor = if extent_growth_factor == 0 {
             DEFAULT_EXTENT_GROWTH_FACTOR

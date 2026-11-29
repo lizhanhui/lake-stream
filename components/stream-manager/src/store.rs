@@ -654,11 +654,18 @@ impl StreamManagerStore {
         } else {
             policy.max_capacity
         };
-        if min_capacity > max_capacity {
+        if min_capacity < common::config::MIN_EXTENT_CAPACITY_FLOOR
+            || max_capacity > DEFAULT_MAX_EXTENT_CAPACITY
+            || min_capacity > max_capacity
+        {
             return Frame::error_from_request(
                 &frame,
                 ErrorCode::InternalError,
-                "min_extent_capacity must be <= max_extent_capacity",
+                &format!(
+                    "invalid extent capacity bounds: min={min_capacity}, max={max_capacity} (must satisfy {} <= min <= max <= {})",
+                    common::config::MIN_EXTENT_CAPACITY_FLOOR,
+                    DEFAULT_MAX_EXTENT_CAPACITY,
+                ),
                 ExtentId(0),
             );
         }
@@ -1554,6 +1561,8 @@ impl StreamManagerStore {
             EpochSealResult::Sealed {
                 new_epoch,
                 new_extent_id,
+                effective_sealed_extent_id,
+                effective_end_offset,
             } => {
                 // Phase 2: broadcast SealExtentNodeCommit to old replicas immediately
                 // after the authoritative seal commits so a RegisterExtent failure
@@ -1561,10 +1570,10 @@ impl StreamManagerStore {
                 self.spawn_seal_phase2_commits(
                     &old_replicas,
                     stream_id,
-                    sealed_extent_id,
+                    effective_sealed_extent_id,
                     expected_epoch,
                     sealed_start_offset,
-                    end_offset,
+                    effective_end_offset,
                 );
 
                 // Immediate DR flush whenever the old Primary is unreachable OR restarted
@@ -1581,7 +1590,11 @@ impl StreamManagerStore {
                             .into_iter()
                             .map(|r| (r.extent_id, r.start_offset, r.end_offset))
                             .collect(),
-                        _ => vec![(sealed_extent_id, sealed_start_offset, end_offset)],
+                        _ => vec![(
+                            effective_sealed_extent_id,
+                            sealed_start_offset,
+                            effective_end_offset,
+                        )],
                     };
                     for (eid, so, eo) in extents_to_flush {
                         if eo > so {
@@ -1628,7 +1641,7 @@ impl StreamManagerStore {
                 self.register_primary(
                     config,
                     new_extent_id,
-                    end_offset,
+                    effective_end_offset,
                     &new_primary_addr,
                     &secondary_addrs,
                 )
@@ -1638,7 +1651,7 @@ impl StreamManagerStore {
                     .mark_extent_primary_ready(stream_id, new_extent_id)
                     .await?;
 
-                Ok((new_epoch, Offset(end_offset), new_primary_addr))
+                Ok((new_epoch, Offset(effective_end_offset), new_primary_addr))
             }
         }
     }
@@ -1742,7 +1755,7 @@ impl StreamManagerStore {
                     "UpdateExtentFlushed: stream={}, epoch={}, extent={}, start_offset={}, end_offset={}",
                     stream_id, epoch, extent_id, start_offset.0, end_offset.0
                 );
-                let record_res = self
+                match self
                     .store
                     .record_extent_flushed(
                         *stream_id,
@@ -1752,17 +1765,27 @@ impl StreamManagerStore {
                         end_offset.0,
                         s3_key.as_deref(),
                     )
-                    .await;
-                if let Err(e) = record_res {
-                    warn!(
-                        "Failed to record extent flushed for stream {:?}: {e}",
-                        stream_id
-                    );
-                } else {
-                    // Authoritatively broadcast ForwardFlushed to all alive replicas after
-                    // committing Flushed in MySQL so they can mark the extent eligible for eviction.
-                    self.broadcast_forward_flushed(*stream_id, *epoch, *extent_id)
-                        .await;
+                    .await
+                {
+                    Ok(true) => {
+                        // Authoritatively broadcast ForwardFlushed to all alive replicas
+                        // ONLY when MySQL confirmed the extent is Flushed at the
+                        // authoritative end_offset for this epoch (#5).
+                        self.broadcast_forward_flushed(*stream_id, *epoch, *extent_id)
+                            .await;
+                    }
+                    Ok(false) => {
+                        warn!(
+                            "Skipping ForwardFlushed broadcast for rejected/stale flush: stream={}, epoch={}, extent={}",
+                            stream_id, epoch, extent_id
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to record extent flushed for stream {:?}: {e}",
+                            stream_id
+                        );
+                    }
                 }
             }
             _ => {

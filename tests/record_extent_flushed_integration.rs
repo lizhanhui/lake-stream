@@ -196,11 +196,16 @@ async fn record_extent_flushed_ordering_variants() {
         .await
         .expect("seal s5 at 1000");
 
-    // Truncated flush (992 < 1000) must be rejected — extent remains Sealed.
-    store
+    // Truncated flush (992 < 1000) must be rejected — returns Ok(false) so SM
+    // does NOT broadcast ForwardFlushed, and extent remains Sealed (#5).
+    let truncated_accepted = store
         .record_extent_flushed(s5, ep5, e5, 0, 992, Some("chaos/data/5/0_992.dat"))
         .await
         .expect("truncated flush should be ignored without error");
+    assert!(
+        !truncated_accepted,
+        "truncated flush must return Ok(false) to prevent ForwardFlushed broadcast"
+    );
     let snap5_truncated = get_extent(&store, s5, e5).await;
     assert_eq!(
         snap5_truncated.state,
@@ -213,11 +218,32 @@ async fn record_extent_flushed_ordering_variants() {
         "truncated s3_key must not be stored"
     );
 
-    // Canonical flush (1000 == 1000) succeeds and stores canonical s3_key.
-    store
+    // Wrong-epoch flush must also return Ok(false) (#5).
+    let wrong_epoch_accepted = store
+        .record_extent_flushed(
+            s5,
+            Epoch(ep5.0 + 1),
+            e5,
+            0,
+            1000,
+            Some("chaos/data/5/0_1000.dat"),
+        )
+        .await
+        .expect("wrong-epoch flush should be skipped without error");
+    assert!(
+        !wrong_epoch_accepted,
+        "wrong-epoch flush must return Ok(false) to prevent ForwardFlushed broadcast"
+    );
+
+    // Canonical flush (1000 == 1000) succeeds, returns Ok(true), and stores canonical s3_key.
+    let canonical_accepted = store
         .record_extent_flushed(s5, ep5, e5, 0, 1000, Some("chaos/data/5/0_1000.dat"))
         .await
         .expect("canonical flush should succeed");
+    assert!(
+        canonical_accepted,
+        "canonical flush must return Ok(true) to authorize ForwardFlushed broadcast"
+    );
     let snap5_final = get_extent(&store, s5, e5).await;
     assert_eq!(snap5_final.state, ExtentState::Flushed);
     assert_eq!(snap5_final.end_offset, 1000);
@@ -277,4 +303,74 @@ async fn record_extent_flushed_ordering_variants() {
         s6_stale_ids.contains(&e6_missing_sealed),
         "Newly inserted Sealed reconciled extent must have sealed_at set for DR scan; got {s6_stale_ids:?}"
     );
+
+    // ── Scenario 7: blocking.md #6 — fallback seal after unreplicated rollover ──
+    //
+    // Autonomous rollover persisted ext1 = Sealed [0, 1000) and ext2 = Active [1000, 1000).
+    // Fallback quorum resolves (ext1, 950). bump_epoch_and_seal_allocate must prune
+    // unreplicated ext2, lower ext1 to [0, 950), and start ext3 at 950 with NO overlap.
+    let (s7, e7_1, ep7) = setup_stream_with_active_extent(&store, "scenario7-overlap").await;
+    store.mark_extent_primary_ready(s7, e7_1).await.unwrap();
+    let e7_2 = ExtentId(e7_1.0 + 1);
+    store
+        .record_extent_sealed(s7, ep7, e7_1, 1000, e7_2)
+        .await
+        .expect("autonomous rollover seal at 1000");
+
+    let res7 = store
+        .bump_epoch_and_seal_allocate(s7, ep7, e7_1, 950, &[("127.0.0.1:2".to_string(), 0)], &[])
+        .await
+        .expect("fallback seal at 950");
+    let (e7_3, eff_end7) = match res7 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_extent_id,
+            effective_end_offset,
+            ..
+        } => (new_extent_id, effective_end_offset),
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    assert_eq!(eff_end7, 950);
+    store.mark_extent_primary_ready(s7, e7_3).await.unwrap();
+
+    let s7_extents = store.get_extents(s7).await.unwrap();
+    assert!(
+        s7_extents.iter().all(|e| e.extent_id != e7_2),
+        "unreplicated successor ext2 must be pruned: {s7_extents:?}"
+    );
+    let snap7_1 = get_extent(&store, s7, e7_1).await;
+    assert_eq!(snap7_1.state, ExtentState::Sealed);
+    assert_eq!(
+        snap7_1.end_offset, 950,
+        "ext1 end_offset must be lowered to 950"
+    );
+    let snap7_3 = get_extent(&store, s7, e7_3).await;
+    assert_eq!(snap7_3.start_offset, 950);
+    // seek(950) MUST resolve to new active ext3 (not overlapping ext1)!
+    let sought = store.seek_extent(s7, 950).await.unwrap().unwrap();
+    assert_eq!(sought.extent_id, e7_3.0);
+
+    // ── Scenario 8: blocking.md #6 — fallback seal clamps above Flushed S3 floor ──
+    let (s8, e8_1, ep8) = setup_stream_with_active_extent(&store, "scenario8-flushed-floor").await;
+    store
+        .record_extent_flushed(s8, ep8, e8_1, 0, 1000, Some("ns/data/8/0_1000.dat"))
+        .await
+        .unwrap();
+    let res8 = store
+        .bump_epoch_and_seal_allocate(s8, ep8, e8_1, 950, &[("127.0.0.1:2".to_string(), 0)], &[])
+        .await
+        .expect("fallback seal with flushed floor");
+    let (e8_2, eff_end8) = match res8 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_extent_id,
+            effective_end_offset,
+            ..
+        } => (new_extent_id, effective_end_offset),
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    assert_eq!(
+        eff_end8, 1000,
+        "fallback seal must clamp effective_end_offset up to Flushed S3 floor 1000"
+    );
+    let snap8_2 = get_extent(&store, s8, e8_2).await;
+    assert_eq!(snap8_2.start_offset, 1000);
 }

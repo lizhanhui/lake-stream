@@ -305,6 +305,26 @@ async fn flush<U: S3Uploader>(
     req: &FlushRequest,
     mut deadline_rx: watch::Receiver<Option<Instant>>,
 ) -> bool {
+    // RAII guard ensures `Stream::finish_flush` always runs even on early return,
+    // cancellation, or panic so `flush_in_progress` can never leak (#4).
+    struct FinishFlushGuard<'a> {
+        store: &'a ExtentNodeStore,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    }
+    impl Drop for FinishFlushGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(s) = self.store.streams.pin().get(&self.stream_id) {
+                s.finish_flush(self.extent_id);
+            }
+        }
+    }
+    let _finish_guard = FinishFlushGuard {
+        store,
+        stream_id: req.stream_id,
+        extent_id: req.extent_id,
+    };
+
     // Capture a lightweight zero-copy snapshot under `stream.inner.read()` (~20 µs),
     // release the lock immediately, and run the CPU/memory-heavy S3 encoding + CRC32
     // on Tokio's blocking pool so async worker threads and rollovers are never stalled.
@@ -329,9 +349,6 @@ async fn flush<U: S3Uploader>(
                     "flush: extent {} not found on stream {}, may have been evicted",
                     req.extent_id, req.stream_id,
                 );
-                if let Some(s) = store.streams.pin().get(&req.stream_id) {
-                    s.finish_flush(req.extent_id);
-                }
                 return true;
             }
         }
@@ -351,9 +368,6 @@ async fn flush<U: S3Uploader>(
                     "flush: encode task failed for stream {} extent {}: {}",
                     req.stream_id, req.extent_id, e,
                 );
-                if let Some(s) = store.streams.pin().get(&req.stream_id) {
-                    s.finish_flush(req.extent_id);
-                }
                 return false;
             }
         };

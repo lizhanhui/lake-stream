@@ -4399,3 +4399,95 @@ async fn seal_resp_reports_has_primary_state_accurately() {
         other => panic!("unexpected resp: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
+    // Regression test for blocking.md #7:
+    // 1. ForwardInitExtent with extent_capacity=0 or 3 must be rejected & quarantined
+    //    without invoking alloc on a zero-sized Layout (UB).
+    // 2. RegisterExtent with min_capacity < 4 or max_capacity > 256 MiB must return error.
+    let store = ExtentNodeStore::new();
+
+    for (sid, bad_cap) in [
+        (StreamId(710), 0u32),
+        (StreamId(711), 3u32),
+        (StreamId(712), 512 * 1024 * 1024),
+    ] {
+        store.handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id: sid,
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                start_offset: Offset(0),
+                extent_capacity: bad_cap,
+                cache_extents: 4,
+                min_extent_capacity: 4096,
+                max_extent_capacity: 4096,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                enable_extent_pool: false,
+            },
+            None,
+        ));
+        assert!(
+            store.forwarding_quarantined(sid, Epoch(0)),
+            "invalid extent_capacity={bad_cap} must quarantine stream {sid}"
+        );
+        assert!(
+            store.streams.pin().get(&sid).is_none(),
+            "invalid extent_capacity={bad_cap} must not create stream {sid}"
+        );
+    }
+
+    // RegisterExtent with min_capacity = 2 (< MIN_EXTENT_CAPACITY_FLOOR = 4) -> rejected.
+    let mut cfg_small = test_config(713, 1);
+    cfg_small.policy.min_capacity = 2;
+    cfg_small.policy.max_capacity = 4096;
+    let r_small = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg_small,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_small.is_error_response(),
+        "min_capacity=2 must be rejected"
+    );
+
+    // RegisterExtent with max_capacity > 256 MiB -> rejected.
+    let mut cfg_huge = test_config(714, 1);
+    cfg_huge.policy.min_capacity = 4096;
+    cfg_huge.policy.max_capacity = 512 * 1024 * 1024;
+    let r_huge = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 2,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg_huge,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_huge.is_error_response(),
+        "max_capacity=512MiB must be rejected"
+    );
+}

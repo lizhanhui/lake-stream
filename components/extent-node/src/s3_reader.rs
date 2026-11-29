@@ -79,8 +79,8 @@ struct CachedIndex {
     chunk_offsets: Vec<u32>,
 }
 
-type HeaderCacheKey = (StreamId, ExtentId);
-type ChunkCacheKey = (StreamId, ExtentId, u32);
+type HeaderCacheKey = (StreamId, ExtentId, Arc<str>);
+type ChunkCacheKey = (StreamId, ExtentId, Arc<str>, u32);
 
 /// Aggregated resource snapshot for [`S3ReadCache`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -212,13 +212,13 @@ impl S3ReadCache {
     async fn load_chunk<F: RangeFetcher>(
         &self,
         fetcher: &F,
-        key: &str,
+        key: &Arc<str>,
         stream_id: StreamId,
         extent_id: ExtentId,
         cached_index: &CachedIndex,
         chunk_idx: u32,
     ) -> Result<Arc<Vec<Bytes>>, StorageError> {
-        let cache_key = (stream_id, extent_id, chunk_idx);
+        let cache_key = (stream_id, extent_id, Arc::clone(key), chunk_idx);
 
         loop {
             if let Some(recs) = self.chunks.lock().get(&cache_key) {
@@ -241,7 +241,7 @@ impl S3ReadCache {
                     Err(existing_rx.clone())
                 } else {
                     let (tx, rx) = watch::channel(false);
-                    inflight.insert(cache_key, rx);
+                    inflight.insert(cache_key.clone(), rx);
                     Ok(tx)
                 }
             };
@@ -271,7 +271,7 @@ impl S3ReadCache {
             }
             let _sf_guard = SingleFlightGuard {
                 map: &self.in_flight_chunks,
-                key: cache_key,
+                key: cache_key.clone(),
                 tx,
             };
 
@@ -342,8 +342,10 @@ impl S3ReadCache {
             return Ok(Vec::new());
         }
 
-        // 1. Load header + chunk index (cache-first).
-        let maybe_cached = self.headers.lock().get(&(stream_id, extent_id)).cloned();
+        // 1. Load header + chunk index (cache-first, keyed by (stream_id, extent_id, s3_key)).
+        let key_arc: Arc<str> = Arc::from(key);
+        let header_key = (stream_id, extent_id, Arc::clone(&key_arc));
+        let maybe_cached = self.headers.lock().get(&header_key).cloned();
         let cached_index = match maybe_cached {
             Some(idx) => idx,
             None => {
@@ -362,6 +364,15 @@ impl S3ReadCache {
                     }
                     .build()
                 })?;
+                if header.stream_id != stream_id.0 as u64 {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "S3 header stream_id mismatch for {key}: expected {}, found {}",
+                            stream_id.0, header.stream_id
+                        ),
+                    }
+                    .build());
+                }
 
                 let index_end = header.data_offset();
                 let index_buf = if initial.len() >= index_end {
@@ -382,9 +393,7 @@ impl S3ReadCache {
                     header,
                     chunk_offsets,
                 });
-                self.headers
-                    .lock()
-                    .put((stream_id, extent_id), Arc::clone(&idx));
+                self.headers.lock().put(header_key, Arc::clone(&idx));
                 idx
             }
         };
@@ -414,7 +423,14 @@ impl S3ReadCache {
         // 2. Load only the chunks intersecting [start_seq, end_seq_exclusive).
         for chunk_idx in first_chunk..=last_chunk {
             let chunk_records = self
-                .load_chunk(fetcher, key, stream_id, extent_id, &cached_index, chunk_idx)
+                .load_chunk(
+                    fetcher,
+                    &key_arc,
+                    stream_id,
+                    extent_id,
+                    &cached_index,
+                    chunk_idx,
+                )
                 .await?;
 
             let chunk_base_seq = chunk_idx as usize * interval;
@@ -829,5 +845,72 @@ mod tests {
                 .expect("follower should succeed as new leader after cancellation");
             assert_eq!(recs.len(), 10);
         }
+    }
+
+    #[tokio::test]
+    async fn cache_keys_isolate_distinct_s3_keys_and_reject_stream_id_mismatch() {
+        // Regression test for blocking.md #8:
+        // 1. S3ReadCache keys include s3_key so reading two distinct objects under
+        //    the same (stream_id, extent_id) never collides/poisons cache.
+        // 2. An object whose header.stream_id does not match requested stream_id is
+        //    rejected and not cached.
+        let ext_a = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+        ext_a
+            .append(Bytes::from_static(b"payload-from-key-A"))
+            .unwrap();
+        ext_a.seal(None);
+        let enc_a = encode_extent(StreamId(10), &ext_a, Compression::None);
+
+        let ext_b = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+        ext_b
+            .append(Bytes::from_static(b"payload-from-key-B"))
+            .unwrap();
+        ext_b.seal(None);
+        let enc_b = encode_extent(StreamId(10), &ext_b, Compression::None);
+
+        let ext_other = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+        ext_other
+            .append(Bytes::from_static(b"secret-other-stream"))
+            .unwrap();
+        ext_other.seal(None);
+        let enc_other = encode_extent(StreamId(99), &ext_other, Compression::None);
+
+        let key_a = s3_key("ns", StreamId(10), 0, 1);
+        let key_b = s3_key("ns", StreamId(10), 0, 2);
+        let key_other = s3_key("ns", StreamId(10), 0, 99);
+
+        let mut objects = HashMap::new();
+        objects.insert(key_a.clone(), enc_a);
+        objects.insert(key_b.clone(), enc_b);
+        objects.insert(key_other.clone(), enc_other);
+        let fetcher = MockFetcher {
+            objects,
+            calls: AtomicUsize::new(0),
+            delay_ms: 0,
+        };
+
+        let cache = S3ReadCache::default();
+        let ra = cache
+            .read_extent_by_key(&fetcher, &key_a, StreamId(10), ExtentId(1), 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(ra[0].as_ref(), b"payload-from-key-A");
+
+        // Same (StreamId(10), ExtentId(1)), different s3_key -> must NOT return cached key_a!
+        let rb = cache
+            .read_extent_by_key(&fetcher, &key_b, StreamId(10), ExtentId(1), 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(rb[0].as_ref(), b"payload-from-key-B");
+
+        // Object whose header.stream_id == 99 read as StreamId(10) -> must fail!
+        let err = cache
+            .read_extent_by_key(&fetcher, &key_other, StreamId(10), ExtentId(1), 0, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stream_id mismatch"),
+            "expected stream_id mismatch error, got: {err}"
+        );
     }
 }

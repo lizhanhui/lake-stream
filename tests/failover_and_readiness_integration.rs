@@ -81,6 +81,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         stream_manager::metadata::EpochSealResult::Sealed {
             new_epoch,
             new_extent_id,
+            ..
         } => {
             assert_eq!(new_epoch, Epoch(1));
             new_extent_id

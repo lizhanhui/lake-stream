@@ -65,10 +65,13 @@ pub struct StreamReplicaRow {
 #[derive(Debug, Clone)]
 pub enum EpochSealResult {
     /// The stream advanced atomically from `expected_epoch` to `new_epoch`, the
-    /// target extent was sealed, and a new active extent + replica set were created.
+    /// target extent was sealed (clamped >= any already-Flushed S3 offset), and
+    /// a new active extent + replica set were created.
     Sealed {
         new_epoch: Epoch,
         new_extent_id: ExtentId,
+        effective_sealed_extent_id: ExtentId,
+        effective_end_offset: u64,
     },
     /// Another caller already advanced the stream past `expected_epoch`.
     EpochAlreadyAdvanced {
@@ -552,29 +555,76 @@ impl MetadataStore {
             .fail();
         }
 
+        // Step 2a: Clamp against the highest already-Flushed durable S3 extent in
+        // `expected_epoch` so a fallback seal from a lagging/quarantined secondary
+        // can never rewind `new_start_offset` below already-durable S3 data (#6).
+        let flushed_floor = sqlx::query(
+            "SELECT extent_id, end_offset FROM extent \
+             WHERE stream_id = ? AND epoch = ? AND state = ? \
+             ORDER BY end_offset DESC, extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .bind(ExtentState::Flushed.as_u8())
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "query flushed floor inside epoch seal tx",
+        })?;
+
+        let (effective_sealed_eid, effective_end_offset) = match flushed_floor {
+            Some(row) => {
+                let flushed_eid = ExtentId(row.get::<i64, _>("extent_id") as u32);
+                let flushed_end = row.get::<i64, _>("end_offset").max(0) as u64;
+                if flushed_end > end_offset {
+                    log::warn!(
+                        "bump_epoch_and_seal_allocate: clamping stream {} epoch {} seal end_offset {} up to Flushed extent {} end_offset {}",
+                        stream_id,
+                        expected_epoch,
+                        end_offset,
+                        flushed_eid,
+                        flushed_end
+                    );
+                    (flushed_eid, flushed_end)
+                } else {
+                    (extent_id, end_offset)
+                }
+            }
+            None => (extent_id, end_offset),
+        };
+
         // Step 2b: Atomically reconcile any autonomous predecessor/sealed extents
-        // from `expected_epoch` inside the same transaction so DB errors abort
-        // the seal without bumping `stream.epoch` (ISSUE3-002).
-        let mut max_reconciled_eid = extent_id.0;
+        // from `expected_epoch` at or before `effective_sealed_eid` inside the same
+        // transaction so DB errors abort the seal without bumping `stream.epoch` (ISSUE3-002).
+        let mut max_reconciled_eid = effective_sealed_eid.0;
         for (rec_eid, rec_start, rec_end, _rec_state) in reconciled_extents {
+            if rec_eid.0 > effective_sealed_eid.0 {
+                continue;
+            }
             if rec_eid.0 > max_reconciled_eid {
                 max_reconciled_eid = rec_eid.0;
             }
+            let clamped_rec_end = if *rec_eid == effective_sealed_eid {
+                effective_end_offset
+            } else {
+                (*rec_end).min(effective_end_offset)
+            };
             sqlx::query(
                 "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready, sealed_at) \
                  VALUES (?, ?, ?, ?, ?, ?, 1, NOW(3)) \
                  ON DUPLICATE KEY UPDATE \
                    start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
-                   end_offset = GREATEST(end_offset, VALUES(end_offset)), \
+                   end_offset = IF(state = ?, end_offset, GREATEST(end_offset, VALUES(end_offset))), \
                    sealed_at = IF(state = 1, IFNULL(sealed_at, NOW(3)), sealed_at), \
                    state = IF(state = 1, VALUES(state), state)",
             )
             .bind(stream_id.0)
             .bind(rec_eid.0 as i64)
             .bind(*rec_start as i64)
-            .bind(*rec_end as i64)
+            .bind(clamped_rec_end as i64)
             .bind(ExtentState::Sealed.as_u8())
             .bind(expected_epoch.0 as i32)
+            .bind(ExtentState::Flushed.as_u8())
             .execute(&mut *tx)
             .await
             .context(DatabaseSnafu {
@@ -582,17 +632,39 @@ impl MetadataStore {
             })?;
         }
 
-        // Step 3: Seal the target extent (if Active) and any other stale Active
-        // extent from the old epoch so at most one Active extent exists.
+        // Step 3a: Prune any non-Flushed extents in `expected_epoch` beyond
+        // `effective_sealed_eid` (or starting at/above `effective_end_offset`) left
+        // behind by an unreplicated autonomous rollover before fallback seal (#6).
+        sqlx::query(
+            "DELETE FROM extent \
+             WHERE stream_id = ? AND epoch = ? AND state != ? \
+               AND (extent_id > ? OR (extent_id != ? AND start_offset >= ?))",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(effective_sealed_eid.0 as i64)
+        .bind(effective_sealed_eid.0 as i64)
+        .bind(effective_end_offset as i64)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "prune superseded unreplicated extents",
+        })?;
+
+        // Step 3b: Seal/update the authoritative target extent (matching BOTH Active
+        // and already-Sealed rows so an unreplicated rollover's higher end_offset is
+        // lowered to `effective_end_offset`, eliminating overlapping ranges — #6).
         sqlx::query(
             "UPDATE extent SET state = ?, end_offset = ?, sealed_at = IFNULL(sealed_at, NOW(3)) \
-             WHERE stream_id = ? AND extent_id = ? AND state = ?",
+             WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
         )
         .bind(ExtentState::Sealed.as_u8())
-        .bind(end_offset as i64)
+        .bind(effective_end_offset as i64)
         .bind(stream_id.0)
-        .bind(extent_id.0 as i64)
+        .bind(effective_sealed_eid.0 as i64)
         .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Sealed.as_u8())
         .execute(&mut *tx)
         .await
         .context(DatabaseSnafu {
@@ -642,7 +714,7 @@ impl MetadataStore {
             })?;
 
         let new_extent_id = ExtentId(seq_row.get::<i64, _>("next_extent_id") as u32);
-        let new_start_offset = end_offset;
+        let new_start_offset = effective_end_offset;
 
         // Step 5: Insert the new Active extent at new_epoch with primary_ready = 0.
         // Client discovery (DescribeStream/DescribeExtent/Seek) hides unready
@@ -689,6 +761,8 @@ impl MetadataStore {
         Ok(EpochSealResult::Sealed {
             new_epoch,
             new_extent_id,
+            effective_sealed_extent_id: effective_sealed_eid,
+            effective_end_offset,
         })
     }
 
@@ -1769,6 +1843,11 @@ impl MetadataStore {
     /// skipped.
     /// Record that an extent was flushed to S3, storing `s3_key` (or a default
     /// canonical key when `None`) and `flushed_at` alongside the state transition.
+    ///
+    /// Returns `Ok(true)` **only** when the extent is authoritatively in
+    /// `ExtentState::Flushed` for `epoch` at `end_offset >= db_end_offset`.
+    /// Returns `Ok(false)` when a truncated or wrong-epoch flush was rejected so
+    /// the caller does NOT broadcast `ForwardFlushed` and evict unflushed RAM (#5).
     pub async fn record_extent_flushed(
         &self,
         stream_id: StreamId,
@@ -1777,7 +1856,7 @@ impl MetadataStore {
         start_offset: u64,
         end_offset: u64,
         s3_key: Option<&str>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let owned_default;
         let s3_key = match s3_key.filter(|k| !k.is_empty()) {
             Some(k) => k,
@@ -1879,10 +1958,10 @@ impl MetadataStore {
             tx.commit()
                 .await
                 .context(DatabaseSnafu { message: "commit" })?;
-            return Ok(());
+            return Ok(false);
         }
 
-        match extent_state {
+        let committed_flushed = match extent_state {
             ExtentState::Flushed => {
                 // Either we just inserted a terminal row, or a racing caller already
                 // finalized it. Backfill s3_key / start_offset if missing, but never
@@ -1896,6 +1975,7 @@ impl MetadataStore {
                         end_offset,
                         db_end_offset,
                     );
+                    false
                 } else {
                     sqlx::query(
                         "UPDATE extent SET \
@@ -1922,6 +2002,7 @@ impl MetadataStore {
                         extent_id,
                         epoch.0,
                     );
+                    true
                 }
             }
             ExtentState::Sealed => {
@@ -1938,6 +2019,7 @@ impl MetadataStore {
                         db_end_offset,
                         s3_key,
                     );
+                    false
                 } else {
                     // Normal in-order path: Sealed → Flushed.
                     sqlx::query(
@@ -1965,6 +2047,7 @@ impl MetadataStore {
                         epoch.0,
                         s3_key,
                     );
+                    true
                 }
             }
             ExtentState::Active => {
@@ -2002,6 +2085,7 @@ impl MetadataStore {
                     end_offset,
                     s3_key,
                 );
+                true
             }
             ExtentState::Unspecified => {
                 // Should be impossible — the INSERT IGNORE above can only land a
@@ -2013,14 +2097,15 @@ impl MetadataStore {
                     extent_id,
                     epoch.0,
                 );
+                false
             }
-        }
+        };
 
         tx.commit()
             .await
             .context(DatabaseSnafu { message: "commit" })?;
 
-        Ok(())
+        Ok(committed_flushed)
     }
 
     /// Reconcile extents reported by a surviving EN during crash recovery.

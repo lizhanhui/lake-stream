@@ -62,8 +62,22 @@ impl ExtentNodeStore {
             DEFAULT_MAX_EXTENT_CAPACITY
         } else {
             config.policy.max_capacity
+        };
+        if min_capacity < common::config::MIN_EXTENT_CAPACITY_FLOOR
+            || max_capacity > DEFAULT_MAX_EXTENT_CAPACITY
+            || min_capacity > max_capacity
+        {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::InternalError,
+                &format!(
+                    "invalid extent capacity bounds: min={min_capacity}, max={max_capacity} (must satisfy {} <= min <= max <= {})",
+                    common::config::MIN_EXTENT_CAPACITY_FLOOR,
+                    DEFAULT_MAX_EXTENT_CAPACITY,
+                ),
+                extent_id,
+            );
         }
-        .max(min_capacity);
         let scale_factor = if config.policy.scale_factor == 0 {
             DEFAULT_EXTENT_GROWTH_FACTOR
         } else {

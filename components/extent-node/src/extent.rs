@@ -444,8 +444,12 @@ impl Extent {
         epoch: Epoch,
         reservation: Option<ArenaReservation>,
     ) -> Self {
+        assert!(
+            capacity >= MIN_RECORD_SIZE,
+            "extent capacity ({capacity}) must be >= MIN_RECORD_SIZE ({MIN_RECORD_SIZE})"
+        );
         let layout = Layout::from_size_align(capacity as usize, 8).expect("invalid layout");
-        // SAFETY: layout is valid, nonzero size.
+        // SAFETY: layout is valid and guaranteed non-zero by the assertion above.
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -1128,6 +1132,16 @@ impl Extent {
     /// committed yet (still holds the sentinel value 0).
     /// Decodes the stored `byte_pos + 1` encoding back to the real byte_pos.
     pub fn index_lookup(&self, seq: u64) -> Option<u64> {
+        // Bound lookups by records actually committed in the current extent
+        // generation so recycled pool arenas (whose ExtentIndex is not zeroed
+        // on reset()) can never return stale prior-generation byte offsets.
+        let committed_count = self
+            .committed_offset
+            .load(Ordering::Acquire)
+            .saturating_sub(self.start_offset.0);
+        if seq >= committed_count {
+            return None;
+        }
         let idx = seq as usize;
         if idx >= self.index.len() {
             return None;
