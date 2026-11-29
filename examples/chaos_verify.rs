@@ -120,6 +120,7 @@ struct SharedState {
     total_appends: AtomicU64,
     total_errors: AtomicU64,
     total_seals: AtomicU64,
+    max_acked_offset: AtomicU64,
     current_epoch: AtomicU32,
     current_primary: Mutex<String>,
     histogram: Mutex<Histogram<u64>>,
@@ -136,6 +137,7 @@ impl SharedState {
             total_appends: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
             total_seals: AtomicU64::new(0),
+            max_acked_offset: AtomicU64::new(0),
             current_epoch: AtomicU32::new(initial_epoch.0),
             current_primary: Mutex::new(initial_primary),
             histogram: Mutex::new(Histogram::new_with_bounds(1, 60_000_000, 3).unwrap()),
@@ -152,6 +154,7 @@ impl SharedState {
                 self.duplicate_acked_offsets.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.max_acked_offset.fetch_max(offset, Ordering::Relaxed);
         self.interval_appends.fetch_add(1, Ordering::Relaxed);
         self.total_appends.fetch_add(1, Ordering::Relaxed);
         let us = (latency.as_micros() as u64).max(1);
@@ -225,6 +228,7 @@ async fn main() {
     let duration_secs = env_u64("CHAOS_DURATION_SECS", 45);
     let post_settle_secs = env_u64("CHAOS_POST_SETTLE_SECS", 3);
     let verify_read = env_u64("CHAOS_VERIFY_READ", 1) != 0;
+    let live_reader_enabled = env_u64("CHAOS_LIVE_READER", 0) != 0;
 
     let policy = ExtentPolicy {
         cache: cache_extents,
@@ -266,6 +270,59 @@ async fn main() {
     let state = Arc::new(SharedState::new(initial_epoch, initial_primary.clone()));
     let stop = Arc::new(AtomicBool::new(false));
     let seal_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+    // Optional concurrent live reader exercising hot hedged reads + cold S3 reads during faults.
+    let live_reader_handle = if live_reader_enabled {
+        let reader_sm = sm_addr.clone();
+        let reader_state = Arc::clone(&state);
+        let reader_stop = Arc::clone(&stop);
+        Some(tokio::spawn(async move {
+            let mut ok_reads = 0u64;
+            let mut ok_records = 0u64;
+            let mut err_reads = 0u64;
+            let mut corrupt_records = 0u64;
+            let mut cold_cursor = 0u64;
+            let mut tick = 0u64;
+            let Ok(cluster) = ClusterClient::connect(&reader_sm).await else {
+                return (0u64, 0u64, 1u64, 0u64);
+            };
+            while !reader_stop.load(Ordering::Relaxed) {
+                let max_off = reader_state.max_acked_offset.load(Ordering::Relaxed);
+                if max_off < 64 {
+                    sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                // Alternate between hot tail reads and historical/cold S3 reads.
+                let read_off = if tick.is_multiple_of(2) {
+                    max_off.saturating_sub(64)
+                } else {
+                    let off = cold_cursor % max_off.max(1);
+                    cold_cursor = cold_cursor.wrapping_add(128);
+                    off
+                };
+                tick += 1;
+                match cluster.read(stream_id, Offset(read_off), 64).await {
+                    Ok(msgs) => {
+                        ok_reads += 1;
+                        for msg in msgs {
+                            if verify_payload(stream_id.0, &msg).is_err() {
+                                corrupt_records += 1;
+                            } else {
+                                ok_records += 1;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        err_reads += 1;
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            (ok_reads, ok_records, err_reads, corrupt_records)
+        }))
+    } else {
+        None
+    };
 
     let mut handles = Vec::with_capacity(num_senders);
     for sender_id in 0..num_senders as u32 {
@@ -441,6 +498,16 @@ async fn main() {
     stop.store(true, Ordering::Relaxed);
     for h in handles {
         let _ = h.await;
+    }
+    if let Some(rh) = live_reader_handle {
+        let (ok_reads, ok_records, err_reads, corrupt_records) = rh.await.unwrap_or((0, 0, 1, 0));
+        println!(
+            "LIVE_READ_DONE ok_reads={ok_reads} ok_records={ok_records} err_reads={err_reads} corrupt_records={corrupt_records}"
+        );
+        if corrupt_records > 0 || ok_reads == 0 {
+            eprintln!("FAIL: live reader failed (ok_reads={ok_reads}, corrupt={corrupt_records})");
+            std::process::exit(1);
+        }
     }
 
     let elapsed = start.elapsed().as_secs_f64();
