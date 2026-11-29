@@ -44,6 +44,10 @@ pub const FLAG_FLUSHED: u8 = 0x04;
 /// with SM's authoritative committed `end_offset`.
 const FLAG_SEAL_FLUSH_PENDING: u8 = 0x08;
 
+/// Secondary CRC32 checksum verification failed — this replica's extent data
+/// is corrupted and must never be served to readers or uploaded to S3.
+const FLAG_CORRUPT: u8 = 0x10;
+
 /// Owns the raw heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
 /// even after the `Extent` is dropped.
@@ -450,6 +454,16 @@ impl Extent {
             .fetch_and(!FLAG_SEAL_FLUSH_PENDING, Ordering::AcqRel)
             & FLAG_SEAL_FLUSH_PENDING
             != 0
+    }
+
+    /// Mark this extent as corrupted after a Secondary CRC32 verification mismatch.
+    pub fn mark_corrupt(&self) {
+        self.flags.fetch_or(FLAG_CORRUPT, Ordering::Release);
+    }
+
+    /// Whether this extent failed CRC32 verification and is marked corrupted.
+    pub fn is_corrupt(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_CORRUPT != 0
     }
 
     /// Timestamp when this extent was marked flushed to S3, if flushed.

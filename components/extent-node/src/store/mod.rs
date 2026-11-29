@@ -444,7 +444,7 @@ impl RequestHandler for ExtentNodeStore {
             Opcode::QueryOffset => Some(self.handle_query_offset(frame)),
             Opcode::SealExtentNode => match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit { .. } => Some(self.handle_seal_commit(frame)),
-                _ => Some(self.handle_seal(frame)),
+                _ => Some(self.handle_seal(frame).await),
             },
             Opcode::RegisterExtent => Some(self.handle_register_extent(frame)),
             Opcode::Connect => Some(Frame::new(

@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::{ErrorCode, ExtentId, StorageClass};
-use log::{info, warn};
+use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::ExtentNodeStore;
@@ -63,7 +63,7 @@ impl ExtentNodeStore {
         )
     }
 
-    pub(crate) fn handle_seal(&self, frame: Frame) -> Frame {
+    pub(crate) async fn handle_seal(&self, frame: Frame) -> Frame {
         // Parse SealExtentNodePrepare fields.
         let (request_id, stream_id, epoch, extent_id_from, req_start_offset) =
             match &frame.variable_header {
@@ -90,17 +90,57 @@ impl ExtentNodeStore {
                 }
             };
 
+        // Fence `epoch` immediately BEFORE draining in-flight writers so no new
+        // append or concurrent `seal_and_create` can enter or allocate a new
+        // extent in `epoch` while we drain.
+        {
+            let guard = self.streams.pin();
+            match guard.get(&stream_id) {
+                Some(stream) => stream.mark_epoch_sealed(epoch),
+                None => {
+                    // Stream not found. The SM is sealing a secondary that never received
+                    // any Forward frames — respond with start_offset to indicate zero
+                    // committed records for quorum.
+                    info!(
+                        "seal for absent stream {} epoch {}: responding with start_offset={req_start_offset}",
+                        stream_id, epoch
+                    );
+                    return Frame::new(
+                        VariableHeader::SealExtentNodeResp {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            extent_id: extent_id_from,
+                            start_offset: req_start_offset,
+                            end_offset: req_start_offset,
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Drain any already-active stream-level writers asynchronously without
+        // blocking a Tokio worker thread (papaya pin guard dropped across .await).
+        loop {
+            let inflight = {
+                let guard = self.streams.pin();
+                match guard.get(&stream_id) {
+                    Some(stream) => stream.in_flight().load(Ordering::Acquire),
+                    None => 0,
+                }
+            };
+            if inflight == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let _transition = self.role_transition.write().unwrap();
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
             None => {
-                // Stream not found. The SM is sealing a secondary that never received
-                // any Forward frames — respond with start_offset to indicate zero
-                // committed records for quorum.
-                info!(
-                    "seal for absent stream {} epoch {}: responding with start_offset={req_start_offset}",
-                    stream_id, epoch
-                );
                 return Frame::new(
                     VariableHeader::SealExtentNodeResp {
                         request_id,
@@ -114,27 +154,6 @@ impl ExtentNodeStore {
                 );
             }
         };
-
-        // Wait for any active stream-level writer to finish before sealing.
-        // With papaya, Stream is internally mutable via RwLock, but an
-        // existing writer may have already started (in_flight > 0).
-        {
-            let mut spin_count = 0u32;
-            loop {
-                let inflight = stream.in_flight().load(Ordering::Acquire);
-                if inflight == 0 {
-                    break;
-                }
-                if spin_count < 6 {
-                    for _ in 0..(1 << spin_count) {
-                        std::hint::spin_loop();
-                    }
-                } else {
-                    std::thread::yield_now();
-                }
-                spin_count += 1;
-            }
-        }
 
         // Find the LAST MUTABLE extent for (stream_id, epoch).
         // Only seal extents at the requested epoch — newer epochs are untouched.
@@ -166,29 +185,25 @@ impl ExtentNodeStore {
         match stream.seal(active_id, None) {
             Some((start_offset, end_offset)) => {
                 let sealed_extent_id = active_id;
-                let _ = stream;
+                // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
+                // authoritative committed `end_offset` so local uncommitted records
+                // beyond quorum are never flushed to S3 under a mismatched key.
+                if stream.storage_class() == StorageClass::S3
+                    && self.primary_replica_at(stream_id, epoch).is_some()
+                {
+                    stream.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
+                }
+                drop(guard);
+                drop(_transition);
+
                 info!(
                     "sealed extent {} for stream {}, start_offset={start_offset}, end_offset={end_offset}",
                     sealed_extent_id, stream_id
                 );
                 // Primary seals finalize CRC32 — send checksum to secondaries inline.
+                // (Must run after releasing `role_transition.write()` because
+                // `send_forward_checksum` acquires `role_transition.read()`.)
                 self.send_forward_checksum(stream_id, sealed_extent_id);
-
-                // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
-                // authoritative committed `end_offset` so local uncommitted records
-                // beyond quorum are never flushed to S3 under a mismatched key.
-                let is_s3 = self
-                    .streams
-                    .pin()
-                    .get(&stream_id)
-                    .map(|s| s.storage_class() == StorageClass::S3)
-                    .unwrap_or(false);
-                if is_s3
-                    && self.primary_replica_at(stream_id, epoch).is_some()
-                    && let Some(s) = self.streams.pin().get(&stream_id)
-                {
-                    s.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
-                }
 
                 // Build payload with predecessor extents (extent_id >= extent_id_from AND < sealed).
                 let payload = self.build_seal_predecessor_payload(
@@ -353,6 +368,13 @@ impl ExtentNodeStore {
                         );
                         return false;
                     }
+                    if ext.is_corrupt() {
+                        error!(
+                            "FlushExtent: refusing to flush corrupt extent (CRC32 mismatch): stream={} extent={}",
+                            stream_id, extent_id,
+                        );
+                        return false;
+                    }
                     if ext.is_flushed() {
                         return false;
                     }
@@ -503,9 +525,13 @@ impl ExtentNodeStore {
             }
         };
 
-        // Explicit SM seal commit must cancel any deferred backpressure successor
-        // so this sealed epoch can never auto-resume.
+        // Explicit SM seal commit must fence the epoch and cancel any deferred
+        // backpressure successor so this sealed epoch can never auto-resume.
+        stream.mark_epoch_sealed(epoch);
         stream.clear_deferred_successor();
+        if stream.epoch() == epoch {
+            stream.deactivate_ack_queue();
+        }
 
         let mut should_flush = false;
         let mut flush_start_offset = start_offset;

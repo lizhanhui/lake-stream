@@ -272,15 +272,22 @@ impl AckQueueInner {
         if idx >= MAX_SECONDARIES {
             return;
         }
-        if self.extents[idx] != Some(extent_id) {
-            self.extents[idx] = Some(extent_id);
-            self.acked[idx] = offset;
+        if let Some(prev_extent) = self.extents[idx]
+            && extent_id.0 < prev_extent.0
+        {
+            // Delayed watermark from an older extent must never regress `acked[idx]`.
             return;
         }
         let current = self.acked[idx];
-        if current == u64::MAX || offset > current {
-            self.acked[idx] = offset;
+        if current != u64::MAX && offset <= current {
+            // Within an epoch, logical stream offsets are strictly monotonic across extents.
+            if self.extents[idx].is_none_or(|prev| extent_id.0 > prev.0) {
+                self.extents[idx] = Some(extent_id);
+            }
+            return;
         }
+        self.extents[idx] = Some(extent_id);
+        self.acked[idx] = offset;
     }
 
     /// Drain all pending ACKs that have reached quorum, sending AppendAck
@@ -384,5 +391,32 @@ impl Debug for AckQueueInner {
             .field("acked", &self.acked)
             .field("required_acks", &self.required_acks)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watermark_is_monotonic_across_extents() {
+        let aq = AckQueue::new(1);
+        aq.activate(Epoch(0), 1);
+
+        // Advance on extent 5 to offset 5000.
+        aq.update_watermark(Epoch(0), ExtentId(5), 0, 5000);
+        assert_eq!(aq.lock_inner().quorum_offset(), Some(5000));
+
+        // Delayed watermark from older extent 4 must NOT regress acked offset.
+        aq.update_watermark(Epoch(0), ExtentId(4), 0, 3000);
+        assert_eq!(aq.lock_inner().quorum_offset(), Some(5000));
+
+        // Advance onto successor extent 6 at offset 5001.
+        aq.update_watermark(Epoch(0), ExtentId(6), 0, 5001);
+        assert_eq!(aq.lock_inner().quorum_offset(), Some(5001));
+
+        // Duplicate/lower offset on extent 6 must NOT regress acked offset.
+        aq.update_watermark(Epoch(0), ExtentId(6), 0, 5000);
+        assert_eq!(aq.lock_inner().quorum_offset(), Some(5001));
     }
 }

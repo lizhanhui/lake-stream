@@ -418,6 +418,11 @@ pub struct Stream {
     /// Guards against spawning duplicate background standby allocations for
     /// this stream concurrently.
     prealloc_in_flight: Arc<AtomicBool>,
+
+    /// Highest epoch fenced by an explicit SM seal (`u64::MAX` = none).
+    /// Prevents concurrent appends or autonomous `seal_and_create` rollovers
+    /// from creating new extents in an epoch that SM has already sealed.
+    sealed_epoch: AtomicU64,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -461,7 +466,36 @@ impl Stream {
                 deferred_successor: None,
             })),
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
+            sealed_epoch: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Fence `epoch` (and any lower epoch) against further appends or autonomous
+    /// rollovers once SM initiates a seal for `epoch`.
+    pub fn mark_epoch_sealed(&self, epoch: Epoch) {
+        let target = epoch.0 as u64;
+        let mut cur = self.sealed_epoch.load(Ordering::Acquire);
+        loop {
+            if cur != u64::MAX && cur >= target {
+                return;
+            }
+            match self.sealed_epoch.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Whether `epoch` has been fenced by an explicit SM seal.
+    #[inline]
+    pub fn is_epoch_sealed(&self, epoch: Epoch) -> bool {
+        let s = self.sealed_epoch.load(Ordering::Acquire);
+        s != u64::MAX && (epoch.0 as u64) <= s
     }
 
     /// Spawn a background blocking task to pre-allocate one standby arena of
@@ -721,18 +755,22 @@ impl Stream {
             );
             for tx in &inner.downstream_txs[..n - 1] {
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
-                    log::warn!(
-                        "downstream channel full for stream={}, dropping forward init frame (secondary will fall behind)",
-                        self.id
+                    log::error!(
+                        "downstream channel full for stream={} extent={} epoch={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
+                        self.id,
+                        extent_id,
+                        epoch
                     );
                 }
             }
             if let Err(mpsc::error::TrySendError::Full(_)) =
                 inner.downstream_txs[n - 1].try_send(init)
             {
-                log::warn!(
-                    "downstream channel full for stream={}, dropping forward init frame (secondary will fall behind)",
-                    self.id
+                log::error!(
+                    "downstream channel full for stream={} extent={} epoch={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
+                    self.id,
+                    extent_id,
+                    epoch
                 );
             }
         }
@@ -740,18 +778,22 @@ impl Stream {
         for frame in frames {
             for tx in &inner.downstream_txs[..n - 1] {
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
-                    log::warn!(
-                        "downstream channel full for stream={}, dropping forward frame (secondary will fall behind)",
-                        self.id
+                    log::error!(
+                        "downstream channel full for stream={} extent={} epoch={}, dropping forward frame (secondary will quarantine until epoch seal)",
+                        self.id,
+                        extent_id,
+                        epoch
                     );
                 }
             }
             if let Err(mpsc::error::TrySendError::Full(_)) =
                 inner.downstream_txs[n - 1].try_send(frame)
             {
-                log::warn!(
-                    "downstream channel full for stream={}, dropping forward frame (secondary will fall behind)",
-                    self.id
+                log::error!(
+                    "downstream channel full for stream={} extent={} epoch={}, dropping forward frame (secondary will quarantine until epoch seal)",
+                    self.id,
+                    extent_id,
+                    epoch
                 );
             }
         }
@@ -798,6 +840,16 @@ impl Stream {
             }
             .build()
         })?;
+
+        if extent.is_corrupt() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} failed CRC32 verification (corrupt)",
+                    self.id, extent_id
+                ),
+            }
+            .build());
+        }
 
         // Check offset is within this extent's readable range (bounded by seal limit).
         let end_offset = extent.next_offset().0;
@@ -938,16 +990,16 @@ impl Stream {
         // Send clones to all but the last, move the original to the last.
         for tx in &inner.downstream_txs[..n - 1] {
             if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
-                log::warn!(
-                    "downstream channel full for stream {}, dropping forward frame",
+                log::error!(
+                    "downstream channel full for stream {}, dropping forward frame (secondary will quarantine until epoch seal)",
                     self.id,
                 );
             }
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = inner.downstream_txs[n - 1].try_send(frame)
         {
-            log::warn!(
-                "downstream channel full for stream {}, dropping forward frame",
+            log::error!(
+                "downstream channel full for stream {}, dropping forward frame (secondary will quarantine until epoch seal)",
                 self.id,
             );
         }

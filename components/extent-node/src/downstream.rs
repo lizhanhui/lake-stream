@@ -213,7 +213,7 @@ async fn downstream_writer_task(
         let reader_store = Arc::clone(&store);
         let reader_addr = addr.clone();
         let reader_shutdown = shutdown_rx.resubscribe();
-        let reader_handle = tokio::spawn(async move {
+        let mut reader_handle = tokio::spawn(async move {
             downstream_reader_inline(reader_addr, read_half, reader_store, reader_shutdown).await;
         });
 
@@ -222,10 +222,16 @@ async fn downstream_writer_task(
         let mut header_buf = BytesMut::with_capacity(4096);
         let mut pending_frames: Vec<Frame> = Vec::with_capacity(64);
         loop {
-            // Wait for the first frame (or shutdown / channel closed).
+            // Wait for the first frame, reader disconnect, or shutdown.
+            // Watching `reader_handle` ensures an idle TCP half-close / remote
+            // restart triggers prompt reconnection instead of lingering half-open.
             let first = tokio::select! {
                 biased;
                 _ = shutdown_rx.recv() => { should_exit = true; break; }
+                _ = &mut reader_handle => {
+                    warn!("reader for secondary {addr} exited; ending writer session to reconnect");
+                    break;
+                }
                 frame = rx.recv() => match frame {
                     Some(f) => f,
                     None => { should_exit = true; break; } // channel closed

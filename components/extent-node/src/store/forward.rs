@@ -6,7 +6,7 @@ use common::config::{
 };
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StreamId};
-use log::{info, warn};
+use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::{ExtentNodeStore, ReplicaInfo};
@@ -244,6 +244,7 @@ impl ExtentNodeStore {
         if let Some(prev_eid) = prev_extent_to_seal
             && let Some(stream) = self.streams.pin().get(&stream_id)
         {
+            let mut crc_mismatch = false;
             stream.with_extent(prev_eid, |ext| {
                 if !ext.is_sealed() {
                     ext.seal(Some(start_offset.0));
@@ -256,14 +257,20 @@ impl ExtentNodeStore {
                         );
                     }
                     Some(false) => {
-                        warn!(
-                            "CRC32 checksum mismatch (on successor init): stream={}, extent={}",
+                        error!(
+                            "CRC32 checksum mismatch (on successor init) — marking extent corrupt and quarantining: stream={}, extent={}",
                             stream_id, prev_eid,
                         );
+                        ext.mark_corrupt();
+                        crc_mismatch = true;
                     }
                     None => {}
                 }
             });
+            if crc_mismatch {
+                self.quarantine_forwarding(stream_id, epoch);
+                return;
+            }
         }
 
         self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity);
@@ -438,6 +445,7 @@ impl ExtentNodeStore {
 
         // Check if deferred CRC32 verification can now complete.
         // Also read the contiguous watermark for the response.
+        let mut crc_mismatch = false;
         let watermark = stream.with_extent(extent_id, |extent| {
             match extent.try_verify_checksum() {
                 Some(true) => {
@@ -447,15 +455,21 @@ impl ExtentNodeStore {
                     );
                 }
                 Some(false) => {
-                    warn!(
-                        "CRC32 checksum mismatch (deferred): stream={}, extent={}",
+                    error!(
+                        "CRC32 checksum mismatch (deferred) — marking extent corrupt and quarantining: stream={}, extent={}",
                         stream_id, extent_id,
                     );
+                    extent.mark_corrupt();
+                    crc_mismatch = true;
                 }
                 None => {} // not ready yet
             }
             extent.last_offset()
         })??;
+        if crc_mismatch {
+            self.quarantine_forwarding(stream_id, epoch);
+            return None;
+        }
 
         Some(Frame::new(
             VariableHeader::Watermark {
@@ -568,10 +582,13 @@ impl ExtentNodeStore {
                         );
                     }
                     Some(false) => {
-                        warn!(
-                            "CRC32 checksum mismatch (deferred): stream={}, extent={}",
+                        error!(
+                            "CRC32 checksum mismatch (deferred) — marking extent corrupt and quarantining: stream={}, extent={}",
                             stream_id, extent_id,
                         );
+                        stream.with_extent(extent_id, |ext| ext.mark_corrupt());
+                        self.quarantine_forwarding(stream_id, epoch);
+                        return None;
                     }
                     None => {}
                 }
@@ -695,10 +712,13 @@ impl ExtentNodeStore {
                         );
                     }
                     Some(false) => {
-                        warn!(
-                            "CRC32 checksum mismatch (deferred): stream={}, extent={}",
+                        error!(
+                            "CRC32 checksum mismatch (deferred) — marking extent corrupt and quarantining: stream={}, extent={}",
                             stream_id, extent_id,
                         );
+                        stream.with_extent(extent_id, |ext| ext.mark_corrupt());
+                        self.quarantine_forwarding(stream_id, epoch);
+                        return None;
                     }
                     None => {}
                 }
@@ -788,6 +808,7 @@ impl ExtentNodeStore {
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
+        let mut crc_mismatch = false;
         let found = stream.with_extent(extent_id, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             extent.try_advance_committed();
@@ -799,11 +820,13 @@ impl ExtentNodeStore {
                     );
                 }
                 Some(false) => {
-                    warn!(
-                        "CRC32 checksum mismatch: stream={}, extent={}, \
+                    error!(
+                        "CRC32 checksum mismatch — marking extent corrupt and quarantining: stream={}, extent={}, \
                          primary_crc32={:#010x}, primary_bytes={}",
                         stream_id, extent_id, primary_crc32, primary_committed_bytes,
                     );
+                    extent.mark_corrupt();
+                    crc_mismatch = true;
                 }
                 None => {
                     info!(
@@ -814,6 +837,9 @@ impl ExtentNodeStore {
                 }
             }
         });
+        if crc_mismatch {
+            self.quarantine_forwarding(stream_id, epoch);
+        }
         if found.is_none() {
             warn!(
                 "ForwardChecksum for unknown extent {} on stream {}",

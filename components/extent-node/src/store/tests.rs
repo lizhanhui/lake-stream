@@ -3454,3 +3454,183 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
             .has_deferred_successor()
     );
 }
+
+#[tokio::test]
+async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
+    let store = ExtentNodeStore::new();
+    let sid = register_stream(&store, 44, 1).await;
+    append_n(&store, sid, 2).await;
+
+    // SM seals epoch 0.
+    let end = seal_via_rpc(&store, sid, ExtentId(1)).await;
+    assert_eq!(end, 2);
+
+    // Epoch 0 is now fenced: autonomous seal_and_create must skip and new appends fail.
+    assert!(matches!(
+        store.seal_and_create(sid, crate::stream::SealReason::ExtentFull),
+        crate::stream::SealOutcome::Skipped
+    ));
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 99,
+                    stream_id: sid,
+                    epoch: Epoch(0),
+                },
+                Some(Bytes::from_static(b"blocked")),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+
+    // Re-registering at epoch 1 unblocks writes cleanly.
+    let reg_e1 = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 100,
+            extent_id: ExtentId(2),
+            role: 0,
+            start_offset: Offset(2),
+            config: StreamConfig {
+                stream_id: sid,
+                replication_factor: 1,
+                epoch: Epoch(1),
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                },
+            },
+        },
+        Some(rpc::payload::build_register_extent_payload(&[])),
+    );
+    let ack = store.handle_frame(reg_e1, None).await.unwrap();
+    assert!(!ack.is_error_response());
+
+    let ok_append = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 101,
+                    stream_id: sid,
+                    epoch: Epoch(1),
+                },
+                Some(Bytes::from_static(b"allowed-e1")),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ok_append.is_error_response());
+}
+
+#[tokio::test]
+async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_flush() {
+    let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_tx(flush_tx);
+
+    let sid = StreamId(45);
+    // Secondary receives ForwardInitExtent + 1 Forward record.
+    let init = Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id: sid,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: Offset(0),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 4096,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+        },
+        None,
+    );
+    store.handle_frame(init, None).await;
+
+    let fwd = Frame::new(
+        VariableHeader::Forward {
+            stream_id: sid,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            offset: Offset(0),
+            byte_pos: 0,
+        },
+        Some(Bytes::from_static(b"hello")),
+    );
+    let wm = store.handle_frame(fwd, None).await;
+    assert!(wm.is_some());
+
+    // Deliver a intentionally wrong CRC32 checksum with exact byte length (4 + 5 = 9).
+    let bad_cs = Frame::new(
+        VariableHeader::ForwardChecksum {
+            stream_id: sid,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            checksum: 0xDEAD_BEEF,
+            committed_bytes: 9,
+        },
+        None,
+    );
+    store.handle_frame(bad_cs, None).await;
+
+    // 1. Extent must be marked corrupt and stream epoch quarantined.
+    let is_corrupt = store
+        .streams
+        .pin()
+        .get(&sid)
+        .and_then(|s| s.with_extent(ExtentId(1), |e| e.is_corrupt()))
+        .unwrap();
+    assert!(is_corrupt);
+    assert!(store.forwarding_quarantined(sid, Epoch(0)));
+
+    // 2. Local Read must refuse to serve corrupted bytes.
+    let read_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 200,
+                    stream_id: sid,
+                    extent_id: ExtentId(1),
+                    offset: Offset(0),
+                    count: 10,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(read_resp.is_error_response());
+
+    // 3. DR FlushExtent must refuse to upload corrupted bytes to S3.
+    let flush_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::FlushExtent {
+                    request_id: 201,
+                    stream_id: sid,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                    end_offset: 1,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!flush_resp.is_error_response());
+    assert!(
+        flush_rx.try_recv().is_err(),
+        "corrupt extent must never be enqueued for S3 DR flush"
+    );
+}

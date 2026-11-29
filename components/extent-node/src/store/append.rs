@@ -76,6 +76,18 @@ impl ExtentNodeStore {
                     ExtentId(0),
                 ));
             }
+            if stream.is_epoch_sealed(epoch) {
+                let extent_id = stream
+                    .last_sealed_extent_at_epoch(epoch)
+                    .map(|(id, _, _)| id)
+                    .unwrap_or(ExtentId(0));
+                return Some(Frame::error_from_request(
+                    &frame,
+                    ErrorCode::ExtentSealed,
+                    "epoch is sealed",
+                    extent_id,
+                ));
+            }
 
             // Only an explicitly registered Primary may mutate stream data. A stream
             // can exist before ReplicaInfo is published when ForwardInitExtent wins
@@ -1124,6 +1136,9 @@ impl ExtentNodeStore {
     pub(crate) fn seal_and_create(&self, stream_id: StreamId, reason: SealReason) -> SealOutcome {
         let _transition = self.role_transition.read().unwrap();
         if let Some(stream) = self.streams.pin().get(&stream_id) {
+            if stream.is_epoch_sealed(stream.epoch()) {
+                return SealOutcome::Skipped;
+            }
             let epoch = stream.epoch();
             if self.primary_replica_at(stream_id, epoch).is_none() {
                 return SealOutcome::Skipped;
@@ -1479,6 +1494,21 @@ impl ExtentNodeStore {
                         ErrorCode::EpochStale,
                         &format!("epoch stale: client={}, current={}", client_epoch, epoch),
                         ExtentId(0),
+                    ));
+                }
+                return responses;
+            }
+            if stream.is_epoch_sealed(epoch) {
+                let extent_id = stream
+                    .last_sealed_extent_at_epoch(epoch)
+                    .map(|(id, _, _)| id)
+                    .unwrap_or(ExtentId(0));
+                for frame in frames {
+                    responses.push(Frame::error_from_request(
+                        frame,
+                        ErrorCode::ExtentSealed,
+                        "epoch is sealed",
+                        extent_id,
                     ));
                 }
                 return responses;
