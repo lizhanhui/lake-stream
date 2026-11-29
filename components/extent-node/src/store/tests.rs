@@ -4269,3 +4269,133 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
         store.allocated_arena_bytes()
     );
 }
+
+#[tokio::test]
+async fn seal_resp_reports_has_primary_state_accurately() {
+    // Regression test for ISSUE3-001:
+    // - Absent (restarted) EN replies has_primary_state == false
+    // - Registered Primary replies has_primary_state == true (and on idempotent retry)
+    // - Secondary replies has_primary_state == false
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(701);
+
+    // 1. Absent stream (restarted EN) -> has_primary_state = false.
+    let absent_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 1,
+                    stream_id,
+                    epoch: Epoch(0),
+                    extent_id_from: ExtentId(1),
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    match absent_resp.variable_header {
+        VariableHeader::SealExtentNodeResp {
+            has_primary_state, ..
+        } => assert!(
+            !has_primary_state,
+            "absent/restarted EN must set has_primary_state=false"
+        ),
+        other => panic!("unexpected resp: {other:?}"),
+    }
+
+    // 2. Registered Primary -> has_primary_state = true (initial & retry).
+    let primary_sid = StreamId(702);
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 2,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: test_config(primary_sid.0, 1),
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reg.is_error_response());
+
+    for req_id in [3u32, 4u32] {
+        let resp = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::SealExtentNodePrepare {
+                        request_id: req_id,
+                        stream_id: primary_sid,
+                        epoch: Epoch(0),
+                        extent_id_from: ExtentId(1),
+                        start_offset: 0,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        match resp.variable_header {
+            VariableHeader::SealExtentNodeResp {
+                has_primary_state, ..
+            } => assert!(
+                has_primary_state,
+                "live Primary must set has_primary_state=true (req_id={req_id})"
+            ),
+            other => panic!("unexpected resp: {other:?}"),
+        }
+    }
+
+    // 3. Secondary -> has_primary_state = false.
+    let sec_sid = StreamId(703);
+    store.handle_forward_init_extent(Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id: sec_sid,
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: Offset(0),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 4096,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+            enable_extent_pool: false,
+        },
+        None,
+    ));
+    let sec_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 5,
+                    stream_id: sec_sid,
+                    epoch: Epoch(0),
+                    extent_id_from: ExtentId(1),
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    match sec_resp.variable_header {
+        VariableHeader::SealExtentNodeResp {
+            has_primary_state, ..
+        } => assert!(
+            !has_primary_state,
+            "Secondary must set has_primary_state=false"
+        ),
+        other => panic!("unexpected resp: {other:?}"),
+    }
+}

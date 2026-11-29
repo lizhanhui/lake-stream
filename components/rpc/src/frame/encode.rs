@@ -504,6 +504,7 @@ impl Frame {
                 start_offset,
                 end_offset,
                 predecessors,
+                has_primary_state,
             } => {
                 let preds_off = build_fb_extent_summaries(fbb, predecessors);
                 (
@@ -518,6 +519,7 @@ impl Frame {
                             start_offset: *start_offset,
                             end_offset: *end_offset,
                             predecessors: preds_off,
+                            has_primary_state: *has_primary_state,
                         },
                     )
                     .as_union_value(),
@@ -693,6 +695,7 @@ impl Frame {
                 heartbeat_interval_ms,
                 availability_zone,
                 placement_group,
+                incarnation_id,
             } => {
                 let node_id_off = fbb.create_string(node_id);
                 let addr_off = fbb.create_string(addr);
@@ -711,6 +714,7 @@ impl Frame {
                             heartbeat_interval_ms: *heartbeat_interval_ms,
                             availability_zone: az_off,
                             placement_group: pg_off,
+                            incarnation_id: *incarnation_id,
                         },
                     )
                     .as_union_value(),

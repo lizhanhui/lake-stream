@@ -705,6 +705,7 @@ impl StreamClient {
                 heartbeat_interval_ms,
                 availability_zone: availability_zone.to_string(),
                 placement_group: placement_group.to_string(),
+                incarnation_id: 0,
             },
             None,
         );

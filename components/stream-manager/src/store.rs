@@ -18,15 +18,41 @@ use server::handler::RequestHandler;
 
 /// Seal an ExtentNode's extent and return the sealed extent info.
 ///
+/// Primary seal probe timeout in Phase 1 before falling back to Secondary quorum
+/// (`docs/design.md`, ISSUE3-004). Only applied when `rf >= 2` (when secondaries exist).
+const PRIMARY_SEAL_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Parsed reply from `SealExtentNodePrepare`.
+struct SealPrepareReply {
+    extent_id: ExtentId,
+    start_offset: u64,
+    end_offset: u64,
+    predecessors: Vec<common::types::ExtentSummary>,
+    has_primary_state: bool,
+}
+
+/// Authoritative result of sealing `(stream_id, epoch)` across Primary / Secondary quorum.
+#[derive(Debug, Clone)]
+pub struct SealResolution {
+    pub sealed_extent_id: ExtentId,
+    pub sealed_start_offset: u64,
+    pub end_offset: u64,
+    /// True when Primary was unreachable, timed out, or restarted in-place without
+    /// Primary state for the sealed epoch (requiring immediate DR flush on S3 streams).
+    pub primary_lost_state: bool,
+    /// Authoritative sealed extents (autonomous predecessors + sealed tail) to be
+    /// persisted atomically inside `bump_epoch_and_seal_allocate`.
+    pub reconciled_extents: Vec<(ExtentId, u64, u64, common::types::ExtentState)>,
+}
+
 /// Sends SealExtentNodePrepare to the EN and parses SealExtentNodeResp.
-/// Returns (sealed_extent_id, start_offset, end_offset, optional payload with predecessor extents).
 async fn seal_extent_node_static(
     addr: &str,
     stream_id: StreamId,
     epoch: Epoch,
     extent_id_from: ExtentId,
     start_offset: u64,
-) -> Result<(ExtentId, u64, u64, Vec<common::types::ExtentSummary>), StorageError> {
+) -> Result<SealPrepareReply, StorageError> {
     let client = client::StreamClient::connect(addr).await.map_err(|e| {
         InternalSnafu {
             message: format!("connect to ExtentNode {addr} for Seal: {e}"),
@@ -67,8 +93,15 @@ async fn seal_extent_node_static(
             start_offset: so,
             end_offset,
             predecessors,
+            has_primary_state,
             ..
-        } => Ok((extent_id, so, end_offset, predecessors)),
+        } => Ok(SealPrepareReply {
+            extent_id,
+            start_offset: so,
+            end_offset,
+            predecessors,
+            has_primary_state,
+        }),
         other => Err(InternalSnafu {
             message: format!(
                 "ExtentNode {addr} returned unexpected response: {:?}",
@@ -424,49 +457,59 @@ impl RequestHandler for StreamManagerStore {
 }
 
 impl StreamManagerStore {
-    /// ExtentNode Connect: register node identity and AZ / placement-group topology.
+    /// ExtentNode Connect: register node identity, process incarnation, and AZ / placement-group topology.
     async fn handle_connect(&self, frame: Frame) -> Frame {
-        let (request_id, node_id, addr, interval_ms, availability_zone, placement_group) =
-            match &frame.variable_header {
-                VariableHeader::Connect {
-                    request_id,
-                    node_id,
-                    addr,
-                    heartbeat_interval_ms,
-                    availability_zone,
-                    placement_group,
-                } if !node_id.is_empty() && !addr.is_empty() => (
-                    *request_id,
-                    node_id.as_str(),
-                    addr.as_str(),
-                    *heartbeat_interval_ms,
-                    availability_zone.as_str(),
-                    placement_group.as_str(),
-                ),
-                _ => {
-                    return Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        "invalid Connect metadata: node_id and addr are required",
-                        ExtentId(0),
-                    );
-                }
-            };
+        let (
+            request_id,
+            node_id,
+            addr,
+            interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+        ) = match &frame.variable_header {
+            VariableHeader::Connect {
+                request_id,
+                node_id,
+                addr,
+                heartbeat_interval_ms,
+                availability_zone,
+                placement_group,
+                incarnation_id,
+            } if !node_id.is_empty() && !addr.is_empty() => (
+                *request_id,
+                node_id.as_str(),
+                addr.as_str(),
+                *heartbeat_interval_ms,
+                availability_zone.as_str(),
+                placement_group.as_str(),
+                *incarnation_id,
+            ),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid Connect metadata: node_id and addr are required",
+                    ExtentId(0),
+                );
+            }
+        };
 
         match self
             .store
-            .register_node(
+            .register_node_with_incarnation(
                 node_id,
                 addr,
                 interval_ms,
                 availability_zone,
                 placement_group,
+                incarnation_id,
             )
             .await
         {
             Ok(()) => {
                 info!(
-                    "ExtentNode registered: node_id={node_id}, addr={addr}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
+                    "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
                 Frame::new(VariableHeader::ConnectAck { request_id }, None)
             }
@@ -771,23 +814,31 @@ impl StreamManagerStore {
         self.handle_epoch_seal(request_id, stream_id, epoch).await
     }
 
-    /// Resolve the committed `(sealed_extent_id, sealed_start_offset, end_offset)`
-    /// for a client-initiated or failover seal.
+    /// Resolve the authoritative committed `(sealed_extent_id, sealed_start_offset, end_offset)`
+    /// and any autonomous predecessor extents for a client-initiated or failover seal.
     ///
-    /// **Phase 1** — Seal primary with a short timeout (100ms). If the primary is
-    /// alive (common case), it returns its sealed extent and committed offset.
+    /// **Phase 1** — Single bounded Primary probe (`PRIMARY_SEAL_PROBE_TIMEOUT = 100ms`
+    /// for replicated streams `rf >= 2`, or standard RPC timeout for `rf == 1`).
+    /// The Primary's reply is accepted ONLY when `reply.has_primary_state` proves it
+    /// still holds live in-memory Primary state for `(stream_id, epoch)` (or when
+    /// `rf == 1` has no secondaries). An in-place restarted Primary replies with
+    /// `has_primary_state = false` and is rejected rather than truncating acknowledged
+    /// records surviving on Secondaries (ISSUE3-001).
     ///
-    /// **Fallback** — If the primary is unreachable (timeout/error), seal ALL
-    /// replicas concurrently and require a strict intersecting seal quorum of
-    /// `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` secondaries (preventing
-    /// split-brain for RF >= 3 and recovering the highest autonomous extent/offset).
+    /// **Fallback** — If the Primary is unreachable, timed out, or lost state, seal
+    /// **Secondaries only** (never re-probing the failed Primary — ISSUE3-004) and
+    /// require a strict intersecting seal quorum of
+    /// `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1`.
+    ///
+    /// Reconciled extents are returned in [`SealResolution::reconciled_extents`] so the
+    /// caller persists them atomically inside `bump_epoch_and_seal_allocate` (ISSUE3-002).
     pub async fn resolve_committed_offset(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
         start_offset: u64,
         epoch: Epoch,
-    ) -> Result<(ExtentId, u64, u64), StorageError> {
+    ) -> Result<SealResolution, StorageError> {
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
         if replicas.is_empty() {
             return Err(InternalSnafu {
@@ -798,6 +849,8 @@ impl StreamManagerStore {
             }
             .build());
         }
+
+        let rf = replicas.len();
 
         // Partition replicas into primary and secondaries.
         let mut primary_addr: Option<String> = None;
@@ -810,57 +863,68 @@ impl StreamManagerStore {
             }
         }
 
-        // Phase 1: Seal primary with short timeout (100ms).
+        // Phase 1: Single bounded Primary probe (100ms for RF>=2; standard timeout for RF=1).
+        let primary_probe_timeout = if rf >= 2 {
+            PRIMARY_SEAL_PROBE_TIMEOUT
+        } else {
+            Duration::from_millis(common::config::DEFAULT_SM_REQUEST_TIMEOUT_MS)
+        };
+
         if let Some(ref addr) = primary_addr {
-            let addr = addr.clone();
-            let sid = stream_id;
-            let ep = epoch;
-            let eid = extent_id;
-            let so = start_offset;
             match tokio::time::timeout(
-                Duration::from_millis(100),
-                seal_extent_node_static(&addr, sid, ep, eid, so),
+                primary_probe_timeout,
+                seal_extent_node_static(addr, stream_id, epoch, extent_id, start_offset),
             )
             .await
             {
-                Ok(Ok((sealed_eid, sealed_start, end_offset, predecessors))) => {
-                    if !predecessors.is_empty() {
-                        let extents: Vec<_> = predecessors
-                            .iter()
-                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
-                            .collect();
-                        let _ = self
-                            .store
-                            .reconcile_extents(stream_id, epoch, &extents)
-                            .await;
+                Ok(Ok(reply)) if reply.has_primary_state || rf == 1 => {
+                    let mut merged: std::collections::BTreeMap<u32, (u64, u64)> =
+                        std::collections::BTreeMap::new();
+                    for p in &reply.predecessors {
+                        if p.extent_id.0 <= reply.extent_id.0 {
+                            merged.insert(p.extent_id.0, (p.start_offset, p.end_offset));
+                        }
                     }
-                    if sealed_eid.0 > extent_id.0 {
-                        let _ = self
-                            .store
-                            .reconcile_extents(
-                                stream_id,
-                                epoch,
-                                &[(
-                                    sealed_eid,
-                                    sealed_start,
-                                    end_offset,
-                                    common::types::ExtentState::Sealed,
-                                )],
-                            )
-                            .await;
+                    if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
+                        merged.insert(reply.extent_id.0, (reply.start_offset, reply.end_offset));
                     }
+                    let reconciled_extents = merged
+                        .into_iter()
+                        .map(|(eid, (so, eo))| {
+                            (ExtentId(eid), so, eo, common::types::ExtentState::Sealed)
+                        })
+                        .collect();
                     info!(
-                        "Primary {addr} reports committed extent={} offset={end_offset} for stream {} (fast path)",
-                        sealed_eid, stream_id
+                        "Primary {addr} reports committed extent={} offset={} for stream {} (fast path, has_primary_state={})",
+                        reply.extent_id, reply.end_offset, stream_id, reply.has_primary_state
                     );
-                    return Ok((sealed_eid, sealed_start, end_offset));
+                    return Ok(SealResolution {
+                        sealed_extent_id: reply.extent_id,
+                        sealed_start_offset: reply.start_offset,
+                        end_offset: reply.end_offset,
+                        primary_lost_state: !reply.has_primary_state,
+                        reconciled_extents,
+                    });
+                }
+                Ok(Ok(reply)) => {
+                    // ISSUE3-001: RF>=2 Primary replied without live Primary state
+                    // (e.g. crashed and restarted in-place on the same pod IP/node_id).
+                    // Reject its empty reply and recover committed history from Secondaries!
+                    warn!(
+                        "Primary {addr} replied to Seal for stream {} epoch {} without primary state \
+                         (extent={}, end={}; likely restarted in-place) — ignoring and falling back to secondary quorum",
+                        stream_id, epoch, reply.extent_id, reply.end_offset
+                    );
                 }
                 Ok(Err(e)) => {
-                    warn!("Primary {addr} seal failed for stream {}: {e}", stream_id);
+                    warn!(
+                        "Primary {addr} seal failed for stream {}, falling back to secondary quorum: {e}",
+                        stream_id
+                    );
                 }
                 Err(_) => {
                     warn!(
-                        "Primary {addr} seal timed out (100ms) for stream {}, falling back to secondary quorum",
+                        "Primary {addr} seal timed out ({primary_probe_timeout:?}) for stream {}, falling back to secondary quorum",
                         stream_id
                     );
                 }
@@ -872,96 +936,77 @@ impl StreamManagerStore {
             );
         }
 
-        // Fallback: primary unreachable — seal ALL replicas concurrently.
-        let rf = replicas.len();
-
-        let mut seal_futures = Vec::new();
-        for replica in &replicas {
-            let addr = replica.node_addr.clone();
-            let role = replica.role;
-            let sid = stream_id;
-            let ep = epoch;
-            let eid = extent_id;
-            let so = start_offset;
+        // Fallback: Primary unreachable, timed out, or restarted without state —
+        // seal Secondaries ONLY (never re-probe the failed Primary — ISSUE3-004).
+        let mut seal_futures = Vec::with_capacity(secondary_replicas.len());
+        for (addr, role) in &secondary_replicas {
+            let addr = addr.clone();
+            let role = *role;
             seal_futures.push(async move {
-                let result = seal_extent_node_static(&addr, sid, ep, eid, so).await;
+                let result =
+                    seal_extent_node_static(&addr, stream_id, epoch, extent_id, start_offset).await;
                 (addr, role, result)
             });
         }
         let seal_results = future::join_all(seal_futures).await;
 
-        // Determine committed (sealed_eid, start_offset, end_offset) from responses.
-        let mut primary_resp: Option<(ExtentId, u64, u64)> = None;
         let mut secondary_resps: Vec<(ExtentId, u64, u64)> = Vec::new();
+        let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64)> =
+            std::collections::BTreeMap::new();
 
         for (addr, role, result) in &seal_results {
             match result {
-                Ok((sealed_eid, sealed_start, end_offset, predecessors)) => {
-                    if *role == 0 {
-                        info!(
-                            "Primary {addr} reports committed extent={} offset={end_offset} for stream {:?} (fallback)",
-                            sealed_eid, stream_id
-                        );
-                        primary_resp = Some((*sealed_eid, *sealed_start, *end_offset));
-                    } else {
-                        info!(
-                            "Secondary {addr} reports extent={} offset={end_offset} for stream {:?}",
-                            sealed_eid, stream_id
-                        );
-                        secondary_resps.push((*sealed_eid, *sealed_start, *end_offset));
-                    }
-                    // Reconcile predecessor extents from SealExtentNodeResp.predecessors.
-                    if !predecessors.is_empty() {
-                        let extents: Vec<_> = predecessors
-                            .iter()
-                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
-                            .collect();
-                        info!(
-                            "Reconciling {} predecessor extents from {addr} for stream {stream_id}",
-                            extents.len()
-                        );
-                        let _ = self
-                            .store
-                            .reconcile_extents(stream_id, epoch, &extents)
-                            .await;
+                Ok(reply) => {
+                    info!(
+                        "Secondary {addr} reports extent={} offset={} for stream {:?}",
+                        reply.extent_id, reply.end_offset, stream_id
+                    );
+                    secondary_resps.push((reply.extent_id, reply.start_offset, reply.end_offset));
+                    for p in &reply.predecessors {
+                        merged_preds
+                            .entry(p.extent_id.0)
+                            .and_modify(|(so, eo)| {
+                                if *so == 0 && p.start_offset > 0 {
+                                    *so = p.start_offset;
+                                }
+                                if p.end_offset > *eo {
+                                    *eo = p.end_offset;
+                                }
+                            })
+                            .or_insert((p.start_offset, p.end_offset));
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to seal ExtentNode {addr} (role={role}): {e}");
+                    warn!("Failed to seal Secondary ExtentNode {addr} (role={role}): {e}");
                 }
             }
         }
 
-        let (sealed_eid, sealed_start, committed) = if let Some(resp) = primary_resp {
-            resp
-        } else {
-            resolve_secondary_seal_quorum(rf, &secondary_resps)?
-        };
+        let (sealed_eid, sealed_start, committed) =
+            resolve_secondary_seal_quorum(rf, &secondary_resps)?;
 
-        // If the sealed replica autonomously rolled over beyond DB's `extent_id`,
-        // persist the sealed extent row itself so `bump_epoch_and_seal_allocate`
-        // seals the real tail extent instead of orphaning it.
-        if sealed_eid.0 > extent_id.0 {
-            let _ = self
-                .store
-                .reconcile_extents(
-                    stream_id,
-                    epoch,
-                    &[(
-                        sealed_eid,
-                        sealed_start,
-                        committed,
-                        common::types::ExtentState::Sealed,
-                    )],
-                )
-                .await;
+        // Keep only predecessor extents at or before the quorum-resolved tail extent,
+        // and include the tail extent itself with the exact quorum-resolved offsets.
+        merged_preds.retain(|eid, _| *eid < sealed_eid.0);
+        if sealed_eid.0 > extent_id.0 || !merged_preds.is_empty() {
+            merged_preds.insert(sealed_eid.0, (sealed_start, committed));
         }
+        let reconciled_extents = merged_preds
+            .into_iter()
+            .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
+            .collect();
 
         info!(
-            "seal_extent: resolved committed offset for extent {} stream {}: committed={committed}",
+            "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: committed={committed}",
             sealed_eid, stream_id
         );
-        Ok((sealed_eid, sealed_start, committed))
+        Ok(SealResolution {
+            sealed_extent_id: sealed_eid,
+            sealed_start_offset: sealed_start,
+            end_offset: committed,
+            primary_lost_state: true,
+            reconciled_extents,
+        })
     }
 
     /// QueryOffset on StreamManager: return the total logical end offset for a stream.
@@ -1437,68 +1482,24 @@ impl StreamManagerStore {
             .build());
         }
 
-        // Phase 1: Seal the Primary EN (or fall back to secondary quorum if unreachable).
-        let (sealed_extent_id, sealed_start_offset, end_offset, primary_unreachable) =
-            match seal_extent_node_static(
-                &primary_addr,
+        // Phase 1 + Fallback: single bounded Primary probe (100ms for RF>=2) with
+        // Primary continuity verification (ISSUE3-001) and Secondary-only fallback
+        // (ISSUE3-004). Reconciled extents are persisted atomically inside
+        // `bump_epoch_and_seal_allocate` below (ISSUE3-002).
+        let SealResolution {
+            sealed_extent_id,
+            sealed_start_offset,
+            end_offset,
+            primary_lost_state,
+            reconciled_extents,
+        } = self
+            .resolve_committed_offset(
                 stream_id,
-                expected_epoch,
                 active.extent_id,
                 active.start_offset,
+                expected_epoch,
             )
-            .await
-            {
-                Ok((sealed_eid, sealed_start, end, predecessors)) => {
-                    // Reconcile predecessor extents from the Primary's SealExtentNodeResp.
-                    if !predecessors.is_empty() {
-                        let extents: Vec<_> = predecessors
-                            .iter()
-                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
-                            .collect();
-                        info!(
-                            "Epoch seal: reconciling {} predecessor extents from primary for stream {}",
-                            extents.len(),
-                            stream_id
-                        );
-                        let _ = self
-                            .store
-                            .reconcile_extents(stream_id, expected_epoch, &extents)
-                            .await;
-                    }
-                    // If the Primary autonomously created extents beyond DB's active.extent_id,
-                    // ensure the sealed extent row itself is present in DB with its true offsets.
-                    if sealed_eid.0 > active.extent_id.0 {
-                        let _ = self
-                            .store
-                            .reconcile_extents(
-                                stream_id,
-                                expected_epoch,
-                                &[(
-                                    sealed_eid,
-                                    sealed_start,
-                                    end,
-                                    common::types::ExtentState::Sealed,
-                                )],
-                            )
-                            .await;
-                    }
-                    (sealed_eid, sealed_start, end, false)
-                }
-                Err(e) => {
-                    warn!(
-                        "Epoch seal: primary unreachable at {primary_addr}, falling back to quorum seal: {e}"
-                    );
-                    let (sealed_eid, sealed_start, end) = self
-                        .resolve_committed_offset(
-                            stream_id,
-                            active.extent_id,
-                            active.start_offset,
-                            expected_epoch,
-                        )
-                        .await?;
-                    (sealed_eid, sealed_start, end, true)
-                }
-            };
+            .await?;
 
         // Pick new replica set BEFORE touching the DB so an allocation error
         // never mutates stream.epoch.
@@ -1524,8 +1525,9 @@ impl StreamManagerStore {
             .map(|(i, n)| (n.addr.clone(), i as u8))
             .collect();
 
-        // Single atomic transaction: fence expected_epoch, bump epoch, seal target
-        // extent, allocate successor extent, and persist new stream_replica rows.
+        // Single atomic transaction: fence expected_epoch, bump epoch, reconcile
+        // autonomous predecessor/sealed extents, seal target extent, allocate
+        // successor extent, and persist new stream_replica rows.
         let tx_result = self
             .store
             .bump_epoch_and_seal_allocate(
@@ -1534,6 +1536,7 @@ impl StreamManagerStore {
                 sealed_extent_id,
                 end_offset,
                 &new_replicas,
+                &reconciled_extents,
             )
             .await?;
 
@@ -1564,25 +1567,35 @@ impl StreamManagerStore {
                     end_offset,
                 );
 
-                // Immediate DR flush when the old Primary is dead/unreachable and
-                // the stream uses S3 durability (also decoupled from RegisterExtent).
-                if primary_unreachable && storage_class == StorageClass::S3 {
-                    let old_primary_dead = !self
+                // Immediate DR flush whenever the old Primary is unreachable OR restarted
+                // in-place without state (`primary_lost_state`), regardless of whether its
+                // node row is already Alive again (ISSUE3-001). Flush ALL sealed extents of
+                // `expected_epoch` (including reconciled autonomous predecessors — ISSUE3-002).
+                if primary_lost_state && storage_class == StorageClass::S3 {
+                    let extents_to_flush: Vec<(ExtentId, u64, u64)> = match self
                         .store
-                        .is_node_alive_by_addr(&primary_addr)
+                        .get_sealed_extents_for_epoch(stream_id, expected_epoch)
                         .await
-                        .unwrap_or(true);
-                    if old_primary_dead {
-                        self.send_flush_extent_to_all_replicas(
-                            &old_replicas,
-                            stream_id,
-                            sealed_extent_id,
-                            expected_epoch,
-                            sealed_start_offset,
-                            end_offset,
-                            "seal_and_advance_epoch",
-                        )
-                        .await;
+                    {
+                        Ok(rows) if !rows.is_empty() => rows
+                            .into_iter()
+                            .map(|r| (r.extent_id, r.start_offset, r.end_offset))
+                            .collect(),
+                        _ => vec![(sealed_extent_id, sealed_start_offset, end_offset)],
+                    };
+                    for (eid, so, eo) in extents_to_flush {
+                        if eo > so {
+                            self.send_flush_extent_to_all_replicas(
+                                &old_replicas,
+                                stream_id,
+                                eid,
+                                expected_epoch,
+                                so,
+                                eo,
+                                "seal_and_advance_epoch",
+                            )
+                            .await;
+                        }
                     }
                 }
 

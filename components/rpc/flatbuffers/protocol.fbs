@@ -244,6 +244,7 @@ table SealExtentNodeResp {
     start_offset: uint64;
     end_offset: uint64;
     predecessors: [ExtentSummary];
+    has_primary_state: bool = false;
 }
 
 table SealExtentNodeRespError {
@@ -318,6 +319,7 @@ table Connect {
     heartbeat_interval_ms: uint32;
     availability_zone: string;
     placement_group: string;
+    incarnation_id: uint64 = 0;
 }
 
 table ConnectAck {

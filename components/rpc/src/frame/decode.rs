@@ -389,6 +389,7 @@ impl Frame {
                     start_offset: m.start_offset(),
                     end_offset: m.end_offset(),
                     predecessors: from_fb_extent_summaries(m.predecessors()),
+                    has_primary_state: m.has_primary_state(),
                 }
             }
             fb::Message::SealExtentNodeRespError => {
@@ -491,6 +492,7 @@ impl Frame {
                     heartbeat_interval_ms: m.heartbeat_interval_ms(),
                     availability_zone: m.availability_zone().unwrap_or_default().to_string(),
                     placement_group: m.placement_group().unwrap_or_default().to_string(),
+                    incarnation_id: m.incarnation_id(),
                 }
             }
             fb::Message::ConnectAck => {

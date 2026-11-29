@@ -283,6 +283,15 @@ impl S3ReadCache {
             })?;
 
             let header = &cached_index.header;
+            if !header.has_chunk_crc32() {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "S3 extent {key} is missing required per-chunk CRC32 header flag (flags=0x{:04x})",
+                        header.flags
+                    ),
+                }
+                .build());
+            }
             let (byte_start, byte_end) =
                 chunk_byte_range(header, &cached_index.chunk_offsets, chunk_idx).map_err(|e| {
                     InternalSnafu {
@@ -299,7 +308,7 @@ impl S3ReadCache {
                 header.compression,
                 &compressed,
                 DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-                header.has_chunk_crc32(),
+                true,
             )
             .map_err(|e| {
                 InternalSnafu {
@@ -579,6 +588,30 @@ mod tests {
         assert!(
             err.to_string().contains("CRC32 mismatch"),
             "expected CRC32 mismatch error, got: {err}"
+        );
+
+        // Also verify an object missing S3_FLAG_CHUNK_CRC32 (e.g. corrupted flags)
+        // is rejected rather than bypassing per-chunk CRC32 validation.
+        let mut unflagged = encode_extent(StreamId(4), &ext, Compression::None);
+        // Header flags live at bytes 6..8 (u16 BE) — clear them to 0.
+        unflagged[6] = 0;
+        unflagged[7] = 0;
+        let key2 = s3_key("ns", StreamId(4), 0, 10);
+        let mut objects2 = HashMap::new();
+        objects2.insert(key2.clone(), unflagged);
+        let fetcher2 = MockFetcher {
+            objects: objects2,
+            calls: AtomicUsize::new(0),
+            delay_ms: 0,
+        };
+        let err2 = cache
+            .read_extent_by_key(&fetcher2, &key2, StreamId(4), ExtentId(3), 0, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("missing required per-chunk CRC32"),
+            "expected missing CRC32 flag error, got: {err2}"
         );
     }
 

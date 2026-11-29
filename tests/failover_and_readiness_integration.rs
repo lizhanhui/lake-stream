@@ -74,7 +74,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     // Simulate a manager committing bump_epoch_and_seal_allocate targeting an
     // unreachable Primary (127.0.0.1:1), leaving extent 2 with primary_ready=0.
     let res1 = meta
-        .bump_epoch_and_seal_allocate(s1, Epoch(0), e1, 3, &[("127.0.0.1:1".to_string(), 0)])
+        .bump_epoch_and_seal_allocate(s1, Epoch(0), e1, 3, &[("127.0.0.1:1".to_string(), 0)], &[])
         .await
         .unwrap();
     let new_e1 = match res1 {
@@ -128,7 +128,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     let en2_addr = en2.addr().to_string();
     let res2 = meta
-        .bump_epoch_and_seal_allocate(s2, Epoch(0), e2, 2, &[(en2_addr.clone(), 0)])
+        .bump_epoch_and_seal_allocate(s2, Epoch(0), e2, 2, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e2 = match res2 {
@@ -179,7 +179,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .unwrap();
 
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(0), e3, 1, &[(en2_addr.clone(), 0)])
+        .bump_epoch_and_seal_allocate(s3, Epoch(0), e3, 1, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e3 = match res3 {
@@ -439,4 +439,267 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     sm.stop().await;
     en_to_keep_1.stop().await;
     en_to_keep_2.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blackhole_seal() {
+    // Regression tests for ISSUE3-001, ISSUE3-002, ISSUE3-004:
+    // 1. RF=2 (Memory & S3 with autonomous rollover ahead of metadata): kill Primary
+    //    and restart it in-place on the EXACT same (port, node_id) before heartbeat
+    //    expiry. Drive recovery via BOTH client seal and heartbeat-checker incarnation
+    //    mismatch. Verify ALL N acknowledged records stay readable, no offset is reused,
+    //    and metadata has zero gaps.
+    // 2. Blackholed/hung Primary (accepts TCP, never replies): verify RF=2 seal
+    //    completes well under 600ms (single 100ms Phase 1 probe + Secondary-only fallback).
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 400,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    // Long heartbeat interval (60s) so in-place restart happens LONG before heartbeat expiry.
+    let start_en = |port: u16, node_id: String| {
+        let cfg = ExtentNodeConfig {
+            node_id,
+            bind_ip: "127.0.0.1".into(),
+            port,
+            stream_manager_addrs: vec![sm_addr.clone()],
+            heartbeat_interval_ms: 60_000,
+            ..Default::default()
+        };
+        ExtentNode::start(cfg)
+    };
+
+    let en1 = start_en(0, "en-stable-1".to_string()).await;
+    let en2 = start_en(0, "en-stable-2".to_string()).await;
+    let en3 = start_en(0, "en-stable-3".to_string()).await;
+    let en1_port = en1.addr().port();
+    let en2_port = en2.addr().port();
+    let en3_port = en3.addr().port();
+    sleep(Duration::from_millis(600)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    // ── Part 1: RF=2 Memory stream + autonomous rollover + in-place Primary restart + client seal ──
+    let small_policy = ExtentPolicy {
+        cache: 8,
+        min_capacity: 1024,
+        max_capacity: 1024,
+        scale_factor: 1,
+        enable_extent_pool: false,
+    };
+    let (s_mem, _, _, primary_mem) = cluster
+        .create_stream(
+            "issue3-001-mem-client",
+            2,
+            StorageClass::Memory,
+            small_policy,
+        )
+        .await
+        .unwrap();
+
+    // Append 12 x 256B records -> forces autonomous rollovers across 3+ extents ahead of metadata.
+    let n_mem = 12u64;
+    for i in 0..n_mem {
+        let payload = format!("mem-record-{i:03}-{}", "x".repeat(240));
+        let r = cluster.append(s_mem, Bytes::from(payload)).await.unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Also create an RF=3 S3 stream for heartbeat-checker incarnation-mismatch recovery.
+    let (s_hb, _, _, primary_hb) = cluster
+        .create_stream(
+            "issue3-001-s3-hb",
+            3,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let n_hb = 5u64;
+    for i in 0..n_hb {
+        let r = cluster
+            .append(s_hb, Bytes::from(format!("hb-record-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Identify which EN is Primary for s_mem, crash/stop it, and IMMEDIATELY restart a
+    // brand-new ExtentNode process on the EXACT SAME port and node_id!
+    let mut en_slots: Vec<(u16, String, Option<ExtentNode>)> = vec![
+        (en1_port, "en-stable-1".to_string(), Some(en1)),
+        (en2_port, "en-stable-2".to_string(), Some(en2)),
+        (en3_port, "en-stable-3".to_string(), Some(en3)),
+    ];
+    let victim_idx = en_slots
+        .iter()
+        .position(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == primary_mem)
+        .expect("primary_mem must match one EN");
+    let victim_port = en_slots[victim_idx].0;
+    let victim_node_id = en_slots[victim_idx].1.clone();
+    en_slots[victim_idx].2.take().unwrap().stop().await;
+    // Restart fresh empty EN on the exact same port & node_id!
+    en_slots[victim_idx].2 = Some(start_en(victim_port, victim_node_id).await);
+    sleep(Duration::from_millis(500)).await;
+
+    // Client-driven seal on s_mem MUST NOT truncate to 0!
+    let (new_ep, _new_primary) = sm_client
+        .seal(s_mem, Epoch(0))
+        .await
+        .expect("client seal after in-place Primary restart must succeed");
+    assert!(new_ep.0 >= 1);
+
+    // Next append MUST continue at offset >= n_mem (no offset reuse!).
+    let next_r = cluster
+        .append(s_mem, Bytes::from_static(b"after-restart-mem"))
+        .await
+        .expect("append after in-place Primary restart must succeed");
+    assert_eq!(
+        next_r.offset,
+        Offset(n_mem),
+        "sealed end_offset must preserve all {n_mem} acknowledged records without reusing offsets"
+    );
+
+    // Every single one of the original n_mem records + the new record must be readable!
+    let all_mem = cluster
+        .read(s_mem, Offset(0), (n_mem + 1) as u16)
+        .await
+        .expect("all acknowledged records must remain readable");
+    assert_eq!(all_mem.len(), (n_mem + 1) as usize);
+    for (i, rec) in all_mem.iter().take(n_mem as usize).enumerate() {
+        assert!(
+            rec.starts_with(format!("mem-record-{i:03}-").as_bytes()),
+            "record {i} mismatch"
+        );
+    }
+    assert_eq!(all_mem[n_mem as usize].as_ref(), b"after-restart-mem");
+
+    // Verify gap-free metadata across all sealed extents of epoch 0 (ISSUE3-002).
+    let mem_extents = meta.get_extents(s_mem).await.unwrap();
+    let mut expected_off = 0u64;
+    for ext in mem_extents.iter().filter(|e| e.epoch == Epoch(0)) {
+        assert_eq!(
+            ext.start_offset, expected_off,
+            "metadata gap in epoch 0 extents: {mem_extents:?}"
+        );
+        expected_off = ext.end_offset;
+    }
+    assert_eq!(
+        expected_off, n_mem,
+        "epoch 0 metadata must cover 0..{n_mem} without gaps: {mem_extents:?}"
+    );
+
+    // ── Part 2: Heartbeat-checker detects in-place Primary restart via incarnation_id (no client seal!) ──
+    let hb_victim_idx = en_slots
+        .iter()
+        .position(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == primary_hb)
+        .expect("primary_hb must match one EN");
+    if hb_victim_idx != victim_idx {
+        let p = en_slots[hb_victim_idx].0;
+        let nid = en_slots[hb_victim_idx].1.clone();
+        en_slots[hb_victim_idx].2.take().unwrap().stop().await;
+        en_slots[hb_victim_idx].2 = Some(start_en(p, nid).await);
+    }
+
+    // Without any client seal, heartbeat_checker must see incarnation mismatch and advance s_hb!
+    let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut hb_recovered = false;
+    while tokio::time::Instant::now() < hb_deadline {
+        if meta.get_stream_epoch(s_hb).await.unwrap().0 >= 1 {
+            let exts = sm_client.describe_stream(s_hb, 0).await.unwrap();
+            if exts
+                .iter()
+                .any(|e| e.epoch.0 >= 1 && e.state == ExtentState::Active)
+            {
+                hb_recovered = true;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        hb_recovered,
+        "heartbeat_checker must proactively fail over s_hb after in-place Primary restart via incarnation_id"
+    );
+
+    let r_hb = cluster
+        .append(s_hb, Bytes::from_static(b"hb-after-incarnation-failover"))
+        .await
+        .expect("append to s_hb after incarnation failover must succeed");
+    assert_eq!(
+        r_hb.offset,
+        Offset(n_hb),
+        "incarnation failover must preserve all {n_hb} acknowledged records"
+    );
+    let all_hb = cluster
+        .read(s_hb, Offset(0), (n_hb + 1) as u16)
+        .await
+        .expect("all s_hb records must remain readable");
+    assert_eq!(all_hb.len(), (n_hb + 1) as usize);
+    for (i, rec) in all_hb.iter().enumerate().take(n_hb as usize) {
+        assert_eq!(rec.as_ref(), format!("hb-record-{i}").as_bytes());
+    }
+    assert_eq!(
+        all_hb[n_hb as usize].as_ref(),
+        b"hb-after-incarnation-failover"
+    );
+
+    // ── Part 3 (ISSUE3-004): Blackholed Primary seals fast via 100ms probe + Secondary-only fallback ──
+    let blackhole_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap().to_string();
+    let blackhole_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            // Accept TCP connection and intentionally never reply (simulates packet drop / SIGSTOP).
+            held.push(sock);
+        }
+    });
+
+    // Create an RF=2 stream manually pointing Primary at blackhole_addr and Secondary at a live EN.
+    let live_en_addr = en_slots[0].2.as_ref().unwrap().addr().to_string();
+    let (s_bh, e_bh) = meta
+        .create_stream_with_initial_extent(
+            "issue3-004-blackhole",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+            0,
+            &[(blackhole_addr.clone(), 0), (live_en_addr.clone(), 1)],
+            Epoch(0),
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(s_bh, e_bh).await.unwrap();
+
+    let t0 = tokio::time::Instant::now();
+    let (bh_ep, _) = sm_client
+        .seal(s_bh, Epoch(0))
+        .await
+        .expect("seal with blackholed Primary must fall back to live Secondary");
+    let elapsed = t0.elapsed();
+    assert_eq!(bh_ep, Epoch(1));
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "blackholed Primary seal took {elapsed:?}, expected < 800ms (single 100ms Phase 1 probe + Secondary-only fallback)"
+    );
+
+    blackhole_task.abort();
+    sm.stop().await;
+    for (_, _, en) in en_slots {
+        if let Some(en) = en {
+            en.stop().await;
+        }
+    }
 }

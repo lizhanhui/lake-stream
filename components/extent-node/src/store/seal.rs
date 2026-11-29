@@ -118,6 +118,7 @@ impl ExtentNodeStore {
                     start_offset: req_start_offset,
                     end_offset: req_start_offset,
                     predecessors: Vec::new(),
+                    has_primary_state: false,
                 },
                 None,
             );
@@ -140,6 +141,7 @@ impl ExtentNodeStore {
         }
 
         let _transition = self.role_transition.write().unwrap();
+        let has_primary_state = self.primary_replica_at(stream_id, epoch).is_some();
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
@@ -153,6 +155,7 @@ impl ExtentNodeStore {
                         start_offset: req_start_offset,
                         end_offset: req_start_offset,
                         predecessors: Vec::new(),
+                        has_primary_state: false,
                     },
                     None,
                 );
@@ -181,6 +184,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        has_primary_state,
                     },
                     None,
                 );
@@ -193,9 +197,7 @@ impl ExtentNodeStore {
                 // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
                 // authoritative committed `end_offset` so local uncommitted records
                 // beyond quorum are never flushed to S3 under a mismatched key.
-                if stream.storage_class() == StorageClass::S3
-                    && self.primary_replica_at(stream_id, epoch).is_some()
-                {
+                if stream.storage_class() == StorageClass::S3 && has_primary_state {
                     stream.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
                 }
                 drop(guard);
@@ -223,6 +225,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        has_primary_state,
                     },
                     None,
                 )
@@ -251,6 +254,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        has_primary_state,
                     },
                     None,
                 )

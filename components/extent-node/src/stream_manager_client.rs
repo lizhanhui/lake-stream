@@ -55,6 +55,24 @@ struct NodeRegistration {
     advertise_addr: String,
     availability_zone: String,
     placement_group: String,
+    incarnation_id: u64,
+}
+
+/// Generate a unique non-zero per-instance incarnation ID for this ExtentNode.
+fn generate_incarnation_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let pid = std::process::id() as u64;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Mix timestamp, PID, and monotonic counter; guarantee non-zero.
+    let mixed = nanos ^ pid.rotate_left(32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if mixed == 0 { 1 } else { mixed }
 }
 
 impl StreamManagerClient {
@@ -82,6 +100,7 @@ impl StreamManagerClient {
             advertise_addr,
             availability_zone,
             placement_group,
+            incarnation_id: generate_incarnation_id(),
         };
 
         // Heartbeat task — dedicated connection, no extent updates.
@@ -561,6 +580,7 @@ impl StreamManagerClient {
                 heartbeat_interval_ms,
                 availability_zone: registration.availability_zone.clone(),
                 placement_group: registration.placement_group.clone(),
+                incarnation_id: registration.incarnation_id,
             },
             None,
         );

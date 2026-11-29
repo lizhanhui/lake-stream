@@ -239,12 +239,15 @@ impl MetadataStore {
 
         for (addr, role) in nodes {
             sqlx::query(
-                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role) VALUES (?, ?, ?, ?)",
+                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
+                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state = ? LIMIT 1), 0))",
             )
             .bind(stream_id.0)
             .bind(epoch.0 as i32)
             .bind(addr)
             .bind(*role)
+            .bind(addr)
+            .bind(NodeState::Alive.as_u8())
             .execute(&mut *tx)
             .await
             .context(DatabaseSnafu {
@@ -449,13 +452,18 @@ impl MetadataStore {
 
     // ── Extent operations ──
 
-    /// Atomically fence the expected stream epoch, bump it by 1, seal the
-    /// target extent (plus any other active extent at `expected_epoch`),
-    /// allocate a successor extent at `new_epoch`, and insert its replica set
-    /// in a single MySQL transaction.
+    /// Atomically fence the expected stream epoch, bump it by 1, reconcile any
+    /// autonomous predecessor/sealed extents, seal the target extent (plus any
+    /// other active extent at `expected_epoch`), allocate a successor extent at
+    /// `new_epoch`, and insert its replica set in a single MySQL transaction.
+    ///
+    /// Performing reconciliation inside this transaction guarantees that a DB
+    /// failure rolls back the epoch bump rather than leaving permanent metadata
+    /// gaps (ISSUE3-002).
     ///
     /// If another caller already advanced `stream.epoch` past `expected_epoch`,
     /// no rows are modified and `EpochSealResult::EpochAlreadyAdvanced` is returned.
+    #[allow(clippy::too_many_arguments)]
     pub async fn bump_epoch_and_seal_allocate(
         &self,
         stream_id: StreamId,
@@ -463,6 +471,7 @@ impl MetadataStore {
         extent_id: ExtentId,
         end_offset: u64,
         nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState)],
     ) -> Result<EpochSealResult, StorageError> {
         if nodes.is_empty() {
             return InternalSnafu {
@@ -543,10 +552,40 @@ impl MetadataStore {
             .fail();
         }
 
+        // Step 2b: Atomically reconcile any autonomous predecessor/sealed extents
+        // from `expected_epoch` inside the same transaction so DB errors abort
+        // the seal without bumping `stream.epoch` (ISSUE3-002).
+        let mut max_reconciled_eid = extent_id.0;
+        for (rec_eid, rec_start, rec_end, _rec_state) in reconciled_extents {
+            if rec_eid.0 > max_reconciled_eid {
+                max_reconciled_eid = rec_eid.0;
+            }
+            sqlx::query(
+                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready, sealed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, 1, NOW(3)) \
+                 ON DUPLICATE KEY UPDATE \
+                   start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
+                   end_offset = GREATEST(end_offset, VALUES(end_offset)), \
+                   sealed_at = IF(state = 1, IFNULL(sealed_at, NOW(3)), sealed_at), \
+                   state = IF(state = 1, VALUES(state), state)",
+            )
+            .bind(stream_id.0)
+            .bind(rec_eid.0 as i64)
+            .bind(*rec_start as i64)
+            .bind(*rec_end as i64)
+            .bind(ExtentState::Sealed.as_u8())
+            .bind(expected_epoch.0 as i32)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "reconcile extent inside epoch seal tx",
+            })?;
+        }
+
         // Step 3: Seal the target extent (if Active) and any other stale Active
         // extent from the old epoch so at most one Active extent exists.
         sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = NOW(3) \
+            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = IFNULL(sealed_at, NOW(3)) \
              WHERE stream_id = ? AND extent_id = ? AND state = ?",
         )
         .bind(ExtentState::Sealed.as_u8())
@@ -586,7 +625,7 @@ impl MetadataStore {
         sqlx::query(
             "UPDATE stream_sequence SET next_extent_id = GREATEST(next_extent_id, ?) + 1 WHERE stream_id = ?",
         )
-        .bind(extent_id.0 as i64)
+        .bind(max_reconciled_eid as i64)
         .bind(stream_id.0)
         .execute(&mut *tx)
         .await
@@ -623,15 +662,19 @@ impl MetadataStore {
             message: "insert successor extent",
         })?;
 
-        // Step 6: Insert stream_replica rows for (stream_id, new_epoch).
+        // Step 6: Insert stream_replica rows for (stream_id, new_epoch), snapshotting
+        // each node's current process incarnation_id for in-place restart detection.
         for (addr, role) in nodes {
             sqlx::query(
-                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role) VALUES (?, ?, ?, ?)",
+                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
+                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state = ? LIMIT 1), 0))",
             )
             .bind(stream_id.0)
             .bind(new_epoch.0 as i32)
             .bind(addr)
             .bind(*role)
+            .bind(addr)
+            .bind(NodeState::Alive.as_u8())
             .execute(&mut *tx)
             .await
             .context(DatabaseSnafu {
@@ -678,6 +721,31 @@ impl MetadataStore {
         .await
         .context(DatabaseSnafu {
             message: "get_unready_active_extents",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Return all `Sealed` (not yet `Flushed`) extents belonging to `(stream_id, epoch)`,
+    /// ordered by `extent_id` ascending. Used for immediate DR flush when a Primary
+    /// dies or restarts in-place and loses all in-memory extents of the sealed epoch.
+    pub async fn get_sealed_extents_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? AND state = ? \
+             ORDER BY extent_id ASC",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_sealed_extents_for_epoch",
         })?;
 
         Ok(rows.into_iter().map(Self::map_extent_row).collect())
@@ -822,18 +890,27 @@ impl MetadataStore {
     // ── Management API queries ──
 
     /// Get replicas for a (stream, epoch) with node liveness info, ordered by role (Primary first).
+    ///
+    /// A replica is considered alive only when the serving node is `Alive` AND its
+    /// current process `incarnation_id` matches the incarnation recorded when this
+    /// epoch was assigned (`node_incarnation == 0` disables the check for legacy/test
+    /// fixtures). An in-place ExtentNode restart on the same IP immediately marks
+    /// prior-incarnation replicas stale so proactive failover triggers without waiting
+    /// for heartbeat expiry (ISSUE3-001).
     pub async fn get_replicas_with_liveness(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
     ) -> Result<Vec<ReplicaDetail>, StorageError> {
         let rows = sqlx::query(
-            "SELECT r.node_addr, r.role, COALESCE(n.state, 0) AS node_state \
+            "SELECT r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
+                    r.node_incarnation, n.incarnation_id AS current_incarnation \
              FROM stream_replica r \
-             LEFT JOIN node n ON r.node_addr = n.addr \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
              WHERE r.stream_id = ? AND r.epoch = ? \
              ORDER BY r.role",
         )
+        .bind(NodeState::Alive.as_u8())
         .bind(stream_id.0)
         .bind(epoch.0 as i32)
         .fetch_all(&self.pool)
@@ -846,10 +923,13 @@ impl MetadataStore {
             .into_iter()
             .map(|r| {
                 let state_val = r.get::<i8, _>("node_state") as u8;
+                let replica_inc = r.get::<u64, _>("node_incarnation");
+                let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
+                let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
                 ReplicaDetail {
                     node_addr: r.get("node_addr"),
                     role: r.get::<i8, _>("role") as u8,
-                    is_alive: state_val == NodeState::Alive.as_u8(),
+                    is_alive: state_val == NodeState::Alive.as_u8() && incarnation_matches,
                 }
             })
             .collect())
@@ -996,7 +1076,9 @@ impl MetadataStore {
             {
                 let alive_nodes = self.get_alive_nodes().await?;
                 for node in alive_nodes {
-                    if !replicas.iter().any(|r| r.node_addr == node.addr) {
+                    if let Some(existing) = replicas.iter_mut().find(|r| r.node_addr == node.addr) {
+                        existing.is_alive = true;
+                    } else {
                         replicas.push(ReplicaDetail {
                             node_addr: node.addr,
                             role: 1,
@@ -1063,14 +1145,49 @@ impl MetadataStore {
         availability_zone: &str,
         placement_group: &str,
     ) -> Result<(), StorageError> {
+        self.register_node_with_incarnation(
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+            0,
+        )
+        .await
+    }
+
+    /// Register (or update) an ExtentNode node including its per-process `incarnation_id`.
+    pub async fn register_node_with_incarnation(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+        incarnation_id: u64,
+    ) -> Result<(), StorageError> {
+        // If another node_id previously owned this exact addr, mark that stale
+        // registration Dead so addr -> Alive node mapping remains unique.
+        sqlx::query("UPDATE node SET state = ? WHERE addr = ? AND node_id != ? AND state = ?")
+            .bind(NodeState::Dead.as_u8())
+            .bind(addr)
+            .bind(node_id)
+            .bind(NodeState::Alive.as_u8())
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "expire stale node_id sharing addr",
+            })?;
+
         sqlx::query(
-            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, availability_zone, placement_group) \
-             VALUES (?, ?, ?, NOW(3), ?, ?, ?) \
+            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, availability_zone, placement_group, incarnation_id) \
+             VALUES (?, ?, ?, NOW(3), ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
              last_heartbeat = NOW(3), state = VALUES(state), \
              availability_zone = VALUES(availability_zone), \
-             placement_group = VALUES(placement_group)",
+             placement_group = VALUES(placement_group), \
+             incarnation_id = VALUES(incarnation_id)",
         )
         .bind(node_id)
         .bind(addr)
@@ -1078,10 +1195,11 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(availability_zone)
         .bind(placement_group)
+        .bind(incarnation_id)
         .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "register_node",
+            message: "register_node_with_incarnation",
         })?;
         Ok(())
     }

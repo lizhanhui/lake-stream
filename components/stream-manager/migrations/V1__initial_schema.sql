@@ -14,12 +14,13 @@ CREATE TABLE stream (
 );
 
 CREATE TABLE stream_replica (
-    stream_id  INT UNSIGNED NOT NULL,
-    epoch      INT NOT NULL,
-    node_addr  VARCHAR(256) NOT NULL,
-    role       TINYINT NOT NULL DEFAULT 0,
-    created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
-    updated_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    stream_id        INT UNSIGNED NOT NULL,
+    epoch            INT NOT NULL,
+    node_addr        VARCHAR(256) NOT NULL,
+    role             TINYINT NOT NULL DEFAULT 0,
+    node_incarnation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    created_at       DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at       DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (stream_id, epoch, node_addr),
     INDEX idx_node (node_addr)
 );
@@ -54,7 +55,8 @@ CREATE TABLE node (
     last_heartbeat        DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     state                 TINYINT NOT NULL DEFAULT 1,
     availability_zone     VARCHAR(128) NOT NULL DEFAULT '',
-    placement_group       VARCHAR(128) NOT NULL DEFAULT ''
+    placement_group       VARCHAR(128) NOT NULL DEFAULT '',
+    incarnation_id        BIGINT UNSIGNED NOT NULL DEFAULT 0
 );
 
 CREATE TABLE node_metrics (

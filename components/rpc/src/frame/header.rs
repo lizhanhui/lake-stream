@@ -117,6 +117,9 @@ pub enum VariableHeader {
         end_offset: u64,
         /// Autonomous predecessor extents (`extent_id_from .. extent_id`) for SM reconciliation.
         predecessors: Vec<ExtentSummary>,
+        /// True iff the responding EN holds live in-memory Primary state for `(stream_id, epoch)`.
+        /// False for lazily-uninitialized Secondaries OR a Primary that crashed and restarted.
+        has_primary_state: bool,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -181,6 +184,10 @@ pub enum VariableHeader {
         heartbeat_interval_ms: u32,
         availability_zone: String,
         placement_group: String,
+        /// Per-process incarnation ID generated once on ExtentNode startup.
+        /// Changes across in-place restarts on the same `(node_id, addr)` so SM
+        /// can detect lost in-memory state immediately (ISSUE3-001).
+        incarnation_id: u64,
     },
     ConnectAck {
         request_id: u32,
