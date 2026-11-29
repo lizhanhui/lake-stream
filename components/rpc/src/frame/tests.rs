@@ -97,6 +97,7 @@ fn unknown_opcode_returns_error() {
             flags: 0,
             message_type: crate::fb::lake_stream::rpc::Message::NONE,
             message: None,
+            error_message: None,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
@@ -138,10 +139,21 @@ fn multiple_frames_in_buffer() {
 }
 
 #[test]
-fn heartbeat_frame_with_payload() {
+fn heartbeat_frame_with_metrics() {
+    let metrics = common::types::NodeMetrics {
+        available_memory_bytes: 8_000_000_000,
+        total_memory_bytes: 16_000_000_000,
+        appends_per_sec: 12_345,
+        active_extent_count: 42,
+        bytes_written_per_sec: 50_000_000,
+    };
     let frame = Frame::new(
-        VariableHeader::Heartbeat { request_id: 7 },
-        Some(Bytes::from_static(b"metrics-data")),
+        VariableHeader::Heartbeat {
+            request_id: 7,
+            node_id: "extent-node-1".to_string(),
+            metrics,
+        },
+        None,
     );
 
     let mut buf = BytesMut::new();
@@ -150,7 +162,44 @@ fn heartbeat_frame_with_payload() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::Heartbeat);
     assert_eq!(decoded.request_id(), 7);
-    assert_eq!(decoded.payload, Some(Bytes::from_static(b"metrics-data")));
+    assert!(decoded.payload.is_none());
+    match &decoded.variable_header {
+        VariableHeader::Heartbeat {
+            node_id,
+            metrics: decoded_metrics,
+            ..
+        } => {
+            assert_eq!(node_id, "extent-node-1");
+            assert_eq!(*decoded_metrics, metrics);
+        }
+        other => panic!("expected Heartbeat, got {other:?}"),
+    }
+}
+
+#[test]
+fn disconnect_frame_round_trip() {
+    let frame = Frame::new(
+        VariableHeader::Disconnect {
+            request_id: 11,
+            node_id: "extent-node-1".to_string(),
+        },
+        None,
+    );
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::Disconnect);
+    assert!(decoded.payload.is_none());
+    match &decoded.variable_header {
+        VariableHeader::Disconnect {
+            request_id,
+            node_id,
+        } => {
+            assert_eq!(*request_id, 11);
+            assert_eq!(node_id, "extent-node-1");
+        }
+        other => panic!("expected Disconnect, got {other:?}"),
+    }
 }
 
 #[test]
@@ -412,7 +461,8 @@ fn seal_stream_manager_resp_error_round_trip() {
     assert_eq!(decoded.request_id(), 3);
     assert_eq!(decoded.stream_id(), StreamId(10));
     assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
-    assert_eq!(decoded.payload, Some(Bytes::from_static(b"stream sealed")));
+    assert_eq!(decoded.error_message(), "stream sealed");
+    assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
 }
 
@@ -457,6 +507,12 @@ fn seal_extent_node_request_round_trip() {
 
 #[test]
 fn seal_extent_node_resp_round_trip() {
+    let preds = vec![common::types::ExtentSummary {
+        extent_id: ExtentId(7),
+        start_offset: 0,
+        end_offset: 100,
+        state: common::types::ExtentState::Sealed,
+    }];
     let frame = Frame::new(
         VariableHeader::SealExtentNodeResp {
             request_id: 5,
@@ -465,13 +521,13 @@ fn seal_extent_node_resp_round_trip() {
             extent_id: ExtentId(8),
             start_offset: 100,
             end_offset: 500,
+            predecessors: preds.clone(),
         },
-        Some(Bytes::from_static(b"extra-data")),
+        None,
     );
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    assert_length_field_framing(&buf, b"extra-data");
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::SealExtentNode);
@@ -485,14 +541,16 @@ fn seal_extent_node_resp_round_trip() {
         VariableHeader::SealExtentNodeResp {
             start_offset,
             end_offset,
+            predecessors,
             ..
         } => {
             assert_eq!(*start_offset, 100);
             assert_eq!(*end_offset, 500);
+            assert_eq!(*predecessors, preds);
         }
         _ => panic!("expected SealExtentNodeResp"),
     }
-    assert_eq!(decoded.payload, Some(Bytes::from_static(b"extra-data")));
+    assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
 }
 
@@ -510,7 +568,8 @@ fn seal_extent_node_resp_error_round_trip() {
     assert_eq!(decoded.request_id(), 6);
     assert_eq!(decoded.stream_id(), StreamId(20));
     assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
-    assert_eq!(decoded.payload, Some(Bytes::from_static(b"node error")));
+    assert_eq!(decoded.error_message(), "node error");
+    assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
 }
 
@@ -536,7 +595,8 @@ fn append_ack_error_frame() {
     assert_eq!(decoded.epoch(), Epoch(3));
     assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
     assert_eq!(decoded.extent_id(), ExtentId(7));
-    assert_eq!(decoded.payload, Some(Bytes::from_static(b"extent sealed")));
+    assert_eq!(decoded.error_message(), "extent sealed");
+    assert!(decoded.payload.is_none());
 }
 
 #[test]
@@ -819,6 +879,7 @@ fn update_extent_flushed_round_trip() {
             extent_id: ExtentId(17),
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
+            s3_key: None,
         },
         None,
     );
@@ -836,12 +897,14 @@ fn update_extent_flushed_round_trip() {
             extent_id,
             start_offset,
             end_offset,
+            s3_key,
         } => {
             assert_eq!(*stream_id, StreamId(91));
             assert_eq!(*epoch, Epoch(5));
             assert_eq!(*extent_id, ExtentId(17));
             assert_eq!(*start_offset, Offset(1_234));
             assert_eq!(*end_offset, Offset(9_999));
+            assert_eq!(*s3_key, None);
         }
         _ => panic!("expected UpdateExtentFlushed"),
     }
@@ -851,7 +914,6 @@ fn update_extent_flushed_round_trip() {
 
 #[test]
 fn register_extent_round_trip() {
-    let payload = crate::payload::build_register_extent_payload(&["127.0.0.1:9802"]);
     let frame = Frame::new(
         VariableHeader::RegisterExtent {
             request_id: 9,
@@ -870,16 +932,17 @@ fn register_extent_round_trip() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: vec!["127.0.0.1:9802".to_string()],
         },
-        Some(payload.clone()),
+        None,
     );
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
-    assert_length_field_framing(&buf, &payload);
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::RegisterExtent);
+    assert!(decoded.payload.is_none());
     match &decoded.variable_header {
         VariableHeader::RegisterExtent {
             request_id,
@@ -887,6 +950,7 @@ fn register_extent_round_trip() {
             role,
             start_offset,
             config,
+            replica_addrs,
         } => {
             assert_eq!(*request_id, 9);
             assert_eq!(*extent_id, ExtentId(7));
@@ -895,6 +959,7 @@ fn register_extent_round_trip() {
             assert_eq!(config.stream_id, StreamId(42));
             assert_eq!(config.replication_factor, 2);
             assert_eq!(config.epoch, Epoch(3));
+            assert_eq!(replica_addrs, &vec!["127.0.0.1:9802".to_string()]);
         }
         _ => panic!("expected RegisterExtent"),
     }
@@ -939,6 +1004,7 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
             flags: FLAG_RESPONSE | FLAG_RESPONSE_ERROR,
             message_type: crate::fb::lake_stream::rpc::Message::HeartbeatAck,
             message: Some(hb.as_union_value()),
+            error_message: None,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);
@@ -1030,7 +1096,7 @@ fn try_encode_rejects_u16_overflow_stream_name() {
 
 #[test]
 fn update_extent_flushed_with_s3_key_round_trip() {
-    let key = Bytes::from_static(b"prod/data/91/1234_9999.dat");
+    let key = "prod/data/91/1234_9999.dat".to_string();
     let frame = Frame::new(
         VariableHeader::UpdateExtentFlushed {
             stream_id: StreamId(91),
@@ -1038,11 +1104,82 @@ fn update_extent_flushed_with_s3_key_round_trip() {
             extent_id: ExtentId(17),
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
+            s3_key: Some(key.clone()),
         },
-        Some(key.clone()),
+        None,
     );
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
-    assert_eq!(decoded.payload, Some(key));
+    assert!(decoded.payload.is_none());
+    match &decoded.variable_header {
+        VariableHeader::UpdateExtentFlushed { s3_key, .. } => {
+            assert_eq!(s3_key.as_deref(), Some(key.as_str()));
+        }
+        other => panic!("expected UpdateExtentFlushed, got {other:?}"),
+    }
+}
+
+#[test]
+fn describe_and_seek_resp_extent_infos_round_trip() {
+    let extents = vec![
+        common::types::ExtentInfo {
+            extent_id: 1,
+            start_offset: 0,
+            end_offset: 500,
+            state: common::types::ExtentState::Flushed,
+            epoch: Epoch(0),
+            replicas: vec![
+                common::types::ReplicaDetail {
+                    node_addr: "10.0.0.1:9801".to_string(),
+                    role: 0,
+                    is_alive: true,
+                },
+                common::types::ReplicaDetail {
+                    node_addr: "10.0.0.2:9801".to_string(),
+                    role: 1,
+                    is_alive: false,
+                },
+            ],
+            s3_key: Some("ns/data/1/0_500.dat".to_string()),
+        },
+        common::types::ExtentInfo {
+            extent_id: 2,
+            start_offset: 500,
+            end_offset: 550,
+            state: common::types::ExtentState::Active,
+            epoch: Epoch(1),
+            replicas: vec![common::types::ReplicaDetail {
+                node_addr: "10.0.0.3:9801".to_string(),
+                role: 0,
+                is_alive: true,
+            }],
+            s3_key: None,
+        },
+    ];
+
+    let frame = Frame::new(
+        VariableHeader::DescribeStreamResp {
+            request_id: 42,
+            stream_id: StreamId(7),
+            extents: extents.clone(),
+        },
+        None,
+    );
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert!(decoded.payload.is_none());
+    match decoded.variable_header {
+        VariableHeader::DescribeStreamResp {
+            request_id,
+            stream_id,
+            extents: decoded_extents,
+        } => {
+            assert_eq!(request_id, 42);
+            assert_eq!(stream_id, StreamId(7));
+            assert_eq!(decoded_extents, extents);
+        }
+        other => panic!("expected DescribeStreamResp, got {other:?}"),
+    }
 }

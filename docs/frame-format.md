@@ -15,15 +15,17 @@ All wire frames use a **length-field framing envelope** separating evolvable Fla
 | `frame_length` | 4B (u32 BE) | Total byte length following this field: `4 + metadata_len + bulk_payload.len()` (`4 <= frame_length <= 64 MiB` / `MAX_FRAME_BODY_LEN`) |
 | `metadata_len` | 4B (u32 BE) | Byte length `M` of the FlatBuffer-encoded `FrameMetadata` table (`1 <= M <= frame_length - 4`) |
 | `flatbuffer_metadata` | `M` bytes | FlatBuffers root table `lake_stream.rpc.FrameMetadata` defined in `components/rpc/flatbuffers/protocol.fbs` (file identifier `"LSTR"`, verified via `flatbuffers::root`) |
-| `bulk_payload` | `P = frame_length - 4 - M` bytes | Raw zero-copy binary bulk payload (e.g., APPEND message bytes, FORWARD replicated bytes, READ batch bytes, error description, or structured management payloads). Omitted (`P = 0`) when no payload is attached. |
+| `bulk_payload` | `P = frame_length - 4 - M` bytes | Raw zero-copy user message data **exclusively** (`Append`, `AppendBatch`, `Forward`, `ForwardBatch`, `ReadResp`). Always omitted (`P = 0`) for control-plane, lifecycle, management, and error frames. |
 
-**Byte Order**: Framing length prefixes (`frame_length`, `metadata_len`) and structured payload integers use **big-endian (network) byte order**; FlatBuffers internal fields follow the FlatBuffers wire specification (little-endian, verified by the generated reader).
+**Byte Order**: Framing length prefixes (`frame_length`, `metadata_len`) and record length prefixes in `bulk_payload` use **big-endian (network) byte order**; FlatBuffers internal fields follow the FlatBuffers wire specification (little-endian, verified by the generated reader).
 
-**Schema Evolution**: `FrameMetadata` contains `version: ubyte` (currently `3`), `flags: ubyte`, and `message: Message` (a FlatBuffers `union` of all request, response, error, and fire-and-forget tables). New optional fields can be appended to any message table and new message variants can be appended to `union Message` without breaking existing decoders or changing the framing parser.
+**Schema Evolution**: `FrameMetadata` contains `version: ubyte` (currently `3`), `flags: ubyte`, `message: Message` (a FlatBuffers `union` of all request, response, error, and fire-and-forget tables), and optional `error_message: string` (set on `*Error` responses, 0 bytes on wire when absent). All control-plane, lifecycle, management, and error metadata live in FlatBuffers tables (`NodeMetrics`, `ReplicaDetail`, `ExtentInfo`, `ExtentSummary`) so new optional fields can be appended cleanly without breaking existing decoders.
 
-**Zero-Copy Bulk Payload**: Application message bytes and read batches are placed in `bulk_payload` outside the FlatBuffer so neither the encoder nor the decoder copies bulk payloads through `FlatBufferBuilder`. On decode, `bulk_payload` is sliced directly out of the socket `BytesMut` into `bytes::Bytes`.
+**Zero-Copy Bulk Payload**: Only user message bytes (`Append`, `AppendBatch`, `Forward`, `ForwardBatch`, `ReadResp`) are placed in `bulk_payload` outside the FlatBuffer so neither the encoder nor the decoder copies user payloads through `FlatBufferBuilder`. On decode, `bulk_payload` is sliced directly out of the socket `BytesMut` into `bytes::Bytes`.
 
-**Rust Representation**: The `Frame` type uses a `FixedHeader` + `VariableHeader` enum + `Option<Bytes>` payload API in Rust, encoded/decoded via `components/rpc/flatbuffers/protocol.fbs` (compiled at build time by `flatc` in `components/rpc/build.rs`).
+**Rust Representation**: The `Frame` type uses a `FixedHeader` + `VariableHeader` enum + `Option<Bytes>` user-data payload + `Option<String>` `error_message` API in Rust, encoded/decoded via `components/rpc/flatbuffers/protocol.fbs` (compiled at build time by `flatc` in `components/rpc/build.rs`).
+
+> Note: All `*Error` responses carry their human-readable error description in `FrameMetadata.error_message` with no `bulk_payload`.
 
 > Note: The per-opcode field tables below document the logical fields carried by each `Message` variant in `components/rpc/flatbuffers/protocol.fbs` and its corresponding `bulk_payload` (if any).
 
@@ -506,12 +508,10 @@ Graceful shutdown. Stream Manager stops allocating new extents to this node.
 **Request (flag=0x00): EN -> SM**
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id    : u32]
-Payload:
-  [node_id_len  : u16]
-  [node_id      : bytes]  -- node identifier
+FlatBuffers Message::Disconnect (flags=0x00):
+  request_id : uint32
+  node_id    : string    -- node identifier
+No Bulk Payload.
 ```
 
 **Ack (flag=0x01): SM -> EN**
@@ -539,20 +539,16 @@ Payload:
 
 ##### 0x14 HEARTBEAT (Extent Node -> Stream Manager)
 
-Connection keepalive within the interval declared in CONNECT. Carries runtime metrics for load-aware extent placement.
+Connection keepalive within the interval declared in CONNECT. Carries runtime `NodeMetrics` table in FlatBuffers metadata for load-aware extent placement.
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id    : u32]
-Payload:
-  [node_id_len  : u16]
-  [node_id      : bytes]  -- node identifier
-  [available_memory_bytes : u64]
-  [total_memory_bytes     : u64]
-  [appends_per_sec        : u32]
-  [active_extent_count    : u32]
-  [bytes_written_per_sec  : u64]
+FlatBuffers Message::Heartbeat (flags=0x00):
+  request_id : uint32
+  node_id    : string       -- node identifier
+  metrics    : NodeMetrics  -- table { available_memory_bytes, total_memory_bytes,
+                            --         appends_per_sec, active_extent_count,
+                            --         bytes_written_per_sec }
+No Bulk Payload.
 ```
 
 **Heartbeat response** (Stream Manager -> Extent Node): echoes request_id, no payload.
@@ -586,11 +582,8 @@ Variable Header:
   [max_extent_capacity     : u32]    -- ceiling for adaptive growth (0 = default 256 MiB)
   [extent_growth_factor    : u8]     -- adaptive growth multiplier (0 = default 2)
   [storage_class           : u8]     -- 0 = S3, 1 = Memory
-Payload:
-  [num_addrs    : u16]    -- number of secondary addresses (0 for Secondaries)
-  per address:
-    [addr_len   : u16]
-    [addr       : bytes]
+  replica_addrs            : [string] -- secondary addresses in FlatBuffers metadata (empty for RF=1)
+No Bulk Payload.
 ```
 
 **Ack (flag=0x01): EN -> SM**
@@ -664,19 +657,17 @@ Variable Header (20B):
 No Payload.
 ```
 
-**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded a sealed extent to S3. Normally the Primary; in disaster recovery, a secondary delegated by SM. SM transitions extent state from Sealed to Flushed. Carries `start_offset` / `end_offset` and optional `s3_key` payload so SM can materialize a `Flushed` row and record `s3_key` + `flushed_at` even when the preceding `UpdateExtentSealed` has not yet arrived.
+**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded a sealed extent to S3. Normally the Primary; in disaster recovery, a secondary delegated by SM. SM transitions extent state from Sealed to Flushed. Carries `start_offset`, `end_offset`, and optional `s3_key` directly in FlatBuffers metadata so SM can materialize a `Flushed` row and record `s3_key` + `flushed_at` even when the preceding `UpdateExtentSealed` has not yet arrived.
 
 ```
-Fixed Header (8B)    -- flags=0x02
-Variable Header (28B):
-  [stream_id    : u32]    -- stream whose extent was flushed
-  [epoch        : u32]    -- extent's creation epoch (immutable)
-  [extent_id    : u32]    -- flushed extent
-  [start_offset : u64]    -- extent start offset
-  [end_offset   : u64]    -- committed end offset (canonical: actual_end_offset)
-Payload (optional):
-  [payload_len  : u32]    -- length of UTF-8 s3_key (0 if omitted)
-  [s3_key       : bytes]  -- canonical S3 object key
+FlatBuffers Message::UpdateExtentFlushed (flags=0x02):
+  stream_id    : uint32    -- stream whose extent was flushed
+  epoch        : uint32    -- extent's creation epoch (immutable)
+  extent_id    : uint32    -- flushed extent
+  start_offset : uint64    -- extent start offset
+  end_offset   : uint64    -- committed end offset (canonical: actual_end_offset)
+  s3_key       : string    -- optional canonical S3 object key
+No Bulk Payload.
 ```
 
 ##### 0x19 REPORT_EXTENTS (Stream Manager <-> Extent Node)
@@ -686,32 +677,24 @@ SM queries an EN for all extents it holds for a stream at a given epoch (recover
 **Request (flag=0x00): SM -> EN**
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates request/response
-  [stream_id    : u32]    -- target stream
-  [epoch        : u32]    -- epoch to report
-No Payload.
+FlatBuffers Message::ReportExtents (flags=0x00):
+  request_id   : uint32    -- correlates request/response
+  stream_id    : uint32    -- target stream
+  epoch        : uint32    -- epoch to report
+No Bulk Payload.
 ```
 
 **Response (flag=0x01): EN -> SM**
 
-EN response with extent state for reconciliation.
+EN response with extent state for reconciliation (`SealExtentNodeResp.predecessors` reuses the same `ExtentSummary` table).
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates request/response
-  [stream_id    : u32]    -- queried stream
-  [epoch        : u32]    -- epoch reported
-Payload:
-  [payload_len  : u32]
-  [num_extents  : u32]
-  per extent:
-    [extent_id    : u32]
-    [start_offset : u64]
-    [end_offset   : u64]
-    [state        : u8]
+FlatBuffers Message::ReportExtentsResp (flags=0x01):
+  request_id   : uint32           -- correlates request/response
+  stream_id    : uint32           -- queried stream
+  epoch        : uint32           -- epoch reported
+  extents      : [ExtentSummary]  -- table { extent_id, start_offset, end_offset, state }
+No Bulk Payload.
 ```
 
 **Error (flag=0x80): EN -> SM**
@@ -923,20 +906,22 @@ Payload:
 
 For sealed/flushed extents: `start_offset <= offset < end_offset`. For the active extent: `offset >= start_offset` (end_offset equals start_offset in metadata until sealed).
 
-**ExtentInfo** payload encoding (shared by 0x30, 0x32, 0x34 responses):
+**ExtentInfo** FlatBuffers table (shared by `DescribeStreamResp.extents`, `DescribeExtentResp.extents`, and `SeekResp.extents`; no `bulk_payload`):
 
-```
-[num_extents:u32]
-  per extent:
-    [extent_id:u32][start_offset:u64][end_offset:u64][state:u8][epoch:u32]
-    [num_replicas:u16]
-      per replica:
-        [addr_len:u16][addr_bytes][role:u8][is_alive:u8]
-    [s3_key_len:u16][s3_key_bytes]
-```
+```fbs
+table ReplicaDetail {
+    node_addr: string;
+    role: ubyte;       // 0 = Primary, 1+ = Secondary
+    is_alive: bool;    // true when node.state == Alive
+}
 
-Fields:
-- `state`: ExtentState (0=Unspecified, 1=Active, 2=Sealed, 3=Flushed)
-- `role`: 0=Primary, 1+=Secondary
-- `is_alive`: 1 if the ExtentNode's heartbeat is current (node.state=Alive), 0 otherwise
-- `s3_key_len` / `s3_key_bytes`: UTF-8 canonical S3 object key when `state == Flushed` (0 length if absent)
+table ExtentInfo {
+    extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    state: ExtentState = Unspecified;  // 0=Unspecified, 1=Active, 2=Sealed, 3=Flushed
+    epoch: uint32;
+    replicas: [ReplicaDetail];
+    s3_key: string;    // canonical S3 object key when state == Flushed (omitted if absent)
+}
+```

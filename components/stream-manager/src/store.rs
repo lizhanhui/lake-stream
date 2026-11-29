@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use bytes::Buf;
-
 use crate::allocator::Allocator;
 use crate::metadata::{EpochSealResult, MetadataStore, SealResult};
 use bytes::Bytes;
@@ -16,10 +14,6 @@ use common::types::{
 use futures_util::future;
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{
-    build_register_extent_payload, encode_extent_info_vec, parse_heartbeat_payload,
-    parse_string_payload,
-};
 use server::handler::RequestHandler;
 
 /// Seal an ExtentNode's extent and return the sealed extent info.
@@ -32,7 +26,7 @@ async fn seal_extent_node_static(
     epoch: Epoch,
     extent_id_from: ExtentId,
     start_offset: u64,
-) -> Result<(ExtentId, u64, u64, Option<Bytes>), StorageError> {
+) -> Result<(ExtentId, u64, u64, Vec<common::types::ExtentSummary>), StorageError> {
     let client = client::StreamClient::connect(addr).await.map_err(|e| {
         InternalSnafu {
             message: format!("connect to ExtentNode {addr} for Seal: {e}"),
@@ -60,25 +54,25 @@ async fn seal_extent_node_static(
         })?;
 
     if resp.is_error_response() {
-        let msg = String::from_utf8_lossy(resp.payload.as_deref().unwrap_or_default()).to_string();
+        let msg = resp.error_message().to_string();
         return Err(InternalSnafu {
             message: format!("ExtentNode {addr} rejected Seal: {msg}"),
         }
         .build());
     }
 
-    // Parse SealExtentNodeResp.
-    match &resp.variable_header {
+    match resp.variable_header {
         VariableHeader::SealExtentNodeResp {
             extent_id,
             start_offset: so,
             end_offset,
+            predecessors,
             ..
-        } => Ok((*extent_id, *so, *end_offset, resp.payload.clone())),
-        _ => Err(InternalSnafu {
+        } => Ok((extent_id, so, end_offset, predecessors)),
+        other => Err(InternalSnafu {
             message: format!(
                 "ExtentNode {addr} returned unexpected response: {:?}",
-                resp.opcode()
+                other.opcode()
             ),
         }
         .build()),
@@ -86,44 +80,11 @@ async fn seal_extent_node_static(
 }
 
 /// Query an ExtentNode for all extents it holds for a stream (used during recovery/reconciliation).
-///
-/// Sends a ReportExtents RPC and parses the ReportExtentsResp payload.
-/// Parse the predecessor extent payload from SealExtentNodeResp.
-/// Same format as ReportExtentsResp: [num:u32] per extent: [extent_id:u32][start_offset:u64][end_offset:u64][state:u8]
-fn parse_seal_predecessor_payload(
-    payload: &Bytes,
-) -> Option<Vec<(ExtentId, u64, u64, common::types::ExtentState)>> {
-    let mut buf = &payload[..];
-    if buf.len() < 4 {
-        return None;
-    }
-    let num = buf.get_u32() as usize;
-    let mut result = Vec::with_capacity(num);
-    for _ in 0..num {
-        if buf.remaining() < 4 + 8 + 8 + 1 {
-            return None;
-        }
-        let eid = ExtentId(buf.get_u32());
-        let start = buf.get_u64();
-        let end = buf.get_u64();
-        let state_val = buf.get_u8();
-        let state = common::types::ExtentState::from_u8(state_val)
-            .unwrap_or(common::types::ExtentState::Unspecified);
-        result.push((eid, start, end, state));
-    }
-    Some(result)
-}
-
-/// Response format: [num_extents:u32] then for each extent: [extent_id:u32][start_offset:u64][end_offset:u64][state:u8]
-///
-/// Returns Vec of (ExtentId, start_offset, end_offset, ExtentState) tuples.
 async fn report_extents_from_node_static(
     addr: &str,
     stream_id: StreamId,
     epoch: Epoch,
 ) -> Result<Vec<(ExtentId, u64, u64, common::types::ExtentState)>, StorageError> {
-    use bytes::Buf;
-
     let client = client::StreamClient::connect(addr).await.map_err(|e| {
         InternalSnafu {
             message: format!("connect to ExtentNode {addr} for ReportExtents: {e}"),
@@ -149,47 +110,26 @@ async fn report_extents_from_node_static(
         })?;
 
     if resp.is_error_response() {
-        let msg = String::from_utf8_lossy(resp.payload.as_deref().unwrap_or_default()).to_string();
+        let msg = resp.error_message().to_string();
         return Err(InternalSnafu {
             message: format!("ExtentNode {addr} rejected ReportExtents: {msg}"),
         }
         .build());
     }
 
-    // Parse ReportExtentsResp payload: [num_extents:u32] then for each: [extent_id:u32][start_offset:u64][end_offset:u64][state:u8]
-    let payload = resp.payload.clone().unwrap_or_else(Bytes::new);
-    let mut buf = &payload[..];
-
-    if buf.len() < 4 {
-        return Err(InternalSnafu {
-            message: format!("ReportExtentsResp from {addr} has invalid payload: too short"),
+    match resp.variable_header {
+        VariableHeader::ReportExtentsResp { extents, .. } => Ok(extents
+            .into_iter()
+            .map(|e| (e.extent_id, e.start_offset, e.end_offset, e.state))
+            .collect()),
+        other => Err(InternalSnafu {
+            message: format!(
+                "ExtentNode {addr} returned unexpected response to ReportExtents: {:?}",
+                other.opcode()
+            ),
         }
-        .build());
+        .build()),
     }
-
-    let num_extents = buf.get_u32() as usize;
-    let mut extents = Vec::with_capacity(num_extents);
-
-    for _ in 0..num_extents {
-        if buf.len() < 4 + 8 + 8 + 1 {
-            return Err(InternalSnafu {
-                message: format!("ReportExtentsResp from {addr} has truncated extent record"),
-            }
-            .build());
-        }
-
-        let extent_id = ExtentId(buf.get_u32());
-        let start_offset = buf.get_u64();
-        let end_offset = buf.get_u64();
-        let state_u8 = buf.get_u8();
-
-        let state = common::types::ExtentState::from_u8(state_u8)
-            .unwrap_or(common::types::ExtentState::Unspecified);
-
-        extents.push((extent_id, start_offset, end_offset, state));
-    }
-
-    Ok(extents)
 }
 
 /// The Stream Manager's request handler.
@@ -362,7 +302,7 @@ impl StreamManagerStore {
         primary_addr: &str,
         secondary_addrs: &[&str],
     ) -> Result<(), StorageError> {
-        let payload = build_register_extent_payload(secondary_addrs);
+        let replica_addrs: Vec<String> = secondary_addrs.iter().map(|s| (*s).to_string()).collect();
         let addr = primary_addr.to_string();
         let eid = extent_id;
 
@@ -384,8 +324,9 @@ impl StreamManagerStore {
                         role: 0, // Primary
                         start_offset: Offset(start_offset),
                         config,
+                        replica_addrs,
                     },
-                    Some(payload),
+                    None,
                 ))
                 .await
                 .map_err(|e| {
@@ -396,8 +337,7 @@ impl StreamManagerStore {
                 })?;
 
             if resp.is_error_response() {
-                let msg = String::from_utf8_lossy(resp.payload.as_deref().unwrap_or_default())
-                    .to_string();
+                let msg = resp.error_message().to_string();
                 return Err(InternalSnafu {
                     message: format!("Primary ExtentNode {addr} rejected RegisterExtent: {msg}"),
                 }
@@ -537,75 +477,74 @@ impl StreamManagerStore {
     }
 
     /// ExtentNode Heartbeat: update heartbeat timestamp and cache runtime metrics.
-    /// Payload = [node_id_len:u16][node_id][metrics:32 bytes]
     async fn handle_heartbeat(&self, frame: Frame) -> Frame {
-        let payload = frame.payload.as_deref().unwrap_or_default();
-        match parse_heartbeat_payload(payload) {
-            Some((node_id, metrics)) => {
-                match self.store.update_heartbeat(&node_id).await {
-                    Ok(()) => {
-                        // Persist metrics to DB for load-aware placement (graceful on failure).
-                        if let Err(e) = self.store.persist_node_metrics(&node_id, &metrics).await {
-                            warn!("failed to persist node metrics for {node_id}: {e}");
-                        }
-                        Frame::new(
-                            VariableHeader::HeartbeatAck {
-                                request_id: frame.request_id(),
-                            },
-                            None,
-                        )
-                    }
-                    Err(e) => {
-                        error!("update_heartbeat failed: {e}");
-                        Frame::error_from_request(
-                            &frame,
-                            ErrorCode::InternalError,
-                            &e.to_string(),
-                            ExtentId(0),
-                        )
-                    }
-                }
+        let (request_id, node_id, metrics) = match &frame.variable_header {
+            VariableHeader::Heartbeat {
+                request_id,
+                node_id,
+                metrics,
+            } if !node_id.is_empty() => (*request_id, node_id.as_str(), metrics),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid Heartbeat metadata: node_id is required",
+                    ExtentId(0),
+                );
             }
-            None => Frame::error_from_request(
-                &frame,
-                ErrorCode::InternalError,
-                "invalid Heartbeat payload",
-                ExtentId(0),
-            ),
+        };
+
+        match self.store.update_heartbeat(node_id).await {
+            Ok(()) => {
+                // Persist metrics to DB for load-aware placement (graceful on failure).
+                if let Err(e) = self.store.persist_node_metrics(node_id, metrics).await {
+                    warn!("failed to persist node metrics for {node_id}: {e}");
+                }
+                Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
+            }
+            Err(e) => {
+                error!("update_heartbeat failed: {e}");
+                Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                    ExtentId(0),
+                )
+            }
         }
     }
 
     /// ExtentNode Disconnect: mark node as dead, clean up metrics, stop allocating.
-    /// Payload = [node_id_len:u16][node_id]
     async fn handle_disconnect(&self, frame: Frame) -> Frame {
-        let payload = frame.payload.as_deref().unwrap_or_default();
-        match parse_string_payload(payload) {
-            Some(node_id) => match self.store.mark_node_dead(&node_id).await {
-                Ok(()) => {
-                    info!("ExtentNode disconnected: node_id={node_id}");
-                    Frame::new(
-                        VariableHeader::DisconnectAck {
-                            request_id: frame.request_id(),
-                        },
-                        None,
-                    )
-                }
-                Err(e) => {
-                    error!("mark_node_dead on disconnect failed: {e}");
-                    Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        &e.to_string(),
-                        ExtentId(0),
-                    )
-                }
-            },
-            None => Frame::error_from_request(
-                &frame,
-                ErrorCode::InternalError,
-                "invalid Disconnect payload",
-                ExtentId(0),
-            ),
+        let (request_id, node_id) = match &frame.variable_header {
+            VariableHeader::Disconnect {
+                request_id,
+                node_id,
+            } if !node_id.is_empty() => (*request_id, node_id.as_str()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid Disconnect metadata: node_id is required",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        match self.store.mark_node_dead(node_id).await {
+            Ok(()) => {
+                info!("ExtentNode disconnected: node_id={node_id}");
+                Frame::new(VariableHeader::DisconnectAck { request_id }, None)
+            }
+            Err(e) => {
+                error!("mark_node_dead on disconnect failed: {e}");
+                Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                    ExtentId(0),
+                )
+            }
         }
     }
 
@@ -859,11 +798,12 @@ impl StreamManagerStore {
             )
             .await
             {
-                Ok(Ok((sealed_eid, sealed_start, end_offset, payload))) => {
-                    if let Some(ref payload) = payload
-                        && let Some(extents) = parse_seal_predecessor_payload(payload)
-                        && !extents.is_empty()
-                    {
+                Ok(Ok((sealed_eid, sealed_start, end_offset, predecessors))) => {
+                    if !predecessors.is_empty() {
+                        let extents: Vec<_> = predecessors
+                            .iter()
+                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
+                            .collect();
                         let _ = self
                             .store
                             .reconcile_extents(stream_id, epoch, &extents)
@@ -931,7 +871,7 @@ impl StreamManagerStore {
 
         for (addr, role, result) in &seal_results {
             match result {
-                Ok((sealed_eid, sealed_start, end_offset, payload)) => {
+                Ok((sealed_eid, sealed_start, end_offset, predecessors)) => {
                     if *role == 0 {
                         info!(
                             "Primary {addr} reports committed extent={} offset={end_offset} for stream {:?} (fallback)",
@@ -945,11 +885,12 @@ impl StreamManagerStore {
                         );
                         secondary_resps.push((*sealed_eid, *sealed_start, *end_offset));
                     }
-                    // Reconcile predecessor extents from the SealExtentNodeResp payload.
-                    if let Some(payload) = payload
-                        && let Some(extents) = parse_seal_predecessor_payload(payload)
-                        && !extents.is_empty()
-                    {
+                    // Reconcile predecessor extents from SealExtentNodeResp.predecessors.
+                    if !predecessors.is_empty() {
+                        let extents: Vec<_> = predecessors
+                            .iter()
+                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
+                            .collect();
                         info!(
                             "Reconciling {} predecessor extents from {addr} for stream {stream_id}",
                             extents.len()
@@ -1175,16 +1116,14 @@ impl StreamManagerStore {
         };
 
         match self.store.describe_stream_extents(stream_id, count).await {
-            Ok(extents) => {
-                let payload = encode_extent_info_vec(&extents);
-                Frame::new(
-                    VariableHeader::DescribeStreamResp {
-                        request_id: frame.request_id(),
-                        stream_id,
-                    },
-                    Some(payload),
-                )
-            }
+            Ok(extents) => Frame::new(
+                VariableHeader::DescribeStreamResp {
+                    request_id: frame.request_id(),
+                    stream_id,
+                    extents,
+                },
+                None,
+            ),
             Err(e) => {
                 error!("describe_stream failed: {e}");
                 Frame::error_from_request(
@@ -1206,16 +1145,14 @@ impl StreamManagerStore {
         let extent_id = frame.extent_id();
 
         match self.store.describe_extent(stream_id, extent_id).await {
-            Ok(Some(info)) => {
-                let payload = encode_extent_info_vec(&[info]);
-                Frame::new(
-                    VariableHeader::DescribeExtentResp {
-                        request_id: frame.request_id(),
-                        stream_id,
-                    },
-                    Some(payload),
-                )
-            }
+            Ok(Some(info)) => Frame::new(
+                VariableHeader::DescribeExtentResp {
+                    request_id: frame.request_id(),
+                    stream_id,
+                    extents: vec![info],
+                },
+                None,
+            ),
             Ok(None) => Frame::error_from_request(
                 &frame,
                 ErrorCode::UnknownStream,
@@ -1246,17 +1183,15 @@ impl StreamManagerStore {
         let offset = frame.offset().0;
 
         match self.store.seek_extent(stream_id, offset).await {
-            Ok(Some(info)) => {
-                let payload = encode_extent_info_vec(&[info]);
-                Frame::new(
-                    VariableHeader::SeekResp {
-                        request_id: frame.request_id(),
-                        stream_id,
-                        offset: Offset(offset),
-                    },
-                    Some(payload),
-                )
-            }
+            Ok(Some(info)) => Frame::new(
+                VariableHeader::SeekResp {
+                    request_id: frame.request_id(),
+                    stream_id,
+                    offset: Offset(offset),
+                    extents: vec![info],
+                },
+                None,
+            ),
             Ok(None) => Frame::error_from_request(
                 &frame,
                 ErrorCode::InvalidOffset,
@@ -1382,12 +1317,13 @@ impl StreamManagerStore {
             )
             .await
             {
-                Ok((sealed_eid, sealed_start, end, payload)) => {
+                Ok((sealed_eid, sealed_start, end, predecessors)) => {
                     // Reconcile predecessor extents from the Primary's SealExtentNodeResp.
-                    if let Some(ref payload) = payload
-                        && let Some(extents) = parse_seal_predecessor_payload(payload)
-                        && !extents.is_empty()
-                    {
+                    if !predecessors.is_empty() {
+                        let extents: Vec<_> = predecessors
+                            .iter()
+                            .map(|p| (p.extent_id, p.start_offset, p.end_offset, p.state))
+                            .collect();
                         info!(
                             "Epoch seal: reconciling {} predecessor extents from primary for stream {}",
                             extents.len(),
@@ -1679,17 +1615,13 @@ impl StreamManagerStore {
                 extent_id,
                 start_offset,
                 end_offset,
+                s3_key,
             } => {
                 info!(
                     "UpdateExtentFlushed: stream={}, epoch={}, extent={}, start_offset={}, end_offset={}",
                     stream_id, epoch, extent_id, start_offset.0, end_offset.0
                 );
-                let s3_key_from_wire = frame
-                    .payload
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| String::from_utf8_lossy(p).into_owned());
-                let record_res = match s3_key_from_wire.as_deref() {
+                let record_res = match s3_key.as_deref().filter(|k| !k.is_empty()) {
                     Some(key) => {
                         self.store
                             .record_extent_flushed_with_key(

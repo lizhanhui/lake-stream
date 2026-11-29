@@ -15,6 +15,44 @@ enum StorageClass : ubyte {
     Memory = 1,
 }
 
+enum ExtentState : ubyte {
+    Unspecified = 0,
+    Active = 1,
+    Sealed = 2,
+    Flushed = 3,
+}
+
+table NodeMetrics {
+    available_memory_bytes: uint64;
+    total_memory_bytes: uint64;
+    appends_per_sec: uint32;
+    active_extent_count: uint32;
+    bytes_written_per_sec: uint64;
+}
+
+table ReplicaDetail {
+    node_addr: string;
+    role: ubyte;
+    is_alive: bool;
+}
+
+table ExtentInfo {
+    extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    state: ExtentState = Unspecified;
+    epoch: uint32;
+    replicas: [ReplicaDetail];
+    s3_key: string;
+}
+
+table ExtentSummary {
+    extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    state: ExtentState = Unspecified;
+}
+
 enum ErrorCode : ushort {
     Ok = 0,
     UnknownStream = 1,
@@ -203,6 +241,7 @@ table SealExtentNodeResp {
     extent_id: uint32;
     start_offset: uint64;
     end_offset: uint64;
+    predecessors: [ExtentSummary];
 }
 
 table SealExtentNodeRespError {
@@ -236,6 +275,7 @@ table ReportExtentsResp {
     request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
+    extents: [ExtentSummary];
 }
 
 table ReportExtentsRespError {
@@ -289,6 +329,7 @@ table ConnectAckError {
 
 table Disconnect {
     request_id: uint32;
+    node_id: string;
 }
 
 table DisconnectAck {
@@ -302,6 +343,8 @@ table DisconnectAckError {
 
 table Heartbeat {
     request_id: uint32;
+    node_id: string;
+    metrics: NodeMetrics;
 }
 
 table HeartbeatAck {
@@ -323,6 +366,7 @@ table RegisterExtent {
     start_offset: uint64;
     storage_class: StorageClass = S3;
     policy: ExtentPolicy;
+    replica_addrs: [string];
 }
 
 table RegisterExtentAck {
@@ -360,6 +404,7 @@ table UpdateExtentFlushed {
     extent_id: uint32;
     start_offset: uint64;
     end_offset: uint64;
+    s3_key: string;
 }
 
 table StreamManagerMembershipChange {
@@ -398,6 +443,7 @@ table DescribeStream {
 table DescribeStreamResp {
     request_id: uint32;
     stream_id: uint32;
+    extents: [ExtentInfo];
 }
 
 table DescribeStreamRespError {
@@ -415,6 +461,7 @@ table DescribeExtent {
 table DescribeExtentResp {
     request_id: uint32;
     stream_id: uint32;
+    extents: [ExtentInfo];
 }
 
 table DescribeExtentRespError {
@@ -434,6 +481,7 @@ table SeekResp {
     request_id: uint32;
     stream_id: uint32;
     offset: uint64;
+    extents: [ExtentInfo];
 }
 
 table SeekRespError {
@@ -511,6 +559,7 @@ table FrameMetadata {
     version: ubyte = 3;
     flags: ubyte = 0;
     message: Message;
+    error_message: string;
 }
 
 root_type FrameMetadata;

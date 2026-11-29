@@ -36,10 +36,7 @@ fn test_config(stream_id: u32, replication_factor: u8) -> StreamConfig {
 /// Register a stream on the ExtentNode via RegisterExtent (RF=1, Primary, no secondaries).
 /// This is the production path: StreamManager assigns a stream_id and sends RegisterExtent.
 async fn register_stream(store: &ExtentNodeStore, stream_id: u32, req_id: u32) -> StreamId {
-    use rpc::payload::build_register_extent_payload;
-
     let sid = StreamId(stream_id);
-    let payload = build_register_extent_payload(&[]);
     let resp = store
         .handle_frame(
             Frame::new(
@@ -49,8 +46,9 @@ async fn register_stream(store: &ExtentNodeStore, stream_id: u32, req_id: u32) -
                     role: 0,
                     start_offset: Offset(0),
                     config: test_config(stream_id, 1),
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -66,8 +64,6 @@ async fn register_stream_at_epoch(
     req_id: u32,
     epoch: Epoch,
 ) -> StreamId {
-    use rpc::payload::build_register_extent_payload;
-
     let sid = StreamId(stream_id);
     let mut config = test_config(stream_id, 1);
     config.epoch = epoch;
@@ -80,8 +76,9 @@ async fn register_stream_at_epoch(
                     role: 0,
                     start_offset: Offset(0),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(build_register_extent_payload(&[])),
+                None,
             ),
             None,
         )
@@ -271,12 +268,9 @@ async fn append_read_query_offset() {
 
 #[tokio::test]
 async fn register_extent_creates_stream() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
 
     // RegisterExtent as Primary with 1 secondary (RF=2).
-    let payload = build_register_extent_payload(&["127.0.0.1:9802"]);
     let resp = store
         .handle_frame(
             Frame::new(
@@ -286,8 +280,9 @@ async fn register_extent_creates_stream() {
                     role: 0,
                     start_offset: Offset(0),
                     config: test_config(42, 2),
+                    replica_addrs: vec!["127.0.0.1:9802".to_string()],
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -358,13 +353,10 @@ async fn forward_init_extent_creates_secondary_extent() {
 /// not at its local (empty) frontier of 0.
 #[tokio::test]
 async fn register_extent_uses_wire_start_offset_on_fresh_node() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
 
     let mut config = test_config(42, 1);
     config.epoch = Epoch(1);
-    let payload = build_register_extent_payload(&[]);
     let resp = store
         .handle_frame(
             Frame::new(
@@ -374,8 +366,9 @@ async fn register_extent_uses_wire_start_offset_on_fresh_node() {
                     role: 0,
                     start_offset: Offset(1_000),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -405,8 +398,6 @@ async fn register_extent_uses_wire_start_offset_on_fresh_node() {
 /// also honor the SM-assigned start_offset rather than its stale frontier.
 #[tokio::test]
 async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 42, 1).await;
 
@@ -430,7 +421,6 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
     // SM registers the successor extent (epoch 1) with authoritative start_offset.
     let mut config = test_config(42, 1);
     config.epoch = Epoch(1);
-    let payload = build_register_extent_payload(&[]);
     store
         .handle_frame(
             Frame::new(
@@ -440,8 +430,9 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
                     role: 0,
                     start_offset: Offset(1_000),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -471,8 +462,6 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
 /// start_offset — neither with a matching nor with a mismatched value.
 #[tokio::test]
 async fn register_extent_after_lazy_init_keeps_start_offset() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
 
     // Primary's ForwardInitExtent arrives first and creates the extent at 1000.
@@ -495,7 +484,6 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
     // Late RegisterExtent with the matching value: no-op.
     let mut config = test_config(42, 1);
     config.epoch = Epoch(1);
-    let payload = build_register_extent_payload(&[]);
     store
         .handle_frame(
             Frame::new(
@@ -505,8 +493,9 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
                     role: 0,
                     start_offset: Offset(1_000),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload.clone()),
+                None,
             ),
             None,
         )
@@ -528,8 +517,9 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
                     role: 0,
                     start_offset: Offset(0),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -544,8 +534,6 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
 
 #[tokio::test]
 async fn register_extent_rejects_secondary_role() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(42);
     let response = store
@@ -557,8 +545,9 @@ async fn register_extent_rejects_secondary_role() {
                     role: 1,
                     start_offset: Offset(0),
                     config: test_config(stream_id.0, 2),
+                    replica_addrs: Vec::new(),
                 },
-                Some(build_register_extent_payload(&[])),
+                None,
             ),
             None,
         )
@@ -629,8 +618,6 @@ async fn lazy_secondary_rejects_client_append_without_mutation() {
 
 #[tokio::test]
 async fn forward_init_newer_epoch_demotes_former_primary() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(44);
     let mut primary_config = test_config(stream_id.0, 2);
@@ -644,8 +631,9 @@ async fn forward_init_newer_epoch_demotes_former_primary() {
                     role: 0,
                     start_offset: Offset(20),
                     config: primary_config,
+                    replica_addrs: vec!["127.0.0.1:9802".to_string()],
                 },
-                Some(build_register_extent_payload(&["127.0.0.1:9802"])),
+                None,
             ),
             None,
         )
@@ -728,8 +716,6 @@ async fn forward_rejects_primary_role_without_mutation() {
 
 #[tokio::test]
 async fn older_or_equal_forward_init_does_not_demote_current_primary() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(46);
     let mut config = test_config(stream_id.0, 1);
@@ -743,8 +729,9 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
                     role: 0,
                     start_offset: Offset(100),
                     config,
+                    replica_addrs: Vec::new(),
                 },
-                Some(build_register_extent_payload(&[])),
+                None,
             ),
             None,
         )
@@ -780,8 +767,6 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
 
 #[tokio::test]
 async fn register_extent_rejects_same_id_from_new_epoch() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(50);
     let mut first = test_config(stream_id.0, 1);
@@ -795,8 +780,9 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
                     role: 0,
                     start_offset: Offset(10),
                     config: first,
+                    replica_addrs: Vec::new(),
                 },
-                Some(build_register_extent_payload(&[])),
+                None,
             ),
             None,
         )
@@ -814,8 +800,9 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
                     role: 0,
                     start_offset: Offset(10),
                     config: conflicting,
+                    replica_addrs: Vec::new(),
                 },
-                Some(build_register_extent_payload(&[])),
+                None,
             ),
             None,
         )
@@ -1076,12 +1063,9 @@ fn quarantine_epoch_update_is_monotonic() {
 
 #[tokio::test]
 async fn register_extent_then_append_rf1() {
-    use rpc::payload::build_register_extent_payload;
-
     let store = ExtentNodeStore::new();
 
     // Register as Primary, RF=1 (standalone).
-    let payload = build_register_extent_payload(&[]);
     store
         .handle_frame(
             Frame::new(
@@ -1091,8 +1075,9 @@ async fn register_extent_then_append_rf1() {
                     role: 0,
                     start_offset: Offset(0),
                     config: test_config(10, 1),
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -1123,7 +1108,6 @@ async fn register_extent_then_append_rf1() {
 async fn primary_append_defers_and_broadcasts() {
     use futures_util::StreamExt;
     use rpc::codec::FrameCodec;
-    use rpc::payload::build_register_extent_payload;
     use tokio_util::codec::FramedRead;
 
     let (resp_tx, mut resp_rx) = mpsc::channel::<Frame>(100);
@@ -1139,7 +1123,6 @@ async fn primary_append_defers_and_broadcasts() {
     store.set_downstream(Arc::clone(&pool));
 
     // Register as Primary with 2 secondaries (RF=3).
-    let payload = build_register_extent_payload(&[&addr1, &addr2]);
     store
         .handle_frame(
             Frame::new(
@@ -1149,8 +1132,9 @@ async fn primary_append_defers_and_broadcasts() {
                     role: 0,
                     start_offset: Offset(0),
                     config: test_config(10, 3),
+                    replica_addrs: vec![addr1.clone(), addr2.clone()],
                 },
-                Some(payload),
+                None,
             ),
             None,
         )
@@ -2696,7 +2680,6 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
 
 #[tokio::test]
 async fn seal_predecessor_payload_includes_state_byte() {
-    use bytes::Buf;
     use common::types::ExtentState;
 
     let store = ExtentNodeStore::new();
@@ -2719,8 +2702,9 @@ async fn seal_predecessor_payload_includes_state_byte() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
     // Append 2 records to extent 1, seal it, and create extent 2.
@@ -2733,17 +2717,12 @@ async fn seal_predecessor_payload_includes_state_byte() {
         s.register_extent(ExtentId(2), Offset(2), Epoch(0), 1024 * 1024);
     }
 
-    let payload = store
-        .build_seal_predecessor_payload(stream_id, ExtentId(1), ExtentId(2))
-        .expect("predecessor payload should exist");
-    // 4 (count) + 1 * (4 + 8 + 8 + 1) = 25 bytes
-    assert_eq!(payload.len(), 25);
-    let mut buf = &payload[..];
-    assert_eq!(buf.get_u32(), 1);
-    assert_eq!(buf.get_u32(), 1);
-    assert_eq!(buf.get_u64(), 0);
-    assert_eq!(buf.get_u64(), 2);
-    assert_eq!(buf.get_u8(), ExtentState::Sealed.as_u8());
+    let preds = store.collect_seal_predecessors(stream_id, ExtentId(1), ExtentId(2));
+    assert_eq!(preds.len(), 1);
+    assert_eq!(preds[0].extent_id, ExtentId(1));
+    assert_eq!(preds[0].start_offset, 0);
+    assert_eq!(preds[0].end_offset, 2);
+    assert_eq!(preds[0].state, ExtentState::Sealed);
 }
 
 #[tokio::test]
@@ -2771,8 +2750,9 @@ async fn memory_stream_does_not_flush_on_sm_seal() {
                     scale_factor: 0, // also exercises Finding 27 normalization
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -2821,8 +2801,9 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -2868,8 +2849,9 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -3000,8 +2982,9 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     let resp1 = store.handle_frame(reg1, None).await.unwrap();
     assert!(!resp1.is_error_response());
@@ -3025,8 +3008,9 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     let resp2 = store.handle_frame(reg2, None).await.unwrap();
     assert!(
@@ -3062,8 +3046,9 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -3122,8 +3107,9 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                     scale_factor: 1,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -3235,8 +3221,9 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                     scale_factor: 1,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -3388,8 +3375,9 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     store.handle_frame(reg, None).await;
 
@@ -3506,8 +3494,9 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                     scale_factor: 2,
                 },
             },
+            replica_addrs: Vec::new(),
         },
-        Some(rpc::payload::build_register_extent_payload(&[])),
+        None,
     );
     let ack = store.handle_frame(reg_e1, None).await.unwrap();
     assert!(!ack.is_error_response());

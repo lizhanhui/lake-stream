@@ -305,11 +305,13 @@ impl NodeState {
     }
 }
 
+/// Replication role constants used in `RegisterExtent` and replica metadata.
+pub const ROLE_PRIMARY: u8 = 0;
+pub const ROLE_SECONDARY: u8 = 1;
+
 /// Runtime metrics reported by an ExtentNode in each heartbeat.
 /// Used by StreamManager's allocator for load-aware extent placement.
-///
-/// Wire size: 32 bytes (u64 + u64 + u32 + u32 + u64).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NodeMetrics {
     /// Available (free) memory in bytes.
     pub available_memory_bytes: u64,
@@ -323,8 +325,18 @@ pub struct NodeMetrics {
     pub bytes_written_per_sec: u64,
 }
 
+/// Compact extent summary carried in `SealExtentNodeResp.predecessors` and
+/// `ReportExtentsResp.extents` for autonomous extent reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentSummary {
+    pub extent_id: ExtentId,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub state: ExtentState,
+}
+
 /// Describes a single extent with its replica set — returned by management APIs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtentInfo {
     pub extent_id: u32,
     pub start_offset: u64,
@@ -338,7 +350,7 @@ pub struct ExtentInfo {
 }
 
 /// One replica of an extent with node health info.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaDetail {
     /// TCP address of the ExtentNode serving this replica (e.g., "host:port").
     pub node_addr: String,

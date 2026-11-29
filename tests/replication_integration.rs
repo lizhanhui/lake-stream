@@ -15,7 +15,6 @@ use common::types::{
 use extent_node::downstream::DownstreamPool;
 use extent_node::store::ExtentNodeStore;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::build_register_extent_payload;
 
 /// Start a broadcast-replication-enabled ExtentNode server.
 async fn start_extent_node() -> (String, Arc<ExtentNodeStore>) {
@@ -56,7 +55,6 @@ async fn register_extent(
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut framed = Framed::new(stream, FrameCodec);
 
-    let payload = build_register_extent_payload(replica_addrs);
     framed
         .send(Frame::new(
             VariableHeader::RegisterExtent {
@@ -76,8 +74,9 @@ async fn register_extent(
                         scale_factor: 2,
                     },
                 },
+                replica_addrs: replica_addrs.iter().map(|s| (*s).to_string()).collect(),
             },
-            Some(payload),
+            None,
         ))
         .await
         .unwrap();

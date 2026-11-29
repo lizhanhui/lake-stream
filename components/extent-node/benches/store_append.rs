@@ -19,7 +19,6 @@ use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StorageClass, StreamC
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use extent_node::store::ExtentNodeStore;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::build_register_extent_payload;
 use server::handler::RequestHandler;
 use tokio::sync::mpsc;
 
@@ -32,7 +31,6 @@ const THREAD_COUNTS: &[usize] = &[1, 2, 4, 8];
 
 /// Register a stream+extent on the store, mirroring the test helper in store.rs.
 async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_id: u32) {
-    let payload = build_register_extent_payload(&[]);
     let _ = store
         .handle_frame(
             Frame::new(
@@ -53,8 +51,9 @@ async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_i
                             scale_factor: 2,
                         },
                     },
+                    replica_addrs: Vec::new(),
                 },
-                Some(payload),
+                None,
             ),
             None,
         )

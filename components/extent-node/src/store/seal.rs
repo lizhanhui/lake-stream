@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use bytes::{BufMut, Bytes, BytesMut};
-use common::types::{ErrorCode, ExtentId, StorageClass};
+use common::types::{ErrorCode, ExtentId, ExtentSummary, StorageClass};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
@@ -36,30 +35,32 @@ impl ExtentNodeStore {
                         request_id: frame.request_id(),
                         stream_id,
                         epoch,
+                        extents: Vec::new(),
                     },
-                    Some(Bytes::from(0u32.to_be_bytes().to_vec())), // num_extents = 0
+                    None,
                 );
             }
         };
 
-        let report = stream.report_extents(epoch);
-        // Encode payload: [num_extents:u32] per extent: [extent_id:u32][start_offset:u64][end_offset:u64][state:u8]
-        let mut buf = BytesMut::with_capacity(4 + report.len() * (4 + 8 + 8 + 1));
-        buf.put_u32(report.len() as u32);
-        for (eid, start, end, state) in &report {
-            buf.put_u32(eid.0);
-            buf.put_u64(start.0);
-            buf.put_u64(*end);
-            buf.put_u8(state.as_u8());
-        }
+        let extents = stream
+            .report_extents(epoch)
+            .into_iter()
+            .map(|(extent_id, start, end_offset, state)| ExtentSummary {
+                extent_id,
+                start_offset: start.0,
+                end_offset,
+                state,
+            })
+            .collect();
 
         Frame::new(
             VariableHeader::ReportExtentsResp {
                 request_id: frame.request_id(),
                 stream_id,
                 epoch: stream.epoch(),
+                extents,
             },
-            Some(buf.freeze()),
+            None,
         )
     }
 
@@ -113,6 +114,7 @@ impl ExtentNodeStore {
                             extent_id: extent_id_from,
                             start_offset: req_start_offset,
                             end_offset: req_start_offset,
+                            predecessors: Vec::new(),
                         },
                         None,
                     );
@@ -149,6 +151,7 @@ impl ExtentNodeStore {
                         extent_id: extent_id_from,
                         start_offset: req_start_offset,
                         end_offset: req_start_offset,
+                        predecessors: Vec::new(),
                     },
                     None,
                 );
@@ -166,8 +169,8 @@ impl ExtentNodeStore {
                     .last_sealed_extent_at_epoch(epoch)
                     .unwrap_or((extent_id_from, req_start_offset, req_start_offset));
                 let _ = stream;
-                let payload =
-                    self.build_seal_predecessor_payload(stream_id, extent_id_from, extent_id);
+                let predecessors =
+                    self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
                 return Frame::new(
                     VariableHeader::SealExtentNodeResp {
                         request_id,
@@ -176,8 +179,9 @@ impl ExtentNodeStore {
                         extent_id,
                         start_offset,
                         end_offset,
+                        predecessors,
                     },
-                    payload,
+                    None,
                 );
             }
         };
@@ -205,12 +209,9 @@ impl ExtentNodeStore {
                 // `send_forward_checksum` acquires `role_transition.read()`.)
                 self.send_forward_checksum(stream_id, sealed_extent_id);
 
-                // Build payload with predecessor extents (extent_id >= extent_id_from AND < sealed).
-                let payload = self.build_seal_predecessor_payload(
-                    stream_id,
-                    extent_id_from,
-                    sealed_extent_id,
-                );
+                // Collect predecessor extents (extent_id >= extent_id_from AND < sealed).
+                let predecessors =
+                    self.collect_seal_predecessors(stream_id, extent_id_from, sealed_extent_id);
 
                 Frame::new(
                     VariableHeader::SealExtentNodeResp {
@@ -220,8 +221,9 @@ impl ExtentNodeStore {
                         extent_id: sealed_extent_id,
                         start_offset,
                         end_offset,
+                        predecessors,
                     },
-                    payload,
+                    None,
                 )
             }
             None => {
@@ -236,8 +238,8 @@ impl ExtentNodeStore {
                     active_id, stream_id
                 );
 
-                let payload =
-                    self.build_seal_predecessor_payload(stream_id, extent_id_from, active_id);
+                let predecessors =
+                    self.collect_seal_predecessors(stream_id, extent_id_from, active_id);
 
                 Frame::new(
                     VariableHeader::SealExtentNodeResp {
@@ -247,54 +249,46 @@ impl ExtentNodeStore {
                         extent_id: active_id,
                         start_offset,
                         end_offset,
+                        predecessors,
                     },
-                    payload,
+                    None,
                 )
             }
         }
     }
 
-    /// Build a payload containing predecessor extents for a seal response.
-    ///
-    /// Returns extent info for extents with `extent_id >= extent_id_from AND < sealed_extent_id`.
-    /// Payload format (matches `ReportExtentsResp` and SM's `parse_seal_predecessor_payload`):
-    /// `[num_extents:u32]` then for each: `[extent_id:u32][start_offset:u64][end_offset:u64][state:u8]`
-    pub(crate) fn build_seal_predecessor_payload(
+    /// Collect predecessor extent summaries (`extent_id_from <= eid < sealed_extent_id`)
+    /// for inclusion in FlatBuffers `SealExtentNodeResp.predecessors`.
+    pub(crate) fn collect_seal_predecessors(
         &self,
         stream_id: common::types::StreamId,
         extent_id_from: ExtentId,
         sealed_extent_id: ExtentId,
-    ) -> Option<Bytes> {
+    ) -> Vec<ExtentSummary> {
         let guard = self.streams.pin();
-        let stream = guard.get(&stream_id)?;
+        let Some(stream) = guard.get(&stream_id) else {
+            return Vec::new();
+        };
 
-        let mut predecessors: Vec<(ExtentId, u64, u64, common::types::ExtentState)> = Vec::new();
-        // Iterate over all known extents to find predecessors.
+        let mut predecessors = Vec::new();
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
-            if let Some((start, end, state)) = stream.with_extent(eid, |ext| {
+            if let Some((start_offset, end_offset, state)) = stream.with_extent(eid, |ext| {
                 let start = ext.start_offset.0;
                 let end = start + ext.message_count();
                 (start, end, ext.state())
             }) {
-                predecessors.push((eid, start, end, state));
+                predecessors.push(ExtentSummary {
+                    extent_id: eid,
+                    start_offset,
+                    end_offset,
+                    state,
+                });
             }
             eid = ExtentId(eid.0 + 1);
         }
 
-        if predecessors.is_empty() {
-            return None;
-        }
-
-        let mut buf = BytesMut::with_capacity(4 + predecessors.len() * (4 + 8 + 8 + 1));
-        buf.put_u32(predecessors.len() as u32);
-        for (eid, start, end, state) in &predecessors {
-            buf.put_u32(eid.0);
-            buf.put_u64(*start);
-            buf.put_u64(*end);
-            buf.put_u8(state.as_u8());
-        }
-        Some(buf.freeze())
+        predecessors
     }
 
     /// Handle FLUSH_EXTENT (0x1B): SM commands this EN to upload a sealed extent

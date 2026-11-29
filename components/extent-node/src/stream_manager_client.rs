@@ -26,7 +26,6 @@ use futures_util::{SinkExt, StreamExt};
 use log::{error, info, warn};
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{build_disconnect_payload, build_heartbeat_payload};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -235,8 +234,11 @@ impl StreamManagerClient {
                     // Graceful shutdown: send Disconnect before closing.
                     info!("shutdown signal received; sending Disconnect to StreamManager");
                     let disconnect_frame = Frame::new(
-                        VariableHeader::Disconnect { request_id },
-                        Some(build_disconnect_payload(node_id)),
+                        VariableHeader::Disconnect {
+                            request_id,
+                            node_id: node_id.to_string(),
+                        },
+                        None,
                     );
                     if let Err(e) = framed.send(disconnect_frame).await {
                         warn!("failed to send Disconnect to StreamManager: {e}");
@@ -288,10 +290,13 @@ impl StreamManagerClient {
                 bytes_written_per_sec: bytes_per_sec,
             };
 
-            let heartbeat_payload = build_heartbeat_payload(node_id, &metrics);
             let hb_frame = Frame::new(
-                VariableHeader::Heartbeat { request_id },
-                Some(heartbeat_payload),
+                VariableHeader::Heartbeat {
+                    request_id,
+                    node_id: node_id.to_string(),
+                    metrics,
+                },
+                None,
             );
             request_id = request_id.wrapping_add(1);
 
@@ -490,10 +495,13 @@ impl StreamManagerClient {
                     let remaining =
                         drain_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if !remaining.is_zero() {
-                        let barrier_payload = build_heartbeat_payload(node_id, &NodeMetrics::default());
                         let barrier = Frame::new(
-                            VariableHeader::Heartbeat { request_id: 0 },
-                            Some(barrier_payload),
+                            VariableHeader::Heartbeat {
+                                request_id: 0,
+                                node_id: node_id.to_string(),
+                                metrics: NodeMetrics::default(),
+                            },
+                            None,
                         );
                         if tokio::time::timeout(
                             remaining.min(rpc_request_timeout),
@@ -656,12 +664,9 @@ impl StreamManagerClient {
                         extent_id: *extent_id,
                         start_offset: Offset(*start_offset),
                         end_offset: Offset(*end_offset),
+                        s3_key: (!s3_key.is_empty()).then(|| s3_key.clone()),
                     },
-                    if s3_key.is_empty() {
-                        None
-                    } else {
-                        Some(bytes::Bytes::copy_from_slice(s3_key.as_bytes()))
-                    },
+                    None,
                 ),
                 format!("UpdateExtentFlushed stream={stream_id} extent={extent_id}"),
             ),

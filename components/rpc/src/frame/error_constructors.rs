@@ -1,4 +1,3 @@
-use bytes::Bytes;
 use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId};
 
 use super::{Frame, VariableHeader};
@@ -12,7 +11,7 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::AppendAckError {
                 request_id,
                 stream_id,
@@ -20,7 +19,7 @@ impl Frame {
                 extent_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -32,7 +31,7 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::ReadRespError {
                 request_id,
                 stream_id,
@@ -40,7 +39,7 @@ impl Frame {
                 offset,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -50,13 +49,13 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::SealStreamManagerRespError {
                 request_id,
                 stream_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -66,13 +65,13 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::SealExtentNodeRespError {
                 request_id,
                 stream_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -81,12 +80,12 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::CreateStreamRespError {
                 request_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -96,43 +95,43 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::QueryOffsetRespError {
                 request_id,
                 stream_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
     pub fn connect_ack_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::ConnectAckError {
                 request_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
     pub fn disconnect_ack_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::DisconnectAckError {
                 request_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
     pub fn heartbeat_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::HeartbeatError {
                 request_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -143,14 +142,14 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::RegisterExtentAckError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -161,14 +160,14 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::ReportExtentsRespError {
                 request_id,
                 stream_id,
                 epoch,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -178,13 +177,13 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::DescribeStreamRespError {
                 request_id,
                 stream_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -195,14 +194,14 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::DescribeExtentRespError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -213,14 +212,14 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::SeekRespError {
                 request_id,
                 stream_id,
                 offset,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -231,14 +230,14 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
-        Frame::new(
+        Frame::with_error_message(
             VariableHeader::FlushExtentRespError {
                 request_id,
                 stream_id,
                 extent_id,
                 error_code,
             },
-            Some(Bytes::copy_from_slice(message.as_bytes())),
+            message,
         )
     }
 
@@ -310,10 +309,10 @@ impl Frame {
             VariableHeader::Connect { request_id, .. } => {
                 Self::connect_ack_error(*request_id, error_code, message)
             }
-            VariableHeader::Disconnect { request_id } => {
+            VariableHeader::Disconnect { request_id, .. } => {
                 Self::disconnect_ack_error(*request_id, error_code, message)
             }
-            VariableHeader::Heartbeat { request_id } => {
+            VariableHeader::Heartbeat { request_id, .. } => {
                 Self::heartbeat_error(*request_id, error_code, message)
             }
             VariableHeader::RegisterExtent {
