@@ -38,7 +38,7 @@ async fn cluster_client_and_sm_atomicity() {
     let sm_addr = sm.addr().to_string();
 
     // ── 1. CreateStream fails & rolls back metadata when Primary is unreachable ──
-    meta.register_node("dead-en", "127.0.0.1:1", 60_000)
+    meta.register_node("dead-en", "127.0.0.1:1", 60_000, "", "")
         .await
         .expect("register dead node");
 
@@ -187,5 +187,116 @@ async fn cluster_client_and_sm_atomicity() {
 
     en1.stop().await;
     en2.stop().await;
+    sm.stop().await;
+}
+
+/// End-to-end verification that ExtentNode `Connect` persists `availability_zone`
+/// and `placement_group` via FlatBuffers metadata into MySQL (`V6` migration) and
+/// `StreamManager` spreads RF=3 replica sets across distinct AZs and placement groups.
+#[tokio::test]
+#[serial]
+async fn topology_aware_connect_and_replica_spreading() {
+    let sm_cfg = StreamManagerConfig {
+        port: 0,
+        heartbeat_check_interval_ms: 1000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    // Start 4 ExtentNodes on 127.0.0.1 with distinct (AZ, PG) topology:
+    //   en-az1-pg1 (az-1, pg-1)
+    //   en-az1-pg2 (az-1, pg-2)
+    //   en-az2-pg1 (az-2, pg-1)
+    //   en-az3-pg1 (az-3, pg-1)
+    let mut nodes = Vec::new();
+    for (id, az, pg) in [
+        ("en-az1-pg1", "az-1", "pg-1"),
+        ("en-az1-pg2", "az-1", "pg-2"),
+        ("en-az2-pg1", "az-2", "pg-1"),
+        ("en-az3-pg1", "az-3", "pg-1"),
+    ] {
+        let en = ExtentNode::start(ExtentNodeConfig {
+            node_id: id.to_string(),
+            availability_zone: az.to_string(),
+            placement_group: pg.to_string(),
+            bind_ip: "127.0.0.1".to_string(),
+            port: 0,
+            advertise_ip: "127.0.0.1".to_string(),
+            stream_manager_addrs: vec![sm_addr.clone()],
+            heartbeat_interval_ms: 500,
+            ..ExtentNodeConfig::default()
+        })
+        .await;
+        nodes.push(en);
+    }
+
+    // Wait for all 4 nodes to register via FlatBuffers Connect.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let alive = meta.get_alive_nodes().await.unwrap();
+        if alive.len() == 4 {
+            let az_pg: std::collections::HashMap<String, (String, String)> = alive
+                .iter()
+                .map(|n| {
+                    (
+                        n.node_id.clone(),
+                        (n.availability_zone.clone(), n.placement_group.clone()),
+                    )
+                })
+                .collect();
+            assert_eq!(az_pg["en-az1-pg1"], ("az-1".into(), "pg-1".into()));
+            assert_eq!(az_pg["en-az1-pg2"], ("az-1".into(), "pg-2".into()));
+            assert_eq!(az_pg["en-az2-pg1"], ("az-2".into(), "pg-1".into()));
+            assert_eq!(az_pg["en-az3-pg1"], ("az-3".into(), "pg-1".into()));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 4 nodes to register"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Build addr -> AZ lookup from MySQL node registry.
+    let alive = meta.get_alive_nodes().await.unwrap();
+    let addr_to_az: std::collections::HashMap<String, String> = alive
+        .into_iter()
+        .map(|n| (n.addr, n.availability_zone))
+        .collect();
+
+    // Create an RF=3 stream: replicas MUST span all 3 distinct AZs (az-1, az-2, az-3).
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _, _, _) = sm_client
+        .create_stream(
+            "topology-spread-rf3",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create RF=3 stream");
+
+    let replicas = meta.get_replicas(stream_id, Epoch(0)).await.unwrap();
+    assert_eq!(replicas.len(), 3);
+    let mut picked_azs: Vec<String> = replicas
+        .iter()
+        .map(|r| addr_to_az[&r.node_addr].clone())
+        .collect();
+    picked_azs.sort();
+    picked_azs.dedup();
+    assert_eq!(
+        picked_azs,
+        vec!["az-1".to_string(), "az-2".to_string(), "az-3".to_string()],
+        "RF=3 replica set must spread across all 3 distinct availability zones"
+    );
+
+    for en in nodes {
+        en.stop().await;
+    }
     sm.stop().await;
 }

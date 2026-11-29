@@ -772,6 +772,45 @@ fn flush_extent_round_trip() {
 }
 
 #[test]
+fn connect_with_topology_round_trip() {
+    let frame = Frame::new(
+        VariableHeader::Connect {
+            request_id: 7,
+            node_id: "en-az1-pg2".to_string(),
+            addr: "10.0.1.5:9801".to_string(),
+            heartbeat_interval_ms: 3000,
+            availability_zone: "ap-guangzhou-3".to_string(),
+            placement_group: "pg-rack-2".to_string(),
+        },
+        None,
+    );
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::Connect);
+    match &decoded.variable_header {
+        VariableHeader::Connect {
+            request_id,
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+        } => {
+            assert_eq!(*request_id, 7);
+            assert_eq!(node_id, "en-az1-pg2");
+            assert_eq!(addr, "10.0.1.5:9801");
+            assert_eq!(*heartbeat_interval_ms, 3000);
+            assert_eq!(availability_zone, "ap-guangzhou-3");
+            assert_eq!(placement_group, "pg-rack-2");
+        }
+        other => panic!("expected Connect, got {other:?}"),
+    }
+    assert!(decoded.payload.is_none());
+    assert!(buf.is_empty());
+}
+
+#[test]
 fn update_extent_flushed_round_trip() {
     let frame = Frame::new(
         VariableHeader::UpdateExtentFlushed {

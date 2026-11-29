@@ -271,6 +271,11 @@ table FlushExtentRespError {
 
 table Connect {
     request_id: uint32;
+    node_id: string;
+    addr: string;
+    heartbeat_interval_ms: uint32;
+    availability_zone: string;
+    placement_group: string;
 }
 
 table ConnectAck {

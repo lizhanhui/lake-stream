@@ -19,9 +19,7 @@ use log::warn;
 use parking_lot::Mutex as SyncMutex;
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{
-    build_connect_payload, build_heartbeat_payload, build_string_payload, parse_extent_info_vec,
-};
+use rpc::payload::{build_heartbeat_payload, build_string_payload, parse_extent_info_vec};
 use rpc::vectored::write_frames_vectored;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -709,13 +707,29 @@ impl StreamClient {
         addr: &str,
         heartbeat_interval_ms: u32,
     ) -> Result<(), StorageError> {
-        Self::validate_u16_str("node_id", node_id)?;
-        Self::validate_u16_str("addr", addr)?;
+        self.connect_extent_node_with_topology(node_id, addr, heartbeat_interval_ms, "", "")
+            .await
+    }
+
+    /// Send Connect to StreamManager to register an ExtentNode with AZ and placement-group topology.
+    pub async fn connect_extent_node_with_topology(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+    ) -> Result<(), StorageError> {
         let req = Frame::new(
             VariableHeader::Connect {
                 request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
+                addr: addr.to_string(),
+                heartbeat_interval_ms,
+                availability_zone: availability_zone.to_string(),
+                placement_group: placement_group.to_string(),
             },
-            Some(build_connect_payload(node_id, addr, heartbeat_interval_ms)),
+            None,
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;

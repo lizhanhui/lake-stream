@@ -258,7 +258,7 @@ lake-stream/                           (Workspace root)
             ├── lib.rs                 -- run(): Stream Manager bootstrap, accept connections
             ├── store.rs               -- StreamManagerStore: request handler, seal_extent_node, notify_extent
             ├── metadata.rs            -- MySQL metadata operations (sqlx): streams, extents, replicas, nodes
-            ├── allocator.rs           -- Extent placement: load-aware scoring across healthy Extent Nodes
+            ├── allocator.rs           -- Extent placement: primary-balanced load scoring + hierarchical (AZ -> placement group -> host) replica spreading
             └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection
 ```
 
@@ -593,7 +593,8 @@ The Stream Manager is fully stateless — all durable state lives in MySQL. This
 
 #### Stateless Design
 
-- **No in-memory caches**: Node metrics for load-aware placement are persisted to `node_metrics` on every heartbeat and read from DB on each allocation.
+- **No in-memory caches**: Node metrics for load-aware placement are persisted to `node_metrics` on every heartbeat, and node topology (`availability_zone`, `placement_group`) is persisted to `node` on `Connect` (FlatBuffers metadata); both are read from DB on each allocation.
+- **Hierarchical fault-domain replica spreading**: `Allocator::pick_nodes` scores nodes by load + active primary count (picking the lowest-scored node as Primary), then greedily spreads each secondary replica by minimizing `(same_az_count, same_pg_count, same_host_count, score_rank)` to mitigate AZ power/network outages, rack/placement-group failures, and single-host crashes while degrading gracefully when fewer fault domains than `RF` exist.
 - **All reads go to MySQL**: Streams, extents, replicas, node liveness — queried from DB for every operation.
 - **Any SM handles any request**: Client requests (CreateStream, Seal, Describe, Seek) are routed to any available SM.
 

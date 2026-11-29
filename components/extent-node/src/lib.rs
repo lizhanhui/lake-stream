@@ -170,6 +170,8 @@ impl ExtentNode {
             Arc::clone(&store),
             node_id,
             advertise_addr,
+            config.availability_zone.clone(),
+            config.placement_group.clone(),
             config.stream_manager_addrs.clone(),
             config.heartbeat_interval_ms,
             Duration::from_millis(config.connect_timeout_ms),

@@ -3,58 +3,6 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::{Epoch, ExtentInfo, ExtentState, NodeMetrics, ReplicaDetail};
 
-/// Build a Connect payload: [node_id_len:u16][node_id][addr_len:u16][addr][interval_ms:u32]
-pub fn build_connect_payload(node_id: &str, addr: &str, interval_ms: u32) -> Bytes {
-    let id_len = u16::try_from(node_id.len()).expect("node_id length exceeds u16::MAX");
-    let addr_len = u16::try_from(addr.len()).expect("addr length exceeds u16::MAX");
-    let mut buf = BytesMut::with_capacity(2 + node_id.len() + 2 + addr.len() + 4);
-    buf.put_u16(id_len);
-    buf.extend_from_slice(node_id.as_bytes());
-    buf.put_u16(addr_len);
-    buf.extend_from_slice(addr.as_bytes());
-    buf.put_u32(interval_ms);
-    buf.freeze()
-}
-
-/// Parse a Connect payload: [node_id_len:u16][node_id][addr_len:u16][addr][interval_ms:u32]
-pub fn parse_connect_payload(payload: &[u8]) -> Option<(String, String, u32)> {
-    let mut pos = 0;
-
-    if payload.len() < 2 {
-        return None;
-    }
-    let id_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-    pos += 2;
-    if payload.len() < pos + id_len {
-        return None;
-    }
-    let node_id = String::from_utf8_lossy(&payload[pos..pos + id_len]).to_string();
-    pos += id_len;
-
-    if payload.len() < pos + 2 {
-        return None;
-    }
-    let addr_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-    pos += 2;
-    if payload.len() < pos + addr_len {
-        return None;
-    }
-    let addr = String::from_utf8_lossy(&payload[pos..pos + addr_len]).to_string();
-    pos += addr_len;
-
-    if payload.len() < pos + 4 {
-        return None;
-    }
-    let interval_ms = u32::from_be_bytes([
-        payload[pos],
-        payload[pos + 1],
-        payload[pos + 2],
-        payload[pos + 3],
-    ]);
-
-    Some((node_id, addr, interval_ms))
-}
-
 /// Build a Disconnect payload: [node_id_len:u16][node_id]
 ///
 /// Sent by ExtentNode to StreamManager during graceful shutdown.
@@ -336,26 +284,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connect_payload_roundtrip() {
-        let payload = build_connect_payload("extent-node-1", "127.0.0.1:9801", 5000);
-        let (node_id, addr, interval) = parse_connect_payload(&payload).unwrap();
-        assert_eq!(node_id, "extent-node-1");
-        assert_eq!(addr, "127.0.0.1:9801");
-        assert_eq!(interval, 5000);
-    }
-
-    #[test]
     fn string_payload_roundtrip() {
         let payload = build_string_payload("my-stream");
         let s = parse_string_payload(&payload).unwrap();
         assert_eq!(s, "my-stream");
-    }
-
-    #[test]
-    fn connect_payload_too_short() {
-        assert!(parse_connect_payload(&[]).is_none());
-        assert!(parse_connect_payload(&[0x00]).is_none());
-        assert!(parse_connect_payload(&[0x00, 0x05, 0x41, 0x42]).is_none());
     }
 
     #[test]

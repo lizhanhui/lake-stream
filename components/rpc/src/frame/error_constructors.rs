@@ -307,7 +307,7 @@ impl Frame {
                 request_id,
                 stream_id,
             } => Self::query_offset_resp_error(*request_id, *stream_id, error_code, message),
-            VariableHeader::Connect { request_id } => {
+            VariableHeader::Connect { request_id, .. } => {
                 Self::connect_ack_error(*request_id, error_code, message)
             }
             VariableHeader::Disconnect { request_id } => {

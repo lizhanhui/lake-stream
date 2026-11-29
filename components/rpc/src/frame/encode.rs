@@ -565,16 +565,36 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
-            VariableHeader::Connect { request_id } => (
-                fb::Message::Connect,
-                fb::Connect::create(
-                    fbb,
-                    &fb::ConnectArgs {
-                        request_id: *request_id,
-                    },
+            VariableHeader::Connect {
+                request_id,
+                node_id,
+                addr,
+                heartbeat_interval_ms,
+                availability_zone,
+                placement_group,
+            } => {
+                let node_id_off = fbb.create_string(node_id);
+                let addr_off = fbb.create_string(addr);
+                let az_off =
+                    (!availability_zone.is_empty()).then(|| fbb.create_string(availability_zone));
+                let pg_off =
+                    (!placement_group.is_empty()).then(|| fbb.create_string(placement_group));
+                (
+                    fb::Message::Connect,
+                    fb::Connect::create(
+                        fbb,
+                        &fb::ConnectArgs {
+                            request_id: *request_id,
+                            node_id: Some(node_id_off),
+                            addr: Some(addr_off),
+                            heartbeat_interval_ms: *heartbeat_interval_ms,
+                            availability_zone: az_off,
+                            placement_group: pg_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::ConnectAck { request_id } => (
                 fb::Message::ConnectAck,
                 fb::ConnectAck::create(

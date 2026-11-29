@@ -96,6 +96,8 @@ pub struct NodeRow {
     pub addr: String,
     pub heartbeat_interval_ms: i32,
     pub state: NodeState,
+    pub availability_zone: String,
+    pub placement_group: String,
 }
 
 /// MySQL-backed metadata store for StreamManager.
@@ -1357,24 +1359,30 @@ impl MetadataStore {
 
     // ── Node registry ──
 
-    /// Register (or update) an ExtentNode node.
+    /// Register (or update) an ExtentNode node with its AZ and placement-group topology.
     pub async fn register_node(
         &self,
         node_id: &str,
         addr: &str,
         heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
     ) -> Result<(), StorageError> {
         sqlx::query(
-            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state) \
-             VALUES (?, ?, ?, NOW(3), ?) \
+            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, availability_zone, placement_group) \
+             VALUES (?, ?, ?, NOW(3), ?, ?, ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
-             last_heartbeat = NOW(3), state = VALUES(state)",
+             last_heartbeat = NOW(3), state = VALUES(state), \
+             availability_zone = VALUES(availability_zone), \
+             placement_group = VALUES(placement_group)",
         )
         .bind(node_id)
         .bind(addr)
         .bind(heartbeat_interval_ms as i32)
         .bind(NodeState::Alive.as_u8())
+        .bind(availability_zone)
+        .bind(placement_group)
         .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -1400,7 +1408,8 @@ impl MetadataStore {
     /// Get all alive nodes.
     pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state FROM node WHERE state = ?",
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node WHERE state = ?",
         )
         .bind(NodeState::Alive.as_u8())
         .fetch_all(&self.pool)
@@ -1416,7 +1425,8 @@ impl MetadataStore {
     /// using millisecond-accurate `NOW(3)` / `MICROSECOND` arithmetic.
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state FROM node \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node \
              WHERE state = ? \
              AND last_heartbeat < NOW(3) - INTERVAL (heartbeat_interval_ms * 1500) MICROSECOND",
         )
@@ -1594,6 +1604,8 @@ impl MetadataStore {
             addr: r.get("addr"),
             heartbeat_interval_ms: r.get("heartbeat_interval_ms"),
             state: NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified),
+            availability_zone: r.get("availability_zone"),
+            placement_group: r.get("placement_group"),
         }
     }
 

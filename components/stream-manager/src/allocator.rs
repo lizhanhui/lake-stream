@@ -75,42 +75,64 @@ impl Allocator {
         addr.rsplit_once(':').map_or(addr, |(host, _)| host)
     }
 
-    /// Select up to `count` least-loaded nodes while maximizing fault-domain
-    /// (distinct host) diversity across replicas (WAS §4.1).
+    /// Select up to `count` least-loaded nodes while maximizing hierarchical
+    /// fault-domain spread across replicas to mitigate power/network outages
+    /// (WAS §4.1):
     ///
-    /// First pass picks the least-loaded node from each distinct host; if fewer
-    /// distinct hosts than `count` exist (e.g. local multi-EN cluster on
-    /// `127.0.0.1`), a second pass fills remaining slots in load-score order.
+    /// 1. **Primary (replica 0):** lowest-scored alive node (fewest active
+    ///    primaries + lowest load).
+    /// 2. **Secondaries (replicas `1..count`):** greedily pick the unpicked node
+    ///    minimizing `(same_az_count, same_pg_count, same_host_count, score_rank)`:
+    ///    - `same_az_count`: already-selected replicas in the same `availability_zone`
+    ///      (mitigates datacenter/AZ power & network outages).
+    ///    - `same_pg_count`: already-selected replicas in the same
+    ///      `(availability_zone, placement_group)` (mitigates rack/switch/PDU outages).
+    ///    - `same_host_count`: already-selected replicas on the same host IP/name
+    ///      (mitigates single-host crashes).
+    ///    - `score_rank`: ascending load/primary-balance order tie-breaker.
+    ///
+    /// Best-effort: degrades gracefully when fewer AZs, placement groups, or hosts
+    /// exist than `count` (including when AZ/PG are empty in dev/single-AZ setups).
     fn select_fault_domain_diverse(
         alive: &[NodeRow],
         scored: &[(usize, f64)],
         count: usize,
     ) -> Vec<NodeRow> {
-        let mut selected_indices = Vec::with_capacity(count);
-        let mut used_domains = std::collections::HashSet::with_capacity(count);
+        let mut selected_indices: Vec<usize> = Vec::with_capacity(count);
         let mut picked = vec![false; alive.len()];
 
-        // Pass 1: pick the least-loaded node in each distinct fault domain.
-        for &(i, _) in scored {
-            if selected_indices.len() == count {
-                break;
-            }
-            let domain = Self::fault_domain(&alive[i].addr);
-            if used_domains.insert(domain) {
-                selected_indices.push(i);
-                picked[i] = true;
-            }
-        }
+        while selected_indices.len() < count {
+            let best = scored
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(idx, _))| !picked[idx])
+                .min_by_key(|&(score_rank, &(idx, _))| {
+                    let cand = &alive[idx];
+                    let cand_host = Self::fault_domain(&cand.addr);
+                    let mut same_az = 0usize;
+                    let mut same_pg = 0usize;
+                    let mut same_host = 0usize;
+                    for &sel_idx in &selected_indices {
+                        let sel = &alive[sel_idx];
+                        if sel.availability_zone == cand.availability_zone {
+                            same_az += 1;
+                            if sel.placement_group == cand.placement_group {
+                                same_pg += 1;
+                            }
+                        }
+                        if Self::fault_domain(&sel.addr) == cand_host {
+                            same_host += 1;
+                        }
+                    }
+                    (same_az, same_pg, same_host, score_rank)
+                });
 
-        // Pass 2: if fewer distinct domains than requested replicas, fill remaining
-        // slots with the next least-loaded nodes.
-        for &(i, _) in scored {
-            if selected_indices.len() == count {
-                break;
-            }
-            if !picked[i] {
-                selected_indices.push(i);
-                picked[i] = true;
+            match best {
+                Some((_, &(idx, _))) => {
+                    selected_indices.push(idx);
+                    picked[idx] = true;
+                }
+                None => break,
             }
         }
 
@@ -241,28 +263,24 @@ mod tests {
         );
     }
 
+    fn make_node(node_id: &str, addr: &str, az: &str, pg: &str) -> NodeRow {
+        use common::types::NodeState;
+        NodeRow {
+            node_id: node_id.into(),
+            addr: addr.into(),
+            heartbeat_interval_ms: 5000,
+            state: NodeState::Alive,
+            availability_zone: az.into(),
+            placement_group: pg.into(),
+        }
+    }
+
     #[test]
     fn select_fault_domain_diverse_prefers_distinct_hosts() {
-        use common::types::NodeState;
         let nodes = vec![
-            NodeRow {
-                node_id: "h1-a".into(),
-                addr: "10.0.0.1:9801".into(),
-                heartbeat_interval_ms: 5000,
-                state: NodeState::Alive,
-            },
-            NodeRow {
-                node_id: "h1-b".into(),
-                addr: "10.0.0.1:9802".into(),
-                heartbeat_interval_ms: 5000,
-                state: NodeState::Alive,
-            },
-            NodeRow {
-                node_id: "h2-a".into(),
-                addr: "10.0.0.2:9801".into(),
-                heartbeat_interval_ms: 5000,
-                state: NodeState::Alive,
-            },
+            make_node("h1-a", "10.0.0.1:9801", "", ""),
+            make_node("h1-b", "10.0.0.1:9802", "", ""),
+            make_node("h2-a", "10.0.0.2:9801", "", ""),
         ];
         // h1-a and h1-b are lightest, but h2-a is on a distinct host.
         let scored = vec![(0, 0.1), (1, 0.2), (2, 0.4)];
@@ -274,26 +292,81 @@ mod tests {
 
     #[test]
     fn select_fault_domain_diverse_falls_back_when_single_host() {
-        use common::types::NodeState;
         let nodes = vec![
-            NodeRow {
-                node_id: "local-1".into(),
-                addr: "127.0.0.1:9801".into(),
-                heartbeat_interval_ms: 5000,
-                state: NodeState::Alive,
-            },
-            NodeRow {
-                node_id: "local-2".into(),
-                addr: "127.0.0.1:9802".into(),
-                heartbeat_interval_ms: 5000,
-                state: NodeState::Alive,
-            },
+            make_node("local-1", "127.0.0.1:9801", "", ""),
+            make_node("local-2", "127.0.0.1:9802", "", ""),
         ];
         let scored = vec![(0, 0.1), (1, 0.2)];
         let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 2);
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].node_id, "local-1");
         assert_eq!(picked[1].node_id, "local-2");
+    }
+
+    #[test]
+    fn select_fault_domain_diverse_spreads_across_three_azs() {
+        let nodes = vec![
+            make_node("az1-a", "10.0.1.1:9801", "az-1", "pg-1"),
+            make_node("az1-b", "10.0.1.2:9801", "az-1", "pg-2"),
+            make_node("az2-a", "10.0.2.1:9801", "az-2", "pg-1"),
+            make_node("az3-a", "10.0.3.1:9801", "az-3", "pg-1"),
+        ];
+        // Even though az1-a and az1-b are the two lightest nodes, RF=3 must spread
+        // across all 3 AZs: az-1, az-2, az-3.
+        let scored = vec![(0, 0.1), (1, 0.15), (2, 0.3), (3, 0.4)];
+        let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 3);
+        let azs: Vec<&str> = picked
+            .iter()
+            .map(|n| n.availability_zone.as_str())
+            .collect();
+        assert_eq!(azs, vec!["az-1", "az-2", "az-3"]);
+    }
+
+    #[test]
+    fn select_fault_domain_diverse_spreads_across_az_then_placement_group() {
+        // 2 AZs, 2 placement groups per AZ. RF=3 must place 2+1 across AZs
+        // AND 1+1+1 across 3 distinct (AZ, PG) pairs without co-locating in any PG.
+        let nodes = vec![
+            make_node("az1-pg1-a", "10.0.1.1:9801", "az-1", "pg-1"),
+            make_node("az1-pg1-b", "10.0.1.2:9801", "az-1", "pg-1"),
+            make_node("az1-pg2-a", "10.0.1.3:9801", "az-1", "pg-2"),
+            make_node("az2-pg1-a", "10.0.2.1:9801", "az-2", "pg-1"),
+            make_node("az2-pg2-a", "10.0.2.2:9801", "az-2", "pg-2"),
+        ];
+        // az1-pg1-b is lighter than az1-pg2-a, but sharing (az-1, pg-1) with Primary
+        // must lose to az1-pg2-a (distinct placement group).
+        let scored = vec![(0, 0.1), (1, 0.15), (3, 0.2), (2, 0.4), (4, 0.5)];
+        let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 3);
+        let ids: Vec<&str> = picked.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["az1-pg1-a", "az2-pg1-a", "az1-pg2-a"]);
+
+        // RF=5 balances 3+2 across AZs, 2+1+1+1 across PGs, and 5 distinct hosts.
+        let picked5 = Allocator::select_fault_domain_diverse(&nodes, &scored, 5);
+        let ids5: Vec<&str> = picked5.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(
+            ids5,
+            vec![
+                "az1-pg1-a",
+                "az2-pg1-a",
+                "az1-pg2-a",
+                "az2-pg2-a",
+                "az1-pg1-b"
+            ]
+        );
+    }
+
+    #[test]
+    fn select_fault_domain_diverse_spreads_single_az_across_placement_groups() {
+        let nodes = vec![
+            make_node("r1-a", "10.0.1.1:9801", "az-1", "rack-1"),
+            make_node("r1-b", "10.0.1.2:9801", "az-1", "rack-1"),
+            make_node("r2-a", "10.0.1.3:9801", "az-1", "rack-2"),
+            make_node("r3-a", "10.0.1.4:9801", "az-1", "rack-3"),
+        ];
+        let scored = vec![(0, 0.1), (1, 0.12), (2, 0.3), (3, 0.4)];
+        let picked = Allocator::select_fault_domain_diverse(&nodes, &scored, 3);
+        let pgs: Vec<&str> = picked.iter().map(|n| n.placement_group.as_str()).collect();
+        assert_eq!(pgs, vec!["rack-1", "rack-2", "rack-3"]);
     }
 
     #[test]

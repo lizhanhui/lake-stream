@@ -17,8 +17,8 @@ use futures_util::future;
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use rpc::payload::{
-    build_register_extent_payload, encode_extent_info_vec, parse_connect_payload,
-    parse_heartbeat_payload, parse_string_payload,
+    build_register_extent_payload, encode_extent_info_vec, parse_heartbeat_payload,
+    parse_string_payload,
 };
 use server::handler::RequestHandler;
 
@@ -478,40 +478,61 @@ impl RequestHandler for StreamManagerStore {
 }
 
 impl StreamManagerStore {
-    /// ExtentNode Connect: register node. Payload = [node_id_len:u16][node_id][addr_len:u16][addr][interval_ms:u32]
+    /// ExtentNode Connect: register node identity and AZ / placement-group topology.
     async fn handle_connect(&self, frame: Frame) -> Frame {
-        let payload = frame.payload.as_deref().unwrap_or_default();
-        match parse_connect_payload(payload) {
-            Some((node_id, addr, interval_ms)) => {
-                match self.store.register_node(&node_id, &addr, interval_ms).await {
-                    Ok(()) => {
-                        info!(
-                            "ExtentNode registered: node_id={node_id}, addr={addr}, interval={interval_ms}ms"
-                        );
-                        Frame::new(
-                            VariableHeader::ConnectAck {
-                                request_id: frame.request_id(),
-                            },
-                            None,
-                        )
-                    }
-                    Err(e) => {
-                        error!("register_node failed: {e}");
-                        Frame::error_from_request(
-                            &frame,
-                            ErrorCode::InternalError,
-                            &e.to_string(),
-                            ExtentId(0),
-                        )
-                    }
+        let (request_id, node_id, addr, interval_ms, availability_zone, placement_group) =
+            match &frame.variable_header {
+                VariableHeader::Connect {
+                    request_id,
+                    node_id,
+                    addr,
+                    heartbeat_interval_ms,
+                    availability_zone,
+                    placement_group,
+                } if !node_id.is_empty() && !addr.is_empty() => (
+                    *request_id,
+                    node_id.as_str(),
+                    addr.as_str(),
+                    *heartbeat_interval_ms,
+                    availability_zone.as_str(),
+                    placement_group.as_str(),
+                ),
+                _ => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        "invalid Connect metadata: node_id and addr are required",
+                        ExtentId(0),
+                    );
                 }
+            };
+
+        match self
+            .store
+            .register_node(
+                node_id,
+                addr,
+                interval_ms,
+                availability_zone,
+                placement_group,
+            )
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    "ExtentNode registered: node_id={node_id}, addr={addr}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
+                );
+                Frame::new(VariableHeader::ConnectAck { request_id }, None)
             }
-            None => Frame::error_from_request(
-                &frame,
-                ErrorCode::InternalError,
-                "invalid Connect payload",
-                ExtentId(0),
-            ),
+            Err(e) => {
+                error!("register_node failed: {e}");
+                Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                    ExtentId(0),
+                )
+            }
         }
     }
 
