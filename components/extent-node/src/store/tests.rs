@@ -4047,3 +4047,86 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     ));
     assert!(wm4.is_some());
 }
+
+#[tokio::test]
+async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby() {
+    // Regression test for ISSUE-004:
+    // Budget fits exactly 2 x 4096B extents (8192B).
+    // 1. Primary stream with enable_extent_pool=true uses 4096B active + 4096B standby = 8192B,
+    //    or if budget is 4096B, standby prealloc must NOT overshoot 4096B.
+    // 2. Concurrent Secondary ForwardInitExtent exceeding budget must be rejected & quarantined
+    //    without ever exceeding max_memory_bytes.
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(8192);
+    let store = Arc::new(store);
+
+    // Register Primary stream 500 with 4096B capacity and enable_extent_pool=true.
+    let mut cfg = test_config(500, 1);
+    cfg.policy.min_capacity = 4096;
+    cfg.policy.max_capacity = 4096;
+    cfg.policy.cache = 2;
+    cfg.policy.enable_extent_pool = true;
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!resp.is_error_response());
+    // Wait briefly for standby prealloc to complete (4096 active + 4096 standby = 8192 == budget).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        store.allocated_arena_bytes() <= 8192,
+        "reserved bytes {} exceeded budget 8192",
+        store.allocated_arena_bytes()
+    );
+
+    // Concurrent Secondary ForwardInitExtent across 8 streams of 4096B each must NEVER exceed 8192B!
+    let mut handles = Vec::new();
+    for i in 501..=508u32 {
+        let s = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            s.handle_forward_init_extent(Frame::new(
+                VariableHeader::ForwardInitExtent {
+                    stream_id: StreamId(i),
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: Offset(0),
+                    extent_capacity: 4096,
+                    cache_extents: 2,
+                    min_extent_capacity: 4096,
+                    max_extent_capacity: 4096,
+                    extent_growth_factor: 2,
+                    storage_class: StorageClass::S3,
+                    enable_extent_pool: true,
+                },
+                None,
+            ));
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        store.allocated_arena_bytes() <= 8192,
+        "concurrent Secondary ForwardInitExtent + standby exceeded 8192B budget: {}",
+        store.allocated_arena_bytes()
+    );
+    // At least one rejected Secondary must have been quarantined.
+    assert!(
+        (501..=508u32).any(|i| store.forwarding_quarantined(StreamId(i), Epoch(0))),
+        "budget-rejected Secondary ForwardInitExtent must quarantine the stream epoch"
+    );
+}

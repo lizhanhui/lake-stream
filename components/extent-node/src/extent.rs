@@ -244,6 +244,87 @@ pub struct Extent {
     /// Monotonic timestamp when this extent was marked flushed to S3 (set once).
     /// Used by periodic memory TTL eviction on idle streams.
     flushed_at: OnceLock<Instant>,
+
+    /// Optional RAII reservation against the node-level [`ArenaBudget`].
+    /// Dropping this `Extent` automatically releases `capacity` back to the budget.
+    _budget_reservation: Option<ArenaReservation>,
+}
+
+/// Lock-free atomic node-level arena capacity budget (`0` = unlimited).
+///
+/// Every `Extent` allocation (active Primary, lazy Secondary, autonomous
+/// rollover, or background standby pool) reserves capacity atomically via
+/// [`ArenaBudget::try_reserve`] before allocating. Dropping an [`Extent`] (or
+/// an unused [`ArenaReservation`]) releases the reservation automatically.
+pub struct ArenaBudget {
+    reserved_bytes: AtomicU64,
+    max_bytes: AtomicU64,
+}
+
+impl ArenaBudget {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            reserved_bytes: AtomicU64::new(0),
+            max_bytes: AtomicU64::new(max_bytes),
+        }
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Release);
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes.load(Ordering::Acquire)
+    }
+
+    /// Atomically reserve `bytes` against the budget.
+    ///
+    /// When `max_bytes == 0` (unlimited), always succeeds while still tracking
+    /// `reserved_bytes` accurately. Returns `None` if `reserved + bytes > max_bytes`.
+    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<ArenaReservation> {
+        let mut cur = self.reserved_bytes.load(Ordering::Acquire);
+        loop {
+            let max = self.max_bytes.load(Ordering::Acquire);
+            let next = cur.saturating_add(bytes);
+            if max > 0 && next > max {
+                return None;
+            }
+            match self.reserved_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ArenaReservation {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// RAII arena capacity reservation against an [`ArenaBudget`].
+pub struct ArenaReservation {
+    budget: Arc<ArenaBudget>,
+    bytes: u64,
+}
+
+impl Drop for ArenaReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget
+                .reserved_bytes
+                .fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
 }
 
 /// Demand-paged zero-initialized `[AtomicU32]` index backing an [`Extent`].
@@ -352,6 +433,17 @@ unsafe impl Sync for Extent {}
 impl Extent {
     /// Create a new active extent with the specified capacity in bytes.
     pub fn with_capacity(id: ExtentId, start_offset: Offset, capacity: u32, epoch: Epoch) -> Self {
+        Self::with_capacity_and_budget(id, start_offset, capacity, epoch, None)
+    }
+
+    /// Create a new active extent backed by an optional RAII [`ArenaReservation`].
+    pub fn with_capacity_and_budget(
+        id: ExtentId,
+        start_offset: Offset,
+        capacity: u32,
+        epoch: Epoch,
+        reservation: Option<ArenaReservation>,
+    ) -> Self {
         let layout = Layout::from_size_align(capacity as usize, 8).expect("invalid layout");
         // SAFETY: layout is valid, nonzero size.
         let ptr = unsafe { alloc(layout) };
@@ -391,6 +483,7 @@ impl Extent {
             finalized_crc32: AtomicU32::new(0),
             expected_committed_bytes: AtomicU64::new(u64::MAX),
             flushed_at: OnceLock::new(),
+            _budget_reservation: reservation,
         }
     }
 

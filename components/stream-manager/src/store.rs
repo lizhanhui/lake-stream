@@ -163,6 +163,13 @@ impl StreamManagerStore {
     ///
     /// Best-effort: failures for individual streams are logged and skipped.
     pub async fn reconcile_on_startup(&self) {
+        // First repair any active extents left unready (primary_ready = 0) by a
+        // previous SM crash or transient RegisterExtent failure.
+        let repaired = self.repair_unready_extents().await;
+        if repaired > 0 {
+            info!("startup reconciliation: repaired {repaired} unready active extent(s)");
+        }
+
         let streams = match self.store.get_streams_with_active_extents().await {
             Ok(s) => s,
             Err(e) => {
@@ -689,6 +696,24 @@ impl StreamManagerStore {
                 return Err(e);
             }
 
+            if let Err(e) = self
+                .store
+                .mark_extent_primary_ready(stream_id, extent_id)
+                .await
+            {
+                warn!(
+                    "mark_extent_primary_ready failed for initial extent {} of stream {}: {e}; cleaning up metadata",
+                    extent_id, stream_id
+                );
+                if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
+                    error!(
+                        "failed to clean up stream {} after mark_extent_primary_ready failure: {cleanup_err}",
+                        stream_id
+                    );
+                }
+                return Err(e);
+            }
+
             info!(
                 "stream {stream_name} created: stream_id={}, extent_id={}, primary={primary_addr}, min_capacity={}, max_capacity={}, cache={}, scale_factor={}",
                 stream_id, extent_id, policy.min_capacity, policy.max_capacity, policy.cache, policy.scale_factor
@@ -1115,6 +1140,216 @@ impl StreamManagerStore {
         }
     }
 
+    /// Broadcast Phase 2 `SealExtentNodeCommit` to every replica of a sealed extent.
+    ///
+    /// Idempotent on ExtentNodes; invoked immediately after metadata commit (before
+    /// `register_primary`) and re-driven by [`ensure_epoch_primary_ready`] if an
+    /// earlier manager crashed mid-seal.
+    fn spawn_seal_phase2_commits(
+        &self,
+        replicas: &[crate::metadata::StreamReplicaRow],
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+    ) {
+        for replica in replicas {
+            let addr = replica.node_addr.clone();
+            tokio::spawn(async move {
+                match client::StreamClient::connect(&addr).await {
+                    Ok(c) => {
+                        let frame = rpc::frame::Frame::new(
+                            rpc::frame::VariableHeader::SealExtentNodeCommit {
+                                request_id: 0,
+                                stream_id,
+                                extent_id,
+                                epoch,
+                                start_offset,
+                                end_offset,
+                            },
+                            None,
+                        );
+                        match c.send_frame(frame).await {
+                            Ok(resp) => {
+                                log::debug!(
+                                    "seal phase 2 commit to {addr} succeeded: {:?}",
+                                    resp.opcode()
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("seal phase 2 commit to {addr} failed: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("seal phase 2 commit connect to {addr} failed: {e}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Ensure that `stream_id`'s active extent for `epoch` has been registered on
+    /// its Primary (`primary_ready = 1`) before returning the Primary address to
+    /// callers.
+    ///
+    /// Fast path: when `primary_ready == 1`, returns immediately with zero RPCs.
+    /// Recovery path: when `primary_ready == 0` (e.g., winning manager crashed or
+    /// hit a transient error between `bump_epoch_and_seal_allocate` and
+    /// `register_primary`), idempotently re-drives Phase 2 `SealExtentNodeCommit`
+    /// for the preceding epoch (if any), calls `register_primary`, and flips
+    /// `primary_ready = 1` upon ACK.
+    pub async fn ensure_epoch_primary_ready(
+        &self,
+        stream_id: StreamId,
+        mut epoch: Epoch,
+    ) -> Result<String, StorageError> {
+        for _ in 0..4 {
+            let replicas = self.store.get_replicas(stream_id, epoch).await?;
+            let primary_addr = replicas
+                .iter()
+                .find(|r| r.role == 0)
+                .map(|r| r.node_addr.clone())
+                .unwrap_or_default();
+
+            let active = self.store.get_active_extent(stream_id).await?;
+            match active {
+                Some(ext) if ext.epoch == epoch => {
+                    if ext.primary_ready {
+                        return Ok(primary_addr);
+                    }
+                    if primary_addr.is_empty() {
+                        return Err(InternalSnafu {
+                            message: format!(
+                                "no primary replica found for unready stream {stream_id} epoch {epoch}"
+                            ),
+                        }
+                        .build());
+                    }
+
+                    // Best-effort repair of Phase 2 SealExtentNodeCommit for the
+                    // immediately preceding sealed epoch in case the winning SM
+                    // crashed between DB commit and Phase 2 commit.
+                    if epoch.0 > 0 {
+                        let prev_epoch = Epoch(epoch.0 - 1);
+                        if let Ok(Some(prev_ext)) = self
+                            .store
+                            .get_latest_sealed_extent_for_epoch(stream_id, prev_epoch)
+                            .await
+                            && let Ok(prev_replicas) =
+                                self.store.get_replicas(stream_id, prev_epoch).await
+                        {
+                            self.spawn_seal_phase2_commits(
+                                &prev_replicas,
+                                stream_id,
+                                prev_ext.extent_id,
+                                prev_epoch,
+                                prev_ext.start_offset,
+                                prev_ext.end_offset,
+                            );
+                        }
+                    }
+
+                    let stream_row = self.store.get_stream(stream_id).await?.ok_or_else(|| {
+                        InternalSnafu {
+                            message: format!("stream {stream_id} not found during primary repair"),
+                        }
+                        .build()
+                    })?;
+                    let secondary_addrs: Vec<&str> = replicas
+                        .iter()
+                        .filter(|r| r.role != 0)
+                        .map(|r| r.node_addr.as_str())
+                        .collect();
+                    let config = StreamConfig {
+                        stream_id,
+                        replication_factor: replicas.len() as u8,
+                        epoch,
+                        storage_class: stream_row.storage_class,
+                        policy: ExtentPolicy {
+                            cache: stream_row.cache_extents,
+                            min_capacity: stream_row.min_extent_capacity,
+                            max_capacity: stream_row.max_extent_capacity,
+                            scale_factor: stream_row.extent_growth_factor,
+                            enable_extent_pool: stream_row.enable_extent_pool,
+                        },
+                    };
+
+                    self.register_primary(
+                        config,
+                        ext.extent_id,
+                        ext.start_offset,
+                        &primary_addr,
+                        &secondary_addrs,
+                    )
+                    .await?;
+                    self.store
+                        .mark_extent_primary_ready(stream_id, ext.extent_id)
+                        .await?;
+                    info!(
+                        "primary readiness confirmed for stream {} epoch {} extent {} on {}",
+                        stream_id, epoch, ext.extent_id, primary_addr
+                    );
+                    return Ok(primary_addr);
+                }
+                Some(ext) if ext.epoch.0 > epoch.0 => {
+                    epoch = ext.epoch;
+                    continue;
+                }
+                _ => {
+                    let latest = self.store.get_stream_epoch(stream_id).await?;
+                    if latest.0 > epoch.0 {
+                        epoch = latest;
+                        continue;
+                    }
+                    return Ok(primary_addr);
+                }
+            }
+        }
+
+        Err(InternalSnafu {
+            message: format!(
+                "stream {stream_id} advanced repeatedly while confirming primary readiness"
+            ),
+        }
+        .build())
+    }
+
+    /// Scan for any active extents with `primary_ready = 0` and attempt to finish
+    /// their Primary registration idempotently. Returns the count repaired.
+    pub async fn repair_unready_extents(&self) -> usize {
+        let unready = match self.store.get_unready_active_extents().await {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("repair_unready_extents: query failed: {e}");
+                return 0;
+            }
+        };
+        let mut repaired = 0usize;
+        for ext in unready {
+            match self
+                .ensure_epoch_primary_ready(ext.stream_id, ext.epoch)
+                .await
+            {
+                Ok(primary_addr) => {
+                    info!(
+                        "repair_unready_extents: stream {} epoch {} extent {} now ready on {}",
+                        ext.stream_id, ext.epoch, ext.extent_id, primary_addr
+                    );
+                    repaired += 1;
+                }
+                Err(e) => {
+                    warn!(
+                        "repair_unready_extents: stream {} epoch {} extent {} still not ready: {e}",
+                        ext.stream_id, ext.epoch, ext.extent_id
+                    );
+                }
+            }
+        }
+        repaired
+    }
+
     /// Atomically seal a stream at `expected_epoch`, bump the epoch, allocate a
     /// successor extent on a healthy replica set, and register the new Primary.
     ///
@@ -1125,8 +1360,11 @@ impl StreamManagerStore {
     /// - Fences against `expected_epoch` inside the same MySQL transaction as
     ///   sealing, successor allocation, and replica insertion (Findings 5 & 6).
     /// - Reconciles any autonomous predecessor extents reported by the sealed EN.
-    /// - Propagates `RegisterExtent` failures so callers never receive metadata
-    ///   pointing to an unregistered Primary (Finding 8).
+    /// - Keeps the successor hidden (`primary_ready = 0`) until Primary
+    ///   `RegisterExtent` ACKs, and ensures stale-seal / CAS-loser paths also
+    ///   confirm Primary readiness before returning a route.
+    /// - Dispatches Phase 2 `SealExtentNodeCommit` and immediate DR flush as soon
+    ///   as metadata commits so a `RegisterExtent` failure never skips them.
     ///
     /// Returns `(effective_epoch, sealed_end_offset, primary_addr)`.
     pub async fn seal_and_advance_epoch(
@@ -1137,16 +1375,14 @@ impl StreamManagerStore {
         let current_epoch = self.store.get_stream_epoch(stream_id).await?;
         if expected_epoch.0 < current_epoch.0 {
             info!(
-                "Epoch seal: requested epoch {} is stale (current={}), returning current state",
+                "Epoch seal: requested epoch {} is stale (current={}), confirming primary readiness",
                 expected_epoch, current_epoch
             );
-            let replicas = self.store.get_replicas(stream_id, current_epoch).await?;
-            let primary_addr = replicas
-                .iter()
-                .find(|r| r.role == 0)
-                .map(|r| r.node_addr.clone())
-                .unwrap_or_default();
-            return Ok((current_epoch, Offset(0), primary_addr));
+            let primary_addr = self
+                .ensure_epoch_primary_ready(stream_id, current_epoch)
+                .await?;
+            let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
+            return Ok((effective_epoch, Offset(0), primary_addr));
         }
         if expected_epoch.0 > current_epoch.0 {
             return Err(common::errors::EpochStaleSnafu {
@@ -1163,13 +1399,11 @@ impl StreamManagerStore {
                 // Re-check epoch in case a concurrent seal just advanced it.
                 let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
                 if latest_epoch.0 > expected_epoch.0 {
-                    let replicas = self.store.get_replicas(stream_id, latest_epoch).await?;
-                    let primary_addr = replicas
-                        .iter()
-                        .find(|r| r.role == 0)
-                        .map(|r| r.node_addr.clone())
-                        .unwrap_or_default();
-                    return Ok((latest_epoch, Offset(0), primary_addr));
+                    let primary_addr = self
+                        .ensure_epoch_primary_ready(stream_id, latest_epoch)
+                        .await?;
+                    let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
+                    return Ok((effective_epoch, Offset(0), primary_addr));
                 }
                 return Err(InternalSnafu {
                     message: format!("no active extent for epoch seal on stream {stream_id}"),
@@ -1179,16 +1413,14 @@ impl StreamManagerStore {
         };
 
         if active.epoch != expected_epoch {
-            // Active extent already belongs to a newer epoch; return that epoch's primary.
+            // Active extent already belongs to a newer epoch; confirm readiness and return.
             let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
             if latest_epoch.0 > expected_epoch.0 {
-                let replicas = self.store.get_replicas(stream_id, latest_epoch).await?;
-                let primary_addr = replicas
-                    .iter()
-                    .find(|r| r.role == 0)
-                    .map(|r| r.node_addr.clone())
-                    .unwrap_or_default();
-                return Ok((latest_epoch, Offset(0), primary_addr));
+                let primary_addr = self
+                    .ensure_epoch_primary_ready(stream_id, latest_epoch)
+                    .await?;
+                let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
+                return Ok((effective_epoch, Offset(0), primary_addr));
             }
         }
 
@@ -1309,97 +1541,35 @@ impl StreamManagerStore {
             .await?;
 
         match tx_result {
-            EpochSealResult::EpochAlreadyAdvanced {
-                current_epoch,
-                primary_addr,
-            } => {
+            EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 info!(
-                    "Epoch seal: stream {} already advanced to epoch {} (concurrent seal); returning primary={primary_addr}",
+                    "Epoch seal: stream {} already advanced to epoch {} (concurrent seal); confirming primary readiness",
                     stream_id, current_epoch
                 );
-                Ok((current_epoch, Offset(0), primary_addr))
+                let primary_addr = self
+                    .ensure_epoch_primary_ready(stream_id, current_epoch)
+                    .await?;
+                let effective_epoch = self.store.get_stream_epoch(stream_id).await?;
+                Ok((effective_epoch, Offset(0), primary_addr))
             }
             EpochSealResult::Sealed {
                 new_epoch,
                 new_extent_id,
             } => {
-                let new_primary_addr = new_replicas[0].0.clone();
-                let node_addrs: Vec<String> = new_replicas.iter().map(|(a, _)| a.clone()).collect();
-                let secondary_addrs: Vec<&str> =
-                    node_addrs[1..].iter().map(|s| s.as_str()).collect();
-                let config = StreamConfig {
+                // Phase 2: broadcast SealExtentNodeCommit to old replicas immediately
+                // after the authoritative seal commits so a RegisterExtent failure
+                // never skips finalizing the old epoch's seal point.
+                self.spawn_seal_phase2_commits(
+                    &old_replicas,
                     stream_id,
-                    replication_factor: node_addrs.len() as u8,
-                    epoch: new_epoch,
-                    storage_class,
-                    policy: ExtentPolicy {
-                        cache: cache_extents,
-                        min_capacity: min_extent_capacity,
-                        max_capacity: max_extent_capacity,
-                        scale_factor: extent_growth_factor,
-                        enable_extent_pool,
-                    },
-                };
-
-                info!(
-                    "new extent {} allocated for stream {} at epoch {}, primary={new_primary_addr}",
-                    new_extent_id, stream_id, new_epoch
+                    sealed_extent_id,
+                    expected_epoch,
+                    sealed_start_offset,
+                    end_offset,
                 );
 
-                // Wait for Primary RegisterExtent ACK; propagate failures (Finding 8).
-                self.register_primary(
-                    config,
-                    new_extent_id,
-                    end_offset,
-                    &new_primary_addr,
-                    &secondary_addrs,
-                )
-                .await?;
-
-                // Phase 2: broadcast SealExtentNodeCommit to old replicas so they
-                // finalize their local seal point at the authoritative end_offset.
-                for replica in &old_replicas {
-                    let addr = replica.node_addr.clone();
-                    let sid = stream_id;
-                    let eid = sealed_extent_id;
-                    let ep = expected_epoch;
-                    let so = sealed_start_offset;
-                    let eo = end_offset;
-                    tokio::spawn(async move {
-                        match client::StreamClient::connect(&addr).await {
-                            Ok(c) => {
-                                let frame = rpc::frame::Frame::new(
-                                    rpc::frame::VariableHeader::SealExtentNodeCommit {
-                                        request_id: 0,
-                                        stream_id: sid,
-                                        extent_id: eid,
-                                        epoch: ep,
-                                        start_offset: so,
-                                        end_offset: eo,
-                                    },
-                                    None,
-                                );
-                                match c.send_frame(frame).await {
-                                    Ok(resp) => {
-                                        log::debug!(
-                                            "seal phase 2 commit to {addr} succeeded: {:?}",
-                                            resp.opcode()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::warn!("seal phase 2 commit to {addr} failed: {e}");
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!("seal phase 2 commit connect to {addr} failed: {e}");
-                            }
-                        }
-                    });
-                }
-
                 // Immediate DR flush when the old Primary is dead/unreachable and
-                // the stream uses S3 durability.
+                // the stream uses S3 durability (also decoupled from RegisterExtent).
                 if primary_unreachable && storage_class == StorageClass::S3 {
                     let old_primary_dead = !self
                         .store
@@ -1419,6 +1589,45 @@ impl StreamManagerStore {
                         .await;
                     }
                 }
+
+                let new_primary_addr = new_replicas[0].0.clone();
+                let node_addrs: Vec<String> = new_replicas.iter().map(|(a, _)| a.clone()).collect();
+                let secondary_addrs: Vec<&str> =
+                    node_addrs[1..].iter().map(|s| s.as_str()).collect();
+                let config = StreamConfig {
+                    stream_id,
+                    replication_factor: node_addrs.len() as u8,
+                    epoch: new_epoch,
+                    storage_class,
+                    policy: ExtentPolicy {
+                        cache: cache_extents,
+                        min_capacity: min_extent_capacity,
+                        max_capacity: max_extent_capacity,
+                        scale_factor: extent_growth_factor,
+                        enable_extent_pool,
+                    },
+                };
+
+                info!(
+                    "new extent {} allocated for stream {} at epoch {}, primary={new_primary_addr} (pending registration)",
+                    new_extent_id, stream_id, new_epoch
+                );
+
+                // Wait for Primary RegisterExtent ACK before marking the successor
+                // ready for client discovery (ISSUE-003). On failure, primary_ready
+                // stays 0 and stale retries / leader repair re-drive registration.
+                self.register_primary(
+                    config,
+                    new_extent_id,
+                    end_offset,
+                    &new_primary_addr,
+                    &secondary_addrs,
+                )
+                .await?;
+
+                self.store
+                    .mark_extent_primary_ready(stream_id, new_extent_id)
+                    .await?;
 
                 Ok((new_epoch, Offset(end_offset), new_primary_addr))
             }

@@ -28,6 +28,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::DEFAULT_REPLICATION_TIMEOUT;
 use crate::downstream::DownstreamPool;
+use crate::extent::ArenaBudget;
 use crate::metrics::{ExtentNodeMetrics, ResourceMetricsSnapshot, ResourceSampler};
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
@@ -89,6 +90,9 @@ pub struct ExtentNodeStore {
     pub(crate) s3_read_cache: S3ReadCache,
     /// Optional hard node-level arena memory budget in bytes (`0` = unlimited).
     pub(crate) max_memory_bytes: u64,
+    /// Shared atomic arena capacity budget enforced across Primary, Secondary,
+    /// rollover, and background standby allocations (ISSUE-004).
+    pub(crate) arena_budget: Arc<ArenaBudget>,
     /// Threshold before an under-utilized active extent is shrunk.
     pub(crate) idle_shrink_threshold: Duration,
     /// Maximum age of a non-empty S3 active extent before time-based seal/flush (`0` = disabled).
@@ -116,6 +120,7 @@ impl ExtentNodeStore {
             flush_tx: None,
             s3_read_cache: S3ReadCache::default(),
             max_memory_bytes: 0,
+            arena_budget: Arc::new(ArenaBudget::new(0)),
             idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
             flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
@@ -125,6 +130,7 @@ impl ExtentNodeStore {
     /// Configure the hard node-level arena memory budget in bytes (`0` = unlimited).
     pub fn set_max_memory_bytes(&mut self, max_bytes: u64) {
         self.max_memory_bytes = max_bytes;
+        self.arena_budget.set_max_bytes(max_bytes);
     }
 
     /// Configure the memory TTL for flushed S3 extents (`Duration::ZERO` = disabled).
@@ -142,10 +148,10 @@ impl ExtentNodeStore {
         self.flush_interval = interval;
     }
 
-    /// Total arena bytes currently allocated across all streams on this node.
+    /// Total arena bytes currently reserved across all streams on this node
+    /// (active/cached extents, standby pools, and in-flight standby allocations).
     pub fn allocated_arena_bytes(&self) -> u64 {
-        let guard = self.streams.pin();
-        guard.iter().map(|(_, s)| s.allocated_arena_bytes()).sum()
+        self.arena_budget.reserved_bytes()
     }
 
     /// Check whether allocating `additional_bytes` fits within `max_memory_bytes`
@@ -196,7 +202,7 @@ impl ExtentNodeStore {
             );
             false
         } else {
-            let stream = Stream::new(stream_id);
+            let stream = Stream::with_budget(stream_id, Arc::clone(&self.arena_budget));
             if policy.cache > 0 {
                 stream.set_max_extents(policy.cache as usize);
             }

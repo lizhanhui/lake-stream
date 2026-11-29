@@ -17,7 +17,7 @@ use rpc::frame::Frame;
 
 use crate::ack_queue::AckQueue;
 use crate::downstream::{DownstreamSendError, DownstreamSender};
-use crate::extent::{AppendResult, Extent};
+use crate::extent::{AppendResult, ArenaBudget, Extent};
 use crate::store::AppendJob;
 
 /// Per-stream resource breakdown returned by [`Stream::resource_stats`].
@@ -245,16 +245,20 @@ impl StreamInner {
                 .any(|e| e.capacity() == target_capacity)
     }
 
-    /// Recycle a matching-capacity extent from `extent_pool` in O(1), or allocate
-    /// a fresh extent. Any stale mismatched-capacity pool extents are returned
-    /// so the caller can drop them off-lock.
+    /// Recycle a matching-capacity extent from `extent_pool` in O(1), or
+    /// reserve capacity from `budget` and allocate a fresh extent.
+    ///
+    /// Returns `None` if `budget` cannot accommodate `target_capacity` (after
+    /// dropping any stale pool entries and `evicted_candidates`).
     fn take_or_alloc_extent(
         &mut self,
         id: ExtentId,
         start_offset: Offset,
         target_capacity: u32,
         epoch: Epoch,
-    ) -> (Extent, Vec<Extent>) {
+        budget: &Arc<ArenaBudget>,
+        evicted_candidates: &mut Vec<Extent>,
+    ) -> Option<(Extent, Vec<Extent>)> {
         if let Some(pos) = self
             .extent_pool
             .iter()
@@ -262,7 +266,7 @@ impl StreamInner {
         {
             let mut recycled = self.extent_pool.remove(pos).unwrap();
             recycled.reset(id, start_offset, epoch);
-            return (recycled, Vec::new());
+            return Some((recycled, Vec::new()));
         }
 
         // Drop stale pool entries whose capacity no longer matches the active
@@ -280,10 +284,29 @@ impl StreamInner {
             }
         }
 
-        (
-            Extent::with_capacity(id, start_offset, target_capacity, epoch),
+        let reservation = match budget.try_reserve(target_capacity as u64) {
+            Some(r) => r,
+            None => {
+                // Synchronously release any just-evicted / stale reservations
+                // so freed budget is immediately available for this allocation.
+                stale.clear();
+                evicted_candidates.clear();
+                // Also release any remaining pooled arenas on this stream if tight.
+                self.extent_pool.clear();
+                budget.try_reserve(target_capacity as u64)?
+            }
+        };
+
+        Some((
+            Extent::with_capacity_and_budget(
+                id,
+                start_offset,
+                target_capacity,
+                epoch,
+                Some(reservation),
+            ),
             stale,
-        )
+        ))
     }
 
     /// Evict oldest eligible extents BEFORE pushing a new extent so that a
@@ -300,6 +323,7 @@ impl StreamInner {
         &mut self,
         stream_id: StreamId,
         epoch: Epoch,
+        budget: &Arc<ArenaBudget>,
     ) -> Option<(ExtentId, Offset, Vec<Extent>)> {
         // S3 backpressure: refuse to allocate if eviction is blocked.
         if self.is_s3_backpressured() {
@@ -312,13 +336,23 @@ impl StreamInner {
             .map(|e| Offset(e.start_offset.0 + e.message_count()))
             .unwrap_or(Offset(0));
         let new_id = self.next_extent_id;
-        self.next_extent_id = ExtentId(new_id.0 + 1);
         let target_capacity = self.next_extent_capacity;
 
         // Evict oldest flushed extent into `extent_pool` first so it can be
         // recycled immediately on this rollover.
         let mut to_drop = self.pre_evict_before_push(stream_id);
-        let (extent, stale) = self.take_or_alloc_extent(new_id, end_offset, target_capacity, epoch);
+        let Some((extent, stale)) = self.take_or_alloc_extent(
+            new_id,
+            end_offset,
+            target_capacity,
+            epoch,
+            budget,
+            &mut to_drop,
+        ) else {
+            drop_extents_off_hot_path(to_drop);
+            return None;
+        };
+        self.next_extent_id = ExtentId(new_id.0 + 1);
         to_drop.extend(stale);
         self.extents.push(extent);
 
@@ -456,6 +490,9 @@ pub struct Stream {
     /// Prevents concurrent appends or autonomous `seal_and_create` rollovers
     /// from creating new extents in an epoch that SM has already sealed.
     sealed_epoch: AtomicU64,
+
+    /// Shared node-level atomic arena capacity budget.
+    arena_budget: Arc<ArenaBudget>,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -471,8 +508,13 @@ const _: () = {
 impl Stream {
     // ── Construction ────────────────────────────────────────────────────
 
-    /// Create a new stream with no extents. Extents are added via `register_extent()`.
+    /// Create a new stream with an unlimited standalone budget (unit tests).
     pub fn new(id: StreamId) -> Self {
+        Self::with_budget(id, Arc::new(ArenaBudget::new(0)))
+    }
+
+    /// Create a new stream bound to the node's shared [`ArenaBudget`].
+    pub fn with_budget(id: StreamId, arena_budget: Arc<ArenaBudget>) -> Self {
         let (job_tx, job_rx) = unbounded();
         Self {
             id,
@@ -501,6 +543,7 @@ impl Stream {
             })),
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
             sealed_epoch: AtomicU64::new(u64::MAX),
+            arena_budget,
         }
     }
 
@@ -545,6 +588,11 @@ impl Stream {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Atomically reserve arena budget BEFORE spawning so in-flight standby
+        // allocations can never overshoot `max_memory_bytes` (ISSUE-004).
+        let Some(reservation) = self.arena_budget.try_reserve(target_capacity as u64) else {
+            return;
+        };
         if self
             .prealloc_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -563,7 +611,13 @@ impl Stream {
             }
             let _guard = ClearFlag(flag);
 
-            let spare = Extent::with_capacity(ExtentId(0), Offset(0), target_capacity, Epoch(0));
+            let spare = Extent::with_capacity_and_budget(
+                ExtentId(0),
+                Offset(0),
+                target_capacity,
+                Epoch(0),
+                Some(reservation),
+            );
             if let Some(inner_arc) = weak_inner.upgrade() {
                 let mut inner = inner_arc.write();
                 if inner.extent_pool_active()
@@ -1364,8 +1418,18 @@ impl Stream {
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
             let mut dropped = inner.pre_evict_before_push(self.id);
-            let (extent, stale) =
-                inner.take_or_alloc_extent(id, start_offset, extent_capacity, epoch);
+            let Some((extent, stale)) = inner.take_or_alloc_extent(
+                id,
+                start_offset,
+                extent_capacity,
+                epoch,
+                &self.arena_budget,
+                &mut dropped,
+            ) else {
+                drop(inner);
+                drop_extents_off_hot_path(dropped);
+                return;
+            };
             dropped.extend(stale);
             inner.extents.push(extent);
             dropped.extend(inner.evict_oldest_extents(self.id));
@@ -1390,13 +1454,14 @@ impl Stream {
     /// Returns `None` if the extent was newly created, or `Some(existing_start_offset)`
     /// if an extent with this id already exists (in which case the caller may
     /// emit a mismatch warning — the existing value is preserved).
-    pub fn register_extent_if_absent(
+    /// Outcome of [`Stream::register_extent_if_absent`].
+    pub fn try_register_extent_if_absent(
         &self,
         id: ExtentId,
         start_offset: Offset,
         epoch: Epoch,
         extent_capacity: u32,
-    ) -> Option<Offset> {
+    ) -> Result<Option<Offset>, StorageError> {
         let (to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
             if inner.extents.iter().any(|e| e.id == id) {
@@ -1405,17 +1470,31 @@ impl Stream {
                     .iter()
                     .find(|e| e.id == id)
                     .map(|e| e.start_offset);
-                return existing;
+                return Ok(existing);
             }
+
+            let mut dropped = inner.pre_evict_before_push(self.id);
+            let Some((extent, stale)) = inner.take_or_alloc_extent(
+                id,
+                start_offset,
+                extent_capacity,
+                epoch,
+                &self.arena_budget,
+                &mut dropped,
+            ) else {
+                drop(inner);
+                drop_extents_off_hot_path(dropped);
+                return InternalSnafu {
+                    message: "extent node memory budget exceeded",
+                }
+                .fail();
+            };
 
             self.epoch.store(epoch.0, Ordering::Release);
             inner.deferred_successor = None;
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
-            let mut dropped = inner.pre_evict_before_push(self.id);
-            let (extent, stale) =
-                inner.take_or_alloc_extent(id, start_offset, extent_capacity, epoch);
             dropped.extend(stale);
             inner.extents.push(extent);
             dropped.extend(inner.evict_oldest_extents(self.id));
@@ -1429,7 +1508,20 @@ impl Stream {
         if let Some(cap) = prealloc_cap {
             self.maybe_prealloc_standby(cap);
         }
-        None
+        Ok(None)
+    }
+
+    /// Convenience wrapper over [`Self::try_register_extent_if_absent`] used by unit tests.
+    #[cfg(test)]
+    pub fn register_extent_if_absent(
+        &self,
+        id: ExtentId,
+        start_offset: Offset,
+        epoch: Epoch,
+        extent_capacity: u32,
+    ) -> Option<Offset> {
+        self.try_register_extent_if_absent(id, start_offset, epoch, extent_capacity)
+            .expect("register_extent_if_absent exceeded budget")
     }
 
     /// Simplified register_extent for tests and backward compatibility.
@@ -1530,7 +1622,9 @@ impl Stream {
             // try_create_next_extent runs eviction first, then allocates.
             // Returns None on backpressure (S3 flush backlog blocking eviction).
             let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-            let Some((new_id, _, evicted)) = inner.try_create_next_extent(self.id, epoch) else {
+            let Some((new_id, _, evicted)) =
+                inner.try_create_next_extent(self.id, epoch, &self.arena_budget)
+            else {
                 inner.deferred_successor = Some(DeferredSuccessor {
                     sealed_extent_id: active_id,
                     end_offset,
@@ -1620,7 +1714,8 @@ impl Stream {
                 inner.deferred_successor = None;
                 return None;
             }
-            let (new_id, _, evicted) = inner.try_create_next_extent(self.id, deferred.epoch)?;
+            let (new_id, _, evicted) =
+                inner.try_create_next_extent(self.id, deferred.epoch, &self.arena_budget)?;
             inner.deferred_successor = None;
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
             let predicted_cap = inner.next_extent_capacity;

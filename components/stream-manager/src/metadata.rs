@@ -39,6 +39,7 @@ pub struct ExtentRow {
     pub state: ExtentState,
     pub epoch: Epoch,
     pub s3_key: Option<String>,
+    pub primary_ready: bool,
 }
 
 /// A sealed extent that has been stuck past the staleness threshold.
@@ -222,7 +223,7 @@ impl MetadataStore {
             })?;
 
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) VALUES (?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(stream_id.0)
         .bind(initial_extent_id.0 as i64)
@@ -604,9 +605,11 @@ impl MetadataStore {
         let new_extent_id = ExtentId(seq_row.get::<i64, _>("next_extent_id") as u32);
         let new_start_offset = end_offset;
 
-        // Step 5: Insert the new Active extent at new_epoch.
+        // Step 5: Insert the new Active extent at new_epoch with primary_ready = 0.
+        // Client discovery (DescribeStream/DescribeExtent/Seek) hides unready
+        // extents until Primary RegisterExtent succeeds and flips primary_ready = 1.
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) VALUES (?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(stream_id.0)
         .bind(new_extent_id.0 as i64)
@@ -646,14 +649,72 @@ impl MetadataStore {
         })
     }
 
+    /// Mark an extent as ready on its Primary after `RegisterExtent` succeeds.
+    pub async fn mark_extent_primary_ready(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE extent SET primary_ready = 1 WHERE stream_id = ? AND extent_id = ?")
+            .bind(stream_id.0)
+            .bind(extent_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "mark_extent_primary_ready",
+            })?;
+        Ok(())
+    }
+
+    /// Return all active extents whose Primary has not yet acknowledged `RegisterExtent`.
+    pub async fn get_unready_active_extents(&self) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE state = ? AND primary_ready = 0 \
+             ORDER BY stream_id, extent_id",
+        )
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_unready_active_extents",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Return the latest sealed extent belonging to `(stream_id, epoch)`, if any.
+    pub async fn get_latest_sealed_extent_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? AND state IN (?, ?) \
+             ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_latest_sealed_extent_for_epoch",
+        })?;
+
+        Ok(row.map(Self::map_extent_row))
+    }
+
     /// Get the active extent for a stream (there should be at most one).
     pub async fn get_active_extent(
         &self,
         stream_id: StreamId,
     ) -> Result<Option<ExtentRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
-             FROM extent WHERE stream_id = ? AND state = ? LIMIT 1",
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND state = ? ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
         .bind(ExtentState::Active.as_u8())
@@ -669,7 +730,7 @@ impl MetadataStore {
     /// Get all extents for a stream, ordered by extent_id.
     pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? ORDER BY extent_id",
         )
         .bind(stream_id.0)
@@ -688,7 +749,7 @@ impl MetadataStore {
         node_addr: &str,
     ) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.state, e.epoch, e.s3_key \
+            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.state, e.epoch, e.s3_key, e.primary_ready \
              FROM extent e \
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
              WHERE r.node_addr = ? AND e.state = ?",
@@ -742,6 +803,10 @@ impl MetadataStore {
             .ok()
             .flatten()
             .filter(|k| !k.is_empty());
+        let primary_ready = r
+            .try_get::<u8, _>("primary_ready")
+            .map(|v| v != 0)
+            .unwrap_or(true);
         ExtentRow {
             extent_id: ExtentId(r.get::<i64, _>("extent_id") as u32),
             stream_id: StreamId(r.get::<u32, _>("stream_id")),
@@ -750,6 +815,7 @@ impl MetadataStore {
             state: ExtentState::from_u8(state_val).unwrap_or(ExtentState::Unspecified),
             epoch: Epoch(r.get::<i32, _>("epoch") as u32),
             s3_key,
+            primary_ready,
         }
     }
 
@@ -802,16 +868,16 @@ impl MetadataStore {
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let extent_rows = if count == 0 {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
-                 FROM extent WHERE stream_id = ? ORDER BY extent_id DESC",
+                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC",
             )
             .bind(stream_id.0)
             .fetch_all(&self.pool)
             .await
         } else {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
-                 FROM extent WHERE stream_id = ? ORDER BY extent_id DESC LIMIT ?",
+                "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC LIMIT ?",
             )
             .bind(stream_id.0)
             .bind(count)
@@ -850,8 +916,8 @@ impl MetadataStore {
         extent_id: ExtentId,
     ) -> Result<Option<ExtentInfo>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
-             FROM extent WHERE stream_id = ? AND extent_id = ?",
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND extent_id = ? AND primary_ready = 1",
         )
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
@@ -900,9 +966,9 @@ impl MetadataStore {
     ) -> Result<Option<ExtentInfo>, StorageError> {
         // Try sealed/flushed extents first: start_offset <= offset < end_offset.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) \
+             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
                AND start_offset <= ? AND ? < end_offset \
              ORDER BY extent_id ASC LIMIT 1",
         )
@@ -950,11 +1016,11 @@ impl MetadataStore {
             }));
         }
 
-        // Fall back to the Active extent where start_offset <= offset.
+        // Fall back to the Active extent where start_offset <= offset and primary_ready = 1.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key \
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
              FROM extent \
-             WHERE stream_id = ? AND state = ? AND start_offset <= ? \
+             WHERE stream_id = ? AND state = ? AND primary_ready = 1 AND start_offset <= ? \
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)

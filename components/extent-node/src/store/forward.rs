@@ -244,7 +244,14 @@ impl ExtentNodeStore {
             }
         }
 
-        self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity);
+        if !self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity) {
+            warn!(
+                "ForwardInitExtent rejected: memory budget exceeded for stream={}, extent={}, epoch={}, capacity={}",
+                stream_id, extent_id, epoch, extent_capacity,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
+            return;
+        }
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             stream.set_epoch(epoch);
             stream.set_downstream_txs(Vec::new());
@@ -276,10 +283,8 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Register an extent on a stream if it doesn't already exist.
-    ///
-    /// Uses an atomic check-and-insert so concurrent `ForwardInitExtent` and
-    /// `Forward` deliveries cannot create duplicate extents.
+    /// Register an extent on a stream if it doesn't already exist, enforcing the
+    /// node's atomic [`ArenaBudget`]. Returns `false` if memory budget was exceeded.
     fn try_register_extent(
         &self,
         stream_id: StreamId,
@@ -287,17 +292,24 @@ impl ExtentNodeStore {
         start_offset: Offset,
         epoch: Epoch,
         extent_capacity: u32,
-    ) {
+    ) -> bool {
         let guard = self.streams.pin();
-        if let Some(stream) = guard.get(&stream_id)
-            && let Some(existing) =
-                stream.register_extent_if_absent(extent_id, start_offset, epoch, extent_capacity)
-            && existing != start_offset
+        let Some(stream) = guard.get(&stream_id) else {
+            return false;
+        };
+        match stream.try_register_extent_if_absent(extent_id, start_offset, epoch, extent_capacity)
         {
-            warn!(
-                "ForwardInitExtent start_offset mismatch: stream={}, extent={}, existing={}, from_primary={} — keeping existing",
-                stream_id, extent_id, existing.0, start_offset.0,
-            );
+            Ok(Some(existing)) => {
+                if existing != start_offset {
+                    warn!(
+                        "ForwardInitExtent start_offset mismatch: stream={}, extent={}, existing={}, from_primary={} — keeping existing",
+                        stream_id, extent_id, existing.0, start_offset.0,
+                    );
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
         }
     }
 

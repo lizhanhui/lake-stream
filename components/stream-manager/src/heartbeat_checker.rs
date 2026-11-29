@@ -57,12 +57,16 @@ pub async fn run_heartbeat_checker(
             }
         }
 
-        // Only check expired nodes if we hold the leadership lease.
+        // Only check expired nodes and recover unhealthy/unready streams if we
+        // hold the leadership lease.
         if is_leader {
-            match check_expired_nodes(&sm_store).await {
-                Ok(dead_count) => {
-                    if dead_count > 0 {
-                        warn!("heartbeat checker: handled {dead_count} dead node(s)");
+            match check_expired_and_recover(&sm_store).await {
+                Ok((dead_count, recovered_count, repaired_count)) => {
+                    if dead_count > 0 || recovered_count > 0 || repaired_count > 0 {
+                        info!(
+                            "heartbeat checker tick: marked {dead_count} dead node(s), \
+                             failed over {recovered_count} stream(s), repaired {repaired_count} unready extent(s)"
+                        );
                     }
                 }
                 Err(e) => {
@@ -94,25 +98,24 @@ pub async fn run_heartbeat_checker(
     info!("heartbeat checker stopped");
 }
 
-/// Check for expired nodes and handle proactive failover. Returns the number of dead nodes found.
+/// Run one leader maintenance pass:
 ///
-/// 1. Mark all expired nodes as DEAD so the allocator immediately excludes them.
-/// 2. For each active extent residing on a dead node, inspect its replica set:
-///    - If the dead node was the Primary OR fewer than quorum replicas remain alive,
-///      proactively seal and advance the stream's epoch on healthy nodes.
-///    - If the Primary is still alive AND quorum is preserved (e.g. RF=3 with one
-///      dead Secondary), leave the active extent undisturbed so writes continue
-///      without an unnecessary epoch bump.
-async fn check_expired_nodes(
+/// 1. Mark all heartbeat-expired `Alive` nodes as `Dead`.
+/// 2. Scan **every** active stream independently of whether any node transitioned
+///    on this tick (ISSUE-007). Any stream whose Primary is not `Alive` OR whose
+///    surviving replica count is below quorum is proactively failed over via
+///    `seal_and_advance_epoch`. Failed attempts are retried on subsequent ticks,
+///    and streams affected by explicit `Disconnect` are recovered automatically.
+/// 3. Re-drive Primary `RegisterExtent` for any active extent still stuck at
+///    `primary_ready = 0` (ISSUE-003).
+///
+/// Returns `(dead_nodes_marked, streams_failed_over, unready_extents_repaired)`.
+pub async fn check_expired_and_recover(
     sm_store: &Arc<StreamManagerStore>,
-) -> Result<usize, common::errors::StorageError> {
+) -> Result<(usize, usize, usize), common::errors::StorageError> {
     let store = sm_store.store();
     let expired = store.get_expired_nodes().await?;
     let dead_count = expired.len();
-
-    if expired.is_empty() {
-        return Ok(0);
-    }
 
     // Step 1: Mark all expired nodes DEAD first so placement during failover
     // excludes every newly-dead node.
@@ -124,33 +127,20 @@ async fn check_expired_nodes(
         store.mark_node_dead(&node.node_id).await?;
     }
 
-    // Step 2: Collect unique (stream_id, epoch) pairs whose active extent had
-    // a replica on any newly-dead node.
-    let mut candidates = std::collections::HashSet::new();
-    for node in &expired {
-        match store.get_active_extents_on_node(&node.addr).await {
-            Ok(extents) => {
-                for ext in extents {
-                    candidates.insert((ext.stream_id, ext.epoch));
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "heartbeat checker: get_active_extents_on_node({}) failed: {e}",
-                    node.addr
-                );
-            }
-        }
-    }
+    // Step 2: Scan ALL streams with an active extent, regardless of whether any
+    // node expired on this tick. This guarantees:
+    // - Transient failover failures (e.g. insufficient healthy nodes, DB hiccup,
+    //   temporary quorum loss) are automatically retried on subsequent ticks.
+    // - Nodes marked Dead via explicit `Disconnect` are recovered proactively.
+    let active_streams = store.get_streams_with_active_extents().await?;
+    let mut recovered_count = 0usize;
 
-    // Step 3: Proactively fail over any stream whose Primary died or whose
-    // surviving replica count fell below quorum.
-    for (stream_id, epoch) in candidates {
-        let replicas = match store.get_replicas(stream_id, epoch).await {
+    for (stream_id, epoch) in active_streams {
+        let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
             Ok(r) => r,
             Err(e) => {
                 warn!(
-                    "heartbeat checker: get_replicas({}, {}) failed: {e}",
+                    "heartbeat checker: get_replicas_with_liveness({}, {}) failed: {e}",
                     stream_id, epoch
                 );
                 continue;
@@ -160,29 +150,11 @@ async fn check_expired_nodes(
             continue;
         }
 
-        let mut primary_alive = false;
-        let mut alive_count = 0usize;
-        for replica in &replicas {
-            let alive = store
-                .is_node_alive_by_addr(&replica.node_addr)
-                .await
-                .unwrap_or(false);
-            if alive {
-                alive_count += 1;
-                if replica.role == 0 {
-                    primary_alive = true;
-                }
-            }
-        }
-
+        let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
+        let alive_count = replicas.iter().filter(|r| r.is_alive).count();
         let quorum = replicas.len() / 2 + 1;
+
         if primary_alive && alive_count >= quorum {
-            info!(
-                "heartbeat checker: stream {} epoch {} retains live primary and quorum ({alive_count}/{}), skipping proactive seal",
-                stream_id,
-                epoch,
-                replicas.len(),
-            );
             continue;
         }
 
@@ -200,16 +172,20 @@ async fn check_expired_nodes(
                      (end_offset={}, new_primary={new_primary})",
                     stream_id, epoch, new_epoch, end_offset.0
                 );
+                recovered_count += 1;
             }
             Err(e) => {
                 warn!(
-                    "heartbeat checker: proactive failover failed for stream {} epoch {}: {e}",
+                    "heartbeat checker: proactive failover failed for stream {} epoch {} (will retry): {e}",
                     stream_id, epoch
                 );
             }
         }
     }
 
-    info!("heartbeat checker: marked {dead_count} dead node(s)");
-    Ok(dead_count)
+    // Step 3: Re-drive Primary registration for any active extent whose metadata
+    // committed but whose Primary has not yet acknowledged RegisterExtent.
+    let repaired_count = sm_store.repair_unready_extents().await;
+
+    Ok((dead_count, recovered_count, repaired_count))
 }

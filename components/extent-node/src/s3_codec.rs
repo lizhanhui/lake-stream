@@ -208,6 +208,12 @@ impl S3ExtentHeader {
         })
     }
 
+    /// Whether each chunk in this S3 object carries a leading 4-byte CRC32 prefix.
+    #[inline]
+    pub fn has_chunk_crc32(&self) -> bool {
+        self.flags & S3_FLAG_CHUNK_CRC32 != 0
+    }
+
     /// Byte offset where the chunk index starts (immediately after header).
     pub fn index_offset(&self) -> usize {
         S3_EXTENT_HEADER_SIZE
@@ -244,6 +250,7 @@ pub struct ExtentFlushSnapshot {
     pub start_offset: u64,
     pub actual_end_offset: u64,
     pub record_count: u32,
+    pub index_interval: u32,
     pub data: Bytes,
     pub chunk_starts: Vec<u32>,
 }
@@ -280,28 +287,46 @@ impl ExtentFlushSnapshot {
             full_data.slice(0..byte_end)
         };
 
-        let chunk_count = if record_count == 0 {
-            0
+        // Choose `index_interval` (starting at 64, halving down to 1) so no
+        // multi-record chunk exceeds `TARGET_MAX_CHUNK_RAW_BYTES` (ISSUE-005).
+        let mut index_interval = S3_INDEX_INTERVAL;
+        let chunk_starts = if record_count == 0 {
+            Vec::new()
         } else {
-            record_count.div_ceil(S3_INDEX_INTERVAL)
+            loop {
+                let chunk_count = record_count.div_ceil(index_interval);
+                let mut starts = Vec::with_capacity(chunk_count as usize);
+                let mut max_chunk_bytes = 0usize;
+                for i in 0..chunk_count {
+                    let chunk_start_seq = (i * index_interval) as u64;
+                    let byte_start = if chunk_start_seq == 0 {
+                        0u32
+                    } else {
+                        extent.index_lookup(chunk_start_seq).unwrap_or(0) as u32
+                    };
+                    if let Some(&prev_start) = starts.last() {
+                        max_chunk_bytes = max_chunk_bytes
+                            .max((byte_start as usize).saturating_sub(prev_start as usize));
+                    }
+                    starts.push(byte_start);
+                }
+                if let Some(&last_start) = starts.last() {
+                    max_chunk_bytes =
+                        max_chunk_bytes.max(data.len().saturating_sub(last_start as usize));
+                }
+                if max_chunk_bytes <= TARGET_MAX_CHUNK_RAW_BYTES || index_interval == 1 {
+                    break starts;
+                }
+                index_interval = (index_interval / 2).max(1);
+            }
         };
-
-        let mut chunk_starts = Vec::with_capacity(chunk_count as usize);
-        for i in 0..chunk_count {
-            let chunk_start_seq = (i * S3_INDEX_INTERVAL) as u64;
-            let byte_start = if chunk_start_seq == 0 {
-                0u32
-            } else {
-                extent.index_lookup(chunk_start_seq).unwrap_or(0) as u32
-            };
-            chunk_starts.push(byte_start);
-        }
 
         Self {
             stream_id,
             start_offset,
             actual_end_offset,
             record_count,
+            index_interval,
             data,
             chunk_starts,
         }
@@ -309,40 +334,43 @@ impl ExtentFlushSnapshot {
 
     /// Encode this snapshot into the S3 `.dat` file format (`header + index + data`)
     /// using a single pre-sized allocation (no realloc cascades or extra full-extent copies).
+    ///
+    /// Every chunk is prefixed with a 4-byte big-endian CRC32 over its stored
+    /// bytes (`S3_FLAG_CHUNK_CRC32`) so range reads validate per-chunk integrity.
     pub fn encode(self, compression: Compression) -> Vec<u8> {
         let chunk_count = self.chunk_starts.len() as u32;
         let index_size = self.chunk_starts.len() * 4;
         let header_and_index_len = S3_EXTENT_HEADER_SIZE + index_size;
+        let per_chunk_crc_overhead = self.chunk_starts.len() * 4;
 
-        let mut out = Vec::with_capacity(header_and_index_len + self.data.len());
+        let mut out =
+            Vec::with_capacity(header_and_index_len + self.data.len() + per_chunk_crc_overhead);
         // Reserve space for header + chunk index up front; filled in place below.
         out.resize(header_and_index_len, 0);
 
-        match compression {
-            Compression::None => {
-                // Fast path: chunk offsets equal raw chunk start byte positions;
-                // copy raw arena payload once directly into `out`.
-                for (i, &offset) in self.chunk_starts.iter().enumerate() {
-                    let pos = S3_EXTENT_HEADER_SIZE + i * 4;
-                    out[pos..pos + 4].copy_from_slice(&offset.to_be_bytes());
-                }
-                out.extend_from_slice(&self.data);
-            }
-            Compression::Zstd | Compression::Lz4 => {
-                let data_len = self.data.len();
-                for i in 0..self.chunk_starts.len() {
-                    let byte_start = self.chunk_starts[i] as usize;
-                    let byte_end = if i + 1 < self.chunk_starts.len() {
-                        self.chunk_starts[i + 1] as usize
-                    } else {
-                        data_len
-                    };
-                    let compressed_offset = (out.len() - header_and_index_len) as u32;
-                    let idx_pos = S3_EXTENT_HEADER_SIZE + i * 4;
-                    out[idx_pos..idx_pos + 4].copy_from_slice(&compressed_offset.to_be_bytes());
+        let data_len = self.data.len();
+        for i in 0..self.chunk_starts.len() {
+            let byte_start = self.chunk_starts[i] as usize;
+            let byte_end = if i + 1 < self.chunk_starts.len() {
+                self.chunk_starts[i + 1] as usize
+            } else {
+                data_len
+            };
+            let stored_offset = (out.len() - header_and_index_len) as u32;
+            let idx_pos = S3_EXTENT_HEADER_SIZE + i * 4;
+            out[idx_pos..idx_pos + 4].copy_from_slice(&stored_offset.to_be_bytes());
 
-                    let raw_chunk = &self.data[byte_start..byte_end];
+            let raw_chunk = &self.data[byte_start..byte_end];
+            match compression {
+                Compression::None => {
+                    let chunk_crc = crc32fast::hash(raw_chunk);
+                    out.extend_from_slice(&chunk_crc.to_be_bytes());
+                    out.extend_from_slice(raw_chunk);
+                }
+                Compression::Zstd | Compression::Lz4 => {
                     let compressed_chunk = compression.compress(raw_chunk);
+                    let chunk_crc = crc32fast::hash(&compressed_chunk);
+                    out.extend_from_slice(&chunk_crc.to_be_bytes());
                     out.extend_from_slice(&compressed_chunk);
                 }
             }
@@ -350,7 +378,7 @@ impl ExtentFlushSnapshot {
 
         let data_size = (out.len() - header_and_index_len) as u32;
 
-        // CRC32 over index + compressed data (contiguous slice in `out`).
+        // Whole-object CRC32 over index + chunk data (contiguous slice in `out`).
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&out[S3_EXTENT_HEADER_SIZE..]);
         let crc32 = hasher.finalize();
@@ -358,12 +386,12 @@ impl ExtentFlushSnapshot {
         let header = S3ExtentHeader {
             magic: S3_EXTENT_MAGIC,
             version: S3_EXTENT_VERSION,
-            flags: 0,
+            flags: S3_FLAG_CHUNK_CRC32,
             stream_id: self.stream_id.0 as u64,
             start_offset: self.start_offset,
             end_offset: self.actual_end_offset,
             record_count: self.record_count,
-            index_interval: S3_INDEX_INTERVAL,
+            index_interval: self.index_interval,
             chunk_count,
             data_size,
             crc32,
@@ -413,8 +441,23 @@ pub fn encode_extent_range(
 
 // ── Decode / Cold-Read Helpers ──────────────────────────────────────────────
 
-/// Maximum decompressed size for a single 64-record chunk (64 MiB safety cap).
-pub const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Header flag indicating every stored chunk is prefixed with a 4-byte
+/// big-endian CRC32 checksum over its stored chunk bytes (`[crc32: u32 BE][payload]`).
+/// Enables per-chunk integrity verification on partial byte-range cold reads (ISSUE-011).
+pub const S3_FLAG_CHUNK_CRC32: u16 = 0x0001;
+
+/// Target raw byte ceiling per multi-record chunk (32 MiB).
+///
+/// When large records would cause a 64-record chunk to exceed this ceiling
+/// (e.g. 64 × 1 MiB + 256 B > 64 MiB), `ExtentFlushSnapshot` dynamically halves
+/// `index_interval` (`64 → 32 → 16 → 8 → 4 → 2 → 1`) so every chunk stays
+/// bounded and readable after eviction (ISSUE-005).
+pub const TARGET_MAX_CHUNK_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum decompressed size accepted for a single chunk (256 MiB, matching
+/// `DEFAULT_MAX_EXTENT_CAPACITY` so any single record that fits in an extent
+/// is guaranteed readable after flush & eviction).
+pub const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decode the chunk offset index from the bytes starting at `header.index_offset()`.
 ///
@@ -497,12 +540,40 @@ pub fn chunk_byte_range(
     Ok((data_base + rel_start, data_base + rel_end))
 }
 
-/// Decompress a single chunk and parse its `[len:u32 BE][payload]` records.
+/// Decompress a single chunk (validating its 4-byte CRC32 prefix when
+/// `has_chunk_crc32` is true) and parse its `[len:u32 BE][payload]` records.
 pub fn decode_chunk_records(
     compression: Compression,
-    compressed_chunk: &[u8],
+    stored_chunk: &[u8],
     max_decompressed_size: usize,
+    has_chunk_crc32: bool,
 ) -> Result<Vec<Bytes>, CodecError> {
+    let compressed_chunk = if has_chunk_crc32 {
+        if stored_chunk.len() < 4 {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "chunk truncated before 4-byte CRC32 prefix: {} bytes",
+                    stored_chunk.len()
+                ),
+            }
+            .build());
+        }
+        let expected_crc = u32::from_be_bytes(stored_chunk[0..4].try_into().unwrap());
+        let body = &stored_chunk[4..];
+        let actual_crc = crc32fast::hash(body);
+        if actual_crc != expected_crc {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "chunk CRC32 mismatch: expected={expected_crc:#010x}, actual={actual_crc:#010x}"
+                ),
+            }
+            .build());
+        }
+        body
+    } else {
+        stored_chunk
+    };
+
     let raw = compression.decompress(compressed_chunk, max_decompressed_size)?;
     let mut records = Vec::new();
     let mut pos = 0usize;
@@ -647,10 +718,18 @@ mod tests {
         } else {
             header.data_size as usize
         };
-        let compressed = &encoded[data_start + chunk_byte_start..data_start + chunk_byte_end];
+        let stored = &encoded[data_start + chunk_byte_start..data_start + chunk_byte_end];
+        let compressed = if header.has_chunk_crc32() {
+            let expected = u32::from_be_bytes(stored[0..4].try_into().unwrap());
+            let body = &stored[4..];
+            assert_eq!(crc32fast::hash(body), expected, "chunk CRC32 mismatch");
+            body
+        } else {
+            stored
+        };
         header
             .compression
-            .decompress(compressed, 64 * 1024 * 1024)
+            .decompress(compressed, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)
             .expect("decompress should succeed")
     }
 
@@ -764,12 +843,12 @@ mod tests {
         assert_eq!(header.end_offset, 3);
         assert_eq!(header.compression, Compression::None);
 
-        // With no compression, data_size == raw data size.
-        // 3 records x (4 byte len + 3 byte payload) = 21
-        assert_eq!(header.data_size, 21);
+        // With no compression: 4-byte chunk CRC32 prefix + 3 records x (4 + 3) = 25
+        assert!(header.has_chunk_crc32());
+        assert_eq!(header.data_size, 4 + 21);
 
-        // Total: 64 header + 4 index + 21 data = 89
-        assert_eq!(encoded.len(), 64 + 4 + 21);
+        // Total: 64 header + 4 index + 25 data = 93
+        assert_eq!(encoded.len(), 64 + 4 + 4 + 21);
 
         // First chunk index entry should be 0.
         let idx0 = u32::from_be_bytes(encoded[64..68].try_into().unwrap());

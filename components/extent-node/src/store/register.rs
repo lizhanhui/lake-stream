@@ -133,19 +133,30 @@ impl ExtentNodeStore {
                     extent_id,
                 );
             }
-            if let Some(existing) = stream.register_extent_if_absent(
+            match stream.try_register_extent_if_absent(
                 extent_id,
                 start_offset,
                 epoch,
                 policy.min_capacity,
             ) {
-                if existing != start_offset {
-                    warn!(
-                        "RegisterExtent start_offset mismatch: stream={}, extent={}, existing={}, from_sm={} — keeping existing",
-                        stream_id, extent_id, existing.0, start_offset.0,
+                Ok(Some(existing)) => {
+                    if existing != start_offset {
+                        warn!(
+                            "RegisterExtent start_offset mismatch: stream={}, extent={}, existing={}, from_sm={} — keeping existing",
+                            stream_id, extent_id, existing.0, start_offset.0,
+                        );
+                    }
+                    stream.set_epoch(epoch);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        &e.to_string(),
+                        extent_id,
                     );
                 }
-                stream.set_epoch(epoch);
             }
         }
 
