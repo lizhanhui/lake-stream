@@ -52,10 +52,21 @@ use tokio::time::sleep;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const NUM_SENDERS: usize = 4;
 const DEFAULT_PAYLOAD_SIZE: usize = 1024; // 1 KiB
-const REPLICATION_FACTOR: u8 = 2;
+const DEFAULT_REPLICATION_FACTOR: u8 = 2;
 const MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024; // 8 MiB
 const MAX_EXTENT_CAPACITY: u32 = 256 * 1024 * 1024; // 256 MiB
 const PIPELINE_DEPTH: usize = 16; // max in-flight appends per sender
+
+fn replication_factor() -> u8 {
+    static RF: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *RF.get_or_init(|| {
+        std::env::var("BENCH_RF")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&rf| (1..=5).contains(&rf))
+            .unwrap_or(DEFAULT_REPLICATION_FACTOR)
+    })
+}
 
 fn payload_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -148,7 +159,7 @@ fn is_connection_broken(err: &StorageError) -> bool {
                 || msg.contains("connect timeout")
                 || msg.contains("send failed")
         }
-        StorageError::Io { .. } => true,
+        StorageError::Io { .. } | StorageError::Network { .. } => true,
         _ => false,
     }
 }
@@ -158,7 +169,9 @@ fn is_connection_broken(err: &StorageError) -> bool {
 fn is_routing_error(err: &StorageError) -> bool {
     matches!(
         err,
-        StorageError::ExtentSealed { .. } | StorageError::EpochStale { .. }
+        StorageError::ExtentSealed { .. }
+            | StorageError::EpochStale { .. }
+            | StorageError::NotPrimary { .. }
     )
 }
 
@@ -190,7 +203,7 @@ async fn main() {
     let stream_id = stream_manager_client
         .open(
             "bench-pipeline-cluster",
-            REPLICATION_FACTOR,
+            replication_factor(),
             StorageClass::S3,
             ExtentPolicy {
                 min_capacity: MIN_EXTENT_CAPACITY,
@@ -334,8 +347,9 @@ fn print_header() {
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
     );
     eprintln!(
-        "  Pipeline Append Benchmark (Cluster)  |  senders={NUM_SENDERS}  payload={}B  RF={REPLICATION_FACTOR}  pipeline={PIPELINE_DEPTH}",
-        payload_size()
+        "  Pipeline Append Benchmark (Cluster)  |  senders={NUM_SENDERS}  payload={}B  RF={}  pipeline={PIPELINE_DEPTH}",
+        payload_size(),
+        replication_factor()
     );
     eprintln!(
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"

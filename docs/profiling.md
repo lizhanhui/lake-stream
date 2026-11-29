@@ -212,3 +212,47 @@ Setup: `8` S3 streams (`RF=2`, `max_extent=64 MiB`, `cache_extents=4`, `growth=8
 
 - **1 KiB scaling:** **`2.9×`** ops/sec over single-stream (`70.1k → 202.7k ops/s`, peaking at **`223k ops/s`**) with `0` errors, `0` reconnects, and `0` S3 backpressure events.
 - **4 KiB scaling:** **`2.2×`** peak bandwidth over single-stream (`141.7 → 311.0 MB/s`, **`277.8 MB/s`** sustained 60s average), pushing `en-tx2` to its local MinIO disk ceiling where **69/69** transient S3 backpressure pauses self-healed within the same epoch with `0` errors.
+
+---
+
+## 3-Node Cross-Machine Matrix (`RF ∈ {1, 2, 3} × {1 KiB, 4 KiB}`) & Live Failover (Post-`a1ad171` + `8d7e2a2`)
+
+Added **Node 3 (`en-tx3`, `21.6.29.178`)**: AMD EPYC 7K62 (8 vCPU, 15 GiB RAM), Linux `6.6.119-49.27.tl4.x86_64`, local PGSTY Silo (`:9000`). Full-mesh LAN RTT: `Node1↔Node3 = 0.18 ms`, `Node1↔Node2 = 0.29 ms`, `Node2↔Node3 = 0.32–0.35 ms`.
+
+### Single-Stream 3-Node Matrix (`pipeline_append_cluster`, 30s/cell, `4 senders × 16 pipeline`, `max_extent=256 MiB`)
+
+Primary was `en-tx1` (`9.134.132.135:9801`) in all 6 cells:
+
+| Payload | RF | Replicas | Peak 5s | 30s Active Avg | Avg | p99 | p99.9 | S3 Flushed | Bottleneck / Observation |
+|---------|---:|----------|---------|----------------|-----|-----|-------|------------|--------------------------|
+| **1 KiB** | **1** | `tx1` | **`282.6k` (`276.0 MB/s`)** | `180.0k` (`175.8 MB/s`) | **`124 µs`** | **`281 µs`** | **`680 µs`** | `24` (~6 GiB) | Outran local Silo (~180 MB/s disk flush); self-throttled via S3 backpressure |
+| **1 KiB** | **2** | `tx1, tx2` | `66.7k` (`65.1 MB/s`) | `65.5k` (`64.0 MB/s`) | `962 µs` | `1.2 ms` | `2.0 ms` | `11` | `0` errors; bounded by `tx1→tx2` RTT (`0.29 ms`) |
+| **1 KiB** | **3** | `tx1, tx2, tx3` | **`149.0k` (`145.5 MB/s`)** | **`143.0k` (`139.7 MB/s`)** | **`435 µs`** | **`724 µs`** | **`1.1 ms`** | `20` (~5 GiB) | **`0` errors; 2.2× faster & -55% avg latency vs RF=2** via hedged quorum `min(tx2, tx3)` |
+| **4 KiB** | **1** | `tx1` | **`65.1k` (`254.1 MB/s`)** | `45.8k` (`178.7 MB/s`) | **`224 µs`** | **`457 µs`** | **`1.1 ms`** | `25` (~6.25 GiB) | Local Silo ~180 MB/s flush ceiling |
+| **4 KiB** | **2** | `tx1, tx2` | `35.4k` (`138.1 MB/s`) | `34.7k` (`135.5 MB/s`) | `1.8 ms` | `2.4 ms` | `6.5 ms` | `19` (~4.75 GiB) | `0` errors; saturated single `tx1→tx2` TCP flow (`1.15 Gbps`) |
+| **4 KiB** | **3** | `tx1, tx2, tx3` | **`52.2k` (`203.8 MB/s`)** | **`41.4k` (`161.7 MB/s`)** | **`1.2 ms`** | **`5.6 ms`** | **`22.1 ms`** | `23` (~5.75 GiB) | Faster `tx1→tx3` link (`203.8 MB/s` peak) → hits local Silo ~180 MB/s flush ceiling |
+
+### Multi-Stream 3-Node Matrix (`concurrent_multi_stream_cluster`, 9 S3 streams balanced `3 + 3 + 3`, 30s/cell)
+
+Co-located clients on all 3 hosts (`BENCH_PRIMARY_FILTER` per host, `2 writers/stream × 16 pipeline`):
+
+| Payload | RF | Cluster Sustained ops/s | Cluster Sustained MB/s | Sum of Host 5s Peaks | Per-Host Avg | Per-Host p99 | Total Appends (30s) | S3 Flushed (`tx1/tx2/tx3`) |
+|---------|---:|------------------------:|-----------------------:|---------------------:|--------------|--------------|--------------------:|---------------------------:|
+| **1 KiB** | **1** | **`512,981`** | **`500.96 MB/s`** | — | `163–269 µs` | `0.5–2.2 ms` | `15.49M` (`14.77 GiB`) | `233` (`78/76/79`, 64 MiB) |
+| **1 KiB** | **2** | **`388,990`** | **`379.87 MB/s`** | — | `556–892 µs` | `2.0–3.1 ms` | `11.68M` (`11.14 GiB`) | `182` (`51/55/76`, 64 MiB) |
+| **1 KiB** | **3** | **`291,907`** | **`285.07 MB/s`** | — | `0.94–1.1 ms` | `3.0–4.8 ms` | `8.76M` (`8.35 GiB` / `25.1 GiB` repl.) | `139` (`48/43/48`, 64 MiB) |
+| **4 KiB** | **1** | **`130,050`** | **`508.00 MB/s`** | — | `230–386 µs` | `0.5–2.9 ms` | `3.93M` (`14.99 GiB`) | `228` (`79/70/79`, 64 MiB) |
+| **4 KiB** | **2** | **`116,338`** | **`454.45 MB/s`** | **`538.9 MB/s`** | `1.8–2.6 ms` | `6.5–7.2 ms` | `3.50M` (`13.36 GiB`) | `434` (`138/143/153`, 32 MiB) |
+| **4 KiB** | **3** | **`104,347`** | **`407.60 MB/s`** | **`464.6 MB/s`** | **`2.7 ms`** (all 3) | `8.6–9.9 ms` | `3.14M` (`11.99 GiB` / **`36.0 GiB`** repl.) | `390` (`131/128/131`, 32 MiB) |
+
+### Live 3-Node Real-Network Failover Verification (Shared Silo S3)
+
+1. **Single-Stream RF=3 Primary `SIGKILL` (`en-tx1` killed at `t=9s` of 25s, 1 KiB):**
+   - **Failover time (`SIGKILL` → all 4 senders reconnected on `en-tx3` `epoch = 1`):** **`12 ms`** (`09:33:19.065 → 09:33:19.077`).
+   - Both surviving secondaries (`en-tx2`, `en-tx3`) satisfied strict intersecting RF=3 seal quorum (`2/2` secondaries) and agreed on **`extent = 9, offset = 1217360`**.
+   - SM reconciled all autonomous rollovers (`1..9`), allocated `epoch = 1, extent = 11 (start_offset = 1217360)` on `en-tx3`, and DR-flushed `extent = 9` to shared Silo.
+   - **Result:** `1,944,464` appends completed across the crash, **0 offset gaps** (`0 → ... → 1217360 → ... → 1944512`), all 15 sealed extents (`1..9` + `11..16`) `state = 3 (Flushed, has_s3_key = 1)`.
+2. **Multi-Stream 9-Stream RF=3 Node `SIGKILL` (`en-tx2` killed at `t=9s` of 25s, 1 KiB):**
+   - Pre-kill throughput: `216,829 ops/s` (`211.75 MB/s`, `0` errors); post-kill sustained throughput on 2 surviving nodes: **`165–184k ops/s` (`162–180 MB/s`)**, returning to `0` errors (`4,538,675` total appends).
+   - Unaffected streams (`3, 4, 6, 9`) stayed on **`epoch = 0` with zero interruption** on their surviving RF=3 write quorum; `en-tx2`-primary streams (`2, 5, 8`) failed over to `en-tx3` (`epoch = 1`); streams `1, 7` (seal race before 6s heartbeat expiry) were automatically recovered by `heartbeat_checker` to `epoch = 2` on `en-tx1`.
+   - **Result:** **0 offset gaps** across all 160 extents of all 9 streams; all sealed extents flushed cleanly to shared Silo.

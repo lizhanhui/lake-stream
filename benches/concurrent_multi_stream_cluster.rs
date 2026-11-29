@@ -42,9 +42,20 @@ static GLOBAL: Jemalloc = Jemalloc;
 // -- Benchmark Parameters -----------------------------------------------------
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
-const REPLICATION_FACTOR: u8 = 2;
+const DEFAULT_REPLICATION_FACTOR: u8 = 2;
 const MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024; // 8 MiB
 const GROWTH_FACTOR: u8 = 8; // 8 MiB -> 64 MiB in 1 rollover
+
+fn replication_factor() -> u8 {
+    static RF: OnceLock<u8> = OnceLock::new();
+    *RF.get_or_init(|| {
+        std::env::var("BENCH_RF")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&rf| (1..=5).contains(&rf))
+            .unwrap_or(DEFAULT_REPLICATION_FACTOR)
+    })
+}
 
 fn stream_manager_addr() -> String {
     std::env::var("STREAM_MANAGER_ADDR").unwrap_or_else(|_| "127.0.0.1:9800".to_string())
@@ -254,10 +265,11 @@ async fn async_main() {
     let mut all_streams = Vec::with_capacity(n_streams);
     let mut primary_dist: BTreeMap<String, usize> = BTreeMap::new();
 
+    let rf = replication_factor();
     for i in 0..n_streams {
         let name = format!("{prefix}-{i}");
         let stream_id = sm_client
-            .open(&name, REPLICATION_FACTOR, StorageClass::S3, policy)
+            .open(&name, rf, StorageClass::S3, policy)
             .await
             .expect("open stream");
         let primary = sm_client
@@ -274,7 +286,7 @@ async fn async_main() {
     }
 
     info!(
-        "[setup] Opened {n_streams} S3 streams (RF={REPLICATION_FACTOR}, max_extent={}MiB); primary distribution: {primary_dist:?}",
+        "[setup] Opened {n_streams} S3 streams (RF={rf}, max_extent={}MiB); primary distribution: {primary_dist:?}",
         max_cap / (1024 * 1024)
     );
 
@@ -327,7 +339,7 @@ async fn async_main() {
         "═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════"
     );
     eprintln!(
-        "  Multi-Stream Cluster Benchmark  |  streams={n_streams} (driven={})  writers/stream={n_writers}  pipeline={pipe_depth}  payload={pay_size}B  RF={REPLICATION_FACTOR}  filter={}",
+        "  Multi-Stream Cluster Benchmark  |  streams={n_streams} (driven={})  writers/stream={n_writers}  pipeline={pipe_depth}  payload={pay_size}B  RF={rf}  filter={}",
         total_writers / n_writers,
         filter.as_deref().unwrap_or("ALL"),
     );
