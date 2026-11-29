@@ -479,4 +479,92 @@ async fn record_extent_flushed_ordering_variants() {
     let snap10_final = get_extent(&store, s10, e10_1).await;
     assert_eq!(snap10_final.state, ExtentState::Flushed);
     assert_eq!(snap10_final.s3_key.as_deref(), Some("ns/data/10/0_4.dat"));
+
+    // ── Scenario 11: ISSUE5-002 — lower Sealed E1 even when clamped up to Flushed E2 ──
+    //
+    // Primary rolled E1 Sealed [0, 1000) -> E2 Flushed [1000, 2000) -> E3 Active [2000, 2000).
+    // Secondary only holds E1 [0, 950). Fallback seal clamps new epoch start to E2's
+    // Flushed end (2000), prunes E3, AND lowers E1 to [0, 950) so Secondary's DR flush
+    // completes canonically instead of retrying partial uploads forever.
+    let (s11, e11_1, ep11) = setup_stream_with_active_extent(&store, "scenario11-issue5-002").await;
+    let e11_2 = ExtentId(e11_1.0 + 1);
+    let e11_3 = ExtentId(e11_1.0 + 2);
+    store
+        .record_extent_sealed(s11, ep11, e11_1, 1000, e11_2)
+        .await
+        .unwrap();
+    store
+        .record_extent_sealed(s11, ep11, e11_2, 2000, e11_3)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .record_extent_flushed(
+                s11,
+                ep11,
+                e11_2,
+                1000,
+                2000,
+                Some("ns/data/11/1000_2000.dat")
+            )
+            .await
+            .unwrap()
+    );
+
+    let res11 = store
+        .bump_epoch_and_seal_allocate(
+            s11,
+            ep11,
+            e11_1,
+            950,
+            &[("127.0.0.1:2".to_string(), 0)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let (e11_4, eff_end11) = match res11 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_extent_id,
+            effective_end_offset,
+            ..
+        } => (new_extent_id, effective_end_offset),
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    assert_eq!(
+        eff_end11, 2000,
+        "successor must start at Flushed E2 end 2000"
+    );
+
+    let snap11_1 = get_extent(&store, s11, e11_1).await;
+    assert_eq!(snap11_1.state, ExtentState::Sealed);
+    assert_eq!(
+        snap11_1.end_offset, 950,
+        "ISSUE5-002: lower Sealed E1 must be lowered to 950 so Secondary DR flush can succeed"
+    );
+    let snap11_2 = get_extent(&store, s11, e11_2).await;
+    assert_eq!(snap11_2.state, ExtentState::Flushed);
+    assert_eq!(snap11_2.end_offset, 2000);
+    assert!(
+        store
+            .get_extents(s11)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.extent_id != e11_3),
+        "unreplicated Active E3 must be pruned"
+    );
+    let snap11_4 = get_extent(&store, s11, e11_4).await;
+    assert_eq!(snap11_4.start_offset, 2000);
+
+    // Secondary's DR flush of E1 [0, 950) now succeeds canonically!
+    assert!(
+        store
+            .record_extent_flushed(s11, ep11, e11_1, 0, 950, Some("ns/data/11/0_950.dat"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        get_extent(&store, s11, e11_1).await.state,
+        ExtentState::Flushed
+    );
 }

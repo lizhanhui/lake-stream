@@ -687,9 +687,11 @@ impl MetadataStore {
             })?;
         }
 
-        // Step 3a: Prune any non-Flushed extents in `expected_epoch` beyond
-        // `effective_sealed_eid` (or starting at/above `effective_end_offset`) left
-        // behind by an unreplicated autonomous rollover before fallback seal (#6).
+        // Step 3a: Prune any non-Flushed extents in `expected_epoch` beyond the
+        // quorum-resolved `extent_id` (or starting at/above `clamped_end`) left
+        // behind by unreplicated autonomous rollovers before fallback seal
+        // (#6 / ISSUE5-002). Already-Flushed extents (e.g. `effective_sealed_eid`
+        // when clamped upward by `flushed_floor`) are preserved by `state != Flushed`.
         sqlx::query(
             "DELETE FROM extent \
              WHERE stream_id = ? AND epoch = ? AND state != ? \
@@ -698,28 +700,34 @@ impl MetadataStore {
         .bind(stream_id.0)
         .bind(expected_epoch.0 as i32)
         .bind(ExtentState::Flushed.as_u8())
-        .bind(effective_sealed_eid.0 as i64)
-        .bind(effective_sealed_eid.0 as i64)
-        .bind(effective_end_offset as i64)
+        .bind(extent_id.0 as i64)
+        .bind(extent_id.0 as i64)
+        .bind(clamped_end as i64)
         .execute(&mut *tx)
         .await
         .context(DatabaseSnafu {
             message: "prune superseded unreplicated extents",
         })?;
 
-        // Step 3b: Seal/update the authoritative target extent (matching BOTH Active
-        // and already-Sealed rows so an unreplicated rollover's higher end_offset is
-        // lowered to `effective_end_offset`, eliminating overlapping ranges — #6).
+        // Step 3b: Seal/update the fallback-resolved target extent (`extent_id`)
+        // to `clamped_end` (matching BOTH Active and already-Sealed rows so even
+        // when `effective_sealed_eid` was clamped upward to a later Flushed extent
+        // E2, a lower Sealed extent E1 is still lowered to the Secondary-held
+        // frontier so DR flush completes canonically — #6 / ISSUE5-002).
         // Mark `commit_pending = 1` so Phase 2 `SealExtentNodeCommit` is durably
         // retried until every live old replica acknowledges it (ISSUE5-001).
         sqlx::query(
-            "UPDATE extent SET state = ?, end_offset = ?, sealed_at = IFNULL(sealed_at, NOW(3)), commit_pending = 1 \
+            "UPDATE extent \
+             SET state = ?, \
+                 end_offset = GREATEST(start_offset, ?), \
+                 sealed_at = IFNULL(sealed_at, NOW(3)), \
+                 commit_pending = 1 \
              WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
         )
         .bind(ExtentState::Sealed.as_u8())
-        .bind(effective_end_offset as i64)
+        .bind(clamped_end as i64)
         .bind(stream_id.0)
-        .bind(effective_sealed_eid.0 as i64)
+        .bind(extent_id.0 as i64)
         .bind(ExtentState::Active.as_u8())
         .bind(ExtentState::Sealed.as_u8())
         .execute(&mut *tx)

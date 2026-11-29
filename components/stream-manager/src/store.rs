@@ -1211,17 +1211,26 @@ impl StreamManagerStore {
             .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
             .collect();
 
-        // ISSUE4-003: Distinguish a slow live Primary (100ms probe timeout while still
-        // Alive in DB) from a Primary that replied without state or failed/died so we
-        // do not trigger redundant all-replica DR flushes on transient probe timeouts.
+        // ISSUE4-003 / ISSUE5-003: Distinguish a slow live Primary (100ms probe
+        // timeout while still Alive *at the same process incarnation*) from a
+        // Primary that replied without state, died, or restarted in-place with a
+        // new incarnation_id so restarted slow Primaries still get immediate DR flush.
         let primary_lost_state = match probe_failure {
             PrimaryProbeFailure::RepliedWithoutState
             | PrimaryProbeFailure::ConnectOrRpcError
             | PrimaryProbeFailure::Missing => true,
-            PrimaryProbeFailure::TimedOut => match primary_addr {
-                Some(ref addr) => !self.store.is_node_alive_by_addr(addr).await.unwrap_or(true),
-                None => true,
-            },
+            PrimaryProbeFailure::TimedOut => {
+                match self
+                    .store
+                    .get_replicas_with_liveness(stream_id, epoch)
+                    .await
+                {
+                    Ok(latest_replicas) => {
+                        !latest_replicas.iter().any(|r| r.role == 0 && r.is_alive)
+                    }
+                    Err(_) => true,
+                }
+            }
         };
 
         info!(

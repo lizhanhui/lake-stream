@@ -1015,12 +1015,94 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         "E1 must be lowered to authoritative 4"
     );
 
-    // Verify ISSUE4-003: slow live Primary received ZERO redundant FlushExtent RPCs!
+    // Verify ISSUE4-003: slow live Primary (same incarnation) received ZERO redundant FlushExtent RPCs!
     sleep(Duration::from_millis(100)).await;
     assert_eq!(
         flush_hits.load(Ordering::SeqCst),
         0,
-        "ISSUE4-003: slow live Primary (100ms timeout while Alive) must not receive redundant DR FlushExtent"
+        "ISSUE4-003: slow live Primary (100ms timeout while Alive at same incarnation) must not receive redundant DR FlushExtent"
+    );
+
+    // ── Part 3 (ISSUE5-003): Slow RESTARTED Primary (new incarnation_id, still Alive) triggers immediate DR FlushExtent ──
+    meta.register_node_with_incarnation("slow-primary", &slow_addr, 60_000, "", "", 1001)
+        .await
+        .unwrap();
+    let (s_restarted_slow, e_rs) = meta
+        .create_stream_with_initial_extent(
+            "issue5-003-restarted-slow-primary",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
+            Epoch(0),
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(s_restarted_slow, e_rs)
+        .await
+        .unwrap();
+    // Seed 2 records on live Secondary for s_restarted_slow.
+    sec_client
+        .send_frame_no_response(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::ForwardInitExtent {
+                stream_id: s_restarted_slow,
+                extent_id: e_rs,
+                epoch: Epoch(0),
+                start_offset: Offset(0),
+                extent_capacity: 65_536,
+                cache_extents: 4,
+                min_extent_capacity: 65_536,
+                max_extent_capacity: 65_536,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut bp = 0u64;
+    for i in 0..2u64 {
+        let p = Bytes::from(format!("rs-rec-{i}"));
+        let len = 4 + p.len() as u64;
+        sec_client
+            .send_frame_no_response(rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::Forward {
+                    stream_id: s_restarted_slow,
+                    extent_id: e_rs,
+                    epoch: Epoch(0),
+                    offset: Offset(i),
+                    byte_pos: bp,
+                },
+                Some(p),
+            ))
+            .await
+            .unwrap();
+        bp += len;
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    // Simulate in-place restart of slow-primary: STILL Alive, but with NEW incarnation_id=2002!
+    meta.register_node_with_incarnation("slow-primary", &slow_addr, 60_000, "", "", 2002)
+        .await
+        .unwrap();
+
+    flush_hits.store(0, Ordering::SeqCst);
+    let (ep_rs, _) = sm_client
+        .seal(s_restarted_slow, Epoch(0))
+        .await
+        .expect("seal with slow restarted Primary must succeed via Secondary fallback");
+    assert_eq!(ep_rs, Epoch(1));
+    // Wait briefly for spawned DR FlushExtent dispatch; slow-primary MUST receive it
+    // because its incarnation changed (primary_lost_state=true even on 100ms timeout)!
+    let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < flush_deadline && flush_hits.load(Ordering::SeqCst) == 0 {
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        flush_hits.load(Ordering::SeqCst) >= 1,
+        "ISSUE5-003: slow restarted Primary (new incarnation_id) must trigger immediate DR FlushExtent"
     );
 
     // Verify offset 4 on successor E3 is writable AND readable via seek/read (not shadowed by E1!).
