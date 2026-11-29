@@ -592,9 +592,9 @@ impl MetadataStore {
             .fail();
         }
 
-        // Step 2a: Clamp against the highest already-Flushed durable S3 extent in
-        // `expected_epoch` so a fallback seal from a lagging/quarantined secondary
-        // can never rewind `new_start_offset` below already-durable S3 data (#6).
+        // Step 2a: Clamp against BOTH the highest already-Flushed durable S3 extent
+        // in `expected_epoch` AND any prior epoch's recorded `end_offset` so stream
+        // extent ranges remain strictly disjoint and monotonic (blocking.md #6 / ISSUE4-001).
         let flushed_floor = sqlx::query(
             "SELECT extent_id, end_offset FROM extent \
              WHERE stream_id = ? AND epoch = ? AND state = ? \
@@ -609,25 +609,43 @@ impl MetadataStore {
             message: "query flushed floor inside epoch seal tx",
         })?;
 
+        let prior_epoch_floor: u64 = sqlx::query(
+            "SELECT MAX(end_offset) AS max_end FROM extent \
+             WHERE stream_id = ? AND epoch < ?",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .fetch_one(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "query prior epoch floor inside epoch seal tx",
+        })?
+        .try_get::<Option<i64>, _>("max_end")
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(0) as u64;
+
+        let clamped_end = end_offset.max(prior_epoch_floor);
         let (effective_sealed_eid, effective_end_offset) = match flushed_floor {
             Some(row) => {
                 let flushed_eid = ExtentId(row.get::<i64, _>("extent_id") as u32);
                 let flushed_end = row.get::<i64, _>("end_offset").max(0) as u64;
-                if flushed_end > end_offset {
+                if flushed_end > clamped_end {
                     log::warn!(
                         "bump_epoch_and_seal_allocate: clamping stream {} epoch {} seal end_offset {} up to Flushed extent {} end_offset {}",
                         stream_id,
                         expected_epoch,
-                        end_offset,
+                        clamped_end,
                         flushed_eid,
                         flushed_end
                     );
                     (flushed_eid, flushed_end)
                 } else {
-                    (extent_id, end_offset)
+                    (extent_id, clamped_end)
                 }
             }
-            None => (extent_id, end_offset),
+            None => (extent_id, clamped_end),
         };
 
         // Step 2b: Atomically reconcile any autonomous predecessor/sealed extents

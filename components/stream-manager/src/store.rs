@@ -999,7 +999,39 @@ impl StreamManagerStore {
             Duration::from_millis(common::config::DEFAULT_SM_REQUEST_TIMEOUT_MS)
         };
 
-        if let Some(ref addr) = primary_addr {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PrimaryProbeFailure {
+            Missing,
+            RepliedWithoutState,
+            ConnectOrRpcError,
+            TimedOut,
+        }
+
+        let build_primary_resolution = |reply: SealPrepareReply| -> SealResolution {
+            let mut merged: std::collections::BTreeMap<u32, (u64, u64)> =
+                std::collections::BTreeMap::new();
+            for p in &reply.predecessors {
+                if p.extent_id.0 <= reply.extent_id.0 {
+                    merged.insert(p.extent_id.0, (p.start_offset, p.end_offset));
+                }
+            }
+            if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
+                merged.insert(reply.extent_id.0, (reply.start_offset, reply.end_offset));
+            }
+            let reconciled_extents = merged
+                .into_iter()
+                .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
+                .collect();
+            SealResolution {
+                sealed_extent_id: reply.extent_id,
+                sealed_start_offset: reply.start_offset,
+                end_offset: reply.end_offset,
+                primary_lost_state: !reply.has_primary_state,
+                reconciled_extents,
+            }
+        };
+
+        let probe_failure = if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
                 primary_probe_timeout,
                 seal_extent_node_pooled(
@@ -1014,33 +1046,11 @@ impl StreamManagerStore {
             .await
             {
                 Ok(Ok(reply)) if reply.has_primary_state || rf == 1 => {
-                    let mut merged: std::collections::BTreeMap<u32, (u64, u64)> =
-                        std::collections::BTreeMap::new();
-                    for p in &reply.predecessors {
-                        if p.extent_id.0 <= reply.extent_id.0 {
-                            merged.insert(p.extent_id.0, (p.start_offset, p.end_offset));
-                        }
-                    }
-                    if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
-                        merged.insert(reply.extent_id.0, (reply.start_offset, reply.end_offset));
-                    }
-                    let reconciled_extents = merged
-                        .into_iter()
-                        .map(|(eid, (so, eo))| {
-                            (ExtentId(eid), so, eo, common::types::ExtentState::Sealed)
-                        })
-                        .collect();
                     info!(
                         "Primary {addr} reports committed extent={} offset={} for stream {} (fast path, has_primary_state={})",
                         reply.extent_id, reply.end_offset, stream_id, reply.has_primary_state
                     );
-                    return Ok(SealResolution {
-                        sealed_extent_id: reply.extent_id,
-                        sealed_start_offset: reply.start_offset,
-                        end_offset: reply.end_offset,
-                        primary_lost_state: !reply.has_primary_state,
-                        reconciled_extents,
-                    });
+                    return Ok(build_primary_resolution(reply));
                 }
                 Ok(Ok(reply)) => {
                     // ISSUE3-001: RF>=2 Primary replied without live Primary state
@@ -1051,18 +1061,21 @@ impl StreamManagerStore {
                          (extent={}, end={}; likely restarted in-place) — ignoring and falling back to secondary quorum",
                         stream_id, epoch, reply.extent_id, reply.end_offset
                     );
+                    PrimaryProbeFailure::RepliedWithoutState
                 }
                 Ok(Err(e)) => {
                     warn!(
                         "Primary {addr} seal failed for stream {}, falling back to secondary quorum: {e}",
                         stream_id
                     );
+                    PrimaryProbeFailure::ConnectOrRpcError
                 }
                 Err(_) => {
                     warn!(
                         "Primary {addr} seal timed out ({primary_probe_timeout:?}) for stream {}, falling back to secondary quorum",
                         stream_id
                     );
+                    PrimaryProbeFailure::TimedOut
                 }
             }
         } else {
@@ -1070,10 +1083,11 @@ impl StreamManagerStore {
                 "No primary replica found for stream {} extent {}",
                 stream_id, extent_id
             );
-        }
+            PrimaryProbeFailure::Missing
+        };
 
         // Fallback: Primary unreachable, timed out, or restarted without state —
-        // seal Secondaries ONLY (never re-probe the failed Primary — ISSUE3-004).
+        // seal Secondaries ONLY (never re-probe the failed Primary upfront — ISSUE3-004).
         let mut seal_futures = Vec::with_capacity(secondary_replicas.len());
         for (addr, role) in &secondary_replicas {
             let pool = self.en_pool.clone();
@@ -1126,8 +1140,58 @@ impl StreamManagerStore {
             }
         }
 
-        let (sealed_eid, sealed_start, committed) =
-            resolve_secondary_seal_quorum(rf, &secondary_resps)?;
+        let (sealed_eid, sealed_start, committed) = match resolve_secondary_seal_quorum(
+            rf,
+            &secondary_resps,
+        ) {
+            Ok(res) => res,
+            Err(quorum_err) => {
+                // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
+                // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
+                // the Primary once with the full RPC timeout while still requiring
+                // `has_primary_state == true`.
+                if probe_failure == PrimaryProbeFailure::TimedOut
+                    && let Some(ref addr) = primary_addr
+                {
+                    warn!(
+                        "Secondary quorum unavailable for stream {} epoch {} after 100ms Primary probe timeout; \
+                             retrying Primary {addr} with full RPC timeout",
+                        stream_id, epoch
+                    );
+                    match seal_extent_node_pooled(
+                        &self.en_pool,
+                        addr,
+                        stream_id,
+                        epoch,
+                        extent_id,
+                        start_offset,
+                    )
+                    .await
+                    {
+                        Ok(reply) if reply.has_primary_state => {
+                            info!(
+                                "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
+                                stream_id, epoch, reply.extent_id, reply.end_offset
+                            );
+                            return Ok(build_primary_resolution(reply));
+                        }
+                        Ok(reply) => {
+                            warn!(
+                                "Full-timeout Primary retry for stream {} epoch {} returned has_primary_state=false (extent={}); rejecting",
+                                stream_id, epoch, reply.extent_id
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
+                                stream_id, epoch
+                            );
+                        }
+                    }
+                }
+                return Err(quorum_err);
+            }
+        };
 
         // Keep only predecessor extents at or before the quorum-resolved tail extent,
         // and include the tail extent itself with the exact quorum-resolved offsets.
@@ -1140,15 +1204,29 @@ impl StreamManagerStore {
             .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
             .collect();
 
+        // ISSUE4-003: Distinguish a slow live Primary (100ms probe timeout while still
+        // Alive in DB) from a Primary that replied without state or failed/died so we
+        // do not trigger redundant all-replica DR flushes on transient probe timeouts.
+        let primary_lost_state = match probe_failure {
+            PrimaryProbeFailure::RepliedWithoutState
+            | PrimaryProbeFailure::ConnectOrRpcError
+            | PrimaryProbeFailure::Missing => true,
+            PrimaryProbeFailure::TimedOut => match primary_addr {
+                Some(ref addr) => !self.store.is_node_alive_by_addr(addr).await.unwrap_or(true),
+                None => true,
+            },
+        };
+
         info!(
-            "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: committed={committed}",
+            "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: \
+             committed={committed} (primary_lost_state={primary_lost_state})",
             sealed_eid, stream_id
         );
         Ok(SealResolution {
             sealed_extent_id: sealed_eid,
             sealed_start_offset: sealed_start,
             end_offset: committed,
-            primary_lost_state: true,
+            primary_lost_state,
             reconciled_extents,
         })
     }

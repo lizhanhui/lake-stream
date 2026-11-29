@@ -315,23 +315,16 @@ No Payload.
 Header carries the just-sealed extent. Payload carries predecessor extents that SM may not know about (from autonomous seal-and-new before SM was notified).
 
 ```
-Variable Header:
-  [request_id   : u32]
-  [stream_id    : u32]
-  [epoch        : u32]
-  [extent_id    : u32]    -- the just-sealed (last mutable) extent
-  [start_offset : u64]
-  [end_offset   : u64]    -- committed end offset
-Payload (optional):
-  [num_extents  : u32]
-  per extent:
-    [extent_id    : u32]
-    [start_offset : u64]
-    [end_offset   : u64]
-    [state        : u8]
-  -- predecessor extents: extent_id >= extent_id_from AND < sealed extent_id
-  -- does NOT include the just-sealed extent (already in header)
-  -- empty if SM's view was up-to-date
+FlatBuffers Message::SealExtentNodeResp (flags=0x01):
+  request_id        : uint32           -- correlates request/response
+  stream_id         : uint32           -- sealed stream
+  epoch             : uint32           -- sealed epoch
+  extent_id         : uint32           -- the just-sealed (last mutable) extent
+  start_offset      : uint64           -- extent start offset
+  end_offset        : uint64           -- committed end offset
+  predecessors      : [ExtentSummary]  -- autonomous extents in [extent_id_from, extent_id)
+  has_primary_state : bool             -- true iff EN holds live ROLE_PRIMARY state for (stream_id, epoch)
+No Bulk Payload.
 ```
 
 **Error (flag=0x80): EN -> SM**
@@ -475,6 +468,7 @@ FlatBuffers Message::Connect (flags=0x00):
   heartbeat_interval_ms : uint32    -- heartbeat interval in milliseconds
   availability_zone     : string    -- optional AZ identifier (e.g. "ap-guangzhou-3")
   placement_group       : string    -- optional placement group / rack ID (e.g. "pg-rack-1")
+  incarnation_id        : uint64    -- unique non-zero per-process incarnation ID for in-place restart detection
 No Bulk Payload.
 ```
 

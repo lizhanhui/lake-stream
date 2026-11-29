@@ -704,3 +704,340 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         }
     }
 }
+
+/// Metadata invariant helper (ISSUE4-001): every stream's extents ordered by
+/// `extent_id` must have strictly disjoint, non-overlapping, monotonic offset ranges.
+async fn assert_disjoint_monotonic_extents(
+    meta: &stream_manager::metadata::MetadataStore,
+    stream_id: common::types::StreamId,
+) {
+    let extents = meta.get_extents(stream_id).await.unwrap();
+    let mut prev_end: Option<u64> = None;
+    for ext in &extents {
+        if ext.state != ExtentState::Active {
+            assert!(
+                ext.start_offset <= ext.end_offset,
+                "extent {} has inverted range [{}, {}) in {extents:?}",
+                ext.extent_id,
+                ext.start_offset,
+                ext.end_offset
+            );
+        }
+        if let Some(pe) = prev_end {
+            assert!(
+                pe <= ext.start_offset,
+                "overlapping/non-monotonic extent ranges for stream {stream_id}: \
+                 previous end_offset {pe} > extent {} start_offset {} ({extents:?})",
+                ext.extent_id,
+                ext.start_offset
+            );
+        }
+        prev_end = Some(ext.end_offset.max(ext.start_offset));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
+    // Deterministic end-to-end regression test for ISSUE4-001, ISSUE4-002, ISSUE4-003:
+    // 1. ISSUE4-002: RF=2 with dead Secondary and live Primary whose Prepare reply
+    //    is delayed 200ms (> 100ms Phase 1 probe) -> full-timeout Primary retry succeeds.
+    // 2. ISSUE4-001 + ISSUE4-003: RF=2 S3 stream with recorded autonomous rollover
+    //    E1=[0,10), E2=[10,10) while Secondary holds [0,4) and live Primary delays
+    //    Prepare > 100ms -> fallback lowers E1 to [0,4), prunes E2, starts E3 at 4
+    //    (disjoint ranges, offset 4 readable via seek/read), and does NOT send
+    //    redundant FlushExtent to the live slow Primary.
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::codec::Framed;
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let make_en_cfg = || ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 60_000,
+        ..Default::default()
+    };
+    let en_live_1 = ExtentNode::start(make_en_cfg()).await;
+    let en_live_2 = ExtentNode::start(make_en_cfg()).await;
+    sleep(Duration::from_millis(500)).await;
+
+    // Mock slow Primary EN: delays SealExtentNodePrepare by 200ms (> 100ms probe)
+    // and replies with has_primary_state=true, end_offset=7. Tracks FlushExtent hits.
+    let flush_hits = Arc::new(AtomicUsize::new(0));
+    let flush_hits_srv = Arc::clone(&flush_hits);
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap().to_string();
+    let slow_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = slow_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&flush_hits_srv);
+            tokio::spawn(async move {
+                let mut framed = Framed::new(sock, rpc::codec::FrameCodec);
+                while let Some(Ok(frame)) = framed.next().await {
+                    match frame.variable_header {
+                        rpc::frame::VariableHeader::SealExtentNodePrepare {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            extent_id_from,
+                            start_offset,
+                        } => {
+                            sleep(Duration::from_millis(200)).await;
+                            let resp = rpc::frame::Frame::new(
+                                rpc::frame::VariableHeader::SealExtentNodeResp {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id: extent_id_from,
+                                    start_offset,
+                                    end_offset: start_offset + 7,
+                                    predecessors: Vec::new(),
+                                    has_primary_state: true,
+                                },
+                                None,
+                            );
+                            let _ = framed.send(resp).await;
+                        }
+                        rpc::frame::VariableHeader::SealExtentNodeCommit {
+                            request_id,
+                            stream_id,
+                            extent_id,
+                            ..
+                        } => {
+                            let resp = rpc::frame::Frame::new(
+                                rpc::frame::VariableHeader::SealExtentNodeCommitResp {
+                                    request_id,
+                                    stream_id,
+                                    extent_id,
+                                },
+                                None,
+                            );
+                            let _ = framed.send(resp).await;
+                        }
+                        rpc::frame::VariableHeader::FlushExtent {
+                            request_id,
+                            stream_id,
+                            extent_id,
+                            ..
+                        } => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let resp = rpc::frame::Frame::new(
+                                rpc::frame::VariableHeader::FlushExtentResp {
+                                    request_id,
+                                    stream_id,
+                                    extent_id,
+                                },
+                                None,
+                            );
+                            let _ = framed.send(resp).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    // Register slow Primary as Alive in MySQL.
+    meta.register_node("slow-primary", &slow_addr, 60_000, "", "")
+        .await
+        .unwrap();
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+
+    // ── Part 1 (ISSUE4-002): RF=2 with dead Secondary + slow (>100ms) live Primary ──
+    let (s_retry, e_retry) = meta
+        .create_stream_with_initial_extent(
+            "issue4-002-slow-primary-retry",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+            0,
+            &[(slow_addr.clone(), 0), ("127.0.0.1:1".to_string(), 1)],
+            Epoch(0),
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(s_retry, e_retry)
+        .await
+        .unwrap();
+    // Temporarily mark slow-primary Dead? No — keep Alive, and ensure allocator picks
+    // real ENs for epoch 1 by marking slow-primary Dead AFTER seal? Even simpler:
+    // mark slow-primary Dead right after we test? No, allocator might pick slow-primary
+    // if it's Alive! So let's keep slow-primary NOT in `node` table during Part 1?
+    // Wait: Part 1 tests full-timeout Primary retry regardless of node table state!
+    meta.mark_node_dead("slow-primary").await.unwrap();
+
+    let (ep_retry, _) = sm_client
+        .seal(s_retry, Epoch(0))
+        .await
+        .expect("ISSUE4-002: full-timeout Primary retry must succeed when Secondary is dead");
+    assert_eq!(ep_retry, Epoch(1));
+    assert_disjoint_monotonic_extents(&meta, s_retry).await;
+
+    let r_next = cluster
+        .append(s_retry, Bytes::from_static(b"after-issue4-002"))
+        .await
+        .expect("writes must resume after full-timeout Primary retry");
+    assert_eq!(
+        r_next.offset,
+        Offset(7),
+        "sealed frontier must preserve slow Primary's end_offset=7"
+    );
+
+    // ── Part 2 (ISSUE4-001 + ISSUE4-003): Slow live Primary + unreplicated rollover + live Secondary ──
+    // Register slow_addr as Alive again so ISSUE4-003 treats 100ms timeout as live slow Primary
+    // (NOT lost state). Add a 3rd live EN so allocator prefers real ENs, or simply check
+    // resolve_committed_offset + bump_epoch_and_seal_allocate cleanly via live Secondary!
+    meta.register_node("slow-primary", &slow_addr, 60_000, "", "")
+        .await
+        .unwrap();
+    let sec_addr = en_live_1.addr().to_string();
+    let (s_disjoint, e1) = meta
+        .create_stream_with_initial_extent(
+            "issue4-001-003-disjoint-slow",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
+            Epoch(0),
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(s_disjoint, e1)
+        .await
+        .unwrap();
+
+    // Seed Secondary (en_live_1) with 4 replicated records [0..4) on E1 via ForwardInitExtent + Forward.
+    let sec_client = StreamClient::connect(&sec_addr).await.unwrap();
+    sec_client
+        .send_frame_no_response(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::ForwardInitExtent {
+                stream_id: s_disjoint,
+                extent_id: e1,
+                epoch: Epoch(0),
+                start_offset: Offset(0),
+                extent_capacity: 65_536,
+                cache_extents: 4,
+                min_extent_capacity: 65_536,
+                max_extent_capacity: 65_536,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut byte_pos = 0u64;
+    for i in 0..4u64 {
+        let p = Bytes::from(format!("sec-rec-{i}"));
+        let rec_len = 4 + p.len() as u64;
+        sec_client
+            .send_frame_no_response(rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::Forward {
+                    stream_id: s_disjoint,
+                    extent_id: e1,
+                    epoch: Epoch(0),
+                    offset: Offset(i),
+                    byte_pos,
+                },
+                Some(p),
+            ))
+            .await
+            .unwrap();
+        byte_pos += rec_len;
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    // Simulate Primary autonomous rollover UpdateExtentSealed(E1, 10, E2) persisted in MySQL
+    // while tail [4..10) never reached Secondary!
+    let e2 = common::types::ExtentId(e1.0 + 1);
+    meta.record_extent_sealed(s_disjoint, Epoch(0), e1, 10, e2)
+        .await
+        .unwrap();
+
+    // Wait: prevent allocator from choosing mock `slow-primary` as the new Primary for epoch 1
+    // by keeping slow-primary Alive during seal and giving mock RegisterExtentAck support?
+    // Even simpler: let's add a RegisterExtent handler? No — if mock doesn't handle Append,
+    // let's have 2 real ENs + mark slow-primary with 0 available_memory_bytes so allocator picks
+    // the 2 real ENs (`en_live_1`, `en_live_2`)!
+    meta.persist_node_metrics(
+        "slow-primary",
+        &common::types::NodeMetrics {
+            available_memory_bytes: 0,
+            total_memory_bytes: 1,
+            appends_per_sec: 1_000_000,
+            active_extent_count: 10_000,
+            bytes_written_per_sec: 1_000_000_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    flush_hits.store(0, Ordering::SeqCst);
+    let (ep_disjoint, _) = sm_client.seal(s_disjoint, Epoch(0)).await.expect(
+        "seal with slow live Primary and live Secondary must succeed via Secondary fallback",
+    );
+    assert_eq!(ep_disjoint, Epoch(1));
+
+    // Verify ISSUE4-001: ranges are strictly disjoint & monotonic (E1=[0,4), E2 pruned, E3=[4,..)).
+    assert_disjoint_monotonic_extents(&meta, s_disjoint).await;
+    let exts = meta.get_extents(s_disjoint).await.unwrap();
+    assert!(
+        exts.iter().all(|e| e.extent_id != e2),
+        "unreplicated rollover E2 must be pruned: {exts:?}"
+    );
+    let e1_row = exts.iter().find(|e| e.extent_id == e1).unwrap();
+    assert_eq!(
+        e1_row.end_offset, 4,
+        "E1 must be lowered to authoritative 4"
+    );
+
+    // Verify ISSUE4-003: slow live Primary received ZERO redundant FlushExtent RPCs!
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        flush_hits.load(Ordering::SeqCst),
+        0,
+        "ISSUE4-003: slow live Primary (100ms timeout while Alive) must not receive redundant DR FlushExtent"
+    );
+
+    // Verify offset 4 on successor E3 is writable AND readable via seek/read (not shadowed by E1!).
+    let r4 = cluster
+        .append(s_disjoint, Bytes::from_static(b"successor-at-offset-4"))
+        .await
+        .expect("append on successor E3 must succeed");
+    assert_eq!(r4.offset, Offset(4));
+    let read4 = cluster
+        .read(s_disjoint, Offset(4), 1)
+        .await
+        .expect("read at offset 4 must route to E3, not shadowed by E1");
+    assert_eq!(read4.len(), 1);
+    assert_eq!(read4[0].as_ref(), b"successor-at-offset-4");
+
+    slow_task.abort();
+    sm.stop().await;
+    en_live_1.stop().await;
+    en_live_2.stop().await;
+}
