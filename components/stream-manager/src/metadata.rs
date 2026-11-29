@@ -141,34 +141,63 @@ impl MetadataStore {
         })
     }
 
-    /// Run Refinery migrations against the database.
+    /// Run Refinery migrations against the database under a MySQL advisory lock
+    /// (`GET_LOCK('lake_stream_migrate', 30)`) so concurrent multi-replica SM
+    /// startups never race on DDL (#18).
     ///
     /// Refinery uses `mysql_async` under the hood (separate from the sqlx pool).
     /// It creates a `refinery_schema_history` table to track applied migrations
     /// and only runs new ones.
     pub async fn migrate(&self) -> Result<(), StorageError> {
-        let opts = mysql_async::Opts::from_url(&self.url).map_err(|e| {
-            MigrationSnafu {
-                message: format!("parse mysql url: {e}"),
-            }
-            .build()
+        let mut lock_conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection for migration lock",
         })?;
-        let mut pool = mysql_async::Pool::new(opts);
-        embedded::migrations::runner()
-            .run_async(&mut pool)
+        let lock_row = sqlx::query("SELECT GET_LOCK('lake_stream_migrate', 30) AS acquired")
+            .fetch_one(&mut *lock_conn)
             .await
-            .map_err(|e| {
+            .context(DatabaseSnafu {
+                message: "acquire MySQL migration advisory lock",
+            })?;
+        let acquired = lock_row
+            .try_get::<Option<i64>, _>("acquired")
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if acquired != 1 {
+            return MigrationSnafu {
+                message: "timed out waiting for MySQL advisory lock 'lake_stream_migrate'",
+            }
+            .fail();
+        }
+
+        let migrate_result = async {
+            let opts = mysql_async::Opts::from_url(&self.url).map_err(|e| {
                 MigrationSnafu {
-                    message: format!("migration: {e}"),
+                    message: format!("parse mysql url: {e}"),
                 }
                 .build()
             })?;
-        pool.disconnect().await.map_err(|e| {
-            MigrationSnafu {
-                message: format!("disconnect migration pool: {e}"),
-            }
-            .build()
-        })?;
+            let mut pool = mysql_async::Pool::new(opts);
+            let run_res = embedded::migrations::runner()
+                .run_async(&mut pool)
+                .await
+                .map_err(|e| {
+                    MigrationSnafu {
+                        message: format!("migration: {e}"),
+                    }
+                    .build()
+                });
+            let _ = pool.disconnect().await;
+            run_res?;
+            Ok::<(), StorageError>(())
+        }
+        .await;
+
+        let _ = sqlx::query("SELECT RELEASE_LOCK('lake_stream_migrate')")
+            .execute(&mut *lock_conn)
+            .await;
+
+        migrate_result?;
         info!("database migrations applied");
         Ok(())
     }

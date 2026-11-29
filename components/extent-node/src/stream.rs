@@ -1184,16 +1184,20 @@ impl Stream {
             stats.arena_written_bytes = stats
                 .arena_written_bytes
                 .saturating_add(ext.bytes_written());
-            match ext.state() {
-                ExtentState::Active => stats.active_extents += 1,
-                ExtentState::Sealed => {
-                    stats.sealed_extents += 1;
-                    if is_s3 && !ext.is_flushed() {
-                        stats.unflushed_sealed_extents += 1;
+            if ext.is_flushed() {
+                stats.flushed_extents += 1;
+            } else {
+                match ext.state() {
+                    ExtentState::Active => stats.active_extents += 1,
+                    ExtentState::Sealed => {
+                        stats.sealed_extents += 1;
+                        if is_s3 {
+                            stats.unflushed_sealed_extents += 1;
+                        }
                     }
+                    ExtentState::Flushed => stats.flushed_extents += 1,
+                    ExtentState::Unspecified => {}
                 }
-                ExtentState::Flushed => stats.flushed_extents += 1,
-                ExtentState::Unspecified => {}
             }
         }
         stats

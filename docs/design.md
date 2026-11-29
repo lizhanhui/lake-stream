@@ -542,19 +542,23 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 ┌─ Header (fixed 64 bytes) ──────────────────────────────┐
 │  magic              : u32  (0x53455854 "SEXT")          │
 │  version            : u16  (2)                          │
-│  flags              : u16  (reserved, 0)                │
+│  flags              : u16  (bit 0 = S3_FLAG_CHUNK_CRC32)│
 │  stream_id          : u64                               │
 │  start_offset       : u64                               │
 │  end_offset         : u64  (exclusive)                  │
 │  record_count       : u32                               │
-│  index_interval     : u32  (64)                         │
-│  chunk_count        : u32  (ceil(record_count / 64))    │
-│  data_size          : u32  (total compressed data bytes)│
+│  index_interval     : u32  (<= 64; halves down to 1 so  │
+│                             raw chunks stay <= 32 MiB)  │
+│  chunk_count        : u32  (ceil(record_count/interval))│
+│  data_size          : u32  (total stored chunk bytes)   │
 │  crc32              : u32  (over chunk index + data)    │
 │  compression        : u8   (0=none, 1=zstd, 2=lz4)     │
 │  _reserved          : [u8; 11]                          │
 ├─ Chunk Index ───────────────────────────────────────────┤
 │  [chunk_count × u32]                                    │
+│  Each entry is the byte offset of chunk i relative to   │
+│  data_offset; each chunk is prefixed with a 4-byte BE   │
+│  CRC32 verified on every cold range read.               │
 │  entry[i] = byte offset of chunk[i] within data section │
 ├─ Data (compressed chunks) ──────────────────────────────┤
 │  chunk[0]: compress(records[0..64])                     │

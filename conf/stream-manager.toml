@@ -14,14 +14,17 @@ mysql_username = "root"
 mysql_password = "password"
 mysql_database = "lake_stream"
 
+# MySQL connection pool size. Default: 32
+# mysql_max_connections = 32
+
 # Heartbeat checker interval (ms)
 heartbeat_check_interval_ms = 3000
 
 # RPC TCP connect timeout for ExtentNode calls (ms). Default: 500
-# rpc_connect_timeout_ms = 500
+# connect_timeout_ms = 500
 
 # RPC request-response timeout for ExtentNode calls (ms). Default: 2000
-# rpc_request_timeout_ms = 2000
+# request_timeout_ms = 2000
 
 # Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
 # Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.

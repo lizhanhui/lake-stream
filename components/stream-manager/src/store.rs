@@ -52,23 +52,51 @@ pub struct SealResolution {
 /// Eliminates ephemeral `TIME_WAIT` socket churn during failovers/flushes and
 /// keeps `StreamClient` writer tasks alive for fire-and-forget `ForwardFlushed`
 /// frames (fixing the 10ms sleep-and-abort race — blocking.md #12).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct EnClientPool {
     clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<client::StreamClient>>>>,
     next_request_id: Arc<std::sync::atomic::AtomicU32>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+}
+
+impl Default for EnClientPool {
+    fn default() -> Self {
+        Self::with_timeouts(
+            Duration::from_millis(common::config::DEFAULT_CONNECT_TIMEOUT_MS),
+            Duration::from_millis(common::config::DEFAULT_SM_REQUEST_TIMEOUT_MS),
+        )
+    }
 }
 
 impl EnClientPool {
+    fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
+        Self {
+            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_request_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            connect_timeout,
+            request_timeout,
+        }
+    }
+
     fn alloc_request_id(&self) -> u32 {
         self.next_request_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1)
     }
+
     async fn get(&self, addr: &str) -> Result<Arc<client::StreamClient>, StorageError> {
         if let Some(existing) = self.clients.lock().await.get(addr).cloned() {
             return Ok(existing);
         }
-        let fresh = Arc::new(client::StreamClient::connect(addr).await?);
+        let fresh = Arc::new(
+            client::StreamClient::connect_with_timeouts(
+                addr,
+                self.connect_timeout,
+                self.request_timeout,
+            )
+            .await?,
+        );
         let mut map = self.clients.lock().await;
         let entry = map
             .entry(addr.to_string())
@@ -259,11 +287,23 @@ pub struct StreamManagerStore {
 
 impl StreamManagerStore {
     pub fn new(store: MetadataStore) -> Self {
+        Self::with_timeouts(
+            store,
+            Duration::from_millis(common::config::DEFAULT_CONNECT_TIMEOUT_MS),
+            Duration::from_millis(common::config::DEFAULT_SM_REQUEST_TIMEOUT_MS),
+        )
+    }
+
+    pub fn with_timeouts(
+        store: MetadataStore,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
         let allocator = Allocator::new(store.clone());
         Self {
             store,
             allocator,
-            en_pool: EnClientPool::default(),
+            en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
         }
     }
 

@@ -69,8 +69,13 @@ impl StreamManager {
             .expect("failed to get StreamManager local address");
         info!("StreamManager server bound on {local_addr}");
 
-        // 3. Create StreamManagerStore (stateless — all state lives in MySQL).
-        let stream_manager_store = Arc::new(StreamManagerStore::new(store));
+        // 3. Create StreamManagerStore (stateless — all state lives in MySQL)
+        //    with configured ExtentNode RPC timeouts (#17).
+        let stream_manager_store = Arc::new(StreamManagerStore::with_timeouts(
+            store,
+            Duration::from_millis(config.connect_timeout_ms),
+            Duration::from_millis(config.request_timeout_ms),
+        ));
 
         // 4. Spawn accept loop BEFORE startup reconciliation so the bound port
         //    actively serves requests without blocking behind unreachable ENs (#12).

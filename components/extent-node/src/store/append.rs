@@ -893,8 +893,36 @@ impl ExtentNodeStore {
 
         let base_offset = base_offset.unwrap_or(Offset(0));
         let guard = self.streams.pin();
-        let stream = guard.get(&stream_id)?;
-        let replica = self.primary_replica_at(stream_id, epoch)?;
+        let Some(stream) = guard.get(&stream_id) else {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::UnknownStream,
+                "stream not found",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return None;
+            }
+            return Some(err);
+        };
+        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                last_extent_id,
+                ErrorCode::NotPrimary,
+                "this extent node is no longer the stream primary",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return None;
+            }
+            return Some(err);
+        };
         if replica.is_standalone() {
             let ack = Frame::new(
                 VariableHeader::AppendBatchAck {
@@ -1549,6 +1577,11 @@ impl ExtentNodeStore {
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
+            // If this stream previously parked a deferred successor under temporary
+            // backpressure that has now cleared, resume autonomously before batching (#19).
+            if stream.has_deferred_successor() {
+                let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
+            }
             // Acquire `stream.inner.read()` ONCE for the entire batch append loop
             // and capture a single zero-copy arena slice for ForwardBatch replication.
             let (_, max_cap, _) = stream.capacity_bounds();
