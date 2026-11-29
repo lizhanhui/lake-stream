@@ -3623,3 +3623,61 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
         "corrupt extent must never be enqueued for S3 DR flush"
     );
 }
+
+#[test]
+fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Regression test for re-entrant `parking_lot::RwLock::read()` deadlock:
+    // previously `maybe_build_init_forward` called `stream.max_extents()` and
+    // `stream.storage_class()` inside `stream.with_extent(...)`, deadlocking
+    // whenever a concurrent writer (e.g. standby pre-allocation or eviction)
+    // parked on `stream.inner.write()` between the outer and inner reads.
+    let store = Arc::new(ExtentNodeStore::new());
+    let stream = Arc::new(Stream::new(StreamId(77)));
+    stream.set_max_extents(4);
+    let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+    stream.set_downstream_txs(vec![tx]);
+    for i in 1..=200u32 {
+        stream.register_extent(ExtentId(i), Offset(i as u64 * 10), Epoch(1), 4096);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stream = Arc::clone(&stream);
+    let writer_stop = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        while !writer_stop.load(Ordering::Relaxed) {
+            writer_stream.set_max_extents(4);
+        }
+    });
+
+    for i in 1..=200u32 {
+        let fwd = Frame::new(
+            VariableHeader::ForwardChecksum {
+                stream_id: StreamId(77),
+                extent_id: ExtentId(i),
+                epoch: Epoch(1),
+                checksum: 0xdeadbeef,
+                committed_bytes: 128,
+            },
+            None,
+        );
+        store.send_forward_with_init(&stream, fwd);
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    let mut init_count = 0usize;
+    let mut checksum_count = 0usize;
+    while let Ok(frame) = rx.try_recv() {
+        match frame.variable_header {
+            VariableHeader::ForwardInitExtent {
+                cache_extents: 4, ..
+            } => init_count += 1,
+            VariableHeader::ForwardChecksum { .. } => checksum_count += 1,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(init_count, 200);
+    assert_eq!(checksum_count, 200);
+}

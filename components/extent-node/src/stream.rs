@@ -719,6 +719,90 @@ impl Stream {
         }))
     }
 
+    /// Build the one-shot `ForwardInitExtent` frame for `extent_id` while already
+    /// holding `self.inner.read()`. Never re-acquires `self.inner`.
+    fn build_init_forward_locked(
+        &self,
+        inner: &StreamInner,
+        extent_id: ExtentId,
+        epoch: Option<Epoch>,
+    ) -> Option<Frame> {
+        let ext = inner.find_extent(extent_id)?;
+        if !ext.take_init_forward() {
+            return None;
+        }
+        Some(Frame::new(
+            rpc::frame::VariableHeader::ForwardInitExtent {
+                stream_id: self.id,
+                extent_id,
+                epoch: epoch.unwrap_or(ext.epoch),
+                start_offset: ext.start_offset,
+                extent_capacity: ext.capacity(),
+                cache_extents: inner.max_extents as u16,
+                min_extent_capacity: inner.min_extent_capacity,
+                max_extent_capacity: inner.max_extent_capacity,
+                extent_growth_factor: inner.growth_factor,
+                storage_class: inner.storage_class,
+            },
+            None,
+        ))
+    }
+
+    /// Push a single replication event to all secondary channels under a single
+    /// `stream.inner.read()` lock, prepending the one-shot `ForwardInitExtent`
+    /// if needed. Returns immediately with no allocation when there are no secondaries.
+    pub(crate) fn send_forward_with_init(
+        &self,
+        extent_id: ExtentId,
+        epoch: Option<Epoch>,
+        event: Frame,
+    ) {
+        let inner = self.inner.read();
+        let n = inner.downstream_txs.len();
+        if n == 0 {
+            return;
+        }
+
+        if let Some(init) = self.build_init_forward_locked(&inner, extent_id, epoch) {
+            for tx in &inner.downstream_txs[..n - 1] {
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
+                    log::error!(
+                        "downstream channel full for stream={} extent={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
+                        self.id,
+                        extent_id,
+                    );
+                }
+            }
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                inner.downstream_txs[n - 1].try_send(init)
+            {
+                log::error!(
+                    "downstream channel full for stream={} extent={}, dropping ForwardInitExtent (secondary will quarantine until epoch seal)",
+                    self.id,
+                    extent_id,
+                );
+            }
+        }
+
+        for tx in &inner.downstream_txs[..n - 1] {
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event.clone()) {
+                log::error!(
+                    "downstream channel full for stream={} extent={}, dropping forward frame (secondary will quarantine until epoch seal)",
+                    self.id,
+                    extent_id,
+                );
+            }
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = inner.downstream_txs[n - 1].try_send(event)
+        {
+            log::error!(
+                "downstream channel full for stream={} extent={}, dropping forward frame (secondary will quarantine until epoch seal)",
+                self.id,
+                extent_id,
+            );
+        }
+    }
+
     /// Push a batch of `Forward` frames for a single `(extent_id, epoch)` to all
     /// secondary channels under a single `stream.inner.read()` lock, prepending
     /// the one-shot `ForwardInitExtent` if needed.
@@ -735,24 +819,7 @@ impl Stream {
         }
 
         // Prepend ForwardInitExtent once if this extent hasn't been initialized yet.
-        if let Some(ext) = inner.find_extent(extent_id)
-            && ext.take_init_forward()
-        {
-            let init = Frame::new(
-                rpc::frame::VariableHeader::ForwardInitExtent {
-                    stream_id: self.id,
-                    extent_id,
-                    epoch,
-                    start_offset: ext.start_offset,
-                    extent_capacity: ext.capacity(),
-                    cache_extents: inner.max_extents as u16,
-                    min_extent_capacity: inner.min_extent_capacity,
-                    max_extent_capacity: inner.max_extent_capacity,
-                    extent_growth_factor: inner.growth_factor,
-                    storage_class: inner.storage_class,
-                },
-                None,
-            );
+        if let Some(init) = self.build_init_forward_locked(&inner, extent_id, Some(epoch)) {
             for tx in &inner.downstream_txs[..n - 1] {
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(init.clone()) {
                     log::error!(

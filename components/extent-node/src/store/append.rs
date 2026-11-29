@@ -1403,6 +1403,9 @@ impl ExtentNodeStore {
             Some(s) => s,
             None => return,
         };
+        if !stream.has_secondaries() {
+            return;
+        }
         let (checksum, committed_bytes, epoch) = match stream.with_extent(sealed_extent_id, |ext| {
             (
                 ext.finalized_crc32().unwrap_or(0),

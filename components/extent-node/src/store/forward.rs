@@ -14,72 +14,32 @@ use crate::extent::AppendResult;
 use crate::stream::Stream;
 
 impl ExtentNodeStore {
-    /// Check if a Forward or ForwardChecksum frame targets an extent that
-    /// needs ForwardInitExtent. Returns the init frame if so.
-    ///
-    /// Called on the leader side before pushing to the channel. FIFO channel
-    /// ordering guarantees ForwardInitExtent arrives before the Forward frame
-    /// on the wire. The atomic `take_init_forward()` ensures exactly-once
-    /// semantics — the init frame is built once and cloned to all secondaries.
-    ///
-    /// Accepts a `&Stream` reference to avoid re-acquiring the map pin
-    /// (the caller already holds a guard).
-    pub(crate) fn maybe_build_init_forward(&self, stream: &Stream, frame: &Frame) -> Option<Frame> {
-        let (stream_id, extent_id, epoch) = match &frame.variable_header {
+    /// Extract `(extent_id, optional_epoch)` from a replication frame that
+    /// may require a preceding one-shot `ForwardInitExtent`.
+    fn init_forward_target(frame: &Frame) -> Option<(ExtentId, Option<Epoch>)> {
+        match &frame.variable_header {
             VariableHeader::Forward {
-                stream_id,
-                extent_id,
-                epoch,
-                ..
+                extent_id, epoch, ..
             }
             | VariableHeader::ForwardBatch {
-                stream_id,
-                extent_id,
-                epoch,
-                ..
-            } => (*stream_id, *extent_id, Some(*epoch)),
-            VariableHeader::ForwardChecksum {
-                stream_id,
-                extent_id,
-                ..
-            } => (*stream_id, *extent_id, None),
-            _ => return None,
-        };
-
-        let (min_cap, max_cap, growth) = stream.capacity_bounds();
-        stream.with_extent(extent_id, |ext| {
-            if !ext.take_init_forward() {
-                return None;
-            }
-
-            let epoch = epoch.unwrap_or(ext.epoch);
-            Some(Frame::new(
-                VariableHeader::ForwardInitExtent {
-                    stream_id,
-                    extent_id,
-                    epoch,
-                    start_offset: ext.start_offset,
-                    extent_capacity: ext.capacity(),
-                    cache_extents: stream.max_extents() as u16,
-                    min_extent_capacity: min_cap,
-                    max_extent_capacity: max_cap,
-                    extent_growth_factor: growth,
-                    storage_class: stream.storage_class(),
-                },
-                None,
-            ))
-        })?
+                extent_id, epoch, ..
+            } => Some((*extent_id, Some(*epoch))),
+            VariableHeader::ForwardChecksum { extent_id, .. } => Some((*extent_id, None)),
+            _ => None,
+        }
     }
 
     /// Send the one-shot init before the first replication event for an extent.
-    /// Both frames use the same per-secondary FIFO channels. Delivery remains
-    /// best-effort; a lost frame fails closed because the Secondary withholds
-    /// its Watermark.
+    /// Both frames use the same per-secondary FIFO channels under a single
+    /// `stream.inner.read()` acquisition (no nested lock acquisitions, avoiding
+    /// writer-preference deadlocks against concurrent `stream.inner.write()`
+    /// callers such as standby pre-allocation or eviction).
     pub(crate) fn send_forward_with_init(&self, stream: &Stream, event: Frame) {
-        if let Some(init) = self.maybe_build_init_forward(stream, &event) {
-            stream.send_forward(init);
+        if let Some((extent_id, epoch)) = Self::init_forward_target(&event) {
+            stream.send_forward_with_init(extent_id, epoch, event);
+        } else {
+            stream.send_forward(event);
         }
-        stream.send_forward(event);
     }
 
     /// Handle ForwardInitExtent (0x0B, flag=0x01) — init-extent notification.
