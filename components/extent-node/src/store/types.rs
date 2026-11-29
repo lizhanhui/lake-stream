@@ -1,6 +1,5 @@
 use bytes::Bytes;
-use common::types::{Epoch, ExtentId, StreamId};
-use rpc::payload::ROLE_PRIMARY;
+use common::types::{Epoch, ExtentId, ROLE_PRIMARY, StreamId};
 use tokio::sync::mpsc::Sender;
 
 use rpc::frame::Frame;

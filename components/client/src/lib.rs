@@ -19,7 +19,6 @@ use log::warn;
 use parking_lot::Mutex as SyncMutex;
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{build_heartbeat_payload, build_string_payload, parse_extent_info_vec};
 use rpc::vectored::write_frames_vectored;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -410,7 +409,7 @@ impl StreamClient {
             return Ok(());
         }
 
-        let msg = String::from_utf8_lossy(resp.payload.as_deref().unwrap_or_default()).to_string();
+        let msg = resp.error_message().to_string();
         let error_code = ErrorCode::from_u16(resp.error_code());
         Err(match error_code {
             Some(ErrorCode::UnknownStream) => UnknownStreamSnafu {
@@ -748,12 +747,13 @@ impl StreamClient {
         node_id: &str,
         metrics: &NodeMetrics,
     ) -> Result<(), StorageError> {
-        Self::validate_u16_str("node_id", node_id)?;
         let req = Frame::new(
             VariableHeader::Heartbeat {
                 request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
+                metrics: *metrics,
             },
-            Some(build_heartbeat_payload(node_id, metrics)),
+            None,
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
@@ -768,12 +768,12 @@ impl StreamClient {
 
     /// Send Disconnect to StreamManager.
     pub async fn disconnect_extent_node(&self, node_id: &str) -> Result<(), StorageError> {
-        Self::validate_u16_str("node_id", node_id)?;
         let req = Frame::new(
             VariableHeader::Disconnect {
                 request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
             },
-            Some(build_string_payload(node_id)),
+            None,
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
@@ -867,22 +867,15 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if !matches!(
-            resp.variable_header,
-            VariableHeader::DescribeStreamResp { .. }
-        ) {
-            return Err(InvalidFrameSnafu {
-                message: format!("expected DescribeStreamResp, got {:?}", resp.opcode()),
-            }
-            .build());
-        }
-        let extents = parse_extent_info_vec(resp.payload.as_deref().unwrap_or_default())
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: "invalid DescribeStream response payload",
+        let extents = match resp.variable_header {
+            VariableHeader::DescribeStreamResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
                 }
-                .build()
-            })?;
+                .build());
+            }
+        };
         self.cache_primary_from_extents(stream_id, &extents).await;
         Ok(extents)
     }
@@ -903,22 +896,15 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if !matches!(
-            resp.variable_header,
-            VariableHeader::DescribeExtentResp { .. }
-        ) {
-            return Err(InvalidFrameSnafu {
-                message: format!("expected DescribeExtentResp, got {:?}", resp.opcode()),
-            }
-            .build());
-        }
-        let extents = parse_extent_info_vec(resp.payload.as_deref().unwrap_or_default())
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: "invalid DescribeExtent response payload",
+        let extents = match resp.variable_header {
+            VariableHeader::DescribeExtentResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeExtentResp, got {:?}", other.opcode()),
                 }
-                .build()
-            })?;
+                .build());
+            }
+        };
         extents.into_iter().next().ok_or_else(|| {
             InternalSnafu {
                 message: "DescribeExtent response returned empty result",
@@ -946,19 +932,15 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        if !matches!(resp.variable_header, VariableHeader::SeekResp { .. }) {
-            return Err(InvalidFrameSnafu {
-                message: format!("expected SeekResp, got {:?}", resp.opcode()),
-            }
-            .build());
-        }
-        let extents = parse_extent_info_vec(resp.payload.as_deref().unwrap_or_default())
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: "invalid Seek response payload",
+        let extents = match resp.variable_header {
+            VariableHeader::SeekResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected SeekResp, got {:?}", other.opcode()),
                 }
-                .build()
-            })?;
+                .build());
+            }
+        };
         extents.into_iter().next().ok_or_else(|| {
             InternalSnafu {
                 message: "Seek response returned empty result",
@@ -987,8 +969,10 @@ impl StreamClient {
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
-        let stream_id = match &resp.variable_header {
-            VariableHeader::DescribeStreamResp { stream_id, .. } => *stream_id,
+        let (stream_id, extents) = match resp.variable_header {
+            VariableHeader::DescribeStreamResp {
+                stream_id, extents, ..
+            } => (stream_id, extents),
             other => {
                 return Err(InvalidFrameSnafu {
                     message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
@@ -996,13 +980,6 @@ impl StreamClient {
                 .build());
             }
         };
-        let extents = parse_extent_info_vec(resp.payload.as_deref().unwrap_or_default())
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: "invalid DescribeStream response payload",
-                }
-                .build()
-            })?;
         self.cache_primary_from_extents(stream_id, &extents).await;
         Ok((stream_id, extents))
     }

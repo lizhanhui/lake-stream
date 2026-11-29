@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentSummary, NodeMetrics, Offset,
+    Opcode, StorageClass, StreamConfig, StreamId,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -114,6 +115,8 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
+        /// Autonomous predecessor extents (`extent_id_from .. extent_id`) for SM reconciliation.
+        predecessors: Vec<ExtentSummary>,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -188,6 +191,7 @@ pub enum VariableHeader {
     },
     Disconnect {
         request_id: u32,
+        node_id: String,
     },
     DisconnectAck {
         request_id: u32,
@@ -198,6 +202,8 @@ pub enum VariableHeader {
     },
     Heartbeat {
         request_id: u32,
+        node_id: String,
+        metrics: NodeMetrics,
     },
     HeartbeatAck {
         request_id: u32,
@@ -216,6 +222,8 @@ pub enum VariableHeader {
         start_offset: Offset,
         /// Stream identity, replication, epoch, durability, and sizing policy.
         config: StreamConfig,
+        /// Secondary replica addresses (non-empty for Primary when RF >= 2).
+        replica_addrs: Vec<String>,
     },
     RegisterExtentAck {
         request_id: u32,
@@ -267,6 +275,7 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         start_offset: Offset,
         end_offset: Offset,
+        s3_key: Option<String>,
     },
     /// SM queries an EN for all extents it holds for a stream at a given epoch (0x19).
     ReportExtents {
@@ -279,6 +288,7 @@ pub enum VariableHeader {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
+        extents: Vec<ExtentSummary>,
     },
     ReportExtentsRespError {
         request_id: u32,
@@ -379,6 +389,7 @@ pub enum VariableHeader {
     DescribeStreamResp {
         request_id: u32,
         stream_id: StreamId,
+        extents: Vec<ExtentInfo>,
     },
     DescribeStreamRespError {
         request_id: u32,
@@ -393,6 +404,7 @@ pub enum VariableHeader {
     DescribeExtentResp {
         request_id: u32,
         stream_id: StreamId,
+        extents: Vec<ExtentInfo>,
     },
     DescribeExtentRespError {
         request_id: u32,
@@ -409,6 +421,7 @@ pub enum VariableHeader {
         request_id: u32,
         stream_id: StreamId,
         offset: Offset,
+        extents: Vec<ExtentInfo>,
     },
     SeekRespError {
         request_id: u32,

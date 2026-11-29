@@ -3,8 +3,8 @@ use std::cell::RefCell;
 use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    ErrorCode, ExtentPolicy, FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, PROTOCOL_VERSION,
-    StorageClass,
+    ErrorCode, ExtentInfo, ExtentPolicy, ExtentState, ExtentSummary, FRAME_LENGTH_FIELD_LEN,
+    METADATA_LENGTH_FIELD_LEN, NodeMetrics, PROTOCOL_VERSION, StorageClass,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -24,6 +24,116 @@ fn to_fb_storage_class(sc: StorageClass) -> fb::StorageClass {
         StorageClass::S3 => fb::StorageClass::S3,
         StorageClass::Memory => fb::StorageClass::Memory,
     }
+}
+
+#[inline]
+fn to_fb_extent_state(state: ExtentState) -> fb::ExtentState {
+    match state {
+        ExtentState::Unspecified => fb::ExtentState::Unspecified,
+        ExtentState::Active => fb::ExtentState::Active,
+        ExtentState::Sealed => fb::ExtentState::Sealed,
+        ExtentState::Flushed => fb::ExtentState::Flushed,
+    }
+}
+
+fn build_fb_node_metrics<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    m: &NodeMetrics,
+) -> flatbuffers::WIPOffset<fb::NodeMetrics<'a>> {
+    fb::NodeMetrics::create(
+        fbb,
+        &fb::NodeMetricsArgs {
+            available_memory_bytes: m.available_memory_bytes,
+            total_memory_bytes: m.total_memory_bytes,
+            appends_per_sec: m.appends_per_sec,
+            active_extent_count: m.active_extent_count,
+            bytes_written_per_sec: m.bytes_written_per_sec,
+        },
+    )
+}
+
+fn build_fb_extent_summaries<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    summaries: &[ExtentSummary],
+) -> Option<
+    flatbuffers::WIPOffset<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::ExtentSummary<'a>>>,
+    >,
+> {
+    if summaries.is_empty() {
+        return None;
+    }
+    let items: Vec<_> = summaries
+        .iter()
+        .map(|s| {
+            fb::ExtentSummary::create(
+                fbb,
+                &fb::ExtentSummaryArgs {
+                    extent_id: s.extent_id.0,
+                    start_offset: s.start_offset,
+                    end_offset: s.end_offset,
+                    state: to_fb_extent_state(s.state),
+                },
+            )
+        })
+        .collect();
+    Some(fbb.create_vector(&items))
+}
+
+fn build_fb_extent_infos<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    extents: &[ExtentInfo],
+) -> Option<
+    flatbuffers::WIPOffset<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::ExtentInfo<'a>>>,
+    >,
+> {
+    if extents.is_empty() {
+        return None;
+    }
+    let items: Vec<_> = extents
+        .iter()
+        .map(|ext| {
+            let replicas = if ext.replicas.is_empty() {
+                None
+            } else {
+                let reps: Vec<_> = ext
+                    .replicas
+                    .iter()
+                    .map(|r| {
+                        let addr_off = fbb.create_string(&r.node_addr);
+                        fb::ReplicaDetail::create(
+                            fbb,
+                            &fb::ReplicaDetailArgs {
+                                node_addr: Some(addr_off),
+                                role: r.role,
+                                is_alive: r.is_alive,
+                            },
+                        )
+                    })
+                    .collect();
+                Some(fbb.create_vector(&reps))
+            };
+            let s3_key = ext
+                .s3_key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .map(|k| fbb.create_string(k));
+            fb::ExtentInfo::create(
+                fbb,
+                &fb::ExtentInfoArgs {
+                    extent_id: ext.extent_id,
+                    start_offset: ext.start_offset,
+                    end_offset: ext.end_offset,
+                    state: to_fb_extent_state(ext.state),
+                    epoch: ext.epoch.0,
+                    replicas,
+                    s3_key,
+                },
+            )
+        })
+        .collect();
+    Some(fbb.create_vector(&items))
 }
 
 #[inline]
@@ -72,6 +182,11 @@ impl Frame {
             fbb.reset();
 
             let (msg_type, msg_offset) = self.build_fb_message(&mut fbb)?;
+            let err_msg_off = self
+                .error_message
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| fbb.create_string(s));
             let meta = fb::FrameMetadata::create(
                 &mut fbb,
                 &fb::FrameMetadataArgs {
@@ -79,6 +194,7 @@ impl Frame {
                     flags,
                     message_type: msg_type,
                     message: Some(msg_offset),
+                    error_message: err_msg_off,
                 },
             );
             fb::finish_frame_metadata_buffer(&mut fbb, meta);
@@ -387,21 +503,26 @@ impl Frame {
                 extent_id,
                 start_offset,
                 end_offset,
-            } => (
-                fb::Message::SealExtentNodeResp,
-                fb::SealExtentNodeResp::create(
-                    fbb,
-                    &fb::SealExtentNodeRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                        epoch: epoch.0,
-                        extent_id: extent_id.0,
-                        start_offset: *start_offset,
-                        end_offset: *end_offset,
-                    },
+                predecessors,
+            } => {
+                let preds_off = build_fb_extent_summaries(fbb, predecessors);
+                (
+                    fb::Message::SealExtentNodeResp,
+                    fb::SealExtentNodeResp::create(
+                        fbb,
+                        &fb::SealExtentNodeRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            epoch: epoch.0,
+                            extent_id: extent_id.0,
+                            start_offset: *start_offset,
+                            end_offset: *end_offset,
+                            predecessors: preds_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::SealExtentNodeRespError {
                 request_id,
                 stream_id,
@@ -619,16 +740,23 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
-            VariableHeader::Disconnect { request_id } => (
-                fb::Message::Disconnect,
-                fb::Disconnect::create(
-                    fbb,
-                    &fb::DisconnectArgs {
-                        request_id: *request_id,
-                    },
+            VariableHeader::Disconnect {
+                request_id,
+                node_id,
+            } => {
+                let node_id_off = fbb.create_string(node_id);
+                (
+                    fb::Message::Disconnect,
+                    fb::Disconnect::create(
+                        fbb,
+                        &fb::DisconnectArgs {
+                            request_id: *request_id,
+                            node_id: Some(node_id_off),
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::DisconnectAck { request_id } => (
                 fb::Message::DisconnectAck,
                 fb::DisconnectAck::create(
@@ -653,16 +781,26 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
-            VariableHeader::Heartbeat { request_id } => (
-                fb::Message::Heartbeat,
-                fb::Heartbeat::create(
-                    fbb,
-                    &fb::HeartbeatArgs {
-                        request_id: *request_id,
-                    },
+            VariableHeader::Heartbeat {
+                request_id,
+                node_id,
+                metrics,
+            } => {
+                let node_id_off = fbb.create_string(node_id);
+                let metrics_off = build_fb_node_metrics(fbb, metrics);
+                (
+                    fb::Message::Heartbeat,
+                    fb::Heartbeat::create(
+                        fbb,
+                        &fb::HeartbeatArgs {
+                            request_id: *request_id,
+                            node_id: Some(node_id_off),
+                            metrics: Some(metrics_off),
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::HeartbeatAck { request_id } => (
                 fb::Message::HeartbeatAck,
                 fb::HeartbeatAck::create(
@@ -693,8 +831,15 @@ impl Frame {
                 role,
                 start_offset,
                 config,
+                replica_addrs,
             } => {
                 let fb_policy = to_fb_policy(config.policy);
+                let addrs_off = if replica_addrs.is_empty() {
+                    None
+                } else {
+                    let strs: Vec<_> = replica_addrs.iter().map(|s| fbb.create_string(s)).collect();
+                    Some(fbb.create_vector(&strs))
+                };
                 (
                     fb::Message::RegisterExtent,
                     fb::RegisterExtent::create(
@@ -709,6 +854,7 @@ impl Frame {
                             start_offset: start_offset.0,
                             storage_class: to_fb_storage_class(config.storage_class),
                             policy: Some(&fb_policy),
+                            replica_addrs: addrs_off,
                         },
                     )
                     .as_union_value(),
@@ -812,20 +958,28 @@ impl Frame {
                 extent_id,
                 start_offset,
                 end_offset,
-            } => (
-                fb::Message::UpdateExtentFlushed,
-                fb::UpdateExtentFlushed::create(
-                    fbb,
-                    &fb::UpdateExtentFlushedArgs {
-                        stream_id: stream_id.0,
-                        epoch: epoch.0,
-                        extent_id: extent_id.0,
-                        start_offset: start_offset.0,
-                        end_offset: end_offset.0,
-                    },
+                s3_key,
+            } => {
+                let s3_key_off = s3_key
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .map(|k| fbb.create_string(k));
+                (
+                    fb::Message::UpdateExtentFlushed,
+                    fb::UpdateExtentFlushed::create(
+                        fbb,
+                        &fb::UpdateExtentFlushedArgs {
+                            stream_id: stream_id.0,
+                            epoch: epoch.0,
+                            extent_id: extent_id.0,
+                            start_offset: start_offset.0,
+                            end_offset: end_offset.0,
+                            s3_key: s3_key_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::ReportExtents {
                 request_id,
                 stream_id,
@@ -846,18 +1000,23 @@ impl Frame {
                 request_id,
                 stream_id,
                 epoch,
-            } => (
-                fb::Message::ReportExtentsResp,
-                fb::ReportExtentsResp::create(
-                    fbb,
-                    &fb::ReportExtentsRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                        epoch: epoch.0,
-                    },
+                extents,
+            } => {
+                let extents_off = build_fb_extent_summaries(fbb, extents);
+                (
+                    fb::Message::ReportExtentsResp,
+                    fb::ReportExtentsResp::create(
+                        fbb,
+                        &fb::ReportExtentsRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            epoch: epoch.0,
+                            extents: extents_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::ReportExtentsRespError {
                 request_id,
                 stream_id,
@@ -1075,17 +1234,22 @@ impl Frame {
             VariableHeader::DescribeStreamResp {
                 request_id,
                 stream_id,
-            } => (
-                fb::Message::DescribeStreamResp,
-                fb::DescribeStreamResp::create(
-                    fbb,
-                    &fb::DescribeStreamRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                    },
+                extents,
+            } => {
+                let extents_off = build_fb_extent_infos(fbb, extents);
+                (
+                    fb::Message::DescribeStreamResp,
+                    fb::DescribeStreamResp::create(
+                        fbb,
+                        &fb::DescribeStreamRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            extents: extents_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::DescribeStreamRespError {
                 request_id,
                 stream_id,
@@ -1121,17 +1285,22 @@ impl Frame {
             VariableHeader::DescribeExtentResp {
                 request_id,
                 stream_id,
-            } => (
-                fb::Message::DescribeExtentResp,
-                fb::DescribeExtentResp::create(
-                    fbb,
-                    &fb::DescribeExtentRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                    },
+                extents,
+            } => {
+                let extents_off = build_fb_extent_infos(fbb, extents);
+                (
+                    fb::Message::DescribeExtentResp,
+                    fb::DescribeExtentResp::create(
+                        fbb,
+                        &fb::DescribeExtentRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            extents: extents_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::DescribeExtentRespError {
                 request_id,
                 stream_id,
@@ -1170,18 +1339,23 @@ impl Frame {
                 request_id,
                 stream_id,
                 offset,
-            } => (
-                fb::Message::SeekResp,
-                fb::SeekResp::create(
-                    fbb,
-                    &fb::SeekRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                        offset: offset.0,
-                    },
+                extents,
+            } => {
+                let extents_off = build_fb_extent_infos(fbb, extents);
+                (
+                    fb::Message::SeekResp,
+                    fb::SeekResp::create(
+                        fbb,
+                        &fb::SeekRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            offset: offset.0,
+                            extents: extents_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::SeekRespError {
                 request_id,
                 stream_id,

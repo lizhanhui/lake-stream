@@ -1,8 +1,9 @@
 use bytes::{Buf, Bytes, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentPolicy, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK,
-    FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, Offset, PROTOCOL_VERSION, StorageClass,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, ExtentSummary,
+    FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
+    METADATA_LENGTH_FIELD_LEN, NodeMetrics, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass,
     StreamConfig, StreamId,
 };
 
@@ -17,6 +18,76 @@ fn from_fb_storage_class(sc: fb::StorageClass) -> Result<StorageClass, StorageEr
         }
         .build()
     })
+}
+
+#[inline]
+fn from_fb_extent_state(state: fb::ExtentState) -> ExtentState {
+    ExtentState::from_u8(state.0).unwrap_or(ExtentState::Unspecified)
+}
+
+#[inline]
+fn from_fb_node_metrics(m: Option<fb::NodeMetrics<'_>>) -> NodeMetrics {
+    match m {
+        Some(m) => NodeMetrics {
+            available_memory_bytes: m.available_memory_bytes(),
+            total_memory_bytes: m.total_memory_bytes(),
+            appends_per_sec: m.appends_per_sec(),
+            active_extent_count: m.active_extent_count(),
+            bytes_written_per_sec: m.bytes_written_per_sec(),
+        },
+        None => NodeMetrics::default(),
+    }
+}
+
+fn from_fb_extent_summaries(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::ExtentSummary<'_>>>>,
+) -> Vec<ExtentSummary> {
+    match vec {
+        Some(v) => v
+            .iter()
+            .map(|s| ExtentSummary {
+                extent_id: ExtentId(s.extent_id()),
+                start_offset: s.start_offset(),
+                end_offset: s.end_offset(),
+                state: from_fb_extent_state(s.state()),
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn from_fb_extent_infos(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::ExtentInfo<'_>>>>,
+) -> Vec<ExtentInfo> {
+    match vec {
+        Some(v) => v
+            .iter()
+            .map(|ext| {
+                let replicas = match ext.replicas() {
+                    Some(reps) => reps
+                        .iter()
+                        .map(|r| ReplicaDetail {
+                            node_addr: r.node_addr().unwrap_or_default().to_string(),
+                            role: r.role(),
+                            is_alive: r.is_alive(),
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let s3_key = ext.s3_key().filter(|s| !s.is_empty()).map(str::to_string);
+                ExtentInfo {
+                    extent_id: ext.extent_id(),
+                    start_offset: ext.start_offset(),
+                    end_offset: ext.end_offset(),
+                    state: from_fb_extent_state(ext.state()),
+                    epoch: Epoch(ext.epoch()),
+                    replicas,
+                    s3_key,
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 #[inline]
@@ -101,7 +172,7 @@ impl Frame {
         let meta_end = meta_start + metadata_len;
         let bulk_len = total_len - meta_end;
 
-        let (variable_header, opcode, flags) = {
+        let (variable_header, opcode, flags, error_message) = {
             let metadata_slice = &src[meta_start..meta_end];
             if !fb::frame_metadata_buffer_has_identifier(metadata_slice) {
                 src.advance(total_len);
@@ -140,7 +211,11 @@ impl Frame {
                 VariableHeader::Append { .. } => raw_flags & FLAG_SYSTEM_TICK,
                 _ => 0,
             };
-            (variable_header, opcode, flags)
+            let error_message = meta
+                .error_message()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (variable_header, opcode, flags, error_message)
         };
 
         // Advance past frame header + FlatBuffers metadata; only split_to if bulk bytes exist.
@@ -160,6 +235,7 @@ impl Frame {
             },
             variable_header,
             payload,
+            error_message,
         };
         // Populate canonical computed flags on FixedHeader for consistency.
         frame.header.flags = frame.flags();
@@ -311,6 +387,7 @@ impl Frame {
                     extent_id: ExtentId(m.extent_id()),
                     start_offset: m.start_offset(),
                     end_offset: m.end_offset(),
+                    predecessors: from_fb_extent_summaries(m.predecessors()),
                 }
             }
             fb::Message::SealExtentNodeRespError => {
@@ -432,6 +509,7 @@ impl Frame {
                 let m = meta.message_as_disconnect().ok_or_else(missing)?;
                 VariableHeader::Disconnect {
                     request_id: m.request_id(),
+                    node_id: m.node_id().unwrap_or_default().to_string(),
                 }
             }
             fb::Message::DisconnectAck => {
@@ -451,6 +529,8 @@ impl Frame {
                 let m = meta.message_as_heartbeat().ok_or_else(missing)?;
                 VariableHeader::Heartbeat {
                     request_id: m.request_id(),
+                    node_id: m.node_id().unwrap_or_default().to_string(),
+                    metrics: from_fb_node_metrics(m.metrics()),
                 }
             }
             fb::Message::HeartbeatAck => {
@@ -468,6 +548,10 @@ impl Frame {
             }
             fb::Message::RegisterExtent => {
                 let m = meta.message_as_register_extent().ok_or_else(missing)?;
+                let replica_addrs = match m.replica_addrs() {
+                    Some(v) => v.iter().map(str::to_string).collect(),
+                    None => Vec::new(),
+                };
                 VariableHeader::RegisterExtent {
                     request_id: m.request_id(),
                     extent_id: ExtentId(m.extent_id()),
@@ -480,6 +564,7 @@ impl Frame {
                         storage_class: from_fb_storage_class(m.storage_class())?,
                         policy: from_fb_policy(m.policy()),
                     },
+                    replica_addrs,
                 }
             }
             fb::Message::RegisterExtentAck => {
@@ -542,6 +627,7 @@ impl Frame {
                     extent_id: ExtentId(m.extent_id()),
                     start_offset: Offset(m.start_offset()),
                     end_offset: Offset(m.end_offset()),
+                    s3_key: m.s3_key().filter(|s| !s.is_empty()).map(str::to_string),
                 }
             }
             fb::Message::ReportExtents => {
@@ -558,6 +644,7 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
+                    extents: from_fb_extent_summaries(m.extents()),
                 }
             }
             fb::Message::ReportExtentsRespError => {
@@ -677,6 +764,7 @@ impl Frame {
                 VariableHeader::DescribeStreamResp {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
+                    extents: from_fb_extent_infos(m.extents()),
                 }
             }
             fb::Message::DescribeStreamRespError => {
@@ -702,6 +790,7 @@ impl Frame {
                 VariableHeader::DescribeExtentResp {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
+                    extents: from_fb_extent_infos(m.extents()),
                 }
             }
             fb::Message::DescribeExtentRespError => {
@@ -729,6 +818,7 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     offset: Offset(m.offset()),
+                    extents: from_fb_extent_infos(m.extents()),
                 }
             }
             fb::Message::SeekRespError => {

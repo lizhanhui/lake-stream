@@ -3,10 +3,9 @@ use std::sync::Arc;
 use common::config::{
     DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY,
 };
-use common::types::{ErrorCode, ExtentId, ExtentPolicy};
+use common::types::{ErrorCode, ExtentId, ExtentPolicy, ROLE_PRIMARY};
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use rpc::payload::{ROLE_PRIMARY, parse_register_extent_payload};
 
 use super::{ExtentNodeStore, ReplicaInfo};
 
@@ -15,14 +14,21 @@ impl ExtentNodeStore {
     ///
     /// Creates the stream locally (with the StreamManager-assigned stream_id) and stores replica info.
     pub(crate) fn handle_register_extent(&self, frame: Frame) -> Frame {
-        let (extent_id, role, start_offset, config) = match &frame.variable_header {
+        let (extent_id, role, start_offset, config, replica_addrs) = match &frame.variable_header {
             VariableHeader::RegisterExtent {
                 extent_id,
                 role,
                 start_offset,
                 config,
+                replica_addrs,
                 ..
-            } => (*extent_id, *role, *start_offset, *config),
+            } => (
+                *extent_id,
+                *role,
+                *start_offset,
+                *config,
+                replica_addrs.clone(),
+            ),
             _ => {
                 return Frame::error_from_request(
                     &frame,
@@ -69,20 +75,6 @@ impl ExtentNodeStore {
             max_capacity,
             scale_factor,
         };
-
-        // Parse replica addresses from the payload.
-        let replica_addrs =
-            match parse_register_extent_payload(frame.payload.as_deref().unwrap_or_default()) {
-                Some(addrs) => addrs,
-                None => {
-                    return Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        "invalid RegisterExtent payload",
-                        ExtentId(0),
-                    );
-                }
-            };
 
         // Serialize role transitions with ForwardInitExtent. This is a cold path
         // and must atomically publish the role/epoch together with extent state.

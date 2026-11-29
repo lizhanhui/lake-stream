@@ -39,7 +39,11 @@ pub const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
 pub struct Frame {
     pub header: FixedHeader,
     pub variable_header: VariableHeader,
+    /// Raw zero-copy user message data (`Append`, `AppendBatch`, `Forward`, `ForwardBatch`, `ReadResp`).
+    /// Always `None` for control-plane frames.
     pub payload: Option<Bytes>,
+    /// Human-readable error detail carried in `FrameMetadata.error_message` on `*Error` responses.
+    pub error_message: Option<String>,
 }
 
 impl Default for Frame {
@@ -52,12 +56,13 @@ impl Default for Frame {
             },
             variable_header: VariableHeader::ConnectAck { request_id: 0 },
             payload: None,
+            error_message: None,
         }
     }
 }
 
 impl Frame {
-    /// Create a new frame from a variable header and optional payload.
+    /// Create a new frame from a variable header and optional user-data bulk payload.
     pub fn new(variable_header: VariableHeader, payload: Option<Bytes>) -> Self {
         let opcode = variable_header.opcode();
         Frame {
@@ -68,7 +73,29 @@ impl Frame {
             },
             variable_header,
             payload,
+            error_message: None,
         }
+    }
+
+    /// Create an error response frame carrying `message` in FlatBuffers `FrameMetadata.error_message`.
+    pub fn with_error_message(variable_header: VariableHeader, message: &str) -> Self {
+        let opcode = variable_header.opcode();
+        Frame {
+            header: FixedHeader {
+                opcode,
+                version: PROTOCOL_VERSION,
+                flags: 0, // computed on encode
+            },
+            variable_header,
+            payload: None,
+            error_message: (!message.is_empty()).then(|| message.to_string()),
+        }
+    }
+
+    /// Return the error message carried in FlatBuffers metadata (empty string if none).
+    #[inline]
+    pub fn error_message(&self) -> &str {
+        self.error_message.as_deref().unwrap_or("")
     }
 
     /// Create a system tick frame for idle-shrink capacity scaling.
@@ -89,6 +116,7 @@ impl Frame {
                 epoch,
             },
             payload: None,
+            error_message: None,
         }
     }
 
@@ -123,10 +151,10 @@ impl Frame {
             | VariableHeader::Connect { request_id, .. }
             | VariableHeader::ConnectAck { request_id }
             | VariableHeader::ConnectAckError { request_id, .. }
-            | VariableHeader::Disconnect { request_id }
+            | VariableHeader::Disconnect { request_id, .. }
             | VariableHeader::DisconnectAck { request_id }
             | VariableHeader::DisconnectAckError { request_id, .. }
-            | VariableHeader::Heartbeat { request_id }
+            | VariableHeader::Heartbeat { request_id, .. }
             | VariableHeader::HeartbeatAck { request_id }
             | VariableHeader::HeartbeatError { request_id, .. }
             | VariableHeader::RegisterExtent { request_id, .. }
