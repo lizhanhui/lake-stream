@@ -110,23 +110,24 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 | Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
 |---------|------------------|--------------------|--------------------|
-| 64 B | **1.54 µs** | ~648k ops/s | 39.6 MiB/s |
-| 256 B | **1.72 µs** | ~583k ops/s | 142.3 MiB/s |
-| 1 KiB | **2.34 µs** | ~427k ops/s | 417.0 MiB/s |
-| 4 KiB | **4.50 µs** | ~222k ops/s | 867.5 MiB/s |
+| 64 B | **1.54 µs** | ~650k ops/s | 39.7 MiB/s |
+| 256 B | **1.56 µs** | ~643k ops/s | 156.9 MiB/s |
+| 1 KiB | **1.63 µs** | ~613k ops/s | 599.0 MiB/s |
+| 4 KiB | **3.08 µs** | ~325k ops/s | **1.24 GiB/s** |
 
 Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec single-threaded (~10ns/append) and ~950M compressed `AtomicU32` index lookups/sec.
 
-### End-to-end Loopback (`pipeline_append`, RF=2 broadcast replication)
+### End-to-end Loopback (`pipeline_append` & `concurrent_multi_stream`, RF=2 broadcast replication)
 
 `RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs: 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
-| Payload | Run | Active Avg Throughput | Peak 5s Interval | Avg Latency | p99 | p99.9 | Steady Max |
-|---------|-----|-----------------------|------------------|-------------|-----|-------|------------|
-| **1 KiB** | 120s | **292,362 ops/s (285.51 MB/s)** (`36.55M` appends) | **319,368 ops/s (311.88 MB/s)** | **196 µs** | **295 µs** | **335 µs** | **9.0 ms** (120s max) |
-| **4 KiB** | 30s | **171,948 ops/s (671.67 MB/s)** (`5.16M` appends, `19.7 GiB`) | **182,627 ops/s (713.39 MB/s)** | **338 µs** | **466 µs** | **515 µs** | **593 µs – 1.3 ms** |
+| Benchmark | Payload | Run | Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
+|-----------|---------|-----|-----------------------|---------------|-------------|-----|-------|------------|
+| `pipeline_append` (4×16) | **1 KiB** | 20s | **343,375 ops/s (335.33 MB/s)** (`6.87M` appends) | **371,026 ops/s (362.33 MB/s)** | **172 µs** (`158 µs` steady) | **246–255 µs** | **283–291 µs** | **456–760 µs** |
+| `pipeline_append` (4×16) | **4 KiB** | 30s | **171,948 ops/s (671.67 MB/s)** (`5.16M` appends, `19.7 GiB`) | **182,627 ops/s (713.39 MB/s)** | **338 µs** | **466 µs** | **515 µs** | **593 µs – 1.3 ms** |
+| `concurrent_multi_stream` (8×2, pipe=2) | **1 KiB** | 15s | **153,931 ops/s (150.32 MB/s)** (`2.31M` appends) | **157,052 ops/s (153.37 MB/s)** | **205 µs** | **325 µs** | **610 µs** | **451 µs – 2.3 ms** |
 
-End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, and zero-split FlatBuffers metadata decoding — lifted 1 KiB loopback throughput from `130.3k` to **`292.4k ops/s`** (**+124.4% / 2.24×**) while cutting avg latency from `453 µs` to **`196 µs`** (**-56.7%**) and p99.9 latency from `1.2 ms` to **`335 µs`** (**-72.1%**).
+End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, unified FlatBuffers control-plane metadata (`bulk_payload` exclusively for zero-copy user data), `mmap`-backed `ExtentIndex`, and pool recycling — lifted 1 KiB loopback throughput from `130.3k` to **`343.4k ops/s`** (**+163.5% / 2.64×**, peaking at **`371.0k ops/s`**) while cutting avg latency from `453 µs` to **`158–172 µs`** (**-62%**) and p99.9 latency from `1.2 ms` to **`283–291 µs`** (**-76%**).
 
 ### Multi-Node Cross-Machine S3 Cluster (`pipeline_append_cluster` & `concurrent_multi_stream_cluster`)
 

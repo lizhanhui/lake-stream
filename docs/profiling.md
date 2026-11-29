@@ -151,8 +151,9 @@ All runs: `4 senders × 16 in-flight` (64 total in-flight), RF=2 (`StorageClass:
 | Pre-optimization baseline (`tracing`) | 1 KiB | 120s | `130,300` | `127.2 MB/s` | — | `453 µs` | — | `1.2 ms` | — |
 | `fastrace` + `logforth` migration (`8c7811a`) | 1 KiB | 120s | `133,700` | `130.6 MB/s` | — | `440 µs` | — | — | — |
 | Tier 1+2 hot-path batching & lock reduction (`511678b`) | 1 KiB | 120s | `230,800` | `225.4 MB/s` | — | `250 µs` | — | — | — |
-| Write-protocol batching (`AppendBatch`/`ForwardBatch`) + `writev` (`ae48240`) | **1 KiB** | 120s | **`292,362`** | **`285.51 MB/s`** | **`319,368` (`311.88 MB/s`)** | **`196 µs`** | **`295 µs`** | **`335 µs`** | `9.0 ms` (120s max) |
-| Same stack at **4 KiB** (`3a187dc`) | **4 KiB** | 30s | **`171,948`** | **`671.67 MB/s`** | **`182,627` (`713.39 MB/s`)** | **`338 µs`** | **`466 µs`** | **`515 µs`** | **`593 µs – 1.3 ms`** |
+| Write-protocol batching (`AppendBatch`/`ForwardBatch`) + `writev` (`ae48240`) | 1 KiB | 120s | `292,362` | `285.51 MB/s` | `319,368` (`311.88 MB/s`) | `196 µs` | `295 µs` | `335 µs` | `9.0 ms` (120s max) |
+| + `mmap` `ExtentIndex`, pool recycling, replication hardening & FlatBuffers control-plane (`fb5e355`) | **1 KiB** | 20s | **`343,375`** | **`335.33 MB/s`** | **`371,026` (`362.33 MB/s`)** | **`158–172 µs`** | **`246–255 µs`** | **`283–291 µs`** | **`456–760 µs`** |
+| Same stack at **4 KiB** (`3a187dc` / `fb5e355`) | **4 KiB** | 30s | **`171,948`** | **`671.67 MB/s`** | **`182,627` (`713.39 MB/s`)** | **`338 µs`** | **`466 µs`** | **`515 µs`** | **`593 µs – 1.3 ms`** |
 
 4 KiB loopback per-interval output (`BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=30`, `5,158,445` appends = `~19.68 GiB`, ~78 × 256 MiB extent rollovers):
 
@@ -256,3 +257,22 @@ Co-located clients on all 3 hosts (`BENCH_PRIMARY_FILTER` per host, `2 writers/s
    - Pre-kill throughput: `216,829 ops/s` (`211.75 MB/s`, `0` errors); post-kill sustained throughput on 2 surviving nodes: **`165–184k ops/s` (`162–180 MB/s`)**, returning to `0` errors (`4,538,675` total appends).
    - Unaffected streams (`3, 4, 6, 9`) stayed on **`epoch = 0` with zero interruption** on their surviving RF=3 write quorum; `en-tx2`-primary streams (`2, 5, 8`) failed over to `en-tx3` (`epoch = 1`); streams `1, 7` (seal race before 6s heartbeat expiry) were automatically recovered by `heartbeat_checker` to `epoch = 2` on `en-tx1`.
    - **Result:** **0 offset gaps** across all 160 extents of all 9 streams; all sealed extents flushed cleanly to shared Silo.
+
+---
+
+## Post-Migration Regression Verification (`feat/az`, `fb5e355`)
+
+After adding AZ + placement-group topology registration & hierarchical replica spreading (`e83e36d`) and migrating all remaining control-plane payloads + error messages into FlatBuffers metadata (`fb5e355`, deleting `components/rpc/src/payload.rs`):
+
+- **Tests:** `207/207` workspace unit tests + `19/19` integration tests across all 7 suites (`226/226` total) pass with 0 clippy warnings.
+- **Micro-benchmarks (`store_append_single` & `hasher`):**
+  - `64 B`: `1.54 µs` (`39.7 MiB/s`); `256 B`: `1.56 µs` (`156.9 MiB/s`, `-5.9%`); `1 KiB`: **`1.63 µs`** (`599.0 MiB/s`, `+43%`); `4 KiB`: **`3.08 µs`** (**`1.24 GiB/s`**, `+80%`).
+  - `hasher_lookup`: `12.8–12.9 ns` (identity) vs `23.2–23.5 ns` (SipHash).
+- **Loopback end-to-end (`RF=2`):**
+  - `pipeline_append` 1 KiB (20s): **`343,375 ops/s`** active avg, **`371,026 ops/s` (`362.33 MB/s`)** peak, `avg 158–172 µs`, `p99 246–255 µs`, **`max 456–760 µs`**, `0` errors.
+  - `pipeline_append` 4 KiB (20s): **`181,901 ops/s` (`710.55 MB/s`)** steady, `avg 337–342 µs`, `p99 461–476 µs`, `max 911–967 µs` steady, `0` errors.
+  - `concurrent_multi_stream` (8 streams × 2 writers, `pipeline=2`, 1 KiB, 15s): **`153,931 ops/s` (`150.32 MB/s`)** active avg, **`157,052 ops/s`** peak, `avg 205 µs`, `p99 325 µs`, `max 2.3 ms`, `0` errors.
+- **3-Node cross-machine with live `az-1` / `az-2` / `az-3` (`pg-1`) topology (20s runs):**
+  - Single-stream RF=3 @ 1 KiB: **`140.0k`** active avg / **`148.3k` (`144.9 MB/s`)** peak, `avg 442 µs`, `p99 724 µs`, `max 1.4–2.5 ms` steady, `0` errors.
+  - 9-stream (`3 + 3 + 3`) RF=2 @ 1 KiB: **`388,836 ops/s` (`379.72 MB/s`)**, `avg 565–905 µs`, `0` errors, `0` reconnects (`-0.04%` vs pre-migration `388,990 ops/s`).
+  - 9-stream (`3 + 3 + 3`) RF=3 @ 4 KiB (32 MiB extents): **`96.7k ops/s` (`377.9 MB/s` logical / `1.13 GB/s` replicated)**, `avg 2.7–3.0 ms`.
