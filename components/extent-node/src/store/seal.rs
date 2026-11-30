@@ -159,6 +159,13 @@ impl ExtentNodeStore {
                 let (extent_id, start_offset, end_offset) = if let Some(sealed) =
                     stream.last_sealed_extent_at_epoch(epoch)
                 {
+                    if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                        stream.with_extent(sealed.0, |ext| {
+                            if !ext.is_flushed() {
+                                ext.mark_seal_flush_pending();
+                            }
+                        });
+                    }
                     sealed
                 } else if let Some(evicted) = stream.evicted_extent_meta(extent_id_from) {
                     (evicted.extent_id, evicted.start_offset, evicted.end_offset)
@@ -231,7 +238,15 @@ impl ExtentNodeStore {
                 )
             }
             None => {
-                // Already sealed — return the sealed extent's end_offset idempotently.
+                // Already sealed — ensure Phase 2 Commit still remembers Primary
+                // flush ownership even if `RegisterExtent(epoch + 1)` arrives first.
+                if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                    stream.with_extent(active_id, |ext| {
+                        if !ext.is_flushed() {
+                            ext.mark_seal_flush_pending();
+                        }
+                    });
+                }
                 let end_offset = stream.sealed_end_offset(active_id);
                 let start_offset = stream
                     .with_extent(active_id, |e| e.start_offset.0)

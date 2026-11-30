@@ -1449,9 +1449,9 @@ impl StreamManagerStore {
         };
 
         let alive_addrs: Vec<String> = replicas
-            .into_iter()
+            .iter()
             .filter(|r| r.is_alive)
-            .map(|r| r.node_addr)
+            .map(|r| r.node_addr.clone())
             .collect();
 
         if alive_addrs.is_empty() {
@@ -1517,6 +1517,60 @@ impl StreamManagerStore {
             .into_iter()
             .filter_map(|(addr, ok)| (!ok).then_some(addr))
             .collect();
+
+        // If the old Primary (at its original incarnation) did NOT confirm
+        // Phase 2 Commit — either because it is already Dead/restarted (`!is_alive`)
+        // or because all 3 Commit attempts failed — immediately trigger DR
+        // `FlushExtent` on surviving replicas so sealed extents from `epoch`
+        // flush right away instead of pinning S3 backpressure on the new Primary
+        // for `flush_staleness_threshold_ms` (300s).
+        let primary_commit_succeeded = replicas.iter().any(|r| {
+            r.role == common::types::ROLE_PRIMARY
+                && r.is_alive
+                && !failed_addrs.contains(&r.node_addr)
+        });
+        if !primary_commit_succeeded
+            && let Ok(Some(stream_row)) = store.get_stream(stream_id).await
+            && stream_row.storage_class == StorageClass::S3
+        {
+            let extents_to_flush: Vec<(ExtentId, u64, u64)> =
+                match store.get_sealed_extents_for_epoch(stream_id, epoch).await {
+                    Ok(rows) if !rows.is_empty() => rows
+                        .into_iter()
+                        .map(|r| (r.extent_id, r.start_offset, r.end_offset))
+                        .collect(),
+                    _ => vec![(extent_id, start_offset, end_offset)],
+                };
+            for (eid, so, eo) in extents_to_flush {
+                if eo > so {
+                    for replica in &replicas {
+                        if !replica.is_alive || failed_addrs.contains(&replica.node_addr) {
+                            continue;
+                        }
+                        let pool = pool.clone();
+                        let addr = replica.node_addr.clone();
+                        tokio::spawn(async move {
+                            let frame = rpc::frame::Frame::new(
+                                rpc::frame::VariableHeader::FlushExtent {
+                                    request_id: pool.alloc_request_id(),
+                                    stream_id,
+                                    extent_id: eid,
+                                    epoch,
+                                    start_offset: so,
+                                    end_offset: eo,
+                                },
+                                None,
+                            );
+                            if let Err(e) = pool.send_request(&addr, frame).await {
+                                log::warn!(
+                                    "phase2_commit_fallback_dr: FlushExtent to {addr} failed: {e}"
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
 
         if !failed_addrs.is_empty() {
             // Re-check liveness: if every failed replica is now Dead/restarted,
@@ -1769,10 +1823,103 @@ impl StreamManagerStore {
                         "repair_unready_extents: stream {} epoch {} extent {} still not ready: {e}",
                         ext.stream_id, ext.epoch, ext.extent_id
                     );
+                    // If any replica of this never-activated (`primary_ready = 0`) epoch
+                    // is Dead, reallocate onto surviving alive nodes instead of retrying
+                    // RegisterExtent against a dead node indefinitely.
+                    if let Ok(replicas) = self
+                        .store
+                        .get_replicas_with_liveness(ext.stream_id, ext.epoch)
+                        .await
+                        && replicas.iter().any(|r| !r.is_alive)
+                        && self
+                            .reallocate_unready_epoch(
+                                ext.stream_id,
+                                ext.epoch,
+                                ext.extent_id,
+                                ext.start_offset,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        repaired += 1;
+                    }
                 }
             }
         }
         repaired
+    }
+
+    /// Replace an unready (`primary_ready = 0`) epoch that contains a dead replica
+    /// by advancing to a fresh epoch on surviving alive nodes. Safe because no
+    /// client has ever discovered or written to an unready extent.
+    async fn reallocate_unready_epoch(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+    ) -> Result<(), StorageError> {
+        let Some(stream_row) = self.store.get_stream(stream_id).await? else {
+            return Ok(());
+        };
+        let rf = stream_row.replication_factor as usize;
+        let quorum = rf / 2 + 1;
+        let nodes = self.allocator.pick_nodes(rf, quorum).await?;
+        let new_replicas: Vec<(String, u8)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.addr.clone(), i as u8))
+            .collect();
+
+        match self
+            .store
+            .bump_epoch_and_seal_allocate(
+                stream_id,
+                expected_epoch,
+                extent_id,
+                start_offset,
+                &new_replicas,
+                &[],
+            )
+            .await?
+        {
+            EpochSealResult::Sealed {
+                new_epoch,
+                new_extent_id,
+                effective_end_offset,
+                ..
+            } => {
+                let config = StreamConfig {
+                    stream_id,
+                    replication_factor: new_replicas.len() as u8,
+                    epoch: new_epoch,
+                    storage_class: stream_row.storage_class,
+                    policy: ExtentPolicy {
+                        cache: stream_row.cache_extents,
+                        min_capacity: stream_row.min_extent_capacity,
+                        max_capacity: stream_row.max_extent_capacity,
+                        scale_factor: stream_row.extent_growth_factor,
+                        enable_extent_pool: stream_row.enable_extent_pool,
+                    },
+                };
+                self.register_epoch_replicas(
+                    config,
+                    new_extent_id,
+                    effective_end_offset,
+                    &new_replicas,
+                )
+                .await?;
+                self.store
+                    .mark_extent_primary_ready(stream_id, new_extent_id)
+                    .await?;
+                info!(
+                    "reallocate_unready_epoch: replaced unready stream {} epoch {} with epoch {} extent {}",
+                    stream_id, expected_epoch, new_epoch, new_extent_id
+                );
+                Ok(())
+            }
+            EpochSealResult::EpochAlreadyAdvanced { .. } => Ok(()),
+        }
     }
 
     /// Atomically seal a stream at `expected_epoch`, bump the epoch, allocate a
