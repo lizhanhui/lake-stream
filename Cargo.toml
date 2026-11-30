@@ -43,7 +43,7 @@ lru = "0.18"
 aws-config = { version = "1.1.7", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.131.0" }
 env_logger = { version = "0.11" }
-zstd = { version = "0.13" }
+zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
 flatbuffers = "25.2.10"
 
