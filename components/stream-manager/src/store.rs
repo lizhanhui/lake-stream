@@ -2290,7 +2290,12 @@ impl StreamManagerStore {
                     {
                         let (confirmed_epoch, primary_addr) =
                             self.ensure_epoch_primary_ready(stream_id, latest).await?;
-                        return Ok((confirmed_epoch, Offset(0), primary_addr));
+                        let offset = if confirmed_epoch == new_epoch {
+                            Offset(effective_end_offset)
+                        } else {
+                            Offset(0)
+                        };
+                        return Ok((confirmed_epoch, offset, primary_addr));
                     }
                     return Err(e);
                 }
