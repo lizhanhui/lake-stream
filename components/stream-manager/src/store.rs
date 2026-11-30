@@ -1535,11 +1535,11 @@ impl StreamManagerStore {
         {
             let extents_to_flush: Vec<(ExtentId, u64, u64)> =
                 match store.get_sealed_extents_for_epoch(stream_id, epoch).await {
-                    Ok(rows) if !rows.is_empty() => rows
+                    Ok(rows) => rows
                         .into_iter()
                         .map(|r| (r.extent_id, r.start_offset, r.end_offset))
                         .collect(),
-                    _ => vec![(extent_id, start_offset, end_offset)],
+                    Err(_) => vec![(extent_id, start_offset, end_offset)],
                 };
             for (eid, so, eo) in extents_to_flush {
                 if eo > so {
@@ -2121,11 +2121,11 @@ impl StreamManagerStore {
                         .get_sealed_extents_for_epoch(stream_id, expected_epoch)
                         .await
                     {
-                        Ok(rows) if !rows.is_empty() => rows
+                        Ok(rows) => rows
                             .into_iter()
                             .map(|r| (r.extent_id, r.start_offset, r.end_offset))
                             .collect(),
-                        _ => vec![(
+                        Err(_) => vec![(
                             effective_sealed_extent_id,
                             sealed_start_offset,
                             effective_end_offset,

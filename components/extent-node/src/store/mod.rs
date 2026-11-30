@@ -462,20 +462,24 @@ impl ExtentNodeStore {
         snap
     }
 
-    /// Snapshot active extent info for progress reporting to SM.
-    /// Returns (stream_id, extent_id, current_offset, epoch) for each active extent.
+    /// Snapshot active Primary extent info for progress reporting to SM.
+    ///
+    /// Reports only Primary streams at their active unfenced epoch, bounded by
+    /// the write-quorum committed offset so unacknowledged local appends never
+    /// advance `extent.end_offset` in MySQL (`CARBON-001`).
     pub fn snapshot_active_extents(&self) -> Vec<(StreamId, ExtentId, u64, Epoch)> {
         let guard = self.streams.pin();
         guard
             .iter()
             .filter_map(|(k, stream)| {
-                if stream.is_mutable() {
-                    let extent_id = stream.active_extent_id()?;
-                    let offset = stream.max_offset().0;
-                    Some((*k, extent_id, offset, stream.epoch()))
-                } else {
-                    None
+                let epoch = stream.epoch();
+                if self.is_epoch_sealed(*k, epoch) {
+                    return None;
                 }
+                let replica = self.primary_replica_at(*k, epoch)?;
+                let (extent_id, committed_offset) =
+                    stream.active_extent_quorum_progress(epoch, replica.is_standalone())?;
+                Some((*k, extent_id, committed_offset, epoch))
             })
             .collect()
     }

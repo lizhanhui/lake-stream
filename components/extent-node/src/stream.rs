@@ -1051,8 +1051,10 @@ impl Stream {
     ///
     /// During recovery, SM only cares about extents created in the specified epoch
     /// (extents from prior epochs are already reconciled in MySQL metadata).
-    /// Filters by per-extent epoch, so only extents actually created under the
-    /// requested epoch are returned.
+    /// Only extents that have passed the write-quorum gate (`is_quorum_sealed()`)
+    /// are reported as `Sealed`; unsealed or unquorumed extents are reported as
+    /// `Active` with `end_offset = start_offset` so non-quorum offsets never
+    /// leak into MySQL metadata (`CARBON-001`).
     pub fn report_extents(&self, epoch: Epoch) -> Vec<(ExtentId, Offset, u64, ExtentState)> {
         let inner = self.inner.read();
         inner
@@ -1060,14 +1062,70 @@ impl Stream {
             .iter()
             .filter(|e| e.epoch == epoch)
             .map(|e| {
-                let end_offset = if e.is_sealed() {
-                    e.start_offset.0 + e.message_count()
+                if e.is_sealed() && e.is_quorum_sealed() {
+                    let end_offset = e.start_offset.0 + e.readable_count();
+                    (e.id, e.start_offset, end_offset, ExtentState::Sealed)
                 } else {
-                    0 // active extent, end_offset not yet determined
-                };
-                (e.id, e.start_offset, end_offset, e.state())
+                    (e.id, e.start_offset, e.start_offset.0, ExtentState::Active)
+                }
             })
             .collect()
+    }
+
+    /// Return `(extent_id, quorum_committed_end_offset)` for this stream's
+    /// active extent at `epoch` when at least one quorum-committed record exists
+    /// beyond `start_offset`.
+    ///
+    /// For `RF >= 2` (`!standalone`), bounds the reported progress by `AckQueue`'s
+    /// write-quorum frontier so unacknowledged local appends never advance
+    /// `extent.end_offset` in MySQL (`CARBON-001`).
+    pub fn active_extent_quorum_progress(
+        &self,
+        epoch: Epoch,
+        standalone: bool,
+    ) -> Option<(ExtentId, u64)> {
+        let (extent_id, start_offset, local_end) = {
+            let inner = self.inner.read();
+            let ext = inner.extents.last()?;
+            if ext.epoch != epoch || ext.state() != ExtentState::Active {
+                return None;
+            }
+            (ext.id, ext.start_offset.0, ext.next_offset().0)
+        };
+        let committed_end = if standalone {
+            local_end
+        } else {
+            self.ack_queue
+                .get()?
+                .committed_end_offset(epoch)?
+                .min(local_end)
+        };
+        (committed_end > start_offset).then_some((extent_id, committed_end))
+    }
+
+    /// Remove and drop off-lock any non-flushed extents belonging to `epoch`
+    /// with `id > max_sealed_extent_id` after SM's Phase 2 `SealExtentNodeCommit`
+    /// finalizes `epoch` at `max_sealed_extent_id` (`CARBON-001`).
+    pub fn prune_superseded_extents_in_epoch(&self, epoch: Epoch, max_sealed_extent_id: ExtentId) {
+        let removed: Vec<Extent> = {
+            let mut inner = self.inner.write();
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < inner.extents.len() {
+                if inner.extents[i].epoch == epoch
+                    && inner.extents[i].id.0 > max_sealed_extent_id.0
+                    && !inner.extents[i].is_flushed()
+                {
+                    let ext = inner.extents.remove(i);
+                    self.flush_in_progress.pin().remove(&ext.id);
+                    dropped.push(ext);
+                } else {
+                    i += 1;
+                }
+            }
+            dropped
+        };
+        drop_extents_off_hot_path(removed);
     }
 
     /// The end_offset of the specified sealed extent.

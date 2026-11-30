@@ -545,11 +545,13 @@ impl ExtentNodeStore {
         };
 
         // Explicit SM seal commit must cancel any deferred backpressure successor
-        // so this sealed epoch can never auto-resume.
+        // so this sealed epoch can never auto-resume, and discard any unquorumed
+        // autonomous rollover extents beyond SM's authoritative `extent_id`.
         stream.clear_deferred_successor();
         if stream.epoch() == epoch {
             stream.deactivate_ack_queue();
         }
+        stream.prune_superseded_extents_in_epoch(epoch, extent_id);
 
         let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;

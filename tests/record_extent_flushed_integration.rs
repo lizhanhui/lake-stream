@@ -491,4 +491,118 @@ async fn record_extent_flushed_ordering_variants() {
         snap10_2_flushed.s3_key.as_deref(),
         Some("ns/data/10/1000_2000.dat")
     );
+
+    // ── Scenario 11: CARBON-001 / OPUS-001 — fallback seal prunes phantom successor with progress ──
+    let (s11, e11_1) = store
+        .create_stream_with_initial_extent(
+            "scenario11-carbon001-phantom-successor",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:1".to_string(), 0),
+                ("127.0.0.1:2".to_string(), 1),
+            ],
+            Epoch(0),
+        )
+        .await
+        .expect("create RF=2 stream s11");
+    store.mark_extent_primary_ready(s11, e11_1).await.unwrap();
+    let e11_2 = ExtentId(e11_1.0 + 1);
+
+    // Primary seals E1 at [0, 100) and opens E2 [100, 100); progress advances E2 to 150.
+    assert!(
+        store
+            .record_extent_sealed(s11, Epoch(0), e11_1, 0, 100, e11_2)
+            .await
+            .unwrap()
+    );
+    store
+        .record_extent_progress(s11, Epoch(0), e11_2, 150)
+        .await
+        .unwrap();
+
+    // Secondary only holds E1 [0, 100); fallback seal resolves (E1, end_offset=100).
+    let res11 = store
+        .bump_epoch_and_seal_allocate(
+            s11,
+            Epoch(0),
+            e11_1,
+            100,
+            &[
+                ("127.0.0.1:2".to_string(), 0),
+                ("127.0.0.1:3".to_string(), 1),
+            ],
+            &[],
+        )
+        .await
+        .expect("fallback seal on s11");
+    let e11_new = match res11 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            effective_sealed_extent_id,
+            effective_end_offset,
+        } => {
+            assert_eq!(new_epoch, Epoch(1));
+            assert_eq!(effective_sealed_extent_id, e11_1);
+            assert_eq!(effective_end_offset, 100);
+            assert!(
+                new_extent_id.0 > e11_2.0,
+                "successor extent_id {} must not reuse pruned extent_id {}",
+                new_extent_id.0,
+                e11_2.0
+            );
+            new_extent_id
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    store.mark_extent_primary_ready(s11, e11_new).await.unwrap();
+
+    let exts11 = store.get_extents(s11).await.unwrap();
+    assert!(
+        exts11.iter().all(|e| e.extent_id != e11_2),
+        "phantom unreplicated successor E2 [100, 150) must be pruned: {exts11:?}"
+    );
+    assert_eq!(
+        exts11.len(),
+        2,
+        "expected only E1 and new epoch extent: {exts11:?}"
+    );
+    assert_eq!((exts11[0].start_offset, exts11[0].end_offset), (0, 100));
+    assert_eq!((exts11[1].start_offset, exts11[1].end_offset), (100, 100));
+
+    // Seek at offset 120 must route to Epoch-1 extent e11_new, NEVER phantom E2!
+    let sought11 = store.seek_extent(s11, 120).await.unwrap().unwrap();
+    assert_eq!(sought11.extent_id, e11_new.0);
+    assert_eq!(sought11.epoch, Epoch(1));
+
+    // Stale reconcile_extents from superseded Epoch(0) must be ignored cleanly.
+    store
+        .reconcile_extents(s11, Epoch(0), &[(e11_2, 100, 150, ExtentState::Sealed)])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_extents(s11)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.extent_id != e11_2),
+        "reconcile_extents for superseded epoch must not resurrect pruned E2"
+    );
+
+    // Stale sealed scan must only contain E1 [0, 100), never phantom E2 [100, 150).
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let stale11: Vec<_> = store
+        .get_stale_sealed_extents(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.stream_id == s11)
+        .collect();
+    assert_eq!(stale11.len(), 1);
+    assert_eq!(stale11[0].extent_id, e11_1);
+    assert_eq!((stale11[0].start_offset, stale11[0].end_offset), (0, 100));
 }

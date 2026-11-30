@@ -162,6 +162,18 @@ impl AckQueue {
         self.active_epoch.load(Ordering::Acquire) == epoch.0 as u64
     }
 
+    /// Exclusive upper bound (`quorum_offset + 1`) confirmed by write quorum
+    /// at `epoch`, or `None` if inactive or quorum has not yet reported.
+    pub fn committed_end_offset(&self, epoch: Epoch) -> Option<u64> {
+        if !self.is_active_at(epoch) {
+            return None;
+        }
+        self.inner
+            .lock()
+            .quorum_offset()
+            .map(|q| q.saturating_add(1))
+    }
+
     /// Activate this queue for a Primary assignment. A new epoch or quorum
     /// topology invalidates all old pending acknowledgments and watermarks.
     pub fn activate(&self, epoch: Epoch, required_acks: u32) {

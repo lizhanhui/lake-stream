@@ -4679,3 +4679,188 @@ async fn forward_flushed_returns_ack_frame() {
         }
     ));
 }
+
+#[tokio::test]
+async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superseded() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(64 * 1024);
+    let store = Arc::new(store);
+    let stream_id = StreamId(732);
+
+    // Secondary store must NEVER emit active extent progress.
+    let sec_store = ExtentNodeStore::new();
+    let _ = register_secondary_extent_sync(
+        &sec_store,
+        stream_id,
+        ExtentId(1),
+        Epoch(0),
+        Offset(0),
+        4096,
+    );
+    sec_store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Forward {
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    offset: Offset(0),
+                    byte_pos: 0,
+                },
+                Some(Bytes::from_static(b"sec-only")),
+            ),
+            None,
+        )
+        .await;
+    assert!(
+        sec_store.snapshot_active_extents().is_empty(),
+        "Secondary must never emit UpdateExtentProgress"
+    );
+
+    // Register RF=2 Primary with small 64B extent capacity (2 records fill E1).
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 2,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64,
+                    max_capacity: 64,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec!["127.0.0.1:19991".to_string()],
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+
+    let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(16);
+    let payload = Bytes::from_static(&[b'p'; 24]); // 28B per record -> 2 records = 56B, 3rd rolls to E2.
+
+    // Append record 0 and record 1 on E1 without Secondary watermark -> 0 quorum progress!
+    for req_id in [10u32, 11u32] {
+        store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(payload.clone()),
+                ),
+                Some(&resp_tx),
+            )
+            .await;
+    }
+    assert!(
+        store.snapshot_active_extents().is_empty(),
+        "unacknowledged RF=2 writes must not surface in snapshot_active_extents"
+    );
+
+    // Secondary ACKs offset 0 (quorum_end = 1 < local_end = 2) -> progress reports 1, not 2!
+    {
+        let guard = store.streams.pin();
+        let aq = guard.get(&stream_id).unwrap().ack_queue().unwrap();
+        let _ = aq.update_watermark(Epoch(0), ExtentId(1), 0, 0);
+    }
+    assert_eq!(
+        store.snapshot_active_extents(),
+        vec![(stream_id, ExtentId(1), 1, Epoch(0))]
+    );
+
+    // Append record 2 -> locally seals E1 [0, 2) (NOT yet quorum-sealed at offset 1!) and opens E2 [2, 3).
+    store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 12,
+                    stream_id,
+                    epoch: Epoch(0),
+                },
+                Some(payload.clone()),
+            ),
+            Some(&resp_tx),
+        )
+        .await;
+
+    // Before E1 reaches write quorum at offset 1, report_extents MUST NOT report E1 as Sealed,
+    // and E2's active end_offset must be start_offset (2), never 0!
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        let reported = stream.report_extents(Epoch(0));
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    ExtentId(1),
+                    Offset(0),
+                    0,
+                    common::types::ExtentState::Active
+                ),
+                (
+                    ExtentId(2),
+                    Offset(2),
+                    2,
+                    common::types::ExtentState::Active
+                ),
+            ]
+        );
+    }
+    assert_eq!(store.allocated_arena_bytes(), 128);
+
+    // Now simulate Secondary fallback seal committing E1 at end_offset=1 via Phase 2 Commit:
+    // E2 (superseded extent > E1) must be pruned from memory and release its 64B arena budget!
+    let commit_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodeCommit {
+                    request_id: 99,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                    end_offset: 1,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!commit_resp.is_error_response());
+    assert_eq!(
+        store.allocated_arena_bytes(),
+        64,
+        "superseded extent E2 must be pruned and release ArenaBudget on SealExtentNodeCommit"
+    );
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        assert!(
+            stream.with_extent(ExtentId(2), |_| ()).is_none(),
+            "superseded extent E2 must be removed from stream"
+        );
+        assert_eq!(
+            stream.read(ExtentId(1), Offset(0), 10).unwrap().len(),
+            1,
+            "E1 must be truncated to authoritative end_offset=1"
+        );
+    }
+}
