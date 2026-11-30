@@ -89,6 +89,10 @@ pub struct EvictedExtentMeta {
 /// for direct (non-`ClusterClient`) cold reads without an explicit `s3_key`.
 const MAX_EVICTED_EXTENT_META: usize = 1024;
 
+/// Maximum number of recent epochs for which the highest evicted extent summary
+/// is retained on `StreamInner` (never evicted by `MAX_EVICTED_EXTENT_META`).
+const MAX_TRACKED_EVICTED_EPOCHS: usize = 16;
+
 /// Mutable state protected by `RwLock`. Grouped here so that a single
 /// lock acquisition covers all fields that need coordinated mutation.
 struct StreamInner {
@@ -98,6 +102,16 @@ struct StreamInner {
     /// enabling fallback cold reads when callers omit `s3_key`.
     evicted_extents: HashMap<ExtentId, EvictedExtentMeta>,
     evicted_extents_order: VecDeque<ExtentId>,
+
+    /// Highest evicted extent per recent epoch (`CARBON-003`): allows a Secondary
+    /// whose flushed extents were all reclaimed by `flushed_cache_ttl_secs` while
+    /// idle to still answer `SealExtentNodePrepare` accurately for its epoch.
+    latest_evicted_by_epoch: VecDeque<(Epoch, EvictedExtentMeta)>,
+
+    /// Monotonic highest `end_offset` across evicted extents (and epoch registrations),
+    /// ensuring `max_offset()` never regresses to `0` when `extents` is empty after
+    /// idle TTL eviction (`CARBON-003`).
+    latest_evicted_end_offset: u64,
 
     /// Next extent ID for autonomous creation within the current epoch.
     /// Initialized to `first_extent_id + 1` when SM sends RegisterExtent.
@@ -326,6 +340,14 @@ impl StreamInner {
         self.evict_oldest_extents_to(stream_id, self.max_extents.saturating_sub(1))
     }
 
+    fn max_end_offset(&self) -> Offset {
+        if let Some(last) = self.extents.last() {
+            last.next_offset()
+        } else {
+            Offset(self.latest_evicted_end_offset)
+        }
+    }
+
     fn try_create_next_extent(
         &mut self,
         stream_id: StreamId,
@@ -338,11 +360,7 @@ impl StreamInner {
             return None;
         }
 
-        let end_offset = self
-            .extents
-            .last()
-            .map(|e| Offset(e.start_offset.0 + e.message_count()))
-            .unwrap_or(Offset(0));
+        let end_offset = self.max_end_offset();
         let new_id = self.next_extent_id;
         let target_capacity = self.next_extent_capacity;
 
@@ -403,12 +421,15 @@ impl StreamInner {
             let evicted = self.extents.remove(0);
             if is_s3 && evicted.is_flushed() {
                 let start_offset = evicted.start_offset.0;
-                let end_offset = start_offset + evicted.message_count();
-                self.insert_evicted_meta(EvictedExtentMeta {
-                    extent_id: evicted.id,
-                    start_offset,
-                    end_offset,
-                });
+                let end_offset = start_offset + evicted.readable_count();
+                self.insert_evicted_meta(
+                    EvictedExtentMeta {
+                        extent_id: evicted.id,
+                        start_offset,
+                        end_offset,
+                    },
+                    evicted.epoch,
+                );
             }
             // Only pool extents that already match the target capacity.
             // Mismatched extents (from growth transitions) are dropped off the
@@ -427,7 +448,23 @@ impl StreamInner {
         to_drop
     }
 
-    fn insert_evicted_meta(&mut self, meta: EvictedExtentMeta) {
+    fn insert_evicted_meta(&mut self, meta: EvictedExtentMeta, epoch: Epoch) {
+        self.latest_evicted_end_offset = self.latest_evicted_end_offset.max(meta.end_offset);
+        if let Some((_, existing)) = self
+            .latest_evicted_by_epoch
+            .iter_mut()
+            .find(|(ep, _)| *ep == epoch)
+        {
+            if meta.extent_id.0 >= existing.extent_id.0 {
+                *existing = meta;
+            }
+        } else {
+            self.latest_evicted_by_epoch.push_back((epoch, meta));
+            while self.latest_evicted_by_epoch.len() > MAX_TRACKED_EVICTED_EPOCHS {
+                self.latest_evicted_by_epoch.pop_front();
+            }
+        }
+
         if self.evicted_extents.insert(meta.extent_id, meta).is_none() {
             self.evicted_extents_order.push_back(meta.extent_id);
             while self.evicted_extents.len() > MAX_EVICTED_EXTENT_META {
@@ -537,6 +574,8 @@ impl Stream {
                 extents: Vec::new(),
                 evicted_extents: HashMap::new(),
                 evicted_extents_order: VecDeque::new(),
+                latest_evicted_by_epoch: VecDeque::new(),
+                latest_evicted_end_offset: 0,
                 next_extent_id: ExtentId(0),
                 min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
@@ -1040,18 +1079,31 @@ impl Stream {
             .iter()
             .rev()
             .find(|e| e.epoch == epoch && e.is_sealed())
-            .map(|e| (e.id, e.start_offset.0, e.start_offset.0 + e.message_count()))
+            .map(|e| {
+                (
+                    e.id,
+                    e.start_offset.0,
+                    e.start_offset.0 + e.readable_count(),
+                )
+            })
+    }
+
+    /// The highest flushed+evicted extent recorded for `epoch`, if any (`CARBON-003`).
+    pub fn last_evicted_extent_at_epoch(&self, epoch: Epoch) -> Option<(ExtentId, u64, u64)> {
+        let inner = self.inner.read();
+        inner
+            .latest_evicted_by_epoch
+            .iter()
+            .rev()
+            .find(|(ep, _)| *ep == epoch)
+            .map(|(_, ev)| (ev.extent_id, ev.start_offset, ev.end_offset))
     }
 
     /// The maximum offset (exclusive): the next offset that would be assigned.
-    /// Returns `Offset(0)` if the stream has no extents.
+    /// Preserves the stream's last evicted offset when all flushed extents have
+    /// been reclaimed by `flushed_cache_ttl_secs` (`CARBON-003`).
     pub fn max_offset(&self) -> Offset {
-        let inner = self.inner.read();
-        inner
-            .extents
-            .last()
-            .map(|e| e.next_offset())
-            .unwrap_or(Offset(0))
+        self.inner.read().max_end_offset()
     }
 
     /// Closure-based access to an extent by ID. Returns `None` if the extent
@@ -1309,7 +1361,8 @@ impl Stream {
 
     /// Record metadata for an evicted S3 extent (used by recovery/tests).
     pub fn record_evicted_extent(&self, meta: EvictedExtentMeta) {
-        self.inner.write().insert_evicted_meta(meta);
+        let epoch = self.epoch();
+        self.inner.write().insert_evicted_meta(meta, epoch);
     }
 
     /// Mark `extent_id` as flushed to S3 (optionally validating `expected_epoch`)
@@ -1369,12 +1422,15 @@ impl Stream {
                 }
                 let evicted = inner.extents.remove(0);
                 let start_offset = evicted.start_offset.0;
-                let end_offset = start_offset + evicted.message_count();
-                inner.insert_evicted_meta(EvictedExtentMeta {
-                    extent_id: evicted.id,
-                    start_offset,
-                    end_offset,
-                });
+                let end_offset = start_offset + evicted.readable_count();
+                inner.insert_evicted_meta(
+                    EvictedExtentMeta {
+                        extent_id: evicted.id,
+                        start_offset,
+                        end_offset,
+                    },
+                    evicted.epoch,
+                );
                 dropped.push(evicted);
             }
             let evicted_count = dropped.len();
@@ -1605,6 +1661,7 @@ impl Stream {
         let (to_drop, prealloc_cap) = {
             let mut inner = self.inner.write();
             inner.deferred_successor = None;
+            inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
@@ -1685,6 +1742,7 @@ impl Stream {
 
             self.epoch.store(epoch.0, Ordering::Release);
             inner.deferred_successor = None;
+            inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());

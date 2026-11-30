@@ -167,8 +167,8 @@ impl ExtentNodeStore {
                         });
                     }
                     sealed
-                } else if let Some(evicted) = stream.evicted_extent_meta(extent_id_from) {
-                    (evicted.extent_id, evicted.start_offset, evicted.end_offset)
+                } else if let Some(evicted) = stream.last_evicted_extent_at_epoch(epoch) {
+                    evicted
                 } else {
                     warn!(
                         "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
@@ -294,7 +294,7 @@ impl ExtentNodeStore {
         while eid.0 < sealed_extent_id.0 {
             if let Some((start_offset, end_offset, state)) = stream.with_extent(eid, |ext| {
                 let start = ext.start_offset.0;
-                let end = start + ext.message_count();
+                let end = start + ext.readable_count();
                 (start, end, ext.state())
             }) {
                 predecessors.push(ExtentSummary {
@@ -302,6 +302,13 @@ impl ExtentNodeStore {
                     start_offset,
                     end_offset,
                     state,
+                });
+            } else if let Some(ev) = stream.evicted_extent_meta(eid) {
+                predecessors.push(ExtentSummary {
+                    extent_id: eid,
+                    start_offset: ev.start_offset,
+                    end_offset: ev.end_offset,
+                    state: common::types::ExtentState::Flushed,
                 });
             }
             eid = ExtentId(eid.0 + 1);

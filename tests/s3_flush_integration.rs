@@ -805,3 +805,200 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
     sm.stop().await;
     info!("[test] graceful_shutdown_drains_sealed_s3_flushes_before_exit: PASSED");
 }
+
+// ─── Test 7: Idle S3 stream recovers after TimeBasedFlush + TTL eviction (CARBON-003) ─
+
+#[tokio::test]
+#[serial]
+async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and_rf3() {
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 400,
+        leadership_lease_duration_secs: 3,
+        flush_staleness_threshold_ms: 5000,
+        ..StreamManagerConfig::default()
+    };
+    let store = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&store, Duration::from_secs(5)).await;
+
+    let make_fast_ttl_en = || {
+        let cfg = ExtentNodeConfig {
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            stream_manager_addrs: vec![sm_addr.clone()],
+            heartbeat_interval_ms: 400, // drives system tick every 400ms
+            flush_interval_secs: 1,     // TimeBasedFlush after ~1.0-1.25s idle
+            flushed_cache_ttl_secs: 1,  // TTL memory eviction 1s after ForwardFlushed
+            s3_profile: profile.clone(),
+            s3_bucket: bucket.clone(),
+            s3_namespace: namespace.clone(),
+            s3_path_style: path_style,
+            ..Default::default()
+        };
+        ExtentNode::start(cfg)
+    };
+
+    let mut en_map = HashMap::new();
+    for _ in 0..4 {
+        let en = make_fast_ttl_en().await;
+        en_map.insert(en.addr().to_string(), en);
+    }
+    sleep(Duration::from_millis(800)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    let mut created_keys: Vec<String> = Vec::new();
+
+    // Create 3 S3 streams:
+    // - s_resume (RF=2): verifies resumed appends after TimeBasedFlush + TTL eviction on live Primary
+    // - s_rf2 (RF=2): verifies Primary kill + seal + recovery after TimeBasedFlush + TTL eviction
+    // - s_rf3 (RF=3): verifies Primary kill + 2-Secondary quorum seal + recovery after TTL eviction
+    let (s_resume, _, _, _) = cluster
+        .create_stream(
+            "carbon003-rf2-resume",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (s_rf2, _, _, pri_rf2) = cluster
+        .create_stream(
+            "carbon003-rf2-failover",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (s_rf3, _, _, pri_rf3) = cluster
+        .create_stream(
+            "carbon003-rf3-failover",
+            3,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    for sid in [s_resume, s_rf2, s_rf3] {
+        for i in 0..20u64 {
+            let r = cluster
+                .append(sid, Bytes::from(format!("idle-{}-msg-{i}", sid.0)))
+                .await
+                .unwrap();
+            assert_eq!(r.offset, Offset(i));
+        }
+    }
+
+    // Wait until TimeBasedFlush seals E1 [0, 20), opens E2 [20, 20) Active in MySQL,
+    // uploads E1 to S3 (`Flushed`), AND wait >1.5s more so `flushed_cache_ttl_secs = 1`
+    // evicts E1 from all Secondaries' RAM while E2 only exists on Primaries!
+    for sid in [s_resume, s_rf2, s_rf3] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+            let has_flushed_e1 = exts
+                .iter()
+                .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);
+            let has_active_e2 = exts
+                .iter()
+                .any(|e| e.state == ExtentState::Active && e.start_offset == 20);
+            if has_flushed_e1 && has_active_e2 {
+                for e in &exts {
+                    if let Some(ref k) = e.s3_key {
+                        created_keys.push(k.clone());
+                    }
+                }
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for TimeBasedFlush + S3 upload on stream {sid}: {exts:?}"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // Let at least 2 tick intervals (>1s TTL) elapse so `evict_expired_flushed_extents`
+    // evicts E1 from every Secondary's in-memory extent list!
+    sleep(Duration::from_millis(1800)).await;
+
+    // 1. Verify resumed writes on `s_resume` succeed without Secondary quarantine!
+    for i in 20..25u64 {
+        let r = cluster
+            .append(
+                s_resume,
+                Bytes::from(format!("idle-{}-msg-{i}", s_resume.0)),
+            )
+            .await
+            .expect("resumed append after idle TTL eviction must succeed without quarantine");
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // 2. Kill `pri_rf2` and verify `s_rf2` seals at end_offset=20, accepts writes 20..25,
+    //    and reads all 0..25 seamlessly across S3 cold storage + new Primary RAM!
+    en_map.remove(&pri_rf2).unwrap().kill();
+    let (new_ep_rf2, _) = sm_client
+        .seal(s_rf2, Epoch(0))
+        .await
+        .expect("CARBON-003: RF=2 idle S3 stream must seal cleanly after TTL eviction");
+    assert!(new_ep_rf2.0 >= 1);
+    for i in 20..25u64 {
+        let r = cluster
+            .append(s_rf2, Bytes::from(format!("idle-{}-msg-{i}", s_rf2.0)))
+            .await
+            .expect("post-failover append on s_rf2 must succeed");
+        assert_eq!(r.offset, Offset(i));
+    }
+    let recs_rf2 = cluster.read(s_rf2, Offset(0), 25).await.unwrap();
+    assert_eq!(recs_rf2.len(), 25);
+    for (i, rec) in recs_rf2.iter().enumerate() {
+        assert_eq!(rec.as_ref(), format!("idle-{}-msg-{i}", s_rf2.0).as_bytes());
+    }
+
+    // 3. If `pri_rf3` was distinct from `pri_rf2`, kill `pri_rf3` now (3 surviving ENs -> RF=3
+    //    2-Secondary seal quorum + replacement placement!).
+    if let Some(en3) = en_map.remove(&pri_rf3) {
+        // Add one replacement EN first so 3 alive ENs remain after killing pri_rf3.
+        let extra = make_fast_ttl_en().await;
+        en_map.insert(extra.addr().to_string(), extra);
+        sleep(Duration::from_millis(600)).await;
+        en3.kill();
+    }
+    let (new_ep_rf3, _) = sm_client.seal(s_rf3, Epoch(0)).await.expect(
+        "CARBON-003: RF=3 idle S3 stream must seal cleanly across 2 TTL-evicted Secondaries",
+    );
+    assert!(new_ep_rf3.0 >= 1);
+    for i in 20..25u64 {
+        let r = cluster
+            .append(s_rf3, Bytes::from(format!("idle-{}-msg-{i}", s_rf3.0)))
+            .await
+            .expect("post-failover append on s_rf3 must succeed");
+        assert_eq!(r.offset, Offset(i));
+    }
+    let recs_rf3 = cluster.read(s_rf3, Offset(0), 25).await.unwrap();
+    assert_eq!(recs_rf3.len(), 25);
+    for (i, rec) in recs_rf3.iter().enumerate() {
+        assert_eq!(rec.as_ref(), format!("idle-{}-msg-{i}", s_rf3.0).as_bytes());
+    }
+
+    for key in created_keys {
+        let _ = s3.delete_object(&key).await;
+    }
+    for (_, en) in en_map {
+        en.stop().await;
+    }
+    sm.stop().await;
+    info!(
+        "[test] carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and_rf3: PASSED"
+    );
+}

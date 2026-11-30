@@ -5048,3 +5048,241 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
     assert!(!at_sealed_end.is_error_response());
     assert_eq!(at_sealed_end.count(), 0);
 }
+
+#[tokio::test]
+async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal() {
+    use std::time::Duration;
+
+    let mut store = ExtentNodeStore::new();
+    store.set_flushed_cache_ttl(Duration::from_millis(1));
+    let store = Arc::new(store);
+    let stream_id = StreamId(734);
+
+    // Register Secondary at Epoch(0), ExtentId(1), Offset(0).
+    let reg =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
+    assert!(!reg.is_error_response());
+
+    // Roll across 1,050 flushed extents (> MAX_EVICTED_EXTENT_META = 1024) on Secondary,
+    // then TTL-evict ALL of them so `stream.extents` is completely empty!
+    for eid in 1..=1050u32 {
+        let off = (eid - 1) as u64;
+        if eid > 1 {
+            store.handle_forward_init_extent(Frame::new(
+                VariableHeader::ForwardInitExtent {
+                    stream_id,
+                    extent_id: ExtentId(eid),
+                    epoch: Epoch(0),
+                    start_offset: Offset(off),
+                    extent_capacity: 4096,
+                    cache_extents: 4,
+                    min_extent_capacity: 4096,
+                    max_extent_capacity: 4096,
+                    extent_growth_factor: 1,
+                    storage_class: StorageClass::S3,
+                    enable_extent_pool: false,
+                },
+                None,
+            ));
+        }
+        let wm = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Forward {
+                        stream_id,
+                        extent_id: ExtentId(eid),
+                        epoch: Epoch(0),
+                        offset: Offset(off),
+                        byte_pos: 0,
+                    },
+                    Some(Bytes::from_static(b"x")),
+                ),
+                None,
+            )
+            .await;
+        assert!(wm.is_some(), "forward on extent {eid} should succeed");
+
+        // Seal locally via ForwardChecksum and mark flushed via ForwardFlushed.
+        let crc = {
+            let g = store.streams.pin();
+            let s = g.get(&stream_id).unwrap();
+            s.with_extent(ExtentId(eid), |e| crc32fast::hash(&e.committed_data()))
+                .unwrap()
+        };
+        store.handle_forward_checksum(Frame::new(
+            VariableHeader::ForwardChecksum {
+                stream_id,
+                extent_id: ExtentId(eid),
+                epoch: Epoch(0),
+                checksum: crc,
+                committed_bytes: 5,
+            },
+            None,
+        ));
+        store.handle_forward_flushed(Frame::new(
+            VariableHeader::ForwardFlushed {
+                request_id: eid,
+                stream_id,
+                extent_id: ExtentId(eid),
+                epoch: Epoch(0),
+            },
+            None,
+        ));
+    }
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let evicted_count = store.evict_expired_flushed_extents();
+    assert!(evicted_count > 0);
+    {
+        let g = store.streams.pin();
+        let s = g.get(&stream_id).unwrap();
+        assert_eq!(
+            s.active_extent_id(),
+            None,
+            "all extents must be TTL-evicted"
+        );
+        assert_eq!(
+            s.max_offset(),
+            Offset(1050),
+            "max_offset must preserve evicted end_offset=1050 instead of regressing to 0"
+        );
+    }
+
+    // 1. Sub-case A: If Primary resumes writing on ExtentId(1051) after idle TTL eviction,
+    //    ForwardInitExtent(1051, start_offset=1050) must NOT falsely quarantine Secondary!
+    let store_resume = ExtentNodeStore::new();
+    let sid_resume = StreamId(735);
+    let _ = register_secondary_extent_sync(
+        &store_resume,
+        sid_resume,
+        ExtentId(1),
+        Epoch(0),
+        Offset(0),
+        4096,
+    );
+    store_resume
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Forward {
+                    stream_id: sid_resume,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    offset: Offset(0),
+                    byte_pos: 0,
+                },
+                Some(Bytes::from_static(b"idle-0")),
+            ),
+            None,
+        )
+        .await;
+    {
+        let g = store_resume.streams.pin();
+        let s = g.get(&sid_resume).unwrap();
+        s.seal(ExtentId(1), Some(1));
+        s.mark_extent_flushed(ExtentId(1), Some(Epoch(0)));
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    {
+        let g = store_resume.streams.pin();
+        let s = g.get(&sid_resume).unwrap();
+        assert_eq!(s.evict_expired_flushed_extents(Duration::from_millis(1)), 1);
+        assert_eq!(s.active_extent_id(), None);
+    }
+    store_resume.handle_forward_init_extent(Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id: sid_resume,
+            extent_id: ExtentId(2),
+            epoch: Epoch(0),
+            start_offset: Offset(1),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 4096,
+            extent_growth_factor: 1,
+            storage_class: StorageClass::S3,
+            enable_extent_pool: false,
+        },
+        None,
+    ));
+    assert!(
+        !store_resume.forwarding_quarantined(sid_resume, Epoch(0)),
+        "resumed ForwardInitExtent after TTL eviction must not quarantine Secondary"
+    );
+    let wm_resumed = store_resume
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Forward {
+                    stream_id: sid_resume,
+                    extent_id: ExtentId(2),
+                    epoch: Epoch(0),
+                    offset: Offset(1),
+                    byte_pos: 0,
+                },
+                Some(Bytes::from_static(b"resumed-1")),
+            ),
+            None,
+        )
+        .await;
+    assert!(wm_resumed.is_some());
+
+    // 2. Sub-case B: Primary opened ExtentId(1051) via TimeBasedFlush (recorded in SM as
+    //    active extent_id_from=1051) and then died. Secondary (with 0 in-memory extents
+    //    and >1024 evicted extents) MUST answer SealExtentNodePrepare(Epoch(0), 1051) with
+    //    (ExtentId(1050), 1049, 1050)!
+    let seal_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 77,
+                    stream_id,
+                    epoch: Epoch(0),
+                    extent_id_from: ExtentId(1051),
+                    start_offset: 1050,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !seal_resp.is_error_response(),
+        "TTL-evicted Secondary must succeed on SealExtentNodePrepare for higher extent_id_from: {seal_resp:?}"
+    );
+    match seal_resp.variable_header {
+        VariableHeader::SealExtentNodeResp {
+            extent_id,
+            start_offset,
+            end_offset,
+            ..
+        } => {
+            assert_eq!(extent_id, ExtentId(1050));
+            assert_eq!(start_offset, 1049);
+            assert_eq!(end_offset, 1050);
+        }
+        other => panic!("expected SealExtentNodeResp, got {other:?}"),
+    }
+
+    // Epoch isolation: querying an unregistered Epoch(1) must STILL fail closed with UnknownStream!
+    let wrong_epoch_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 78,
+                    stream_id,
+                    epoch: Epoch(1),
+                    extent_id_from: ExtentId(1051),
+                    start_offset: 1050,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(wrong_epoch_resp.is_error_response());
+    assert_eq!(
+        wrong_epoch_resp.error_code(),
+        ErrorCode::UnknownStream as u16
+    );
+}

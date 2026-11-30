@@ -112,7 +112,7 @@ Consumers silently observe premature end-of-stream and lose committed records `6
 
 ### `CARBON-003` — P1: Idle S3 streams wedge permanently on Primary failure after `TimeBasedFlush` (`60s`) + `flushed_cache_ttl_secs` (`300s`) eviction
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/store/seal.rs:153-183` (`ExtentNodeStore::handle_seal`)
   - `components/extent-node/src/stream.rs:82-90`, `1272-1311` (`EvictedExtentMeta`, `evict_expired_flushed_extents`)
