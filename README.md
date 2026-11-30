@@ -4,7 +4,7 @@ A high-performance, replicated in-memory streaming storage system built in Rust,
 
 ## Motivation
 
-Traditional message brokers rely on cloud block storage for durability. Block storage is expensive at scale. Object storage (S3) is orders of magnitude cheaper per GB but has higher latency and lower IOPS. Lake Stream bridges this gap by maintaining a **replicated in-memory layer** for hot data and flushing to S3 for cold storage, inspired by the [Windows Azure Storage](https://dl.acm.org/doi/10.1145/3297858.3304053).
+Traditional message brokers rely on cloud block storage for durability. Block storage is expensive at scale. Object storage (S3) is orders of magnitude cheaper per GB but has higher latency and lower IOPS. Lake Stream bridges this gap by maintaining a **replicated in-memory layer** for hot data and flushing to S3 for cold storage, drawing architectural inspiration from [Windows Azure Storage (WAS)](https://dl.acm.org/doi/10.1145/3297858.3304053), [Alibaba Pangu 2.0](docs/fast23-li-qiang_more.pdf) (FAST '23), and [Facebook Tectonic](https://www.usenix.org/conference/fast21/presentation/pan) (FAST '21).
 
 ## Key Highlights
 
@@ -101,6 +101,20 @@ A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u3
 
 - **Extent Node** -- Holds in-memory extent replicas, participates in broadcast replication, serves APPEND/READ requests. Primary runs background S3 flusher for sealed extents (multipart upload for large objects, indefinite retry with exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded) and broadcasts ForwardFlushed to secondaries for coordinated eviction. On Primary outage, SM sends `FlushExtent` to ALL secondaries for concurrent upload (S3 PUT idempotent), maximizing data durability. Per-stream StorageClass controls flush behavior (S3 vs Memory). S3 backpressure blocks new extent creation when flush is stalled, redirecting clients to healthy nodes via seal.
 - **Stream Manager** -- Stateless metadata coordinator managing stream-to-extent mappings, orchestrating seal-and-new, persisting metadata to MySQL. Fully stateless design (no in-memory caches) allows multiple SM nodes to run against the same database for high availability. Includes load-aware extent placement, heartbeat-based failure detection, DB-based leadership lease for failover coordination, and disaster recovery flush delegation (detects stale sealed extents and commands all replicas to upload).
+
+## Architectural Comparison (vs. WAS, Alibaba Pangu 2.0, Facebook Tectonic)
+
+Lake Stream borrows proven streaming-storage primitives from **WAS** (append-only extent streams & seal-and-new), **Alibaba Pangu 2.0** (majority-quorum tail-latency hedging, non-stop writes, hedged/backup reads, zero-copy FlatBuffers-like data path), and **Facebook Tectonic** (metadata/storage disaggregation and multi-tenant extent placement), while intentionally trading local SSD durability for a **pure volatile RAM + S3** tier.
+
+| Dimension | WAS / Pangu 2.0 / Tectonic | Lake Stream |
+|---|---|---|
+| **Storage node durability** | Local SSD/disk-backed storage nodes; in-place restarts preserve chunks on disk. | **Pure volatile RAM** for hot data + **S3** for cold durability (no local WAL/NVMe). In-place restarts are detected via per-process `incarnation_id` and fail closed (`UnknownStream`) on seal. |
+| **Replication & tail latency** | **WAS**: fail-stop chain replication. **Tectonic**: client-driven parallel replication / RS erasure coding. **Pangu 2.0**: heavyweight client-driven majority-quorum **Chasing** (`2/3` writes buffered in client RAM), **Non-stop write**, and **Backup (hedged) reads**. | **Thin-client Primary-driven broadcast majority quorum** (`RF=3` ACKs on `Primary + 1 of 2 Secondaries`, 1× client→Primary upload instead of 3× client fan-out) + **hedged multi-replica reads** (`ClusterClient::read`). |
+| **Extent creation & rollover** | Master allocates every extent/chunk and persists the sealed length before the next chunk opens (Pangu prefetches chunks speculatively). | **Local ~10 µs within-epoch rollover** (zero append stall) with **off-path quorum-gated seal & S3 flush** (`PendingSealBarrier` ensures every `Sealed`/`Flushed` row exists on a write quorum). |
+| **Replica initialization** | Eager replica open across all participating storage nodes before writes begin. | **Parallel eager `RegisterExtent`** (`join_all`, 1 cold-path RTT) across Primary + all Secondaries before `primary_ready = 1`; `ForwardInitExtent` restricted strictly to within-epoch rollovers. |
+| **Control plane & cold tier** | Single-owner Paxos/Raft master state machine + background erasure coding over disk-durable chunks. | **Stateless multi-active Stream Manager over MySQL** + causal request-response lifecycle RPCs (`UpdateExtentSealed → Ack → s3_flusher → UpdateExtentFlushed → Ack → ForwardFlushed → Ack`). |
+
+See [docs/arch-comparison.md](docs/arch-comparison.md) for the full design trade-off analysis, historical corner cases eliminated by the structural simplification, and verification summary.
 
 ## Performance
 
@@ -259,7 +273,7 @@ Contributions are welcome! This project is under active development. Here's how 
 - **Feature requests** -- Open an issue with a clear description of the proposed feature and its use case.
 - **Pull requests** -- Fork the repository, create a feature branch, and submit a PR. Please include tests for new functionality and ensure existing tests pass.
 
-Before contributing, please read [docs/design.md](docs/design.md) for the full architectural design and [docs/blocking.md](docs/blocking.md) for open issues and the improvement backlog.
+Before contributing, please read [docs/design.md](docs/design.md) for the full architectural design, [docs/arch-comparison.md](docs/arch-comparison.md) for the comparison against WAS/Pangu/Tectonic, and [docs/chaos-testing.md](docs/chaos-testing.md) for fault-injection verification.
 
 ### Development Setup
 
@@ -285,6 +299,8 @@ TODO
 
 ## References
 
-- [Windows Azure Storage (WAS)](https://dl.acm.org/doi/10.1145/3297858.3304053) -- SOSP 2018
+- [Windows Azure Storage (WAS)](https://dl.acm.org/doi/10.1145/3297858.3304053) -- SOSP 2011 / SOSP 2018
+- [More Than Capacity: Performance-Oriented Evolution of Pangu in Alibaba](docs/fast23-li-qiang_more.pdf) -- USENIX FAST '23
+- [Facebook's Tectonic Filesystem: Efficiency from Exascale](https://www.usenix.org/conference/fast21/presentation/pan) -- USENIX FAST '21
 - [The Tail at Scale](https://cacm.acm.org/magazines/2013/2/160173-the-tail-at-scale/fulltext) -- CACM 2013
-- Additional papers available in [docs/](docs/)
+- Architecture & evaluation docs: [docs/design.md](docs/design.md), [docs/arch-comparison.md](docs/arch-comparison.md), [docs/profiling.md](docs/profiling.md), [docs/chaos-testing.md](docs/chaos-testing.md)
