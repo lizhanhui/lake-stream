@@ -85,8 +85,15 @@ impl Display for ExtentId {
 /// Stream epoch. Identifies a replica set assignment. Bumped by Stream Manager
 /// on node failure or rebalancing; within an epoch the Primary can autonomously
 /// create extents on extent-full without SM involvement.
+///
+/// Newly created streams start at [`INITIAL_STREAM_EPOCH`] (`Epoch(1)`),
+/// reserving `Epoch(0)` strictly for explicit unversioned append wildcards so
+/// initial-epoch zombie writers are always fenced by `EpochStale` (`CARBON-011`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Epoch(pub u32);
+
+/// Initial epoch assigned to every newly created stream (`CARBON-011`).
+pub const INITIAL_STREAM_EPOCH: Epoch = Epoch(1);
 
 impl Display for Epoch {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {

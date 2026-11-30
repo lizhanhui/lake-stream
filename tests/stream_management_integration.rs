@@ -154,7 +154,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     let en_client = StreamClient::connect(&cached_primary).await.unwrap();
     for i in 0u64..5 {
         let r = en_client
-            .append(stream_id, Epoch(0), Bytes::from(format!("msg-{i}")))
+            .append(stream_id, Epoch(1), Bytes::from(format!("msg-{i}")))
             .await
             .unwrap();
         assert_eq!(r.offset, Offset(i));
@@ -183,23 +183,23 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     );
     assert!(active[0].replicas.iter().all(|r| r.is_alive));
 
-    // Seal epoch 0 -> epoch 1.
-    let (epoch1, primary1) = sm_client.seal(stream_id, Epoch(0)).await.unwrap();
-    assert_eq!(epoch1, Epoch(1));
+    // Seal epoch 1 -> epoch 2.
+    let (epoch2, primary2) = sm_client.seal(stream_id, Epoch(1)).await.unwrap();
+    assert_eq!(epoch2, Epoch(2));
     assert_eq!(sm_client.query_offset(stream_id).await.unwrap(), Offset(5));
     let second_extent_id = sm_client.describe_stream(stream_id, 1).await.unwrap()[0].extent_id;
 
-    // Append 10 messages at epoch 1 and seal epoch 1 -> epoch 2.
-    let en_client1 = StreamClient::connect(&primary1).await.unwrap();
+    // Append 10 messages at epoch 2 and seal epoch 2 -> epoch 3.
+    let en_client1 = StreamClient::connect(&primary2).await.unwrap();
     for i in 0u64..10 {
         let r = en_client1
-            .append(stream_id, epoch1, Bytes::from(format!("msg2-{i}")))
+            .append(stream_id, epoch2, Bytes::from(format!("msg2-{i}")))
             .await
             .unwrap();
         assert_eq!(r.offset, Offset(5 + i));
     }
-    let (epoch2, _primary2) = sm_client.seal(stream_id, epoch1).await.unwrap();
-    assert_eq!(epoch2, Epoch(2));
+    let (epoch3, _primary3) = sm_client.seal(stream_id, epoch2).await.unwrap();
+    assert_eq!(epoch3, Epoch(3));
     assert_eq!(sm_client.query_offset(stream_id).await.unwrap(), Offset(15));
     let third_extent_id = sm_client.describe_stream(stream_id, 1).await.unwrap()[0].extent_id;
 
@@ -349,5 +349,86 @@ async fn create_stream_rejects_rf_zero() {
         "error should mention replication_factor; got: {msg}"
     );
 
+    sm.stop().await;
+}
+
+/// CARBON-011: Newly created streams start at Epoch(1) so initial-epoch zombie
+/// writers are fenced with `EpochStale` even if the original Primary is later
+/// re-elected Primary in a newer epoch (e.g. Epoch(3)).
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_011_initial_epoch_zombie_writer_fenced_when_primary_reelected() {
+    support::init_logging("warn");
+
+    let cfg = sm_config();
+    let _meta = support::clean_database(&cfg.mysql_url()).await;
+
+    let sm = StreamManager::start(cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(en_config(&sm_addr)).await;
+    sleep(Duration::from_millis(600)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, _e1, initial_epoch, primary_addr) = sm_client
+        .create_stream(
+            "carbon011-initial-epoch-fencing",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create_stream");
+    assert_eq!(initial_epoch, Epoch(1));
+
+    let zombie_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let r0 = zombie_client
+        .append(stream_id, initial_epoch, Bytes::from_static(b"ep1-rec-0"))
+        .await
+        .expect("initial epoch append must succeed");
+    assert_eq!(r0.offset, Offset(0));
+
+    // Seal twice so the single node becomes Primary again at Epoch(3).
+    let (ep2, p2) = sm_client.seal(stream_id, initial_epoch).await.unwrap();
+    assert_eq!(ep2, Epoch(2));
+    let (ep3, p3) = sm_client.seal(stream_id, ep2).await.unwrap();
+    assert_eq!(ep3, Epoch(3));
+    assert_eq!(p2, primary_addr);
+    assert_eq!(p3, primary_addr);
+
+    // Zombie writer still carrying initial_epoch (Epoch(1)) MUST be fenced with EpochStale!
+    let err = zombie_client
+        .append(stream_id, initial_epoch, Bytes::from_static(b"zombie"))
+        .await
+        .expect_err("initial-epoch zombie write must be rejected with EpochStale");
+    assert!(
+        matches!(err, common::errors::StorageError::EpochStale { .. }),
+        "expected EpochStale, got {err:?}"
+    );
+    // Also verify batch append path fences initial_epoch.
+    let batch_err = zombie_client
+        .append_batch(
+            stream_id,
+            initial_epoch,
+            &[
+                Bytes::from_static(b"zombie-b1"),
+                Bytes::from_static(b"zombie-b2"),
+            ],
+        )
+        .await
+        .expect_err("initial-epoch zombie batch must be rejected with EpochStale");
+    assert!(
+        matches!(batch_err, common::errors::StorageError::EpochStale { .. }),
+        "expected EpochStale for batch, got {batch_err:?}"
+    );
+
+    // Current epoch (Epoch(3)) writes continue cleanly at offset 1 (zombie never mutated!).
+    let r1 = zombie_client
+        .append(stream_id, ep3, Bytes::from_static(b"ep3-rec-1"))
+        .await
+        .expect("Epoch(3) append must succeed");
+    assert_eq!(r1.offset, Offset(1));
+    assert_eq!(r1.epoch, Epoch(3));
+
+    en.stop().await;
     sm.stop().await;
 }

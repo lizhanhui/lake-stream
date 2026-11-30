@@ -82,7 +82,7 @@ Variable Header:
   [request_id   : u32]
   [stream_id    : u32]
   [extent_id    : u32]
-  [epoch        : u32]    -- initial stream epoch (always 0 for new streams)
+  [epoch        : u32]    -- initial stream epoch (always 1 for new streams; 0 is reserved for unversioned appends)
   [addr_len     : u16]
   [primary_addr : bytes]  -- address of the initial extent's Primary node
 No Payload.

@@ -62,7 +62,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
-    assert_eq!(ep1, Epoch(0));
+    assert_eq!(ep1, Epoch(1));
     for i in 0..3u64 {
         let r = cluster
             .append(s1, Bytes::from(format!("s1-rec-{i}")))
@@ -74,7 +74,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     // Simulate a manager committing bump_epoch_and_seal_allocate targeting an
     // unreachable Primary (127.0.0.1:1), leaving extent 2 with primary_ready=0.
     let res1 = meta
-        .bump_epoch_and_seal_allocate(s1, Epoch(0), e1, 3, &[("127.0.0.1:1".to_string(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 3, &[("127.0.0.1:1".to_string(), 0)], &[])
         .await
         .unwrap();
     let new_e1 = match res1 {
@@ -83,7 +83,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             new_extent_id,
             ..
         } => {
-            assert_eq!(new_epoch, Epoch(1));
+            assert_eq!(new_epoch, Epoch(2));
             new_extent_id
         }
         other => panic!("expected Sealed, got {other:?}"),
@@ -106,7 +106,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     );
     // Stale-seal retry MUST fail rather than returning the unregistered Primary.
     assert!(
-        sm_client.seal(s1, Epoch(0)).await.is_err(),
+        sm_client.seal(s1, Epoch(1)).await.is_err(),
         "stale-seal retry must not return an unregistered Primary"
     );
 
@@ -129,7 +129,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     let en2_addr = en2.addr().to_string();
     let res2 = meta
-        .bump_epoch_and_seal_allocate(s2, Epoch(0), e2, 2, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s2, Epoch(1), e2, 2, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e2 = match res2 {
@@ -143,10 +143,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     // Stale-seal retry drives idempotent RegisterExtent and flips primary_ready=1.
     let (repaired_ep, repaired_primary) = sm_client
-        .seal(s2, Epoch(0))
+        .seal(s2, Epoch(1))
         .await
         .expect("stale-seal retry must repair reachable Primary");
-    assert_eq!(repaired_ep, Epoch(1));
+    assert_eq!(repaired_ep, Epoch(2));
     assert_eq!(repaired_primary, en2_addr);
 
     // Now visible and writable.
@@ -161,7 +161,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .append(s2, Bytes::from_static(b"after-retry-repair"))
         .await
         .expect("append to repaired epoch must succeed");
-    assert_eq!(append_res.epoch, Epoch(1));
+    assert_eq!(append_res.epoch, Epoch(2));
     assert_eq!(append_res.offset, Offset(2));
 
     // ── Case 3: Restarted SM repairs unready successor during reconcile_on_startup ──
@@ -180,7 +180,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .unwrap();
 
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(0), e3, 1, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e3 = match res3 {
@@ -216,14 +216,14 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .append(s3, Bytes::from_static(b"after-sm-restart"))
         .await
         .expect("append after SM restart repair must succeed");
-    assert_eq!(r3.epoch, Epoch(1));
+    assert_eq!(r3.epoch, Epoch(2));
     assert_eq!(r3.offset, Offset(1));
 
     // ── Case 4 (OPEN-004): Concurrent seals & stale retries always pair epoch with its own Primary ──
     let mut seal_tasks = Vec::new();
     for i in 0..6u32 {
         let addr = sm_addr.clone();
-        let req_epoch = if i % 2 == 0 { Epoch(1) } else { Epoch(0) };
+        let req_epoch = if i % 2 == 0 { Epoch(2) } else { Epoch(1) };
         seal_tasks.push(tokio::spawn(async move {
             let c = StreamClient::connect(&addr).await.unwrap();
             c.seal(s3, req_epoch).await.unwrap()
@@ -232,8 +232,8 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     let addr_bump = sm2.addr().to_string();
     let bump_task = tokio::spawn(async move {
         let c = StreamClient::connect(&addr_bump).await.unwrap();
-        let _ = c.seal(s3, Epoch(1)).await;
         let _ = c.seal(s3, Epoch(2)).await;
+        let _ = c.seal(s3, Epoch(3)).await;
     });
     for t in seal_tasks {
         let (ep, primary) = t.await.unwrap();
@@ -302,7 +302,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         )
         .await
         .unwrap();
-    assert_eq!(ep_a, Epoch(0));
+    assert_eq!(ep_a, Epoch(1));
     cluster
         .append(stream_a, Bytes::from_static(b"a-0"))
         .await
@@ -338,7 +338,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     sleep(Duration::from_millis(900)).await;
     assert_eq!(
         meta.get_stream_epoch(stream_a).await.unwrap(),
-        Epoch(0),
+        Epoch(1),
         "stream_a cannot fail over while only 1 node is alive for RF=2"
     );
 
@@ -349,11 +349,11 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut recovered = false;
     while tokio::time::Instant::now() < retry_deadline {
-        if meta.get_stream_epoch(stream_a).await.unwrap().0 >= 1 {
+        if meta.get_stream_epoch(stream_a).await.unwrap().0 >= 2 {
             let exts = sm_client.describe_stream(stream_a, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 1 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
             {
                 recovered = true;
                 break;
@@ -370,7 +370,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         .append(stream_a, Bytes::from_static(b"a-2-after-retry"))
         .await
         .expect("append to stream_a after retried failover must succeed");
-    assert_eq!(r_after.epoch, Epoch(1));
+    assert_eq!(r_after.epoch, Epoch(2));
     assert_eq!(r_after.offset, Offset(2));
 
     // ── Part B: Explicit Disconnect triggers proactive failover well before 60s heartbeat expiry ──
@@ -413,11 +413,11 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let disc_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut disc_recovered = false;
     while tokio::time::Instant::now() < disc_deadline {
-        if meta.get_stream_epoch(stream_b).await.unwrap().0 >= 1 {
+        if meta.get_stream_epoch(stream_b).await.unwrap().0 >= 2 {
             let exts = sm_client.describe_stream(stream_b, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 1 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
             {
                 disc_recovered = true;
                 break;
@@ -434,7 +434,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         .append(stream_b, Bytes::from_static(b"b-1-after-disconnect"))
         .await
         .expect("append to stream_b after Disconnect failover must succeed");
-    assert_eq!(rb.epoch, Epoch(1));
+    assert_eq!(rb.epoch, Epoch(2));
     assert_eq!(rb.offset, Offset(1));
 
     sm.stop().await;
@@ -538,10 +538,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
 
     // Client-driven seal on s_mem MUST NOT truncate to 0!
     let (new_ep, _new_primary) = sm_client
-        .seal(s_mem, Epoch(0))
+        .seal(s_mem, Epoch(1))
         .await
         .expect("client seal after in-place Primary restart must succeed");
-    assert!(new_ep.0 >= 1);
+    assert!(new_ep.0 >= 2);
 
     // Next append MUST continue at offset >= n_mem (no offset reuse!).
     let next_r = cluster
@@ -568,23 +568,23 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     }
     assert_eq!(all_mem[n_mem as usize].as_ref(), b"after-restart-mem");
 
-    // Verify gap-free metadata across all sealed extents of epoch 0 (ISSUE3-002).
+    // Verify gap-free metadata across all sealed extents of initial epoch 1 (ISSUE3-002).
     let mem_extents = meta.get_extents(s_mem).await.unwrap();
     let mut expected_off = 0u64;
-    for ext in mem_extents.iter().filter(|e| e.epoch == Epoch(0)) {
+    for ext in mem_extents.iter().filter(|e| e.epoch == Epoch(1)) {
         assert_eq!(
             ext.start_offset, expected_off,
-            "metadata gap in epoch 0 extents: {mem_extents:?}"
+            "metadata gap in epoch 1 extents: {mem_extents:?}"
         );
         expected_off = ext.end_offset;
     }
     assert_eq!(
         expected_off, n_mem,
-        "epoch 0 metadata must cover 0..{n_mem} without gaps: {mem_extents:?}"
+        "epoch 1 metadata must cover 0..{n_mem} without gaps: {mem_extents:?}"
     );
 
     // ── Part 2: Heartbeat-checker detects in-place Primary restart via incarnation_id (no client seal!) ──
-    // Create the RF=3 S3 stream after Part 1's node restart so all 3 replicas hold live epoch-0
+    // Create the RF=3 S3 stream after Part 1's node restart so all 3 replicas hold live epoch-1
     // state, then restart ONLY its Primary (single-node fault within RF=3 quorum tolerance).
     let (s_hb, _, _, primary_hb) = cluster
         .create_stream(
@@ -619,11 +619,11 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut hb_recovered = false;
     while tokio::time::Instant::now() < hb_deadline {
-        if meta.get_stream_epoch(s_hb).await.unwrap().0 >= 1 {
+        if meta.get_stream_epoch(s_hb).await.unwrap().0 >= 2 {
             let exts = sm_client.describe_stream(s_hb, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 1 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
             {
                 hb_recovered = true;
                 break;
@@ -1213,10 +1213,10 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
     };
 
     // Simulate fallback seal lowering E1 to [0, 4) (commit_pending=1) and
-    // allocating E2 on `other_addr` at epoch 1 WITHOUT yet delivering Phase 2 Commit
+    // allocating E2 on `other_addr` at epoch 2 WITHOUT yet delivering Phase 2 Commit
     // to `primary_addr` (so `primary_addr` still holds all 10 "old-*" records!).
     let res = meta
-        .bump_epoch_and_seal_allocate(stream_id, Epoch(0), e1, 4, &[(other_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(stream_id, Epoch(1), e1, 4, &[(other_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let e2 = match res {
@@ -1237,7 +1237,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
                 config: common::types::StreamConfig {
                     stream_id,
                     replication_factor: 1,
-                    epoch: Epoch(1),
+                    epoch: Epoch(2),
                     storage_class: StorageClass::Memory,
                     policy: ExtentPolicy::default(),
                 },
@@ -1259,7 +1259,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
             rpc::frame::VariableHeader::SealExtentNodePrepare {
                 request_id: 98,
                 stream_id,
-                epoch: Epoch(0),
+                epoch: Epoch(1),
                 extent_id_from: e1,
                 start_offset: 0,
             },
@@ -1438,11 +1438,11 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     // before Secondaries ever received E2.
     let e2_k = common::types::ExtentId(e1_k.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_killed, Epoch(0), e1_k, 0, 4, e2_k)
+        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, e2_k)
             .await
             .unwrap()
     );
-    meta.record_extent_progress(s_killed, Epoch(0), e2_k, 9)
+    meta.record_extent_progress(s_killed, Epoch(1), e2_k, 9)
         .await
         .unwrap();
 
@@ -1457,10 +1457,10 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     meta.mark_node_dead(&k_name).await.unwrap();
 
     let (ep_k, _) = sm_client
-        .seal(s_killed, Epoch(0))
+        .seal(s_killed, Epoch(1))
         .await
         .expect("seal after killed Primary must succeed via Secondary fallback");
-    assert_eq!(ep_k, Epoch(1));
+    assert_eq!(ep_k, Epoch(2));
     assert_disjoint_monotonic_extents(&meta, s_killed).await;
 
     // Append Epoch-1 records at offsets 4..10 and verify none are shadowed by phantom E2!
@@ -1504,11 +1504,11 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     }
     let e2_r = common::types::ExtentId(e1_r.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_restarted, Epoch(0), e1_r, 0, 5, e2_r)
+        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, e2_r)
             .await
             .unwrap()
     );
-    meta.record_extent_progress(s_restarted, Epoch(0), e2_r, 12)
+    meta.record_extent_progress(s_restarted, Epoch(1), e2_r, 12)
         .await
         .unwrap();
 
@@ -1524,10 +1524,10 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     sleep(Duration::from_millis(500)).await;
 
     let (ep_r, _) = sm_client
-        .seal(s_restarted, Epoch(0))
+        .seal(s_restarted, Epoch(1))
         .await
         .expect("RF=3 seal after in-place restarted Primary must succeed via 2 Secondaries");
-    assert_eq!(ep_r, Epoch(1));
+    assert_eq!(ep_r, Epoch(2));
     assert_disjoint_monotonic_extents(&meta, s_restarted).await;
 
     for i in 5..12u64 {

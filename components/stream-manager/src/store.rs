@@ -11,7 +11,8 @@ use common::config::{
 };
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
+    Epoch, ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, Offset, Opcode, StorageClass,
+    StreamConfig, StreamId,
 };
 use futures_util::future;
 use log::{error, info, warn};
@@ -850,7 +851,7 @@ impl StreamManagerStore {
                     policy,
                     0,
                     &replicas,
-                    Epoch(0),
+                    INITIAL_STREAM_EPOCH,
                 )
                 .await?;
 
@@ -871,7 +872,7 @@ impl StreamManagerStore {
             let config = StreamConfig {
                 stream_id,
                 replication_factor: node_addrs.len() as u8,
-                epoch: Epoch(0),
+                epoch: INITIAL_STREAM_EPOCH,
                 storage_class,
                 policy,
             };
@@ -926,7 +927,7 @@ impl StreamManagerStore {
                     request_id: frame.request_id(),
                     stream_id,
                     extent_id,
-                    epoch: Epoch(0),
+                    epoch: INITIAL_STREAM_EPOCH,
                     primary_addr: Bytes::from(primary_addr),
                 },
                 None,

@@ -162,11 +162,11 @@ async fn multi_sm_leadership_failover() {
     // Wait for SM to mark the dead EN, then trigger client-driven seal.
     sleep(Duration::from_secs(6)).await;
 
-    // Client-driven seal: seal the stream at epoch 0.
+    // Client-driven seal: seal the stream at its initial epoch.
     let sm2_client = StreamClient::connect(&sm2_addr)
         .await
         .expect("connect to SM-2");
-    let seal_result = sm2_client.seal(stream_id, Epoch(0)).await;
+    let seal_result = sm2_client.seal(stream_id, Epoch(1)).await;
     info!("Phase 6: seal result: {:?}", seal_result);
 
     let extents = sm2_client

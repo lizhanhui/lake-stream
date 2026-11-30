@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::StreamClient;
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StorageClass};
+use common::types::{ExtentId, ExtentPolicy, Offset, StorageClass};
 use log::info;
 use sqlx::mysql::MySqlPoolOptions;
 
@@ -101,7 +101,7 @@ async fn main() {
         .await
         .expect("failed to connect to StreamManager");
 
-    let (stream_id, extent_id, _epoch, primary_addr) = stream_manager_client
+    let (stream_id, extent_id, initial_epoch, primary_addr) = stream_manager_client
         .create_stream(
             "example-stream",
             2,
@@ -132,7 +132,7 @@ async fn main() {
     info!("[5] Appending {} messages to stream...", messages.len());
     for msg in &messages {
         let offset = extent_node_client
-            .append(stream_id, Epoch(0), Bytes::from(msg.clone()))
+            .append(stream_id, initial_epoch, Bytes::from(msg.clone()))
             .await
             .expect("append failed");
         info!("    Appended \"{}\" at offset {}", msg, offset.offset.0);
@@ -165,7 +165,7 @@ async fn main() {
 
     // ── 9. Seal extent via StreamManager (epoch-based seal) ──
     let (new_epoch, new_primary_addr) = stream_manager_client
-        .seal(stream_id, Epoch(0))
+        .seal(stream_id, initial_epoch)
         .await
         .expect("seal failed");
     let sealed_count = messages.len() as u32;
@@ -196,7 +196,7 @@ async fn main() {
     );
     for msg in &new_messages {
         let offset = extent_node_client_2
-            .append(stream_id, Epoch(0), Bytes::from(msg.clone()))
+            .append(stream_id, new_epoch, Bytes::from(msg.clone()))
             .await
             .expect("append after seal failed");
         info!("    Appended \"{}\" at offset {}", msg, offset.offset.0);

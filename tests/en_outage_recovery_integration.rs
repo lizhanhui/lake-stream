@@ -115,7 +115,7 @@ async fn client_recovers_after_primary_killed() {
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _extent_id, _epoch, primary_addr) = sm_client
+    let (stream_id, _extent_id, initial_epoch, primary_addr) = sm_client
         .create_stream(
             "test-primary-outage",
             3,
@@ -128,7 +128,7 @@ async fn client_recovers_after_primary_killed() {
 
     // Append some messages before the outage.
     let client = StreamClient::connect(&primary_addr).await.unwrap();
-    let appended_before = append_messages(&client, stream_id, Epoch(0), 0, 10).await;
+    let appended_before = append_messages(&client, stream_id, initial_epoch, 0, 10).await;
     assert_eq!(
         appended_before, 10,
         "should append 10 messages before outage"
@@ -145,7 +145,7 @@ async fn client_recovers_after_primary_killed() {
     let mut appended_after_kill = 0;
     for i in 10..100 {
         match client
-            .append(stream_id, Epoch(0), Bytes::from(format!("msg-{i}")))
+            .append(stream_id, initial_epoch, Bytes::from(format!("msg-{i}")))
             .await
         {
             Ok(_) => appended_after_kill += 1,
@@ -168,7 +168,7 @@ async fn client_recovers_after_primary_killed() {
     // Client-driven recovery: client observed append error, now seals by epoch on SM.
     // SM seals secondaries (primary is dead), allocates new extent with degraded RF.
     let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
-    let seal_result = sm_client2.seal(stream_id, Epoch(0)).await;
+    let seal_result = sm_client2.seal(stream_id, initial_epoch).await;
     info!("[test] seal result: {:?}", seal_result);
 
     // Discover the new primary via describe_stream.
@@ -288,7 +288,7 @@ async fn client_recovers_after_secondary_killed() {
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _extent_id, _epoch, primary_addr) = sm_client
+    let (stream_id, _extent_id, initial_epoch, primary_addr) = sm_client
         .create_stream(
             "test-secondary-outage",
             3,
@@ -301,7 +301,7 @@ async fn client_recovers_after_secondary_killed() {
 
     // Append some messages before the outage.
     let client = StreamClient::connect(&primary_addr).await.unwrap();
-    let appended_before = append_messages(&client, stream_id, Epoch(0), 0, 10).await;
+    let appended_before = append_messages(&client, stream_id, initial_epoch, 0, 10).await;
     assert_eq!(
         appended_before, 10,
         "should append 10 messages before outage"

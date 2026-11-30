@@ -89,7 +89,7 @@ async fn cluster_client_and_sm_atomicity() {
         )
         .await
         .expect("retry CreateStream with same name should succeed");
-    assert_eq!(epoch, Epoch(0));
+    assert_eq!(epoch, Epoch(1));
 
     for i in 0..5u64 {
         let res = cluster
@@ -110,15 +110,15 @@ async fn cluster_client_and_sm_atomicity() {
     // ── 3. Concurrent epoch seals fence cleanly (no double bump) ──
     let c1 = StreamClient::connect(&sm_addr).await.unwrap();
     let c2 = StreamClient::connect(&sm_addr).await.unwrap();
-    let (r1, r2) = tokio::join!(c1.seal(stream_id, Epoch(0)), c2.seal(stream_id, Epoch(0)));
+    let (r1, r2) = tokio::join!(c1.seal(stream_id, Epoch(1)), c2.seal(stream_id, Epoch(1)));
     let (ep1, _) = r1.expect("first concurrent seal should succeed");
     let (ep2, _) = r2.expect("second concurrent seal should observe advanced epoch");
-    assert_eq!(ep1, Epoch(1), "epoch should advance strictly once");
-    assert_eq!(ep2, Epoch(1), "concurrent seal must not double-bump epoch");
+    assert_eq!(ep1, Epoch(2), "epoch should advance strictly once");
+    assert_eq!(ep2, Epoch(2), "concurrent seal must not double-bump epoch");
     assert_eq!(
         meta.get_stream_epoch(stream_id).await.unwrap(),
-        Epoch(1),
-        "DB stream.epoch must be 1, never 2"
+        Epoch(2),
+        "DB stream.epoch must be 2, never 3"
     );
 
     // ClusterClient transparently refreshes its route on the new epoch.
@@ -126,7 +126,7 @@ async fn cluster_client_and_sm_atomicity() {
         .append(stream_id, Bytes::from_static(b"after-seal"))
         .await
         .expect("ClusterClient should refresh route and append on new epoch");
-    assert_eq!(after_seal.epoch, Epoch(1));
+    assert_eq!(after_seal.epoch, Epoch(2));
     assert_eq!(after_seal.offset, Offset(5));
 
     // Cross-extent read via ClusterClient spans sealed extent 1 [0..5) and active extent 2 [5..6).
@@ -141,13 +141,13 @@ async fn cluster_client_and_sm_atomicity() {
 
     // ── 4. record_extent_sealed stores explicit start_offset directly ──
     assert!(
-        meta.record_extent_sealed(stream_id, Epoch(1), ExtentId(10), 500, 600, ExtentId(11))
+        meta.record_extent_sealed(stream_id, Epoch(2), ExtentId(10), 500, 600, ExtentId(11))
             .await
             .unwrap()
     );
     meta.reconcile_extents(
         stream_id,
-        Epoch(1),
+        Epoch(2),
         &[(ExtentId(10), 500, 600, ExtentState::Sealed)],
     )
     .await
@@ -164,7 +164,7 @@ async fn cluster_client_and_sm_atomicity() {
 
     // ── 5. record_extent_flushed persists s3_key and flushed_at ──
     let expected_key = format!("prod/data/{}/0_5.dat", stream_id.0);
-    meta.record_extent_flushed(stream_id, Epoch(0), extent_id, 0, 5, Some(&expected_key))
+    meta.record_extent_flushed(stream_id, Epoch(1), extent_id, 0, 5, Some(&expected_key))
         .await
         .unwrap();
 
@@ -273,7 +273,7 @@ async fn topology_aware_connect_and_replica_spreading() {
 
     // Create an RF=3 stream: replicas MUST span all 3 distinct AZs (az-1, az-2, az-3).
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _, _, _) = sm_client
+    let (stream_id, _, ep, _) = sm_client
         .create_stream(
             "topology-spread-rf3",
             3,
@@ -283,7 +283,7 @@ async fn topology_aware_connect_and_replica_spreading() {
         .await
         .expect("create RF=3 stream");
 
-    let replicas = meta.get_replicas(stream_id, Epoch(0)).await.unwrap();
+    let replicas = meta.get_replicas(stream_id, ep).await.unwrap();
     assert_eq!(replicas.len(), 3);
     let mut picked_azs: Vec<String> = replicas
         .iter()

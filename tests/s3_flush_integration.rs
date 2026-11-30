@@ -259,7 +259,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
 
     // Create stream RF=2, StorageClass::S3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, primary_addr) = sm_client
+    let (stream_id, _eid, epoch, primary_addr) = sm_client
         .create_stream(
             "test-s3-flush",
             2,
@@ -272,12 +272,12 @@ async fn primary_flushes_sealed_extent_to_s3() {
 
     // Append messages.
     let client = StreamClient::connect(&primary_addr).await.unwrap();
-    let appended = append_messages(&client, stream_id, Epoch(0), 0, 100).await;
+    let appended = append_messages(&client, stream_id, epoch, 0, 100).await;
     assert_eq!(appended, 100, "should append all 100 messages");
     info!("[test] Appended 100 messages");
 
     // Seal via SM.
-    let seal_result = sm_client.seal(stream_id, Epoch(0)).await;
+    let seal_result = sm_client.seal(stream_id, epoch).await;
     info!("[test] Seal result: {:?}", seal_result);
 
     // Wait for flush.
@@ -333,7 +333,7 @@ async fn dr_flush_after_primary_killed() {
 
     // Create stream RF=3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, primary_addr) = sm_client
+    let (stream_id, _eid, epoch, primary_addr) = sm_client
         .create_stream(
             "test-dr-flush",
             3,
@@ -346,7 +346,7 @@ async fn dr_flush_after_primary_killed() {
 
     // Append messages.
     let client = StreamClient::connect(&primary_addr).await.unwrap();
-    let appended = append_messages(&client, stream_id, Epoch(0), 0, 50).await;
+    let appended = append_messages(&client, stream_id, epoch, 0, 50).await;
     assert_eq!(appended, 50, "should append all 50 messages");
     info!("[test] Appended 50 messages");
 
@@ -361,7 +361,7 @@ async fn dr_flush_after_primary_killed() {
 
     // Client-driven seal triggers fallback seal + immediate DR flush.
     let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
-    let seal_result = sm_client2.seal(stream_id, Epoch(0)).await;
+    let seal_result = sm_client2.seal(stream_id, epoch).await;
     info!("[test] Seal result: {:?}", seal_result);
 
     // Wait for DR flush to complete.
@@ -522,7 +522,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
     }
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+    sm_client.seal(stream_id, Epoch(1)).await.expect("seal");
 
     let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
     assert!(flushed, "extent should be flushed within 30s");
@@ -636,7 +636,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
     }
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+    sm_client.seal(stream_id, Epoch(1)).await.expect("seal");
 
     let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
     assert!(flushed, "extent should be flushed within 30s");
@@ -734,7 +734,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         setup_cluster_with_s3(1, &profile, &bucket, &namespace, path_style).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, primary_addr) = sm_client
+    let (stream_id, _eid, epoch, primary_addr) = sm_client
         .create_stream(
             "test-graceful-shutdown-s3-drain",
             1,
@@ -756,11 +756,11 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
     let payload = Bytes::from(vec![b'x'; 256]);
     for _ in 0..20 {
         en_client
-            .append(stream_id, Epoch(0), payload.clone())
+            .append(stream_id, epoch, payload.clone())
             .await
             .expect("append");
     }
-    sm_client.seal(stream_id, Epoch(0)).await.expect("seal");
+    sm_client.seal(stream_id, epoch).await.expect("seal");
 
     let primary_en = en_map.remove(&primary_addr).expect("primary EN in map");
     primary_en.stop().await;
@@ -858,10 +858,9 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
 
     let mut created_keys: Vec<String> = Vec::new();
 
-    // Create 3 S3 streams:
+    // Create 2 initial RF=2 S3 streams:
     // - s_resume (RF=2): verifies resumed appends after TimeBasedFlush + TTL eviction on live Primary
     // - s_rf2 (RF=2): verifies Primary kill + seal + recovery after TimeBasedFlush + TTL eviction
-    // - s_rf3 (RF=3): verifies Primary kill + 2-Secondary quorum seal + recovery after TTL eviction
     let (s_resume, _, _, _) = cluster
         .create_stream(
             "carbon003-rf2-resume",
@@ -880,17 +879,8 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
         )
         .await
         .unwrap();
-    let (s_rf3, _, _, pri_rf3) = cluster
-        .create_stream(
-            "carbon003-rf3-failover",
-            3,
-            StorageClass::S3,
-            ExtentPolicy::default(),
-        )
-        .await
-        .unwrap();
 
-    for sid in [s_resume, s_rf2, s_rf3] {
+    for sid in [s_resume, s_rf2] {
         for i in 0..20u64 {
             let r = cluster
                 .append(sid, Bytes::from(format!("idle-{}-msg-{i}", sid.0)))
@@ -903,7 +893,7 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
     // Wait until TimeBasedFlush seals E1 [0, 20), opens E2 [20, 20) Active in MySQL,
     // uploads E1 to S3 (`Flushed`), AND wait >1.5s more so `flushed_cache_ttl_secs = 1`
     // evicts E1 from all Secondaries' RAM while E2 only exists on Primaries!
-    for sid in [s_resume, s_rf2, s_rf3] {
+    for sid in [s_resume, s_rf2] {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let exts = sm_client.describe_stream(sid, 0).await.unwrap();
@@ -948,10 +938,10 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
     //    and reads all 0..25 seamlessly across S3 cold storage + new Primary RAM!
     en_map.remove(&pri_rf2).unwrap().kill();
     let (new_ep_rf2, _) = sm_client
-        .seal(s_rf2, Epoch(0))
+        .seal(s_rf2, Epoch(1))
         .await
         .expect("CARBON-003: RF=2 idle S3 stream must seal cleanly after TTL eviction");
-    assert!(new_ep_rf2.0 >= 1);
+    assert!(new_ep_rf2.0 >= 2);
     for i in 20..25u64 {
         let r = cluster
             .append(s_rf2, Bytes::from(format!("idle-{}-msg-{i}", s_rf2.0)))
@@ -965,19 +955,66 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
         assert_eq!(rec.as_ref(), format!("idle-{}-msg-{i}", s_rf2.0).as_bytes());
     }
 
-    // 3. If `pri_rf3` was distinct from `pri_rf2`, kill `pri_rf3` now (3 surviving ENs -> RF=3
-    //    2-Secondary seal quorum + replacement placement!).
-    if let Some(en3) = en_map.remove(&pri_rf3) {
-        // Add one replacement EN first so 3 alive ENs remain after killing pri_rf3.
-        let extra = make_fast_ttl_en().await;
-        en_map.insert(extra.addr().to_string(), extra);
-        sleep(Duration::from_millis(600)).await;
-        en3.kill();
+    // 3. RF=3 failover after TimeBasedFlush + TTL eviction: wait until dead `pri_rf2`
+    //    is marked Dead, add a replacement EN, create `s_rf3` on 3 guaranteed-alive ENs,
+    //    wait for flush + TTL eviction, kill `pri_rf3`, and verify 2-Secondary quorum seal!
+    let extra = make_fast_ttl_en().await;
+    en_map.insert(extra.addr().to_string(), extra);
+    let dead_wait = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < dead_wait {
+        if !store.is_node_alive_by_addr(&pri_rf2).await.unwrap_or(true) {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
     }
-    let (new_ep_rf3, _) = sm_client.seal(s_rf3, Epoch(0)).await.expect(
+    sleep(Duration::from_millis(400)).await;
+
+    let (s_rf3, _, _, pri_rf3) = cluster
+        .create_stream(
+            "carbon003-rf3-failover",
+            3,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    for i in 0..20u64 {
+        let r = cluster
+            .append(s_rf3, Bytes::from(format!("idle-{}-msg-{i}", s_rf3.0)))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+    let rf3_flush_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let exts = sm_client.describe_stream(s_rf3, 0).await.unwrap();
+        let has_flushed_e1 = exts
+            .iter()
+            .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);
+        let has_active_e2 = exts
+            .iter()
+            .any(|e| e.state == ExtentState::Active && e.start_offset == 20);
+        if has_flushed_e1 && has_active_e2 {
+            for e in &exts {
+                if let Some(ref k) = e.s3_key {
+                    created_keys.push(k.clone());
+                }
+            }
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rf3_flush_deadline,
+            "timed out waiting for TimeBasedFlush + S3 upload on stream {s_rf3}: {exts:?}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+    sleep(Duration::from_millis(1800)).await;
+
+    en_map.remove(&pri_rf3).unwrap().kill();
+    let (new_ep_rf3, _) = sm_client.seal(s_rf3, Epoch(1)).await.expect(
         "CARBON-003: RF=3 idle S3 stream must seal cleanly across 2 TTL-evicted Secondaries",
     );
-    assert!(new_ep_rf3.0 >= 1);
+    assert!(new_ep_rf3.0 >= 2);
     for i in 20..25u64 {
         let r = cluster
             .append(s_rf3, Bytes::from(format!("idle-{}-msg-{i}", s_rf3.0)))
@@ -1295,7 +1332,7 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
     // crashing or flush_tx saturation dropped initial upload) without triggering
     // EN's autonomous flush.
     assert!(
-        meta.record_extent_sealed(stream_id, Epoch(0), e1, 0, 12, common::types::ExtentId(0))
+        meta.record_extent_sealed(stream_id, Epoch(1), e1, 0, 12, common::types::ExtentId(0))
             .await
             .unwrap()
     );

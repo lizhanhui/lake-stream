@@ -8,7 +8,7 @@ CREATE TABLE stream (
     cache_extents        SMALLINT UNSIGNED NOT NULL DEFAULT 4,
     enable_extent_pool   TINYINT UNSIGNED NOT NULL DEFAULT 0,
     storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    epoch                INT NOT NULL DEFAULT 0,
+    epoch                INT NOT NULL DEFAULT 1,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
 );
@@ -27,7 +27,7 @@ CREATE TABLE stream_replica (
 
 CREATE TABLE extent (
     stream_id      INT UNSIGNED NOT NULL,
-    epoch          INT NOT NULL DEFAULT 0,
+    epoch          INT NOT NULL DEFAULT 1,
     extent_id      INT NOT NULL,
     start_offset   BIGINT NOT NULL,
     end_offset     BIGINT NOT NULL DEFAULT 0,

@@ -304,7 +304,7 @@ Every `heartbeat_interval_ms` (`5s`), `StreamManagerClient::update_session` iter
 
 ### `CARBON-011` — P2: `Epoch(0)` wildcard in `handle_append` / `handle_append_batch_inner` bypasses `EpochStale` fencing for initial-epoch zombie writers
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/store/append.rs:70-79`, `1602-1615`
   - `components/stream-manager/src/store.rs:853`, `874`, `929` (`handle_create_stream`)
