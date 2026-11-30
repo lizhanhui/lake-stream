@@ -1,11 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use common::config::{
-    DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY,
-};
+use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
 use common::errors::StorageError;
-use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StreamId};
+use common::types::{Epoch, ExtentId, Offset, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
@@ -42,11 +40,13 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle ForwardInitExtent (0x0B, flag=0x01) — init-extent notification.
+    /// Handle ForwardInitExtent (0x05, flag=0x01) — within-epoch autonomous rollover
+    /// notification sent from Primary to already-registered Secondaries.
     ///
-    /// Ensures the stream exists (creating it if needed), then registers the
-    /// extent with the primary's actual capacity and adaptive config.
-    /// Fire-and-forget: no response.
+    /// Initial epoch membership is established eagerly by Stream Manager via
+    /// `RegisterExtent`. Consequently, `ForwardInitExtent` NEVER creates a stream
+    /// or initializes a new epoch; it strictly advances an existing Secondary from
+    /// `extent_id - 1` to `extent_id` within the exact same `epoch`.
     pub(crate) fn handle_forward_init_extent(&self, frame: Frame) {
         let (
             stream_id,
@@ -54,12 +54,12 @@ impl ExtentNodeStore {
             epoch,
             start_offset,
             extent_capacity,
-            cache_extents,
-            min_extent_capacity,
-            max_extent_capacity,
-            extent_growth_factor,
-            storage_class,
-            enable_extent_pool,
+            _cache_extents,
+            _min_extent_capacity,
+            _max_extent_capacity,
+            _extent_growth_factor,
+            _storage_class,
+            _enable_extent_pool,
         ) = match &frame.variable_header {
             VariableHeader::ForwardInitExtent {
                 stream_id,
@@ -103,26 +103,6 @@ impl ExtentNodeStore {
             return;
         }
 
-        // Normalize: 0 means use default; clamp bounds into valid range.
-        let min_extent_capacity = if min_extent_capacity == 0 {
-            DEFAULT_MIN_EXTENT_CAPACITY
-        } else {
-            min_extent_capacity.clamp(
-                common::config::MIN_EXTENT_CAPACITY_FLOOR,
-                DEFAULT_MAX_EXTENT_CAPACITY,
-            )
-        };
-        let max_extent_capacity = if max_extent_capacity == 0 {
-            DEFAULT_MAX_EXTENT_CAPACITY
-        } else {
-            max_extent_capacity.clamp(min_extent_capacity, DEFAULT_MAX_EXTENT_CAPACITY)
-        };
-        let extent_growth_factor = if extent_growth_factor == 0 {
-            DEFAULT_EXTENT_GROWTH_FACTOR
-        } else {
-            extent_growth_factor
-        };
-
         let _transition = self.role_transition.write().unwrap();
         if self.is_epoch_sealed(stream_id, epoch) {
             warn!(
@@ -138,53 +118,54 @@ impl ExtentNodeStore {
             );
             return;
         }
-        self.clear_older_forward_quarantine(stream_id, epoch);
-        let existing = self.replicas.pin().get(&stream_id).map(Arc::clone);
+        let Some(existing) = self.replicas.pin().get(&stream_id).map(Arc::clone) else {
+            warn!(
+                "ignoring ForwardInitExtent for unregistered stream={}, extent={}, epoch={} — quarantining",
+                stream_id, extent_id, epoch,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
+            return;
+        };
 
-        // A stale init must never demote a newer assignment. A current Primary
-        // also ignores same-epoch init from a peer; the SM registration wins.
-        if existing.as_ref().is_some_and(|replica| {
-            replica.epoch.0 > epoch.0 || (replica.is_primary() && replica.epoch == epoch)
-        }) {
+        // A stale init must never demote a newer assignment, and a current Primary
+        // ignores same-epoch init from a peer.
+        if existing.epoch.0 > epoch.0 || (existing.is_primary() && existing.epoch == epoch) {
             warn!(
                 "ignoring stale/conflicting ForwardInitExtent: stream={}, extent={}, epoch={}",
                 stream_id, extent_id, epoch,
             );
             return;
         }
-        if existing.as_ref().is_some_and(|replica| {
-            !replica.is_primary() && replica.epoch == epoch && replica.extent_id == extent_id
-        }) {
-            // Exact duplicate delivery is idempotent. The first init remains
-            // authoritative for immutable extent metadata and stream policy.
+        // New epochs must be established eagerly via RegisterExtent, never via ForwardInitExtent.
+        if existing.epoch.0 < epoch.0 {
+            warn!(
+                "ignoring ForwardInitExtent for unregistered epoch: stream={}, extent={}, epoch={} (local epoch={}) — quarantining",
+                stream_id, extent_id, epoch, existing.epoch,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
             return;
         }
-        if existing
-            .as_ref()
-            .is_some_and(|replica| replica.epoch == epoch && replica.extent_id.0 > extent_id.0)
-        {
+        if existing.extent_id == extent_id {
+            // Exact duplicate delivery is idempotent.
+            return;
+        }
+        if existing.extent_id.0 > extent_id.0 {
             return;
         }
 
-        let mut prev_extent_to_seal: Option<ExtentId> = None;
-        if let Some(replica) = existing
-            .as_ref()
-            .filter(|replica| !replica.is_primary() && replica.epoch == epoch)
-        {
-            let contiguous = self
-                .streams
-                .pin()
-                .get(&stream_id)
-                .is_some_and(|stream| stream.max_offset() == start_offset);
-            if extent_id.0 != replica.extent_id.0.saturating_add(1) || !contiguous {
-                warn!(
-                    "ForwardInitExtent successor mismatch; quarantining stream={}, extent={}, epoch={}",
-                    stream_id, extent_id, epoch,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                return;
-            }
-            prev_extent_to_seal = Some(replica.extent_id);
+        let prev_eid = existing.extent_id;
+        let contiguous = self
+            .streams
+            .pin()
+            .get(&stream_id)
+            .is_some_and(|stream| stream.max_offset() == start_offset);
+        if extent_id.0 != prev_eid.0.saturating_add(1) || !contiguous {
+            warn!(
+                "ForwardInitExtent successor mismatch; quarantining stream={}, extent={}, prev={}, start_offset={}, epoch={}",
+                stream_id, extent_id, prev_eid, start_offset, epoch,
+            );
+            self.quarantine_forwarding(stream_id, epoch);
+            return;
         }
 
         if self
@@ -198,40 +179,10 @@ impl ExtentNodeStore {
             return;
         }
 
-        // Publish Secondary authority before changing stream state. Appends that
-        // race with this transition fail closed as NotPrimary.
-        let replication_factor = existing
-            .as_ref()
-            .map_or(0, |replica| replica.replication_factor);
-        self.replicas.pin().insert(
-            stream_id,
-            Arc::new(ReplicaInfo {
-                stream_id,
-                extent_id,
-                epoch,
-                role: 1,
-                replication_factor,
-                replica_addrs: Vec::new(),
-            }),
-        );
-
-        let is_new = self.try_create_stream(
-            stream_id,
-            storage_class,
-            &ExtentPolicy {
-                cache: cache_extents,
-                min_capacity: min_extent_capacity,
-                max_capacity: max_extent_capacity,
-                scale_factor: extent_growth_factor,
-                enable_extent_pool,
-            },
-        );
-        // Finding 10: Seal the predecessor extent on autonomous same-epoch
-        // transitions so at most one extent remains Active per stream and any
-        // already-received ForwardChecksum can verify immediately.
-        if let Some(prev_eid) = prev_extent_to_seal
-            && let Some(stream) = self.streams.pin().get(&stream_id)
-        {
+        // Seal the predecessor extent on autonomous same-epoch transitions so at
+        // most one extent remains Active per stream and any already-received
+        // ForwardChecksum can verify immediately.
+        if let Some(stream) = self.streams.pin().get(&stream_id) {
             let mut crc_mismatch = false;
             stream.with_extent(prev_eid, |ext| {
                 if !ext.is_sealed() {
@@ -259,6 +210,9 @@ impl ExtentNodeStore {
                 self.quarantine_forwarding(stream_id, epoch);
                 return;
             }
+        } else {
+            self.quarantine_forwarding(stream_id, epoch);
+            return;
         }
 
         if !self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity) {
@@ -269,35 +223,23 @@ impl ExtentNodeStore {
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
-        if let Some(stream) = self.streams.pin().get(&stream_id) {
-            stream.set_epoch(epoch);
-            stream.set_downstream_txs(Vec::new());
-            stream.deactivate_ack_queue();
-        }
 
-        if is_new {
-            info!(
-                "ForwardInitExtent (new stream): stream={}, extent={}, start_offset={}, capacity={}, min={}, max={}, gf={}",
+        self.replicas.pin().insert(
+            stream_id,
+            Arc::new(ReplicaInfo {
                 stream_id,
                 extent_id,
-                start_offset,
-                extent_capacity,
-                min_extent_capacity,
-                max_extent_capacity,
-                extent_growth_factor,
-            );
-        } else {
-            info!(
-                "ForwardInitExtent: stream={}, extent={}, start_offset={}, capacity={}, min={}, max={}, gf={}",
-                stream_id,
-                extent_id,
-                start_offset,
-                extent_capacity,
-                min_extent_capacity,
-                max_extent_capacity,
-                extent_growth_factor,
-            );
-        }
+                epoch,
+                role: existing.role,
+                replication_factor: existing.replication_factor,
+                replica_addrs: Vec::new(),
+            }),
+        );
+
+        info!(
+            "ForwardInitExtent (rollover): stream={}, prev={}, extent={}, start_offset={}, capacity={}",
+            stream_id, prev_eid, extent_id, start_offset, extent_capacity,
+        );
     }
 
     /// Register an extent on a stream if it doesn't already exist, enforcing the
@@ -864,15 +806,35 @@ impl ExtentNodeStore {
     }
 
     /// Handle ForwardFlushed (0x05, flag=0x03) — extent flushed to S3 notification.
-    pub(crate) fn handle_forward_flushed(&self, frame: Frame) {
-        let (stream_id, extent_id, epoch) = match &frame.variable_header {
+    /// Returns `ForwardFlushedAck` (idempotent even if extent was already evicted).
+    pub(crate) fn handle_forward_flushed(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, extent_id, epoch) = match &frame.variable_header {
             VariableHeader::ForwardFlushed {
+                request_id,
                 stream_id,
                 extent_id,
                 epoch,
-            } => (*stream_id, *extent_id, *epoch),
-            _ => return,
+            } => (*request_id, *stream_id, *extent_id, *epoch),
+            _ => {
+                return Frame::new(
+                    VariableHeader::ForwardFlushedAck {
+                        request_id: frame.request_id(),
+                        stream_id: frame.stream_id(),
+                        extent_id: frame.extent_id(),
+                    },
+                    None,
+                );
+            }
         };
+
+        let ack = Frame::new(
+            VariableHeader::ForwardFlushedAck {
+                request_id,
+                stream_id,
+                extent_id,
+            },
+            None,
+        );
 
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
@@ -882,7 +844,7 @@ impl ExtentNodeStore {
                     "ForwardFlushed for unknown stream {}, extent {}",
                     stream_id, extent_id,
                 );
-                return;
+                return ack;
             }
         };
 
@@ -911,5 +873,6 @@ impl ExtentNodeStore {
                 );
             }
         }
+        ack
     }
 }

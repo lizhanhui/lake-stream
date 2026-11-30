@@ -8,10 +8,12 @@ use rpc::frame::Frame;
 /// Sent to the SM connection task which forwards it as an UPDATE_EXTENT frame.
 #[derive(Debug, Clone)]
 pub enum ExtentUpdate {
-    /// Extent was sealed and a new one created (autonomous extent creation).
+    /// Extent reached write quorum after autonomous seal (`new_extent_id == 0`
+    /// indicates a `SealedOnly` backpressure seal without successor).
     Sealed {
         stream_id: StreamId,
         sealed_extent_id: ExtentId,
+        start_offset: u64,
         end_offset: u64,
         new_extent_id: ExtentId,
         new_extent_capacity: u32,

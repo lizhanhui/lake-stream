@@ -241,6 +241,22 @@ impl Frame {
         )
     }
 
+    pub fn update_extent_error(
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::UpdateExtentError {
+                request_id,
+                stream_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn error_from_request(
         request: &Frame,
         error_code: ErrorCode,
@@ -384,6 +400,21 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::seal_extent_node_resp_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::UpdateExtentSealed {
+                request_id,
+                stream_id,
+                ..
+            }
+            | VariableHeader::UpdateExtentProgress {
+                request_id,
+                stream_id,
+                ..
+            }
+            | VariableHeader::UpdateExtentFlushed {
+                request_id,
+                stream_id,
+                ..
+            } => Self::update_extent_error(*request_id, *stream_id, error_code, message),
             // Never panic on unexpected/non-request frames received from a remote peer.
             _ => Self::connect_ack_error(request.request_id(), error_code, message),
         }

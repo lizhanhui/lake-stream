@@ -1,10 +1,13 @@
-//! Integration tests for `MetadataStore::record_extent_flushed`.
+//! Live MySQL integration tests for `MetadataStore::record_extent_sealed`,
+//! `record_extent_flushed`, and `bump_epoch_and_seal_allocate` under Pillars 1–3:
 //!
-//! `UpdateExtentSealed` and `UpdateExtentFlushed` are independent fire-and-forget
-//! notifications. Their relative ordering at Stream Manager is not guaranteed
-//! (channel backpressure `try_send` drops, SM reconnect between frames, SM
-//! failover splitting the pair). `record_extent_flushed` must therefore be an
-//! upsert that drives the extent row to `Flushed` from any starting state.
+//! - `UpdateExtentSealed` carries explicit `start_offset` and is acknowledged
+//!   before S3 flush begins (`Sealed -> UpdateExtentAck -> Flush -> Flushed`).
+//! - `record_extent_flushed` enforces strict `Sealed -> Flushed` (plus
+//!   idempotent `Flushed -> Flushed`) at exact `(epoch, start_offset, end_offset)`
+//!   and rejects `Active`, missing-row, wrong-epoch, or range-mismatched flushes.
+//! - `bump_epoch_and_seal_allocate` seals cleanly without unreplicated-rollover
+//!   pruning or flushed-floor upward clamping.
 //!
 //! MySQL connection: inherited from `StreamManagerConfig::default().mysql_url()`.
 //!
@@ -80,79 +83,113 @@ async fn record_extent_flushed_ordering_variants() {
 
     let store = fresh_store().await;
 
-    // ── Scenario 1: sealed_then_flushed — baseline, no regression ───────────
-    //
-    // Sequence: record_extent_sealed → record_extent_flushed. Row starts
-    // Active, transitions to Sealed, then to Flushed. Offsets set by seal.
+    // ── Scenario 1: sealed_then_flushed — baseline causal ordering ──────────
     let (s1, e1, ep1) = setup_stream_with_active_extent(&store, "scenario1").await;
     let new_ext1 = ExtentId(e1.0 + 1);
-    store
-        .record_extent_sealed(s1, ep1, e1, 1000, new_ext1)
-        .await
-        .expect("sealed s1");
-    store
-        .record_extent_flushed(s1, ep1, e1, 0, 1000, None)
-        .await
-        .expect("flushed s1");
+    assert!(
+        store
+            .record_extent_sealed(s1, ep1, e1, 0, 1000, new_ext1)
+            .await
+            .expect("sealed s1")
+    );
+    assert!(
+        store
+            .record_extent_flushed(s1, ep1, e1, 0, 1000, Some("ns/data/1/0_1000.dat"))
+            .await
+            .expect("flushed s1")
+    );
 
     let snap = get_extent(&store, s1, e1).await;
     assert_eq!(snap.state, ExtentState::Flushed, "s1 final state");
     assert_eq!(snap.start_offset, 0, "s1 start_offset");
     assert_eq!(snap.end_offset, 1000, "s1 end_offset");
     assert_eq!(snap.epoch, ep1);
+    assert_eq!(snap.s3_key.as_deref(), Some("ns/data/1/0_1000.dat"));
 
-    // ── Scenario 2: flushed_then_sealed — out-of-order race ─────────────────
+    // Explicit start_offset on autonomous successor & SealedOnly (new_extent_id=0).
+    let (s1b, e1b, ep1b) = setup_stream_with_active_extent(&store, "scenario1b").await;
+    assert!(
+        store
+            .record_extent_sealed(s1b, ep1b, e1b, 0, 500, ExtentId(0))
+            .await
+            .expect("SealedOnly s1b")
+    );
+    let s1b_exts = store.get_extents(s1b).await.unwrap();
+    assert_eq!(s1b_exts.len(), 1, "SealedOnly must not insert a successor");
+    assert_eq!(s1b_exts[0].state, ExtentState::Sealed);
+    assert_eq!(s1b_exts[0].end_offset, 500);
+    // Stale epoch seal returns Ok(false).
+    assert!(
+        !store
+            .record_extent_sealed(s1b, Epoch(99), e1b, 0, 500, ExtentId(0))
+            .await
+            .expect("stale seal returns Ok(false)")
+    );
+
+    // ── Scenario 2: flushed_on_active_rejected (Pillar 3 strict causal guard) ─
     //
-    // Sequence: record_extent_flushed arrives FIRST (row is still Active),
-    // record_extent_sealed arrives later. The flushed handler must upsert the
-    // row directly to Flushed. The later sealed handler must NOT regress the
-    // state.
+    // Sequence: record_extent_flushed arrives while row is still Active -> must be
+    // rejected (`Ok(false)`), leaving row Active. After record_extent_sealed moves
+    // it to Sealed, record_extent_flushed transitions Sealed → Flushed cleanly.
     let (s2, e2, ep2) = setup_stream_with_active_extent(&store, "scenario2").await;
     let new_ext2 = ExtentId(e2.0 + 1);
-
-    // At this point e2 is Active.
     assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Active);
 
-    store
+    let active_accepted = store
         .record_extent_flushed(s2, ep2, e2, 0, 2048, None)
         .await
-        .expect("flushed s2 out-of-order");
-
-    let after_flushed = get_extent(&store, s2, e2).await;
-    assert_eq!(
-        after_flushed.state,
-        ExtentState::Flushed,
-        "s2 after out-of-order flushed"
+        .expect("flushed on Active must not error");
+    assert!(
+        !active_accepted,
+        "Pillar 3: Active → Flushed out-of-order transition must be rejected"
     );
-    assert_eq!(
-        after_flushed.end_offset, 2048,
-        "s2 adopted end_offset from flush notification"
-    );
+    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Active);
 
-    // Now the late sealed notification arrives.
-    store
-        .record_extent_sealed(s2, ep2, e2, 2048, new_ext2)
-        .await
-        .expect("sealed s2 late");
-
-    let after_late_sealed = get_extent(&store, s2, e2).await;
-    assert_eq!(
-        after_late_sealed.state,
-        ExtentState::Flushed,
-        "s2 must stay Flushed after late sealed"
+    assert!(
+        store
+            .record_extent_sealed(s2, ep2, e2, 0, 2048, new_ext2)
+            .await
+            .expect("sealed s2")
     );
-    assert_eq!(after_late_sealed.end_offset, 2048);
+    assert!(
+        store
+            .record_extent_flushed(s2, ep2, e2, 0, 2048, Some("ns/data/2/0_2048.dat"))
+            .await
+            .expect("flushed s2 after sealed")
+    );
+    let after_sealed_then_flushed = get_extent(&store, s2, e2).await;
+    assert_eq!(after_sealed_then_flushed.state, ExtentState::Flushed);
+    assert_eq!(after_sealed_then_flushed.end_offset, 2048);
+
+    // Late duplicate record_extent_sealed must NOT regress Flushed back to Sealed.
+    assert!(
+        store
+            .record_extent_sealed(s2, ep2, e2, 0, 2048, new_ext2)
+            .await
+            .expect("idempotent duplicate seal")
+    );
+    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Flushed);
 
     // ── Scenario 3: flushed_twice — idempotent ──────────────────────────────
     let (s3, e3, ep3) = setup_stream_with_active_extent(&store, "scenario3").await;
-    store
-        .record_extent_flushed(s3, ep3, e3, 0, 512, None)
-        .await
-        .expect("flushed s3 first");
-    store
-        .record_extent_flushed(s3, ep3, e3, 0, 512, None)
-        .await
-        .expect("flushed s3 second (idempotent)");
+    assert!(
+        store
+            .record_extent_sealed(s3, ep3, e3, 0, 512, ExtentId(e3.0 + 1))
+            .await
+            .expect("seal s3")
+    );
+    assert!(
+        store
+            .record_extent_flushed(s3, ep3, e3, 0, 512, Some("ns/data/3/0_512.dat"))
+            .await
+            .expect("flushed s3 first")
+    );
+    assert!(
+        store
+            .record_extent_flushed(s3, ep3, e3, 0, 512, Some("ns/data/3/0_512.dat"))
+            .await
+            .expect("flushed s3 second (idempotent)")
+    );
 
     let snap3 = get_extent(&store, s3, e3).await;
     assert_eq!(
@@ -163,41 +200,35 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(snap3.end_offset, 512);
 
     // ── Scenario 4: flushed_with_wrong_epoch — stale notification skipped ───
-    //
-    // The extent's epoch is 0. A flush notification carrying a different
-    // epoch must be ignored (both the stream-epoch and extent-epoch guards).
-    let (s4, e4, _ep4) = setup_stream_with_active_extent(&store, "scenario4").await;
-    let wrong_epoch = Epoch(99);
+    let (s4, e4, ep4) = setup_stream_with_active_extent(&store, "scenario4").await;
     store
-        .record_extent_flushed(s4, wrong_epoch, e4, 0, 777, None)
+        .record_extent_sealed(s4, ep4, e4, 0, 777, ExtentId(e4.0 + 1))
         .await
-        .expect("flushed s4 wrong-epoch must not error");
+        .expect("seal s4");
+    let wrong_epoch = Epoch(99);
+    assert!(
+        !store
+            .record_extent_flushed(s4, wrong_epoch, e4, 0, 777, None)
+            .await
+            .expect("flushed s4 wrong-epoch must not error")
+    );
 
     let snap4 = get_extent(&store, s4, e4).await;
     assert_eq!(
         snap4.state,
-        ExtentState::Active,
-        "s4 must remain Active under wrong epoch"
+        ExtentState::Sealed,
+        "s4 must remain Sealed under wrong epoch"
     );
-    assert_eq!(
-        snap4.end_offset, 0,
-        "s4 end_offset unchanged under wrong epoch"
-    );
+    assert_eq!(snap4.end_offset, 777);
 
-    // ── Scenario 5: truncated flush on Sealed extent rejected ───────────────
-    //
-    // Regression test for ChaosBlade P2: a lagging Secondary promoted to Primary
-    // in a newer epoch must never mark a Sealed extent Flushed with a truncated
-    // end_offset < authoritative DB end_offset; only the canonical flush may
-    // finalize Sealed → Flushed.
+    // ── Scenario 5: truncated / wider / mismatched-start flush rejected ─────
     let (s5, e5, ep5) = setup_stream_with_active_extent(&store, "scenario5").await;
     store
-        .record_extent_sealed(s5, ep5, e5, 1000, ExtentId(e5.0 + 1))
+        .record_extent_sealed(s5, ep5, e5, 0, 1000, ExtentId(e5.0 + 1))
         .await
         .expect("seal s5 at 1000");
 
-    // Truncated flush (992 < 1000) must be rejected — returns Ok(false) so SM
-    // does NOT broadcast ForwardFlushed, and extent remains Sealed (#5).
+    // Truncated flush (992 < 1000) must be rejected.
     let truncated_accepted = store
         .record_extent_flushed(s5, ep5, e5, 0, 992, Some("chaos/data/5/0_992.dat"))
         .await
@@ -206,16 +237,30 @@ async fn record_extent_flushed_ordering_variants() {
         !truncated_accepted,
         "truncated flush must return Ok(false) to prevent ForwardFlushed broadcast"
     );
+    // Wider flush (1005 > 1000) must also be rejected.
+    assert!(
+        !store
+            .record_extent_flushed(s5, ep5, e5, 0, 1005, Some("chaos/data/5/0_1005.dat"))
+            .await
+            .unwrap()
+    );
+    // Mismatched start_offset (1 != 0) must also be rejected.
+    assert!(
+        !store
+            .record_extent_flushed(s5, ep5, e5, 1, 1000, Some("chaos/data/5/1_1000.dat"))
+            .await
+            .unwrap()
+    );
     let snap5_truncated = get_extent(&store, s5, e5).await;
     assert_eq!(
         snap5_truncated.state,
         ExtentState::Sealed,
-        "truncated flush must leave extent Sealed"
+        "mismatched flush must leave extent Sealed"
     );
     assert_eq!(snap5_truncated.end_offset, 1000);
     assert!(
         snap5_truncated.s3_key.is_none(),
-        "truncated s3_key must not be stored"
+        "mismatched s3_key must not be stored"
     );
 
     // Wrong-epoch flush must also return Ok(false) (#5).
@@ -304,62 +349,44 @@ async fn record_extent_flushed_ordering_variants() {
         "Newly inserted Sealed reconciled extent must have sealed_at set for DR scan; got {s6_stale_ids:?}"
     );
 
-    // ── Scenario 7: blocking.md #6 — fallback seal after unreplicated rollover ──
-    //
-    // Autonomous rollover persisted ext1 = Sealed [0, 1000) and ext2 = Active [1000, 1000).
-    // Fallback quorum resolves (ext1, 950). bump_epoch_and_seal_allocate must prune
-    // unreplicated ext2, lower ext1 to [0, 950), and start ext3 at 950 with NO overlap.
-    let (s7, e7_1, ep7) = setup_stream_with_active_extent(&store, "scenario7-overlap").await;
-    store.mark_extent_primary_ready(s7, e7_1).await.unwrap();
-    let e7_2 = ExtentId(e7_1.0 + 1);
-    store
-        .record_extent_sealed(s7, ep7, e7_1, 1000, e7_2)
-        .await
-        .expect("autonomous rollover seal at 1000");
-
-    let res7 = store
-        .bump_epoch_and_seal_allocate(s7, ep7, e7_1, 950, &[("127.0.0.1:2".to_string(), 0)], &[])
-        .await
-        .expect("fallback seal at 950");
-    let (e7_3, eff_end7) = match res7 {
-        stream_manager::metadata::EpochSealResult::Sealed {
-            new_extent_id,
-            effective_end_offset,
-            ..
-        } => (new_extent_id, effective_end_offset),
-        other => panic!("expected Sealed, got {other:?}"),
-    };
-    assert_eq!(eff_end7, 950);
-    store.mark_extent_primary_ready(s7, e7_3).await.unwrap();
-
-    let s7_extents = store.get_extents(s7).await.unwrap();
+    // ── Scenario 7: Pillar 3 — missing extent row is rejected (never inserted) ─
+    let (s7, e7_1, ep7) = setup_stream_with_active_extent(&store, "scenario7-missing-row").await;
+    let missing_eid = ExtentId(e7_1.0 + 5);
     assert!(
-        s7_extents.iter().all(|e| e.extent_id != e7_2),
-        "unreplicated successor ext2 must be pruned: {s7_extents:?}"
+        !store
+            .record_extent_flushed(s7, ep7, missing_eid, 0, 100, Some("ns/data/7/0_100.dat"))
+            .await
+            .expect("missing row flush must not error")
     );
-    let snap7_1 = get_extent(&store, s7, e7_1).await;
-    assert_eq!(snap7_1.state, ExtentState::Sealed);
-    assert_eq!(
-        snap7_1.end_offset, 950,
-        "ext1 end_offset must be lowered to 950"
+    assert!(
+        store
+            .get_extents(s7)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.extent_id != missing_eid),
+        "Pillar 3: missing extent row must never be materialized by record_extent_flushed"
     );
-    let snap7_3 = get_extent(&store, s7, e7_3).await;
-    assert_eq!(snap7_3.start_offset, 950);
-    // seek(950) MUST resolve to new active ext3 (not overlapping ext1)!
-    let sought = store.seek_extent(s7, 950).await.unwrap().unwrap();
-    assert_eq!(sought.extent_id, e7_3.0);
 
-    // ── Scenario 8: blocking.md #6 — fallback seal clamps above Flushed S3 floor ──
-    let (s8, e8_1, ep8) = setup_stream_with_active_extent(&store, "scenario8-flushed-floor").await;
-    store
-        .record_extent_flushed(s8, ep8, e8_1, 0, 1000, Some("ns/data/8/0_1000.dat"))
-        .await
-        .unwrap();
+    // ── Scenario 8: Quorum-backed epoch seal reconciles predecessors cleanly ──
+    let (s8, e8_1, ep8) = setup_stream_with_active_extent(&store, "scenario8-reconcile").await;
+    store.mark_extent_primary_ready(s8, e8_1).await.unwrap();
+    let e8_2 = ExtentId(e8_1.0 + 1);
     let res8 = store
-        .bump_epoch_and_seal_allocate(s8, ep8, e8_1, 950, &[("127.0.0.1:2".to_string(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s8,
+            ep8,
+            e8_2,
+            1500,
+            &[("127.0.0.1:2".to_string(), 0)],
+            &[
+                (e8_1, 0, 1000, ExtentState::Sealed),
+                (e8_2, 1000, 1500, ExtentState::Sealed),
+            ],
+        )
         .await
-        .expect("fallback seal with flushed floor");
-    let (e8_2, eff_end8) = match res8 {
+        .expect("reconciled epoch seal");
+    let (e8_3, eff_end8) = match res8 {
         stream_manager::metadata::EpochSealResult::Sealed {
             new_extent_id,
             effective_end_offset,
@@ -367,12 +394,18 @@ async fn record_extent_flushed_ordering_variants() {
         } => (new_extent_id, effective_end_offset),
         other => panic!("expected Sealed, got {other:?}"),
     };
-    assert_eq!(
-        eff_end8, 1000,
-        "fallback seal must clamp effective_end_offset up to Flushed S3 floor 1000"
-    );
+    assert_eq!(eff_end8, 1500);
+    store.mark_extent_primary_ready(s8, e8_3).await.unwrap();
+    let snap8_1 = get_extent(&store, s8, e8_1).await;
+    assert_eq!(snap8_1.state, ExtentState::Sealed);
+    assert_eq!((snap8_1.start_offset, snap8_1.end_offset), (0, 1000));
     let snap8_2 = get_extent(&store, s8, e8_2).await;
-    assert_eq!(snap8_2.start_offset, 1000);
+    assert_eq!(snap8_2.state, ExtentState::Sealed);
+    assert_eq!((snap8_2.start_offset, snap8_2.end_offset), (1000, 1500));
+    let snap8_3 = get_extent(&store, s8, e8_3).await;
+    assert_eq!(snap8_3.start_offset, 1500);
+    let sought = store.seek_extent(s8, 1500).await.unwrap().unwrap();
+    assert_eq!(sought.extent_id, e8_3.0);
 
     // ── Scenario 9: blocking.md #13 — empty 0-record sealed extent marked Flushed ──
     let (s9, e9_1) = store
@@ -419,152 +452,43 @@ async fn record_extent_flushed_ordering_variants() {
         "0-record sealed extent must never be selected by get_stale_sealed_extents: {stale9:?}"
     );
 
-    // ── Scenario 10: ISSUE5-001 — reject longer flush & deleted old-epoch resurrection ──
-    //
-    // E1 rolled over autonomously to [0, 10) + E2 [10, 10); fallback seal lowered E1
-    // to [0, 4), pruned E2, and bumped epoch 0 -> 1.
-    // 1. Late flush for E1 with wider range [0, 10) MUST be rejected (Ok(false)).
-    // 2. Late flush for deleted E2 in old epoch 0 MUST NOT re-insert E2 (Ok(false)).
-    // 3. Authoritative flush for E1 [0, 4) succeeds (Ok(true)).
-    let (s10, e10_1, ep10) = setup_stream_with_active_extent(&store, "scenario10-issue5").await;
+    // ── Scenario 10: record_extent_sealed preserves explicit start_offset ────
+    let (s10, e10_1, ep10) =
+        setup_stream_with_active_extent(&store, "scenario10-explicit-start").await;
     let e10_2 = ExtentId(e10_1.0 + 1);
-    store
-        .record_extent_sealed(s10, ep10, e10_1, 10, e10_2)
-        .await
-        .unwrap();
-    store
-        .bump_epoch_and_seal_allocate(s10, ep10, e10_1, 4, &[("127.0.0.1:2".to_string(), 0)], &[])
-        .await
-        .unwrap();
-
-    // 1. Longer flush [0, 10) != DB [0, 4) -> rejected!
-    let wider_accepted = store
-        .record_extent_flushed(s10, ep10, e10_1, 0, 10, Some("ns/data/10/0_10.dat"))
-        .await
-        .unwrap();
+    let e10_3 = ExtentId(e10_1.0 + 2);
     assert!(
-        !wider_accepted,
-        "ISSUE5-001: flush longer than lowered DB end_offset (10 > 4) must be rejected"
-    );
-    let snap10_1 = get_extent(&store, s10, e10_1).await;
-    assert_eq!(snap10_1.state, ExtentState::Sealed);
-    assert_eq!(snap10_1.end_offset, 4);
-    assert!(snap10_1.s3_key.is_none());
-
-    // 2. Deleted E2 in old epoch 0 (< stream current epoch 1) -> NOT re-inserted!
-    let zombie_accepted = store
-        .record_extent_flushed(s10, ep10, e10_2, 10, 12, Some("ns/data/10/10_12.dat"))
-        .await
-        .unwrap();
-    assert!(
-        !zombie_accepted,
-        "ISSUE5-001: missing old-epoch extent E2 must NOT be re-inserted by flush notification"
+        store
+            .record_extent_sealed(s10, ep10, e10_1, 0, 1000, e10_2)
+            .await
+            .unwrap()
     );
     assert!(
         store
-            .get_extents(s10)
+            .record_extent_sealed(s10, ep10, e10_2, 1000, 2000, e10_3)
             .await
             .unwrap()
-            .iter()
-            .all(|e| e.extent_id != e10_2),
-        "deleted E2 must remain absent from extent table"
     );
-
-    // 3. Exact authoritative flush [0, 4) -> accepted!
-    let exact_accepted = store
-        .record_extent_flushed(s10, ep10, e10_1, 0, 4, Some("ns/data/10/0_4.dat"))
-        .await
-        .unwrap();
-    assert!(exact_accepted);
-    let snap10_final = get_extent(&store, s10, e10_1).await;
-    assert_eq!(snap10_final.state, ExtentState::Flushed);
-    assert_eq!(snap10_final.s3_key.as_deref(), Some("ns/data/10/0_4.dat"));
-
-    // ── Scenario 11: ISSUE5-002 — lower Sealed E1 even when clamped up to Flushed E2 ──
-    //
-    // Primary rolled E1 Sealed [0, 1000) -> E2 Flushed [1000, 2000) -> E3 Active [2000, 2000).
-    // Secondary only holds E1 [0, 950). Fallback seal clamps new epoch start to E2's
-    // Flushed end (2000), prunes E3, AND lowers E1 to [0, 950) so Secondary's DR flush
-    // completes canonically instead of retrying partial uploads forever.
-    let (s11, e11_1, ep11) = setup_stream_with_active_extent(&store, "scenario11-issue5-002").await;
-    let e11_2 = ExtentId(e11_1.0 + 1);
-    let e11_3 = ExtentId(e11_1.0 + 2);
-    store
-        .record_extent_sealed(s11, ep11, e11_1, 1000, e11_2)
-        .await
-        .unwrap();
-    store
-        .record_extent_sealed(s11, ep11, e11_2, 2000, e11_3)
-        .await
-        .unwrap();
+    let snap10_2 = get_extent(&store, s10, e10_2).await;
+    assert_eq!(snap10_2.state, ExtentState::Sealed);
+    assert_eq!((snap10_2.start_offset, snap10_2.end_offset), (1000, 2000));
     assert!(
         store
             .record_extent_flushed(
-                s11,
-                ep11,
-                e11_2,
+                s10,
+                ep10,
+                e10_2,
                 1000,
                 2000,
-                Some("ns/data/11/1000_2000.dat")
+                Some("ns/data/10/1000_2000.dat")
             )
             .await
             .unwrap()
     );
-
-    let res11 = store
-        .bump_epoch_and_seal_allocate(
-            s11,
-            ep11,
-            e11_1,
-            950,
-            &[("127.0.0.1:2".to_string(), 0)],
-            &[],
-        )
-        .await
-        .unwrap();
-    let (e11_4, eff_end11) = match res11 {
-        stream_manager::metadata::EpochSealResult::Sealed {
-            new_extent_id,
-            effective_end_offset,
-            ..
-        } => (new_extent_id, effective_end_offset),
-        other => panic!("expected Sealed, got {other:?}"),
-    };
+    let snap10_2_flushed = get_extent(&store, s10, e10_2).await;
+    assert_eq!(snap10_2_flushed.state, ExtentState::Flushed);
     assert_eq!(
-        eff_end11, 2000,
-        "successor must start at Flushed E2 end 2000"
-    );
-
-    let snap11_1 = get_extent(&store, s11, e11_1).await;
-    assert_eq!(snap11_1.state, ExtentState::Sealed);
-    assert_eq!(
-        snap11_1.end_offset, 950,
-        "ISSUE5-002: lower Sealed E1 must be lowered to 950 so Secondary DR flush can succeed"
-    );
-    let snap11_2 = get_extent(&store, s11, e11_2).await;
-    assert_eq!(snap11_2.state, ExtentState::Flushed);
-    assert_eq!(snap11_2.end_offset, 2000);
-    assert!(
-        store
-            .get_extents(s11)
-            .await
-            .unwrap()
-            .iter()
-            .all(|e| e.extent_id != e11_3),
-        "unreplicated Active E3 must be pruned"
-    );
-    let snap11_4 = get_extent(&store, s11, e11_4).await;
-    assert_eq!(snap11_4.start_offset, 2000);
-
-    // Secondary's DR flush of E1 [0, 950) now succeeds canonically!
-    assert!(
-        store
-            .record_extent_flushed(s11, ep11, e11_1, 0, 950, Some("ns/data/11/0_950.dat"))
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        get_extent(&store, s11, e11_1).await.state,
-        ExtentState::Flushed
+        snap10_2_flushed.s3_key.as_deref(),
+        Some("ns/data/10/1000_2000.dat")
     );
 }

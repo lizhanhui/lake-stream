@@ -104,7 +104,9 @@ impl ExtentNode {
         // StreamManagerClient which sends UPDATE_EXTENT frames on a
         // dedicated connection, separate from heartbeats.
         let (update_tx, update_rx) = mpsc::channel::<ExtentUpdate>(1024);
-        store_inner.set_update_tx(update_tx);
+        if !config.stream_manager_addrs.is_empty() {
+            store_inner.set_update_tx(update_tx);
+        }
 
         // Initialize S3 client eagerly (async: reads ~/.aws/config and ~/.aws/credentials).
         // Returns None if s3_bucket is empty (S3 flush disabled).
@@ -304,15 +306,21 @@ impl ExtentNode {
         for handle in self.task_handles {
             let _ = handle.await;
         }
-        // 2. Reconcile any stranded sealed S3 extents and drain S3 flusher.
+        // 2. Reconcile quorum-sealed extents and flush pending UpdateExtentSealed
+        //    RPCs so SM ACKs enqueue all remaining FlushRequests before s3_flusher drains.
         self.store.reconcile_unflushed_extents();
+        self.stream_manager_client
+            .flush_pending_updates(Duration::from_secs(2))
+            .await;
+        self.store.reconcile_unflushed_extents();
+        // 3. Drain S3 flusher (in-flight + queued uploads emit UpdateExtentFlushed).
         if let Some(tx) = self.flusher_shutdown_tx {
             let _ = tx.send(());
         }
         if let Some(handle) = self.flusher_handle {
             let _ = handle.await;
         }
-        // 3. Stop StreamManagerClient (drains pending UpdateExtentFlushed, then sends Disconnect).
+        // 4. Stop StreamManagerClient (drains pending UpdateExtentFlushed ACKs, then sends Disconnect).
         self.stream_manager_client.stop().await;
         // 4. Abort downstream reader tasks (they block on TCP reads indefinitely).
         self.downstream.shutdown();

@@ -480,28 +480,46 @@ impl ExtentNodeStore {
             .collect()
     }
 
-    /// Scan all Primary S3 streams for sealed extents that have not yet been
-    /// flushed to S3 and enqueue any that are not already in progress.
-    ///
-    /// Prevents sealed extents from remaining permanently unflushed if an
-    /// earlier `try_send` failed due to a momentarily full flush channel (Finding 13).
+    /// Scan all Primary streams for:
+    /// 1. Quorum-sealed extents whose `UpdateExtentSealed` was not yet ACKed
+    ///    by SM (e.g., if an earlier `update_tx.try_send` dropped on full queue),
+    ///    re-emitting `ExtentUpdate::Sealed`.
+    /// 2. Quorum-sealed + SM-ACKed S3 extents that have not yet been flushed to
+    ///    S3, enqueuing any that are not already in progress.
     pub fn reconcile_unflushed_extents(&self) {
-        let Some(ref tx) = self.flush_tx else {
-            return;
-        };
         let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
             let epoch = stream.epoch();
-            // ISSUE5-001: Never autonomously flush extents in an epoch that SM
-            // has already sealed; SM controls recovery flushes via Phase 2
-            // Commit or DR `FlushExtent` with authoritative offsets.
             if self.is_epoch_sealed(*stream_id, epoch) {
                 continue;
             }
             if self.primary_replica_at(*stream_id, epoch).is_none() {
                 continue;
             }
+            if let Some(ref update_tx) = self.update_tx {
+                for (sealed_extent_id, start_offset, end_offset, new_extent_id, new_extent_capacity) in
+                    stream.unacked_quorum_sealed_extents(epoch)
+                {
+                    if update_tx
+                        .try_send(ExtentUpdate::Sealed {
+                            stream_id: *stream_id,
+                            sealed_extent_id,
+                            start_offset,
+                            end_offset,
+                            new_extent_id,
+                            new_extent_capacity,
+                            epoch,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            let Some(ref tx) = self.flush_tx else {
+                continue;
+            };
             for (extent_id, start_offset, end_offset) in stream.unflushed_sealed_extents(epoch) {
                 if !stream.start_flush(extent_id) {
                     continue;
@@ -513,7 +531,6 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         epoch,
-                        sm_directed: false,
                     })
                     .is_err()
                 {
@@ -575,8 +592,7 @@ impl RequestHandler for ExtentNodeStore {
                         None // fire-and-forget, no response
                     }
                     VariableHeader::ForwardFlushed { .. } => {
-                        self.handle_forward_flushed(frame);
-                        None // fire-and-forget, no response
+                        Some(self.handle_forward_flushed(frame))
                     }
                     _ => self.handle_forward(frame),
                 }

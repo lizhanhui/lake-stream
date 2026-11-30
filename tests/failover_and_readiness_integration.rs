@@ -518,25 +518,6 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         assert_eq!(r.offset, Offset(i));
     }
 
-    // Also create an RF=3 S3 stream for heartbeat-checker incarnation-mismatch recovery.
-    let (s_hb, _, _, primary_hb) = cluster
-        .create_stream(
-            "issue3-001-s3-hb",
-            3,
-            StorageClass::S3,
-            ExtentPolicy::default(),
-        )
-        .await
-        .unwrap();
-    let n_hb = 5u64;
-    for i in 0..n_hb {
-        let r = cluster
-            .append(s_hb, Bytes::from(format!("hb-record-{i}")))
-            .await
-            .unwrap();
-        assert_eq!(r.offset, Offset(i));
-    }
-
     // Identify which EN is Primary for s_mem, crash/stop it, and IMMEDIATELY restart a
     // brand-new ExtentNode process on the EXACT SAME port and node_id!
     let mut en_slots: Vec<(u16, String, Option<ExtentNode>)> = vec![
@@ -603,11 +584,31 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     );
 
     // ── Part 2: Heartbeat-checker detects in-place Primary restart via incarnation_id (no client seal!) ──
+    // Create the RF=3 S3 stream after Part 1's node restart so all 3 replicas hold live epoch-0
+    // state, then restart ONLY its Primary (single-node fault within RF=3 quorum tolerance).
+    let (s_hb, _, _, primary_hb) = cluster
+        .create_stream(
+            "issue3-001-s3-hb",
+            3,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let n_hb = 5u64;
+    for i in 0..n_hb {
+        let r = cluster
+            .append(s_hb, Bytes::from(format!("hb-record-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
     let hb_victim_idx = en_slots
         .iter()
         .position(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == primary_hb)
         .expect("primary_hb must match one EN");
-    if hb_victim_idx != victim_idx {
+    {
         let p = en_slots[hb_victim_idx].0;
         let nid = en_slots[hb_victim_idx].1.clone();
         en_slots[hb_victim_idx].2.take().unwrap().stop().await;
@@ -683,6 +684,30 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         .await
         .unwrap();
     meta.mark_extent_primary_ready(s_bh, e_bh).await.unwrap();
+    // Under Pillar 2 (eager replica registration), Secondary holds live RAM state
+    // established via RegisterExtent(role=1) when the epoch became active.
+    let live_sec_client = StreamClient::connect(&live_en_addr).await.unwrap();
+    let bh_reg = live_sec_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::RegisterExtent {
+                request_id: 99,
+                extent_id: e_bh,
+                role: 1,
+                start_offset: Offset(0),
+                config: common::types::StreamConfig {
+                    stream_id: s_bh,
+                    replication_factor: 2,
+                    epoch: Epoch(0),
+                    storage_class: StorageClass::Memory,
+                    policy: ExtentPolicy::default(),
+                },
+                replica_addrs: Vec::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!bh_reg.is_error_response());
 
     let t0 = tokio::time::Instant::now();
     let (bh_ep, _) = sm_client
@@ -811,7 +836,6 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                                     start_offset,
                                     end_offset: start_offset + 7,
                                     predecessors: Vec::new(),
-                                    has_primary_state: true,
                                 },
                                 None,
                             );
@@ -929,27 +953,35 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .await
         .unwrap();
 
-    // Seed Secondary (en_live_1) with 4 replicated records [0..4) on E1 via ForwardInitExtent + Forward.
+    // Seed Secondary (en_live_1) via eager RegisterExtent(role=1) + 4 replicated records [0..4) on E1.
     let sec_client = StreamClient::connect(&sec_addr).await.unwrap();
-    sec_client
-        .send_frame_no_response(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::ForwardInitExtent {
-                stream_id: s_disjoint,
+    let reg_sec = sec_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::RegisterExtent {
+                request_id: 1001,
                 extent_id: e1,
-                epoch: Epoch(0),
+                role: 1,
                 start_offset: Offset(0),
-                extent_capacity: 65_536,
-                cache_extents: 4,
-                min_extent_capacity: 65_536,
-                max_extent_capacity: 65_536,
-                extent_growth_factor: 2,
-                storage_class: StorageClass::S3,
-                enable_extent_pool: false,
+                config: common::types::StreamConfig {
+                    stream_id: s_disjoint,
+                    replication_factor: 2,
+                    epoch: Epoch(0),
+                    storage_class: StorageClass::S3,
+                    policy: ExtentPolicy {
+                        cache: 4,
+                        min_capacity: 65_536,
+                        max_capacity: 65_536,
+                        scale_factor: 2,
+                        enable_extent_pool: false,
+                    },
+                },
+                replica_addrs: Vec::new(),
             },
             None,
         ))
         .await
         .unwrap();
+    assert!(!reg_sec.is_error_response());
     let mut byte_pos = 0u64;
     for i in 0..4u64 {
         let p = Bytes::from(format!("sec-rec-{i}"));
@@ -971,18 +1003,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     }
     sleep(Duration::from_millis(100)).await;
 
-    // Simulate Primary autonomous rollover UpdateExtentSealed(E1, 10, E2) persisted in MySQL
-    // while tail [4..10) never reached Secondary!
-    let e2 = common::types::ExtentId(e1.0 + 1);
-    meta.record_extent_sealed(s_disjoint, Epoch(0), e1, 10, e2)
-        .await
-        .unwrap();
-
-    // Wait: prevent allocator from choosing mock `slow-primary` as the new Primary for epoch 1
-    // by keeping slow-primary Alive during seal and giving mock RegisterExtentAck support?
-    // Even simpler: let's add a RegisterExtent handler? No — if mock doesn't handle Append,
-    // let's have 2 real ENs + mark slow-primary with 0 available_memory_bytes so allocator picks
-    // the 2 real ENs (`en_live_1`, `en_live_2`)!
+    // Give mock slow-primary 0 available memory so allocator picks the 2 real ENs for epoch 1.
     meta.persist_node_metrics(
         "slow-primary",
         &common::types::NodeMetrics {
@@ -1002,17 +1023,13 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     );
     assert_eq!(ep_disjoint, Epoch(1));
 
-    // Verify ISSUE4-001: ranges are strictly disjoint & monotonic (E1=[0,4), E2 pruned, E3=[4,..)).
+    // Verify ranges are strictly disjoint & monotonic (E1=[0,4), epoch-1 successor=[4,..)).
     assert_disjoint_monotonic_extents(&meta, s_disjoint).await;
     let exts = meta.get_extents(s_disjoint).await.unwrap();
-    assert!(
-        exts.iter().all(|e| e.extent_id != e2),
-        "unreplicated rollover E2 must be pruned: {exts:?}"
-    );
     let e1_row = exts.iter().find(|e| e.extent_id == e1).unwrap();
     assert_eq!(
         e1_row.end_offset, 4,
-        "E1 must be lowered to authoritative 4"
+        "E1 must be sealed at authoritative Secondary offset 4"
     );
 
     // Verify ISSUE4-003: slow live Primary (same incarnation) received ZERO redundant FlushExtent RPCs!
@@ -1042,26 +1059,34 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     meta.mark_extent_primary_ready(s_restarted_slow, e_rs)
         .await
         .unwrap();
-    // Seed 2 records on live Secondary for s_restarted_slow.
-    sec_client
-        .send_frame_no_response(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::ForwardInitExtent {
-                stream_id: s_restarted_slow,
+    // Seed 2 records on live Secondary via eager RegisterExtent(role=1) + Forward.
+    let reg_rs = sec_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::RegisterExtent {
+                request_id: 1002,
                 extent_id: e_rs,
-                epoch: Epoch(0),
+                role: 1,
                 start_offset: Offset(0),
-                extent_capacity: 65_536,
-                cache_extents: 4,
-                min_extent_capacity: 65_536,
-                max_extent_capacity: 65_536,
-                extent_growth_factor: 2,
-                storage_class: StorageClass::S3,
-                enable_extent_pool: false,
+                config: common::types::StreamConfig {
+                    stream_id: s_restarted_slow,
+                    replication_factor: 2,
+                    epoch: Epoch(0),
+                    storage_class: StorageClass::S3,
+                    policy: ExtentPolicy {
+                        cache: 4,
+                        min_capacity: 65_536,
+                        max_capacity: 65_536,
+                        scale_factor: 2,
+                        enable_extent_pool: false,
+                    },
+                },
+                replica_addrs: Vec::new(),
             },
             None,
         ))
         .await
         .unwrap();
+    assert!(!reg_rs.is_error_response());
     let mut bp = 0u64;
     for i in 0..2u64 {
         let p = Bytes::from(format!("rs-rec-{i}"));

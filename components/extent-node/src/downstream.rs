@@ -587,55 +587,67 @@ async fn downstream_reader_inline(
         }
 
         if !coalesced.is_empty() {
-            let _transition = store.role_transition.read().unwrap();
-            let streams_guard = store.streams.pin();
-            for &(stream_id, extent_id, epoch, acked_offset) in &coalesced {
-                if store.primary_replica_at(stream_id, epoch).is_none() {
-                    warn!(
-                        "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
-                    );
-                    continue;
-                }
-
-                let secondary_index = match index_cache.get(&stream_id) {
-                    Some(&(cached_epoch, idx)) if cached_epoch == epoch => idx,
-                    _ => match store.secondary_index(stream_id, &addr) {
-                        Some(idx) => {
-                            index_cache.insert(stream_id, (epoch, idx));
-                            idx
-                        }
-                        None => {
-                            warn!(
-                                "cannot resolve secondary index for addr={addr} stream={stream_id}",
-                            );
-                            continue;
-                        }
-                    },
-                };
-
-                if let Some(stream) = streams_guard.get(&stream_id) {
-                    if let Some(ack_queue) = stream.ack_queue() {
-                        let expired = ack_queue.update_watermark(
-                            epoch,
-                            extent_id,
-                            secondary_index,
-                            acked_offset,
+            let mut ready_seals: smallvec::SmallVec<[crate::ack_queue::PendingSealBarrier; 4]> =
+                smallvec::SmallVec::new();
+            {
+                let _transition = store.role_transition.read().unwrap();
+                let streams_guard = store.streams.pin();
+                for &(stream_id, extent_id, epoch, acked_offset) in &coalesced {
+                    if store.primary_replica_at(stream_id, epoch).is_none() {
+                        warn!(
+                            "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
                         );
-                        if expired > 0 {
-                            store
-                                .metrics
-                                .ack_timeouts_total
-                                .fetch_add(expired as u64, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    let secondary_index = match index_cache.get(&stream_id) {
+                        Some(&(cached_epoch, idx)) if cached_epoch == epoch => idx,
+                        _ => match store.secondary_index(stream_id, &addr) {
+                            Some(idx) => {
+                                index_cache.insert(stream_id, (epoch, idx));
+                                idx
+                            }
+                            None => {
+                                warn!(
+                                    "cannot resolve secondary index for addr={addr} stream={stream_id}",
+                                );
+                                continue;
+                            }
+                        },
+                    };
+
+                    if let Some(stream) = streams_guard.get(&stream_id) {
+                        if let Some(ack_queue) = stream.ack_queue() {
+                            let (expired, barriers) = ack_queue.update_watermark(
+                                epoch,
+                                extent_id,
+                                secondary_index,
+                                acked_offset,
+                            );
+                            if expired > 0 {
+                                store
+                                    .metrics
+                                    .ack_timeouts_total
+                                    .fetch_add(expired as u64, Ordering::Relaxed);
+                            }
+                            if !barriers.is_empty() {
+                                ready_seals.extend(barriers);
+                            }
+                        } else {
+                            warn!(
+                                "received watermark for stream {:?} but no ack_queue exists",
+                                stream_id
+                            );
                         }
                     } else {
-                        warn!(
-                            "received watermark for stream {:?} but no ack_queue exists",
-                            stream_id
-                        );
+                        warn!("received watermark for unknown stream {:?}", stream_id);
                     }
-                } else {
-                    warn!("received watermark for unknown stream {:?}", stream_id);
                 }
+            }
+            // Complete quorum-satisfied seal barriers after dropping both
+            // `role_transition.read()` and `streams_guard`.
+            for barrier in ready_seals {
+                store.complete_quorum_seal(barrier);
             }
         }
 

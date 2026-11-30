@@ -117,9 +117,6 @@ pub enum VariableHeader {
         end_offset: u64,
         /// Autonomous predecessor extents (`extent_id_from .. extent_id`) for SM reconciliation.
         predecessors: Vec<ExtentSummary>,
-        /// True iff the responding EN holds live in-memory Primary state for `(stream_id, epoch)`.
-        /// False for lazily-uninitialized Secondaries OR a Primary that crashed and restarted.
-        has_primary_state: bool,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -249,40 +246,53 @@ pub enum VariableHeader {
         epoch: Epoch,
         offset: Offset,
     },
-    /// Extent sealed: Primary EN sealed an extent and created a new one (UpdateExtent, flag=0x00).
-    /// Fire-and-forget: no request_id needed.
+    /// Extent sealed: Primary EN sealed a quorum-durable extent and optionally created a successor
+    /// (`new_extent_id == ExtentId(0)` indicates a `SealedOnly` backpressure seal).
+    /// Request-response (`UpdateExtentAck` / `UpdateExtentError`).
     UpdateExtentSealed {
+        request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
         sealed_extent_id: ExtentId,
+        start_offset: Offset,
         end_offset: Offset,
         new_extent_id: ExtentId,
         /// Capacity of the newly created extent (may be different due to adaptive scaling).
         new_extent_capacity: u32,
     },
-    /// Active extent progress report (UpdateExtent, flag=0x01).
-    /// Fire-and-forget periodic update of current offset for observability.
+    /// Active extent progress report (UpdateExtent, flag=0x04).
+    /// Request-response periodic update of current offset for observability.
     UpdateExtentProgress {
+        request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
         current_offset: Offset,
     },
     /// Extent flushed to S3 (UpdateExtent, flag=0x02).
-    /// Fire-and-forget: EN notifies SM after successful S3 upload.
-    ///
-    /// Carries `start_offset` and `end_offset` so SM can materialize a
-    /// `Flushed` row even when the preceding `UpdateExtentSealed` has not yet
-    /// arrived (the two notifications are independent fire-and-forget frames
-    /// whose ordering is not guaranteed end-to-end — see
-    /// `record_extent_flushed` in stream-manager/metadata.rs).
+    /// Request-response: EN notifies SM after successful S3 upload of an already-Sealed extent.
     UpdateExtentFlushed {
+        request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
         start_offset: Offset,
         end_offset: Offset,
         s3_key: Option<String>,
+    },
+    /// Successful acknowledgement for an `UpdateExtent*` lifecycle RPC.
+    UpdateExtentAck {
+        request_id: u32,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        /// True when `epoch` matches the stream's current active epoch in SM.
+        epoch_active: bool,
+    },
+    /// Error response for an `UpdateExtent*` lifecycle RPC.
+    UpdateExtentError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
     },
     /// SM queries an EN for all extents it holds for a stream at a given epoch (0x19).
     ReportExtents {
@@ -356,13 +366,19 @@ pub enum VariableHeader {
         checksum: u32,
         committed_bytes: u64,
     },
-    /// Extent flushed to S3 notification (Forward, flag=0x03). Fire-and-forget.
-    /// Sent by Primary after successful S3 upload so secondaries can mark
-    /// the extent as eligible for memory eviction.
+    /// Extent flushed to S3 notification (Forward, flag=0x03).
+    /// Request-response: sent by SM to alive replicas after committing `UpdateExtentFlushed`.
     ForwardFlushed {
+        request_id: u32,
         stream_id: StreamId,
         extent_id: ExtentId,
         epoch: Epoch,
+    },
+    /// Acknowledgement from replica after marking extent flushed (Forward, flag=0x04).
+    ForwardFlushedAck {
+        request_id: u32,
+        stream_id: StreamId,
+        extent_id: ExtentId,
     },
     /// SM commands EN to flush a sealed extent to S3 (disaster recovery, 0x1B).
     /// Request-response: SM sends request, EN responds with Resp or RespError.
@@ -483,7 +499,9 @@ impl VariableHeader {
             VariableHeader::Watermark { .. } => Opcode::Watermark,
             VariableHeader::UpdateExtentSealed { .. }
             | VariableHeader::UpdateExtentProgress { .. }
-            | VariableHeader::UpdateExtentFlushed { .. } => Opcode::UpdateExtent,
+            | VariableHeader::UpdateExtentFlushed { .. }
+            | VariableHeader::UpdateExtentAck { .. }
+            | VariableHeader::UpdateExtentError { .. } => Opcode::UpdateExtent,
             VariableHeader::ReportExtents { .. }
             | VariableHeader::ReportExtentsResp { .. }
             | VariableHeader::ReportExtentsRespError { .. } => Opcode::ReportExtents,
@@ -491,7 +509,8 @@ impl VariableHeader {
             | VariableHeader::ForwardBatch { .. }
             | VariableHeader::ForwardInitExtent { .. }
             | VariableHeader::ForwardChecksum { .. }
-            | VariableHeader::ForwardFlushed { .. } => Opcode::Forward,
+            | VariableHeader::ForwardFlushed { .. }
+            | VariableHeader::ForwardFlushedAck { .. } => Opcode::Forward,
             VariableHeader::FlushExtent { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::FlushExtentRespError { .. } => Opcode::FlushExtent,

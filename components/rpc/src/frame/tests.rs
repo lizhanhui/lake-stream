@@ -522,7 +522,6 @@ fn seal_extent_node_resp_round_trip() {
             start_offset: 100,
             end_offset: 500,
             predecessors: preds.clone(),
-            has_primary_state: true,
         },
         None,
     );
@@ -880,6 +879,7 @@ fn connect_with_topology_round_trip() {
 fn update_extent_flushed_round_trip() {
     let frame = Frame::new(
         VariableHeader::UpdateExtentFlushed {
+            request_id: 77,
             stream_id: StreamId(91),
             epoch: Epoch(5),
             extent_id: ExtentId(17),
@@ -896,8 +896,10 @@ fn update_extent_flushed_round_trip() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.opcode(), Opcode::UpdateExtent);
     assert_eq!(decoded.flags(), 0x02); // FLAG_EXTENT_FLUSHED
+    assert_eq!(decoded.request_id(), 77);
     match &decoded.variable_header {
         VariableHeader::UpdateExtentFlushed {
+            request_id,
             stream_id,
             epoch,
             extent_id,
@@ -905,6 +907,7 @@ fn update_extent_flushed_round_trip() {
             end_offset,
             s3_key,
         } => {
+            assert_eq!(*request_id, 77);
             assert_eq!(*stream_id, StreamId(91));
             assert_eq!(*epoch, Epoch(5));
             assert_eq!(*extent_id, ExtentId(17));
@@ -915,6 +918,121 @@ fn update_extent_flushed_round_trip() {
         _ => panic!("expected UpdateExtentFlushed"),
     }
     assert!(decoded.payload.is_none());
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
+    let sealed = Frame::new(
+        VariableHeader::UpdateExtentSealed {
+            request_id: 101,
+            stream_id: StreamId(42),
+            epoch: Epoch(3),
+            sealed_extent_id: ExtentId(5),
+            start_offset: Offset(100),
+            end_offset: Offset(500),
+            new_extent_id: ExtentId(6),
+            new_extent_capacity: 16 * 1024 * 1024,
+        },
+        None,
+    );
+    let mut buf = BytesMut::new();
+    sealed.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.opcode(), Opcode::UpdateExtent);
+    assert_eq!(decoded.flags(), common::types::FLAG_EXTENT_SEALED);
+    assert_eq!(decoded.request_id(), 101);
+    assert_eq!(decoded.extent_id(), ExtentId(5));
+    match decoded.variable_header {
+        VariableHeader::UpdateExtentSealed {
+            request_id,
+            stream_id,
+            epoch,
+            sealed_extent_id,
+            start_offset,
+            end_offset,
+            new_extent_id,
+            new_extent_capacity,
+        } => {
+            assert_eq!(request_id, 101);
+            assert_eq!(stream_id, StreamId(42));
+            assert_eq!(epoch, Epoch(3));
+            assert_eq!(sealed_extent_id, ExtentId(5));
+            assert_eq!(start_offset, Offset(100));
+            assert_eq!(end_offset, Offset(500));
+            assert_eq!(new_extent_id, ExtentId(6));
+            assert_eq!(new_extent_capacity, 16 * 1024 * 1024);
+        }
+        other => panic!("expected UpdateExtentSealed, got {other:?}"),
+    }
+
+    let ack = Frame::new(
+        VariableHeader::UpdateExtentAck {
+            request_id: 101,
+            stream_id: StreamId(42),
+            extent_id: ExtentId(5),
+            epoch_active: true,
+        },
+        None,
+    );
+    ack.encode(&mut buf);
+    let decoded_ack = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_ack.opcode(), Opcode::UpdateExtent);
+    assert_eq!(decoded_ack.flags(), FLAG_RESPONSE);
+    assert!(!decoded_ack.is_error_response());
+    assert_eq!(decoded_ack.request_id(), 101);
+    assert!(matches!(
+        decoded_ack.variable_header,
+        VariableHeader::UpdateExtentAck {
+            request_id: 101,
+            stream_id: StreamId(42),
+            extent_id: ExtentId(5),
+            epoch_active: true,
+        }
+    ));
+
+    let err_frame =
+        Frame::update_extent_error(102, StreamId(42), ErrorCode::EpochStale, "stale epoch");
+    err_frame.encode(&mut buf);
+    let decoded_err = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_err.opcode(), Opcode::UpdateExtent);
+    assert!(decoded_err.is_error_response());
+    assert_eq!(decoded_err.request_id(), 102);
+    assert_eq!(decoded_err.error_code(), ErrorCode::EpochStale as u16);
+    assert_eq!(decoded_err.error_message(), "stale epoch");
+
+    let ff = Frame::new(
+        VariableHeader::ForwardFlushed {
+            request_id: 201,
+            stream_id: StreamId(42),
+            extent_id: ExtentId(5),
+            epoch: Epoch(3),
+        },
+        None,
+    );
+    ff.encode(&mut buf);
+    let decoded_ff = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_ff.opcode(), Opcode::Forward);
+    assert_eq!(decoded_ff.flags(), common::types::FLAG_FORWARD_FLUSHED);
+    assert_eq!(decoded_ff.request_id(), 201);
+
+    let ff_ack = Frame::new(
+        VariableHeader::ForwardFlushedAck {
+            request_id: 201,
+            stream_id: StreamId(42),
+            extent_id: ExtentId(5),
+        },
+        None,
+    );
+    ff_ack.encode(&mut buf);
+    let decoded_ff_ack = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_ff_ack.opcode(), Opcode::Forward);
+    assert_eq!(
+        decoded_ff_ack.flags(),
+        common::types::FLAG_FORWARD_FLUSHED_ACK
+    );
+    assert!(!decoded_ff_ack.is_error_response());
+    assert_eq!(decoded_ff_ack.request_id(), 201);
     assert!(buf.is_empty());
 }
 
@@ -1106,6 +1224,7 @@ fn update_extent_flushed_with_s3_key_round_trip() {
     let key = "prod/data/91/1234_9999.dat".to_string();
     let frame = Frame::new(
         VariableHeader::UpdateExtentFlushed {
+            request_id: 88,
             stream_id: StreamId(91),
             epoch: Epoch(5),
             extent_id: ExtentId(17),

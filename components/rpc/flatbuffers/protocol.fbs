@@ -194,9 +194,16 @@ table ForwardChecksum {
 }
 
 table ForwardFlushed {
+    request_id: uint32;
     stream_id: uint32;
     extent_id: uint32;
     epoch: uint32;
+}
+
+table ForwardFlushedAck {
+    request_id: uint32;
+    stream_id: uint32;
+    extent_id: uint32;
 }
 
 table Watermark {
@@ -244,7 +251,6 @@ table SealExtentNodeResp {
     start_offset: uint64;
     end_offset: uint64;
     predecessors: [ExtentSummary];
-    has_primary_state: bool = false;
 }
 
 table SealExtentNodeRespError {
@@ -387,15 +393,18 @@ table RegisterExtentAckError {
 }
 
 table UpdateExtentSealed {
+    request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
     sealed_extent_id: uint32;
+    start_offset: uint64;
     end_offset: uint64;
     new_extent_id: uint32;
     new_extent_capacity: uint32;
 }
 
 table UpdateExtentProgress {
+    request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
     extent_id: uint32;
@@ -403,12 +412,26 @@ table UpdateExtentProgress {
 }
 
 table UpdateExtentFlushed {
+    request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
     extent_id: uint32;
     start_offset: uint64;
     end_offset: uint64;
     s3_key: string;
+}
+
+table UpdateExtentAck {
+    request_id: uint32;
+    stream_id: uint32;
+    extent_id: uint32;
+    epoch_active: bool = true;
+}
+
+table UpdateExtentError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
 }
 
 // ── Management API (Client <-> StreamManager) ────────────────────────────────
@@ -553,6 +576,9 @@ union Message {
     AppendBatch,
     AppendBatchAck,
     ForwardBatch,
+    UpdateExtentAck,
+    UpdateExtentError,
+    ForwardFlushedAck,
 }
 
 table FrameMetadata {

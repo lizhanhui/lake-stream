@@ -139,10 +139,12 @@ async fn cluster_client_and_sm_atomicity() {
     assert_eq!(across[4].as_ref(), b"payload-4");
     assert_eq!(across[5].as_ref(), b"after-seal");
 
-    // ── 4. reconcile_extents repairs start_offset=0 placeholders ──
-    meta.record_extent_sealed(stream_id, Epoch(1), ExtentId(10), 600, ExtentId(11))
-        .await
-        .unwrap();
+    // ── 4. record_extent_sealed stores explicit start_offset directly ──
+    assert!(
+        meta.record_extent_sealed(stream_id, Epoch(1), ExtentId(10), 500, 600, ExtentId(11))
+            .await
+            .unwrap()
+    );
     meta.reconcile_extents(
         stream_id,
         Epoch(1),
@@ -157,7 +159,7 @@ async fn cluster_client_and_sm_atomicity() {
         .expect("extent 10 exists");
     assert_eq!(
         ext10.start_offset, 500,
-        "reconcile_extents must replace zero start_offset placeholder"
+        "record_extent_sealed must persist explicit start_offset=500"
     );
 
     // ── 5. record_extent_flushed persists s3_key and flushed_at ──

@@ -504,7 +504,6 @@ impl Frame {
                 start_offset,
                 end_offset,
                 predecessors,
-                has_primary_state,
             } => {
                 let preds_off = build_fb_extent_summaries(fbb, predecessors);
                 (
@@ -519,7 +518,6 @@ impl Frame {
                             start_offset: *start_offset,
                             end_offset: *end_offset,
                             predecessors: preds_off,
-                            has_primary_state: *has_primary_state,
                         },
                     )
                     .as_union_value(),
@@ -917,9 +915,11 @@ impl Frame {
                 .as_union_value(),
             ),
             VariableHeader::UpdateExtentSealed {
+                request_id,
                 stream_id,
                 epoch,
                 sealed_extent_id,
+                start_offset,
                 end_offset,
                 new_extent_id,
                 new_extent_capacity,
@@ -928,9 +928,11 @@ impl Frame {
                 fb::UpdateExtentSealed::create(
                     fbb,
                     &fb::UpdateExtentSealedArgs {
+                        request_id: *request_id,
                         stream_id: stream_id.0,
                         epoch: epoch.0,
                         sealed_extent_id: sealed_extent_id.0,
+                        start_offset: start_offset.0,
                         end_offset: end_offset.0,
                         new_extent_id: new_extent_id.0,
                         new_extent_capacity: *new_extent_capacity,
@@ -939,6 +941,7 @@ impl Frame {
                 .as_union_value(),
             ),
             VariableHeader::UpdateExtentProgress {
+                request_id,
                 stream_id,
                 epoch,
                 extent_id,
@@ -948,6 +951,7 @@ impl Frame {
                 fb::UpdateExtentProgress::create(
                     fbb,
                     &fb::UpdateExtentProgressArgs {
+                        request_id: *request_id,
                         stream_id: stream_id.0,
                         epoch: epoch.0,
                         extent_id: extent_id.0,
@@ -957,6 +961,7 @@ impl Frame {
                 .as_union_value(),
             ),
             VariableHeader::UpdateExtentFlushed {
+                request_id,
                 stream_id,
                 epoch,
                 extent_id,
@@ -973,6 +978,7 @@ impl Frame {
                     fb::UpdateExtentFlushed::create(
                         fbb,
                         &fb::UpdateExtentFlushedArgs {
+                            request_id: *request_id,
                             stream_id: stream_id.0,
                             epoch: epoch.0,
                             extent_id: extent_id.0,
@@ -984,6 +990,40 @@ impl Frame {
                     .as_union_value(),
                 )
             }
+            VariableHeader::UpdateExtentAck {
+                request_id,
+                stream_id,
+                extent_id,
+                epoch_active,
+            } => (
+                fb::Message::UpdateExtentAck,
+                fb::UpdateExtentAck::create(
+                    fbb,
+                    &fb::UpdateExtentAckArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
+                        epoch_active: *epoch_active,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::UpdateExtentError {
+                request_id,
+                stream_id,
+                error_code,
+            } => (
+                fb::Message::UpdateExtentError,
+                fb::UpdateExtentError::create(
+                    fbb,
+                    &fb::UpdateExtentErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::ReportExtents {
                 request_id,
                 stream_id,
@@ -1134,6 +1174,7 @@ impl Frame {
                 .as_union_value(),
             ),
             VariableHeader::ForwardFlushed {
+                request_id,
                 stream_id,
                 extent_id,
                 epoch,
@@ -1142,9 +1183,26 @@ impl Frame {
                 fb::ForwardFlushed::create(
                     fbb,
                     &fb::ForwardFlushedArgs {
+                        request_id: *request_id,
                         stream_id: stream_id.0,
                         extent_id: extent_id.0,
                         epoch: epoch.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::ForwardFlushedAck {
+                request_id,
+                stream_id,
+                extent_id,
+            } => (
+                fb::Message::ForwardFlushedAck,
+                fb::ForwardFlushedAck::create(
+                    fbb,
+                    &fb::ForwardFlushedAckArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        extent_id: extent_id.0,
                     },
                 )
                 .as_union_value(),
