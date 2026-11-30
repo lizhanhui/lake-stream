@@ -1516,7 +1516,7 @@ impl ClusterClient {
 
         while results.len() < target {
             let remaining = (target - results.len()) as u16;
-            let (msgs, extent_state) = self
+            let (msgs, stop_after_batch) = self
                 .read_single_extent(stream_id, next_offset, remaining)
                 .await?;
             if msgs.is_empty() {
@@ -1524,7 +1524,7 @@ impl ClusterClient {
             }
             next_offset = Offset(next_offset.0 + msgs.len() as u64);
             results.extend(msgs);
-            if extent_state == ExtentState::Active {
+            if stop_after_batch {
                 break;
             }
         }
@@ -1533,12 +1533,17 @@ impl ClusterClient {
     }
 
     /// Read records from the single extent owning `offset` via `seek` + pooled/hedged EN read.
+    ///
+    /// Returns `(records, stop_after_batch)` where `stop_after_batch` is `true` only
+    /// when the authoritative Primary of an `Active` extent returned fewer records
+    /// than requested (without hitting the 32 MiB frame ceiling), proving `next_offset`
+    /// has reached the live tail (`CARBON-002`).
     async fn read_single_extent(
         &self,
         stream_id: StreamId,
         offset: Offset,
         count: u16,
-    ) -> Result<(Vec<Bytes>, ExtentState), StorageError> {
+    ) -> Result<(Vec<Bytes>, bool), StorageError> {
         let sm = self.get_sm_client().await?;
         let extent_info = sm.seek(stream_id, offset).await?;
         let extent_id = ExtentId(extent_info.extent_id);
@@ -1548,7 +1553,7 @@ impl ClusterClient {
         // unacknowledged suffixes on an old Primary or a wider S3 object.
         let effective_count = if state != ExtentState::Active {
             if offset.0 >= extent_info.end_offset {
-                return Ok((Vec::new(), state));
+                return Ok((Vec::new(), false));
             }
             let max_in_extent = extent_info.end_offset - offset.0;
             max_in_extent.min(count as u64) as u16
@@ -1556,21 +1561,21 @@ impl ClusterClient {
             count
         };
         if effective_count == 0 {
-            return Ok((Vec::new(), state));
+            return Ok((Vec::new(), state == ExtentState::Active));
         }
         let cold_s3_key = if state == ExtentState::Flushed {
             extent_info.s3_key.as_deref()
         } else {
             None
         };
-        let live_addrs: Vec<String> = extent_info
+        let live_replicas: Vec<(String, u8)> = extent_info
             .replicas
             .iter()
             .filter(|r| r.is_alive)
-            .map(|r| r.node_addr.clone())
+            .map(|r| (r.node_addr.clone(), r.role))
             .collect();
 
-        if live_addrs.is_empty() {
+        if live_replicas.is_empty() {
             return Err(InternalSnafu {
                 message: format!(
                     "no live replica available to read stream {stream_id} extent {}",
@@ -1581,11 +1586,53 @@ impl ClusterClient {
         }
 
         let limit = effective_count as usize;
+        let mut saw_empty_active_secondary = false;
+        let mut last_err: Option<StorageError> = None;
+
+        // Classify a replica's response (`CARBON-002`):
+        // - Non-empty messages are usable; if served by a Secondary on an Active
+        //   extent with `msgs.len() < limit`, `stop_after_batch = false` so the
+        //   outer loop continues in case the Secondary held only a partial prefix.
+        // - For Sealed/Flushed extents (`offset < end_offset`), an empty response
+        //   means the replica is incomplete and must fail over to peers.
+        // - For Active extents, Primary (`role == 0`) empty means true tail EOF,
+        //   whereas Secondary (`role != 0`) empty defers until peers are checked.
+        let classify = |addr: &str,
+                        role: u8,
+                        res: Result<Vec<Bytes>, StorageError>|
+         -> Result<Option<(Vec<Bytes>, bool)>, StorageError> {
+            match res {
+                Ok(mut msgs) => {
+                    msgs.truncate(limit);
+                    if !msgs.is_empty() {
+                        let wire_bytes: usize = msgs.iter().map(|m| 4 + m.len()).sum();
+                        let reached_active_tail = state == ExtentState::Active
+                            && role == common::types::ROLE_PRIMARY
+                            && msgs.len() < limit
+                            && wire_bytes < 16 * 1024 * 1024;
+                        Ok(Some((msgs, reached_active_tail)))
+                    } else if state != ExtentState::Active {
+                        Err(InternalSnafu {
+                            message: format!(
+                                "replica {addr} returned empty read for {state:?} extent {} of stream {stream_id} at offset {} (< end_offset {})",
+                                extent_info.extent_id, offset.0, extent_info.end_offset
+                            ),
+                        }
+                        .build())
+                    } else if role == common::types::ROLE_PRIMARY {
+                        Ok(Some((msgs, true)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
 
         // Fast hedged path across the first two live replicas when enabled.
-        if live_addrs.len() >= 2 && !self.hedge_delay.is_zero() {
-            let addr0 = live_addrs[0].clone();
-            let addr1 = live_addrs[1].clone();
+        if live_replicas.len() >= 2 && !self.hedge_delay.is_zero() {
+            let (addr0, role0) = live_replicas[0].clone();
+            let (addr1, role1) = live_replicas[1].clone();
             let f0 = self.read_from_en_with_reconnect(
                 &addr0,
                 stream_id,
@@ -1596,12 +1643,14 @@ impl ClusterClient {
             );
             tokio::pin!(f0);
 
-            tokio::select! {
+            let fallback_start = tokio::select! {
                 res0 = &mut f0 => {
-                    if let Ok(mut msgs) = res0 {
-                        msgs.truncate(limit);
-                        return Ok((msgs, state));
+                    match classify(&addr0, role0, res0) {
+                        Ok(Some(out)) => return Ok(out),
+                        Ok(None) => saw_empty_active_secondary = true,
+                        Err(e) => last_err = Some(e),
                     }
+                    1usize
                 }
                 _ = tokio::time::sleep(self.hedge_delay) => {
                     // First replica exceeded hedge_delay — issue hedged read to second replica.
@@ -1616,33 +1665,37 @@ impl ClusterClient {
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
-                            if let Ok(mut msgs) = res0 {
-                                msgs.truncate(limit);
-                                return Ok((msgs, state));
+                            match classify(&addr0, role0, res0) {
+                                Ok(Some(out)) => return Ok(out),
+                                Ok(None) => saw_empty_active_secondary = true,
+                                Err(e) => last_err = Some(e),
                             }
-                            if let Ok(mut msgs) = f1.await {
-                                msgs.truncate(limit);
-                                return Ok((msgs, state));
+                            match classify(&addr1, role1, f1.await) {
+                                Ok(Some(out)) => return Ok(out),
+                                Ok(None) => saw_empty_active_secondary = true,
+                                Err(e) => last_err = Some(e),
                             }
                         }
                         res1 = &mut f1 => {
-                            if let Ok(mut msgs) = res1 {
-                                msgs.truncate(limit);
-                                return Ok((msgs, state));
+                            match classify(&addr1, role1, res1) {
+                                Ok(Some(out)) => return Ok(out),
+                                Ok(None) => saw_empty_active_secondary = true,
+                                Err(e) => last_err = Some(e),
                             }
-                            if let Ok(mut msgs) = f0.await {
-                                msgs.truncate(limit);
-                                return Ok((msgs, state));
+                            match classify(&addr0, role0, f0.await) {
+                                Ok(Some(out)) => return Ok(out),
+                                Ok(None) => saw_empty_active_secondary = true,
+                                Err(e) => last_err = Some(e),
                             }
                         }
                     }
+                    2usize
                 }
-            }
+            };
 
-            // Fall through to any remaining replicas (index >= 1).
-            let mut last_err = None;
-            for addr in &live_addrs[1..] {
-                match self
+            // Fall through to any remaining unqueried replicas.
+            for (addr, role) in &live_replicas[fallback_start..] {
+                let res = self
                     .read_from_en_with_reconnect(
                         addr,
                         stream_id,
@@ -1651,14 +1704,15 @@ impl ClusterClient {
                         effective_count,
                         cold_s3_key,
                     )
-                    .await
-                {
-                    Ok(mut msgs) => {
-                        msgs.truncate(limit);
-                        return Ok((msgs, state));
-                    }
+                    .await;
+                match classify(addr, *role, res) {
+                    Ok(Some(out)) => return Ok(out),
+                    Ok(None) => saw_empty_active_secondary = true,
                     Err(e) => last_err = Some(e),
                 }
+            }
+            if saw_empty_active_secondary {
+                return Ok((Vec::new(), true));
             }
             return Err(last_err.unwrap_or_else(|| {
                 InternalSnafu {
@@ -1672,9 +1726,8 @@ impl ClusterClient {
         }
 
         // Single-replica or hedging-disabled sequential path.
-        let mut last_err = None;
-        for addr in &live_addrs {
-            match self
+        for (addr, role) in &live_replicas {
+            let res = self
                 .read_from_en_with_reconnect(
                     addr,
                     stream_id,
@@ -1683,14 +1736,15 @@ impl ClusterClient {
                     effective_count,
                     cold_s3_key,
                 )
-                .await
-            {
-                Ok(mut msgs) => {
-                    msgs.truncate(limit);
-                    return Ok((msgs, state));
-                }
+                .await;
+            match classify(addr, *role, res) {
+                Ok(Some(out)) => return Ok(out),
+                Ok(None) => saw_empty_active_secondary = true,
                 Err(e) => last_err = Some(e),
             }
+        }
+        if saw_empty_active_secondary {
+            return Ok((Vec::new(), true));
         }
         Err(last_err.unwrap_or_else(|| {
             InternalSnafu {

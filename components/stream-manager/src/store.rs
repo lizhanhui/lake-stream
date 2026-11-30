@@ -1756,13 +1756,22 @@ impl StreamManagerStore {
                         },
                     };
 
-                    self.register_epoch_replicas(
-                        config,
-                        ext.extent_id,
-                        ext.start_offset,
-                        &replica_pairs,
-                    )
-                    .await?;
+                    if let Err(e) = self
+                        .register_epoch_replicas(
+                            config,
+                            ext.extent_id,
+                            ext.start_offset,
+                            &replica_pairs,
+                        )
+                        .await
+                    {
+                        let latest = self.store.get_stream_epoch(stream_id).await?;
+                        if latest.0 > epoch.0 {
+                            epoch = latest;
+                            continue;
+                        }
+                        return Err(e);
+                    }
                     self.store
                         .mark_extent_primary_ready(stream_id, ext.extent_id)
                         .await?;
@@ -2175,13 +2184,23 @@ impl StreamManagerStore {
                 // Wait for RegisterExtent ACKs from Primary + all Secondaries before
                 // marking the successor ready for client discovery. On failure,
                 // primary_ready stays 0 and stale retries / leader repair re-drive it.
-                self.register_epoch_replicas(
-                    config,
-                    new_extent_id,
-                    effective_end_offset,
-                    &replica_pairs,
-                )
-                .await?;
+                if let Err(e) = self
+                    .register_epoch_replicas(
+                        config,
+                        new_extent_id,
+                        effective_end_offset,
+                        &replica_pairs,
+                    )
+                    .await
+                {
+                    let latest = self.store.get_stream_epoch(stream_id).await?;
+                    if latest.0 > new_epoch.0 {
+                        let (confirmed_epoch, primary_addr) =
+                            self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                        return Ok((confirmed_epoch, Offset(0), primary_addr));
+                    }
+                    return Err(e);
+                }
 
                 self.store
                     .mark_extent_primary_ready(stream_id, new_extent_id)

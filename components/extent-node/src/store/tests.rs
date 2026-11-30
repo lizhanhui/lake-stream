@@ -4864,3 +4864,187 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
         );
     }
 }
+
+#[tokio::test]
+async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_error() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(733);
+    let extent_id = ExtentId(1);
+
+    let reg =
+        register_secondary_extent_sync(&store, stream_id, extent_id, Epoch(0), Offset(0), 4096);
+    assert!(!reg.is_error_response());
+
+    // Replicate contiguous records 0, 1, 2 on Secondary.
+    let mut bp = 0u64;
+    for i in 0..3u64 {
+        let p = Bytes::from(format!("rec-{i}"));
+        let len = 4 + p.len() as u64;
+        let wm = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Forward {
+                        stream_id,
+                        extent_id,
+                        epoch: Epoch(0),
+                        offset: Offset(i),
+                        byte_pos: bp,
+                    },
+                    Some(p),
+                ),
+                None,
+            )
+            .await;
+        assert!(wm.is_some());
+        bp += len;
+    }
+
+    // Inject a gap at offset 4 (skipping offset 3) -> Secondary quarantines Epoch(0).
+    let gapped = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Forward {
+                    stream_id,
+                    extent_id,
+                    epoch: Epoch(0),
+                    offset: Offset(4),
+                    byte_pos: bp,
+                },
+                Some(Bytes::from_static(b"gap")),
+            ),
+            None,
+        )
+        .await;
+    assert!(gapped.is_none());
+    assert!(store.forwarding_quarantined(stream_id, Epoch(0)));
+
+    // 1. Active quarantined extent: reading existing prefix 0..3 succeeds, while
+    //    reading at frozen frontier offset 3 MUST return an error (not empty EOF).
+    let ok_prefix = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 1,
+                    stream_id,
+                    extent_id,
+                    offset: Offset(0),
+                    count: 10,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ok_prefix.is_error_response());
+    assert_eq!(ok_prefix.count(), 3);
+
+    let active_quarantined_tail = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 2,
+                    stream_id,
+                    extent_id,
+                    offset: Offset(3),
+                    count: 5,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        active_quarantined_tail.is_error_response(),
+        "quarantined Active Secondary read at frozen frontier must error instead of returning empty EOF"
+    );
+
+    // 2. Phase 2 SealExtentNodeCommit seals extent 1 at authoritative end_offset = 6
+    //    (while Secondary only holds 0..3).
+    let commit = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodeCommit {
+                    request_id: 3,
+                    stream_id,
+                    extent_id,
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                    end_offset: 6,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!commit.is_error_response());
+
+    // Prefix 0..3 remains readable; missing range [3, 6) errors; offset >= 6 returns empty.
+    let sealed_prefix = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 4,
+                    stream_id,
+                    extent_id,
+                    offset: Offset(1),
+                    count: 10,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!sealed_prefix.is_error_response());
+    assert_eq!(sealed_prefix.count(), 2);
+
+    for missing_off in [3u64, 5u64] {
+        let incomplete = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Read {
+                        request_id: 10 + missing_off as u32,
+                        stream_id,
+                        extent_id,
+                        offset: Offset(missing_off),
+                        count: 4,
+                        s3_key: None,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            incomplete.is_error_response(),
+            "incomplete Sealed Secondary must error at missing committed offset {missing_off}"
+        );
+    }
+
+    let at_sealed_end = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 20,
+                    stream_id,
+                    extent_id,
+                    offset: Offset(6),
+                    count: 4,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!at_sealed_end.is_error_response());
+    assert_eq!(at_sealed_end.count(), 0);
+}

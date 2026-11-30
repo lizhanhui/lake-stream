@@ -947,6 +947,9 @@ impl Stream {
         offset: Offset,
         count: u32,
     ) -> Result<Vec<Bytes>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let inner = self.inner.read();
         let extent = inner.find_extent(extent_id).ok_or_else(|| {
             InternalSnafu {
@@ -967,6 +970,23 @@ impl Stream {
 
         // Check offset is within this extent's readable range (bounded by seal limit).
         let end_offset = extent.next_offset().0;
+        // CARBON-002: When this extent was sealed at `sealed_end > end_offset` (a lagging
+        // or quarantined Secondary missing part of the sealed range), reject reads inside
+        // `[end_offset, sealed_end)` instead of returning a false empty EOF so callers
+        // fall through to S3 cold storage or another live replica.
+        if let Some(sealed_end) = extent.sealed_limit_end_offset()
+            && offset.0 >= extent.start_offset.0
+            && offset.0 < sealed_end
+            && offset.0 >= end_offset
+        {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} replica incomplete at offset {} (local_end={}, sealed_end={})",
+                    self.id, extent_id, offset.0, end_offset, sealed_end
+                ),
+            }
+            .build());
+        }
         if offset.0 < extent.start_offset.0 || offset.0 >= end_offset {
             return Ok(Vec::new());
         }

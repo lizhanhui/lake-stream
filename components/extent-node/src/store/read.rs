@@ -18,7 +18,25 @@ impl ExtentNodeStore {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
-                    let res = stream.read(extent_id, offset, count);
+                    let mut res = stream.read(extent_id, offset, count);
+                    // CARBON-002: On an Active extent whose Secondary is quarantined at
+                    // that epoch, reading at/beyond the frozen local frontier must error
+                    // instead of returning a false empty EOF `Ok(vec![])`.
+                    if count > 0
+                        && matches!(res, Ok(ref msgs) if msgs.is_empty())
+                        && let Some((ext_epoch, start_off, is_sealed)) = stream
+                            .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()))
+                        && !is_sealed
+                        && offset.0 >= start_off
+                        && self.forwarding_quarantined(stream_id, ext_epoch)
+                    {
+                        res = Err(common::errors::InternalSnafu {
+                            message: format!(
+                                "stream {stream_id}: extent {extent_id} replica is quarantined at epoch {ext_epoch}"
+                            ),
+                        }
+                        .build());
+                    }
                     let evicted = if res.is_err() {
                         stream.evicted_extent_meta(extent_id)
                     } else {

@@ -72,7 +72,7 @@ The same exposure exists in `reallocate_unready_epoch` (`components/stream-manag
 
 ### `CARBON-002` — P0: Lagging or quarantined Secondary returns `Ok(vec![])` on `Sealed` / `Active` reads, causing `ClusterClient::read` to silently drop committed records
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/stream.rs:944-985` (`Stream::read`)
   - `components/extent-node/src/extent.rs:1412-1431` (`Extent::readable_count`, `next_offset`)

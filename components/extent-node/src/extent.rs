@@ -1425,6 +1425,13 @@ impl Extent {
         Offset(self.start_offset.0 + self.readable_count())
     }
 
+    /// If this extent is sealed (`limit != LIMIT_OPEN`), returns its authoritative
+    /// sealed exclusive upper offset (`start_offset + limit`); otherwise `None`.
+    pub fn sealed_limit_end_offset(&self) -> Option<u64> {
+        let limit = self.limit.load(Ordering::Acquire);
+        (limit != LIMIT_OPEN).then_some(self.start_offset.0.saturating_add(limit))
+    }
+
     /// The next logical offset (exclusive upper bound of readable records).
     pub fn next_offset(&self) -> Offset {
         self.readable_end_offset()
