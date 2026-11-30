@@ -5286,3 +5286,129 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
         ErrorCode::UnknownStream as u16
     );
 }
+
+#[tokio::test]
+async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents() {
+    let mut store = ExtentNodeStore::new();
+    let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(16);
+    let (flush_tx, _flush_rx) = tokio::sync::mpsc::channel(16);
+    store.set_update_tx(update_tx);
+    store.set_flush_tx(flush_tx);
+
+    let s_rf1_s3 = StreamId(740);
+    let s_rf1_empty = StreamId(741);
+    let s_rf1_mem = StreamId(742);
+    let s_rf2_s3 = StreamId(743);
+
+    for (sid, rf, sc, addrs) in [
+        (s_rf1_s3, 1u8, StorageClass::S3, Vec::new()),
+        (s_rf1_empty, 1u8, StorageClass::S3, Vec::new()),
+        (s_rf1_mem, 1u8, StorageClass::Memory, Vec::new()),
+        (
+            s_rf2_s3,
+            2u8,
+            StorageClass::S3,
+            vec!["127.0.0.1:19992".to_string()],
+        ),
+    ] {
+        let reg = Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: sid.0,
+                extent_id: ExtentId(1),
+                role: 0,
+                start_offset: Offset(0),
+                config: StreamConfig {
+                    stream_id: sid,
+                    replication_factor: rf,
+                    epoch: Epoch(0),
+                    storage_class: sc,
+                    policy: ExtentPolicy {
+                        cache: 4,
+                        min_capacity: 4096,
+                        max_capacity: 4096,
+                        scale_factor: 1,
+                        enable_extent_pool: false,
+                    },
+                },
+                replica_addrs: addrs,
+            },
+            None,
+        );
+        assert!(
+            !store
+                .handle_frame(reg, None)
+                .await
+                .unwrap()
+                .is_error_response()
+        );
+    }
+
+    let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(16);
+    // Append 3 records to s_rf1_s3, 1 to s_rf1_mem, 1 to s_rf2_s3; leave s_rf1_empty at 0.
+    for i in 0..3u32 {
+        store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 100 + i,
+                        stream_id: s_rf1_s3,
+                        epoch: Epoch(0),
+                    },
+                    Some(Bytes::from(format!("s3-rf1-{i}"))),
+                ),
+                Some(&resp_tx),
+            )
+            .await;
+    }
+    for sid in [s_rf1_mem, s_rf2_s3] {
+        store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 200 + sid.0,
+                        stream_id: sid,
+                        epoch: Epoch(0),
+                    },
+                    Some(Bytes::from_static(b"other")),
+                ),
+                Some(&resp_tx),
+            )
+            .await;
+    }
+
+    let sealed_count = store.seal_standalone_s3_active_extents_for_shutdown();
+    assert_eq!(
+        sealed_count, 1,
+        "only non-empty standalone RF=1 S3 active extent must be sealed on shutdown"
+    );
+
+    let upd = update_rx
+        .try_recv()
+        .expect("shutdown seal must emit ExtentUpdate::Sealed");
+    match upd {
+        ExtentUpdate::Sealed {
+            stream_id,
+            sealed_extent_id,
+            start_offset,
+            end_offset,
+            new_extent_id,
+            epoch,
+            ..
+        } => {
+            assert_eq!(stream_id, s_rf1_s3);
+            assert_eq!(sealed_extent_id, ExtentId(1));
+            assert_eq!(start_offset, 0);
+            assert_eq!(end_offset, 3);
+            assert_eq!(new_extent_id, ExtentId(0));
+            assert_eq!(epoch, Epoch(0));
+        }
+        other => panic!("expected ExtentUpdate::Sealed, got {other:?}"),
+    }
+    assert!(update_rx.try_recv().is_err());
+
+    let guard = store.streams.pin();
+    assert!(!guard.get(&s_rf1_s3).unwrap().is_mutable());
+    assert!(guard.get(&s_rf1_empty).unwrap().is_mutable());
+    assert!(guard.get(&s_rf1_mem).unwrap().is_mutable());
+    assert!(guard.get(&s_rf2_s3).unwrap().is_mutable());
+}

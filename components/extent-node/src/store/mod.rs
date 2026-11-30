@@ -564,6 +564,58 @@ impl ExtentNodeStore {
         total
     }
 
+    /// Locally seal all non-empty standalone (`RF = 1`) `StorageClass::S3` Primary
+    /// active extents on graceful shutdown (`CARBON-004`) so their records are
+    /// recorded in SM (`UpdateExtentSealed`) and uploaded by `s3_flusher` before exit.
+    pub fn seal_standalone_s3_active_extents_for_shutdown(&self) -> usize {
+        if self.flush_tx.is_none() {
+            return 0;
+        }
+        let candidates: Vec<(StreamId, Epoch)> = {
+            let _transition = self.role_transition.read().unwrap();
+            let guard = self.streams.pin();
+            guard
+                .iter()
+                .filter_map(|(stream_id, stream)| {
+                    let epoch = stream.epoch();
+                    if self.is_epoch_sealed(*stream_id, epoch) {
+                        return None;
+                    }
+                    let replica = self.primary_replica_at(*stream_id, epoch)?;
+                    if !replica.is_standalone() || stream.storage_class() != StorageClass::S3 {
+                        return None;
+                    }
+                    stream
+                        .has_non_empty_active_extent_at_epoch(epoch)
+                        .then_some((*stream_id, epoch))
+                })
+                .collect()
+        };
+
+        let mut sealed_count = 0usize;
+        for (stream_id, epoch) in candidates {
+            let outcome = {
+                let _transition = self.role_transition.read().unwrap();
+                if self.is_epoch_sealed(stream_id, epoch)
+                    || self
+                        .primary_replica_at(stream_id, epoch)
+                        .is_none_or(|r| !r.is_standalone())
+                {
+                    crate::stream::SealOutcome::Skipped
+                } else if let Some(stream) = self.streams.pin().get(&stream_id) {
+                    stream.seal_active_only()
+                } else {
+                    crate::stream::SealOutcome::Skipped
+                }
+            };
+            if matches!(outcome, crate::stream::SealOutcome::SealedOnly { .. }) {
+                self.dispatch_seal_outcome(stream_id, &outcome);
+                sealed_count += 1;
+            }
+        }
+        sealed_count
+    }
+
     /// Lightweight iterator over (StreamId, Epoch) for all active streams.
     ///
     /// Used by the idle-shrink tick task to construct system tick frames.

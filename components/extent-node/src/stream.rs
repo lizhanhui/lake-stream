@@ -1070,6 +1070,15 @@ impl Stream {
             .map(|e| e.id)
     }
 
+    /// Whether the active (last) extent belongs to `epoch`, is unsealed, and
+    /// holds at least one committed record (`readable_count() > 0`).
+    pub fn has_non_empty_active_extent_at_epoch(&self, epoch: Epoch) -> bool {
+        let inner = self.inner.read();
+        inner.extents.last().is_some_and(|e| {
+            e.epoch == epoch && e.state() == ExtentState::Active && e.readable_count() > 0
+        })
+    }
+
     /// The last sealed extent at the given epoch.
     /// Returns `(extent_id, start_offset, end_offset)` or None if no sealed extent exists at that epoch.
     pub fn last_sealed_extent_at_epoch(&self, epoch: Epoch) -> Option<(ExtentId, u64, u64)> {

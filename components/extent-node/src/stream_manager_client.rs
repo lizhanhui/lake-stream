@@ -18,6 +18,7 @@
 //! tasks. When the value is dropped, both tasks receive a signal and shut down.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::errors::{InternalSnafu, StorageError};
@@ -41,14 +42,17 @@ use crate::store::{ExtentNodeStore, ExtentUpdate};
 /// tasks are signaled to shut down.
 pub struct StreamManagerClient {
     /// Dropping these senders signals the background tasks to shut down.
-    _heartbeat_shutdown_tx: oneshot::Sender<()>,
-    _update_shutdown_tx: oneshot::Sender<()>,
+    _heartbeat_shutdown_tx: Option<oneshot::Sender<()>>,
+    _update_shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Set once graceful shutdown begins so any `update_loop` reconnect skips
+    /// sending `Connect` (never re-marking a `Disconnected` node `Alive` in SM).
+    shutting_down: Arc<AtomicBool>,
     /// Barrier channel to drain queued extent updates (e.g. `UpdateExtentSealed`)
     /// before stopping the S3 flusher during graceful shutdown.
     barrier_tx: mpsc::Sender<oneshot::Sender<()>>,
     /// Handles to the background tasks for explicit join-on-stop.
-    heartbeat_handle: JoinHandle<()>,
-    update_handle: JoinHandle<()>,
+    heartbeat_handle: Option<JoinHandle<()>>,
+    update_handle: Option<JoinHandle<()>>,
 }
 
 /// Static registration metadata sent by an ExtentNode in `Connect`.
@@ -99,6 +103,7 @@ impl StreamManagerClient {
         let (hb_shutdown_tx, hb_shutdown_rx) = oneshot::channel::<()>();
         let (upd_shutdown_tx, upd_shutdown_rx) = oneshot::channel::<()>();
         let (barrier_tx, barrier_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let registration = NodeRegistration {
             node_id,
             advertise_addr,
@@ -128,6 +133,7 @@ impl StreamManagerClient {
         let upd_store = Arc::clone(&store);
         let upd_reg = registration;
         let upd_sm_addrs = stream_manager_addrs;
+        let upd_shutting_down = Arc::clone(&shutting_down);
         let update_handle = tokio::spawn(async move {
             Self::update_loop(
                 upd_store,
@@ -135,6 +141,7 @@ impl StreamManagerClient {
                 upd_sm_addrs,
                 heartbeat_interval_ms,
                 upd_shutdown_rx,
+                upd_shutting_down,
                 rpc_connect_timeout,
                 rpc_request_timeout,
                 update_rx,
@@ -144,11 +151,12 @@ impl StreamManagerClient {
         });
 
         StreamManagerClient {
-            _heartbeat_shutdown_tx: hb_shutdown_tx,
-            _update_shutdown_tx: upd_shutdown_tx,
+            _heartbeat_shutdown_tx: Some(hb_shutdown_tx),
+            _update_shutdown_tx: Some(upd_shutdown_tx),
+            shutting_down,
             barrier_tx,
-            heartbeat_handle,
-            update_handle,
+            heartbeat_handle: Some(heartbeat_handle),
+            update_handle: Some(update_handle),
         }
     }
 
@@ -163,28 +171,49 @@ impl StreamManagerClient {
         }
     }
 
-    /// Explicitly stop and wait for both background tasks to complete.
-    ///
-    /// Drains the update task first so pending durable notifications
-    /// (such as `UpdateExtentFlushed` from shutdown S3 flush drain) are
-    /// delivered to StreamManager before sending `Disconnect`.
-    pub async fn stop(self) {
-        drop(self._update_shutdown_tx);
-        match tokio::time::timeout(Duration::from_secs(3), self.update_handle).await {
-            Ok(_) => {}
-            Err(_) => warn!("update task stop timed out"),
-        }
-        drop(self._heartbeat_shutdown_tx);
-        match tokio::time::timeout(Duration::from_secs(2), self.heartbeat_handle).await {
-            Ok(_) => {}
-            Err(_) => warn!("heartbeat task stop timed out"),
+    /// Stop heartbeats and send `Disconnect` to StreamManager immediately
+    /// (`CARBON-004`) while keeping the update connection open so subsequent
+    /// shutdown S3 uploads can still deliver `UpdateExtentFlushed`.
+    pub async fn disconnect_heartbeat(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        drop(self._heartbeat_shutdown_tx.take());
+        if let Some(handle) = self.heartbeat_handle.take()
+            && tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .is_err()
+        {
+            warn!("heartbeat task stop timed out");
         }
     }
 
+    /// Drain pending durable extent updates (`UpdateExtentFlushed`) and close
+    /// the update connection.
+    pub async fn stop_updates(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        drop(self._update_shutdown_tx.take());
+        if let Some(handle) = self.update_handle.take()
+            && tokio::time::timeout(Duration::from_secs(3), handle)
+                .await
+                .is_err()
+        {
+            warn!("update task stop timed out");
+        }
+    }
+
+    /// Explicitly stop and wait for both background tasks to complete.
+    pub async fn stop(mut self) {
+        self.stop_updates().await;
+        self.disconnect_heartbeat().await;
+    }
+
     /// Abort both background tasks immediately without sending Disconnect.
-    pub fn abort(self) {
-        self.heartbeat_handle.abort();
-        self.update_handle.abort();
+    pub fn abort(mut self) {
+        if let Some(handle) = self.heartbeat_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.update_handle.take() {
+            handle.abort();
+        }
     }
 
     // ── Heartbeat connection ────────────────────────────────────────────
@@ -389,6 +418,7 @@ impl StreamManagerClient {
         stream_manager_addrs: Vec<String>,
         heartbeat_interval_ms: u32,
         mut shutdown_rx: oneshot::Receiver<()>,
+        shutting_down: Arc<AtomicBool>,
         rpc_connect_timeout: Duration,
         rpc_request_timeout: Duration,
         mut update_rx: mpsc::Receiver<ExtentUpdate>,
@@ -401,6 +431,7 @@ impl StreamManagerClient {
         let mut addr_index: usize = 0;
         let mut pending_retry: std::collections::VecDeque<ExtentUpdate> =
             std::collections::VecDeque::new();
+        let mut pending_barrier: Option<oneshot::Sender<()>> = None;
         let mut next_request_id: u32 = 1;
         loop {
             let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
@@ -410,11 +441,13 @@ impl StreamManagerClient {
                 addr,
                 heartbeat_interval_ms,
                 &mut shutdown_rx,
+                &shutting_down,
                 rpc_connect_timeout,
                 rpc_request_timeout,
                 &mut update_rx,
                 &mut barrier_rx,
                 &mut pending_retry,
+                &mut pending_barrier,
                 &mut next_request_id,
             )
             .await
@@ -449,23 +482,31 @@ impl StreamManagerClient {
         stream_manager_addr: &str,
         heartbeat_interval_ms: u32,
         shutdown_rx: &mut oneshot::Receiver<()>,
+        shutting_down: &AtomicBool,
         rpc_connect_timeout: Duration,
         rpc_request_timeout: Duration,
         update_rx: &mut mpsc::Receiver<ExtentUpdate>,
         barrier_rx: &mut mpsc::Receiver<oneshot::Sender<()>>,
         pending_retry: &mut std::collections::VecDeque<ExtentUpdate>,
+        pending_barrier: &mut Option<oneshot::Sender<()>>,
         next_request_id: &mut u32,
     ) -> Result<(), StorageError> {
         const MAX_PENDING_RETRY: usize = 4096;
 
-        let mut framed = Self::connect_and_handshake(
-            registration,
-            stream_manager_addr,
-            heartbeat_interval_ms,
-            rpc_connect_timeout,
-            rpc_request_timeout,
-        )
-        .await?;
+        let mut framed = if shutting_down.load(Ordering::Acquire) {
+            // Node already sent Disconnect (`CARBON-004`): open a plain RPC socket
+            // without sending `Connect` so SM never flips `node.state` back to Alive.
+            Self::connect_framed_only(stream_manager_addr, rpc_connect_timeout).await?
+        } else {
+            Self::connect_and_handshake(
+                registration,
+                stream_manager_addr,
+                heartbeat_interval_ms,
+                rpc_connect_timeout,
+                rpc_request_timeout,
+            )
+            .await?
+        };
         info!("update connection established to StreamManager at {stream_manager_addr}");
 
         // Replay any critical updates that failed on the previous connection.
@@ -482,6 +523,29 @@ impl StreamManagerClient {
                 pending_retry.push_front(update);
                 return Err(e);
             }
+        }
+        if let Some(reply_tx) = pending_barrier.take() {
+            while let Ok(update) = update_rx.try_recv() {
+                if matches!(update, ExtentUpdate::Progress { .. }) {
+                    continue;
+                }
+                if let Err(e) = Self::send_extent_update(
+                    store,
+                    &mut framed,
+                    next_request_id,
+                    &update,
+                    rpc_request_timeout,
+                )
+                .await
+                {
+                    if pending_retry.len() < MAX_PENDING_RETRY {
+                        pending_retry.push_back(update);
+                    }
+                    *pending_barrier = Some(reply_tx);
+                    return Err(e);
+                }
+            }
+            let _ = reply_tx.send(());
         }
 
         // Use the heartbeat interval for periodic progress updates too.
@@ -517,12 +581,13 @@ impl StreamManagerClient {
                             if pending_retry.len() < MAX_PENDING_RETRY {
                                 pending_retry.push_back(update);
                             }
+                            *pending_barrier = Some(reply_tx);
                             return Err(e);
                         }
                     }
                     let _ = reply_tx.send(());
                 }
-                _ = progress_interval.tick() => {
+                _ = progress_interval.tick(), if !shutting_down.load(Ordering::Acquire) => {
                     // Periodic progress updates for all active extents.
                     for (stream_id, extent_id, current_offset, epoch) in store.snapshot_active_extents() {
                         let update = ExtentUpdate::Progress {
@@ -568,13 +633,10 @@ impl StreamManagerClient {
 
     // ── Shared helpers ──────────────────────────────────────────────────
 
-    /// TCP connect + Connect handshake. Shared by both connections.
-    async fn connect_and_handshake(
-        registration: &NodeRegistration,
+    /// Open a TCP connection to StreamManager with `TCP_NODELAY` (no `Connect` frame).
+    async fn connect_framed_only(
         stream_manager_addr: &str,
-        heartbeat_interval_ms: u32,
         rpc_connect_timeout: Duration,
-        rpc_request_timeout: Duration,
     ) -> Result<Framed<TcpStream, FrameCodec>, StorageError> {
         let stream =
             tokio::time::timeout(rpc_connect_timeout, TcpStream::connect(stream_manager_addr))
@@ -591,7 +653,19 @@ impl StreamManagerClient {
             }
             .build()
         })?;
-        let mut framed = Framed::new(stream, FrameCodec);
+        Ok(Framed::new(stream, FrameCodec))
+    }
+
+    /// TCP connect + Connect handshake. Shared by both connections.
+    async fn connect_and_handshake(
+        registration: &NodeRegistration,
+        stream_manager_addr: &str,
+        heartbeat_interval_ms: u32,
+        rpc_connect_timeout: Duration,
+        rpc_request_timeout: Duration,
+    ) -> Result<Framed<TcpStream, FrameCodec>, StorageError> {
+        let mut framed =
+            Self::connect_framed_only(stream_manager_addr, rpc_connect_timeout).await?;
 
         // Send Connect with node identity and AZ / placement-group topology in FlatBuffers metadata.
         let connect_frame = Frame::new(

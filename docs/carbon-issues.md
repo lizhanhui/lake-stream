@@ -139,7 +139,7 @@ Every S3 stream idle for `>= 6 minutes` fails `resolve_secondary_seal_quorum` on
 
 ### `CARBON-004` — P1: `ExtentNode::stop()` heartbeats for up to `30s` with a closed TCP listener and discards `RF = 1` S3 active-extent data on `SIGTERM`
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/lib.rs:302-332` (`ExtentNode::stop`)
   - `components/server/src/handler.rs:155-202` (`Server::run`)

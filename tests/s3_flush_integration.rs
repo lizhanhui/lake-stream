@@ -1002,3 +1002,240 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
         "[test] carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and_rf3: PASSED"
     );
 }
+
+// ─── Test 8: Graceful stop disconnects immediately (<1s) while slow S3 upload drains RF=1 active extent (CARBON-004) ─
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    // Resolve upstream S3 host:port (e.g. "http://127.0.0.1:9000" -> "127.0.0.1:9000").
+    let orig_endpoint =
+        std::env::var("AWS_ENDPOINT_URL").unwrap_or_else(|_| "http://127.0.0.1:9000".to_string());
+    let upstream_host_port = orig_endpoint
+        .strip_prefix("http://")
+        .unwrap_or(&orig_endpoint)
+        .trim_end_matches('/')
+        .to_string();
+
+    // Spawn a transparent TCP proxy to Silo that injects a 3-second delay on S3 PUT uploads
+    // once `delay_puts` is armed.
+    let delay_puts = Arc::new(AtomicBool::new(false));
+    let delay_puts_srv = Arc::clone(&delay_puts);
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let upstream_for_proxy = upstream_host_port.clone();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client_sock, _)) = proxy_listener.accept().await {
+            let upstream = upstream_for_proxy.clone();
+            let flag = Arc::clone(&delay_puts_srv);
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 8];
+                if let Ok(n) = client_sock.peek(&mut peek_buf).await
+                    && n >= 4
+                    && &peek_buf[..4] == b"PUT "
+                    && flag.load(Ordering::Acquire)
+                {
+                    sleep(Duration::from_secs(3)).await;
+                }
+                if let Ok(mut upstream_sock) = tokio::net::TcpStream::connect(&upstream).await {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut client_sock, &mut upstream_sock).await;
+                } else {
+                    let mut drain = [0u8; 64];
+                    let _ = client_sock.read(&mut drain).await;
+                }
+            });
+        }
+    });
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 250,
+        leadership_lease_duration_secs: 3,
+        flush_staleness_threshold_ms: 5000,
+        ..StreamManagerConfig::default()
+    };
+    let store = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&store, Duration::from_secs(5)).await;
+
+    let sm_addrs = vec![sm_addr.clone()];
+    // Start en1 pointing at the 3s-PUT-delay proxy (restore AWS_ENDPOINT_URL right after!).
+    let en1 = {
+        let proxy_url = format!("http://{proxy_addr}");
+        // SAFETY: #[serial] test; restored immediately after S3Client::new finishes in start().
+        unsafe {
+            std::env::set_var("AWS_ENDPOINT_URL", &proxy_url);
+        }
+        let en = ExtentNode::start(en_config_with_s3(
+            &sm_addrs, &profile, &bucket, &namespace, path_style,
+        ))
+        .await;
+        unsafe {
+            std::env::set_var("AWS_ENDPOINT_URL", &orig_endpoint);
+        }
+        en
+    };
+    let en1_addr = en1.addr().to_string();
+    sleep(Duration::from_millis(600)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    // 1. Create RF=1 S3 stream while ONLY en1 is alive -> guaranteed on en1!
+    let (s_rf1, _, _, pri_rf1) = cluster
+        .create_stream(
+            "carbon004-rf1-active-s3",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pri_rf1, en1_addr);
+
+    // Append 15 records into s_rf1's Active extent WITHOUT calling sm.seal()!
+    for i in 0..15u64 {
+        let r = cluster
+            .append(s_rf1, Bytes::from(format!("rf1-active-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Start en2 and en3, and create RF=2 stream including en1 (give en2 & en3 2 dummy
+    // streams first so en1 has the lowest primary score and leads s_rf2!).
+    let en2 = ExtentNode::start(en_config_with_s3(
+        &sm_addrs, &profile, &bucket, &namespace, path_style,
+    ))
+    .await;
+    let en3 = ExtentNode::start(en_config_with_s3(
+        &sm_addrs, &profile, &bucket, &namespace, path_style,
+    ))
+    .await;
+    sleep(Duration::from_millis(700)).await;
+
+    for dummy in 0..4u32 {
+        let _ = cluster
+            .create_stream(
+                &format!("carbon004-dummy-{dummy}"),
+                1,
+                StorageClass::Memory,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let (s_rf2, _, _, pri_rf2) = cluster
+        .create_stream(
+            "carbon004-rf2-failover",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    info!("[test] s_rf2 primary={pri_rf2} (en1={en1_addr})");
+    for i in 0..10u64 {
+        let r = cluster
+            .append(s_rf2, Bytes::from(format!("rf2-before-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // 2. Arm the 3s S3 PUT delay on en1 and initiate graceful `en1.stop()`.
+    delay_puts.store(true, Ordering::Release);
+    let stop_started = tokio::time::Instant::now();
+    let stop_handle = tokio::spawn(async move {
+        en1.stop().await;
+    });
+
+    // Criterion (a): SM MUST mark en1 Dead in < 1s WITHOUT waiting for the 3s S3 PUT!
+    let dead_deadline = stop_started + Duration::from_millis(950);
+    let mut marked_dead_at = None;
+    while tokio::time::Instant::now() < dead_deadline {
+        if !store.is_node_alive_by_addr(&en1_addr).await.unwrap() {
+            marked_dead_at = Some(stop_started.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let dead_elapsed = marked_dead_at.expect(
+        "CARBON-004(a): en1 must be marked Dead within <1s during graceful stop despite 3s S3 upload",
+    );
+    assert!(
+        !stop_handle.is_finished(),
+        "en1.stop() should still be draining the 3s S3 PUT when Disconnect completed at {dead_elapsed:?}"
+    );
+    info!("[test] en1 marked Dead in {dead_elapsed:?} while 3s S3 PUT still in flight");
+
+    // Verify s_rf2 remains writable (fails over onto en2/en3 without waiting 3s!).
+    let r_during = cluster
+        .append(s_rf2, Bytes::from_static(b"rf2-during-en1-s3-drain"))
+        .await
+        .expect("s_rf2 append must succeed while en1 is draining S3");
+    assert_eq!(r_during.offset, Offset(10));
+
+    // Criterion (b): Wait for en1.stop() to finish (~3s) and verify s_rf1's Active
+    // extent was sealed, uploaded to S3, and marked Flushed in MySQL!
+    stop_handle.await.unwrap();
+
+    let rf1_exts = sm_client.describe_stream(s_rf1, 0).await.unwrap();
+    let flushed_ext = rf1_exts
+        .iter()
+        .find(|e| e.state == ExtentState::Flushed)
+        .unwrap_or_else(|| {
+            panic!(
+                "CARBON-004(b): RF=1 S3 active extent must be Flushed in MySQL when stop() returns: {rf1_exts:?}"
+            )
+        });
+    assert_eq!(flushed_ext.start_offset, 0);
+    assert_eq!(flushed_ext.end_offset, 15);
+    let s3_key_rf1 = flushed_ext
+        .s3_key
+        .as_deref()
+        .expect("Flushed RF=1 extent must carry s3_key");
+    assert!(
+        s3.exists(s3_key_rf1).await,
+        "S3 object {s3_key_rf1} must exist"
+    );
+    let raw_obj = s3.get_object(s3_key_rf1).await.unwrap();
+    let hdr = S3ExtentHeader::decode(&raw_obj).unwrap();
+    assert_eq!(hdr.record_count, 15);
+
+    // Cold read all 15 RF=1 records via surviving en2/en3!
+    let cold_recs = cluster
+        .read(s_rf1, Offset(0), 15)
+        .await
+        .expect("stateless S3 cold read on surviving ENs must return all 15 RF=1 records");
+    assert_eq!(cold_recs.len(), 15);
+    for (i, rec) in cold_recs.iter().enumerate() {
+        assert_eq!(rec.as_ref(), format!("rf1-active-{i}").as_bytes());
+    }
+
+    let _ = s3.delete_object(s3_key_rf1).await;
+    for e in sm_client.describe_stream(s_rf2, 0).await.unwrap() {
+        if let Some(ref k) = e.s3_key {
+            let _ = s3.delete_object(k).await;
+        }
+    }
+    proxy_task.abort();
+    en2.stop().await;
+    en3.stop().await;
+    sm.stop().await;
+    info!(
+        "[test] carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent: PASSED"
+    );
+}
