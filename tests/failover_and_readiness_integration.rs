@@ -250,6 +250,31 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     }
     bump_task.await.unwrap();
 
+    // ── Case 5: Sealing an unready successor first registers it ──
+    let (s4, e4, _, _) = cluster
+        .create_stream(
+            "issue003-seal-unready",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    meta.bump_epoch_and_seal_allocate(s4, Epoch(1), e4, 0, &[(en2_addr, 0)], &[])
+        .await
+        .unwrap();
+    let (sealed_epoch, _) = sm_client
+        .seal(s4, Epoch(2))
+        .await
+        .expect("seal must register the unready successor before fencing it");
+    assert_eq!(sealed_epoch, Epoch(3));
+    let append = cluster
+        .append(s4, Bytes::from_static(b"after-sealing-unready"))
+        .await
+        .expect("successor of the repaired epoch must be writable");
+    assert_eq!(append.epoch, Epoch(3));
+    assert_eq!(append.offset, Offset(0));
+
     sm2.stop().await;
     sm.stop().await;
     en1.stop().await;

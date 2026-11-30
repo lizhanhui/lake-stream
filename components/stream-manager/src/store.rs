@@ -1823,6 +1823,14 @@ impl StreamManagerStore {
                             epoch = latest;
                             continue;
                         }
+                        if self
+                            .store
+                            .get_active_extent(stream_id)
+                            .await?
+                            .is_some_and(|active| active.epoch == epoch && active.primary_ready)
+                        {
+                            return Ok((epoch, primary_addr));
+                        }
                         return Err(e);
                     }
                     self.store
@@ -2085,6 +2093,15 @@ impl StreamManagerStore {
             }
         }
 
+        if active.epoch == expected_epoch && !active.primary_ready {
+            let (confirmed_epoch, primary_addr) = self
+                .ensure_epoch_primary_ready(stream_id, expected_epoch)
+                .await?;
+            if confirmed_epoch.0 > expected_epoch.0 {
+                return Ok((confirmed_epoch, Offset(0), primary_addr));
+            }
+        }
+
         let old_replicas = self.store.get_replicas(stream_id, expected_epoch).await?;
         let primary_addr = old_replicas
             .iter()
@@ -2264,7 +2281,13 @@ impl StreamManagerStore {
                     .await
                 {
                     let latest = self.store.get_stream_epoch(stream_id).await?;
-                    if latest.0 > new_epoch.0 {
+                    if latest.0 > new_epoch.0
+                        || self
+                            .store
+                            .get_active_extent(stream_id)
+                            .await?
+                            .is_some_and(|active| active.epoch == new_epoch && active.primary_ready)
+                    {
                         let (confirmed_epoch, primary_addr) =
                             self.ensure_epoch_primary_ready(stream_id, latest).await?;
                         return Ok((confirmed_epoch, Offset(0), primary_addr));
