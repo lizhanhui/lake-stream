@@ -411,6 +411,18 @@ table UpdateExtentProgress {
     current_offset: uint64;
 }
 
+table ExtentProgressEntry {
+    stream_id: uint32;
+    epoch: uint32;
+    extent_id: uint32;
+    current_offset: uint64;
+}
+
+table UpdateExtentProgressBatch {
+    request_id: uint32;
+    entries: [ExtentProgressEntry];
+}
+
 table UpdateExtentFlushed {
     request_id: uint32;
     stream_id: uint32;
@@ -579,6 +591,7 @@ union Message {
     UpdateExtentAck,
     UpdateExtentError,
     ForwardFlushedAck,
+    UpdateExtentProgressBatch,
 }
 
 table FrameMetadata {

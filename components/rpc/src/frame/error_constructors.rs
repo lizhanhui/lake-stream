@@ -415,6 +415,9 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::update_extent_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::UpdateExtentProgressBatch { request_id, .. } => {
+                Self::update_extent_error(*request_id, StreamId(0), error_code, message)
+            }
             // Never panic on unexpected/non-request frames received from a remote peer.
             _ => Self::connect_ack_error(request.request_id(), error_code, message),
         }

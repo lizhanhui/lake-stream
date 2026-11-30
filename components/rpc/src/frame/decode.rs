@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, ExtentSummary,
-    FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
+    ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
     METADATA_LENGTH_FIELD_LEN, NodeMetrics, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass,
     StreamConfig, StreamId,
 };
@@ -620,6 +620,27 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     current_offset: Offset(m.current_offset()),
+                }
+            }
+            fb::Message::UpdateExtentProgressBatch => {
+                let m = meta
+                    .message_as_update_extent_progress_batch()
+                    .ok_or_else(missing)?;
+                let entries = match m.entries() {
+                    Some(v) => v
+                        .iter()
+                        .map(|e| ExtentProgressEntry {
+                            stream_id: StreamId(e.stream_id()),
+                            epoch: Epoch(e.epoch()),
+                            extent_id: ExtentId(e.extent_id()),
+                            current_offset: Offset(e.current_offset()),
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                VariableHeader::UpdateExtentProgressBatch {
+                    request_id: m.request_id(),
+                    entries,
                 }
             }
             fb::Message::UpdateExtentFlushed => {

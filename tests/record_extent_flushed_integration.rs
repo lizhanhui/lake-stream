@@ -630,4 +630,80 @@ async fn record_extent_flushed_ordering_variants() {
     );
     assert_eq!(stale12[0].extent_id, e12_1);
     assert_eq!((stale12[0].start_offset, stale12[0].end_offset), (0, 42));
+
+    // ── Scenario 13: CARBON-006 — batched record_extent_progress_batch across >256 rows ──
+    let mut batch_streams = Vec::with_capacity(270);
+    for i in 0..270u32 {
+        let (sid, eid, ep) =
+            setup_stream_with_active_extent(&store, &format!("scenario13-batch-{i}")).await;
+        batch_streams.push((sid, eid, ep));
+    }
+    // Seal the last stream so we verify Sealed extents are never mutated by progress batches.
+    let (sealed_sid, sealed_eid, sealed_ep) = batch_streams[269];
+    assert!(
+        store
+            .record_extent_sealed(sealed_sid, sealed_ep, sealed_eid, 0, 10, ExtentId(0))
+            .await
+            .unwrap()
+    );
+
+    let entries: Vec<common::types::ExtentProgressEntry> = batch_streams
+        .iter()
+        .enumerate()
+        .map(
+            |(idx, &(sid, eid, ep))| common::types::ExtentProgressEntry {
+                stream_id: sid,
+                // Entry 268 uses a wrong epoch -> must be ignored!
+                epoch: if idx == 268 { Epoch(99) } else { ep },
+                extent_id: eid,
+                current_offset: common::types::Offset(100 + idx as u64),
+            },
+        )
+        .collect();
+    store
+        .record_extent_progress_batch(&entries)
+        .await
+        .expect("record_extent_progress_batch");
+
+    assert_eq!(
+        get_extent(&store, batch_streams[0].0, batch_streams[0].1)
+            .await
+            .end_offset,
+        100
+    );
+    assert_eq!(
+        get_extent(&store, batch_streams[267].0, batch_streams[267].1)
+            .await
+            .end_offset,
+        367
+    );
+    assert_eq!(
+        get_extent(&store, batch_streams[268].0, batch_streams[268].1)
+            .await
+            .end_offset,
+        0,
+        "wrong-epoch progress entry must be ignored"
+    );
+    assert_eq!(
+        get_extent(&store, sealed_sid, sealed_eid).await.end_offset,
+        10,
+        "Sealed extent must not be modified by progress batch"
+    );
+
+    // Lower offset regression attempt on entry 0 (50 < 100) must be a no-op.
+    store
+        .record_extent_progress_batch(&[common::types::ExtentProgressEntry {
+            stream_id: batch_streams[0].0,
+            epoch: batch_streams[0].2,
+            extent_id: batch_streams[0].1,
+            current_offset: common::types::Offset(50),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        get_extent(&store, batch_streams[0].0, batch_streams[0].1)
+            .await
+            .end_offset,
+        100
+    );
 }

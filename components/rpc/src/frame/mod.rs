@@ -180,6 +180,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeCommitResp { request_id, .. }
             | VariableHeader::UpdateExtentSealed { request_id, .. }
             | VariableHeader::UpdateExtentProgress { request_id, .. }
+            | VariableHeader::UpdateExtentProgressBatch { request_id, .. }
             | VariableHeader::UpdateExtentFlushed { request_id, .. }
             | VariableHeader::UpdateExtentAck { request_id, .. }
             | VariableHeader::UpdateExtentError { request_id, .. }
@@ -445,7 +446,8 @@ impl Frame {
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──
             VariableHeader::UpdateExtentSealed { .. } => FLAG_EXTENT_SEALED,
-            VariableHeader::UpdateExtentProgress { .. } => FLAG_EXTENT_PROGRESS,
+            VariableHeader::UpdateExtentProgress { .. }
+            | VariableHeader::UpdateExtentProgressBatch { .. } => FLAG_EXTENT_PROGRESS,
             VariableHeader::UpdateExtentFlushed { .. } => FLAG_EXTENT_FLUSHED,
             VariableHeader::Forward { .. } | VariableHeader::ForwardBatch { .. } => {
                 FLAG_FORWARD_APPEND

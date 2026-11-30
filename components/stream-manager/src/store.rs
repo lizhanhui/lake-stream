@@ -2342,6 +2342,32 @@ impl StreamManagerStore {
                     }
                 }
             }
+            VariableHeader::UpdateExtentProgressBatch {
+                request_id,
+                entries,
+            } => match self.store.record_extent_progress_batch(entries).await {
+                Ok(()) => Frame::new(
+                    VariableHeader::UpdateExtentAck {
+                        request_id: *request_id,
+                        stream_id: StreamId(0),
+                        extent_id: ExtentId(0),
+                        epoch_active: true,
+                    },
+                    None,
+                ),
+                Err(e) => {
+                    warn!(
+                        "Failed to record batched extent progress ({} entries): {e}",
+                        entries.len()
+                    );
+                    Frame::update_extent_error(
+                        *request_id,
+                        StreamId(0),
+                        ErrorCode::InternalError,
+                        &format!("record_extent_progress_batch: {e}"),
+                    )
+                }
+            },
             VariableHeader::UpdateExtentFlushed {
                 request_id,
                 stream_id,

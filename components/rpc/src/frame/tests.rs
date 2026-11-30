@@ -1309,3 +1309,48 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
         other => panic!("expected DescribeStreamResp, got {other:?}"),
     }
 }
+
+#[test]
+fn update_extent_progress_batch_round_trip() {
+    use common::types::ExtentProgressEntry;
+
+    let entries = vec![
+        ExtentProgressEntry {
+            stream_id: StreamId(11),
+            epoch: Epoch(2),
+            extent_id: ExtentId(5),
+            current_offset: Offset(1024),
+        },
+        ExtentProgressEntry {
+            stream_id: StreamId(29),
+            epoch: Epoch(0),
+            extent_id: ExtentId(1),
+            current_offset: Offset(99_999),
+        },
+    ];
+    let frame = Frame::new(
+        VariableHeader::UpdateExtentProgressBatch {
+            request_id: 88,
+            entries: entries.clone(),
+        },
+        None,
+    );
+    assert_eq!(frame.opcode(), Opcode::UpdateExtent);
+    assert_eq!(frame.flags(), FLAG_EXTENT_PROGRESS);
+
+    let mut buf = BytesMut::new();
+    frame.encode(&mut buf);
+    let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.request_id(), 88);
+    assert_eq!(decoded.flags(), FLAG_EXTENT_PROGRESS);
+    match decoded.variable_header {
+        VariableHeader::UpdateExtentProgressBatch {
+            request_id,
+            entries: dec_entries,
+        } => {
+            assert_eq!(request_id, 88);
+            assert_eq!(dec_entries, entries);
+        }
+        other => panic!("expected UpdateExtentProgressBatch, got {other:?}"),
+    }
+}

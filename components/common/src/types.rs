@@ -336,6 +336,16 @@ pub struct ExtentSummary {
     pub state: ExtentState,
 }
 
+/// Quorum-committed active extent progress entry carried in
+/// `UpdateExtentProgressBatch.entries` (`CARBON-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentProgressEntry {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub extent_id: ExtentId,
+    pub current_offset: Offset,
+}
+
 /// Describes a single extent with its replica set — returned by management APIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtentInfo {

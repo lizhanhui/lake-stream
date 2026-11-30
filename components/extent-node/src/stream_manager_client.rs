@@ -17,12 +17,16 @@
 //! Created via [`StreamManagerClient::spawn`], which starts both background
 //! tasks. When the value is dropped, both tasks receive a signal and shut down.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{ErrorCode, NodeMetrics, Offset, Opcode};
+use common::hasher::IdentityBuildHasher;
+use common::types::{
+    Epoch, ErrorCode, ExtentId, ExtentProgressEntry, NodeMetrics, Offset, Opcode, StreamId,
+};
 use futures_util::{SinkExt, StreamExt};
 use log::{error, info, warn};
 use rpc::codec::FrameCodec;
@@ -44,6 +48,7 @@ pub struct StreamManagerClient {
     /// Dropping these senders signals the background tasks to shut down.
     _heartbeat_shutdown_tx: Option<oneshot::Sender<()>>,
     _update_shutdown_tx: Option<oneshot::Sender<()>>,
+    _progress_shutdown_tx: Option<oneshot::Sender<()>>,
     /// Set once graceful shutdown begins so any `update_loop` reconnect skips
     /// sending `Connect` (never re-marking a `Disconnected` node `Alive` in SM).
     shutting_down: Arc<AtomicBool>,
@@ -53,6 +58,7 @@ pub struct StreamManagerClient {
     /// Handles to the background tasks for explicit join-on-stop.
     heartbeat_handle: Option<JoinHandle<()>>,
     update_handle: Option<JoinHandle<()>>,
+    progress_handle: Option<JoinHandle<()>>,
 }
 
 /// Static registration metadata sent by an ExtentNode in `Connect`.
@@ -102,6 +108,7 @@ impl StreamManagerClient {
     ) -> Self {
         let (hb_shutdown_tx, hb_shutdown_rx) = oneshot::channel::<()>();
         let (upd_shutdown_tx, upd_shutdown_rx) = oneshot::channel::<()>();
+        let (prog_shutdown_tx, prog_shutdown_rx) = oneshot::channel::<()>();
         let (barrier_tx, barrier_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let registration = NodeRegistration {
@@ -129,10 +136,11 @@ impl StreamManagerClient {
             .await;
         });
 
-        // Update task — dedicated connection for extent updates.
+        // Update task — dedicated exclusively to critical lifecycle RPCs
+        // (`UpdateExtentSealed` & `UpdateExtentFlushed`, zero progress HoL blocking).
         let upd_store = Arc::clone(&store);
         let upd_reg = registration;
-        let upd_sm_addrs = stream_manager_addrs;
+        let upd_sm_addrs = stream_manager_addrs.clone();
         let upd_shutting_down = Arc::clone(&shutting_down);
         let update_handle = tokio::spawn(async move {
             Self::update_loop(
@@ -150,13 +158,33 @@ impl StreamManagerClient {
             .await;
         });
 
+        // Progress task — low-priority delta-batched `UpdateExtentProgressBatch`
+        // task isolated on its own lazy connection (`CARBON-006`).
+        let prog_store = Arc::clone(&store);
+        let prog_sm_addrs = stream_manager_addrs;
+        let prog_shutting_down = Arc::clone(&shutting_down);
+        let progress_handle = tokio::spawn(async move {
+            Self::progress_loop(
+                prog_store,
+                prog_sm_addrs,
+                heartbeat_interval_ms,
+                prog_shutdown_rx,
+                prog_shutting_down,
+                rpc_connect_timeout,
+                rpc_request_timeout,
+            )
+            .await;
+        });
+
         StreamManagerClient {
             _heartbeat_shutdown_tx: Some(hb_shutdown_tx),
             _update_shutdown_tx: Some(upd_shutdown_tx),
+            _progress_shutdown_tx: Some(prog_shutdown_tx),
             shutting_down,
             barrier_tx,
             heartbeat_handle: Some(heartbeat_handle),
             update_handle: Some(update_handle),
+            progress_handle: Some(progress_handle),
         }
     }
 
@@ -171,11 +199,16 @@ impl StreamManagerClient {
         }
     }
 
-    /// Stop heartbeats and send `Disconnect` to StreamManager immediately
-    /// (`CARBON-004`) while keeping the update connection open so subsequent
-    /// shutdown S3 uploads can still deliver `UpdateExtentFlushed`.
+    /// Stop heartbeats and progress reporting, and send `Disconnect` to
+    /// StreamManager immediately (`CARBON-004`) while keeping the update
+    /// connection open so subsequent shutdown S3 uploads can still deliver
+    /// `UpdateExtentFlushed`.
     pub async fn disconnect_heartbeat(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
+        drop(self._progress_shutdown_tx.take());
+        if let Some(handle) = self.progress_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
         drop(self._heartbeat_shutdown_tx.take());
         if let Some(handle) = self.heartbeat_handle.take()
             && tokio::time::timeout(Duration::from_secs(2), handle)
@@ -190,6 +223,10 @@ impl StreamManagerClient {
     /// the update connection.
     pub async fn stop_updates(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
+        drop(self._progress_shutdown_tx.take());
+        if let Some(handle) = self.progress_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
         drop(self._update_shutdown_tx.take());
         if let Some(handle) = self.update_handle.take()
             && tokio::time::timeout(Duration::from_secs(3), handle)
@@ -200,18 +237,21 @@ impl StreamManagerClient {
         }
     }
 
-    /// Explicitly stop and wait for both background tasks to complete.
+    /// Explicitly stop and wait for all background tasks to complete.
     pub async fn stop(mut self) {
         self.stop_updates().await;
         self.disconnect_heartbeat().await;
     }
 
-    /// Abort both background tasks immediately without sending Disconnect.
+    /// Abort all background tasks immediately without sending Disconnect.
     pub fn abort(mut self) {
         if let Some(handle) = self.heartbeat_handle.take() {
             handle.abort();
         }
         if let Some(handle) = self.update_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.progress_handle.take() {
             handle.abort();
         }
     }
@@ -548,11 +588,6 @@ impl StreamManagerClient {
             let _ = reply_tx.send(());
         }
 
-        // Use the heartbeat interval for periodic progress updates too.
-        let interval_duration = Duration::from_millis(heartbeat_interval_ms as u64);
-        let mut progress_interval = tokio::time::interval(interval_duration);
-        progress_interval.tick().await; // consume the first immediate tick
-
         loop {
             tokio::select! {
                 Some(update) = update_rx.recv() => {
@@ -587,18 +622,6 @@ impl StreamManagerClient {
                     }
                     let _ = reply_tx.send(());
                 }
-                _ = progress_interval.tick(), if !shutting_down.load(Ordering::Acquire) => {
-                    // Periodic progress updates for all active extents.
-                    for (stream_id, extent_id, current_offset, epoch) in store.snapshot_active_extents() {
-                        let update = ExtentUpdate::Progress {
-                            stream_id,
-                            extent_id,
-                            current_offset,
-                            epoch,
-                        };
-                        Self::send_extent_update(store, &mut framed, next_request_id, &update, rpc_request_timeout).await?;
-                    }
-                }
                 _ = &mut *shutdown_rx => {
                     info!("update connection received shutdown signal; draining pending extent updates");
                     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -626,6 +649,146 @@ impl StreamManagerClient {
                         }
                     }
                     return Ok(());
+                }
+            }
+        }
+    }
+
+    // ── Progress connection (delta-batched, isolated from lifecycle RPCs) ─
+
+    /// Dedicated background task that periodically reports **only changed**
+    /// Primary quorum-committed offsets in batched `UpdateExtentProgressBatch`
+    /// frames (`CARBON-006`).
+    ///
+    /// Lazily opens its own SM connection only when at least one stream's
+    /// offset has advanced, so idle/Secondary nodes open zero extra sockets
+    /// and progress errors/stalls never affect `update_loop` or `heartbeat_loop`.
+    async fn progress_loop(
+        store: Arc<ExtentNodeStore>,
+        stream_manager_addrs: Vec<String>,
+        heartbeat_interval_ms: u32,
+        mut shutdown_rx: oneshot::Receiver<()>,
+        shutting_down: Arc<AtomicBool>,
+        rpc_connect_timeout: Duration,
+        rpc_request_timeout: Duration,
+    ) {
+        const PROGRESS_RPC_BATCH_SIZE: usize = 512;
+
+        if stream_manager_addrs.is_empty() {
+            let _ = shutdown_rx.await;
+            return;
+        }
+
+        let interval_duration = Duration::from_millis((heartbeat_interval_ms as u64).max(1));
+        let mut ticker = tokio::time::interval(interval_duration);
+        ticker.tick().await; // consume first immediate tick
+
+        let mut framed: Option<Framed<TcpStream, FrameCodec>> = None;
+        let mut addr_index: usize = 0;
+        let mut next_request_id: u32 = 1;
+        let mut last_reported: HashMap<StreamId, (Epoch, ExtentId, u64), IdentityBuildHasher> =
+            HashMap::with_hasher(IdentityBuildHasher);
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => return,
+                _ = ticker.tick() => {}
+            }
+            if shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+
+            let snapshot = store.snapshot_active_extents();
+            if last_reported.len() > snapshot.len().saturating_mul(2).max(64) {
+                last_reported.retain(|sid, _| store.streams.pin().contains_key(sid));
+            }
+
+            let mut changed: Vec<ExtentProgressEntry> = Vec::new();
+            for (stream_id, extent_id, current_offset, epoch) in snapshot {
+                if last_reported.get(&stream_id) == Some(&(epoch, extent_id, current_offset)) {
+                    continue;
+                }
+                changed.push(ExtentProgressEntry {
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    current_offset: Offset(current_offset),
+                });
+            }
+
+            if changed.is_empty() {
+                continue;
+            }
+
+            if framed.is_none() {
+                let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
+                match Self::connect_framed_only(addr, rpc_connect_timeout).await {
+                    Ok(conn) => framed = Some(conn),
+                    Err(e) => {
+                        warn!("progress connection to StreamManager {addr} failed: {e}");
+                        addr_index = addr_index.wrapping_add(1);
+                        continue;
+                    }
+                }
+            }
+
+            for chunk in changed.chunks(PROGRESS_RPC_BATCH_SIZE) {
+                if shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let req_id = next_request_id;
+                next_request_id = next_request_id.wrapping_add(1);
+                if next_request_id == 0 {
+                    next_request_id = 1;
+                }
+                let frame = Frame::new(
+                    VariableHeader::UpdateExtentProgressBatch {
+                        request_id: req_id,
+                        entries: chunk.to_vec(),
+                    },
+                    None,
+                );
+
+                let conn = framed.as_mut().expect("progress framed checked");
+                let send_ok = tokio::time::timeout(rpc_request_timeout, conn.send(frame))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                if !send_ok {
+                    warn!("failed/timed out sending UpdateExtentProgressBatch");
+                    framed = None;
+                    addr_index = addr_index.wrapping_add(1);
+                    break;
+                }
+
+                match tokio::time::timeout(rpc_request_timeout, conn.next()).await {
+                    Ok(Some(Ok(resp)))
+                        if matches!(
+                            resp.variable_header,
+                            VariableHeader::UpdateExtentAck { request_id, .. } if request_id == req_id
+                        ) =>
+                    {
+                        for entry in chunk {
+                            last_reported.insert(
+                                entry.stream_id,
+                                (entry.epoch, entry.extent_id, entry.current_offset.0),
+                            );
+                        }
+                    }
+                    Ok(Some(Ok(resp))) => {
+                        warn!(
+                            "StreamManager rejected UpdateExtentProgressBatch: {:?}",
+                            resp.error_message()
+                        );
+                        framed = None;
+                        addr_index = addr_index.wrapping_add(1);
+                        break;
+                    }
+                    _ => {
+                        warn!("failed/timed out reading UpdateExtentProgressBatch ACK");
+                        framed = None;
+                        addr_index = addr_index.wrapping_add(1);
+                        break;
+                    }
                 }
             }
         }

@@ -188,7 +188,7 @@ If `flush_tx` is full during `SealExtentNodeCommit` (or SM crashed before flush 
 
 ### `CARBON-006` — P1: Sequential per-stream `UpdateExtentProgress` RPCs run on Secondaries, report unacknowledged offsets, and head-of-line block lifecycle RPCs at scale
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/stream_manager_client.rs:525-536` (`update_session`)
   - `components/extent-node/src/store/mod.rs:467-481` (`snapshot_active_extents`)

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, NodeState, ReplicaDetail,
-    StorageClass, StreamId,
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeMetrics,
+    NodeState, ReplicaDetail, StorageClass, StreamId,
 };
 use log::info;
 use snafu::ResultExt;
@@ -1964,6 +1964,67 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "update extent progress",
         })?;
+        Ok(())
+    }
+
+    /// Apply a batch of active extent progress updates in chunked primary-key
+    /// `CASE` `UPDATE` statements (`CARBON-006`), amortizing `N` MySQL round-trips
+    /// down to `ceil(N / 256)` without locking `stream` rows.
+    pub async fn record_extent_progress_batch(
+        &self,
+        entries: &[ExtentProgressEntry],
+    ) -> Result<(), StorageError> {
+        const BATCH_CHUNK_SIZE: usize = 256;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let active_state = ExtentState::Active.as_u8();
+        for chunk in entries.chunks(BATCH_CHUNK_SIZE) {
+            if chunk.len() == 1 {
+                let e = &chunk[0];
+                self.record_extent_progress(e.stream_id, e.epoch, e.extent_id, e.current_offset.0)
+                    .await?;
+                continue;
+            }
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::MySql>::new("UPDATE extent SET end_offset = CASE ");
+            for e in chunk {
+                let off = e.current_offset.0 as i64;
+                qb.push("WHEN stream_id = ")
+                    .push_bind(e.stream_id.0)
+                    .push(" AND extent_id = ")
+                    .push_bind(e.extent_id.0 as i64)
+                    .push(" AND epoch = ")
+                    .push_bind(e.epoch.0 as i32)
+                    .push(" AND state = ")
+                    .push_bind(active_state)
+                    .push(" AND end_offset < ")
+                    .push_bind(off)
+                    .push(" THEN ")
+                    .push_bind(off)
+                    .push(" ");
+            }
+            qb.push("ELSE end_offset END WHERE state = ")
+                .push_bind(active_state)
+                .push(" AND (stream_id, extent_id) IN (");
+            for (idx, e) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    qb.push(", ");
+                }
+                qb.push("(")
+                    .push_bind(e.stream_id.0)
+                    .push(", ")
+                    .push_bind(e.extent_id.0 as i64)
+                    .push(")");
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&self.pool)
+                .await
+                .context(DatabaseSnafu {
+                    message: "record_extent_progress_batch",
+                })?;
+        }
         Ok(())
     }
 

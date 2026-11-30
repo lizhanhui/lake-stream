@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentSummary, NodeMetrics, Offset,
-    Opcode, StorageClass, StreamConfig, StreamId,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
+    NodeMetrics, Offset, Opcode, StorageClass, StreamConfig, StreamId,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -269,6 +269,11 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         current_offset: Offset,
     },
+    /// Batched active extent progress report across multiple Primary streams (`CARBON-006`).
+    UpdateExtentProgressBatch {
+        request_id: u32,
+        entries: Vec<ExtentProgressEntry>,
+    },
     /// Extent flushed to S3 (UpdateExtent, flag=0x02).
     /// Request-response: EN notifies SM after successful S3 upload of an already-Sealed extent.
     UpdateExtentFlushed {
@@ -499,6 +504,7 @@ impl VariableHeader {
             VariableHeader::Watermark { .. } => Opcode::Watermark,
             VariableHeader::UpdateExtentSealed { .. }
             | VariableHeader::UpdateExtentProgress { .. }
+            | VariableHeader::UpdateExtentProgressBatch { .. }
             | VariableHeader::UpdateExtentFlushed { .. }
             | VariableHeader::UpdateExtentAck { .. }
             | VariableHeader::UpdateExtentError { .. } => Opcode::UpdateExtent,

@@ -3,8 +3,8 @@ use std::cell::RefCell;
 use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    ErrorCode, ExtentInfo, ExtentPolicy, ExtentState, ExtentSummary, FRAME_LENGTH_FIELD_LEN,
-    METADATA_LENGTH_FIELD_LEN, NodeMetrics, PROTOCOL_VERSION, StorageClass,
+    ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary,
+    FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, NodeMetrics, PROTOCOL_VERSION, StorageClass,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -50,6 +50,34 @@ fn build_fb_node_metrics<'a>(
             bytes_written_per_sec: m.bytes_written_per_sec,
         },
     )
+}
+
+fn build_fb_progress_entries<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    entries: &[ExtentProgressEntry],
+) -> Option<
+    flatbuffers::WIPOffset<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::ExtentProgressEntry<'a>>>,
+    >,
+> {
+    if entries.is_empty() {
+        return None;
+    }
+    let items: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            fb::ExtentProgressEntry::create(
+                fbb,
+                &fb::ExtentProgressEntryArgs {
+                    stream_id: e.stream_id.0,
+                    epoch: e.epoch.0,
+                    extent_id: e.extent_id.0,
+                    current_offset: e.current_offset.0,
+                },
+            )
+        })
+        .collect();
+    Some(fbb.create_vector(&items))
 }
 
 fn build_fb_extent_summaries<'a>(
@@ -960,6 +988,23 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
+            VariableHeader::UpdateExtentProgressBatch {
+                request_id,
+                entries,
+            } => {
+                let entries_off = build_fb_progress_entries(fbb, entries);
+                (
+                    fb::Message::UpdateExtentProgressBatch,
+                    fb::UpdateExtentProgressBatch::create(
+                        fbb,
+                        &fb::UpdateExtentProgressBatchArgs {
+                            request_id: *request_id,
+                            entries: entries_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
             VariableHeader::UpdateExtentFlushed {
                 request_id,
                 stream_id,
