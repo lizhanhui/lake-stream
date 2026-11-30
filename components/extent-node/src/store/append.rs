@@ -1487,6 +1487,7 @@ impl ExtentNodeStore {
         if stream.storage_class() == StorageClass::Memory {
             return;
         }
+        stream.mark_extent_flush_authorized(extent_id);
         if !stream.start_flush(extent_id) {
             return;
         }

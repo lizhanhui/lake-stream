@@ -605,4 +605,29 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(stale11.len(), 1);
     assert_eq!(stale11[0].extent_id, e11_1);
     assert_eq!((stale11[0].start_offset, stale11[0].end_offset), (0, 100));
+
+    // ── Scenario 12: CARBON-005 — get_stale_sealed_extents includes RF=1 S3 streams ──
+    let (s12_rf1, e12_1, ep12) =
+        setup_stream_with_active_extent(&store, "scenario12-rf1-stale").await;
+    assert!(
+        store
+            .record_extent_sealed(s12_rf1, ep12, e12_1, 0, 42, ExtentId(0))
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let stale12: Vec<_> = store
+        .get_stale_sealed_extents(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.stream_id == s12_rf1)
+        .collect();
+    assert_eq!(
+        stale12.len(),
+        1,
+        "RF=1 S3 sealed extent must be selected by get_stale_sealed_extents: {stale12:?}"
+    );
+    assert_eq!(stale12[0].extent_id, e12_1);
+    assert_eq!((stale12[0].start_offset, stale12[0].end_offset), (0, 42));
 }

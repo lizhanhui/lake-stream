@@ -594,37 +594,46 @@ impl ExtentNodeStore {
             // confirmed sealed extent whose earlier autonomous flush hadn't run.
             if is_s3
                 && !ext.is_flushed()
-                && (was_pending || (was_primary_for_epoch && end_offset > flush_start_offset))
+                && (was_pending
+                    || ext.is_flush_authorized()
+                    || (was_primary_for_epoch && end_offset > flush_start_offset))
             {
+                was_primary_for_epoch = true;
+                if end_offset > flush_start_offset {
+                    ext.mark_flush_authorized();
+                }
                 should_flush = true;
             }
         });
 
         // Enqueue Primary S3 flush for the committed extent AND any confirmed
         // unflushed predecessor extents (`eid < extent_id`) of the same epoch
-        // that SM durably reconciled.
+        // that SM durably reconciled. If `flush_tx` is transiently full, re-arm
+        // `FLAG_SEAL_FLUSH_PENDING` and return an error so SM retains
+        // `commit_pending = 1` and retries Phase 2 Commit (`CARBON-005`).
+        let mut flush_enqueue_failed = false;
         if let Some(ref tx) = self.flush_tx {
             if is_s3 && was_primary_for_epoch {
                 for (pred_eid, pred_start, pred_end) in
                     stream.sm_reconciled_unflushed_extents(epoch)
                 {
-                    if pred_eid.0 < extent_id.0
-                        && pred_end > pred_start
-                        && stream.start_flush(pred_eid)
-                    {
+                    if pred_eid.0 < extent_id.0 && pred_end > pred_start {
                         stream.mark_extent_quorum_sealed(pred_eid);
                         stream.mark_extent_sm_seal_acked(pred_eid);
-                        if tx
-                            .try_send(FlushRequest {
-                                stream_id,
-                                extent_id: pred_eid,
-                                start_offset: pred_start,
-                                end_offset: pred_end,
-                                epoch,
-                            })
-                            .is_err()
+                        stream.mark_extent_flush_authorized(pred_eid);
+                        if stream.start_flush(pred_eid)
+                            && tx
+                                .try_send(FlushRequest {
+                                    stream_id,
+                                    extent_id: pred_eid,
+                                    start_offset: pred_start,
+                                    end_offset: pred_end,
+                                    epoch,
+                                })
+                                .is_err()
                         {
                             stream.finish_flush(pred_eid);
+                            flush_enqueue_failed = true;
                         }
                     }
                 }
@@ -642,7 +651,22 @@ impl ExtentNodeStore {
                     .is_err()
             {
                 stream.finish_flush(extent_id);
+                stream.with_extent(extent_id, |ext| ext.mark_seal_flush_pending());
+                flush_enqueue_failed = true;
             }
+        }
+
+        if flush_enqueue_failed {
+            warn!(
+                "SealCommit: flush channel full for stream={} extent={} epoch={}; returning error for retry",
+                stream_id, extent_id, epoch
+            );
+            return Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                "flush channel full during SealExtentNodeCommit",
+            );
         }
 
         Frame::new(

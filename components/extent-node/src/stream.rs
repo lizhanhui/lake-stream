@@ -1580,6 +1580,46 @@ impl Stream {
         }
     }
 
+    /// Mark `extent_id` as flush-authorized (`FLAG_FLUSH_AUTHORIZED`).
+    pub fn mark_extent_flush_authorized(&self, extent_id: ExtentId) -> bool {
+        let inner = self.inner.read();
+        if let Some(ext) = inner.extents.iter().find(|e| e.id == extent_id) {
+            ext.mark_flush_authorized();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return all sealed S3 extents on this stream whose Primary S3 upload has
+    /// been authoritatively authorized (`FLAG_FLUSH_AUTHORIZED`) and not yet
+    /// completed (`!is_flushed()`), across both active and sealed epochs (`CARBON-005`).
+    pub fn flush_authorized_extents(&self) -> Vec<(ExtentId, u64, u64, Epoch)> {
+        let inner = self.inner.read();
+        if inner.storage_class != StorageClass::S3 {
+            return Vec::new();
+        }
+        inner
+            .extents
+            .iter()
+            .filter(|e| {
+                e.is_sealed()
+                    && e.is_flush_authorized()
+                    && !e.is_flushed()
+                    && !e.is_corrupt()
+                    && e.readable_count() > 0
+            })
+            .map(|e| {
+                (
+                    e.id,
+                    e.start_offset.0,
+                    e.start_offset.0 + e.readable_count(),
+                    e.epoch,
+                )
+            })
+            .collect()
+    }
+
     /// Return the storage class for this stream.
     pub fn storage_class(&self) -> StorageClass {
         self.inner.read().storage_class

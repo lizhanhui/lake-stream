@@ -484,24 +484,22 @@ impl ExtentNodeStore {
             .collect()
     }
 
-    /// Scan all Primary streams for:
-    /// 1. Quorum-sealed extents whose `UpdateExtentSealed` was not yet ACKed
-    ///    by SM (e.g., if an earlier `update_tx.try_send` dropped on full queue),
-    ///    re-emitting `ExtentUpdate::Sealed`.
-    /// 2. Quorum-sealed + SM-ACKed S3 extents that have not yet been flushed to
-    ///    S3, enqueuing any that are not already in progress.
+    /// Scan all streams for:
+    /// 1. Active unfenced Primary epochs with quorum-sealed extents whose
+    ///    `UpdateExtentSealed` was not yet ACKed by SM, re-emitting `ExtentUpdate::Sealed`.
+    /// 2. Any S3 extent whose Primary upload was authoritatively authorized
+    ///    (`FLAG_FLUSH_AUTHORIZED`, including sealed epochs where `flush_tx` was
+    ///    transiently full during `SealExtentNodeCommit` — `CARBON-005`), enqueuing
+    ///    any not already in progress.
     pub fn reconcile_unflushed_extents(&self) {
         let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
             let epoch = stream.epoch();
-            if self.is_epoch_sealed(*stream_id, epoch) {
-                continue;
-            }
-            if self.primary_replica_at(*stream_id, epoch).is_none() {
-                continue;
-            }
-            if let Some(ref update_tx) = self.update_tx {
+            if !self.is_epoch_sealed(*stream_id, epoch)
+                && self.primary_replica_at(*stream_id, epoch).is_some()
+                && let Some(ref update_tx) = self.update_tx
+            {
                 for (
                     sealed_extent_id,
                     start_offset,
@@ -529,7 +527,9 @@ impl ExtentNodeStore {
             let Some(ref tx) = self.flush_tx else {
                 continue;
             };
-            for (extent_id, start_offset, end_offset) in stream.unflushed_sealed_extents(epoch) {
+            for (extent_id, start_offset, end_offset, ext_epoch) in
+                stream.flush_authorized_extents()
+            {
                 if !stream.start_flush(extent_id) {
                     continue;
                 }
@@ -539,7 +539,7 @@ impl ExtentNodeStore {
                         extent_id,
                         start_offset,
                         end_offset,
-                        epoch,
+                        epoch: ext_epoch,
                     })
                     .is_err()
                 {

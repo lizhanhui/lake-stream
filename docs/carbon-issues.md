@@ -163,7 +163,7 @@ Up to `30s` write blackhole and placement failures during every graceful ExtentN
 
 ### `CARBON-005` — P1: `RF = 1` S3 sealed extents are excluded from `get_stale_sealed_extents` and dropped on `handle_seal_commit` `flush_tx` saturation
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/stream-manager/src/metadata.rs:1583-1600` (`get_stale_sealed_extents`)
   - `components/extent-node/src/store/seal.rs:580-646` (`handle_seal_commit`)

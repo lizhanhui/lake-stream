@@ -5412,3 +5412,159 @@ async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents()
     assert!(guard.get(&s_rf1_mem).unwrap().is_mutable());
     assert!(guard.get(&s_rf2_s3).unwrap().is_mutable());
 }
+
+#[tokio::test]
+async fn carbon_005_seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_and_reconciler() {
+    let mut store = ExtentNodeStore::new();
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);
+    store.set_flush_tx(flush_tx.clone());
+
+    let s_reconcile = StreamId(745);
+    let s_retry = StreamId(746);
+
+    for sid in [s_reconcile, s_retry] {
+        let reg = Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: sid.0,
+                extent_id: ExtentId(1),
+                role: 0,
+                start_offset: Offset(0),
+                config: StreamConfig {
+                    stream_id: sid,
+                    replication_factor: 1,
+                    epoch: Epoch(0),
+                    storage_class: StorageClass::S3,
+                    policy: ExtentPolicy {
+                        cache: 4,
+                        min_capacity: 4096,
+                        max_capacity: 4096,
+                        scale_factor: 1,
+                        enable_extent_pool: false,
+                    },
+                },
+                replica_addrs: Vec::new(),
+            },
+            None,
+        );
+        assert!(
+            !store
+                .handle_frame(reg, None)
+                .await
+                .unwrap()
+                .is_error_response()
+        );
+        for i in 0..3u32 {
+            let r = store
+                .handle_frame(
+                    Frame::new(
+                        VariableHeader::Append {
+                            request_id: 100 + i,
+                            stream_id: sid,
+                            epoch: Epoch(0),
+                        },
+                        Some(Bytes::from(format!("rec-{i}"))),
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!r.is_error_response());
+        }
+        let prep = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::SealExtentNodePrepare {
+                        request_id: 200 + sid.0,
+                        stream_id: sid,
+                        epoch: Epoch(0),
+                        extent_id_from: ExtentId(1),
+                        start_offset: 0,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!prep.is_error_response());
+    }
+
+    // Saturate the 1-slot flush_tx channel before Phase 2 SealExtentNodeCommit arrives.
+    flush_tx
+        .try_send(crate::s3_flusher::FlushRequest {
+            stream_id: StreamId(999),
+            extent_id: ExtentId(999),
+            start_offset: 0,
+            end_offset: 1,
+            epoch: Epoch(0),
+        })
+        .unwrap();
+
+    // 1. Both SealExtentNodeCommit calls MUST return error responses when flush_tx is full
+    //    so SM retains commit_pending=1!
+    for sid in [s_reconcile, s_retry] {
+        let commit_err = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::SealExtentNodeCommit {
+                        request_id: 300 + sid.0,
+                        stream_id: sid,
+                        extent_id: ExtentId(1),
+                        epoch: Epoch(0),
+                        start_offset: 0,
+                        end_offset: 3,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            commit_err.is_error_response(),
+            "SealExtentNodeCommit must error on saturated flush_tx so SM retries: {commit_err:?}"
+        );
+    }
+
+    // Even if `s_reconcile` is subsequently demoted to Secondary at Epoch(1):
+    let demote =
+        register_secondary_extent_sync(&store, s_reconcile, ExtentId(2), Epoch(1), Offset(3), 4096);
+    assert!(!demote.is_error_response());
+
+    // Drain blocker -> retry SealExtentNodeCommit on `s_retry` succeeds!
+    assert_eq!(flush_rx.try_recv().unwrap().stream_id, StreamId(999));
+    let commit_ok = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodeCommit {
+                    request_id: 400,
+                    stream_id: s_retry,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: 0,
+                    end_offset: 3,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!commit_ok.is_error_response());
+    let req_retry = flush_rx
+        .try_recv()
+        .expect("retried SealExtentNodeCommit must enqueue FlushRequest");
+    assert_eq!(req_retry.stream_id, s_retry);
+    assert_eq!(req_retry.end_offset, 3);
+
+    // And `reconcile_unflushed_extents()` recovers `s_reconcile`'s Epoch(0) extent even
+    // though Epoch(0) is sealed and this node is now a Secondary at Epoch(1)!
+    store.reconcile_unflushed_extents();
+    let req_reconciled = flush_rx
+        .try_recv()
+        .expect("reconcile_unflushed_extents must recover flush-authorized sealed-epoch extent");
+    assert_eq!(req_reconciled.stream_id, s_reconcile);
+    assert_eq!(req_reconciled.extent_id, ExtentId(1));
+    assert_eq!(req_reconciled.end_offset, 3);
+    assert_eq!(req_reconciled.epoch, Epoch(0));
+}

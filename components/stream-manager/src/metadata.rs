@@ -1670,7 +1670,7 @@ impl MetadataStore {
     }
 
     /// Query sealed extents that have been stuck past the given threshold.
-    /// Returns only S3-class streams with RF > 1 (must have secondaries).
+    /// Includes all S3-class streams (`replication_factor >= 1` — `CARBON-005`).
     pub async fn get_stale_sealed_extents(
         &self,
         threshold_secs: u64,
@@ -1684,7 +1684,7 @@ impl MetadataStore {
                AND e.sealed_at IS NOT NULL \
                AND e.sealed_at < NOW(3) - INTERVAL ? SECOND \
                AND s.storage_class = 0 \
-               AND s.replication_factor > 1 \
+               AND s.replication_factor >= 1 \
              ORDER BY e.sealed_at ASC",
         )
         .bind(ExtentState::Sealed.as_u8())

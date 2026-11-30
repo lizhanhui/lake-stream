@@ -56,6 +56,13 @@ pub const FLAG_QUORUM_SEALED: u8 = 0x20;
 /// standalone / SM-directed commit/flush), allowing S3 flush to proceed.
 pub const FLAG_SM_SEAL_ACKED: u8 = 0x40;
 
+/// Primary S3 upload has been authoritatively authorized at this extent's
+/// current sealed range (via `UpdateExtentAck { epoch_active: true }`,
+/// standalone `complete_quorum_seal`, or Phase 2 `SealExtentNodeCommit`),
+/// allowing `reconcile_unflushed_extents()` to retry dropped `flush_tx` sends
+/// even after the epoch is sealed or Primary role moves (`CARBON-005`).
+pub const FLAG_FLUSH_AUTHORIZED: u8 = 0x80;
+
 /// Owns the raw heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
 /// even after the `Extent` is dropped.
@@ -530,6 +537,17 @@ impl Extent {
     /// Whether Stream Manager has acknowledged `UpdateExtentSealed` for this extent.
     pub fn is_sm_seal_acked(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_SM_SEAL_ACKED != 0
+    }
+
+    /// Mark that S3 upload is authoritatively authorized for this Primary extent.
+    pub fn mark_flush_authorized(&self) {
+        self.flags
+            .fetch_or(FLAG_FLUSH_AUTHORIZED, Ordering::Release);
+    }
+
+    /// Whether S3 upload is authoritatively authorized for this Primary extent.
+    pub fn is_flush_authorized(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_FLUSH_AUTHORIZED != 0
     }
 
     /// Mark this extent as flushed to S3 (eligible for memory eviction).

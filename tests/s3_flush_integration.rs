@@ -1239,3 +1239,86 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
         "[test] carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent: PASSED"
     );
 }
+
+// ─── Test 9: RF=1 staleness scan rescues stranded sealed extent (CARBON-005) ─
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 400,
+        leadership_lease_duration_secs: 3,
+        flush_staleness_threshold_ms: 1000, // 1s staleness threshold
+        ..StreamManagerConfig::default()
+    };
+    let meta = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    let sm_addrs = vec![sm_addr.clone()];
+    let en = ExtentNode::start(en_config_with_s3(
+        &sm_addrs, &profile, &bucket, &namespace, path_style,
+    ))
+    .await;
+    sleep(Duration::from_millis(700)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    // Create RF=1 S3 stream and append 12 records into E1 (Active in EN RAM).
+    let (stream_id, e1, _, _) = cluster
+        .create_stream(
+            "carbon005-rf1-staleness-rescue",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    for i in 0..12u64 {
+        let r = cluster
+            .append(stream_id, Bytes::from(format!("rf1-stale-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Simulate a stranded Sealed state in MySQL (e.g. SM recorded Sealed before
+    // crashing or flush_tx saturation dropped initial upload) without triggering
+    // EN's autonomous flush.
+    assert!(
+        meta.record_extent_sealed(stream_id, Epoch(0), e1, 0, 12, common::types::ExtentId(0))
+            .await
+            .unwrap()
+    );
+
+    // Within ~2-5s (`flush_staleness_threshold_ms = 1000`), SM's staleness scan
+    // (`replication_factor >= 1`) must dispatch FlushExtent to EN, sealing/uploading
+    // E1 to S3 and transitioning E1 to Flushed!
+    assert!(
+        wait_for_flushed(&sm_client, stream_id, Duration::from_secs(15)).await,
+        "CARBON-005: RF=1 stale sealed extent must be rescued by flush_stale_extents"
+    );
+
+    let exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let flushed = exts
+        .iter()
+        .find(|e| e.state == ExtentState::Flushed)
+        .unwrap();
+    assert_eq!((flushed.start_offset, flushed.end_offset), (0, 12));
+    let key = flushed.s3_key.as_deref().unwrap();
+    assert!(s3.exists(key).await);
+    let _ = s3.delete_object(key).await;
+
+    en.stop().await;
+    sm.stop().await;
+    info!("[test] carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent: PASSED");
+}
