@@ -44,6 +44,9 @@ pub struct SealResolution {
     /// Authoritative sealed extents (autonomous predecessors + sealed tail) to be
     /// persisted atomically inside `bump_epoch_and_seal_allocate`.
     pub reconciled_extents: Vec<(ExtentId, u64, u64, common::types::ExtentState)>,
+    /// Replica addresses that timed out or errored during Phase 1 `SealExtentNodePrepare`,
+    /// excluded when picking the replacement epoch's replica set.
+    pub failed_addrs: Vec<String>,
 }
 
 /// Persistent per-ExtentNode TCP connection pool for StreamManager control RPCs.
@@ -1047,9 +1050,11 @@ impl StreamManagerStore {
                 end_offset: reply.end_offset,
                 primary_lost_state: false,
                 reconciled_extents,
+                failed_addrs: Vec::new(),
             }
         };
 
+        let mut failed_addrs: Vec<String> = Vec::new();
         let probe_failure = if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
                 primary_probe_timeout,
@@ -1076,6 +1081,7 @@ impl StreamManagerStore {
                         "Primary {addr} seal failed for stream {}, falling back to secondary quorum: {e}",
                         stream_id
                     );
+                    failed_addrs.push(addr.clone());
                     PrimaryProbeFailure::ConnectOrRpcError
                 }
                 Err(_) => {
@@ -1083,6 +1089,7 @@ impl StreamManagerStore {
                         "Primary {addr} seal timed out ({primary_probe_timeout:?}) for stream {}, falling back to secondary quorum",
                         stream_id
                     );
+                    failed_addrs.push(addr.clone());
                     PrimaryProbeFailure::TimedOut
                 }
             }
@@ -1144,6 +1151,7 @@ impl StreamManagerStore {
                 }
                 Err(e) => {
                     warn!("Failed to seal Secondary ExtentNode {addr} (role={role}): {e}");
+                    failed_addrs.push(addr.clone());
                 }
             }
         }
@@ -1234,6 +1242,7 @@ impl StreamManagerStore {
             end_offset: committed,
             primary_lost_state,
             reconciled_extents,
+            failed_addrs,
         })
     }
 
@@ -1807,7 +1816,9 @@ impl StreamManagerStore {
             .build());
         }
 
-        // Look up the active extent and replicas for expected_epoch.
+        // Look up the active extent (or latest extent at expected_epoch if an
+        // autonomous `SealedOnly` backpressure seal already sealed it without a
+        // within-epoch successor) and replicas for expected_epoch.
         let active = match self.store.get_active_extent(stream_id).await? {
             Some(ext) => ext,
             None => {
@@ -1819,10 +1830,21 @@ impl StreamManagerStore {
                         .await?;
                     return Ok((effective_epoch, Offset(0), primary_addr));
                 }
-                return Err(InternalSnafu {
-                    message: format!("no active extent for epoch seal on stream {stream_id}"),
+                match self
+                    .store
+                    .get_latest_extent_at_epoch(stream_id, expected_epoch)
+                    .await?
+                {
+                    Some(ext) => ext,
+                    None => {
+                        return Err(InternalSnafu {
+                            message: format!(
+                                "no active extent for epoch seal on stream {stream_id}"
+                            ),
+                        }
+                        .build());
+                    }
                 }
-                .build());
             }
         };
 
@@ -1863,6 +1885,7 @@ impl StreamManagerStore {
             end_offset,
             primary_lost_state,
             reconciled_extents,
+            failed_addrs,
         } = self
             .resolve_committed_offset(
                 stream_id,
@@ -1873,7 +1896,8 @@ impl StreamManagerStore {
             .await?;
 
         // Pick new replica set BEFORE touching the DB so an allocation error
-        // never mutates stream.epoch.
+        // never mutates stream.epoch. Exclude replicas that just failed/timed out
+        // during Phase 1 so a frozen/partitioned node isn't picked before HB expiry.
         let replication_factor =
             self.store.get_stream_replication_factor(stream_id).await? as usize;
         let cache_extents = self.store.get_stream_cache_extents(stream_id).await?;
@@ -1887,7 +1911,7 @@ impl StreamManagerStore {
         let quorum = replication_factor / 2 + 1;
         let nodes = self
             .allocator
-            .pick_nodes(replication_factor, quorum)
+            .pick_nodes_excluding(replication_factor, quorum, &failed_addrs)
             .await?;
 
         let new_replicas: Vec<(String, u8)> = nodes

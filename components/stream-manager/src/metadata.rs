@@ -940,6 +940,31 @@ impl MetadataStore {
         Ok(row.map(Self::map_extent_row))
     }
 
+    /// Get the latest extent belonging to `(stream_id, epoch)` regardless of state.
+    ///
+    /// Used as a fallback during epoch seal when an autonomous `SealedOnly`
+    /// backpressure seal transitioned the epoch's last extent to `Sealed`
+    /// without allocating a within-epoch successor.
+    pub async fn get_latest_extent_at_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_latest_extent_at_epoch",
+        })?;
+
+        Ok(row.map(Self::map_extent_row))
+    }
+
     /// Get all extents for a stream, ordered by extent_id.
     pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(

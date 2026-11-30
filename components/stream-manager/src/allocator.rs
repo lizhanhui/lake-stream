@@ -156,6 +156,19 @@ impl Allocator {
         desired: usize,
         min_count: usize,
     ) -> Result<Vec<NodeRow>, StorageError> {
+        self.pick_nodes_excluding(desired, min_count, &[]).await
+    }
+
+    /// Like [`pick_nodes`], but prefers alive nodes NOT in `exclude_addrs`
+    /// (e.g., replicas that just timed out or failed Phase 1 `SealExtentNodePrepare`
+    /// before heartbeat expiry). Falls back to all alive nodes only if fewer than
+    /// `min_count` non-excluded nodes exist.
+    pub async fn pick_nodes_excluding(
+        &self,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
             return Err(InternalSnafu {
                 message: "replication_factor must be >= 1",
@@ -163,20 +176,34 @@ impl Allocator {
             .build());
         }
         let alive = self.store.get_alive_nodes().await?;
-        if alive.len() < min_count {
+        let candidates: Vec<NodeRow> = if exclude_addrs.is_empty() {
+            alive
+        } else {
+            let filtered: Vec<NodeRow> = alive
+                .iter()
+                .filter(|n| !exclude_addrs.iter().any(|ex| ex == &n.addr))
+                .cloned()
+                .collect();
+            if filtered.len() >= min_count {
+                filtered
+            } else {
+                alive
+            }
+        };
+        if candidates.len() < min_count {
             return Err(InternalSnafu { message: format!(
                 "need at least {min_count} alive ExtentNode nodes (desired {desired}), but only {} available",
-                alive.len()
+                candidates.len()
             ) }.build());
         }
-        let count = desired.min(alive.len());
+        let count = desired.min(candidates.len());
 
         // Load all node metrics and active primary counts.
         let all_metrics = self.store.get_all_node_metrics().await?;
         let primary_counts = self.store.get_primary_counts_by_addr().await?;
 
-        // Score all nodes and sort ascending (least loaded / fewest primaries first).
-        let mut scored: Vec<(usize, f64)> = alive
+        // Score all candidate nodes and sort ascending (least loaded / fewest primaries first).
+        let mut scored: Vec<(usize, f64)> = candidates
             .iter()
             .enumerate()
             .map(|(i, node)| {
@@ -189,7 +216,11 @@ impl Allocator {
             .collect();
         scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        Ok(Self::select_fault_domain_diverse(&alive, &scored, count))
+        Ok(Self::select_fault_domain_diverse(
+            &candidates,
+            &scored,
+            count,
+        ))
     }
 }
 
