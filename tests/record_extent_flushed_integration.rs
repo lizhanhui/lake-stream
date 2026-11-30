@@ -800,4 +800,81 @@ async fn record_extent_flushed_ordering_variants() {
         store.is_node_alive_by_addr(shared_addr).await.unwrap(),
         "node-b must revive when no other Alive node owns shared_addr"
     );
+
+    // Concurrent heartbeats across multiple Alive nodes + a superseded Dead peer
+    // must never deadlock in InnoDB and must never revive the superseded node.
+    store
+        .register_node_with_incarnation(
+            "carbon013-peer-1",
+            "127.0.0.1:41302",
+            100,
+            "rack-a",
+            "az-a",
+            1003,
+        )
+        .await
+        .expect("register peer-1");
+    store
+        .register_node_with_incarnation(
+            "carbon013-peer-2",
+            "127.0.0.1:41303",
+            100,
+            "rack-a",
+            "az-a",
+            1004,
+        )
+        .await
+        .expect("register peer-2");
+
+    for _ in 0..30 {
+        let (r1, r2, r3, r4) = tokio::join!(
+            store.update_heartbeat("carbon013-node-a"),
+            store.update_heartbeat("carbon013-node-b"),
+            store.update_heartbeat("carbon013-peer-1"),
+            store.update_heartbeat("carbon013-peer-2"),
+        );
+        r1.expect("concurrent superseded heartbeat must not deadlock");
+        r2.expect("concurrent node-b heartbeat must not deadlock");
+        r3.expect("concurrent peer-1 heartbeat must not deadlock");
+        r4.expect("concurrent peer-2 heartbeat must not deadlock");
+    }
+
+    let alive_after_concurrent: Vec<_> = store
+        .get_alive_nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.addr == shared_addr)
+        .collect();
+    assert_eq!(
+        alive_after_concurrent.len(),
+        1,
+        "superseded node-a must not revive under concurrent heartbeats: {alive_after_concurrent:?}"
+    );
+    assert_eq!(alive_after_concurrent[0].node_id, "carbon013-node-b");
+
+    // Concurrent revival race when both same-addr rows are Dead: must serialize
+    // without deadlock and leave exactly one Alive node_id on shared_addr.
+    store
+        .mark_node_dead("carbon013-node-b")
+        .await
+        .expect("mark node-b dead for concurrent revival");
+    let (ra, rb) = tokio::join!(
+        store.update_heartbeat("carbon013-node-a"),
+        store.update_heartbeat("carbon013-node-b"),
+    );
+    ra.expect("concurrent revival node-a must not deadlock");
+    rb.expect("concurrent revival node-b must not deadlock");
+    let alive_after_revival: Vec<_> = store
+        .get_alive_nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.addr == shared_addr)
+        .collect();
+    assert_eq!(
+        alive_after_revival.len(),
+        1,
+        "concurrent same-addr revival must leave exactly one Alive node_id: {alive_after_revival:?}"
+    );
 }

@@ -1618,22 +1618,83 @@ impl MetadataStore {
     /// Update heartbeat timestamp for a node and restore it to Alive if it was
     /// transiently marked Dead, ONLY when no other `Alive` `node_id` currently
     /// owns the same `addr` (`CARBON-013`).
+    ///
+    /// Uses a two-step approach to avoid InnoDB deadlocks under concurrent
+    /// heartbeats:
+    /// 1. Fast path (steady state): point-lookup `UPDATE` on `PRIMARY KEY (node_id)`
+    ///    guarded by `AND state = Alive`, acquiring a single record lock with no
+    ///    peer-row scan.
+    /// 2. Slow path (node currently `Dead`, absent, or updated in the same ms):
+    ///    non-locking lookup of `(addr, state)`, followed (only when `Dead`) by an
+    ///    `addr`-scoped `SELECT ... WHERE addr = ? FOR UPDATE` + conditional revival
+    ///    in a short transaction so concurrent same-`addr` revivals serialize on
+    ///    `idx_node_addr` without locking unrelated nodes.
     pub async fn update_heartbeat(&self, node_id: &str) -> Result<(), StorageError> {
-        sqlx::query(
-            "UPDATE node SET last_heartbeat = NOW(3), state = ? \
-             WHERE node_id = ? \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM (SELECT addr, node_id FROM node WHERE state = ?) AS active_peer \
-                 WHERE active_peer.addr = node.addr AND active_peer.node_id != node.node_id \
-               )",
-        )
-        .bind(NodeState::Alive.as_u8())
-        .bind(node_id)
-        .bind(NodeState::Alive.as_u8())
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "update_heartbeat",
+        let res =
+            sqlx::query("UPDATE node SET last_heartbeat = NOW(3) WHERE node_id = ? AND state = ?")
+                .bind(node_id)
+                .bind(NodeState::Alive.as_u8())
+                .execute(&self.pool)
+                .await
+                .context(DatabaseSnafu {
+                    message: "update_heartbeat",
+                })?;
+
+        if res.rows_affected() > 0 {
+            return Ok(());
+        }
+
+        let row = sqlx::query("SELECT addr, state FROM node WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_optional(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "update_heartbeat lookup",
+            })?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        if row.get::<i8, _>("state") as u8 == NodeState::Alive.as_u8() {
+            return Ok(());
+        }
+        let addr: String = row.get("addr");
+
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "update_heartbeat acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "update_heartbeat begin transaction",
+        })?;
+
+        let rows = sqlx::query("SELECT node_id, state FROM node WHERE addr = ? FOR UPDATE")
+            .bind(&addr)
+            .fetch_all(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "update_heartbeat lock addr rows",
+            })?;
+
+        let self_present = rows
+            .iter()
+            .any(|r| r.get::<String, _>("node_id") == node_id);
+        let active_peer_exists = rows.iter().any(|r| {
+            r.get::<String, _>("node_id") != node_id
+                && r.get::<i8, _>("state") as u8 == NodeState::Alive.as_u8()
+        });
+
+        if self_present && !active_peer_exists {
+            sqlx::query("UPDATE node SET last_heartbeat = NOW(3), state = ? WHERE node_id = ?")
+                .bind(NodeState::Alive.as_u8())
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "update_heartbeat revive",
+                })?;
+        }
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "update_heartbeat commit",
         })?;
         Ok(())
     }
