@@ -1151,8 +1151,12 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
         assert_eq!(r.offset, Offset(i));
     }
 
-    // Start en2 and en3, and create RF=2 stream including en1 (give en2 & en3 2 dummy
-    // streams first so en1 has the lowest primary score and leads s_rf2!).
+    // Start en2 and en3, then bias primaries onto them so en1 becomes the
+    // least-loaded primary candidate for s_rf2. A fixed dummy count is flaky:
+    // brand-new nodes score a neutral 0.5 until metrics arrive, so dummies can
+    // pile onto en1 and leave it as an RF=2 secondary — stopping en1 then
+    // triggers under-replication seal while the primary is still writable,
+    // and ClusterClient's Broken-pipe retry returns Offset(11) instead of 10.
     let en2 = ExtentNode::start(en_config_with_s3(
         &sm_addrs, &profile, &bucket, &namespace, path_style,
     ))
@@ -1163,8 +1167,10 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
     .await;
     sleep(Duration::from_millis(700)).await;
 
-    for dummy in 0..4u32 {
-        let _ = cluster
+    let mut off_en1 = 0u32;
+    let mut dummy = 0u32;
+    while off_en1 < 2 && dummy < 16 {
+        let (_, _, _, pri) = cluster
             .create_stream(
                 &format!("carbon004-dummy-{dummy}"),
                 1,
@@ -1173,7 +1179,15 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
             )
             .await
             .unwrap();
+        if pri != en1_addr {
+            off_en1 += 1;
+        }
+        dummy += 1;
     }
+    assert!(
+        off_en1 >= 2,
+        "CARBON-004 setup: need >=2 dummy primaries off en1 to bias s_rf2 onto en1 (got {off_en1})"
+    );
     let (s_rf2, _, _, pri_rf2) = cluster
         .create_stream(
             "carbon004-rf2-failover",
@@ -1183,7 +1197,11 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
         )
         .await
         .unwrap();
-    info!("[test] s_rf2 primary={pri_rf2} (en1={en1_addr})");
+    info!("[test] s_rf2 primary={pri_rf2} (en1={en1_addr}, dummies_off_en1={off_en1}/{dummy})");
+    assert_eq!(
+        pri_rf2, en1_addr,
+        "CARBON-004 requires s_rf2 primary on en1 so Disconnect triggers primary failover"
+    );
     for i in 0..10u64 {
         let r = cluster
             .append(s_rf2, Bytes::from(format!("rf2-before-{i}")))
