@@ -104,7 +104,9 @@ impl ExtentNodeStore {
             }
             // Idempotent retry after this replica already autonomously rolled over
             // past `extent_id` within the same epoch: preserve newer extent state.
-            if existing.epoch == epoch && existing.extent_id.0 > extent_id.0 && existing.role == role
+            if existing.epoch == epoch
+                && existing.extent_id.0 > extent_id.0
+                && existing.role == role
             {
                 return Frame::new(
                     VariableHeader::RegisterExtentAck {

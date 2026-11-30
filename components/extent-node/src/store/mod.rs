@@ -498,8 +498,13 @@ impl ExtentNodeStore {
                 continue;
             }
             if let Some(ref update_tx) = self.update_tx {
-                for (sealed_extent_id, start_offset, end_offset, new_extent_id, new_extent_capacity) in
-                    stream.unacked_quorum_sealed_extents(epoch)
+                for (
+                    sealed_extent_id,
+                    start_offset,
+                    end_offset,
+                    new_extent_id,
+                    new_extent_capacity,
+                ) in stream.unacked_quorum_sealed_extents(epoch)
                 {
                     if update_tx
                         .try_send(ExtentUpdate::Sealed {

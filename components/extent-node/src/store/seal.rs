@@ -156,23 +156,24 @@ impl ExtentNodeStore {
                 // No active extent — check whether this node holds sealed (or
                 // flushed+evicted) state for `epoch`. If it holds neither, fail
                 // closed with UnknownStream rather than fabricating `start_offset`.
-                let (extent_id, start_offset, end_offset) =
-                    if let Some(sealed) = stream.last_sealed_extent_at_epoch(epoch) {
-                        sealed
-                    } else if let Some(evicted) = stream.evicted_extent_meta(extent_id_from) {
-                        (evicted.extent_id, evicted.start_offset, evicted.end_offset)
-                    } else {
-                        warn!(
-                            "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
-                            stream_id, epoch
-                        );
-                        return Frame::seal_extent_node_resp_error(
-                            request_id,
-                            stream_id,
-                            ErrorCode::UnknownStream,
-                            "replica state missing for epoch",
-                        );
-                    };
+                let (extent_id, start_offset, end_offset) = if let Some(sealed) =
+                    stream.last_sealed_extent_at_epoch(epoch)
+                {
+                    sealed
+                } else if let Some(evicted) = stream.evicted_extent_meta(extent_id_from) {
+                    (evicted.extent_id, evicted.start_offset, evicted.end_offset)
+                } else {
+                    warn!(
+                        "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
+                        stream_id, epoch
+                    );
+                    return Frame::seal_extent_node_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::UnknownStream,
+                        "replica state missing for epoch",
+                    );
+                };
                 let _ = stream;
                 let predecessors =
                     self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
