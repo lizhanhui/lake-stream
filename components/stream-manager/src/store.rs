@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::allocator::Allocator;
 use crate::metadata::{EpochSealResult, MetadataStore};
@@ -276,11 +277,32 @@ async fn report_extents_from_node_pooled(
     }
 }
 
+/// Number of consecutive stale-flush cycles before an un-flushed Sealed extent is
+/// escalated as unrecoverable (`CARBON-016`).
+const UNRECOVERABLE_STALE_ATTEMPTS: u32 = 5;
+
+/// Maximum exponential backoff between stale-flush scans for the same Sealed extent.
+const MAX_STALE_FLUSH_BACKOFF: Duration = Duration::from_secs(300);
+
+/// Per-extent retry & escalation state for [`StreamManagerStore::flush_stale_extents`].
+#[derive(Debug, Clone)]
+struct StaleFlushState {
+    attempts: u32,
+    next_retry_at: Instant,
+    escalated: bool,
+}
+
 /// The Stream Manager's request handler.
 pub struct StreamManagerStore {
     store: MetadataStore,
     allocator: Allocator,
     en_pool: EnClientPool,
+    /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
+    /// recovery (`CARBON-016`).
+    stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
+    /// Total number of Sealed extents escalated as unrecoverable (0 alive replicas
+    /// or repeated flush cycles without reaching `Flushed` — `CARBON-016`).
+    unrecoverable_sealed_extents_total: Arc<AtomicU64>,
 }
 
 impl StreamManagerStore {
@@ -302,7 +324,16 @@ impl StreamManagerStore {
             store,
             allocator,
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
+            stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
+            unrecoverable_sealed_extents_total: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Number of Sealed extents escalated as unrecoverable by `flush_stale_extents`
+    /// (`CARBON-016`).
+    pub fn unrecoverable_sealed_extents_count(&self) -> u64 {
+        self.unrecoverable_sealed_extents_total
+            .load(Ordering::Relaxed)
     }
 
     /// Access the underlying MetadataStore (e.g., for heartbeat checker).
@@ -1251,6 +1282,27 @@ impl StreamManagerStore {
     async fn handle_query_offset(&self, frame: Frame) -> Frame {
         let stream_id = frame.stream_id();
 
+        match self.store.get_stream(stream_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::UnknownStream,
+                    &format!("stream {} not found", stream_id),
+                    ExtentId(0),
+                );
+            }
+            Err(e) => {
+                error!("query_offset stream lookup failed: {e}");
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                    ExtentId(0),
+                );
+            }
+        }
+
         let result = async {
             let extents = self.store.get_extents(stream_id).await?;
             if extents.is_empty() {
@@ -1881,6 +1933,12 @@ impl StreamManagerStore {
             .map(|(i, n)| (n.addr.clone(), i as u8))
             .collect();
 
+        let old_replicas = self
+            .store
+            .get_replicas(stream_id, expected_epoch)
+            .await
+            .unwrap_or_default();
+
         match self
             .store
             .bump_epoch_and_seal_allocate(
@@ -1896,9 +1954,20 @@ impl StreamManagerStore {
             EpochSealResult::Sealed {
                 new_epoch,
                 new_extent_id,
+                effective_sealed_extent_id,
                 effective_end_offset,
-                ..
             } => {
+                // CARBON-013: Fence surviving replicas of the replaced unready epoch
+                // immediately via Phase 2 `SealExtentNodeCommit` instead of leaving
+                // `commit_pending = 1` until SM restart.
+                self.spawn_seal_phase2_commits(
+                    &old_replicas,
+                    stream_id,
+                    effective_sealed_extent_id,
+                    expected_epoch,
+                    start_offset,
+                    effective_end_offset,
+                );
                 let config = StreamConfig {
                     stream_id,
                     replication_factor: new_replicas.len() as u8,
@@ -2524,7 +2593,9 @@ impl StreamManagerStore {
     }
 
     /// Scan for sealed extents past the staleness threshold and delegate flush
-    /// to ALL alive replicas. Called by the heartbeat checker (leader only).
+    /// to ALL alive replicas with per-extent exponential backoff and
+    /// unrecoverable-extent escalation (`CARBON-016`). Called by the heartbeat
+    /// checker (leader only).
     pub async fn flush_stale_extents(&self, threshold_ms: u32) {
         let threshold_secs = (threshold_ms as u64).div_ceil(1000);
         let stale = match self.store.get_stale_sealed_extents(threshold_secs).await {
@@ -2534,6 +2605,18 @@ impl StreamManagerStore {
                 return;
             }
         };
+
+        // Prune tracker entries for extents that have since transitioned to Flushed.
+        {
+            let active_keys: HashSet<(StreamId, ExtentId)> =
+                stale.iter().map(|e| (e.stream_id, e.extent_id)).collect();
+            let mut tracker = self
+                .stale_flush_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.retain(|k, _| active_keys.contains(k));
+        }
+
         if stale.is_empty() {
             return;
         }
@@ -2542,10 +2625,30 @@ impl StreamManagerStore {
             stale.len()
         );
 
+        let now = Instant::now();
+        let base_backoff_ms = (threshold_ms as u64).clamp(1_000, 15_000);
+
         for extent in &stale {
+            let key = (extent.stream_id, extent.extent_id);
+
+            // Check per-extent backoff window before querying replicas / sending RPCs.
+            {
+                let tracker = self
+                    .stale_flush_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = tracker.get(&key)
+                    && now < state.next_retry_at
+                {
+                    continue;
+                }
+            }
+
+            // Query replicas WITH liveness + incarnation check (`CARBON-016`) so dead
+            // or in-place-restarted replicas are not dialed repeatedly.
             let replicas = match self
                 .store
-                .get_replicas(extent.stream_id, extent.epoch)
+                .get_replicas_with_liveness(extent.stream_id, extent.epoch)
                 .await
             {
                 Ok(r) => r,
@@ -2559,8 +2662,66 @@ impl StreamManagerStore {
                 }
             };
 
+            let alive_replicas: Vec<crate::metadata::StreamReplicaRow> = replicas
+                .into_iter()
+                .filter(|r| r.is_alive)
+                .map(|r| crate::metadata::StreamReplicaRow {
+                    stream_id: extent.stream_id,
+                    epoch: extent.epoch,
+                    node_addr: r.node_addr,
+                    role: r.role,
+                })
+                .collect();
+
+            // Update backoff & check unrecoverable escalation threshold.
+            let (attempts, should_escalate) = {
+                let mut tracker = self
+                    .stale_flush_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = tracker.entry(key).or_insert_with(|| StaleFlushState {
+                    attempts: 0,
+                    next_retry_at: now,
+                    escalated: false,
+                });
+                entry.attempts = entry.attempts.saturating_add(1);
+                let shift = entry.attempts.saturating_sub(1).min(8);
+                let backoff = Duration::from_millis(base_backoff_ms.saturating_mul(1u64 << shift))
+                    .min(MAX_STALE_FLUSH_BACKOFF);
+                entry.next_retry_at = now + backoff;
+
+                let is_unrecoverable =
+                    alive_replicas.is_empty() || entry.attempts >= UNRECOVERABLE_STALE_ATTEMPTS;
+                let escalate_now = is_unrecoverable && !entry.escalated;
+                if escalate_now {
+                    entry.escalated = true;
+                }
+                (entry.attempts, escalate_now)
+            };
+
+            if should_escalate {
+                self.unrecoverable_sealed_extents_total
+                    .fetch_add(1, Ordering::Relaxed);
+                error!(
+                    "UNRECOVERABLE_SEALED_EXTENT: stream={} extent={} epoch={} range=[{}, {}) \
+                     remains un-flushed after {} stale-flush attempt(s) with {} alive replica(s) — \
+                     operator intervention / partial S3 DR inspection required",
+                    extent.stream_id,
+                    extent.extent_id,
+                    extent.epoch,
+                    extent.start_offset,
+                    extent.end_offset,
+                    attempts,
+                    alive_replicas.len(),
+                );
+            }
+
+            if alive_replicas.is_empty() {
+                continue;
+            }
+
             self.send_flush_extent_to_all_replicas(
-                &replicas,
+                &alive_replicas,
                 extent.stream_id,
                 extent.extent_id,
                 extent.epoch,

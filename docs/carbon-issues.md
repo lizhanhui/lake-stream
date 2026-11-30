@@ -322,7 +322,7 @@ Start newly created streams at `Epoch(1)` in `CreateStream` (reserving `Epoch(0)
 
 ### `CARBON-012` — P2: Post-eviction `ForwardChecksum` falsely quarantines healthy Secondaries, and `ForwardChecksum` is dispatched out-of-order after successor writes
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/store/forward.rs:762-805` (`handle_forward_checksum`)
   - `components/extent-node/src/store/append.rs:218-340`, `834-839`, `1106-1114`, `1908-2024`
@@ -353,7 +353,7 @@ Start newly created streams at `Epoch(1)` in `CreateStream` (reserving `Epoch(0)
 
 ### `CARBON-013` — P2: Same-`addr` multi-`node_id` races in `update_heartbeat` and `is_node_alive_by_addr`, plus deferred Phase 2 commit in `reallocate_unready_epoch`
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/stream-manager/src/metadata.rs:1076-1090`, `1377-1386`, `1415-1424`, `1568-1579`
   - `components/stream-manager/src/store.rs:1855-1923` (`reallocate_unready_epoch`)
@@ -375,7 +375,7 @@ Start newly created streams at `Epoch(1)` in `CreateStream` (reserving `Epoch(0)
 
 ### `CARBON-014` — P2: `StreamClient` leaks `PendingWaiter::Coalesced` entries on dropped batch ACK + timeout, and `SM::handle_query_offset` returns `Offset(0)` for unknown streams
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/client/src/lib.rs:199-235`, `380-386` (`StreamClient::writer_task`, `send_request`)
   - `components/stream-manager/src/store.rs:1250-1282` (`StreamManagerStore::handle_query_offset`)
@@ -423,7 +423,7 @@ Start newly created streams at `Epoch(1)` in `CreateStream` (reserving `Epoch(0)
 
 ### `CARBON-016` — P2: Unrecoverable `Sealed` extent after loss of all full copies re-uploads partial S3 objects every `3s` forever with no terminal state or alert (`OPUS-003`)
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/stream-manager/src/store.rs:2611-2636` (`resolve_secondary_seal_quorum`)
   - `components/stream-manager/src/store.rs:2482-2590` (`flush_stale_extents`, `send_flush_extent_to_all_replicas`)

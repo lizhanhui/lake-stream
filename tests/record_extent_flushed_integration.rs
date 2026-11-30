@@ -706,4 +706,98 @@ async fn record_extent_flushed_ordering_variants() {
             .end_offset,
         100
     );
+
+    // ── Scenario 14: CARBON-013 — same-addr multi-node_id races in update_heartbeat & is_node_alive_by_addr ──
+    let shared_addr = "127.0.0.1:41301";
+    store
+        .register_node_with_incarnation(
+            "carbon013-node-a",
+            shared_addr,
+            100,
+            "rack-a",
+            "az-a",
+            1001,
+        )
+        .await
+        .expect("register node-a");
+    // Re-registering a fresh node_id on the exact same addr supersedes node-a (marks it Dead).
+    store
+        .register_node_with_incarnation(
+            "carbon013-node-b",
+            shared_addr,
+            100,
+            "rack-a",
+            "az-a",
+            1002,
+        )
+        .await
+        .expect("register node-b");
+
+    // Late heartbeat from superseded node-a must NOT revive node-a while node-b owns shared_addr!
+    store
+        .update_heartbeat("carbon013-node-a")
+        .await
+        .expect("late heartbeat from node-a must not error");
+
+    assert!(
+        store
+            .is_node_alive_by_addr(shared_addr)
+            .await
+            .expect("is_node_alive_by_addr"),
+        "CARBON-013: is_node_alive_by_addr must return true when node-b is Alive despite older Dead node-a"
+    );
+
+    let alive_at_addr: Vec<_> = store
+        .get_alive_nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.addr == shared_addr)
+        .collect();
+    assert_eq!(
+        alive_at_addr.len(),
+        1,
+        "CARBON-013: only one Alive node_id may exist per addr: {alive_at_addr:?}"
+    );
+    assert_eq!(alive_at_addr[0].node_id, "carbon013-node-b");
+
+    // Attach shared_addr to a stream replica and confirm get_replicas_with_liveness
+    // returns exactly 1 row (no duplicate JOIN fanout!).
+    let (s14, _e14) = store
+        .create_stream_with_initial_extent(
+            "scenario14-same-addr",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+            0,
+            &[(shared_addr.to_string(), 0)],
+            Epoch(1),
+        )
+        .await
+        .unwrap();
+    let reps14 = store
+        .get_replicas_with_liveness(s14, Epoch(1))
+        .await
+        .unwrap();
+    assert_eq!(reps14.len(), 1);
+    assert!(reps14[0].is_alive);
+
+    // If node-b is transiently marked Dead (e.g. brief GC pause) and NO other Alive node
+    // owns shared_addr, node-b's own heartbeat MUST still restore it to Alive.
+    store
+        .mark_node_dead("carbon013-node-b")
+        .await
+        .expect("mark node-b dead");
+    assert!(
+        !store.is_node_alive_by_addr(shared_addr).await.unwrap(),
+        "is_node_alive_by_addr must be false when all rows for addr are Dead"
+    );
+    store
+        .update_heartbeat("carbon013-node-b")
+        .await
+        .expect("revive node-b via heartbeat");
+    assert!(
+        store.is_node_alive_by_addr(shared_addr).await.unwrap(),
+        "node-b must revive when no other Alive node owns shared_addr"
+    );
 }

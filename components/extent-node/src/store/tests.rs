@@ -5865,3 +5865,251 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
     sm_client.stop().await;
     srv_task.abort();
 }
+
+/// CARBON-012 (part 1): A delayed `ForwardChecksum` arriving on a Secondary after
+/// the target extent was already legitimately evicted (e.g., via `ForwardFlushed`
+/// or `cache_extents` LRU) must NOT falsely quarantine the healthy Secondary.
+#[tokio::test]
+async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(1201);
+    let epoch = Epoch(1);
+
+    // Register Secondary at Epoch(1), ExtentId(1).
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: common::types::ROLE_SECONDARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 2,
+                epoch,
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy {
+                    cache: 1,
+                    min_capacity: 1024,
+                    max_capacity: 1024,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec![],
+        },
+        None,
+    );
+    let resp = store
+        .handle_frame(reg, None)
+        .await
+        .expect("RegisterExtent response");
+    assert!(!resp.is_error_response());
+
+    // Forward one record into ExtentId(1), init ExtentId(2), then evict ExtentId(1)
+    // via `ForwardFlushed` (simulating fast Primary S3 flush overtaking checksum).
+    let fwd1 = Frame::new(
+        VariableHeader::Forward {
+            stream_id,
+            extent_id: ExtentId(1),
+            offset: Offset(0),
+            epoch,
+            byte_pos: 0,
+        },
+        Some(Bytes::from_static(b"rec-0")),
+    );
+    store.handle_frame(fwd1, None).await;
+
+    let init2 = Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id,
+            extent_id: ExtentId(2),
+            start_offset: Offset(1),
+            epoch,
+            extent_capacity: 1024,
+            cache_extents: 1,
+            min_extent_capacity: 1024,
+            max_extent_capacity: 1024,
+            extent_growth_factor: 1,
+            storage_class: StorageClass::S3,
+            enable_extent_pool: false,
+        },
+        None,
+    );
+    store.handle_frame(init2, None).await;
+
+    let flushed1 = Frame::new(
+        VariableHeader::ForwardFlushed {
+            request_id: 2,
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch,
+        },
+        None,
+    );
+    store.handle_frame(flushed1, None).await;
+
+    // Confirm ExtentId(1) was actually evicted from RAM before ForwardChecksum arrives.
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        assert!(
+            stream.with_extent(ExtentId(1), |_| ()).is_none(),
+            "test precondition: ExtentId(1) must be evicted before delayed ForwardChecksum"
+        );
+    }
+
+    // Now deliver the delayed `ForwardChecksum` for the already-evicted ExtentId(1).
+    let delayed_cs = Frame::new(
+        VariableHeader::ForwardChecksum {
+            stream_id,
+            extent_id: ExtentId(1),
+            epoch,
+            checksum: 0xdeadbeef,
+            committed_bytes: 5,
+        },
+        None,
+    );
+    store.handle_frame(delayed_cs, None).await;
+
+    // Secondary must NOT be quarantined, and forwarding into ExtentId(2) must succeed.
+    assert!(
+        !store.forwarding_quarantined(stream_id, epoch),
+        "CARBON-012: post-eviction ForwardChecksum must not quarantine Secondary"
+    );
+
+    let fwd2 = Frame::new(
+        VariableHeader::Forward {
+            stream_id,
+            extent_id: ExtentId(2),
+            offset: Offset(1),
+            epoch,
+            byte_pos: 0,
+        },
+        Some(Bytes::from_static(b"rec-1")),
+    );
+    store.handle_frame(fwd2, None).await;
+
+    assert!(!store.forwarding_quarantined(stream_id, epoch));
+    let guard = store.streams.pin();
+    let stream = guard.get(&stream_id).unwrap();
+    assert_eq!(
+        stream.with_extent(ExtentId(2), |e| e.readable_end_offset()),
+        Some(Offset(2)),
+        "Subsequent Forward on ExtentId(2) must still be accepted"
+    );
+}
+
+/// CARBON-012 (part 2): On extent-full rollover, Primary must enqueue
+/// `ForwardChecksum(E1)` strictly BEFORE `ForwardInitExtent(E2)` on the FIFO
+/// downstream channel so a fast flush of `E1` cannot overtake its checksum.
+#[tokio::test]
+async fn carbon_012_rollover_emits_forward_checksum_before_successor_init() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(1202);
+    let epoch = Epoch(1);
+
+    // Small extent capacity (128 bytes) so 2nd write triggers rollover E1 -> E2.
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: common::types::ROLE_PRIMARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 2,
+                epoch,
+                storage_class: StorageClass::Memory,
+                policy: ExtentPolicy {
+                    cache: 2,
+                    min_capacity: 128,
+                    max_capacity: 128,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec!["127.0.0.1:19999".to_string()],
+        },
+        None,
+    );
+    let resp = store
+        .handle_frame(reg, None)
+        .await
+        .expect("RegisterExtent response");
+    assert!(!resp.is_error_response());
+
+    // Attach an in-memory FIFO downstream channel to capture exact wire frame ordering.
+    let (fwd_tx, mut fwd_rx) = crate::downstream::DownstreamSender::test_channel(64);
+    {
+        let guard = store.streams.pin();
+        guard
+            .get(&stream_id)
+            .unwrap()
+            .set_downstream_txs(vec![fwd_tx]);
+    }
+
+    // Write 1 fits in E1 (80 bytes); Write 2 (80 bytes) forces rollover E1 -> E2.
+    let (resp_tx, _resp_rx) = mpsc::channel::<Frame>(16);
+    let _ = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 2,
+                    stream_id,
+                    epoch,
+                },
+                Some(Bytes::from(vec![b'a'; 80])),
+            ),
+            Some(&resp_tx),
+        )
+        .await;
+    let _ = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 3,
+                    stream_id,
+                    epoch,
+                },
+                Some(Bytes::from(vec![b'b'; 80])),
+            ),
+            Some(&resp_tx),
+        )
+        .await;
+
+    let mut headers = Vec::new();
+    while let Ok(qf) = fwd_rx.try_recv() {
+        if let Some(ref frame) = qf.frame {
+            headers.push(frame.variable_header.clone());
+        }
+    }
+
+    let cs_pos = headers
+        .iter()
+        .position(|h| {
+            matches!(
+                h,
+                VariableHeader::ForwardChecksum {
+                    extent_id: ExtentId(1),
+                    ..
+                }
+            )
+        })
+        .expect("must capture ForwardChecksum for ExtentId(1)");
+    let init2_pos = headers
+        .iter()
+        .position(|h| {
+            matches!(
+                h,
+                VariableHeader::ForwardInitExtent {
+                    extent_id: ExtentId(2),
+                    ..
+                }
+            )
+        })
+        .expect("must capture ForwardInitExtent for ExtentId(2)");
+    assert!(
+        cs_pos < init2_pos,
+        "CARBON-012: ForwardChecksum(E1) (idx {cs_pos}) must precede ForwardInitExtent(E2) (idx {init2_pos}): {headers:?}"
+    );
+}

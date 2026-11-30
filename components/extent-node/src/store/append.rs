@@ -1215,6 +1215,10 @@ impl ExtentNodeStore {
             let seal_us = t0.elapsed().as_micros();
             match &outcome {
                 SealOutcome::RolledOver(n) => {
+                    // CARBON-012: Emit ForwardChecksum immediately upon local seal so it
+                    // travels on the FIFO downstream channel strictly ahead of successor
+                    // ForwardInitExtent / ForwardBatch frames (`docs/design.md:47`).
+                    self.send_forward_checksum_locked(stream, stream_id, n.sealed_extent_id);
                     info!(
                         "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
                         stream_id,
@@ -1230,6 +1234,7 @@ impl ExtentNodeStore {
                     end_offset,
                     ..
                 } => {
+                    self.send_forward_checksum_locked(stream, stream_id, *sealed_extent_id);
                     warn!(
                         "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
                         stream_id, sealed_extent_id, end_offset, reason, seal_us,
@@ -1312,14 +1317,13 @@ impl ExtentNodeStore {
 
     /// Dispatch post-seal side effects for a [`SealOutcome`].
     ///
-    /// - `ForwardChecksum` is sent immediately inline on the FIFO downstream
-    ///   channel right behind the sealed extent's `ForwardBatch` frames.
-    /// - `UpdateExtentSealed` (and subsequently S3 flush) is gated by
-    ///   [`gate_seal_on_quorum`] until write quorum covers `[start_offset, end_offset)`.
+    /// `ForwardChecksum` is emitted inline inside [`seal_and_create`] right
+    /// behind the sealed extent's `ForwardBatch` frames (`CARBON-012`); this
+    /// method gates `UpdateExtentSealed` (and subsequent S3 flush) until write
+    /// quorum covers `[start_offset, end_offset)`.
     pub(crate) fn dispatch_seal_outcome(&self, stream_id: StreamId, outcome: &SealOutcome) {
         match outcome {
             SealOutcome::RolledOver(n) => {
-                self.send_forward_checksum(stream_id, n.sealed_extent_id);
                 self.gate_seal_on_quorum(PendingSealBarrier {
                     stream_id,
                     epoch: n.epoch,
@@ -1336,7 +1340,6 @@ impl ExtentNodeStore {
                 end_offset,
                 epoch,
             } => {
-                self.send_forward_checksum(stream_id, *sealed_extent_id);
                 self.gate_seal_on_quorum(PendingSealBarrier {
                     stream_id,
                     epoch: *epoch,
@@ -1511,10 +1514,19 @@ impl ExtentNodeStore {
     pub(crate) fn send_forward_checksum(&self, stream_id: StreamId, sealed_extent_id: ExtentId) {
         let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
-        let stream = match guard.get(&stream_id) {
-            Some(s) => s,
-            None => return,
+        let Some(stream) = guard.get(&stream_id) else {
+            return;
         };
+        self.send_forward_checksum_locked(stream, stream_id, sealed_extent_id);
+    }
+
+    /// Caller must already hold `self.role_transition.read()`.
+    fn send_forward_checksum_locked(
+        &self,
+        stream: &Stream,
+        stream_id: StreamId,
+        sealed_extent_id: ExtentId,
+    ) {
         if !stream.has_secondaries() {
             return;
         }

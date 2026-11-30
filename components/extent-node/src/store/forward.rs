@@ -759,15 +759,26 @@ impl ExtentNodeStore {
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
-        if !stream
-            .with_extent(extent_id, |extent| extent.epoch == epoch)
-            .unwrap_or(false)
-        {
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
+        match stream.with_extent(extent_id, |extent| extent.epoch == epoch) {
+            Some(true) => {}
+            Some(false) => {
+                // Extent exists locally under a different epoch — quarantine.
+                self.quarantine_forwarding(stream_id, epoch);
+                return;
+            }
+            None => {
+                // CARBON-012: Extent was already legitimately evicted (e.g., fast
+                // ForwardFlushed or Memory cache_extents eviction) — ignore without
+                // falsely quarantining a healthy Secondary.
+                warn!(
+                    "ForwardChecksum for already-evicted/unknown extent {} on stream {} epoch {}; ignoring without quarantine",
+                    extent_id, stream_id, epoch,
+                );
+                return;
+            }
         }
         let mut crc_mismatch = false;
-        let found = stream.with_extent(extent_id, |extent| {
+        let _ = stream.with_extent(extent_id, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             match extent.try_verify_checksum() {
                 Some(true) => {
@@ -796,12 +807,6 @@ impl ExtentNodeStore {
         });
         if crc_mismatch {
             self.quarantine_forwarding(stream_id, epoch);
-        }
-        if found.is_none() {
-            warn!(
-                "ForwardChecksum for unknown extent {} on stream {}",
-                extent_id, stream_id,
-            );
         }
     }
 

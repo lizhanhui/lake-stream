@@ -523,6 +523,12 @@ pub struct Stream {
     /// Lock-free via papaya::HashMap.
     flush_in_progress: papaya::HashMap<ExtentId, ()>,
 
+    /// Tracks the highest partial `actual_end_offset` already uploaded to S3
+    /// for a lagging DR extent (`actual_end_offset < requested end_offset`),
+    /// preventing repeated S3 re-encoding and re-PUTs when an extent is
+    /// unrecoverable (`CARBON-016`).
+    partial_flushed_end: papaya::HashMap<ExtentId, u64>,
+
     /// Mutable state protected by RwLock (Arc-wrapped so background standby
     /// pre-allocation tasks can hold a `Weak` reference without extending
     /// the stream's lifetime).
@@ -570,6 +576,7 @@ impl Stream {
             job_rx,
             ack_queue: OnceLock::new(),
             flush_in_progress: papaya::HashMap::new(),
+            partial_flushed_end: papaya::HashMap::new(),
             inner: Arc::new(RwLock::new(StreamInner {
                 extents: Vec::new(),
                 evicted_extents: HashMap::new(),
@@ -1199,6 +1206,7 @@ impl Stream {
                 {
                     let ext = inner.extents.remove(i);
                     self.flush_in_progress.pin().remove(&ext.id);
+                    self.partial_flushed_end.pin().remove(&ext.id);
                     dropped.push(ext);
                 } else {
                     i += 1;
@@ -1640,6 +1648,28 @@ impl Stream {
     /// Clear the flush-in-progress marker for an extent (flush completed or failed).
     pub fn finish_flush(&self, extent_id: ExtentId) {
         self.flush_in_progress.pin().remove(&extent_id);
+    }
+
+    /// Returns `true` if a partial DR S3 upload for `extent_id` at
+    /// `actual_end_offset` has already succeeded on this node (`CARBON-016`).
+    pub fn is_partial_flushed_at(&self, extent_id: ExtentId, actual_end_offset: u64) -> bool {
+        self.partial_flushed_end
+            .pin()
+            .get(&extent_id)
+            .is_some_and(|&prev_end| prev_end == actual_end_offset)
+    }
+
+    /// Record that a partial DR S3 upload for `extent_id` succeeded up to
+    /// `actual_end_offset` (`CARBON-016`).
+    pub fn mark_partial_flushed(&self, extent_id: ExtentId, actual_end_offset: u64) {
+        self.partial_flushed_end
+            .pin()
+            .insert(extent_id, actual_end_offset);
+    }
+
+    /// Clear any recorded partial DR S3 upload marker for `extent_id`.
+    pub fn clear_partial_flushed(&self, extent_id: ExtentId) {
+        self.partial_flushed_end.pin().remove(&extent_id);
     }
 
     // ── Write-lock methods ─────────────────────────────────────────────

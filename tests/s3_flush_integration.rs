@@ -1564,3 +1564,122 @@ async fn carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
         "[test] carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes: PASSED ({next_expected} records verified)"
     );
 }
+
+/// CARBON-016: When a Sealed S3 extent cannot reach canonical `Flushed` because
+/// only a lagging replica survives (and eventually 0 replicas survive):
+/// 1. The lagging replica uploads its partial DR object (`0_3.dat`) ONCE and
+///    skips redundant S3 PUTs on subsequent `FlushExtent` RPCs.
+/// 2. Stream Manager's `flush_stale_extents` filters out Dead replicas, applies
+///    per-extent backoff, and escalates `unrecoverable_sealed_extents_count()`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_016_unrecoverable_sealed_extent_partial_dedup_and_escalation() {
+    support::init_logging("info");
+
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let mut cfg = sm_config_fast();
+    // Prevent background heartbeat checker from racing with our manual `flush_stale_extents` calls.
+    cfg.flush_staleness_threshold_ms = 600_000;
+    let meta = support::clean_database(&cfg.mysql_url()).await;
+
+    let sm = StreamManager::start(cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let en_cfg = en_config_with_s3(
+        std::slice::from_ref(&sm_addr),
+        &profile,
+        &bucket,
+        &namespace,
+        path_style,
+    );
+    let s3 = S3Client::new(&en_cfg).await.expect("S3Client");
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let en = ExtentNode::start(en_cfg).await;
+    let en_addr = en.addr().to_string();
+    sleep(Duration::from_millis(600)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (stream_id, extent_id, epoch, primary_addr) = sm_client
+        .create_stream(
+            "carbon016-unrecoverable-partial",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(primary_addr, en_addr);
+
+    // Write 3 records ([0, 3)) to the EN.
+    let en_client = StreamClient::connect(&en_addr).await.unwrap();
+    for i in 0..3u32 {
+        en_client
+            .append(stream_id, epoch, Bytes::from(format!("partial-rec-{i}")))
+            .await
+            .unwrap();
+    }
+
+    // Simulate an unrecoverable Sealed extent in MySQL whose authoritative end_offset
+    // is 10 while the sole surviving replica only holds [0, 3).
+    let sealed = meta
+        .record_extent_sealed(
+            stream_id,
+            epoch,
+            extent_id,
+            0,
+            10,
+            common::types::ExtentId(0),
+        )
+        .await
+        .unwrap();
+    assert!(sealed);
+
+    // Wait > 1s so `sealed_at` exceeds our 1_000ms threshold in `flush_stale_extents(1_000)`.
+    sleep(Duration::from_millis(1_150)).await;
+
+    let sm_store = stream_manager::store::StreamManagerStore::new(meta.clone());
+
+    // First stale scan: dispatches FlushExtent(end=10) to the alive lagging EN.
+    sm_store.flush_stale_extents(1_000).await;
+
+    // Wait for the partial DR object `0_3.dat` to appear in S3.
+    let partial_key = s3_key(&namespace, stream_id, 0, 3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !s3.exists(&partial_key).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected partial DR key {partial_key} to be uploaded to S3"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    // Immediate second stale scan must be skipped by SM's per-extent backoff
+    // (no escalation yet after 1 attempt with 1 alive replica).
+    sm_store.flush_stale_extents(1_000).await;
+    assert_eq!(sm_store.unrecoverable_sealed_extents_count(), 0);
+
+    // Now simulate the last replica dying (0 alive replicas remain for the extent).
+    en.stop().await;
+    let alive_nodes = meta.get_alive_nodes().await.unwrap();
+    for n in alive_nodes {
+        meta.mark_node_dead(&n.node_id).await.unwrap();
+    }
+
+    // Wait past the 1s first-attempt backoff and run `flush_stale_extents` again:
+    // SM must see 0 alive replicas, skip RPC dispatch, and escalate unrecoverable count!
+    sleep(Duration::from_millis(1_150)).await;
+    sm_store.flush_stale_extents(1_000).await;
+    assert_eq!(
+        sm_store.unrecoverable_sealed_extents_count(),
+        1,
+        "CARBON-016: Sealed extent with 0 alive replicas must escalate as unrecoverable"
+    );
+
+    // Subsequent scans must not double-count the same extent.
+    sleep(Duration::from_millis(2_100)).await;
+    sm_store.flush_stale_extents(1_000).await;
+    assert_eq!(sm_store.unrecoverable_sealed_extents_count(), 1);
+
+    let _ = s3.delete_object(&partial_key).await;
+    sm.stop().await;
+}

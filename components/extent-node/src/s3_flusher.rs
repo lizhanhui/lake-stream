@@ -365,6 +365,25 @@ async fn flush<U: S3Uploader>(
     };
 
     let actual_end_offset = snapshot.actual_end_offset;
+    let is_canonical = actual_end_offset == req.end_offset;
+
+    // CARBON-016: If this is a partial DR upload (`actual_end_offset < req.end_offset`)
+    // and we already uploaded this exact partial frontier to S3, skip CPU encoding and
+    // redundant S3 PUTs on repeated `FlushExtent` scans.
+    if !is_canonical
+        && store
+            .streams
+            .pin()
+            .get(&req.stream_id)
+            .is_some_and(|s| s.is_partial_flushed_at(req.extent_id, actual_end_offset))
+    {
+        info!(
+            "flush: skipping already-uploaded partial DR extent {} for stream {} (actual_end={}, requested_end={})",
+            req.extent_id, req.stream_id, actual_end_offset, req.end_offset,
+        );
+        return true;
+    }
+
     let compression = uploader.compression();
     let encode_span = Span::enter_with_local_parent("s3.encode_extent");
     let encoded: Bytes =
@@ -413,9 +432,10 @@ async fn flush<U: S3Uploader>(
         attempt += 1;
         let attempt_timeout = uploader.attempt_timeout().max(Duration::from_millis(1));
 
-        // On retries, check if another replica already uploaded this extent
-        // (bounded by both per-attempt timeout and graceful shutdown deadline — `CARBON-008`).
-        if attempt > 1 {
+        // On retries — or on partial DR uploads (`CARBON-016`) — check if another
+        // replica or earlier scan already uploaded this object (bounded by both
+        // per-attempt timeout and graceful shutdown deadline — `CARBON-008`).
+        if attempt > 1 || !is_canonical {
             let exists_attempt_deadline = Instant::now() + attempt_timeout;
             let effective_exists_deadline = match current_deadline {
                 Some(sd) => sd.min(exists_attempt_deadline),
@@ -609,13 +629,6 @@ async fn flush<U: S3Uploader>(
         drop(encoded);
     }
 
-    // Success bookkeeping. Only notify SM and mark flushed if the upload
-    // was canonical (actual_end_offset == requested end_offset). A partial
-    // upload preserves data in S3 but must not cause SM to transition the
-    // extent to Flushed — a replica with full data still needs to upload
-    // the canonical object.
-    let is_canonical = actual_end_offset == req.end_offset;
-
     if is_canonical {
         // Read the extent's own epoch — the immutable epoch assigned at extent
         // creation time. This is distinct from the stream's current epoch which
@@ -641,9 +654,13 @@ async fn flush<U: S3Uploader>(
         }
 
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
+            stream.clear_partial_flushed(req.extent_id);
             let _ = stream.mark_extent_flushed(req.extent_id, None);
         }
     } else {
+        if let Some(stream) = store.streams.pin().get(&req.stream_id) {
+            stream.mark_partial_flushed(req.extent_id, actual_end_offset);
+        }
         info!(
             "flush: partial upload for stream {} extent {} (actual_end={}, requested_end={}), \
              not marking as flushed — waiting for canonical upload",
@@ -999,5 +1016,60 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         handle.await.unwrap();
+    }
+
+    /// CARBON-016: Repeated `FlushRequest`s for a lagging partial replica
+    /// (`actual_end_offset < req.end_offset`) must upload the partial S3 object
+    /// at most once instead of re-encoding and re-PUTting on every SM scan.
+    #[tokio::test]
+    async fn carbon_016_partial_dr_upload_deduplicated_across_repeated_flush_requests() {
+        let (store, mut update_rx) = setup_store_with_sealed_extent(StreamId(91), ExtentId(1));
+        let uploader = Arc::new(MockUploader {
+            uploaded_keys: Mutex::new(Vec::new()),
+            delay: Duration::from_millis(5),
+            fail_always: false,
+        });
+
+        let (flush_tx, flush_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_with_uploader(
+            Arc::clone(&uploader),
+            Arc::clone(&store),
+            flush_rx,
+            shutdown_rx,
+            Duration::from_secs(5),
+            1,
+        ));
+
+        // Send 3 repeated FlushRequests requesting canonical end_offset = 5,
+        // while this lagging replica only holds [0, 1).
+        for _ in 0..3 {
+            flush_tx
+                .send(FlushRequest {
+                    stream_id: StreamId(91),
+                    extent_id: ExtentId(1),
+                    start_offset: 0,
+                    end_offset: 5,
+                    epoch: Epoch(0),
+                })
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(40)).await;
+        }
+
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
+
+        let keys = uploader.uploaded_keys.lock().clone();
+        assert_eq!(
+            keys.len(),
+            1,
+            "CARBON-016: partial DR extent must be uploaded once across repeated scans, got: {keys:?}"
+        );
+        assert!(keys[0].ends_with("0_1.dat"), "unexpected key: {}", keys[0]);
+        assert!(
+            update_rx.try_recv().is_err(),
+            "partial upload must not notify SM as canonical Flushed"
+        );
     }
 }

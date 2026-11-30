@@ -432,3 +432,47 @@ async fn carbon_011_initial_epoch_zombie_writer_fenced_when_primary_reelected() 
     en.stop().await;
     sm.stop().await;
 }
+
+/// CARBON-014: `SM::handle_query_offset` must return `StorageError::UnknownStream`
+/// for a nonexistent stream ID instead of silently returning `Offset(0)`, while
+/// continuing to return `Offset(0)` for an existing empty stream.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_014_sm_query_offset_returns_unknown_stream_for_missing_stream() {
+    support::init_logging("warn");
+
+    let cfg = sm_config();
+    let _meta = support::clean_database(&cfg.mysql_url()).await;
+
+    let sm = StreamManager::start(cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(en_config(&sm_addr)).await;
+    sleep(Duration::from_millis(600)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    // Nonexistent stream must fail with UnknownStream.
+    let err = sm_client
+        .query_offset(StreamId(999_999))
+        .await
+        .expect_err("query_offset for nonexistent stream must return UnknownStream");
+    assert!(
+        matches!(err, common::errors::StorageError::UnknownStream { .. }),
+        "CARBON-014: expected StorageError::UnknownStream, got {err:?}"
+    );
+
+    // Existing empty stream still returns Offset(0).
+    let (sid, _eid, _ep, _p) = sm_client
+        .create_stream(
+            "carbon014-empty-stream",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sm_client.query_offset(sid).await.unwrap(), Offset(0));
+
+    en.stop().await;
+    sm.stop().await;
+}

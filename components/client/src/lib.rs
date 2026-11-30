@@ -377,8 +377,18 @@ impl StreamClient {
                 .build())
             }
             Err(_timeout) => {
-                // Timed out — clean up pending slot.
-                self.inner.pending.lock().remove(&request_id);
+                // Timed out — `timeout` already dropped `rx`, so `tx.is_closed()`
+                // reflects our departure. Clean up our single slot or any
+                // fully-timed-out `PendingWaiter::Coalesced` batch (`CARBON-014`).
+                let mut pending = self.inner.pending.lock();
+                if pending.remove(&request_id).is_none() {
+                    pending.retain(|_, waiter| match waiter {
+                        PendingWaiter::Single(tx) => !tx.is_closed(),
+                        PendingWaiter::Coalesced(waiters) => {
+                            waiters.iter().any(|(_, tx)| !tx.is_closed())
+                        }
+                    });
+                }
                 Err(NetworkSnafu {
                     message: "RPC request timeout",
                 }
@@ -1782,5 +1792,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// CARBON-014: When concurrent `append()` calls are coalesced by `writer_task`
+    /// into `PendingWaiter::Coalesced` and subsequently time out on an unresponsive
+    /// server, `inner.pending` must be cleaned up instead of leaking entries forever.
+    #[tokio::test]
+    async fn carbon_014_coalesced_append_timeout_cleans_pending_map() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Blackhole server: drains bytes but never sends any response frame.
+        let blackhole = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+            }
+        });
+
+        let client = Arc::new(
+            StreamClient::connect_with_timeouts(
+                &addr,
+                Duration::from_secs(2),
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("connect to blackhole server"),
+        );
+
+        let mut futs = Vec::new();
+        for i in 0..8u32 {
+            let c = Arc::clone(&client);
+            futs.push(tokio::spawn(async move {
+                c.append(StreamId(77), Epoch(1), Bytes::from(format!("rec-{i}")))
+                    .await
+            }));
+        }
+
+        for f in futs {
+            let res = f.await.unwrap();
+            assert!(
+                matches!(res, Err(StorageError::Network { .. })),
+                "expected RPC timeout Network error, got {res:?}"
+            );
+        }
+
+        let remaining = client.inner.pending.lock().len();
+        assert_eq!(
+            remaining, 0,
+            "CARBON-014: inner.pending must have 0 leaked entries after coalesced append timeouts"
+        );
+
+        blackhole.abort();
     }
 }

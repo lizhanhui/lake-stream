@@ -1616,16 +1616,25 @@ impl MetadataStore {
     }
 
     /// Update heartbeat timestamp for a node and restore it to Alive if it was
-    /// transiently marked Dead.
+    /// transiently marked Dead, ONLY when no other `Alive` `node_id` currently
+    /// owns the same `addr` (`CARBON-013`).
     pub async fn update_heartbeat(&self, node_id: &str) -> Result<(), StorageError> {
-        sqlx::query("UPDATE node SET last_heartbeat = NOW(3), state = ? WHERE node_id = ?")
-            .bind(NodeState::Alive.as_u8())
-            .bind(node_id)
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "update_heartbeat",
-            })?;
+        sqlx::query(
+            "UPDATE node SET last_heartbeat = NOW(3), state = ? \
+             WHERE node_id = ? \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM (SELECT addr, node_id FROM node WHERE state = ?) AS active_peer \
+                 WHERE active_peer.addr = node.addr AND active_peer.node_id != node.node_id \
+               )",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(node_id)
+        .bind(NodeState::Alive.as_u8())
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "update_heartbeat",
+        })?;
         Ok(())
     }
 
@@ -1769,18 +1778,17 @@ impl MetadataStore {
             .collect())
     }
 
-    /// Check if a node is alive by its address.
+    /// Check if any node at `addr` is currently `Alive` (`CARBON-013`).
     pub async fn is_node_alive_by_addr(&self, addr: &str) -> Result<bool, StorageError> {
-        let row = sqlx::query("SELECT state FROM node WHERE addr = ?")
+        let row = sqlx::query("SELECT 1 FROM node WHERE addr = ? AND state = ? LIMIT 1")
             .bind(addr)
+            .bind(NodeState::Alive.as_u8())
             .fetch_optional(&self.pool)
             .await
             .context(DatabaseSnafu {
                 message: "is_node_alive_by_addr",
             })?;
-        Ok(row
-            .map(|r| r.get::<i8, _>("state") as u8 == NodeState::Alive.as_u8())
-            .unwrap_or(false))
+        Ok(row.is_some())
     }
 
     /// Query sealed extents that have been stuck past the given threshold.
