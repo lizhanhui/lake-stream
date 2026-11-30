@@ -346,3 +346,31 @@ Clean DB + fresh capped ExtentNodes per cell; 9 S3 streams balanced **`3 + 3 + 3
 | **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | `69,067`\* | `269.80 MB/s`\* (`809.4 MB/s` repl.) | `363.8 MB/s`\* | `26.7k` / **`32.5k` (`127.0 MB/s`)** (`3.4 ms` avg) | `15` | `141 / 141` (`100%`) | `2.58 / 1.84 / 1.98 GiB` |
 
 \* 4 KiB sustained rate on `tx1` + `tx2` was bounded by both nodes sharing `tx1`'s single Silo disk (~200 MB/s combined); `tx3` on its dedicated local Silo matched pre-remediation throughput (`200.5 MB/s` RF=2 peak, `171.5k ops/s` 1 KiB peak), and all **`599 / 599` (`100%`)** flushed extents persisted valid `s3_key` entries with RSS bounded well below node caps.
+
+---
+
+## Post-Simplification Regression Profile (`ae64d4b`: Quorum-Gated Seal/Flush + Eager Replica Registration + ACKed Lifecycle RPCs)
+
+Profiled after implementing all three cold-path simplifications from [docs/plan/structural-simplication.md](plan/structural-simplication.md) (`ae64d4b`: quorum-drain `PendingSealBarrier` before `UpdateExtentSealed` & S3 flush, parallel eager `RegisterExtent` across Primary + all Secondaries with fail-closed absent-stream `SealExtentNodePrepare`, and causal request-response `UpdateExtent*` / `ForwardFlushed` lifecycle RPCs).
+
+### In-Process Benchmarks (Node 1, `tx1`, vs `9dbc2c4`)
+
+- **Micro-benchmarks (`store_append_single`):**
+  - `64 B`: **`1.56 µs`** (`39.14 MiB/s`, `-3.1%`, improved); `256 B`: **`1.61 µs`** (`151.78 MiB/s`, no change); `1 KiB`: **`2.02 µs`** (`483.43 MiB/s`, within noise); `4 KiB`: **`2.76 µs`** (`1.38 GiB/s`, `-4.3%`, no change).
+- **Loopback end-to-end (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects):**
+  - `pipeline_append` **1 KiB** (15s, `4×16`): **`362,000 ops/s`** (`353.52 MB/s`) steady 5s window (`4.95M` appends), `avg 179 µs`, `p99 321 µs`, `p99.9 425 µs`, **`2 µs`** local `seal_and_create` rollover across 20 consecutive 256 MiB extents.
+
+### Real-Network 3-Node Cross-Machine Matrix (`ae64d4b`, `az-1` / `az-2` / `az-3`, `pg-1`, `max_memory_bytes = 12 / 8 / 8 GiB`, `flushed_cache_ttl_secs = 60`)
+
+Clean DB + fresh capped ExtentNodes per cell; dedicated local S3 per node (local Silo on `tx1` & `tx3`, local MinIO on `tx2`); 9 S3 streams balanced **`3 + 3 + 3`** across `tx1 / tx2 / tx3` (`2 writers/stream × 16 pipeline`, 30s) plus single-stream RF=3 (`4 senders × 16 pipeline`, 25s).
+
+| Scenario | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | Per-Host Avg (`tx1 / tx2 / tx3`) | Per-Host p99 (`tx1 / tx2 / tx3`) | Errors | S3 Flushed (`with_s3_key`) | Peak EN RSS (`tx1 / tx2 / tx3`) |
+|----------|------------------------:|-----------------------:|-------------|----------------------------------|----------------------------------|-------:|---------------------------:|---------------------------------|
+| Single-Stream RF=3 @ 1 KiB (25s, primary `tx1`) | **`134,171`** active | **`131.03 MB/s`** | `138.2k` (`135.0 MB/s`) | `462 µs` | `754 µs` (`1.1 ms` p99.9) | **`0`** | `16 / 16` (`100%`) | `1.75 / 1.27 / 1.27 GiB` |
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | **`385,290`** (`+4.5%` vs `e1f0f2e`) | **`376.26 MB/s`** | **`401.6k` (`392.2 MB/s`)** | `898 / 841 / 562 µs` | `1.8 / 2.9 / 2.1 ms` | **`0`** | `181 / 181` (`100%`) | `2.10 / 2.09 / 2.16 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | **`296,700`** (`+0.5%` vs `e1f0f2e`) | **`289.74 MB/s`** (`869.2 MB/s` repl.) | **`335.9k` (`328.0 MB/s`)** | `905 / 1100 / 927 µs` | `3.2 / 4.4 / 4.7 ms` | **`0`** | `140 / 140` (`100%`) | `3.15 / 2.77 / 3.00 GiB` |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | **`121,629`** (`+2.7%` vs `e1f0f2e`) | **`475.11 MB/s`** | **`145.0k` (`566.4 MB/s`)** | `2.3 / 1.8 / 1.3 ms` | `5.4 / 5.0 / 3.1 ms` | **`0`** | `453 / 453` (`100%`) | `1.15 / 1.09 / 1.16 GiB` |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | **`89,771`** (`+30.0%` vs `9dbc2c4`) | **`350.67 MB/s`** (`1.05 GB/s` repl.) | **`106.6k` (`416.5 MB/s`)** | `3.5 / 2.8 / 3.2 ms` | `47.3 / 10.6 / 9.6 ms` | `18` | `343 / 343` (`100%`) | `1.65 / 1.32 / 1.30 GiB` |
+
+- **Zero hot-path regression:** All three 1 KiB and RF=2 4 KiB multi-stream cells matched or exceeded prior baselines (`+0.5%` to `+4.5%` vs `e1f0f2e`, `+3.7%` to `+35.8%` vs `9dbc2c4`) with `0` errors; RF=3 4 KiB peak 5s sum (`416.5 MB/s`) exceeded `e1f0f2e` (`411.6 MB/s`) under `1.05 GB/s` full-mesh replication.
+- **Rollover latency & causal flush durability:** Steady-state local `seal_and_create` remained **`9–15 µs`** across all cells; **`1,133 / 1,133` (`100%`)** flushed extents transitioned cleanly `Active -> Sealed -> Flushed` with valid `s3_key` persisted in MySQL and RSS bounded well below node caps (`1.09–3.15 GiB`).
