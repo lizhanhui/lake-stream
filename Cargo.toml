@@ -39,7 +39,7 @@ tikv-jemallocator = "0.7"
 core_affinity = "0.8"
 papaya = "0.2"
 parking_lot = "0.13"
-lru = "0.18"
+lru = "0.19"
 aws-config = { version = "1.1.7", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.131.0" }
 env_logger = { version = "0.11" }
