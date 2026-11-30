@@ -2914,7 +2914,8 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(110);
 
-    let reg = register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
+    let reg =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
     assert!(!reg.is_error_response());
 
     let fwd = Frame::new(
@@ -3692,14 +3693,8 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
     let stream_id = StreamId(88);
 
     // 1. Node acts as Secondary in epoch 0 and receives 2 records on extent 1.
-    let reg0 = register_secondary_extent_sync(
-        &store,
-        stream_id,
-        ExtentId(1),
-        Epoch(0),
-        Offset(0),
-        4096,
-    );
+    let reg0 =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
     assert!(!reg0.is_error_response());
     for i in 0..2u64 {
         let _ = store.handle_forward(Frame::new(
@@ -3852,7 +3847,8 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
     );
 
     // 3. New epoch 1 RegisterExtent(role=1) + Forward succeeds normally.
-    let reg1 = register_secondary_extent_sync(&store, stream_id, ExtentId(2), Epoch(1), Offset(0), 4096);
+    let reg1 =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(2), Epoch(1), Offset(0), 4096);
     assert!(!reg1.is_error_response());
     let wm1 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
@@ -3878,14 +3874,8 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(402);
 
-    let reg3 = register_secondary_extent_sync(
-        &store,
-        stream_id,
-        ExtentId(10),
-        Epoch(3),
-        Offset(0),
-        4096,
-    );
+    let reg3 =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(10), Epoch(3), Offset(0), 4096);
     assert!(!reg3.is_error_response());
     let wm0 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
@@ -3959,14 +3949,8 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     assert!(wm_stale.is_none());
 
     // Epoch 4 registered eagerly via SM succeeds.
-    let reg4 = register_secondary_extent_sync(
-        &store,
-        stream_id,
-        ExtentId(12),
-        Epoch(4),
-        Offset(1),
-        4096,
-    );
+    let reg4 =
+        register_secondary_extent_sync(&store, stream_id, ExtentId(12), Epoch(4), Offset(1), 4096);
     assert!(!reg4.is_error_response());
     let wm4 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
