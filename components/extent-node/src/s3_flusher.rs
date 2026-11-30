@@ -40,11 +40,6 @@ pub struct FlushRequest {
     pub end_offset: u64,
     /// Creation epoch of the extent being flushed.
     pub epoch: Epoch,
-    /// True when explicitly directed by StreamManager (`SealExtentNodeCommit` or
-    /// DR `FlushExtent`); false for autonomous Primary flushes (`ExtentFull`,
-    /// `TimeBasedFlush`, `reconcile_unflushed_extents`), which MUST stop once
-    /// `epoch` has been sealed (ISSUE5-001).
-    pub sm_directed: bool,
 }
 
 /// Abstract S3 uploader trait so `s3_flusher` shutdown/drain logic can be
@@ -332,15 +327,6 @@ async fn flush<U: S3Uploader>(
         extent_id: req.extent_id,
     };
 
-    // ISSUE5-001: Stop autonomous Primary flushes for extents in a sealed epoch.
-    if !req.sm_directed && store.is_epoch_sealed(req.stream_id, req.epoch) {
-        info!(
-            "flush: skipping autonomous Primary flush for stream {} extent {} (epoch {} is sealed)",
-            req.stream_id, req.extent_id, req.epoch,
-        );
-        return true;
-    }
-
     // Capture a lightweight zero-copy snapshot under `stream.inner.read()` (~20 µs),
     // release the lock immediately, and run the CPU/memory-heavy S3 encoding + CRC32
     // on Tokio's blocking pool so async worker threads and rollovers are never stalled.
@@ -596,17 +582,6 @@ async fn flush<U: S3Uploader>(
             .and_then(|s| s.with_extent(req.extent_id, |ext| ext.epoch))
             .unwrap_or(req.epoch);
 
-        // ISSUE5-001: If the epoch was sealed while an autonomous Primary flush
-        // was already in flight, do NOT report UpdateExtentFlushed or mark the
-        // extent flushed locally — wait for SM's authoritative Commit / DR flush.
-        if !req.sm_directed && store.is_epoch_sealed(req.stream_id, epoch) {
-            info!(
-                "flush: suppressing autonomous UpdateExtentFlushed for stream {} extent {} (epoch {} sealed mid-upload)",
-                req.stream_id, req.extent_id, epoch,
-            );
-            return true;
-        }
-
         if let Some(ref tx) = store.update_tx {
             let _ = tx
                 .send(ExtentUpdate::Flushed {
@@ -733,7 +708,6 @@ mod tests {
                 start_offset: 0,
                 end_offset: 1,
                 epoch: Epoch(0),
-                sm_directed: false,
             })
             .await
             .unwrap();
@@ -744,7 +718,6 @@ mod tests {
                 start_offset: 1,
                 end_offset: 2,
                 epoch: Epoch(0),
-                sm_directed: false,
             })
             .await
             .unwrap();
@@ -799,7 +772,6 @@ mod tests {
                 start_offset: 0,
                 end_offset: 1,
                 epoch: Epoch(0),
-                sm_directed: false,
             })
             .await
             .unwrap();
@@ -855,7 +827,6 @@ mod tests {
                     start_offset: 0,
                     end_offset: 1,
                     epoch: Epoch(0),
-                    sm_directed: false,
                 })
                 .await
                 .unwrap();

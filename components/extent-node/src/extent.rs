@@ -48,6 +48,14 @@ const FLAG_SEAL_FLUSH_PENDING: u8 = 0x08;
 /// is corrupted and must never be served to readers or uploaded to S3.
 const FLAG_CORRUPT: u8 = 0x10;
 
+/// Autonomous seal has reached write quorum (`Primary + RF/2 Secondaries`), or
+/// the extent was sealed under RF=1 / SM-committed seal.
+pub const FLAG_QUORUM_SEALED: u8 = 0x20;
+
+/// Stream Manager has acknowledged `UpdateExtentSealed` for this extent (or
+/// standalone / SM-directed commit/flush), allowing S3 flush to proceed.
+pub const FLAG_SM_SEAL_ACKED: u8 = 0x40;
+
 /// Owns the raw heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
 /// even after the `Extent` is dropped.
@@ -495,6 +503,33 @@ impl Extent {
     /// Returns `true` if the flag was set (i.e., caller should prepend ForwardInitExtent).
     pub fn take_init_forward(&self) -> bool {
         self.flags.fetch_and(!FLAG_INIT_FORWARD, Ordering::AcqRel) & FLAG_INIT_FORWARD != 0
+    }
+
+    /// Clear the `FLAG_INIT_FORWARD` bit unconditionally (used when SM has
+    /// already eagerly registered the initial epoch extent on all Secondaries).
+    pub fn clear_init_forward(&self) {
+        self.flags.fetch_and(!FLAG_INIT_FORWARD, Ordering::AcqRel);
+    }
+
+    /// Mark that this sealed extent's range has reached write quorum.
+    pub fn mark_quorum_sealed(&self) {
+        self.flags.fetch_or(FLAG_QUORUM_SEALED, Ordering::Release);
+    }
+
+    /// Whether this sealed extent's range has reached write quorum.
+    pub fn is_quorum_sealed(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_QUORUM_SEALED != 0
+    }
+
+    /// Mark that Stream Manager has acknowledged `UpdateExtentSealed` (or
+    /// directed the flush directly via Commit / DR `FlushExtent`).
+    pub fn mark_sm_seal_acked(&self) {
+        self.flags.fetch_or(FLAG_SM_SEAL_ACKED, Ordering::Release);
+    }
+
+    /// Whether Stream Manager has acknowledged `UpdateExtentSealed` for this extent.
+    pub fn is_sm_seal_acked(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_SM_SEAL_ACKED != 0
     }
 
     /// Mark this extent as flushed to S3 (eligible for memory eviction).

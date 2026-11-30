@@ -21,12 +21,12 @@ pub const METADATA_LENGTH_FIELD_LEN: usize = 4;
 /// Error responses use FLAG_RESPONSE_ERROR (0x80) instead.
 pub const FLAG_RESPONSE: u8 = 0x01;
 
-/// Flag on UPDATE_EXTENT: extent was sealed, new extent created.
+/// Flag on UPDATE_EXTENT: extent was sealed, new extent created (or SealedOnly with new_extent_id=0).
 pub const FLAG_EXTENT_SEALED: u8 = 0x00;
-/// Flag on UPDATE_EXTENT: progress report for an active extent.
-pub const FLAG_EXTENT_PROGRESS: u8 = 0x01;
 /// Flag on UPDATE_EXTENT: extent was flushed to S3.
 pub const FLAG_EXTENT_FLUSHED: u8 = 0x02;
+/// Flag on UPDATE_EXTENT: progress report for an active extent (avoids 0x01 = FLAG_RESPONSE).
+pub const FLAG_EXTENT_PROGRESS: u8 = 0x04;
 
 /// Flag on FORWARD: normal per-record replication.
 pub const FLAG_FORWARD_APPEND: u8 = 0x00;
@@ -34,8 +34,10 @@ pub const FLAG_FORWARD_APPEND: u8 = 0x00;
 pub const FLAG_FORWARD_INIT_EXTENT: u8 = 0x01;
 /// Flag on FORWARD: CRC32 checksum verification for sealed extent.
 pub const FLAG_FORWARD_CHECKSUM: u8 = 0x02;
-/// Flag on FORWARD: extent flushed to S3 notification.
+/// Flag on FORWARD: extent flushed to S3 notification (request).
 pub const FLAG_FORWARD_FLUSHED: u8 = 0x03;
+/// Flag on FORWARD: extent flushed acknowledgement (response).
+pub const FLAG_FORWARD_FLUSHED_ACK: u8 = 0x04;
 
 /// Flag on DESCRIBE_STREAM: lookup by stream name instead of stream_id.
 /// When set, variable header carries [name_len:u16][name_bytes] after count.
@@ -149,8 +151,8 @@ pub enum Opcode {
     /// Register extent replica. Flags: 0x00=request, 0x01=ack, 0x80=error.
     RegisterExtent = 0x15,
     Watermark = 0x17,
-    /// Async extent update from EN to SM. Fire-and-forget.
-    /// Flags distinguish variants: sealed (0x00) or progress (0x01).
+    /// Ordered lifecycle update from EN to SM (Sealed / Progress / Flushed).
+    /// Request-response: flags 0x00/0x02/0x04=request, 0x01=ack, 0x80=error.
     UpdateExtent = 0x18,
     /// SM queries an EN for all extents it holds for a stream (recovery path).
     /// Flags: 0x00=request, 0x01=response, 0x80=error.

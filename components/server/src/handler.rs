@@ -148,7 +148,9 @@ impl<H: RequestHandler> Server<H> {
             self.name, local_addr, self.deferred,
         );
 
+        let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
+            while conn_tasks.try_join_next().is_some() {}
             let accept_result = if let Some(ref mut shutdown) = self.shutdown_rx {
                 tokio::select! {
                     result = self.listener.accept() => Some(result),
@@ -171,7 +173,7 @@ impl<H: RequestHandler> Server<H> {
                     if let Some(ref counter) = active_conns {
                         counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    tokio::spawn(async move {
+                    conn_tasks.spawn(async move {
                         struct ConnGuard(Option<Arc<AtomicU64>>);
                         impl Drop for ConnGuard {
                             fn drop(&mut self) {
@@ -195,6 +197,8 @@ impl<H: RequestHandler> Server<H> {
             }
         }
 
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
         info!("[server={}] stopped", self.name);
     }
 }

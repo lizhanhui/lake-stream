@@ -153,6 +153,7 @@ struct StreamInner {
 #[derive(Debug, Clone, Copy)]
 struct DeferredSuccessor {
     sealed_extent_id: ExtentId,
+    start_offset: u64,
     end_offset: u64,
     epoch: Epoch,
 }
@@ -1309,15 +1310,84 @@ impl Stream {
         evicted_count
     }
 
-    /// Return all sealed extents created in `epoch` on this stream that have not
-    /// yet been flushed to S3 and are safe for Primary autonomous reconciliation:
-    /// `(extent_id, start_offset, end_offset)`.
+    /// Return all sealed extents created in `epoch` on this stream that have
+    /// reached write quorum, been acknowledged by SM, and have not yet been
+    /// flushed to S3: `(extent_id, start_offset, end_offset)`.
     ///
     /// Scoped to `e.epoch == epoch` so a newly promoted Primary never flushes an
     /// older-epoch extent where this node may have been a lagging Secondary
     /// (older-epoch DR flushes are driven exclusively by SM's `FlushExtent` with
-    /// SM's authoritative `end_offset`). Also skips corrupt extents.
+    /// SM's authoritative `end_offset`). Also skips corrupt extents and extents
+    /// that have not yet passed both quorum-drain and SM-seal-ACK gates.
     pub fn unflushed_sealed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
+        let inner = self.inner.read();
+        if inner.storage_class != StorageClass::S3 {
+            return Vec::new();
+        }
+        inner
+            .extents
+            .iter()
+            .filter(|e| {
+                e.epoch == epoch
+                    && e.is_sealed()
+                    && e.is_quorum_sealed()
+                    && e.is_sm_seal_acked()
+                    && !e.is_flushed()
+                    && !e.is_corrupt()
+            })
+            .map(|e| {
+                (
+                    e.id,
+                    e.start_offset.0,
+                    e.start_offset.0 + e.readable_count(),
+                )
+            })
+            .collect()
+    }
+
+    /// Return all sealed extents created in `epoch` that have reached write
+    /// quorum (`FLAG_QUORUM_SEALED`) but have not yet been acknowledged by SM
+    /// (`!FLAG_SM_SEAL_ACKED`), together with their successor `(new_extent_id,
+    /// new_extent_capacity)` if one was already opened in the same epoch.
+    ///
+    /// Used by `reconcile_unflushed_extents()` so an `ExtentUpdate::Sealed`
+    /// dropped during a transient `update_tx` channel saturation is retried.
+    pub fn unacked_quorum_sealed_extents(
+        &self,
+        epoch: Epoch,
+    ) -> Vec<(ExtentId, u64, u64, ExtentId, u32)> {
+        let inner = self.inner.read();
+        let mut out = Vec::new();
+        for (i, e) in inner.extents.iter().enumerate() {
+            if e.epoch == epoch
+                && e.is_sealed()
+                && e.is_quorum_sealed()
+                && !e.is_sm_seal_acked()
+                && !e.is_flushed()
+                && !e.is_corrupt()
+            {
+                let (new_id, new_cap) = inner
+                    .extents
+                    .get(i + 1)
+                    .filter(|next| next.epoch == epoch && next.id.0 == e.id.0 + 1)
+                    .map(|next| (next.id, next.capacity()))
+                    .unwrap_or((ExtentId(0), 0));
+                out.push((
+                    e.id,
+                    e.start_offset.0,
+                    e.start_offset.0 + e.readable_count(),
+                    new_id,
+                    new_cap,
+                ));
+            }
+        }
+        out
+    }
+
+    /// Return all sealed unflushed extents in `epoch` regardless of quorum/SM-ACK
+    /// flags, used by `handle_seal_commit` where SM has already reconciled and
+    /// durably recorded predecessor extents under its authoritative commit.
+    pub fn sm_reconciled_unflushed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
         let inner = self.inner.read();
         if inner.storage_class != StorageClass::S3 {
             return Vec::new();
@@ -1334,6 +1404,37 @@ impl Stream {
                 )
             })
             .collect()
+    }
+
+    /// Clear `FLAG_INIT_FORWARD` on `extent_id` (used when SM eagerly registers
+    /// the initial epoch extent on all Secondaries).
+    pub fn clear_extent_init_forward(&self, extent_id: ExtentId) {
+        let inner = self.inner.read();
+        if let Some(ext) = inner.extents.iter().find(|e| e.id == extent_id) {
+            ext.clear_init_forward();
+        }
+    }
+
+    /// Mark `extent_id` as quorum-sealed (`FLAG_QUORUM_SEALED`).
+    pub fn mark_extent_quorum_sealed(&self, extent_id: ExtentId) -> bool {
+        let inner = self.inner.read();
+        if let Some(ext) = inner.extents.iter().find(|e| e.id == extent_id) {
+            ext.mark_quorum_sealed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark `extent_id` as SM-seal-acknowledged (`FLAG_SM_SEAL_ACKED`).
+    pub fn mark_extent_sm_seal_acked(&self, extent_id: ExtentId) -> bool {
+        let inner = self.inner.read();
+        if let Some(ext) = inner.extents.iter().find(|e| e.id == extent_id) {
+            ext.mark_sm_seal_acked();
+            true
+        } else {
+            false
+        }
     }
 
     /// Return the storage class for this stream.
@@ -1649,7 +1750,7 @@ impl Stream {
                 to_drop.extend(pre_evicted);
             }
 
-            let Some((_, end_offset)) = inner.seal_extent(active_id, None) else {
+            let Some((start_offset, end_offset)) = inner.seal_extent(active_id, None) else {
                 drop(inner);
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::Skipped;
@@ -1692,6 +1793,7 @@ impl Stream {
             else {
                 inner.deferred_successor = Some(DeferredSuccessor {
                     sealed_extent_id: active_id,
+                    start_offset,
                     end_offset,
                     epoch,
                 });
@@ -1699,6 +1801,7 @@ impl Stream {
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::SealedOnly {
                     sealed_extent_id: active_id,
+                    start_offset,
                     end_offset,
                     epoch,
                 };
@@ -1716,6 +1819,7 @@ impl Stream {
             (
                 SealOutcome::RolledOver(SealNotification {
                     sealed_extent_id: active_id,
+                    start_offset,
                     end_offset,
                     new_extent_id: new_id,
                     epoch,
@@ -1739,17 +1843,19 @@ impl Stream {
         let Some(active_id) = inner.extents.last().map(|e| e.id) else {
             return SealOutcome::Skipped;
         };
-        let Some((_, end_offset)) = inner.seal_extent(active_id, None) else {
+        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, None) else {
             return SealOutcome::Skipped;
         };
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
         inner.deferred_successor = Some(DeferredSuccessor {
             sealed_extent_id: active_id,
+            start_offset,
             end_offset,
             epoch,
         });
         SealOutcome::SealedOnly {
             sealed_extent_id: active_id,
+            start_offset,
             end_offset,
             epoch,
         }
@@ -1790,6 +1896,7 @@ impl Stream {
             (
                 SealNotification {
                     sealed_extent_id: deferred.sealed_extent_id,
+                    start_offset: deferred.start_offset,
                     end_offset: deferred.end_offset,
                     new_extent_id: new_id,
                     epoch: deferred.epoch,
@@ -1832,6 +1939,7 @@ pub struct ReplicateBatchResult {
 #[derive(Debug, Clone)]
 pub struct SealNotification {
     pub sealed_extent_id: ExtentId,
+    pub start_offset: u64,
     pub end_offset: u64,
     pub new_extent_id: ExtentId,
     pub epoch: Epoch,
@@ -1848,6 +1956,7 @@ pub enum SealOutcome {
     /// by S3 backpressure or the node-level `max_memory_bytes` budget.
     SealedOnly {
         sealed_extent_id: ExtentId,
+        start_offset: u64,
         end_offset: u64,
         epoch: Epoch,
     },
@@ -2332,6 +2441,7 @@ mod tests {
                 result,
                 SealOutcome::SealedOnly {
                     sealed_extent_id: ExtentId(1),
+                    start_offset: 1,
                     end_offset: 2,
                     epoch: Epoch(0),
                 }

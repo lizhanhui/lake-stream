@@ -20,6 +20,7 @@ use fastant::Instant;
 use log::warn;
 use parking_lot::{Mutex, MutexGuard};
 use rpc::frame::{Frame, VariableHeader};
+use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
 /// Default replication timeout used when no config is provided (e.g., in tests).
@@ -47,6 +48,21 @@ pub struct PendingAck {
     pub epoch: Epoch,
     /// When this PendingAck was created, for timeout expiry.
     pub created_at: Instant,
+}
+
+/// Cold-path seal barrier registered when the Primary autonomously seals an
+/// extent under RF >= 2. Held in `AckQueueInner` until write quorum covers
+/// `[start_offset, end_offset)` before emitting `UpdateExtentSealed` and
+/// allowing S3 flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSealBarrier {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub sealed_extent_id: ExtentId,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub new_extent_id: Option<ExtentId>,
+    pub new_extent_capacity: u32,
 }
 
 /// Per-stream ACK queue on the Primary with cumulative quorum tracking.
@@ -82,6 +98,10 @@ pub struct AckQueueInner {
     /// Populated by [`receive_pending`] which drains `rx`.
     pub(crate) pending: VecDeque<PendingAck>,
 
+    /// Cold-path autonomous seal barriers waiting for write quorum, ordered by
+    /// `end_offset` (front = lowest). Empty 99.999% of the time on the hot path.
+    pending_seals: VecDeque<PendingSealBarrier>,
+
     /// Extent being acknowledged by each secondary.
     extents: [Option<ExtentId>; MAX_SECONDARIES],
 
@@ -109,6 +129,7 @@ impl AckQueue {
             inner: Mutex::new(AckQueueInner {
                 rx,
                 pending: VecDeque::new(),
+                pending_seals: VecDeque::new(),
                 extents: [None; MAX_SECONDARIES],
                 acked: [u64::MAX; MAX_SECONDARIES],
                 required_acks: required_secondary_acks,
@@ -169,22 +190,77 @@ impl AckQueue {
             .fail_all_pending("this extent node is not the stream primary");
     }
 
+    /// Register a cold-path seal barrier, or return `Some(barrier)` immediately
+    /// if write quorum has already covered `[start_offset, end_offset)`.
+    ///
+    /// Returns `None` if the barrier was queued awaiting watermarks or if this
+    /// queue is no longer active at `barrier.epoch`.
+    pub fn register_or_satisfy_seal_barrier(
+        &self,
+        barrier: PendingSealBarrier,
+    ) -> Option<PendingSealBarrier> {
+        if !self.is_active_at(barrier.epoch) {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        if !self.is_active_at(barrier.epoch) {
+            return None;
+        }
+        inner.receive_pending();
+        if inner.pending_seals.is_empty() && inner.is_seal_barrier_satisfied(&barrier) {
+            return Some(barrier);
+        }
+        inner.pending_seals.push_back(barrier);
+        None
+    }
+
+    /// If a `SealedOnly` barrier for `(epoch, sealed_extent_id)` is still queued
+    /// awaiting write quorum, attach its newly resumed successor metadata so the
+    /// eventual `UpdateExtentSealed` carries both sealed and new extents.
+    ///
+    /// Returns `true` if updated in-place, `false` if the barrier already drained.
+    pub fn attach_deferred_successor(
+        &self,
+        epoch: Epoch,
+        sealed_extent_id: ExtentId,
+        new_extent_id: ExtentId,
+        new_extent_capacity: u32,
+    ) -> bool {
+        if !self.is_active_at(epoch) {
+            return false;
+        }
+        let mut inner = self.inner.lock();
+        if !self.is_active_at(epoch) {
+            return false;
+        }
+        for barrier in &mut inner.pending_seals {
+            if barrier.sealed_extent_id == sealed_extent_id {
+                barrier.new_extent_id = Some(new_extent_id);
+                barrier.new_extent_capacity = new_extent_capacity;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn update_watermark(
         &self,
         epoch: Epoch,
         extent_id: ExtentId,
         secondary_index: u8,
         offset: u64,
-    ) -> usize {
+    ) -> (usize, SmallVec<[PendingSealBarrier; 2]>) {
         if !self.is_active_at(epoch) {
-            return 0;
+            return (0, SmallVec::new());
         }
         let mut inner = self.inner.lock();
         if !self.is_active_at(epoch) {
-            return 0;
+            return (0, SmallVec::new());
         }
         inner.update_watermark(secondary_index, extent_id, offset);
-        inner.drain_quorum()
+        let expired = inner.drain_quorum();
+        let ready_seals = inner.drain_seal_barriers();
+        (expired, ready_seals)
     }
 
     /// Lock the consumer-side state for watermark processing.
@@ -199,6 +275,7 @@ impl AckQueue {
 impl AckQueueInner {
     fn fail_all_pending(&mut self, message: &str) {
         self.receive_pending();
+        self.pending_seals.clear();
         while let Some(ack) = self.pending.pop_front() {
             let frame = Frame::append_ack_error(
                 ack.request_id,
@@ -376,6 +453,36 @@ impl AckQueueInner {
         }
         expired
     }
+
+    /// Check whether write quorum covers the exclusive `end_offset` of `barrier`.
+    ///
+    /// `Watermark.offset` / `quorum_offset()` is inclusive (`last_offset`),
+    /// whereas `end_offset` is exclusive (`start_offset + count`).
+    #[inline]
+    fn is_seal_barrier_satisfied(&self, barrier: &PendingSealBarrier) -> bool {
+        if barrier.end_offset == 0 {
+            return true;
+        }
+        self.quorum_offset()
+            .is_some_and(|q| q >= barrier.end_offset - 1)
+    }
+
+    /// Drain all queued seal barriers whose range `[start_offset, end_offset)`
+    /// has reached write quorum.
+    #[inline]
+    pub fn drain_seal_barriers(&mut self) -> SmallVec<[PendingSealBarrier; 2]> {
+        let mut ready = SmallVec::new();
+        if self.pending_seals.is_empty() {
+            return ready;
+        }
+        while let Some(front) = self.pending_seals.front() {
+            if !self.is_seal_barrier_satisfied(front) {
+                break;
+            }
+            ready.push(self.pending_seals.pop_front().unwrap());
+        }
+        ready
+    }
 }
 
 // AckQueue must be Send + Sync for papaya::HashMap storage.
@@ -431,5 +538,73 @@ mod tests {
         // Duplicate/lower offset on extent 6 must NOT regress acked offset.
         aq.update_watermark(Epoch(0), ExtentId(6), 0, 5000);
         assert_eq!(aq.lock_inner().quorum_offset(), Some(5001));
+    }
+
+    #[test]
+    fn seal_barrier_gates_until_quorum_and_clears_on_epoch_change() {
+        let aq = AckQueue::new(1);
+        aq.activate(Epoch(0), 1);
+
+        // Empty extent at offset 0 is satisfied immediately without watermarks.
+        let empty0 = PendingSealBarrier {
+            stream_id: StreamId(1),
+            epoch: Epoch(0),
+            sealed_extent_id: ExtentId(1),
+            start_offset: 0,
+            end_offset: 0,
+            new_extent_id: Some(ExtentId(2)),
+            new_extent_capacity: 4096,
+        };
+        assert_eq!(
+            aq.register_or_satisfy_seal_barrier(empty0.clone()),
+            Some(empty0)
+        );
+
+        // Non-empty extent [0, 5) requires inclusive watermark >= 4.
+        let b1 = PendingSealBarrier {
+            stream_id: StreamId(1),
+            epoch: Epoch(0),
+            sealed_extent_id: ExtentId(1),
+            start_offset: 0,
+            end_offset: 5,
+            new_extent_id: Some(ExtentId(2)),
+            new_extent_capacity: 8192,
+        };
+        assert!(aq.register_or_satisfy_seal_barrier(b1.clone()).is_none());
+
+        // Watermark at 3 does NOT satisfy end_offset=5.
+        let (_, ready) = aq.update_watermark(Epoch(0), ExtentId(1), 0, 3);
+        assert!(ready.is_empty());
+
+        // Watermark at 4 satisfies end_offset=5!
+        let (_, ready) = aq.update_watermark(Epoch(0), ExtentId(1), 0, 4);
+        assert_eq!(ready.as_slice(), &[b1]);
+
+        // Already-acked range (e.g. TimeBasedFlush / IdleShrink) satisfies immediately.
+        let b2 = PendingSealBarrier {
+            stream_id: StreamId(1),
+            epoch: Epoch(0),
+            sealed_extent_id: ExtentId(2),
+            start_offset: 5,
+            end_offset: 5,
+            new_extent_id: Some(ExtentId(3)),
+            new_extent_capacity: 4096,
+        };
+        assert_eq!(aq.register_or_satisfy_seal_barrier(b2.clone()), Some(b2));
+
+        // Queued barrier for [5, 10) is discarded when epoch advances.
+        let b3 = PendingSealBarrier {
+            stream_id: StreamId(1),
+            epoch: Epoch(0),
+            sealed_extent_id: ExtentId(3),
+            start_offset: 5,
+            end_offset: 10,
+            new_extent_id: Some(ExtentId(4)),
+            new_extent_capacity: 4096,
+        };
+        assert!(aq.register_or_satisfy_seal_barrier(b3).is_none());
+        aq.activate(Epoch(1), 1);
+        let (_, ready_after_bump) = aq.update_watermark(Epoch(1), ExtentId(4), 0, 100);
+        assert!(ready_after_bump.is_empty());
     }
 }

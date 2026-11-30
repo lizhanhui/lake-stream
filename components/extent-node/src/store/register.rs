@@ -39,15 +39,6 @@ impl ExtentNodeStore {
             }
         };
 
-        if role != ROLE_PRIMARY {
-            return Frame::error_from_request(
-                &frame,
-                ErrorCode::NotPrimary,
-                "RegisterExtent is Primary-only; secondaries use ForwardInitExtent",
-                extent_id,
-            );
-        }
-
         let stream_id = config.stream_id;
         let epoch = config.epoch;
         let replication_factor = config.replication_factor;
@@ -102,19 +93,30 @@ impl ExtentNodeStore {
                 extent_id,
             );
         }
-        if self
-            .replicas
-            .pin()
-            .get(&stream_id)
-            .is_some_and(|existing| existing.epoch.0 > epoch.0)
-        {
-            return Frame::error_from_request(
-                &frame,
-                ErrorCode::EpochStale,
-                "stale RegisterExtent epoch",
-                extent_id,
-            );
+        if let Some(existing) = self.replicas.pin().get(&stream_id) {
+            if existing.epoch.0 > epoch.0 {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::EpochStale,
+                    "stale RegisterExtent epoch",
+                    extent_id,
+                );
+            }
+            // Idempotent retry after this replica already autonomously rolled over
+            // past `extent_id` within the same epoch: preserve newer extent state.
+            if existing.epoch == epoch && existing.extent_id.0 > extent_id.0 && existing.role == role
+            {
+                return Frame::new(
+                    VariableHeader::RegisterExtentAck {
+                        request_id: frame.request_id(),
+                        stream_id,
+                        extent_id,
+                    },
+                    None,
+                );
+            }
         }
+        self.clear_older_forward_quarantine(stream_id, epoch);
 
         // Hard node-level memory budget is enforced atomically inside
         // `Stream::try_register_extent_if_absent` AFTER eligible eviction and
@@ -170,10 +172,15 @@ impl ExtentNodeStore {
         } else {
             &format!("Secondary-{}", role)
         };
-        let addrs_info = if replica_addrs.is_empty() {
+        let effective_replica_addrs = if role == ROLE_PRIMARY {
+            replica_addrs
+        } else {
+            Vec::new()
+        };
+        let addrs_info = if effective_replica_addrs.is_empty() {
             "none".to_string()
         } else {
-            replica_addrs.join(", ")
+            effective_replica_addrs.join(", ")
         };
         info!(
             "RegisterExtent: stream={}, extent={}, role={role_name}, rf={}, secondaries=[{addrs_info}]",
@@ -186,10 +193,13 @@ impl ExtentNodeStore {
             epoch,
             role,
             replication_factor,
-            replica_addrs,
+            replica_addrs: effective_replica_addrs,
         };
 
-        // If this node is Primary, initialize an AckQueue on the stream.
+        // If this node is Primary, initialize an AckQueue and downstream topology.
+        // Because SM eagerly registers `extent_id` on all Secondaries before clients
+        // discover the epoch, clear `FLAG_INIT_FORWARD` so the first write skips
+        // sending a redundant `ForwardInitExtent`.
         if ri.is_primary() {
             if let Some(stream) = streams_guard.get(&stream_id) {
                 stream.init_ack_queue(
@@ -197,6 +207,9 @@ impl ExtentNodeStore {
                     ri.required_secondary_acks(),
                     self.replication_timeout,
                 );
+                if replication_factor >= 2 {
+                    stream.clear_extent_init_forward(extent_id);
+                }
             }
 
             // Replace the cached topology even when RF=1 so sender handles from
@@ -215,6 +228,7 @@ impl ExtentNodeStore {
                 stream.set_downstream_txs(txs);
             }
         } else if let Some(stream) = streams_guard.get(&stream_id) {
+            stream.deactivate_ack_queue();
             stream.set_downstream_txs(Vec::new());
         }
 

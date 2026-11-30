@@ -30,7 +30,6 @@ struct SealPrepareReply {
     start_offset: u64,
     end_offset: u64,
     predecessors: Vec<common::types::ExtentSummary>,
-    has_primary_state: bool,
 }
 
 /// Authoritative result of sealing `(stream_id, epoch)` across Primary / Secondary quorum.
@@ -55,6 +54,7 @@ pub struct SealResolution {
 #[derive(Clone)]
 struct EnClientPool {
     clients: Arc<tokio::sync::Mutex<HashMap<String, Arc<client::StreamClient>>>>,
+    incarnations: Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
     next_request_id: Arc<std::sync::atomic::AtomicU32>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -73,9 +73,28 @@ impl EnClientPool {
     fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            incarnations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_request_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             connect_timeout,
             request_timeout,
+        }
+    }
+
+    /// Record a node's latest process `incarnation_id`. If the incarnation changed
+    /// (in-place restart on the same `addr`), evict any cached TCP socket to `addr`.
+    async fn note_incarnation(&self, addr: &str, incarnation_id: u64) {
+        if incarnation_id == 0 {
+            return;
+        }
+        let changed = {
+            let mut inc = self.incarnations.lock().await;
+            match inc.insert(addr.to_string(), incarnation_id) {
+                Some(prev) => prev != incarnation_id,
+                None => false,
+            }
+        };
+        if changed {
+            self.clients.lock().await.remove(addr);
         }
     }
 
@@ -139,29 +158,6 @@ impl EnClientPool {
             }
         }
     }
-
-    /// Send a fire-and-forget frame over a persistent pooled connection (no
-    /// immediate `Drop`/abort race on the writer task), retrying once on error.
-    async fn send_no_response(&self, addr: &str, frame: Frame) -> Result<(), StorageError> {
-        let had_pooled = self.clients.lock().await.contains_key(addr);
-        let c = self.get(addr).await?;
-        match c.send_frame_no_response(frame.clone()).await {
-            Ok(()) => Ok(()),
-            Err(_) if had_pooled => {
-                self.evict(addr, &c).await;
-                let fresh = self.get(addr).await?;
-                let res = fresh.send_frame_no_response(frame).await;
-                if res.is_err() {
-                    self.evict(addr, &fresh).await;
-                }
-                res
-            }
-            Err(e) => {
-                self.evict(addr, &c).await;
-                Err(e)
-            }
-        }
-    }
 }
 
 /// Sends SealExtentNodePrepare to the EN using a pooled connection and parses SealExtentNodeResp.
@@ -209,14 +205,12 @@ async fn seal_extent_node_pooled(
             start_offset: so,
             end_offset,
             predecessors,
-            has_primary_state,
             ..
         } => Ok(SealPrepareReply {
             extent_id,
             start_offset: so,
             end_offset,
             predecessors,
-            has_primary_state,
         }),
         other => Err(InternalSnafu {
             message: format!(
@@ -462,78 +456,104 @@ impl StreamManagerStore {
     /// Uses a 1-second timeout covering both TCP connect and the RegisterExtent
     /// round-trip. On a healthy LAN this completes in sub-millisecond; a timeout
     /// indicates the Primary is likely dead or unreachable.
+    /// Eagerly register an epoch's initial extent across Primary (`role == 0`)
+    /// and all Secondaries (`role >= 1`) in parallel within a single 1s timeout.
     ///
-    /// `primary_addr`: the Primary's listen address.
-    /// `secondary_addrs`: addresses of all Secondaries (passed to Primary so it
-    /// can broadcast Forward frames).
-    /// `start_offset`: SM-assigned authoritative start offset of the extent,
-    /// carried on the wire so the ExtentNode does not infer it from local state.
-    async fn register_primary(
+    /// All replicas in `replicas` must acknowledge before SM flips
+    /// `primary_ready = 1`, ensuring every replica recorded in `stream_replica`
+    /// holds live RAM state for the epoch.
+    async fn register_epoch_replicas(
         &self,
         config: StreamConfig,
         extent_id: ExtentId,
         start_offset: u64,
-        primary_addr: &str,
-        secondary_addrs: &[&str],
+        replicas: &[(String, u8)],
     ) -> Result<(), StorageError> {
-        let replica_addrs: Vec<String> = secondary_addrs.iter().map(|s| (*s).to_string()).collect();
-        let addr = primary_addr.to_string();
-        let eid = extent_id;
+        let secondary_addrs: Vec<String> = replicas
+            .iter()
+            .filter(|(_, role)| *role != common::types::ROLE_PRIMARY)
+            .map(|(addr, _)| addr.clone())
+            .collect();
 
-        let result = tokio::time::timeout(Duration::from_millis(1000), async {
-            let resp = self
-                .en_pool
-                .send_request(
-                    &addr,
-                    Frame::new(
-                        VariableHeader::RegisterExtent {
-                            request_id: self.en_pool.alloc_request_id(),
-                            extent_id: eid,
-                            role: 0, // Primary
-                            start_offset: Offset(start_offset),
-                            config,
-                            replica_addrs,
-                        },
-                        None,
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    InternalSnafu {
-                        message: format!("RegisterExtent to Primary ExtentNode {addr}: {e}"),
+        let futures: Vec<_> = replicas
+            .iter()
+            .map(|(addr, role)| {
+                let pool = self.en_pool.clone();
+                let addr = addr.clone();
+                let role = *role;
+                let replica_addrs = if role == common::types::ROLE_PRIMARY {
+                    secondary_addrs.clone()
+                } else {
+                    Vec::new()
+                };
+                async move {
+                    let result = tokio::time::timeout(Duration::from_millis(1000), async {
+                        let resp = pool
+                            .send_request(
+                                &addr,
+                                Frame::new(
+                                    VariableHeader::RegisterExtent {
+                                        request_id: pool.alloc_request_id(),
+                                        extent_id,
+                                        role,
+                                        start_offset: Offset(start_offset),
+                                        config,
+                                        replica_addrs,
+                                    },
+                                    None,
+                                ),
+                            )
+                            .await
+                            .map_err(|e| {
+                                InternalSnafu {
+                                    message: format!(
+                                        "RegisterExtent to ExtentNode {addr} (role={role}): {e}"
+                                    ),
+                                }
+                                .build()
+                            })?;
+
+                        if resp.is_error_response() {
+                            let msg = resp.error_message().to_string();
+                            return Err(InternalSnafu {
+                                message: format!(
+                                    "ExtentNode {addr} (role={role}) rejected RegisterExtent: {msg}"
+                                ),
+                            }
+                            .build());
+                        }
+                        Ok(())
+                    })
+                    .await;
+
+                    match result {
+                        Ok(Ok(())) => Ok((addr, role)),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(InternalSnafu {
+                            message: format!(
+                                "RegisterExtent to ExtentNode {addr} (role={role}) timed out (1s)"
+                            ),
+                        }
+                        .build()),
                     }
-                    .build()
-                })?;
-
-            if resp.is_error_response() {
-                let msg = resp.error_message().to_string();
-                return Err(InternalSnafu {
-                    message: format!("Primary ExtentNode {addr} rejected RegisterExtent: {msg}"),
                 }
-                .build());
-            }
+            })
+            .collect();
 
-            Ok(())
-        })
-        .await;
-
-        match result {
-            Ok(Ok(())) => {
-                info!(
-                    "RegisterExtent ACK from Primary {primary_addr}: stream={}, extent={}, rf={}, secondaries={}",
-                    config.stream_id,
-                    extent_id,
-                    config.replication_factor,
-                    secondary_addrs.join(", ")
-                );
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(InternalSnafu {
-                message: format!("RegisterExtent to Primary {primary_addr} timed out (1s)"),
-            }
-            .build()),
+        let results = future::join_all(futures).await;
+        for res in results {
+            res?;
         }
+
+        info!(
+            "RegisterExtent ACK from all {} replicas: stream={}, extent={}, epoch={}, secondaries=[{}]",
+            replicas.len(),
+            config.stream_id,
+            extent_id,
+            config.epoch,
+            secondary_addrs.join(", "),
+        );
+        Ok(())
     }
 }
 
@@ -543,45 +563,35 @@ impl RequestHandler for StreamManagerStore {
         frame: Frame,
         _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
     ) -> Option<Frame> {
-        match frame.opcode() {
-            // Fire-and-forget: no response frame
-            Opcode::UpdateExtent => {
-                self.handle_extent_update(frame).await;
-                None
+        let response = match frame.opcode() {
+            Opcode::Connect => self.handle_connect(frame).await,
+            Opcode::Heartbeat => self.handle_heartbeat(frame).await,
+            Opcode::Disconnect => self.handle_disconnect(frame).await,
+            Opcode::CreateStream => self.handle_create_stream(frame).await,
+            Opcode::SealStreamManager => self.handle_seal_stream_manager(frame).await,
+            Opcode::QueryOffset => self.handle_query_offset(frame).await,
+            Opcode::DescribeStream => self.handle_describe_stream(frame).await,
+            Opcode::DescribeExtent => self.handle_describe_extent(frame).await,
+            Opcode::Seek => self.handle_seek(frame).await,
+            Opcode::UpdateExtent => self.handle_extent_update(frame).await,
+            Opcode::ReportExtents
+            | Opcode::RegisterExtent
+            | Opcode::Watermark
+            | Opcode::SealExtentNode => {
+                warn!(
+                    "SM received unexpected response/fire-and-forget opcode {:?}",
+                    frame.opcode()
+                );
+                return None;
             }
-            // Request-response opcodes
-            _ => {
-                let response = match frame.opcode() {
-                    Opcode::Connect => self.handle_connect(frame).await,
-                    Opcode::Heartbeat => self.handle_heartbeat(frame).await,
-                    Opcode::Disconnect => self.handle_disconnect(frame).await,
-                    Opcode::CreateStream => self.handle_create_stream(frame).await,
-                    Opcode::SealStreamManager => self.handle_seal_stream_manager(frame).await,
-                    Opcode::QueryOffset => self.handle_query_offset(frame).await,
-                    Opcode::DescribeStream => self.handle_describe_stream(frame).await,
-                    Opcode::DescribeExtent => self.handle_describe_extent(frame).await,
-                    Opcode::Seek => self.handle_seek(frame).await,
-                    Opcode::ReportExtents
-                    | Opcode::RegisterExtent
-                    | Opcode::Watermark
-                    | Opcode::UpdateExtent
-                    | Opcode::SealExtentNode => {
-                        warn!(
-                            "SM received unexpected response/fire-and-forget opcode {:?}",
-                            frame.opcode()
-                        );
-                        return None;
-                    }
-                    _ => Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        &format!("StreamManager: unsupported opcode {:?}", frame.opcode()),
-                        ExtentId(0),
-                    ),
-                };
-                Some(response)
-            }
-        }
+            _ => Frame::error_from_request(
+                &frame,
+                ErrorCode::InternalError,
+                &format!("StreamManager: unsupported opcode {:?}", frame.opcode()),
+                ExtentId(0),
+            ),
+        };
+        Some(response)
     }
 }
 
@@ -637,6 +647,7 @@ impl StreamManagerStore {
             .await
         {
             Ok(()) => {
+                self.en_pool.note_incarnation(addr, incarnation_id).await;
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -845,11 +856,15 @@ impl StreamManagerStore {
                 extent_id, stream_id, node_addrs
             );
 
-            // 3. Establish the Primary via RegisterExtent and wait for its ACK.
-            //    If Primary registration fails, roll back the metadata so the
-            //    stream name is not left orphaned without a ready Primary.
+            // 3. Eagerly register Primary + all Secondaries in parallel and wait for ACKs.
+            //    If any replica registration fails, roll back the metadata so the
+            //    stream name is not left orphaned without a ready replica set.
             let primary_addr = node_addrs[0].clone();
-            let secondary_addrs: Vec<&str> = node_addrs[1..].iter().map(|s| s.as_str()).collect();
+            let replicas: Vec<(String, u8)> = node_addrs
+                .iter()
+                .enumerate()
+                .map(|(i, addr)| (addr.clone(), i as u8))
+                .collect();
             let config = StreamConfig {
                 stream_id,
                 replication_factor: node_addrs.len() as u8,
@@ -859,11 +874,11 @@ impl StreamManagerStore {
             };
 
             if let Err(e) = self
-                .register_primary(config, extent_id, 0, &primary_addr, &secondary_addrs)
+                .register_epoch_replicas(config, extent_id, 0, &replicas)
                 .await
             {
                 warn!(
-                    "register_primary failed for initial extent {} of stream {}: {e}; cleaning up metadata",
+                    "register_epoch_replicas failed for initial extent {} of stream {}: {e}; cleaning up metadata",
                     extent_id, stream_id
                 );
                 if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
@@ -955,15 +970,13 @@ impl StreamManagerStore {
     ///
     /// **Phase 1** — Single bounded Primary probe (`PRIMARY_SEAL_PROBE_TIMEOUT = 100ms`
     /// for replicated streams `rf >= 2`, or standard RPC timeout for `rf == 1`).
-    /// The Primary's reply is accepted ONLY when `reply.has_primary_state` proves it
-    /// still holds live in-memory Primary state for `(stream_id, epoch)` (or when
-    /// `rf == 1` has no secondaries). An in-place restarted Primary replies with
-    /// `has_primary_state = false` and is rejected rather than truncating acknowledged
-    /// records surviving on Secondaries (ISSUE3-001).
+    /// Because every replica is eagerly registered via `RegisterExtent`, an in-place
+    /// restarted Primary returns `SealExtentNodeRespError(UnknownStream)` instead of
+    /// fabricating `Ok(start_offset)`, cleanly triggering Secondary fallback.
     ///
-    /// **Fallback** — If the Primary is unreachable, timed out, or lost state, seal
-    /// **Secondaries only** (never re-probing the failed Primary — ISSUE3-004) and
-    /// require a strict intersecting seal quorum of
+    /// **Fallback** — If the Primary is unreachable, timed out, or returned an error,
+    /// seal **Secondaries only** (never re-probing the failed Primary — ISSUE3-004)
+    /// and require a strict intersecting seal quorum of
     /// `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1`.
     ///
     /// Reconciled extents are returned in [`SealResolution::reconciled_extents`] so the
@@ -1009,7 +1022,6 @@ impl StreamManagerStore {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrimaryProbeFailure {
             Missing,
-            RepliedWithoutState,
             ConnectOrRpcError,
             TimedOut,
         }
@@ -1033,7 +1045,7 @@ impl StreamManagerStore {
                 sealed_extent_id: reply.extent_id,
                 sealed_start_offset: reply.start_offset,
                 end_offset: reply.end_offset,
-                primary_lost_state: !reply.has_primary_state,
+                primary_lost_state: false,
                 reconciled_extents,
             }
         };
@@ -1052,23 +1064,12 @@ impl StreamManagerStore {
             )
             .await
             {
-                Ok(Ok(reply)) if reply.has_primary_state || rf == 1 => {
+                Ok(Ok(reply)) => {
                     info!(
-                        "Primary {addr} reports committed extent={} offset={} for stream {} (fast path, has_primary_state={})",
-                        reply.extent_id, reply.end_offset, stream_id, reply.has_primary_state
+                        "Primary {addr} reports committed extent={} offset={} for stream {} (fast path)",
+                        reply.extent_id, reply.end_offset, stream_id
                     );
                     return Ok(build_primary_resolution(reply));
-                }
-                Ok(Ok(reply)) => {
-                    // ISSUE3-001: RF>=2 Primary replied without live Primary state
-                    // (e.g. crashed and restarted in-place on the same pod IP/node_id).
-                    // Reject its empty reply and recover committed history from Secondaries!
-                    warn!(
-                        "Primary {addr} replied to Seal for stream {} epoch {} without primary state \
-                         (extent={}, end={}; likely restarted in-place) — ignoring and falling back to secondary quorum",
-                        stream_id, epoch, reply.extent_id, reply.end_offset
-                    );
-                    PrimaryProbeFailure::RepliedWithoutState
                 }
                 Ok(Err(e)) => {
                     warn!(
@@ -1155,8 +1156,7 @@ impl StreamManagerStore {
             Err(quorum_err) => {
                 // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
                 // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
-                // the Primary once with the full RPC timeout while still requiring
-                // `has_primary_state == true`.
+                // the Primary once with the full RPC timeout.
                 if probe_failure == PrimaryProbeFailure::TimedOut
                     && let Some(ref addr) = primary_addr
                 {
@@ -1175,18 +1175,12 @@ impl StreamManagerStore {
                     )
                     .await
                     {
-                        Ok(reply) if reply.has_primary_state => {
+                        Ok(reply) => {
                             info!(
                                 "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
                                 stream_id, epoch, reply.extent_id, reply.end_offset
                             );
                             return Ok(build_primary_resolution(reply));
-                        }
-                        Ok(reply) => {
-                            warn!(
-                                "Full-timeout Primary retry for stream {} epoch {} returned has_primary_state=false (extent={}); rejecting",
-                                stream_id, epoch, reply.extent_id
-                            );
                         }
                         Err(e) => {
                             warn!(
@@ -1211,14 +1205,10 @@ impl StreamManagerStore {
             .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
             .collect();
 
-        // ISSUE4-003 / ISSUE5-003: Distinguish a slow live Primary (100ms probe
-        // timeout while still Alive *at the same process incarnation*) from a
-        // Primary that replied without state, died, or restarted in-place with a
-        // new incarnation_id so restarted slow Primaries still get immediate DR flush.
+        // Distinguish a slow live Primary (100ms probe timeout while still Alive at
+        // the same process incarnation) from a Primary that died or restarted in-place.
         let primary_lost_state = match probe_failure {
-            PrimaryProbeFailure::RepliedWithoutState
-            | PrimaryProbeFailure::ConnectOrRpcError
-            | PrimaryProbeFailure::Missing => true,
+            PrimaryProbeFailure::ConnectOrRpcError | PrimaryProbeFailure::Missing => true,
             PrimaryProbeFailure::TimedOut => {
                 match self
                     .store
@@ -1685,10 +1675,9 @@ impl StreamManagerStore {
                         }
                         .build()
                     })?;
-                    let secondary_addrs: Vec<&str> = replicas
+                    let replica_pairs: Vec<(String, u8)> = replicas
                         .iter()
-                        .filter(|r| r.role != 0)
-                        .map(|r| r.node_addr.as_str())
+                        .map(|r| (r.node_addr.clone(), r.role))
                         .collect();
                     let config = StreamConfig {
                         stream_id,
@@ -1704,12 +1693,11 @@ impl StreamManagerStore {
                         },
                     };
 
-                    self.register_primary(
+                    self.register_epoch_replicas(
                         config,
                         ext.extent_id,
                         ext.start_offset,
-                        &primary_addr,
-                        &secondary_addrs,
+                        &replica_pairs,
                     )
                     .await?;
                     self.store
@@ -1989,12 +1977,14 @@ impl StreamManagerStore {
                 }
 
                 let new_primary_addr = new_replicas[0].0.clone();
-                let node_addrs: Vec<String> = new_replicas.iter().map(|(a, _)| a.clone()).collect();
-                let secondary_addrs: Vec<&str> =
-                    node_addrs[1..].iter().map(|s| s.as_str()).collect();
+                let replica_pairs: Vec<(String, u8)> = new_replicas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (addr, _))| (addr.clone(), i as u8))
+                    .collect();
                 let config = StreamConfig {
                     stream_id,
-                    replication_factor: node_addrs.len() as u8,
+                    replication_factor: replica_pairs.len() as u8,
                     epoch: new_epoch,
                     storage_class,
                     policy: ExtentPolicy {
@@ -2007,19 +1997,18 @@ impl StreamManagerStore {
                 };
 
                 info!(
-                    "new extent {} allocated for stream {} at epoch {}, primary={new_primary_addr} (pending registration)",
+                    "new extent {} allocated for stream {} at epoch {}, primary={new_primary_addr} (pending eager replica registration)",
                     new_extent_id, stream_id, new_epoch
                 );
 
-                // Wait for Primary RegisterExtent ACK before marking the successor
-                // ready for client discovery (ISSUE-003). On failure, primary_ready
-                // stays 0 and stale retries / leader repair re-drive registration.
-                self.register_primary(
+                // Wait for RegisterExtent ACKs from Primary + all Secondaries before
+                // marking the successor ready for client discovery. On failure,
+                // primary_ready stays 0 and stale retries / leader repair re-drive it.
+                self.register_epoch_replicas(
                     config,
                     new_extent_id,
                     effective_end_offset,
-                    &new_primary_addr,
-                    &secondary_addrs,
+                    &replica_pairs,
                 )
                 .await?;
 
@@ -2065,61 +2054,106 @@ impl StreamManagerStore {
         }
     }
 
-    /// UpdateExtent: fire-and-forget extent updates from EN.
+    /// UpdateExtent: ordered request-response lifecycle RPCs from EN.
     ///
-    /// Dispatches on variant:
-    /// - Sealed: extent was sealed, insert new extent (autonomous extent creation).
+    /// Dispatches on variant and returns `UpdateExtentAck` / `UpdateExtentError`:
+    /// - Sealed: quorum-durable extent was sealed and (optionally) a successor created.
     /// - Progress: periodic offset update for an active extent (observability).
-    /// - Flushed: extent was flushed to S3 (EN confirms upload). SM broadcasts ForwardFlushed to all replicas.
-    async fn handle_extent_update(&self, frame: Frame) {
+    /// - Flushed: extent was flushed to S3; SM transitions `Sealed -> Flushed` and
+    ///   broadcasts ACKed `ForwardFlushed` to alive replicas.
+    async fn handle_extent_update(&self, frame: Frame) -> Frame {
         match &frame.variable_header {
             VariableHeader::UpdateExtentSealed {
+                request_id,
                 stream_id,
                 epoch,
                 sealed_extent_id,
+                start_offset,
                 end_offset,
                 new_extent_id,
                 new_extent_capacity: _,
             } => {
                 info!(
-                    "UpdateExtentSealed: stream={}, epoch={}, sealed_extent={}, end_offset={}, new_extent={}",
-                    stream_id, epoch, sealed_extent_id, end_offset.0, new_extent_id
+                    "UpdateExtentSealed: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
+                    stream_id, epoch, sealed_extent_id, start_offset.0, end_offset.0, new_extent_id
                 );
-                if let Err(e) = self
+                match self
                     .store
                     .record_extent_sealed(
                         *stream_id,
                         *epoch,
                         *sealed_extent_id,
+                        start_offset.0,
                         end_offset.0,
                         *new_extent_id,
                     )
                     .await
                 {
-                    warn!(
-                        "Failed to record extent sealed for stream {:?}: {e}",
-                        stream_id
-                    );
+                    Ok(epoch_active) => Frame::new(
+                        VariableHeader::UpdateExtentAck {
+                            request_id: *request_id,
+                            stream_id: *stream_id,
+                            extent_id: *sealed_extent_id,
+                            epoch_active,
+                        },
+                        None,
+                    ),
+                    Err(e) => {
+                        warn!(
+                            "Failed to record extent sealed for stream {:?}: {e}",
+                            stream_id
+                        );
+                        let code = if matches!(e, StorageError::UnknownStream { .. }) {
+                            ErrorCode::UnknownStream
+                        } else {
+                            ErrorCode::InternalError
+                        };
+                        Frame::update_extent_error(
+                            *request_id,
+                            *stream_id,
+                            code,
+                            &format!("record_extent_sealed: {e}"),
+                        )
+                    }
                 }
             }
             VariableHeader::UpdateExtentProgress {
+                request_id,
                 stream_id,
                 epoch,
                 extent_id,
                 current_offset,
             } => {
-                if let Err(e) = self
+                match self
                     .store
                     .record_extent_progress(*stream_id, *epoch, *extent_id, current_offset.0)
                     .await
                 {
-                    warn!(
-                        "Failed to record extent progress for stream {:?}: {e}",
-                        stream_id
-                    );
+                    Ok(()) => Frame::new(
+                        VariableHeader::UpdateExtentAck {
+                            request_id: *request_id,
+                            stream_id: *stream_id,
+                            extent_id: *extent_id,
+                            epoch_active: true,
+                        },
+                        None,
+                    ),
+                    Err(e) => {
+                        warn!(
+                            "Failed to record extent progress for stream {:?}: {e}",
+                            stream_id
+                        );
+                        Frame::update_extent_error(
+                            *request_id,
+                            *stream_id,
+                            ErrorCode::InternalError,
+                            &format!("record_extent_progress: {e}"),
+                        )
+                    }
                 }
             }
             VariableHeader::UpdateExtentFlushed {
+                request_id,
                 stream_id,
                 epoch,
                 extent_id,
@@ -2144,23 +2178,52 @@ impl StreamManagerStore {
                     .await
                 {
                     Ok(true) => {
-                        // Authoritatively broadcast ForwardFlushed to all alive replicas
-                        // ONLY when MySQL confirmed the extent is Flushed at the
-                        // authoritative end_offset for this epoch (#5).
+                        // Authoritatively broadcast ACKed ForwardFlushed to all alive replicas
+                        // ONLY when MySQL confirmed the extent is Flushed at the exact
+                        // authoritative [start_offset, end_offset) for this epoch.
                         self.broadcast_forward_flushed(*stream_id, *epoch, *extent_id)
                             .await;
+                        Frame::new(
+                            VariableHeader::UpdateExtentAck {
+                                request_id: *request_id,
+                                stream_id: *stream_id,
+                                extent_id: *extent_id,
+                                epoch_active: true,
+                            },
+                            None,
+                        )
                     }
                     Ok(false) => {
                         warn!(
                             "Skipping ForwardFlushed broadcast for rejected/stale flush: stream={}, epoch={}, extent={}",
                             stream_id, epoch, extent_id
                         );
+                        Frame::new(
+                            VariableHeader::UpdateExtentAck {
+                                request_id: *request_id,
+                                stream_id: *stream_id,
+                                extent_id: *extent_id,
+                                epoch_active: false,
+                            },
+                            None,
+                        )
                     }
                     Err(e) => {
                         warn!(
                             "Failed to record extent flushed for stream {:?}: {e}",
                             stream_id
                         );
+                        let code = if matches!(e, StorageError::UnknownStream { .. }) {
+                            ErrorCode::UnknownStream
+                        } else {
+                            ErrorCode::InternalError
+                        };
+                        Frame::update_extent_error(
+                            *request_id,
+                            *stream_id,
+                            code,
+                            &format!("record_extent_flushed: {e}"),
+                        )
                     }
                 }
             }
@@ -2169,11 +2232,18 @@ impl StreamManagerStore {
                     "handle_extent_update called with unexpected header: {:?}",
                     frame.opcode()
                 );
+                Frame::update_extent_error(
+                    frame.request_id(),
+                    frame.stream_id(),
+                    ErrorCode::InternalError,
+                    "unexpected UpdateExtent variant",
+                )
             }
         }
     }
 
-    /// Send ForwardFlushed to all alive replicas for an extent (best-effort, fire-and-forget).
+    /// Deliver ACKed `ForwardFlushed` RPCs to all alive replicas for an extent
+    /// with bounded retries (3 attempts, 100ms/200ms backoff).
     async fn broadcast_forward_flushed(
         &self,
         stream_id: StreamId,
@@ -2201,17 +2271,36 @@ impl StreamManagerStore {
             let eid = extent_id;
             let ep = epoch;
             tokio::spawn(async move {
-                let frame = Frame::new(
-                    VariableHeader::ForwardFlushed {
-                        stream_id: sid,
-                        extent_id: eid,
-                        epoch: ep,
-                    },
-                    None,
-                );
-                // Sent over the persistent pooled EN client — no 10ms sleep/abort race (#12).
-                if let Err(e) = pool.send_no_response(&addr, frame).await {
-                    log::warn!("broadcast_forward_flushed: failed to send to {addr}: {e}");
+                let backoffs = [Duration::from_millis(100), Duration::from_millis(200)];
+                for attempt in 0..3 {
+                    let frame = Frame::new(
+                        VariableHeader::ForwardFlushed {
+                            request_id: pool.alloc_request_id(),
+                            stream_id: sid,
+                            extent_id: eid,
+                            epoch: ep,
+                        },
+                        None,
+                    );
+                    match pool.send_request(&addr, frame).await {
+                        Ok(resp) if !resp.is_error_response() => return,
+                        Ok(resp) => {
+                            log::warn!(
+                                "broadcast_forward_flushed: {addr} error (attempt {}/3): {}",
+                                attempt + 1,
+                                resp.error_message(),
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "broadcast_forward_flushed: failed to deliver to {addr} (attempt {}/3): {e}",
+                                attempt + 1,
+                            );
+                        }
+                    }
+                    if let Some(delay) = backoffs.get(attempt) {
+                        tokio::time::sleep(*delay).await;
+                    }
                 }
             });
         }

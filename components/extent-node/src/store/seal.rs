@@ -100,27 +100,20 @@ impl ExtentNodeStore {
             self.streams.pin().get(&stream_id).is_some()
         };
         if !stream_present {
-            // Stream not found. The SM is sealing a secondary that never received
-            // any Forward frames — respond with start_offset to indicate zero
-            // committed records for quorum. The store-level `sealed_epochs`
-            // tombstone recorded above permanently fences any delayed init/forward
-            // for `epoch` (and lower epochs).
-            info!(
-                "seal for absent stream {} epoch {}: fenced epoch and responding with start_offset={req_start_offset}",
+            // Because SM eagerly registers Primary + all Secondaries via
+            // `RegisterExtent` before making an epoch active, an absent stream
+            // unambiguously indicates volatile restart/state loss (or a never-
+            // initialized replica). Fence the epoch and fail closed so SM falls
+            // back to surviving replicas rather than fabricating `Ok(start_offset)`.
+            warn!(
+                "seal for absent stream {} epoch {}: fenced epoch and returning UnknownStream",
                 stream_id, epoch
             );
-            return Frame::new(
-                VariableHeader::SealExtentNodeResp {
-                    request_id,
-                    stream_id,
-                    epoch,
-                    extent_id: extent_id_from,
-                    start_offset: req_start_offset,
-                    end_offset: req_start_offset,
-                    predecessors: Vec::new(),
-                    has_primary_state: false,
-                },
-                None,
+            return Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::UnknownStream,
+                "replica state missing for epoch (node restarted or uninitialized)",
             );
         }
 
@@ -141,23 +134,16 @@ impl ExtentNodeStore {
         }
 
         let _transition = self.role_transition.write().unwrap();
-        let has_primary_state = self.primary_replica_at(stream_id, epoch).is_some();
+        let is_primary_for_epoch = self.primary_replica_at(stream_id, epoch).is_some();
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
             None => {
-                return Frame::new(
-                    VariableHeader::SealExtentNodeResp {
-                        request_id,
-                        stream_id,
-                        epoch,
-                        extent_id: extent_id_from,
-                        start_offset: req_start_offset,
-                        end_offset: req_start_offset,
-                        predecessors: Vec::new(),
-                        has_primary_state: false,
-                    },
-                    None,
+                return Frame::seal_extent_node_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::UnknownStream,
+                    "replica state missing for epoch (stream removed)",
                 );
             }
         };
@@ -167,11 +153,26 @@ impl ExtentNodeStore {
         let active_id = match stream.active_extent_at_epoch(epoch) {
             Some(id) => id,
             None => {
-                // No active extent — all extents already sealed.
-                // Return idempotent response with the actual sealed extent's offsets.
-                let (extent_id, start_offset, end_offset) = stream
-                    .last_sealed_extent_at_epoch(epoch)
-                    .unwrap_or((extent_id_from, req_start_offset, req_start_offset));
+                // No active extent — check whether this node holds sealed (or
+                // flushed+evicted) state for `epoch`. If it holds neither, fail
+                // closed with UnknownStream rather than fabricating `start_offset`.
+                let (extent_id, start_offset, end_offset) =
+                    if let Some(sealed) = stream.last_sealed_extent_at_epoch(epoch) {
+                        sealed
+                    } else if let Some(evicted) = stream.evicted_extent_meta(extent_id_from) {
+                        (evicted.extent_id, evicted.start_offset, evicted.end_offset)
+                    } else {
+                        warn!(
+                            "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
+                            stream_id, epoch
+                        );
+                        return Frame::seal_extent_node_resp_error(
+                            request_id,
+                            stream_id,
+                            ErrorCode::UnknownStream,
+                            "replica state missing for epoch",
+                        );
+                    };
                 let _ = stream;
                 let predecessors =
                     self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
@@ -184,7 +185,6 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        has_primary_state,
                     },
                     None,
                 );
@@ -197,7 +197,7 @@ impl ExtentNodeStore {
                 // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
                 // authoritative committed `end_offset` so local uncommitted records
                 // beyond quorum are never flushed to S3 under a mismatched key.
-                if stream.storage_class() == StorageClass::S3 && has_primary_state {
+                if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
                     stream.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
                 }
                 drop(guard);
@@ -225,7 +225,6 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        has_primary_state,
                     },
                     None,
                 )
@@ -254,7 +253,6 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        has_primary_state,
                     },
                     None,
                 )
@@ -447,7 +445,6 @@ impl ExtentNodeStore {
                 start_offset,
                 end_offset,
                 epoch,
-                sm_directed: true,
             })
             .is_err()
         {
@@ -562,13 +559,14 @@ impl ExtentNodeStore {
                 ext.correct_seal_offset(end_offset);
             }
             flush_start_offset = ext.start_offset.0;
+            ext.mark_quorum_sealed();
+            ext.mark_sm_seal_acked();
             let was_pending = ext.take_seal_flush_pending();
             if was_pending {
                 was_primary_for_epoch = true;
             }
-            // Trigger SM-directed flush on Primary both for Prepare-deferred extents
-            // AND for any previously autonomously-sealed extent whose earlier flush
-            // was suppressed/rejected after fallback lowered `end_offset` (ISSUE5-001).
+            // Trigger flush on Primary both for Prepare-deferred extents and any
+            // confirmed sealed extent whose earlier autonomous flush hadn't run.
             if is_s3
                 && !ext.is_flushed()
                 && (was_pending || (was_primary_for_epoch && end_offset > flush_start_offset))
@@ -577,29 +575,32 @@ impl ExtentNodeStore {
             }
         });
 
-        // Enqueue SM-directed Primary S3 flush for the committed extent AND any
-        // confirmed unflushed predecessor extents (`eid < extent_id`) of the same
-        // epoch whose autonomous flushes were paused when `epoch` was sealed.
-        // Extents strictly *after* `extent_id` (`eid > extent_id`, e.g. discarded
-        // unreplicated rollovers) are intentionally NOT flushed (ISSUE5-001).
+        // Enqueue Primary S3 flush for the committed extent AND any confirmed
+        // unflushed predecessor extents (`eid < extent_id`) of the same epoch
+        // that SM durably reconciled.
         if let Some(ref tx) = self.flush_tx {
             if is_s3 && was_primary_for_epoch {
-                for (pred_eid, pred_start, pred_end) in stream.unflushed_sealed_extents(epoch) {
+                for (pred_eid, pred_start, pred_end) in
+                    stream.sm_reconciled_unflushed_extents(epoch)
+                {
                     if pred_eid.0 < extent_id.0
                         && pred_end > pred_start
                         && stream.start_flush(pred_eid)
-                        && tx
+                    {
+                        stream.mark_extent_quorum_sealed(pred_eid);
+                        stream.mark_extent_sm_seal_acked(pred_eid);
+                        if tx
                             .try_send(FlushRequest {
                                 stream_id,
                                 extent_id: pred_eid,
                                 start_offset: pred_start,
                                 end_offset: pred_end,
                                 epoch,
-                                sm_directed: true,
                             })
                             .is_err()
-                    {
-                        stream.finish_flush(pred_eid);
+                        {
+                            stream.finish_flush(pred_eid);
+                        }
                     }
                 }
             }
@@ -612,7 +613,6 @@ impl ExtentNodeStore {
                         start_offset: flush_start_offset,
                         end_offset,
                         epoch,
-                        sm_directed: true,
                     })
                     .is_err()
             {

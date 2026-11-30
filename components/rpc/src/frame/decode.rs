@@ -389,7 +389,6 @@ impl Frame {
                     start_offset: m.start_offset(),
                     end_offset: m.end_offset(),
                     predecessors: from_fb_extent_summaries(m.predecessors()),
-                    has_primary_state: m.has_primary_state(),
                 }
             }
             fb::Message::SealExtentNodeRespError => {
@@ -601,9 +600,11 @@ impl Frame {
             fb::Message::UpdateExtentSealed => {
                 let m = meta.message_as_update_extent_sealed().ok_or_else(missing)?;
                 VariableHeader::UpdateExtentSealed {
+                    request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
                     sealed_extent_id: ExtentId(m.sealed_extent_id()),
+                    start_offset: Offset(m.start_offset()),
                     end_offset: Offset(m.end_offset()),
                     new_extent_id: ExtentId(m.new_extent_id()),
                     new_extent_capacity: m.new_extent_capacity(),
@@ -614,6 +615,7 @@ impl Frame {
                     .message_as_update_extent_progress()
                     .ok_or_else(missing)?;
                 VariableHeader::UpdateExtentProgress {
+                    request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
@@ -625,12 +627,30 @@ impl Frame {
                     .message_as_update_extent_flushed()
                     .ok_or_else(missing)?;
                 VariableHeader::UpdateExtentFlushed {
+                    request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     start_offset: Offset(m.start_offset()),
                     end_offset: Offset(m.end_offset()),
                     s3_key: m.s3_key().filter(|s| !s.is_empty()).map(str::to_string),
+                }
+            }
+            fb::Message::UpdateExtentAck => {
+                let m = meta.message_as_update_extent_ack().ok_or_else(missing)?;
+                VariableHeader::UpdateExtentAck {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    extent_id: ExtentId(m.extent_id()),
+                    epoch_active: m.epoch_active(),
+                }
+            }
+            fb::Message::UpdateExtentError => {
+                let m = meta.message_as_update_extent_error().ok_or_else(missing)?;
+                VariableHeader::UpdateExtentError {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    error_code: from_fb_error_code(m.error_code())?,
                 }
             }
             fb::Message::ReportExtents => {
@@ -711,9 +731,18 @@ impl Frame {
             fb::Message::ForwardFlushed => {
                 let m = meta.message_as_forward_flushed().ok_or_else(missing)?;
                 VariableHeader::ForwardFlushed {
+                    request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     extent_id: ExtentId(m.extent_id()),
                     epoch: Epoch(m.epoch()),
+                }
+            }
+            fb::Message::ForwardFlushedAck => {
+                let m = meta.message_as_forward_flushed_ack().ok_or_else(missing)?;
+                VariableHeader::ForwardFlushedAck {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    extent_id: ExtentId(m.extent_id()),
                 }
             }
             fb::Message::FlushExtent => {

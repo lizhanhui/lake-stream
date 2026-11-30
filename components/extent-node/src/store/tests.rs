@@ -34,6 +34,32 @@ fn test_config(stream_id: u32, replication_factor: u8) -> StreamConfig {
     }
 }
 
+/// Register a Secondary replica via `RegisterExtent(role=1)` (Pillar 2 eager registration).
+fn register_secondary_extent_sync(
+    store: &ExtentNodeStore,
+    stream_id: StreamId,
+    extent_id: ExtentId,
+    epoch: Epoch,
+    start_offset: Offset,
+    min_capacity: u32,
+) -> Frame {
+    let mut config = test_config(stream_id.0, 2);
+    config.epoch = epoch;
+    config.policy.min_capacity = min_capacity;
+    config.policy.max_capacity = min_capacity.max(DEFAULT_MAX_EXTENT_CAPACITY);
+    store.handle_register_extent(Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id,
+            role: 1,
+            start_offset,
+            config,
+            replica_addrs: Vec::new(),
+        },
+        None,
+    ))
+}
+
 /// Register a stream on the ExtentNode via RegisterExtent (RF=1, Primary, no secondaries).
 /// This is the production path: StreamManager assigns a stream_id and sends RegisterExtent.
 async fn register_stream(store: &ExtentNodeStore, stream_id: u32, req_id: u32) -> StreamId {
@@ -321,11 +347,22 @@ async fn register_extent_creates_stream() {
 async fn forward_init_extent_creates_secondary_extent() {
     let store = ExtentNodeStore::new();
 
-    // Primary sends ForwardInitExtent to the secondary (role=1, RF=2).
+    // Eagerly register initial Secondary extent 100 via RegisterExtent(role=1).
+    let reg = register_secondary_extent_sync(
+        &store,
+        StreamId(42),
+        ExtentId(100),
+        Epoch(1),
+        Offset(1_000),
+        8 * 1024 * 1024,
+    );
+    assert!(!reg.is_error_response());
+
+    // Within-epoch autonomous rollover via ForwardInitExtent creates successor extent 101.
     store.handle_forward_init_extent(Frame::new(
         VariableHeader::ForwardInitExtent {
             stream_id: StreamId(42),
-            extent_id: ExtentId(100),
+            extent_id: ExtentId(101),
             epoch: Epoch(1),
             start_offset: Offset(1_000),
             extent_capacity: 8 * 1024 * 1024,
@@ -339,15 +376,33 @@ async fn forward_init_extent_creates_secondary_extent() {
         None,
     ));
 
-    // The extent exists at the wire start_offset.
+    // The rolled-over extent exists at the wire start_offset with no AckQueue.
     {
         let streams = store.streams.pin();
         let stream = streams.get(&StreamId(42)).unwrap();
-        let start = stream.with_extent(ExtentId(100), |ext| ext.start_offset);
+        let start = stream.with_extent(ExtentId(101), |ext| ext.start_offset);
         assert_eq!(start, Some(Offset(1_000)));
-        // Secondaries have no AckQueue (no group-commit ownership).
         assert!(stream.ack_queue().is_none());
     }
+
+    // ForwardInitExtent for an unknown/unregistered stream must NOT create a stream.
+    store.handle_forward_init_extent(Frame::new(
+        VariableHeader::ForwardInitExtent {
+            stream_id: StreamId(999),
+            extent_id: ExtentId(1),
+            epoch: Epoch(0),
+            start_offset: Offset(0),
+            extent_capacity: 4096,
+            cache_extents: 4,
+            min_extent_capacity: 4096,
+            max_extent_capacity: 8192,
+            extent_growth_factor: 2,
+            storage_class: StorageClass::S3,
+            enable_extent_pool: false,
+        },
+        None,
+    ));
+    assert!(store.streams.pin().get(&StreamId(999)).is_none());
 }
 
 /// Regression test (finding 3): a node with no prior state for the stream must
@@ -536,7 +591,7 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
 }
 
 #[tokio::test]
-async fn register_extent_rejects_secondary_role() {
+async fn register_extent_accepts_secondary_role() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(42);
     let response = store
@@ -557,44 +612,31 @@ async fn register_extent_rejects_secondary_role() {
         .await
         .unwrap();
 
-    assert!(response.is_error_response());
-    assert_eq!(response.error_code(), ErrorCode::NotPrimary as u16);
-    assert!(store.streams.pin().get(&stream_id).is_none());
-    assert!(store.get_replica_info(stream_id).is_none());
+    assert!(!response.is_error_response());
+    assert!(store.streams.pin().get(&stream_id).is_some());
+    let ri = store.get_replica_info(stream_id).unwrap();
+    assert!(!ri.is_primary());
+    assert_eq!(ri.role, 1);
+    assert_eq!(ri.extent_id, ExtentId(100));
 }
 
 #[tokio::test]
-async fn lazy_secondary_rejects_client_append_without_mutation() {
+async fn secondary_rejects_client_append_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(43);
 
-    assert!(
-        store
-            .handle_frame(
-                Frame::new(
-                    VariableHeader::ForwardInitExtent {
-                        stream_id,
-                        extent_id: ExtentId(101),
-                        epoch: Epoch(7),
-                        start_offset: Offset(12),
-                        extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-                        cache_extents: DEFAULT_CACHE_EXTENTS,
-                        min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-                        max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-                        extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-                        storage_class: StorageClass::S3,
-                        enable_extent_pool: false,
-                    },
-                    None,
-                ),
-                None,
-            )
-            .await
-            .is_none()
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(101),
+        Epoch(7),
+        Offset(12),
+        DEFAULT_MIN_EXTENT_CAPACITY,
     );
+    assert!(!reg.is_error_response());
     let replica = store
         .get_replica_info(stream_id)
-        .expect("ForwardInitExtent must install explicit Secondary authority");
+        .expect("RegisterExtent(role=1) must install explicit Secondary authority");
     assert!(!replica.is_primary());
     assert_eq!(replica.epoch, Epoch(7));
     assert_eq!(replica.extent_id, ExtentId(101));
@@ -621,7 +663,7 @@ async fn lazy_secondary_rejects_client_append_without_mutation() {
 }
 
 #[tokio::test]
-async fn forward_init_newer_epoch_demotes_former_primary() {
+async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(44);
     let mut primary_config = test_config(stream_id.0, 2);
@@ -645,22 +687,17 @@ async fn forward_init_newer_epoch_demotes_former_primary() {
         .unwrap();
     assert!(store.get_replica_info(stream_id).unwrap().is_primary());
 
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(11),
-            epoch: Epoch(4),
-            start_offset: Offset(20),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    // Under Pillar 2, ForwardInitExtent cannot demote or initialize a new epoch;
+    // SM eagerly sends RegisterExtent(role=1, epoch=4).
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(11),
+        Epoch(4),
+        Offset(20),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
 
     let replica = store.get_replica_info(stream_id).unwrap();
     assert!(!replica.is_primary());
@@ -823,22 +860,15 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
 async fn batch_append_secondary_returns_not_primary_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(47);
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(30),
-            epoch: Epoch(7),
-            start_offset: Offset(12),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(30),
+        Epoch(7),
+        Offset(12),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
     let frames = vec![
         Frame::new(
             VariableHeader::Append {
@@ -906,22 +936,15 @@ async fn mixed_epoch_batch_validates_each_frame() {
 fn replication_gap_quarantines_secondary_until_new_epoch() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(49);
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(40),
-            epoch: Epoch(7),
-            start_offset: Offset(0),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(40),
+        Epoch(7),
+        Offset(0),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
     assert!(
         store
             .handle_forward(Frame::new(
@@ -965,23 +988,16 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
         );
     }
 
-    // Only a newer epoch clears the quarantine.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(42),
-            epoch: Epoch(8),
-            start_offset: Offset(3),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    // Only a newer epoch registered via SM clears the quarantine.
+    let reg_new = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(42),
+        Epoch(8),
+        Offset(3),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg_new.is_error_response());
     let streams = store.streams.pin();
     assert!(
         streams
@@ -996,22 +1012,15 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
 fn same_epoch_successor_rejects_missing_predecessor_tail() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(51);
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(50),
-            epoch: Epoch(7),
-            start_offset: Offset(0),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(50),
+        Epoch(7),
+        Offset(0),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
     assert!(
         store
             .handle_forward(Frame::new(
@@ -1173,18 +1182,11 @@ async fn primary_append_defers_and_broadcasts() {
         "Primary with secondaries should defer ACK"
     );
 
-    // Each Secondary observes the one-shot init before the first data Forward.
+    // Under Pillar 2 (eager replica registration), the initial epoch extent's
+    // FLAG_INIT_FORWARD is cleared at RegisterExtent time, so the first write
+    // broadcasts the data Forward directly without a redundant ForwardInitExtent.
     let (conn1, _) = listener1.accept().await.unwrap();
     let mut reader1 = FramedRead::new(conn1, FrameCodec);
-    let init1 = reader1.next().await.unwrap().unwrap();
-    assert!(matches!(
-        init1.variable_header,
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(10),
-            extent_id: ExtentId(50),
-            ..
-        }
-    ));
     let fwd1 = reader1.next().await.unwrap().unwrap();
     assert!(matches!(
         fwd1.variable_header,
@@ -1198,15 +1200,6 @@ async fn primary_append_defers_and_broadcasts() {
 
     let (conn2, _) = listener2.accept().await.unwrap();
     let mut reader2 = FramedRead::new(conn2, FrameCodec);
-    let init2 = reader2.next().await.unwrap().unwrap();
-    assert!(matches!(
-        init2.variable_header,
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(10),
-            extent_id: ExtentId(50),
-            ..
-        }
-    ));
     let fwd2 = reader2.next().await.unwrap().unwrap();
     assert!(matches!(
         fwd2.variable_header,
@@ -1250,22 +1243,15 @@ async fn primary_append_defers_and_broadcasts() {
 async fn secondary_returns_watermark() {
     let store = ExtentNodeStore::new();
 
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(10),
-            extent_id: ExtentId(50),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        StreamId(10),
+        ExtentId(50),
+        Epoch(0),
+        Offset(0),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
 
     // Forward frame (dedicated opcode for replication).
     let resp = store
@@ -1296,22 +1282,15 @@ async fn secondary_withholds_watermark_after_forward_gap() {
     let stream_id = StreamId(10);
     let extent_id = ExtentId(50);
 
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id,
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        extent_id,
+        Epoch(0),
+        Offset(0),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
 
     let first = store
         .handle_frame(
@@ -1854,22 +1833,15 @@ async fn concurrent_appends_same_stream() {
 async fn secondary_accepts_forwarded_append_after_seal() {
     let store = ExtentNodeStore::new();
 
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(10),
-            extent_id: ExtentId(50),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg = register_secondary_extent_sync(
+        &store,
+        StreamId(10),
+        ExtentId(50),
+        Epoch(0),
+        Offset(0),
+        DEFAULT_MIN_EXTENT_CAPACITY,
+    );
+    assert!(!reg.is_error_response());
 
     for i in 0u32..2 {
         let byte_pos = i as u64 * 8;
@@ -2640,7 +2612,19 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
 
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(10);
-    let extent_id = ExtentId(50);
+    let extent_id = ExtentId(51);
+
+    // Eagerly register initial Secondary extent 50 at start_offset 1_000,
+    // then race within-epoch rollover ForwardInitExtent(51) with Forward(51).
+    let reg = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(50),
+        Epoch(1),
+        Offset(1_000),
+        8 * 1024 * 1024,
+    );
+    assert!(!reg.is_error_response());
 
     let init = Frame::new(
         VariableHeader::ForwardInitExtent {
@@ -2680,14 +2664,14 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
 
     let streams = store.streams.pin();
     let stream = streams.get(&stream_id).unwrap();
-    // Exactly one extent with this id exists (no duplicate from the race).
+    // Exactly two extents (initial 50 + rolled-over 51, no duplicate from the race).
     let reported = stream.report_extents(Epoch(1));
     assert_eq!(
         reported.len(),
-        1,
-        "expected exactly one extent after concurrent init+forward"
+        2,
+        "expected exactly initial + rolled-over extent after concurrent init+forward"
     );
-    assert_eq!(reported[0].0, extent_id);
+    assert_eq!(reported[1].0, extent_id);
     assert_eq!(
         stream.with_extent(extent_id, |ext| ext.start_offset),
         Some(Offset(1_000))
@@ -2884,7 +2868,6 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
             start_offset: 0,
             end_offset: 0,
             epoch: Epoch(0),
-            sm_directed: false,
         })
         .unwrap();
 
@@ -2931,23 +2914,8 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(110);
 
-    let init1 = Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    );
-    store.handle_forward_init_extent(init1);
+    let reg = register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
+    assert!(!reg.is_error_response());
 
     let fwd = Frame::new(
         VariableHeader::Forward {
@@ -3568,23 +3536,8 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
 
     let sid = StreamId(45);
     // Secondary receives ForwardInitExtent + 1 Forward record.
-    let init = Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: sid,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 4096,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    );
-    store.handle_frame(init, None).await;
+    let reg = register_secondary_extent_sync(&store, sid, ExtentId(1), Epoch(0), Offset(0), 4096);
+    assert!(!reg.is_error_response());
 
     let fwd = Frame::new(
         VariableHeader::Forward {
@@ -3739,22 +3692,15 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
     let stream_id = StreamId(88);
 
     // 1. Node acts as Secondary in epoch 0 and receives 2 records on extent 1.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg0 = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(1),
+        Epoch(0),
+        Offset(0),
+        4096,
+    );
+    assert!(!reg0.is_error_response());
     for i in 0..2u64 {
         let _ = store.handle_forward(Frame::new(
             VariableHeader::Forward {
@@ -3811,6 +3757,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
     let stream_id = StreamId(401);
 
     // 1. Fallback seal Prepare + Commit on absent Secondary for epoch 0.
+    // Under Pillar 2, absent stream returns UnknownStream error AND still fences epoch 0.
     let prep = store
         .handle_frame(
             Frame::new(
@@ -3827,7 +3774,8 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
         )
         .await
         .unwrap();
-    assert!(!prep.is_error_response());
+    assert!(prep.is_error_response());
+    assert_eq!(prep.error_code(), ErrorCode::UnknownStream as u16);
     let commit = store
         .handle_frame(
             Frame::new(
@@ -3847,7 +3795,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
         .unwrap();
     assert!(!commit.is_error_response());
 
-    // Repeated Prepare on absent stream must stay idempotent.
+    // Repeated Prepare on absent stream must keep failing closed with UnknownStream.
     let prep2 = store
         .handle_frame(
             Frame::new(
@@ -3864,7 +3812,8 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
         )
         .await
         .unwrap();
-    assert!(!prep2.is_error_response());
+    assert!(prep2.is_error_response());
+    assert_eq!(prep2.error_code(), ErrorCode::UnknownStream as u16);
 
     // 2. Delayed ForwardInitExtent + Forward for sealed epoch 0 MUST be rejected.
     store.handle_forward_init_extent(Frame::new(
@@ -3902,23 +3851,9 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
         "delayed Forward for sealed epoch 0 must never produce a Watermark ACK"
     );
 
-    // 3. New epoch 1 ForwardInitExtent + Forward succeeds normally.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(2),
-            epoch: Epoch(1),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    // 3. New epoch 1 RegisterExtent(role=1) + Forward succeeds normally.
+    let reg1 = register_secondary_extent_sync(&store, stream_id, ExtentId(2), Epoch(1), Offset(0), 4096);
+    assert!(!reg1.is_error_response());
     let wm1 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
             stream_id,
@@ -3943,22 +3878,15 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(402);
 
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(10),
-            epoch: Epoch(3),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let reg3 = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(10),
+        Epoch(3),
+        Offset(0),
+        4096,
+    );
+    assert!(!reg3.is_error_response());
     let wm0 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
             stream_id,
@@ -4030,23 +3958,16 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     ));
     assert!(wm_stale.is_none());
 
-    // Epoch 4 succeeds.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(12),
-            epoch: Epoch(4),
-            start_offset: Offset(1),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    // Epoch 4 registered eagerly via SM succeeds.
+    let reg4 = register_secondary_extent_sync(
+        &store,
+        stream_id,
+        ExtentId(12),
+        Epoch(4),
+        Offset(1),
+        4096,
+    );
+    assert!(!reg4.is_error_response());
     let wm4 = store.handle_forward(Frame::new(
         VariableHeader::Forward {
             stream_id,
@@ -4283,15 +4204,16 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
 }
 
 #[tokio::test]
-async fn seal_resp_reports_has_primary_state_accurately() {
-    // Regression test for ISSUE3-001:
-    // - Absent (restarted) EN replies has_primary_state == false
-    // - Registered Primary replies has_primary_state == true (and on idempotent retry)
-    // - Secondary replies has_primary_state == false
+async fn seal_prepare_rejects_absent_stream_and_succeeds_for_registered_replicas() {
+    // Pillar 2 invariant:
+    // - Absent (restarted/uninitialized) EN fails closed with UnknownStream error
+    //   and still fences `epoch` in `sealed_epochs`.
+    // - Eagerly registered Primary (role=0) and Secondary (role=1) both succeed
+    //   on SealExtentNodePrepare (and on idempotent retry).
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(701);
 
-    // 1. Absent stream (restarted EN) -> has_primary_state = false.
+    // 1. Absent stream (restarted EN) -> SealExtentNodeRespError(UnknownStream).
     let absent_resp = store
         .handle_frame(
             Frame::new(
@@ -4308,17 +4230,17 @@ async fn seal_resp_reports_has_primary_state_accurately() {
         )
         .await
         .unwrap();
-    match absent_resp.variable_header {
-        VariableHeader::SealExtentNodeResp {
-            has_primary_state, ..
-        } => assert!(
-            !has_primary_state,
-            "absent/restarted EN must set has_primary_state=false"
-        ),
-        other => panic!("unexpected resp: {other:?}"),
-    }
+    assert!(
+        absent_resp.is_error_response(),
+        "absent/restarted EN must return error instead of fabricating Ok(start_offset)"
+    );
+    assert_eq!(absent_resp.error_code(), ErrorCode::UnknownStream as u16);
+    assert!(
+        store.is_epoch_sealed(stream_id, Epoch(0)),
+        "absent/restarted EN must still fence epoch 0"
+    );
 
-    // 2. Registered Primary -> has_primary_state = true (initial & retry).
+    // 2. Registered Primary -> Ok(SealExtentNodeResp) (initial & retry).
     let primary_sid = StreamId(702);
     let reg = store
         .handle_frame(
@@ -4356,40 +4278,40 @@ async fn seal_resp_reports_has_primary_state_accurately() {
             )
             .await
             .unwrap();
-        match resp.variable_header {
-            VariableHeader::SealExtentNodeResp {
-                has_primary_state, ..
-            } => assert!(
-                has_primary_state,
-                "live Primary must set has_primary_state=true (req_id={req_id})"
+        assert!(
+            matches!(
+                resp.variable_header,
+                VariableHeader::SealExtentNodeResp { .. }
             ),
-            other => panic!("unexpected resp: {other:?}"),
-        }
+            "live Primary must return SealExtentNodeResp (req_id={req_id}), got {resp:?}"
+        );
     }
 
-    // 3. Secondary -> has_primary_state = false.
+    // 3. Eagerly registered Secondary (role=1) -> Ok(SealExtentNodeResp).
     let sec_sid = StreamId(703);
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: sec_sid,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 4096,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    let sec_reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 5,
+                    extent_id: ExtentId(1),
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: test_config(sec_sid.0, 2),
+                    replica_addrs: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!sec_reg.is_error_response());
     let sec_resp = store
         .handle_frame(
             Frame::new(
                 VariableHeader::SealExtentNodePrepare {
-                    request_id: 5,
+                    request_id: 6,
                     stream_id: sec_sid,
                     epoch: Epoch(0),
                     extent_id_from: ExtentId(1),
@@ -4401,15 +4323,13 @@ async fn seal_resp_reports_has_primary_state_accurately() {
         )
         .await
         .unwrap();
-    match sec_resp.variable_header {
-        VariableHeader::SealExtentNodeResp {
-            has_primary_state, ..
-        } => assert!(
-            !has_primary_state,
-            "Secondary must set has_primary_state=false"
+    assert!(
+        matches!(
+            sec_resp.variable_header,
+            VariableHeader::SealExtentNodeResp { .. }
         ),
-        other => panic!("unexpected resp: {other:?}"),
-    }
+        "eagerly registered Secondary must return SealExtentNodeResp, got {sec_resp:?}"
+    );
 }
 
 #[tokio::test]
@@ -4605,8 +4525,173 @@ async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flus
 
     let req = flush_rx
         .try_recv()
-        .expect("SealExtentNodeCommit must enqueue SM-directed flush");
+        .expect("SealExtentNodeCommit must enqueue flush");
     assert_eq!(req.extent_id, ExtentId(1));
     assert_eq!(req.end_offset, 2);
-    assert!(req.sm_directed);
+}
+
+#[tokio::test]
+async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() {
+    // Pillar 1 + Pillar 3 invariant:
+    // 1. On RF=2 ExtentFull rollover, successor E2 opens immediately so writes never stall.
+    // 2. E1's UpdateExtentSealed and FlushRequest stay gated until Secondary watermark
+    //    reaches E1.end_offset - 1.
+    // 3. After quorum watermark arrives, UpdateExtentSealed is emitted with explicit
+    //    start_offset, while FlushRequest STILL waits for SM UpdateExtentAck!
+    let mut store = ExtentNodeStore::new();
+    let (update_tx, mut update_rx) = mpsc::channel(16);
+    let (flush_tx, mut flush_rx) = mpsc::channel(16);
+    store.set_update_tx(update_tx);
+    store.set_flush_tx(flush_tx);
+
+    let stream_id = StreamId(730);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.policy.min_capacity = 4096;
+    cfg.policy.max_capacity = 8192;
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: vec!["127.0.0.1:19991".to_string()],
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reg.is_error_response());
+
+    // Write 3 x 2048B records: records 0 & 1 fill E1 (4096B), record 2 triggers
+    // autonomous rollover to E2 immediately without waiting for Secondary watermark.
+    let (resp_tx, _resp_rx) = mpsc::channel(16);
+    let payload = Bytes::from(vec![b'x'; 2044]); // 4B len + 2044B = 2048B
+    for i in 0..3u32 {
+        let _ = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 10 + i,
+                        stream_id,
+                        epoch: Epoch(0),
+                    },
+                    Some(payload.clone()),
+                ),
+                Some(&resp_tx),
+            )
+            .await;
+    }
+
+    // Successor E2 is already active and accepted record 2!
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        assert_eq!(stream.active_extent_id(), Some(ExtentId(2)));
+        assert_eq!(stream.max_offset(), Offset(3));
+    }
+
+    // Before Secondary watermark covers offset 1 (end_offset - 1 = 1), NEITHER
+    // UpdateExtentSealed NOR FlushRequest may be emitted (even after reconcile!).
+    assert!(update_rx.try_recv().is_err());
+    assert!(flush_rx.try_recv().is_err());
+    store.reconcile_unflushed_extents();
+    assert!(update_rx.try_recv().is_err());
+    assert!(flush_rx.try_recv().is_err());
+
+    // Simulate Secondary watermark reaching offset 0 (still below E1 end_offset - 1 = 1).
+    let ready0 = {
+        let guard = store.streams.pin();
+        let aq = guard.get(&stream_id).unwrap().ack_queue().unwrap();
+        aq.update_watermark(Epoch(0), ExtentId(1), 0, 0).1
+    };
+    assert!(ready0.is_empty());
+    assert!(update_rx.try_recv().is_err());
+
+    // Simulate Secondary watermark reaching offset 1 -> satisfies E1 barrier!
+    let ready1 = {
+        let guard = store.streams.pin();
+        let aq = guard.get(&stream_id).unwrap().ack_queue().unwrap();
+        aq.update_watermark(Epoch(0), ExtentId(1), 0, 1).1
+    };
+    assert_eq!(ready1.len(), 1);
+    for b in ready1 {
+        store.complete_quorum_seal(b);
+    }
+
+    // UpdateExtentSealed is now emitted with explicit start_offset=0, end_offset=2!
+    let upd = update_rx
+        .try_recv()
+        .expect("quorum watermark must emit UpdateExtentSealed");
+    match upd {
+        ExtentUpdate::Sealed {
+            stream_id: sid,
+            sealed_extent_id,
+            start_offset,
+            end_offset,
+            new_extent_id,
+            epoch,
+            ..
+        } => {
+            assert_eq!(sid, stream_id);
+            assert_eq!(sealed_extent_id, ExtentId(1));
+            assert_eq!(start_offset, 0);
+            assert_eq!(end_offset, 2);
+            assert_eq!(new_extent_id, ExtentId(2));
+            assert_eq!(epoch, Epoch(0));
+        }
+        other => panic!("expected ExtentUpdate::Sealed, got {other:?}"),
+    }
+
+    // FlushRequest MUST still be gated until SM ACKs UpdateExtentSealed!
+    assert!(flush_rx.try_recv().is_err());
+
+    // Simulate SM returning UpdateExtentAck { epoch_active: true }.
+    store.mark_extent_sm_seal_acked(stream_id, ExtentId(1));
+    store.enqueue_acked_flush(stream_id, ExtentId(1), 0, 2, Epoch(0));
+
+    let flush_req = flush_rx
+        .try_recv()
+        .expect("SM UpdateExtentAck must enqueue FlushRequest");
+    assert_eq!(flush_req.stream_id, stream_id);
+    assert_eq!(flush_req.extent_id, ExtentId(1));
+    assert_eq!(flush_req.start_offset, 0);
+    assert_eq!(flush_req.end_offset, 2);
+}
+
+#[tokio::test]
+async fn forward_flushed_returns_ack_frame() {
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(731);
+    let reg = register_secondary_extent_sync(&store, sid, ExtentId(1), Epoch(0), Offset(0), 4096);
+    assert!(!reg.is_error_response());
+
+    let ack = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::ForwardFlushed {
+                    request_id: 55,
+                    stream_id: sid,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("ForwardFlushed must return ForwardFlushedAck");
+    assert!(!ack.is_error_response());
+    assert!(matches!(
+        ack.variable_header,
+        VariableHeader::ForwardFlushedAck {
+            request_id: 55,
+            stream_id: StreamId(731),
+            extent_id: ExtentId(1),
+        }
+    ));
 }

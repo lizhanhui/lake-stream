@@ -176,7 +176,7 @@ Payload:
 
 ##### 0x05 FORWARD (Primary -> Secondary / Stream Manager -> Replica)
 
-Dedicated opcode for replication and eviction notifications. Uses FlatBuffers message variants and flags to distinguish five variants (`Forward`, `ForwardBatch`, `ForwardInitExtent`, `ForwardChecksum`, `ForwardFlushed`):
+Dedicated opcode for replication and eviction notifications. Uses FlatBuffers message variants and flags to distinguish six variants (`Forward`, `ForwardBatch`, `ForwardInitExtent`, `ForwardChecksum`, `ForwardFlushed`, `ForwardFlushedAck`):
 
 **flag=0x00 Forward** — Per-record replication. Carries the primary-assigned `byte_pos` so the secondary writes each record at the exact same arena position, enabling bit-for-bit identical replicas. A receiver accepts it only with an explicit Secondary assignment for the same epoch and an existing target extent at that epoch. Any role/epoch/extent mismatch is rejected without mutation or `Watermark`. Fire-and-forget: no `request_id`; secondary responds with cumulative `Watermark`.
 
@@ -207,7 +207,7 @@ Bulk Payload:
   contiguous zero-copy slice of Primary's Arc<ArenaBuffer>
 ```
 
-**flag=0x01 ForwardInitExtent** — Sent once by the Primary before the first Forward frame for a new extent, on the same FIFO channel. It installs/advances the receiver's explicit Secondary role for the epoch and creates the extent with the authoritative start offset, capacity, and adaptive sizing config. Delivery is best-effort and is not replayed: if this frame is lost, or any Forward is rejected as a gap, that Secondary is quarantined for the rest of the epoch and withholds Watermarks. A same-epoch successor init cannot make it rejoin; only a newer epoch clears quarantine. With RF=3, the stream may continue temporarily on the remaining quorum. No payload, no response.
+**flag=0x01 ForwardInitExtent** — Sent once by the Primary before the first Forward frame for a **within-epoch autonomous rollover** successor extent (`extent_id == prev_extent_id + 1`), on the same FIFO channel. Initial epoch membership is established eagerly by Stream Manager via `RegisterExtent`, so `ForwardInitExtent` never creates a stream or initializes a new epoch; it strictly advances an already-registered Secondary at the exact same `epoch` when `stream.max_offset() == start_offset`. If lost or rejected, that Secondary is quarantined for the rest of the epoch and withholds Watermarks; only a newer epoch registered via SM clears quarantine. No payload, no response.
 
 ```
 Fixed Header (8B)    -- flags=0x01
@@ -238,15 +238,21 @@ Variable Header (24B):
 No Payload.
 ```
 
-**flag=0x03 ForwardFlushed** — Authoritatively broadcast by **Stream Manager** to all alive replicas after committing `UpdateExtentFlushed` in MySQL. Replicas mark the extent flushed and immediately evict excess flushed extents beyond `cache_extents` (and resume any `DeferredSuccessor` waiting on S3 backpressure). No response.
+**flag=0x03 ForwardFlushed / flag=0x04 ForwardFlushedAck** — Request-response eviction notification delivered by **Stream Manager** to all alive replicas (with bounded retries) after committing `UpdateExtentFlushed` in MySQL. Replicas mark the extent flushed, immediately evict excess flushed extents beyond `cache_extents` (and resume any `DeferredSuccessor` waiting on S3 backpressure), and reply idempotently with `ForwardFlushedAck`.
 
 ```
-Fixed Header (8B)    -- flags=0x03
-Variable Header (12B):
-  [stream_id    : u32]    -- target stream
-  [extent_id    : u32]    -- flushed extent
-  [epoch        : u32]    -- stream epoch
-No Payload.
+FlatBuffers Message::ForwardFlushed (flags=0x03):
+  request_id : uint32    -- correlates request/response
+  stream_id  : uint32    -- target stream
+  extent_id  : uint32    -- flushed extent
+  epoch      : uint32    -- stream epoch
+No Bulk Payload.
+
+FlatBuffers Message::ForwardFlushedAck (flags=0x04):
+  request_id : uint32    -- echoes request_id
+  stream_id  : uint32    -- target stream
+  extent_id  : uint32    -- flushed extent
+No Bulk Payload.
 ```
 
 ##### 0x06 SEAL_STREAM_MANAGER (Client <-> Stream Manager)
@@ -323,9 +329,10 @@ FlatBuffers Message::SealExtentNodeResp (flags=0x01):
   start_offset      : uint64           -- extent start offset
   end_offset        : uint64           -- committed end offset
   predecessors      : [ExtentSummary]  -- autonomous extents in [extent_id_from, extent_id)
-  has_primary_state : bool             -- true iff EN holds live ROLE_PRIMARY state for (stream_id, epoch)
 No Bulk Payload.
 ```
+
+An ExtentNode with no in-memory state for `(stream_id, epoch)` (e.g., after an in-place volatile restart) fences `epoch` and returns `SealExtentNodeRespError` (`ErrorCode::UnknownStream`) instead of fabricating `Ok(start_offset)`.
 
 **Error (flag=0x80): EN -> SM**
 
@@ -556,7 +563,7 @@ No Payload.
 
 ##### 0x15 REGISTER_EXTENT (Stream Manager <-> Extent Node)
 
-Register an extent's replica membership on the **Primary** Extent Node. The Primary receives the full secondary address list for broadcast forwarding. SM waits for the **Primary's** `RegisterExtent` ack (flag=0x01) before responding to the seal requester. Secondaries are NOT registered via this opcode — the Primary creates them in-band via `ForwardInitExtent` before the first `Forward` (see "Lazy Secondary Extent Creation" in Seal-and-New), propagating the same authoritative `start_offset`.
+Register an extent's replica membership eagerly on the **Primary (`role = 0`) and all Secondaries (`role = 1..rf-1`)** in parallel. The Primary receives the full secondary address list for broadcast forwarding and clears `FLAG_INIT_FORWARD` on the initial epoch extent; Secondaries receive an empty `replica_addrs` list. SM waits for all replica `RegisterExtentAck` responses (flag=0x01) before flipping `primary_ready = 1`. Within-epoch autonomous rollovers continue to use `ForwardInitExtent`.
 
 **Request (flag=0x00): SM -> EN**
 
@@ -621,40 +628,42 @@ Variable Header (20B):
 No Payload.
 ```
 
-##### 0x18 UPDATE_EXTENT (ExtentNode -> Stream Manager)
+##### 0x18 UPDATE_EXTENT (ExtentNode <-> Stream Manager)
 
-Async notification from EN to SM. Fire-and-forget: no response expected. Uses flags to distinguish three variants:
+Ordered request-response lifecycle RPCs from EN to SM. Request flags distinguish three variants (`0x00 = Sealed`, `0x02 = Flushed`, `0x04 = Progress`); SM responds with `UpdateExtentAck` (`flag=0x01`) or `UpdateExtentError` (`flag=0x80`).
 
-**flag=0x00 UpdateExtentSealed** — Sent by Primary after autonomous extent creation (extent-full within an epoch). SM updates metadata asynchronously.
-
-```
-Fixed Header (8B)    -- flags=0x00
-Variable Header (28B):
-  [stream_id           : u32]    -- stream that was sealed
-  [epoch               : u32]    -- current epoch at time of seal
-  [sealed_extent_id    : u32]    -- extent that was sealed
-  [end_offset          : u64]    -- committed end_offset of sealed extent
-  [new_extent_id       : u32]    -- newly created extent (same epoch, same replica set)
-  [new_extent_capacity : u32]    -- capacity of newly created extent
-No Payload.
-```
-
-**flag=0x01 UpdateExtentProgress** — Periodic progress report for the active extent. SM uses this for monitoring and offset queries.
+**flag=0x00 UpdateExtentSealed** — Sent by Primary after an autonomously sealed extent reaches write quorum (`PendingSealBarrier` drained). Carries explicit `start_offset` and `end_offset`; `new_extent_id == 0` indicates a `SealedOnly` backpressure seal without successor. Primary enqueues `s3_flusher` only after receiving `UpdateExtentAck { epoch_active: true }`.
 
 ```
-Fixed Header (8B)    -- flags=0x01
-Variable Header (20B):
-  [stream_id        : u32]    -- stream being reported
-  [epoch            : u32]    -- current epoch
-  [extent_id        : u32]    -- active extent
-  [current_offset   : u64]    -- current committed offset
-No Payload.
+FlatBuffers Message::UpdateExtentSealed (flags=0x00):
+  request_id          : uint32    -- correlates request/response
+  stream_id           : uint32    -- stream that was sealed
+  epoch               : uint32    -- current epoch at time of seal
+  sealed_extent_id    : uint32    -- extent that was sealed
+  start_offset        : uint64    -- authoritative start_offset of sealed extent
+  end_offset          : uint64    -- committed end_offset of sealed extent
+  new_extent_id       : uint32    -- newly created extent (0 for SealedOnly)
+  new_extent_capacity : uint32    -- capacity of newly created extent
+No Bulk Payload.
 ```
 
-**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded a sealed extent to S3. Normally the Primary; in disaster recovery, a secondary delegated by SM. SM transitions extent state from Sealed to Flushed. Carries `start_offset`, `end_offset`, and optional `s3_key` directly in FlatBuffers metadata so SM can materialize a `Flushed` row and record `s3_key` + `flushed_at` even when the preceding `UpdateExtentSealed` has not yet arrived.
+**flag=0x04 UpdateExtentProgress** — Periodic progress report for an active extent. SM uses this for monitoring and offset queries.
+
+```
+FlatBuffers Message::UpdateExtentProgress (flags=0x04):
+  request_id     : uint32    -- correlates request/response
+  stream_id      : uint32    -- stream being reported
+  epoch          : uint32    -- current epoch
+  extent_id      : uint32    -- active extent
+  current_offset : uint64    -- current committed offset
+No Bulk Payload.
+```
+
+**flag=0x02 UpdateExtentFlushed** — Sent by the EN that uploaded an already-`Sealed` extent to S3 (Primary after `UpdateExtentAck`, or Secondary on DR `FlushExtent`). SM enforces strict `Sealed -> Flushed` (and idempotent `Flushed -> Flushed`) at exact `(epoch, start_offset, end_offset)` and broadcasts ACKed `ForwardFlushed` to alive replicas.
 
 ```
 FlatBuffers Message::UpdateExtentFlushed (flags=0x02):
+  request_id   : uint32    -- correlates request/response
   stream_id    : uint32    -- stream whose extent was flushed
   epoch        : uint32    -- extent's creation epoch (immutable)
   extent_id    : uint32    -- flushed extent
@@ -662,6 +671,21 @@ FlatBuffers Message::UpdateExtentFlushed (flags=0x02):
   end_offset   : uint64    -- committed end offset (canonical: actual_end_offset)
   s3_key       : string    -- optional canonical S3 object key
 No Bulk Payload.
+```
+
+**flag=0x01 UpdateExtentAck / flag=0x80 UpdateExtentError (SM -> EN)**:
+
+```
+FlatBuffers Message::UpdateExtentAck (flags=0x01):
+  request_id   : uint32    -- echoes request_id
+  stream_id    : uint32    -- target stream
+  extent_id    : uint32    -- sealed/progressed/flushed extent
+  epoch_active : bool      -- true when epoch matches stream's active epoch in SM
+
+FlatBuffers Message::UpdateExtentError (flags=0x80):
+  request_id   : uint32    -- echoes request_id
+  stream_id    : uint32    -- target stream
+  error_code   : ErrorCode -- UnknownStream, EpochStale, InternalError, ...
 ```
 
 ##### 0x19 REPORT_EXTENTS (Stream Manager <-> Extent Node)

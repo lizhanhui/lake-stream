@@ -11,8 +11,8 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
 use super::{AppendJob, ExtentNodeStore, ExtentUpdate};
-use crate::ack_queue::PendingAck;
-use crate::stream::{SealNotification, SealOutcome, SealReason, Stream, jittered_threshold};
+use crate::ack_queue::{PendingAck, PendingSealBarrier};
+use crate::stream::{SealOutcome, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
     /// Handle Append — pipelined group commit with stream-level leader election.
@@ -1279,12 +1279,25 @@ impl ExtentNodeStore {
                 "resumed stream {} after backpressure: sealed={}, new={}, capacity={}, epoch={}",
                 stream_id, n.sealed_extent_id, n.new_extent_id, n.new_extent_capacity, n.epoch,
             );
-            // Send ExtentUpdate directly without re-acquiring `role_transition.read()`
-            // (already held by caller).
-            if let Some(ref tx) = self.update_tx {
+            // If the preceding `SealedOnly` barrier is still waiting for write
+            // quorum in AckQueue, attach the resumed successor in-place so the
+            // eventual `UpdateExtentSealed` carries both sealed + new extents.
+            let attached_to_barrier = stream
+                .ack_queue()
+                .map(|aq| {
+                    aq.attach_deferred_successor(
+                        n.epoch,
+                        n.sealed_extent_id,
+                        n.new_extent_id,
+                        n.new_extent_capacity,
+                    )
+                })
+                .unwrap_or(false);
+            if !attached_to_barrier && let Some(ref tx) = self.update_tx {
                 let _ = tx.try_send(ExtentUpdate::Sealed {
                     stream_id,
                     sealed_extent_id: n.sealed_extent_id,
+                    start_offset: n.start_offset,
                     end_offset: n.end_offset,
                     new_extent_id: n.new_extent_id,
                     new_extent_capacity: n.new_extent_capacity,
@@ -1297,132 +1310,197 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Dispatch post-seal side effects (`UpdateExtentSealed`, `ForwardChecksum`,
-    /// and `FlushRequest`) for a [`SealOutcome`].
+    /// Dispatch post-seal side effects for a [`SealOutcome`].
+    ///
+    /// - `ForwardChecksum` is sent immediately inline on the FIFO downstream
+    ///   channel right behind the sealed extent's `ForwardBatch` frames.
+    /// - `UpdateExtentSealed` (and subsequently S3 flush) is gated by
+    ///   [`gate_seal_on_quorum`] until write quorum covers `[start_offset, end_offset)`.
     pub(crate) fn dispatch_seal_outcome(&self, stream_id: StreamId, outcome: &SealOutcome) {
         match outcome {
             SealOutcome::RolledOver(n) => {
-                self.send_extent_update(stream_id, n);
                 self.send_forward_checksum(stream_id, n.sealed_extent_id);
-                self.send_flush_request(stream_id, n);
+                self.gate_seal_on_quorum(PendingSealBarrier {
+                    stream_id,
+                    epoch: n.epoch,
+                    sealed_extent_id: n.sealed_extent_id,
+                    start_offset: n.start_offset,
+                    end_offset: n.end_offset,
+                    new_extent_id: Some(n.new_extent_id),
+                    new_extent_capacity: n.new_extent_capacity,
+                });
             }
             SealOutcome::SealedOnly {
                 sealed_extent_id,
+                start_offset,
                 end_offset,
                 epoch,
             } => {
                 self.send_forward_checksum(stream_id, *sealed_extent_id);
-                self.send_flush_request_for_extent(
+                self.gate_seal_on_quorum(PendingSealBarrier {
                     stream_id,
-                    *sealed_extent_id,
-                    *end_offset,
-                    *epoch,
-                );
+                    epoch: *epoch,
+                    sealed_extent_id: *sealed_extent_id,
+                    start_offset: *start_offset,
+                    end_offset: *end_offset,
+                    new_extent_id: None,
+                    new_extent_capacity: 0,
+                });
             }
             SealOutcome::Skipped => {}
         }
     }
 
-    /// Send an async UPDATE_EXTENT (Sealed) to SM (fire-and-forget).
-    pub(crate) fn send_extent_update(&self, stream_id: StreamId, notification: &SealNotification) {
+    /// Gate an autonomous seal notification (and subsequent S3 flush) until write
+    /// quorum (`Primary + RF/2 Secondaries`) covers `[start_offset, end_offset)`.
+    ///
+    /// - For RF=1 (`is_standalone()`), completes immediately.
+    /// - For RF>=2, registers a [`PendingSealBarrier`] in `AckQueue` (or completes
+    ///   immediately if watermarks already cover `end_offset`).
+    fn gate_seal_on_quorum(&self, barrier: PendingSealBarrier) {
+        let ready = {
+            let _transition = self.role_transition.read().unwrap();
+            let Some(replica) = self.primary_replica_at(barrier.stream_id, barrier.epoch) else {
+                return;
+            };
+            if self.is_epoch_sealed(barrier.stream_id, barrier.epoch) {
+                return;
+            }
+            if replica.is_standalone() {
+                Some(barrier)
+            } else {
+                let guard = self.streams.pin();
+                let Some(stream) = guard.get(&barrier.stream_id) else {
+                    return;
+                };
+                match stream.ack_queue() {
+                    Some(aq) => aq.register_or_satisfy_seal_barrier(barrier),
+                    None => None,
+                }
+            }
+        };
+        if let Some(b) = ready {
+            self.complete_quorum_seal(b);
+        }
+    }
+
+    /// Complete a seal barrier once write quorum has covered `[start_offset, end_offset)`.
+    ///
+    /// Marks `FLAG_QUORUM_SEALED` on the sealed extent and emits `ExtentUpdate::Sealed`
+    /// to `StreamManagerClient`. When `update_tx` is present, S3 flush is deferred until
+    /// SM returns `UpdateExtentAck { epoch_active: true }` (Pillar 3). When `update_tx`
+    /// is absent (standalone EN unit tests), marks `FLAG_SM_SEAL_ACKED` and enqueues
+    /// the S3 flush directly.
+    pub(crate) fn complete_quorum_seal(&self, barrier: PendingSealBarrier) {
         let _transition = self.role_transition.read().unwrap();
         if self
-            .primary_replica_at(stream_id, notification.epoch)
+            .primary_replica_at(barrier.stream_id, barrier.epoch)
             .is_none()
         {
             return;
         }
+        if self.is_epoch_sealed(barrier.stream_id, barrier.epoch) {
+            return;
+        }
+        let guard = self.streams.pin();
+        let Some(stream) = guard.get(&barrier.stream_id) else {
+            return;
+        };
+        stream.mark_extent_quorum_sealed(barrier.sealed_extent_id);
+
         if let Some(ref tx) = self.update_tx {
             let _ = tx.try_send(ExtentUpdate::Sealed {
-                stream_id,
-                sealed_extent_id: notification.sealed_extent_id,
-                end_offset: notification.end_offset,
-                new_extent_id: notification.new_extent_id,
-                new_extent_capacity: notification.new_extent_capacity,
-                epoch: notification.epoch,
+                stream_id: barrier.stream_id,
+                sealed_extent_id: barrier.sealed_extent_id,
+                start_offset: barrier.start_offset,
+                end_offset: barrier.end_offset,
+                new_extent_id: barrier.new_extent_id.unwrap_or(ExtentId(0)),
+                new_extent_capacity: barrier.new_extent_capacity,
+                epoch: barrier.epoch,
             });
+        } else {
+            // Standalone store without SM: mark SM-acked and enqueue S3 flush directly.
+            stream.mark_extent_sm_seal_acked(barrier.sealed_extent_id);
+            self.enqueue_acked_flush_locked(
+                barrier.stream_id,
+                stream,
+                barrier.sealed_extent_id,
+                barrier.start_offset,
+                barrier.end_offset,
+                barrier.epoch,
+            );
         }
     }
 
-    /// Queue a sealed extent for S3 flush (Primary only).
-    ///
-    /// The Primary uploads to S3 and broadcasts `ForwardFlushed` to secondaries
-    /// on completion, enabling eviction across all replicas without extra infra.
-    pub(crate) fn send_flush_request(&self, stream_id: StreamId, notification: &SealNotification) {
-        self.send_flush_request_for_extent(
-            stream_id,
-            notification.sealed_extent_id,
-            notification.end_offset,
-            notification.epoch,
-        );
+    /// Mark an extent as SM-seal-acknowledged (`FLAG_SM_SEAL_ACKED`).
+    pub(crate) fn mark_extent_sm_seal_acked(&self, stream_id: StreamId, extent_id: ExtentId) {
+        let guard = self.streams.pin();
+        if let Some(stream) = guard.get(&stream_id) {
+            stream.mark_extent_sm_seal_acked(extent_id);
+        }
     }
 
-    pub(crate) fn send_flush_request_for_extent(
+    /// Enqueue an S3 flush for a quorum-sealed extent after SM acknowledges
+    /// `UpdateExtentSealed` with `epoch_active == true`.
+    pub(crate) fn enqueue_acked_flush(
         &self,
         stream_id: StreamId,
-        sealed_extent_id: ExtentId,
+        extent_id: ExtentId,
+        start_offset: u64,
         end_offset: u64,
         epoch: Epoch,
     ) {
         let _transition = self.role_transition.read().unwrap();
-        let tx = match self.flush_tx {
-            Some(ref tx) => tx,
-            None => return,
-        };
         if self.primary_replica_at(stream_id, epoch).is_none() {
             return;
         }
-        // Memory-only streams don't flush to S3.
-        let is_memory = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .map(|s| s.storage_class() == StorageClass::Memory)
-            .unwrap_or(false);
-        if is_memory {
+        if self.is_epoch_sealed(stream_id, epoch) {
             return;
         }
-        let (start_offset, ext_epoch) = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .and_then(|s| {
-                s.with_extent(sealed_extent_id, |e| (e.start_offset.0, e.epoch))
-                    .or_else(|| Some((0, s.epoch())))
-            })
-            .unwrap_or((0, Epoch(0)));
+        let guard = self.streams.pin();
+        let Some(stream) = guard.get(&stream_id) else {
+            return;
+        };
+        self.enqueue_acked_flush_locked(
+            stream_id,
+            stream,
+            extent_id,
+            start_offset,
+            end_offset,
+            epoch,
+        );
+    }
 
-        // ISSUE5-001: Do not enqueue autonomous Primary flushes for a sealed epoch.
-        if self.is_epoch_sealed(stream_id, ext_epoch) {
+    /// Caller must hold `self.role_transition.read()`.
+    fn enqueue_acked_flush_locked(
+        &self,
+        stream_id: StreamId,
+        stream: &Stream,
+        extent_id: ExtentId,
+        start_offset: u64,
+        end_offset: u64,
+        epoch: Epoch,
+    ) {
+        let Some(ref tx) = self.flush_tx else {
+            return;
+        };
+        if stream.storage_class() == StorageClass::Memory {
             return;
         }
-
-        // Deduplicate: mark flush-in-progress before enqueuing.
-        let started = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .map(|s| s.start_flush(sealed_extent_id))
-            .unwrap_or(false);
-        if !started {
-            return; // Another path already enqueued a flush for this extent.
+        if !stream.start_flush(extent_id) {
+            return;
         }
-
         if tx
             .try_send(crate::s3_flusher::FlushRequest {
                 stream_id,
-                extent_id: sealed_extent_id,
+                extent_id,
                 start_offset,
                 end_offset,
-                epoch: ext_epoch,
-                sm_directed: false,
+                epoch,
             })
             .is_err()
         {
-            // Channel full — clear the marker so it can be retried.
-            if let Some(s) = self.streams.pin().get(&stream_id) {
-                s.finish_flush(sealed_extent_id);
-            }
+            stream.finish_flush(extent_id);
         }
     }
 
