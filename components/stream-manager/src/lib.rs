@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::metadata::MetadataStore;
 use common::config::StreamManagerConfig;
-use log::info;
+use log::{info, warn};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -25,6 +26,8 @@ use crate::store::StreamManagerStore;
 pub struct StreamManager {
     /// The address this StreamManager is listening on.
     addr: SocketAddr,
+    /// Optional HTTP health/drain-safety listener address (when `health_port > 0` or bound).
+    health_addr: Option<SocketAddr>,
     /// Shutdown signal sender — sending triggers graceful stop of all tasks.
     shutdown_tx: broadcast::Sender<()>,
     /// JoinHandles for all spawned background tasks.
@@ -95,7 +98,30 @@ impl StreamManager {
         //    (repair unready extents and catch up on missed UPDATE_EXTENT notifications).
         stream_manager_store.reconcile_on_startup().await;
 
-        // 6. Start heartbeat checker with leadership lease (only the leader
+        // 6. Optional HTTP health & cluster drain-safety server (`CARBON-009`).
+        let health_addr = if config.health_port > 0 {
+            let health_bind = format!("{}:{}", config.bind_ip, config.health_port);
+            match spawn_health_server(
+                &health_bind,
+                stream_manager_store.store().clone(),
+                shutdown_tx.subscribe(),
+            )
+            .await
+            {
+                Ok((bound_addr, handle)) => {
+                    task_handles.push(handle);
+                    Some(bound_addr)
+                }
+                Err(e) => {
+                    warn!("failed to bind StreamManager health server on {health_bind}: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 7. Start heartbeat checker with leadership lease (only the leader
         //    runs failover; all SMs compete for the lease).
         let heartbeat_sm_store = Arc::clone(&stream_manager_store);
         let effective_port = if config.port == 0 {
@@ -124,6 +150,7 @@ impl StreamManager {
 
         StreamManager {
             addr: local_addr,
+            health_addr,
             shutdown_tx,
             task_handles,
         }
@@ -132,6 +159,11 @@ impl StreamManager {
     /// The address this StreamManager is listening on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The HTTP health / drain-safety server address, if enabled (`health_port > 0`).
+    pub fn health_addr(&self) -> Option<SocketAddr> {
+        self.health_addr
     }
 
     /// Gracefully stop the StreamManager: signal all tasks and await their completion.
@@ -145,4 +177,97 @@ impl StreamManager {
         }
         info!("StreamManager stopped");
     }
+}
+
+/// Spawn a lightweight HTTP/1.1 health & rolling-update drain-safety server
+/// serving `GET /healthz`, `GET /readyz`, and `GET /cluster/drain-safe` (`CARBON-009`).
+pub async fn spawn_health_server(
+    bind_addr: &str,
+    store: MetadataStore,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    info!("StreamManager health server listening on http://{local_addr}/healthz");
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => Some(res),
+                _ = shutdown_rx.recv() => None,
+            };
+            let Some(Ok((mut stream, _))) = accept_res else {
+                if accept_res.is_none() {
+                    info!("StreamManager health server stopped");
+                    break;
+                }
+                continue;
+            };
+
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let n =
+                    match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut req_buf))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => return,
+                    };
+                let req_line = std::str::from_utf8(&req_buf[..n])
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                let (status, body) = match path {
+                    "/healthz" => ("200 OK", "ok\n".to_string()),
+                    "/readyz" => match store.ping().await {
+                        Ok(()) => ("200 OK", "ok\n".to_string()),
+                        Err(e) => (
+                            "503 Service Unavailable",
+                            format!("mysql unavailable: {e}\n"),
+                        ),
+                    },
+                    "/cluster/drain-safe" => {
+                        let exclude_node = query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("exclude_node="))
+                            .filter(|v| !v.is_empty());
+                        match store.get_cluster_drain_safety(exclude_node).await {
+                            Ok(safety) if safety.is_safe() => (
+                                "200 OK",
+                                "safe=true at_risk_sealed_s3_extents=0 under_replicated_active_s3_extents=0\n"
+                                    .to_string(),
+                            ),
+                            Ok(safety) => (
+                                "503 Service Unavailable",
+                                format!(
+                                    "safe=false at_risk_sealed_s3_extents={} under_replicated_active_s3_extents={}\n",
+                                    safety.at_risk_sealed_s3_extents,
+                                    safety.under_replicated_active_s3_extents,
+                                ),
+                            ),
+                            Err(e) => (
+                                "503 Service Unavailable",
+                                format!("safe=false error={e}\n"),
+                            ),
+                        }
+                    }
+                    _ => ("404 Not Found", "not found\n".to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    Ok((local_addr, handle))
 }

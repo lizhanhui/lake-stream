@@ -1,0 +1,38 @@
+{{- if and .Values.extentNode.topologyDiscovery.enabled .Values.extentNode.topologyDiscovery.serviceAccountCreate }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-extent-node
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: extent-node
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-{{ .Release.Namespace }}-en-topology-reader
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: extent-node
+rules:
+  # Read-only access to host Node labels (topology.kubernetes.io/zone, rack) for multi-AZ spreading (`CARBON-010`).
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-{{ .Release.Namespace }}-en-topology-reader
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: extent-node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-{{ .Release.Namespace }}-en-topology-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-extent-node
+    namespace: {{ .Release.Namespace }}
+{{- end }}

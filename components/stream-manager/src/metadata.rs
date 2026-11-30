@@ -91,6 +91,23 @@ pub struct NodeRow {
     pub placement_group: String,
 }
 
+/// Cluster-wide S3 rolling-update / drain safety snapshot (`CARBON-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainSafetyStatus {
+    /// Non-empty `Sealed` S3 extents that would have `<= 1` alive matching-incarnation
+    /// replica (or `0` when excluding a target node), making another pod disruption unsafe.
+    pub at_risk_sealed_s3_extents: u64,
+    /// `Active` S3 extents that are unready (`primary_ready = 0`) or have fewer than
+    /// write quorum (`RF/2 + 1`) alive matching-incarnation replicas.
+    pub under_replicated_active_s3_extents: u64,
+}
+
+impl DrainSafetyStatus {
+    pub fn is_safe(&self) -> bool {
+        self.at_risk_sealed_s3_extents == 0 && self.under_replicated_active_s3_extents == 0
+    }
+}
+
 /// MySQL-backed metadata store for StreamManager.
 #[derive(Clone)]
 pub struct MetadataStore {
@@ -200,6 +217,103 @@ impl MetadataStore {
         migrate_result?;
         info!("database migrations applied");
         Ok(())
+    }
+
+    /// Lightweight MySQL connectivity check for StreamManager `/readyz` (`CARBON-009`).
+    pub async fn ping(&self) -> Result<(), StorageError> {
+        sqlx::query("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "MySQL ping",
+            })?;
+        Ok(())
+    }
+
+    /// Evaluate whether the cluster can safely undergo a rolling pod restart or
+    /// node drain without endangering the last in-memory copy of S3 stream data (`CARBON-009`).
+    ///
+    /// - When `exclude_node_id` is `None` (used by ExtentNode `/readyz` during StatefulSet
+    ///   rolling updates): checks whether any non-empty `Sealed` S3 extent has `<= 1` alive
+    ///   matching-incarnation replica (meaning a single node holds the sole surviving RAM copy
+    ///   while flushing to S3) or any `Active` S3 extent is unready / below write quorum.
+    /// - When `exclude_node_id` is `Some(node_id)` (used by `preStop` / operator drain check):
+    ///   checks whether stopping `node_id` would leave any non-empty `Sealed` S3 extent with
+    ///   `0` alive copies or any `Active` S3 extent below write quorum.
+    pub async fn get_cluster_drain_safety(
+        &self,
+        exclude_node_id: Option<&str>,
+    ) -> Result<DrainSafetyStatus, StorageError> {
+        let exclude = exclude_node_id.unwrap_or("");
+        let sealed_threshold: i64 = if exclude.is_empty() { 1 } else { 0 };
+
+        let sealed_row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM ( \
+               SELECT e.stream_id, e.extent_id, \
+                      COALESCE(SUM(CASE \
+                        WHEN n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                         AND (? = '' OR n.node_id != ?) \
+                        THEN 1 ELSE 0 END), 0) AS alive_copies \
+               FROM extent e \
+               INNER JOIN stream s ON e.stream_id = s.stream_id \
+               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               WHERE s.storage_class = 0 \
+                 AND e.state = ? \
+                 AND e.start_offset < e.end_offset \
+               GROUP BY e.stream_id, e.extent_id \
+               HAVING alive_copies <= ? \
+             ) AS at_risk",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(exclude)
+        .bind(exclude)
+        .bind(NodeState::Alive.as_u8())
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(sealed_threshold)
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_cluster_drain_safety (sealed)",
+        })?;
+        let at_risk_sealed_s3_extents = sealed_row.get::<i64, _>("cnt").max(0) as u64;
+
+        let active_row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM ( \
+               SELECT e.stream_id, e.extent_id, e.primary_ready, s.replication_factor, \
+                      COALESCE(SUM(CASE \
+                        WHEN n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                         AND (? = '' OR n.node_id != ?) \
+                        THEN 1 ELSE 0 END), 0) AS alive_copies \
+               FROM extent e \
+               INNER JOIN stream s ON e.stream_id = s.stream_id \
+               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               WHERE s.storage_class = 0 \
+                 AND e.state = ? \
+               GROUP BY e.stream_id, e.extent_id, e.primary_ready, s.replication_factor \
+               HAVING e.primary_ready = 0 \
+                   OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
+             ) AS degraded",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(exclude)
+        .bind(exclude)
+        .bind(NodeState::Alive.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_cluster_drain_safety (active)",
+        })?;
+        let under_replicated_active_s3_extents = active_row.get::<i64, _>("cnt").max(0) as u64;
+
+        Ok(DrainSafetyStatus {
+            at_risk_sealed_s3_extents,
+            under_replicated_active_s3_extents,
+        })
     }
 
     // ── Stream operations ──

@@ -231,7 +231,7 @@ Every `heartbeat_interval_ms` (`5s`), `StreamManagerClient::update_session` iter
 
 ### `CARBON-008` — P1: `S3Client` lacks HTTP operation/read timeouts (risking permanent flusher deadlock), and Helm `6 GiB` arena cap overflows `8 GiB` pod limit
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/extent-node/src/s3.rs:37-80` (`S3Client::new`)
   - `components/extent-node/src/s3_flusher.rs:408-470` (`s3_flusher::flush`)
@@ -257,7 +257,7 @@ Every `heartbeat_interval_ms` (`5s`), `StreamManagerClient::update_session` iter
 
 ### `CARBON-009` — P1: StatefulSet rolling restarts lack a replica/flush safety gate and can permanently lose acknowledged S3 data during `helm upgrade`
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `deploy/helm/lake-stream/templates/en-statefulset.yaml:128-138`
   - `deploy/helm/lake-stream/values.yaml:62-66`, `101-103`
@@ -280,7 +280,7 @@ Every `heartbeat_interval_ms` (`5s`), `StreamManagerClient::update_session` iter
 
 ### `CARBON-010` — P1: Helm `en-statefulset.yaml` injects a static `availabilityZone` (defeating multi-AZ replica spreading), and plaintext unauthenticated TCP defaults to `networkPolicy.enabled: false`
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `deploy/helm/lake-stream/templates/en-statefulset.yaml:103-110`
   - `deploy/helm/lake-stream/templates/configmap-en.yaml:13-15`

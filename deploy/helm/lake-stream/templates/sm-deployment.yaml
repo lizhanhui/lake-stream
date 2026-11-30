@@ -64,6 +64,10 @@ spec:
           ports:
             - name: rpc
               containerPort: {{ .Values.streamManager.port }}
+            {{- if gt (int .Values.streamManager.healthPort) 0 }}
+            - name: health
+              containerPort: {{ .Values.streamManager.healthPort }}
+            {{- end }}
           env:
             - name: POD_IP
               valueFrom:
@@ -78,6 +82,22 @@ spec:
             - name: entrypoint
               mountPath: /etc/lake-stream
               readOnly: true
+          {{- if gt (int .Values.streamManager.healthPort) 0 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- else }}
           readinessProbe:
             tcpSocket:
               port: rpc
@@ -88,6 +108,7 @@ spec:
               port: rpc
             initialDelaySeconds: 15
             periodSeconds: 10
+          {{- end }}
           {{- with .Values.streamManager.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -113,3 +134,8 @@ spec:
     - name: rpc
       port: {{ .Values.streamManager.port }}
       targetPort: rpc
+    {{- if gt (int .Values.streamManager.healthPort) 0 }}
+    - name: health
+      port: {{ .Values.streamManager.healthPort }}
+      targetPort: health
+    {{- end }}

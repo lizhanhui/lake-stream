@@ -52,9 +52,10 @@ RUN mkdir -p /out \
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM ${RUNTIME_IMAGE}
 
-# netcat-openbsd provides `nc` used by Helm init containers / health checks.
+# netcat-openbsd provides `nc` (init container probes) and `curl` supports
+# dynamic Kubernetes Node topology discovery (`CARBON-010`).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libssl3 netcat-openbsd \
+        ca-certificates curl libssl3 netcat-openbsd \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system lakestream \
     && useradd --uid 10001 --gid 10001 --system --create-home --shell /bin/bash lakestream

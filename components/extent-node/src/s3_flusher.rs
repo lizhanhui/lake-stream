@@ -48,6 +48,10 @@ trait S3Uploader: Send + Sync + 'static {
     fn bucket(&self) -> &str;
     fn namespace(&self) -> &str;
     fn compression(&self) -> Compression;
+    /// Per-attempt timeout bounding both `exists()` and `upload()` in steady state (`CARBON-008`).
+    fn attempt_timeout(&self) -> Duration {
+        Duration::from_secs(common::config::DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_SECS)
+    }
     fn exists(&self, key: &str) -> impl Future<Output = bool> + Send;
     fn upload(&self, key: &str, data: Bytes) -> impl Future<Output = Result<(), String>> + Send;
 }
@@ -63,6 +67,10 @@ impl S3Uploader for S3Client {
 
     fn compression(&self) -> Compression {
         S3Client::compression(self)
+    }
+
+    fn attempt_timeout(&self) -> Duration {
+        S3Client::attempt_timeout(self)
     }
 
     async fn exists(&self, key: &str) -> bool {
@@ -403,26 +411,40 @@ async fn flush<U: S3Uploader>(
         }
 
         attempt += 1;
+        let attempt_timeout = uploader.attempt_timeout().max(Duration::from_millis(1));
 
-        // On retries, check if another replica already uploaded this extent.
+        // On retries, check if another replica already uploaded this extent
+        // (bounded by both per-attempt timeout and graceful shutdown deadline — `CARBON-008`).
         if attempt > 1 {
-            let exists_res = match current_deadline {
-                Some(deadline) => {
-                    match tokio::time::timeout_at(deadline, uploader.exists(&key)).await {
-                        Ok(v) => v,
-                        Err(_) => {
-                            warn!(
-                                "S3 flusher shutdown grace timeout expired during HEAD check for stream {} extent {}",
-                                req.stream_id, req.extent_id,
-                            );
-                            if let Some(s) = store.streams.pin().get(&req.stream_id) {
-                                s.finish_flush(req.extent_id);
-                            }
-                            return false;
+            let exists_attempt_deadline = Instant::now() + attempt_timeout;
+            let effective_exists_deadline = match current_deadline {
+                Some(sd) => sd.min(exists_attempt_deadline),
+                None => exists_attempt_deadline,
+            };
+            let exists_res = match tokio::time::timeout_at(
+                effective_exists_deadline,
+                uploader.exists(&key),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    if current_deadline.is_some_and(|sd| Instant::now() >= sd) {
+                        warn!(
+                            "S3 flusher shutdown grace timeout expired during HEAD check for stream {} extent {}",
+                            req.stream_id, req.extent_id,
+                        );
+                        if let Some(s) = store.streams.pin().get(&req.stream_id) {
+                            s.finish_flush(req.extent_id);
                         }
+                        return false;
                     }
+                    warn!(
+                        "S3 HEAD dedup check timed out ({attempt_timeout:?}) for stream {} extent {}; proceeding to upload attempt",
+                        req.stream_id, req.extent_id,
+                    );
+                    false
                 }
-                None => uploader.exists(&key).await,
             };
             if exists_res {
                 info!(
@@ -443,26 +465,49 @@ async fn flush<U: S3Uploader>(
             .with_property(|| ("s3.attempt", attempt.to_string()))
             .with_property(|| ("span.kind", "client"));
 
+        // Bound every upload attempt by `attempt_timeout` in steady state so stalled
+        // HTTP sockets can never wedge `s3_flush_concurrency` permits permanently (`CARBON-008`).
         let upload_result = {
             let upload_fut = uploader.upload(&key, encoded.clone()).in_span(upload_span);
             tokio::pin!(upload_fut);
 
+            let attempt_deadline = Instant::now() + attempt_timeout;
             let maybe_deadline = *deadline_rx.borrow();
-            if let Some(deadline) = maybe_deadline {
-                tokio::time::timeout_at(deadline, &mut upload_fut)
-                    .await
-                    .ok()
+            if let Some(shutdown_deadline) = maybe_deadline {
+                let effective = shutdown_deadline.min(attempt_deadline);
+                match tokio::time::timeout_at(effective, &mut upload_fut).await {
+                    Ok(res) => Some(res),
+                    Err(_) if Instant::now() >= shutdown_deadline => None,
+                    Err(_) => Some(Err(format!(
+                        "S3 upload attempt timed out after {attempt_timeout:?}"
+                    ))),
+                }
             } else {
                 tokio::select! {
                     res = &mut upload_fut => Some(res),
+                    _ = tokio::time::sleep_until(attempt_deadline) => {
+                        Some(Err(format!(
+                            "S3 upload attempt timed out after {attempt_timeout:?}"
+                        )))
+                    }
                     changed = deadline_rx.changed() => {
                         let new_deadline = if changed.is_ok() { *deadline_rx.borrow() } else { None };
-                        if let Some(deadline) = new_deadline {
-                            tokio::time::timeout_at(deadline, &mut upload_fut)
-                                .await
-                                .ok()
+                        if let Some(shutdown_deadline) = new_deadline {
+                            let effective = shutdown_deadline.min(attempt_deadline);
+                            match tokio::time::timeout_at(effective, &mut upload_fut).await {
+                                Ok(res) => Some(res),
+                                Err(_) if Instant::now() >= shutdown_deadline => None,
+                                Err(_) => Some(Err(format!(
+                                    "S3 upload attempt timed out after {attempt_timeout:?}"
+                                ))),
+                            }
                         } else {
-                            Some(upload_fut.await)
+                            match tokio::time::timeout_at(attempt_deadline, &mut upload_fut).await {
+                                Ok(res) => Some(res),
+                                Err(_) => Some(Err(format!(
+                                    "S3 upload attempt timed out after {attempt_timeout:?}"
+                                ))),
+                            }
                         }
                     }
                 }
@@ -865,5 +910,94 @@ mod tests {
             elapsed < Duration::from_millis(240),
             "4 concurrent 80ms flushes should overlap, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn carbon_008_hung_uploader_times_out_attempt_and_retries_to_success() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct HungThenOkUploader {
+            calls: AtomicU32,
+            uploaded_keys: Mutex<Vec<String>>,
+            attempt_timeout: Duration,
+        }
+
+        impl S3Uploader for HungThenOkUploader {
+            fn bucket(&self) -> &str {
+                "mock-bucket"
+            }
+            fn namespace(&self) -> &str {
+                "mock-ns"
+            }
+            fn compression(&self) -> Compression {
+                Compression::None
+            }
+            fn attempt_timeout(&self) -> Duration {
+                self.attempt_timeout
+            }
+            async fn exists(&self, _key: &str) -> bool {
+                false
+            }
+            async fn upload(&self, key: &str, _data: Bytes) -> Result<(), String> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    // Simulate a blackholed S3 TCP connection that never responds.
+                    sleep(Duration::from_secs(30)).await;
+                }
+                self.uploaded_keys.lock().push(key.to_string());
+                Ok(())
+            }
+        }
+
+        let (store, mut update_rx) = setup_store_with_sealed_extent(StreamId(88), ExtentId(1));
+        let uploader = Arc::new(HungThenOkUploader {
+            calls: AtomicU32::new(0),
+            uploaded_keys: Mutex::new(Vec::new()),
+            attempt_timeout: Duration::from_millis(80),
+        });
+
+        let (flush_tx, flush_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        flush_tx
+            .send(FlushRequest {
+                stream_id: StreamId(88),
+                extent_id: ExtentId(1),
+                start_offset: 0,
+                end_offset: 1,
+                epoch: Epoch(0),
+            })
+            .await
+            .unwrap();
+
+        let handle = tokio::spawn(run_with_uploader(
+            Arc::clone(&uploader),
+            Arc::clone(&store),
+            flush_rx,
+            shutdown_rx,
+            Duration::from_secs(5),
+            1,
+        ));
+
+        let upd = tokio::time::timeout(Duration::from_secs(3), update_rx.recv())
+            .await
+            .expect("flusher must time out hung attempt 1 and succeed on retry")
+            .expect("update channel open");
+        assert!(matches!(
+            upd,
+            ExtentUpdate::Flushed {
+                stream_id: StreamId(88),
+                extent_id: ExtentId(1),
+                ..
+            }
+        ));
+        assert_eq!(uploader.calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            store.metrics.s3_flushes_err_total.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(store.metrics.s3_flushes_ok_total.load(Ordering::Relaxed), 1);
+
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
     }
 }

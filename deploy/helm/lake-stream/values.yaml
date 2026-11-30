@@ -20,6 +20,8 @@ mysql:
 streamManager:
   replicas: 2
   port: 9800
+  # HTTP health & cluster drain-safety port (`/healthz`, `/readyz`, `/cluster/drain-safe`, `0` disables).
+  healthPort: 9810
   heartbeatCheckIntervalMs: 3000
   leadershipLeaseDurationSecs: 10
   flushStalenessThresholdMs: 300000
@@ -50,21 +52,31 @@ streamManager:
 extentNode:
   replicas: 3
   port: 9801
-  # Prometheus scrape port (`0` disables the /metrics HTTP endpoint).
+  # Prometheus scrape & readiness/liveness HTTP port (`0` disables `/metrics`, `/healthz`, `/readyz`).
   metricsPort: 9811
   heartbeatIntervalMs: 5000
-  # Hard node-level arena memory cap in bytes (default 6 GiB for an 8 GiB pod limit,
-  # reserving ~2 GiB for S3 cold-read chunk cache, encoding buffers, and runtime overhead).
-  maxMemoryBytes: 6442450944
+  # Hard node-level arena memory cap in bytes (default 4.5 GiB for an 8 GiB pod limit — `CARBON-008`).
+  # Remaining ~3.5 GiB reserves headroom for ExtentIndex mmap RSS (~0.9 GiB at >=20B avg record),
+  # 4 x 256 MiB concurrent S3 encode buffers (~1.0 GiB), 256 MiB S3ReadCache, 256-512 MiB
+  # DownstreamPool, and Tokio/jemalloc runtime overhead.
+  maxMemoryBytes: 4831838208
   flushIntervalSecs: 60
   idleShrinkThresholdSecs: 300
-  # Graceful SIGTERM S3 flush drain timeout (must be < terminationGracePeriodSeconds).
-  shutdownFlushTimeoutSecs: 30
+  # Graceful SIGTERM S3 flush drain timeout (sized to drain 4.5 GiB at >= ~40 MiB/s — `CARBON-009`).
+  # Must be < terminationGracePeriodSeconds.
+  shutdownFlushTimeoutSecs: 120
   flushedCacheTtlSecs: 300
   downstreamConnsPerPeer: 4
-  # Must exceed shutdownFlushTimeoutSecs (30s) + SM update drain + Disconnect + safety headroom.
-  terminationGracePeriodSeconds: 60
-  # Optional fault-domain labels forwarded to StreamManager for cross-AZ / cross-rack placement.
+  # Must exceed shutdownFlushTimeoutSecs (120s) + SM update drain + Disconnect + safety headroom.
+  terminationGracePeriodSeconds: 180
+  # Dynamic per-pod AZ / placement-group discovery from the host Kubernetes Node labels (`CARBON-010`).
+  # Static `availabilityZone` / `placementGroup` below take precedence when explicitly set.
+  topologyDiscovery:
+    enabled: true
+    serviceAccountCreate: true
+    zoneLabel: "topology.kubernetes.io/zone"
+    placementGroupLabel: "topology.kubernetes.io/rack"
+  # Optional explicit fault-domain overrides (leave empty to auto-discover per-pod node labels).
   availabilityZone: ""
   placementGroup: ""
   s3:
@@ -80,6 +92,10 @@ extentNode:
     multipartPartSize: 8388608
     multipartConcurrency: 8
     flushConcurrency: 4
+    # Per-request S3 HTTP timeouts (`CARBON-008`) to prevent stalled sockets wedging flush permits.
+    connectTimeoutSecs: 5
+    readTimeoutSecs: 30
+    operationAttemptTimeoutSecs: 60
     region: ""
     endpointUrl: ""
     # Optional Kubernetes Secret injected via envFrom (e.g. AWS_ACCESS_KEY_ID,
@@ -113,12 +129,18 @@ extentNode:
   tolerations: []
 
 networkPolicy:
-  # Enable in clusters with a NetworkPolicy-enforcing CNI and tailor CIDRs to your environment.
-  enabled: false
+  # Enabled by default (`CARBON-010`) to isolate plaintext RPC ports (:9800, :9801)
+  # to this release and configured clientNamespaceSelector / CIDRs.
+  # Set to false only in isolated development clusters without a NetworkPolicy-enforcing CNI.
+  enabled: true
   # Optional namespace selector for external client pods allowed to connect to SM and EN RPC ports.
   clientNamespaceSelector: {}
-  # Optional CIDR blocks for Prometheus scrapers hitting ExtentNode metricsPort.
+  # Optional CIDR blocks for Prometheus scrapers hitting ExtentNode metricsPort / SM healthPort.
   metricsCidrs: []
+  # Ports allowed for Kubernetes API server egress when extentNode.topologyDiscovery.enabled is true.
+  kubernetesApiPorts:
+    - 443
+    - 6443
   # Optional CIDR blocks for external MySQL, S3, and OTLP egress (empty allows egress on configured ports).
   mysqlCidrs: []
   s3Cidrs: []

@@ -1322,3 +1322,208 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
     sm.stop().await;
     info!("[test] carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent: PASSED");
 }
+
+// ─── Test 10: Rolling restart across 3 ExtentNodes gated by /readyz (CARBON-009) ─
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).await.unwrap();
+        let code = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, raw)
+    }
+
+    fn alloc_ephemeral_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    support::init_logging("info");
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    verify_s3_connectivity(&s3, &namespace).await;
+
+    let sm_health_port = alloc_ephemeral_port();
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: sm_health_port,
+        heartbeat_check_interval_ms: 300,
+        leadership_lease_duration_secs: 3,
+        flush_staleness_threshold_ms: 2000,
+        ..StreamManagerConfig::default()
+    };
+    let meta = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let sm_health_addr = sm
+        .health_addr()
+        .expect("StreamManager health server must be bound");
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    // Verify SM /healthz and /readyz return 200 OK.
+    assert_eq!(http_get_status(sm_health_addr, "/healthz").await.0, 200);
+    assert_eq!(http_get_status(sm_health_addr, "/readyz").await.0, 200);
+
+    let sm_addrs = vec![sm_addr.clone()];
+    let sm_health_addrs = vec![sm_health_addr.to_string()];
+    let start_en = |node_id: &str, metrics_port: u16| {
+        let mut cfg = en_config_with_s3(&sm_addrs, &profile, &bucket, &namespace, path_style);
+        cfg.node_id = node_id.to_string();
+        cfg.metrics_port = metrics_port;
+        cfg.stream_manager_health_addrs = sm_health_addrs.clone();
+        ExtentNode::start(cfg)
+    };
+
+    let mut pods: Vec<(String, u16, Option<ExtentNode>)> = vec![
+        ("roll-en-0".into(), alloc_ephemeral_port(), None),
+        ("roll-en-1".into(), alloc_ephemeral_port(), None),
+        ("roll-en-2".into(), alloc_ephemeral_port(), None),
+    ];
+    for (nid, mport, slot) in &mut pods {
+        *slot = Some(start_en(nid, *mport).await);
+    }
+    sleep(Duration::from_millis(700)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    let (stream_id, _, _, _) = cluster
+        .create_stream(
+            "carbon009-rolling-restart-rf2",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut next_expected: u64 = 0;
+    let mut append_wave = |count: u64| {
+        let start = next_expected;
+        next_expected += count;
+        start..next_expected
+    };
+
+    // Initial wave before rolling restart.
+    for i in append_wave(10) {
+        let r = cluster
+            .append(stream_id, Bytes::from(format!("roll-msg-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Verify `/readyz` blocks (503) if an S3 Sealed extent has only 1 surviving copy:
+    // check directly via `?exclude_node=` against a replica hosting the active RF=2 extent!
+    let initial_exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let active_primary_addr = initial_exts[0]
+        .replicas
+        .iter()
+        .find(|r| r.role == 0)
+        .unwrap()
+        .node_addr
+        .clone();
+    let active_primary_nid = pods
+        .iter()
+        .find(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == active_primary_addr)
+        .unwrap()
+        .0
+        .clone();
+    let (exclude_code, exclude_body) = http_get_status(
+        sm_health_addr,
+        &format!("/cluster/drain-safe?exclude_node={active_primary_nid}"),
+    )
+    .await;
+    assert_eq!(
+        exclude_code, 503,
+        "excluding RF=2 active replica must report unsafe (503): {exclude_body}"
+    );
+
+    // Perform a full 3-pod StatefulSet rolling restart (roll-en-2 -> roll-en-1 -> roll-en-0),
+    // waiting strictly on each restarted pod's `/readyz` == 200 OK before rolling the next pod!
+    for idx in (0..3).rev() {
+        let (nid, mport) = (pods[idx].0.clone(), pods[idx].1);
+        info!("[test] rolling restart step: stopping {nid}");
+        pods[idx].2.take().unwrap().stop().await;
+
+        // Restart fresh empty pod with same node_id and metrics_port.
+        pods[idx].2 = Some(start_en(&nid, mport).await);
+        let ready_addr = pods[idx].2.as_ref().unwrap().metrics_addr().unwrap();
+
+        // Wait until `/readyz` returns 200 OK (proving failover completed AND all
+        // single-copy Sealed S3 extents reached Flushed!).
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (code, body) = http_get_status(ready_addr, "/readyz").await;
+            if code == 200 {
+                info!("[test] {nid} /readyz returned 200 OK");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "timed out waiting for {nid} /readyz == 200 OK; last response: {code} {body}"
+            );
+            sleep(Duration::from_millis(150)).await;
+        }
+
+        // Write a new wave of records after each pod rolls!
+        for i in append_wave(10) {
+            let r = cluster
+                .append(stream_id, Bytes::from(format!("roll-msg-{i}")))
+                .await
+                .unwrap_or_else(|e| panic!("append {i} after rolling {nid} failed: {e}"));
+            assert_eq!(r.offset, Offset(i));
+        }
+    }
+
+    // Verify 100% of sealed extents reached Flushed and 0 acknowledged records were lost!
+    let final_exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let sealed_unflushed: Vec<_> = final_exts
+        .iter()
+        .filter(|e| e.state == ExtentState::Sealed && e.end_offset > e.start_offset)
+        .collect();
+    assert!(
+        sealed_unflushed.is_empty(),
+        "CARBON-009: every sealed extent must reach Flushed during rolling restart: {final_exts:?}"
+    );
+
+    let all_recs = cluster
+        .read(stream_id, Offset(0), next_expected as u16)
+        .await
+        .expect("all records written across 3-pod rolling restart must be readable");
+    assert_eq!(all_recs.len(), next_expected as usize);
+    for (i, rec) in all_recs.iter().enumerate() {
+        assert_eq!(rec.as_ref(), format!("roll-msg-{i}").as_bytes());
+    }
+
+    for ext in &final_exts {
+        if let Some(ref k) = ext.s3_key {
+            let _ = s3.delete_object(k).await;
+        }
+    }
+    for (_, _, en) in pods {
+        if let Some(en) = en {
+            en.stop().await;
+        }
+    }
+    sm.stop().await;
+    info!(
+        "[test] carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes: PASSED ({next_expected} records verified)"
+    );
+}

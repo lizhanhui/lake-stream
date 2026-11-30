@@ -70,6 +70,15 @@ pub const DEFAULT_DOWNSTREAM_CONNS_PER_PEER: usize = 4;
 /// Default maximum number of concurrent S3 extent flushes per ExtentNode.
 pub const DEFAULT_S3_FLUSH_CONCURRENCY: usize = 4;
 
+/// Default TCP/TLS connect timeout (seconds) for S3 HTTP requests (`CARBON-008`).
+pub const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// Default socket read timeout (seconds) for S3 HTTP responses (`CARBON-008`).
+pub const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 30;
+
+/// Default per-attempt operation timeout (seconds) for S3 requests (`CARBON-008`).
+pub const DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_SECS: u64 = 60;
+
 /// Default interval (seconds) between OTLP metrics exports.
 pub const DEFAULT_METRICS_EXPORT_INTERVAL_SECS: u64 = 5;
 
@@ -176,6 +185,20 @@ pub struct ExtentNodeConfig {
     /// Defaults to 4 so multiple active streams encode and upload concurrently.
     pub s3_flush_concurrency: usize,
 
+    /// Connect timeout (seconds) for S3 HTTP requests. Defaults to 5s (`CARBON-008`).
+    pub s3_connect_timeout_secs: u64,
+
+    /// Socket read timeout (seconds) for S3 HTTP responses. Defaults to 30s (`CARBON-008`).
+    pub s3_read_timeout_secs: u64,
+
+    /// Per-attempt timeout (seconds) for S3 operations (`PUT`/`HEAD`/`GET`). Defaults to 60s (`CARBON-008`).
+    pub s3_operation_attempt_timeout_secs: u64,
+
+    /// Optional StreamManager HTTP health addresses (e.g. `["stream-manager:9810"]`)
+    /// queried by ExtentNode's `/readyz` probe (`/cluster/drain-safe`) to gate
+    /// Kubernetes rolling updates while any S3 extent has only a single in-memory copy (`CARBON-009`).
+    pub stream_manager_health_addrs: Vec<String>,
+
     /// Number of sharded TCP replication connections maintained per secondary
     /// peer in `DownstreamPool` (`stream_id % N`). Preserves strict per-stream
     /// FIFO ordering while scaling multi-stream replication beyond single-flow
@@ -246,6 +269,10 @@ impl Default for ExtentNodeConfig {
             s3_multipart_part_size: 8 * 1024 * 1024,
             s3_multipart_concurrency: 8,
             s3_flush_concurrency: DEFAULT_S3_FLUSH_CONCURRENCY,
+            s3_connect_timeout_secs: DEFAULT_S3_CONNECT_TIMEOUT_SECS,
+            s3_read_timeout_secs: DEFAULT_S3_READ_TIMEOUT_SECS,
+            s3_operation_attempt_timeout_secs: DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_SECS,
+            stream_manager_health_addrs: Vec::new(),
             downstream_conns_per_peer: DEFAULT_DOWNSTREAM_CONNS_PER_PEER,
             max_memory_bytes: 0,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
@@ -320,6 +347,10 @@ pub struct StreamManagerConfig {
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
     pub otlp_endpoint: String,
+    /// Optional HTTP health & cluster drain-safety port (`0` = disabled; e.g. `9810`
+    /// serves `GET /healthz`, `GET /readyz`, and `GET /cluster/drain-safe` on
+    /// `{bind_ip}:{health_port}` — `CARBON-009`).
+    pub health_port: u16,
 }
 
 impl std::fmt::Debug for StreamManagerConfig {
@@ -349,6 +380,7 @@ impl std::fmt::Debug for StreamManagerConfig {
                 &self.flush_staleness_threshold_ms,
             )
             .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("health_port", &self.health_port)
             .finish()
     }
 }
@@ -371,6 +403,7 @@ impl Default for StreamManagerConfig {
             leadership_lease_duration_secs: 10,
             flush_staleness_threshold_ms: default_flush_staleness_threshold_ms(),
             otlp_endpoint: String::new(),
+            health_port: 0,
         }
     }
 }

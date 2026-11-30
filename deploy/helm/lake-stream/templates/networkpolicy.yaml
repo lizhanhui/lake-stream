@@ -26,6 +26,19 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.streamManager.port }}
+    {{- if gt (int .Values.streamManager.healthPort) 0 }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- range .Values.networkPolicy.metricsCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.healthPort }}
+    {{- end }}
   egress:
     # DNS resolution
     - ports:
@@ -115,7 +128,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # RPC to StreamManager
+    # RPC & cluster drain-safety health checks to StreamManager
     - to:
         - podSelector:
             matchLabels:
@@ -124,6 +137,18 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.streamManager.port }}
+        {{- if gt (int .Values.streamManager.healthPort) 0 }}
+        - protocol: TCP
+          port: {{ .Values.streamManager.healthPort }}
+        {{- end }}
+    {{- if .Values.extentNode.topologyDiscovery.enabled }}
+    # Kubernetes API server egress for per-pod Node topology label discovery (`CARBON-010`)
+    - ports:
+        {{- range .Values.networkPolicy.kubernetesApiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
     # Peer-to-peer replication between ExtentNodes
     - to:
         - podSelector:

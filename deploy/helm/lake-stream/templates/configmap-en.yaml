@@ -9,14 +9,54 @@ data:
   entrypoint.sh: |
     #!/bin/bash
     set -euo pipefail
+
+    # Dynamic per-pod fault-domain discovery from the host Kubernetes Node labels (`CARBON-010`).
+    # Explicit AVAILABILITY_ZONE / PLACEMENT_GROUP env vars override discovered labels.
+    AZ="${AVAILABILITY_ZONE:-}"
+    PG="${PLACEMENT_GROUP:-}"
+    {{- if .Values.extentNode.topologyDiscovery.enabled }}
+    if { [ -z "${AZ}" ] || [ -z "${PG}" ]; } \
+       && [ -n "${NODE_NAME:-}" ] \
+       && [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ] \
+       && [ -n "${KUBERNETES_SERVICE_HOST:-}" ] \
+       && [ -n "${KUBERNETES_SERVICE_PORT:-}" ] \
+       && command -v curl >/dev/null 2>&1; then
+      K8S_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+      NODE_JSON="$(curl -fsS --max-time 3 \
+        --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+        -H "Authorization: Bearer ${K8S_TOKEN}" \
+        "https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}/api/v1/nodes/${NODE_NAME}" 2>/dev/null || true)"
+      if [ -n "${NODE_JSON}" ]; then
+        extract_label() {
+          local key_re="${1//./\\.}"
+          printf '%s\n' "${NODE_JSON}" \
+            | sed -n "s|.*\"${key_re}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*|\1|p" \
+            | head -n 1
+        }
+        if [ -z "${AZ}" ]; then
+          AZ="$(extract_label {{ .Values.extentNode.topologyDiscovery.zoneLabel | quote }})"
+          if [ -z "${AZ}" ]; then
+            AZ="$(extract_label "failure-domain.beta.kubernetes.io/zone")"
+          fi
+        fi
+        if [ -z "${PG}" ]; then
+          PG="$(extract_label {{ .Values.extentNode.topologyDiscovery.placementGroupLabel | quote }})"
+        fi
+      fi
+    fi
+    {{- end }}
+
     cat > /tmp/config.toml <<EOF
     node_id = "${POD_NAME}"
-    availability_zone = "${AVAILABILITY_ZONE:-}"
-    placement_group = "${PLACEMENT_GROUP:-}"
+    availability_zone = "${AZ}"
+    placement_group = "${PG}"
     bind_ip = "0.0.0.0"
     port = {{ .Values.extentNode.port | int64 }}
     advertise_ip = "${POD_IP}"
     stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port | int64 }}"]
+    {{- if gt (int .Values.streamManager.healthPort) 0 }}
+    stream_manager_health_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.healthPort | int64 }}"]
+    {{- end }}
     heartbeat_interval_ms = {{ .Values.extentNode.heartbeatIntervalMs | int64 }}
     downstream_conns_per_peer = {{ .Values.extentNode.downstreamConnsPerPeer | int64 }}
     max_memory_bytes = {{ .Values.extentNode.maxMemoryBytes | int64 }}
@@ -33,6 +73,9 @@ data:
     s3_multipart_part_size = {{ .Values.extentNode.s3.multipartPartSize | int64 }}
     s3_multipart_concurrency = {{ .Values.extentNode.s3.multipartConcurrency | int64 }}
     s3_flush_concurrency = {{ .Values.extentNode.s3.flushConcurrency | int64 }}
+    s3_connect_timeout_secs = {{ .Values.extentNode.s3.connectTimeoutSecs | int64 }}
+    s3_read_timeout_secs = {{ .Values.extentNode.s3.readTimeoutSecs | int64 }}
+    s3_operation_attempt_timeout_secs = {{ .Values.extentNode.s3.operationAttemptTimeoutSecs | int64 }}
     metrics_port = {{ .Values.extentNode.metricsPort | int64 }}
     otlp_endpoint = {{ .Values.extentNode.observability.otlpEndpoint | quote }}
     otlp_metrics_endpoint = {{ .Values.extentNode.observability.otlpMetricsEndpoint | quote }}

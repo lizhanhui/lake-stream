@@ -1,5 +1,7 @@
 use std::error::Error;
+use std::time::Duration;
 
+use aws_config::timeout::TimeoutConfig;
 use aws_sdk_s3::{self as s3, primitives::ByteStreamError};
 use bytes::Bytes;
 use common::config::ExtentNodeConfig;
@@ -28,6 +30,7 @@ pub struct S3Client {
     multipart_threshold: usize,
     part_size: usize,
     concurrency: usize,
+    attempt_timeout: Duration,
 }
 
 impl S3Client {
@@ -45,8 +48,18 @@ impl S3Client {
         }
         let aws_config = loader.load().await;
 
+        let connect_timeout = Duration::from_secs(config.s3_connect_timeout_secs.max(1));
+        let read_timeout = Duration::from_secs(config.s3_read_timeout_secs.max(1));
+        let attempt_timeout = Duration::from_secs(config.s3_operation_attempt_timeout_secs.max(1));
+        let timeout_config = TimeoutConfig::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .operation_attempt_timeout(attempt_timeout)
+            .build();
+
         let mut builder = s3::config::Builder::from(&aws_config);
         builder.set_force_path_style(Some(config.s3_path_style));
+        builder.set_timeout_config(Some(timeout_config));
 
         let client = s3::Client::from_conf(builder.build());
 
@@ -57,7 +70,7 @@ impl S3Client {
 
         info!(
             "S3Client initialized: profile={}, bucket={}, namespace={}, path_style={}, compression={:?}, \
-             multipart_threshold={}, part_size={}, concurrency={}",
+             multipart_threshold={}, part_size={}, concurrency={}, timeouts=(connect={:?}, read={:?}, attempt={:?})",
             config.s3_profile,
             config.s3_bucket,
             config.s3_namespace,
@@ -66,6 +79,9 @@ impl S3Client {
             config.s3_multipart_threshold,
             config.s3_multipart_part_size,
             config.s3_multipart_concurrency,
+            connect_timeout,
+            read_timeout,
+            attempt_timeout,
         );
 
         Some(Self {
@@ -76,7 +92,13 @@ impl S3Client {
             multipart_threshold: config.s3_multipart_threshold,
             part_size: config.s3_multipart_part_size,
             concurrency: config.s3_multipart_concurrency,
+            attempt_timeout,
         })
+    }
+
+    /// Configured per-attempt operation timeout (`CARBON-008`).
+    pub fn attempt_timeout(&self) -> Duration {
+        self.attempt_timeout
     }
 
     /// Upload data to S3 at the given key.

@@ -26,7 +26,7 @@ use tokio::time::interval;
 use crate::downstream::DownstreamPool;
 use crate::metrics::{
     NodeMetricLabels, OtlpMetricsHandle, ResourceSampler, init_otlp_metrics,
-    spawn_prometheus_server,
+    spawn_prometheus_server_with_readiness,
 };
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
@@ -41,6 +41,8 @@ use server::RequestHandler;
 pub struct ExtentNode {
     /// The address this ExtentNode is listening on.
     addr: SocketAddr,
+    /// Optional Prometheus/health HTTP listener address (when `metrics_port > 0`).
+    metrics_addr: Option<SocketAddr>,
     /// Shared extent store (used on graceful shutdown to reconcile unflushed sealed extents).
     store: Arc<ExtentNodeStore>,
     /// Shutdown signal sender — stops accept loop and periodic tick task first.
@@ -195,23 +197,30 @@ impl ExtentNode {
             placement_group: config.placement_group.clone(),
         };
         let resource_sampler = Arc::new(ResourceSampler::new());
-        if config.metrics_port > 0 {
+        let metrics_addr = if config.metrics_port > 0 {
             let metrics_bind = format!("{}:{}", config.bind_ip, config.metrics_port);
-            match spawn_prometheus_server(
+            match spawn_prometheus_server_with_readiness(
                 &metrics_bind,
                 Arc::clone(&store),
                 Arc::clone(&resource_sampler),
                 metric_labels.clone(),
+                config.stream_manager_health_addrs.clone(),
                 shutdown_tx.subscribe(),
             )
             .await
             {
-                Ok((_addr, handle)) => task_handles.push(handle),
+                Ok((bound_addr, handle)) => {
+                    task_handles.push(handle);
+                    Some(bound_addr)
+                }
                 Err(e) => {
                     log::warn!("failed to bind Prometheus metrics server on {metrics_bind}: {e}");
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
         let otlp_metrics = init_otlp_metrics(
             &config.otlp_metrics_endpoint,
             config.metrics_export_interval_secs,
@@ -277,6 +286,7 @@ impl ExtentNode {
 
         ExtentNode {
             addr: local_addr,
+            metrics_addr,
             store,
             shutdown_tx,
             task_handles,
@@ -291,6 +301,11 @@ impl ExtentNode {
     /// The address this ExtentNode is listening on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The Prometheus/health HTTP server address, if enabled (`metrics_port > 0`).
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     /// Gracefully stop the ExtentNode:

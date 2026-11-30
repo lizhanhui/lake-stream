@@ -29,6 +29,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- if and .Values.extentNode.topologyDiscovery.enabled .Values.extentNode.topologyDiscovery.serviceAccountCreate }}
+      serviceAccountName: {{ .Release.Name }}-extent-node
+      {{- end }}
       terminationGracePeriodSeconds: {{ .Values.extentNode.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
@@ -100,6 +103,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             {{- if .Values.extentNode.availabilityZone }}
             - name: AVAILABILITY_ZONE
               value: {{ .Values.extentNode.availabilityZone | quote }}
@@ -125,6 +132,25 @@ spec:
             - name: entrypoint
               mountPath: /etc/lake-stream
               readOnly: true
+          {{- if gt (int .Values.extentNode.metricsPort) 0 }}
+          # Cluster drain-safety readiness gate (`CARBON-009`): holds rolling restarts
+          # until zero single-copy unflushed S3 sealed extents or degraded active S3
+          # streams remain.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- else }}
           readinessProbe:
             tcpSocket:
               port: rpc
@@ -135,6 +161,7 @@ spec:
               port: rpc
             initialDelaySeconds: 15
             periodSeconds: 10
+          {{- end }}
           {{- with .Values.extentNode.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

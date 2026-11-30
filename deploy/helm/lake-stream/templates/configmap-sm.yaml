@@ -25,5 +25,6 @@ data:
     leadership_lease_duration_secs = {{ .Values.streamManager.leadershipLeaseDurationSecs | int64 }}
     flush_staleness_threshold_ms = {{ .Values.streamManager.flushStalenessThresholdMs | int64 }}
     otlp_endpoint = {{ .Values.streamManager.otlpEndpoint | quote }}
+    health_port = {{ .Values.streamManager.healthPort | int64 }}
     EOF
     exec /app/stream-manager --config /tmp/config.toml

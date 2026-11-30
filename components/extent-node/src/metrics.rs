@@ -515,7 +515,59 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
     out
 }
 
-/// Spawn a lightweight Prometheus HTTP/1.1 `/metrics` server on `bind_addr`.
+/// Query StreamManager's HTTP `/cluster/drain-safe` endpoint (`CARBON-009`)
+/// across configured `sm_health_addrs` (e.g. `["stream-manager:9810"]`).
+/// Returns `Ok(())` when any reachable SM reports HTTP 200 (`safe=true`), or
+/// `Err(reason)` if the cluster has at-risk single-copy S3 extents or SM is unreachable.
+async fn check_cluster_drain_safe(sm_health_addrs: &[String]) -> Result<(), String> {
+    let mut last_err = String::from("no StreamManager health endpoint reachable");
+    for raw_addr in sm_health_addrs {
+        let host_port = raw_addr
+            .strip_prefix("http://")
+            .unwrap_or(raw_addr)
+            .trim_end_matches('/');
+        if host_port.is_empty() {
+            continue;
+        }
+        let req = format!(
+            "GET /cluster/drain-safe HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        );
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut conn = tokio::net::TcpStream::connect(host_port)
+                .await
+                .map_err(|e| format!("connect {host_port}: {e}"))?;
+            conn.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write {host_port}: {e}"))?;
+            let mut buf = Vec::with_capacity(256);
+            conn.read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("read {host_port}: {e}"))?;
+            let text = String::from_utf8_lossy(&buf);
+            let status_line = text.lines().next().unwrap_or("");
+            let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+            if status_line.contains(" 200 ") {
+                Ok(())
+            } else {
+                Err(if body.is_empty() {
+                    format!("{host_port}: {status_line}")
+                } else {
+                    body.to_string()
+                })
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = format!("timeout querying {host_port}/cluster/drain-safe"),
+        }
+    }
+    Err(last_err)
+}
+
+/// Spawn a lightweight Prometheus HTTP/1.1 `/metrics`, `/healthz`, and `/readyz`
+/// server on `bind_addr`.
 ///
 /// Returns the bound local address (useful when `port = 0` in tests) and a task
 /// handle that stops cleanly when `shutdown_rx` fires.
@@ -524,11 +576,33 @@ pub async fn spawn_prometheus_server(
     store: Arc<ExtentNodeStore>,
     sampler: Arc<ResourceSampler>,
     labels: NodeMetricLabels,
+    shutdown_rx: broadcast::Receiver<()>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_prometheus_server_with_readiness(
+        bind_addr,
+        store,
+        sampler,
+        labels,
+        Vec::new(),
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Like [`spawn_prometheus_server`], but gates `GET /readyz` on StreamManager's
+/// `/cluster/drain-safe` check when `sm_health_addrs` is non-empty (`CARBON-009`).
+pub async fn spawn_prometheus_server_with_readiness(
+    bind_addr: &str,
+    store: Arc<ExtentNodeStore>,
+    sampler: Arc<ResourceSampler>,
+    labels: NodeMetricLabels,
+    sm_health_addrs: Vec<String>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     info!("ExtentNode Prometheus metrics server listening on http://{local_addr}/metrics");
+    let sm_health_addrs = Arc::new(sm_health_addrs);
 
     let handle = tokio::spawn(async move {
         loop {
@@ -547,6 +621,7 @@ pub async fn spawn_prometheus_server(
             let store = Arc::clone(&store);
             let sampler = Arc::clone(&sampler);
             let labels = labels.clone();
+            let sm_health_addrs = Arc::clone(&sm_health_addrs);
             tokio::spawn(async move {
                 let mut req_buf = [0u8; 1024];
                 let n =
@@ -573,6 +648,22 @@ pub async fn spawn_prometheus_server(
                         )
                     }
                     "/healthz" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
+                    "/readyz" => {
+                        if sm_health_addrs.is_empty() {
+                            ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string())
+                        } else {
+                            match check_cluster_drain_safe(&sm_health_addrs).await {
+                                Ok(()) => {
+                                    ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string())
+                                }
+                                Err(reason) => (
+                                    "503 Service Unavailable",
+                                    "text/plain; charset=utf-8",
+                                    format!("not ready: {reason}\n"),
+                                ),
+                            }
+                        }
+                    }
                     _ => (
                         "404 Not Found",
                         "text/plain; charset=utf-8",
