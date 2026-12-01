@@ -47,10 +47,16 @@ zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
 flatbuffers = "25.2.10"
 
+[workspace.package]
+version = "0.13.0"
+edition = "2024"
+rust-version = "1.95"
+
 [package]
 name = "lake-stream"
-version = "0.1.0"
-edition = "2024"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
 
 [dependencies]
 tokio = { workspace = true }

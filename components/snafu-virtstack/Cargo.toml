@@ -1,7 +1,8 @@
 [package]
 name = "snafu-virtstack"
-version = "0.1.0"
-edition = "2024"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
 description = "A lightweight, efficient error handling library for Rust that implements virtual stack traces following GreptimeDB's error handling approach"
 license = "Apache-2.0"
 publish = false

@@ -1,6 +1,6 @@
 # ── Builder stage ─────────────────────────────────────────────────────────────
 # Pin explicit base image versions instead of mutable `latest` tags.
-ARG RUST_IMAGE=rust:1.93-trixie
+ARG RUST_IMAGE=rust:1.95-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
 ARG FLATC_VERSION=25.2.10
 ARG BUILD_BENCHMARK=false
