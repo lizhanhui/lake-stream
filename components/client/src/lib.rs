@@ -2197,7 +2197,7 @@ impl ClusterClient {
                         stream_id,
                         timestamp_ms,
                         None,
-                        0,
+                        seek_res.trim_offset,
                         0,
                         None,
                     )

@@ -285,6 +285,7 @@ impl ExtentNodeStore {
             return match stream.lookup_timestamp_primary(
                 epoch,
                 replica.is_standalone(),
+                min_offset,
                 timestamp_ms,
             ) {
                 PrimaryTimestampLookup::Resolved {
@@ -348,7 +349,19 @@ impl ExtentNodeStore {
         };
 
         let resolved = match in_mem_res {
-            Some(Ok(found)) => Ok(found),
+            Some(Ok(Some((offset, timestamp_ms)))) => {
+                Ok(crate::s3_reader::S3TimestampLookup::Found {
+                    offset,
+                    timestamp_ms,
+                })
+            }
+            Some(Ok(None)) => Ok(crate::s3_reader::S3TimestampLookup::NotFound {
+                end_offset: Offset(if max_offset > 0 {
+                    max_offset
+                } else {
+                    fallback_end
+                }),
+            }),
             other => {
                 if let Some(ref key) = explicit_s3_key
                     && let Some(s3_client) = self.s3_client.get()
@@ -411,25 +424,24 @@ impl ExtentNodeStore {
         };
 
         match resolved {
-            Ok(Some((offset, matched_ts))) => Frame::new(
+            Ok(crate::s3_reader::S3TimestampLookup::Found {
+                offset,
+                timestamp_ms,
+            }) => Frame::new(
                 VariableHeader::LookupTimestampResp {
                     request_id,
                     stream_id,
                     offset,
-                    matched_timestamp_ms: Some(matched_ts),
+                    matched_timestamp_ms: Some(timestamp_ms),
                     need_sm_fallback: false,
                 },
                 None,
             ),
-            Ok(None) => Frame::new(
+            Ok(crate::s3_reader::S3TimestampLookup::NotFound { end_offset }) => Frame::new(
                 VariableHeader::LookupTimestampResp {
                     request_id,
                     stream_id,
-                    offset: Offset(if max_offset > 0 {
-                        max_offset
-                    } else {
-                        fallback_end
-                    }),
+                    offset: end_offset,
                     matched_timestamp_ms: None,
                     need_sm_fallback: false,
                 },
