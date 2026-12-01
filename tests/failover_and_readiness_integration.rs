@@ -2124,3 +2124,229 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     en_s1.stop().await;
     en_s2.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already_ready() {
+    // Deterministic regression test for the concurrent seal + RegisterExtent race:
+    // 1. Stale-seal path (`ensure_epoch_primary_ready`) when a delayed/redundant
+    //    `RegisterExtent(E)` arrives after another SM already marked `E` ready
+    //    (`primary_ready = 1`) and a subsequent `SealExtentNodePrepare(E)` fenced
+    //    `E` on the EN BEFORE `E -> E+1` commits in MySQL.
+    // 2. Winning-seal path (`seal_and_advance_epoch`) under the same window.
+    // 3. Direct `seal(E)` on a never-activated (`primary_ready = 0`) epoch whose
+    //    replicas have not received `RegisterExtent(E)` yet replaces `E` atomically
+    //    via `bump_epoch_if_unready` without poisoning `sealed_epochs`, and
+    //    `bump_epoch_if_unready` refuses once `primary_ready = 1`.
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::Framed;
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 60_000,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(400)).await;
+
+    // Mock EN that simulates the exact race window upon receiving `RegisterExtent`:
+    // marks the target extent `primary_ready = 1` (as a concurrent SM would have done)
+    // and rejects `RegisterExtent` with `EpochStale: "epoch has already been sealed"`
+    // (as an EN fenced by an in-flight Phase 1 `SealExtentNodePrepare` before DB commit
+    // of `E -> E+1` would reply).
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap().to_string();
+    let meta_srv = meta.clone();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((sock, _)) = mock_listener.accept().await {
+            let meta_conn = meta_srv.clone();
+            tokio::spawn(async move {
+                let mut framed = Framed::new(sock, rpc::codec::FrameCodec);
+                while let Some(Ok(frame)) = framed.next().await {
+                    if let rpc::frame::VariableHeader::RegisterExtent {
+                        extent_id, config, ..
+                    } = frame.variable_header
+                    {
+                        meta_conn
+                            .mark_extent_primary_ready(config.stream_id, extent_id)
+                            .await
+                            .unwrap();
+                        let resp = rpc::frame::Frame::error_from_request(
+                            &frame,
+                            common::types::ErrorCode::EpochStale,
+                            "epoch has already been sealed",
+                            extent_id,
+                        );
+                        let _ = framed.send(resp).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    // ── Part 1: Stale-seal path (`ensure_epoch_primary_ready`) ──
+    let (s1, e1, _, _) = cluster
+        .create_stream(
+            "race-stale-seal-already-ready",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let res1 = meta
+        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 0, &[(mock_addr.clone(), 0)], &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        res1,
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch: Epoch(2),
+            ..
+        }
+    ));
+
+    let (ep1, pri1) = sm_client
+        .seal(s1, Epoch(1))
+        .await
+        .expect("stale seal must succeed when epoch is already primary_ready despite sealed-epoch rejection");
+    assert_eq!(ep1, Epoch(2));
+    assert_eq!(pri1, mock_addr);
+
+    // ── Part 2: Winning-seal path (`seal_and_advance_epoch`) ──
+    let (s2, _, _, _) = cluster
+        .create_stream(
+            "race-winning-seal-already-ready",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    // Register mock EN with high available memory and depress real EN metrics so
+    // the allocator picks mock_addr for Epoch(2).
+    meta.register_node("mock-sealed-en", &mock_addr, 60_000, "", "")
+        .await
+        .unwrap();
+    meta.persist_node_metrics(
+        "mock-sealed-en",
+        &common::types::NodeMetrics {
+            available_memory_bytes: 100 * 1024 * 1024 * 1024,
+            total_memory_bytes: 100 * 1024 * 1024 * 1024,
+            appends_per_sec: 0,
+            active_extent_count: 0,
+            bytes_written_per_sec: 0,
+        },
+    )
+    .await
+    .unwrap();
+    for node in meta.get_alive_nodes().await.unwrap() {
+        if node.node_id != "mock-sealed-en" {
+            meta.persist_node_metrics(
+                &node.node_id,
+                &common::types::NodeMetrics {
+                    available_memory_bytes: 0,
+                    total_memory_bytes: 1,
+                    appends_per_sec: 1_000_000,
+                    active_extent_count: 10_000,
+                    bytes_written_per_sec: 1_000_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let (ep2, pri2) = sm_client
+        .seal(s2, Epoch(1))
+        .await
+        .expect("winning seal must succeed when epoch is already primary_ready despite sealed-epoch rejection");
+    assert_eq!(ep2, Epoch(2));
+    assert_eq!(pri2, mock_addr);
+
+    // Mark mock-sealed-en dead so Part 3 allocates onto the real EN.
+    meta.mark_node_dead("mock-sealed-en").await.unwrap();
+
+    // ── Part 3: Sealing an unready (`primary_ready = 0`) epoch directly does not wedge EN ──
+    let (s3, e3, _, en_addr) = cluster
+        .create_stream(
+            "race-seal-unready-epoch",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster
+        .append(s3, Bytes::from_static(b"s3-before-unready"))
+        .await
+        .unwrap();
+    // Create an unready Epoch(2) pointing at `en_addr` WITHOUT registering Epoch(2) on `en`.
+    let res3 = meta
+        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, &[(en_addr.clone(), 0)], &[])
+        .await
+        .unwrap();
+    let e3_unready = match res3 {
+        stream_manager::metadata::EpochSealResult::Sealed { new_extent_id, .. } => new_extent_id,
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+
+    // Sealing Epoch(2) directly must atomically replace it with Epoch(3) on `en_addr`
+    // without sending `SealExtentNodePrepare(2)` (which would return UnknownStream).
+    let (ep3, pri3) = sm_client
+        .seal(s3, Epoch(2))
+        .await
+        .expect("direct seal of unready epoch must atomically advance without wedging");
+    assert_eq!(ep3, Epoch(3));
+    assert_eq!(pri3, en_addr);
+
+    let r_after = cluster
+        .append(s3, Bytes::from_static(b"s3-on-epoch-3"))
+        .await
+        .expect("append on replacement Epoch(3) must succeed");
+    assert_eq!(r_after.epoch, Epoch(3));
+    assert_eq!(r_after.offset, Offset(1));
+
+    // And `bump_epoch_if_unready` must refuse once the active extent is `primary_ready = 1`.
+    let active_e3 = meta.get_active_extent(s3).await.unwrap().unwrap();
+    assert!(active_e3.primary_ready);
+    let refused = meta
+        .bump_epoch_if_unready(
+            s3,
+            Epoch(3),
+            active_e3.extent_id,
+            active_e3.start_offset,
+            &[(en_addr.clone(), 0)],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused,
+        stream_manager::metadata::EpochSealResult::ExtentAlreadyReady
+    ));
+    let _ = e3_unready;
+
+    mock_task.abort();
+    sm.stop().await;
+    en.stop().await;
+}

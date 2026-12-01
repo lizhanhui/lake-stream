@@ -51,6 +51,18 @@ pub struct SealResolution {
     pub failed_addrs: Vec<String>,
 }
 
+/// Classification of a `register_epoch_replicas` failure against authoritative
+/// MySQL state.
+enum RegisterRecovery {
+    /// Another SM already bumped `stream.epoch` past the epoch we tried to register.
+    EpochAdvanced(Epoch),
+    /// Another SM already confirmed all replicas of this epoch (`primary_ready = 1`);
+    /// our redundant `RegisterExtent` raced with a subsequent seal of the same epoch.
+    AlreadyReady,
+    /// The epoch is still current and still unready — propagate the registration error.
+    StillUnready,
+}
+
 /// Persistent per-ExtentNode TCP connection pool for StreamManager control RPCs.
 ///
 /// Eliminates ephemeral `TIME_WAIT` socket churn during failovers/flushes and
@@ -1724,9 +1736,46 @@ impl StreamManagerStore {
         completed
     }
 
-    /// Ensure that `stream_id`'s active extent for `epoch` has been registered on
-    /// its Primary (`primary_ready = 1`) before returning the Primary address to
-    /// callers.
+    /// Classify a `register_epoch_replicas` failure for `(stream_id, epoch)` by
+    /// inspecting authoritative metadata:
+    /// - If `stream.epoch` already advanced past `epoch`, the caller should
+    ///   confirm readiness on the newer epoch instead.
+    /// - If `epoch` is still current in MySQL AND its extent is already marked
+    ///   `primary_ready = 1`, another SM already finished registering all
+    ///   replicas of `epoch` — our redundant `RegisterExtent` merely raced with
+    ///   a subsequent Phase 1 `SealExtentNodePrepare` (which fenced `epoch` on
+    ///   the EN before committing `epoch -> epoch + 1` in MySQL).
+    /// - Otherwise, `epoch` is genuinely still unready and the error must be
+    ///   propagated.
+    async fn classify_register_failure(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<RegisterRecovery, StorageError> {
+        let latest = self.store.get_stream_epoch(stream_id).await?;
+        if latest.0 > epoch.0 {
+            return Ok(RegisterRecovery::EpochAdvanced(latest));
+        }
+        if self
+            .store
+            .get_latest_extent_at_epoch(stream_id, epoch)
+            .await?
+            .is_some_and(|ext| ext.primary_ready)
+        {
+            return Ok(RegisterRecovery::AlreadyReady);
+        }
+        // Re-check stream epoch once in case a concurrent seal committed
+        // `epoch -> epoch + 1` between the two queries above.
+        let latest = self.store.get_stream_epoch(stream_id).await?;
+        if latest.0 > epoch.0 {
+            return Ok(RegisterRecovery::EpochAdvanced(latest));
+        }
+        Ok(RegisterRecovery::StillUnready)
+    }
+
+    /// Ensure the active extent at `epoch` (or a newer epoch if the stream
+    /// advances concurrently) has been registered and acknowledged (`primary_ready = 1`)
+    /// before returning the Primary address to any caller.
     ///
     /// Fast path: when `primary_ready == 1`, returns immediately with zero RPCs.
     /// Recovery path: when `primary_ready == 0` (e.g., winning manager crashed or
@@ -1739,7 +1788,7 @@ impl StreamManagerStore {
         stream_id: StreamId,
         mut epoch: Epoch,
     ) -> Result<(Epoch, String), StorageError> {
-        for _ in 0..4 {
+        for _ in 0..16 {
             let replicas = self.store.get_replicas(stream_id, epoch).await?;
             let primary_addr = replicas
                 .iter()
@@ -1818,16 +1867,28 @@ impl StreamManagerStore {
                         )
                         .await
                     {
+                        match self.classify_register_failure(stream_id, epoch).await? {
+                            RegisterRecovery::EpochAdvanced(latest) => {
+                                epoch = latest;
+                                continue;
+                            }
+                            RegisterRecovery::AlreadyReady => {
+                                return Ok((epoch, primary_addr));
+                            }
+                            RegisterRecovery::StillUnready => return Err(e),
+                        }
+                    }
+                    if !self
+                        .store
+                        .mark_extent_primary_ready_if_current(stream_id, ext.extent_id, epoch)
+                        .await?
+                    {
                         let latest = self.store.get_stream_epoch(stream_id).await?;
                         if latest.0 > epoch.0 {
                             epoch = latest;
                             continue;
                         }
-                        return Err(e);
                     }
-                    self.store
-                        .mark_extent_primary_ready(stream_id, ext.extent_id)
-                        .await?;
                     info!(
                         "primary readiness confirmed for stream {} epoch {} extent {} on {}",
                         stream_id, epoch, ext.extent_id, primary_addr
@@ -1912,8 +1973,9 @@ impl StreamManagerStore {
     }
 
     /// Replace an unready (`primary_ready = 0`) epoch that contains a dead replica
-    /// by advancing to a fresh epoch on surviving alive nodes. Safe because no
-    /// client has ever discovered or written to an unready extent.
+    /// by advancing to a fresh epoch on surviving alive nodes. Safe because
+    /// `bump_epoch_if_unready` verifies `primary_ready = 0` atomically inside the
+    /// MySQL transaction before advancing the epoch.
     async fn reallocate_unready_epoch(
         &self,
         stream_id: StreamId,
@@ -1921,8 +1983,28 @@ impl StreamManagerStore {
         extent_id: ExtentId,
         start_offset: u64,
     ) -> Result<(), StorageError> {
+        let _ = self
+            .try_replace_unready_epoch(stream_id, expected_epoch, extent_id, start_offset)
+            .await?;
+        Ok(())
+    }
+
+    /// Atomically replace a never-activated (`primary_ready = 0`) epoch with a
+    /// fresh successor epoch on surviving alive nodes without issuing Phase 1
+    /// `SealExtentNodePrepare` against potentially uninitialized replicas.
+    ///
+    /// Returns `Ok(None)` if the target extent already flipped to
+    /// `primary_ready = 1` concurrently (so `seal_and_advance_epoch` can fall
+    /// through to normal Phase 1 sealing) or if the stream no longer exists.
+    async fn try_replace_unready_epoch(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+    ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let rf = stream_row.replication_factor as usize;
         let quorum = rf / 2 + 1;
@@ -1941,16 +2023,22 @@ impl StreamManagerStore {
 
         match self
             .store
-            .bump_epoch_and_seal_allocate(
+            .bump_epoch_if_unready(
                 stream_id,
                 expected_epoch,
                 extent_id,
                 start_offset,
                 &new_replicas,
-                &[],
             )
             .await?
         {
+            EpochSealResult::ExtentAlreadyReady => Ok(None),
+            EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
+                let (effective_epoch, primary_addr) = self
+                    .ensure_epoch_primary_ready(stream_id, current_epoch)
+                    .await?;
+                Ok(Some((effective_epoch, Offset(0), primary_addr)))
+            }
             EpochSealResult::Sealed {
                 new_epoch,
                 new_extent_id,
@@ -1968,6 +2056,7 @@ impl StreamManagerStore {
                     start_offset,
                     effective_end_offset,
                 );
+                let new_primary_addr = new_replicas[0].0.clone();
                 let config = StreamConfig {
                     stream_id,
                     replication_factor: new_replicas.len() as u8,
@@ -1981,23 +2070,53 @@ impl StreamManagerStore {
                         enable_extent_pool: stream_row.enable_extent_pool,
                     },
                 };
-                self.register_epoch_replicas(
-                    config,
-                    new_extent_id,
-                    effective_end_offset,
-                    &new_replicas,
-                )
-                .await?;
-                self.store
-                    .mark_extent_primary_ready(stream_id, new_extent_id)
-                    .await?;
+                if let Err(e) = self
+                    .register_epoch_replicas(
+                        config,
+                        new_extent_id,
+                        effective_end_offset,
+                        &new_replicas,
+                    )
+                    .await
+                {
+                    match self.classify_register_failure(stream_id, new_epoch).await? {
+                        RegisterRecovery::EpochAdvanced(latest) => {
+                            let (confirmed_epoch, primary_addr) =
+                                self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                            return Ok(Some((confirmed_epoch, Offset(0), primary_addr)));
+                        }
+                        RegisterRecovery::AlreadyReady => {
+                            return Ok(Some((
+                                new_epoch,
+                                Offset(effective_end_offset),
+                                new_primary_addr,
+                            )));
+                        }
+                        RegisterRecovery::StillUnready => return Err(e),
+                    }
+                }
+                if !self
+                    .store
+                    .mark_extent_primary_ready_if_current(stream_id, new_extent_id, new_epoch)
+                    .await?
+                {
+                    let latest = self.store.get_stream_epoch(stream_id).await?;
+                    if latest.0 > new_epoch.0 {
+                        let (confirmed_epoch, primary_addr) =
+                            self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                        return Ok(Some((confirmed_epoch, Offset(0), primary_addr)));
+                    }
+                }
                 info!(
-                    "reallocate_unready_epoch: replaced unready stream {} epoch {} with epoch {} extent {}",
+                    "try_replace_unready_epoch: replaced unready stream {} epoch {} with epoch {} extent {}",
                     stream_id, expected_epoch, new_epoch, new_extent_id
                 );
-                Ok(())
+                Ok(Some((
+                    new_epoch,
+                    Offset(effective_end_offset),
+                    new_primary_addr,
+                )))
             }
-            EpochSealResult::EpochAlreadyAdvanced { .. } => Ok(()),
         }
     }
 
@@ -2082,6 +2201,25 @@ impl StreamManagerStore {
                     .ensure_epoch_primary_ready(stream_id, latest_epoch)
                     .await?;
                 return Ok((effective_epoch, Offset(0), primary_addr));
+            }
+        } else if !active.primary_ready {
+            // `expected_epoch` has never been published to clients (`primary_ready == 0`).
+            // Replace it atomically under `primary_ready = 0` fencing rather than sending
+            // `SealExtentNodePrepare` to replicas that may not have received `RegisterExtent`
+            // yet (which would fence `expected_epoch` on the EN and wedge readiness if
+            // Phase 1 fails with `UnknownStream`). If `primary_ready` flipped to `1`
+            // concurrently, `try_replace_unready_epoch` returns `Ok(None)` and we fall
+            // through to normal Phase 1 sealing.
+            if let Some(res) = self
+                .try_replace_unready_epoch(
+                    stream_id,
+                    expected_epoch,
+                    active.extent_id,
+                    active.start_offset,
+                )
+                .await?
+            {
+                return Ok(res);
             }
         }
 
@@ -2171,6 +2309,9 @@ impl StreamManagerStore {
                     .ensure_epoch_primary_ready(stream_id, current_epoch)
                     .await?;
                 Ok((effective_epoch, Offset(0), primary_addr))
+            }
+            EpochSealResult::ExtentAlreadyReady => {
+                unreachable!("bump_epoch_and_seal_allocate never returns ExtentAlreadyReady")
             }
             EpochSealResult::Sealed {
                 new_epoch,
@@ -2263,18 +2404,31 @@ impl StreamManagerStore {
                     )
                     .await
                 {
+                    match self.classify_register_failure(stream_id, new_epoch).await? {
+                        RegisterRecovery::EpochAdvanced(latest) => {
+                            let (confirmed_epoch, primary_addr) =
+                                self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                            return Ok((confirmed_epoch, Offset(0), primary_addr));
+                        }
+                        RegisterRecovery::AlreadyReady => {
+                            return Ok((new_epoch, Offset(effective_end_offset), new_primary_addr));
+                        }
+                        RegisterRecovery::StillUnready => return Err(e),
+                    }
+                }
+
+                if !self
+                    .store
+                    .mark_extent_primary_ready_if_current(stream_id, new_extent_id, new_epoch)
+                    .await?
+                {
                     let latest = self.store.get_stream_epoch(stream_id).await?;
                     if latest.0 > new_epoch.0 {
                         let (confirmed_epoch, primary_addr) =
                             self.ensure_epoch_primary_ready(stream_id, latest).await?;
                         return Ok((confirmed_epoch, Offset(0), primary_addr));
                     }
-                    return Err(e);
                 }
-
-                self.store
-                    .mark_extent_primary_ready(stream_id, new_extent_id)
-                    .await?;
 
                 Ok((new_epoch, Offset(effective_end_offset), new_primary_addr))
             }
