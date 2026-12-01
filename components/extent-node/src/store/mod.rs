@@ -455,9 +455,9 @@ impl ExtentNodeStore {
 
         // S3 cold-read cache stats
         let cache_stats = self.s3_read_cache.stats();
-        snap.s3_read_cache_headers = cache_stats.cached_headers as u64;
+        snap.s3_read_cache_headers = cache_stats.cached_footers as u64;
         snap.s3_read_cache_chunks = cache_stats.cached_chunks as u64;
-        snap.s3_read_cache_bytes = cache_stats.cached_bytes;
+        snap.s3_read_cache_bytes = cache_stats.cached_bytes + cache_stats.cached_footer_bytes;
 
         snap
     }

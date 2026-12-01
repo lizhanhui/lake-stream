@@ -1,25 +1,30 @@
-//! S3 extent file codec: encode sealed extents for S3 upload and decode headers
-//! for S3 range-read and timestamp lookup.
+//! S3 extent file codec (v4): RocksDB BlockBasedTable-inspired SST format with
+//! byte-targeted Data Blocks, 5-byte block trailers, dual sparse indices
+//! (Kafka offset index + max-timestamp time index), and a fixed 128-byte EOF footer.
 //!
-//! ## File Layout (v3, chunk-compressed with per-record & per-chunk timestamps)
+//! ## File Layout (v4)
 //!
 //! ```text
-//! ┌─ Header (fixed 80 bytes) ──────────────────────────────┐
-//! │  magic, version(3), flags, stream_id, start_offset,     │
-//! │  end_offset, record_count, index_interval,              │
-//! │  chunk_count, data_size, crc32, compression, pad,       │
-//! │  min_timestamp_ms, max_timestamp_ms, reserved           │
-//! ├─ Chunk Offset Index ────────────────────────────────────┤
-//! │  [chunk_count × u32 BE]                                 │
-//! │  entry[i] = byte offset of chunk[i] within data section │
-//! ├─ Chunk Max-Timestamp Index ─────────────────────────────┤
-//! │  [chunk_count × u64 BE]                                 │
-//! │  ts[i] = max timestamp_ms of records in chunk[i]        │
-//! ├─ Data (compressed chunks) ──────────────────────────────┤
-//! │  chunk[0]: [crc32:u32 BE] + compress(records[0..64])    │
-//! │  ...                                                    │
-//! │  Uncompressed: [len:u32 BE][ts:u64 BE][payload]...      │
-//! └─────────────────────────────────────────────────────────┘
+//! ┌─ Data Section [0 .. footer.data_size) ───────────────────────────────────┐
+//! │  Data Block 0:     [compressed_or_raw_records][compression: u8][crc: u32]│
+//! │  Data Block 1:     [compressed_or_raw_records][compression: u8][crc: u32]│
+//! │  ...                                                                     │
+//! │  Uncompressed:     [len: u32 BE][timestamp_ms: u64 BE][payload]...       │
+//! ├─ Sparse Index & Meta Section [footer.data_size .. file_size - 128) ──────┤
+//! │  Offset Index Block (Kafka sparse .index):                               │
+//! │    uncompressed: B × [rel_offset: u32 BE][block_offset: u64 BE]          │
+//! │    stored:       [entries][compression: u8][crc32: u32 BE]               │
+//! │  Time Index Block (sparse .timeindex):                                   │
+//! │    uncompressed: B × [max_timestamp_ms: u64 BE]                          │
+//! │    stored:       [entries][compression: u8][crc32: u32 BE]               │
+//! │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
+//! ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes) ────────────────┤
+//! │  stream_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms,│
+//! │  file_size, data_size, record_count, block_count, target_block_size,     │
+//! │  offset_index_handle, time_index_handle, meta_block_handle,              │
+//! │  default_compression, checksum_type(1), flags, reserved,                 │
+//! │  version(4), footer_crc32, magic("LKSTSEXT")                             │
+//! └──────────────────────────────────────────────────────────────────────────┘
 //! ```
 
 use bytes::Bytes;
@@ -27,17 +32,40 @@ use common::types::StreamId;
 
 use crate::extent::{Extent, RECORD_HEADER_SIZE};
 
-/// Magic bytes identifying an S3 extent file: "SEXT" in ASCII.
-pub const S3_EXTENT_MAGIC: u32 = 0x53455854;
+/// 8-byte footer magic identifying a v4 Lake Stream S3 extent SST file: `"LKSTSEXT"` in ASCII.
+pub const S3_EXTENT_FOOTER_MAGIC: u64 = 0x4C4B_5354_5345_5854;
 
-/// Current S3 extent file format version (v3: 80B header + chunk max-timestamp index + 12B record headers).
-pub const S3_EXTENT_VERSION: u16 = 3;
+/// Current S3 extent file format version (v4: RocksDB-style SST footer + dual sparse indices).
+pub const S3_EXTENT_VERSION: u16 = 4;
 
-/// Fixed header size in bytes.
-pub const S3_EXTENT_HEADER_SIZE: usize = 80;
+/// Fixed footer size at EOF in bytes.
+pub const S3_EXTENT_FOOTER_SIZE: usize = 128;
 
-/// Default sparse index / chunk interval: one entry per N records.
-pub const S3_INDEX_INTERVAL: u32 = 64;
+/// Uniform RocksDB-style block trailer size: `[compression_type: u8][crc32: u32 BE]`.
+pub const BLOCK_TRAILER_SIZE: usize = 5;
+
+/// Checksum algorithm tag stored in `S3ExtentFooter::checksum_type` (`1` = CRC32 via `crc32fast`).
+pub const S3_CHECKSUM_CRC32: u8 = 1;
+
+/// Default uncompressed target size for each Data Block (128 KiB).
+///
+/// Caps a 256 MiB extent at `<= 2,048` blocks even on tiny 32-byte records so both
+/// sparse indices + 128 B footer always fit inside a single 64 KiB suffix GET.
+pub const DEFAULT_S3_DATA_BLOCK_BYTES: usize = 128 * 1024;
+
+/// Uncompressed entry size of `OffsetIndexBlock`: `[rel_offset: u32 BE][block_offset: u64 BE]`.
+pub const OFFSET_INDEX_ENTRY_SIZE: usize = 12;
+
+/// Uncompressed entry size of `TimeIndexBlock`: `[max_timestamp_ms: u64 BE]`.
+pub const TIME_INDEX_ENTRY_SIZE: usize = 8;
+
+/// Minimum raw index block byte size before attempting compression.
+const MIN_COMPRESS_INDEX_BYTES: usize = 256;
+
+/// Maximum decompressed size accepted for a single Data Block (256 MiB, matching
+/// `DEFAULT_MAX_EXTENT_CAPACITY` so any single record that fits in an extent
+/// is guaranteed readable after flush & eviction).
+pub const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 /// A single decompressed record cached by `S3ReadCache`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +76,7 @@ pub struct CachedRecord {
 
 // ── Compression ─────────────────────────────────────────────────────────────
 
-/// Compression algorithm for S3 extent chunks.
+/// Compression algorithm for S3 extent SST blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Compression {
@@ -95,7 +123,19 @@ impl Compression {
         max_decompressed_size: usize,
     ) -> Result<Vec<u8>, CodecError> {
         match self {
-            Compression::None => Ok(data.to_vec()),
+            Compression::None => {
+                if data.len() > max_decompressed_size {
+                    return Err(DecompressFailedSnafu {
+                        message: format!(
+                            "uncompressed block size {} exceeds limit {}",
+                            data.len(),
+                            max_decompressed_size
+                        ),
+                    }
+                    .build());
+                }
+                Ok(data.to_vec())
+            }
             Compression::Zstd => zstd::bulk::decompress(data, max_decompressed_size).map_err(|e| {
                 DecompressFailedSnafu {
                     message: format!("zstd: {e}"),
@@ -113,141 +153,396 @@ impl Compression {
     }
 }
 
-// ── Header ──────────────────────────────────────────────────────────────────
+// ── Block Handle & Sparse Index Types ───────────────────────────────────────
 
-/// Parsed S3 extent file header (80 bytes).
+/// Byte pointer to a block stored inside an S3 extent SST object.
 ///
-/// Layout (all big-endian):
+/// `size` includes the trailing 5-byte block trailer (`[compression_type: u8][crc32: u32 BE]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockHandle {
+    pub offset: u64,
+    pub size: u32,
+}
+
+impl BlockHandle {
+    #[inline]
+    pub const fn new(offset: u64, size: u32) -> Self {
+        Self { offset, size }
+    }
+
+    /// Exclusive byte offset immediately following this block.
+    #[inline]
+    pub fn end_offset(&self) -> Option<u64> {
+        self.offset.checked_add(self.size as u64)
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+}
+
+/// Single entry in the Kafka-style sparse offset index (`OffsetIndexBlock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffsetIndexEntry {
+    /// First logical record offset of this Data Block relative to `footer.start_offset`.
+    pub rel_offset: u32,
+    /// Byte offset of this Data Block from byte `0` of the S3 object.
+    pub block_offset: u64,
+}
+
+// ── Footer ──────────────────────────────────────────────────────────────────
+
+/// Fixed 128-byte SST footer located at `[file_size - 128 .. file_size)`.
+///
+/// Layout (all multi-byte integers big-endian):
 /// ```text
-/// offset  field              type
-///  0      magic              u32
-///  4      version            u16   (3)
-///  6      flags              u16
-///  8      stream_id          u64
-/// 16      start_offset       u64
-/// 24      end_offset         u64
-/// 32      record_count       u32
-/// 36      index_interval     u32
-/// 40      chunk_count        u32
-/// 44      data_size          u32   (total compressed data bytes)
-/// 48      crc32              u32   (over offset index + ts index + data)
-/// 52      compression        u8    (0=none, 1=zstd, 2=lz4)
-/// 53      _pad               [u8; 3]
-/// 56      min_timestamp_ms   u64
-/// 64      max_timestamp_ms   u64
-/// 72      _reserved          [u8; 8]
+/// offset    field                 type
+///   0..8    stream_id             u64
+///   8..16   start_offset          u64
+///  16..24   end_offset            u64
+///  24..32   min_timestamp_ms      u64
+///  32..40   max_timestamp_ms      u64
+///  40..48   file_size             u64
+///  48..56   data_size             u64
+///  56..60   record_count          u32
+///  60..64   block_count           u32
+///  64..68   target_block_size     u32
+///  68..76   offset_index_offset   u64
+///  76..80   offset_index_size     u32
+///  80..88   time_index_offset     u64
+///  88..92   time_index_size       u32
+///  92..100  meta_block_offset     u64
+/// 100..104  meta_block_size       u32
+/// 104..105  default_compression   u8
+/// 105..106  checksum_type         u8    (1 = CRC32)
+/// 106..108  flags                 u16
+/// 108..114  _reserved             [u8; 6]
+/// 114..116  version               u16   (4)
+/// 116..120  footer_crc32          u32   (CRC32 over bytes 0..116)
+/// 120..128  magic                 u64   (0x4C4B5354_53455854 "LKSTSEXT")
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct S3ExtentHeader {
-    pub magic: u32,
-    pub version: u16,
-    pub flags: u16,
+pub struct S3ExtentFooter {
     pub stream_id: u64,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub record_count: u32,
-    pub index_interval: u32,
-    /// Number of chunks (each chunk holds up to `index_interval` records).
-    /// Equal to `ceil(record_count / index_interval)`.
-    pub chunk_count: u32,
-    /// Total size of the data section (sum of all compressed chunk bytes).
-    pub data_size: u32,
-    /// CRC32 over chunk offset index + chunk max-timestamp index + data section.
-    pub crc32: u32,
-    /// Compression algorithm used for each chunk.
-    pub compression: Compression,
-    /// Minimum record timestamp (Unix ms) in this extent (0 when empty).
     pub min_timestamp_ms: u64,
-    /// Maximum record timestamp (Unix ms) in this extent (0 when empty).
     pub max_timestamp_ms: u64,
+    pub file_size: u64,
+    pub data_size: u64,
+    pub record_count: u32,
+    pub block_count: u32,
+    pub target_block_size: u32,
+    pub offset_index_handle: BlockHandle,
+    pub time_index_handle: BlockHandle,
+    pub meta_block_handle: BlockHandle,
+    pub default_compression: Compression,
+    pub checksum_type: u8,
+    pub flags: u16,
+    pub version: u16,
+    pub footer_crc32: u32,
+    pub magic: u64,
 }
 
-impl S3ExtentHeader {
-    /// Encode this header into a fixed 80-byte array.
-    pub fn encode(&self) -> [u8; S3_EXTENT_HEADER_SIZE] {
-        let mut buf = [0u8; S3_EXTENT_HEADER_SIZE];
-        buf[0..4].copy_from_slice(&self.magic.to_be_bytes());
-        buf[4..6].copy_from_slice(&self.version.to_be_bytes());
-        buf[6..8].copy_from_slice(&self.flags.to_be_bytes());
-        buf[8..16].copy_from_slice(&self.stream_id.to_be_bytes());
-        buf[16..24].copy_from_slice(&self.start_offset.to_be_bytes());
-        buf[24..32].copy_from_slice(&self.end_offset.to_be_bytes());
-        buf[32..36].copy_from_slice(&self.record_count.to_be_bytes());
-        buf[36..40].copy_from_slice(&self.index_interval.to_be_bytes());
-        buf[40..44].copy_from_slice(&self.chunk_count.to_be_bytes());
-        buf[44..48].copy_from_slice(&self.data_size.to_be_bytes());
-        buf[48..52].copy_from_slice(&self.crc32.to_be_bytes());
-        buf[52] = self.compression as u8;
-        // bytes 53..56 are zero padding
-        buf[56..64].copy_from_slice(&self.min_timestamp_ms.to_be_bytes());
-        buf[64..72].copy_from_slice(&self.max_timestamp_ms.to_be_bytes());
-        // bytes 72..80 are reserved (already zeroed)
+impl S3ExtentFooter {
+    fn encode_body(&self, buf: &mut [u8; S3_EXTENT_FOOTER_SIZE]) {
+        buf[0..8].copy_from_slice(&self.stream_id.to_be_bytes());
+        buf[8..16].copy_from_slice(&self.start_offset.to_be_bytes());
+        buf[16..24].copy_from_slice(&self.end_offset.to_be_bytes());
+        buf[24..32].copy_from_slice(&self.min_timestamp_ms.to_be_bytes());
+        buf[32..40].copy_from_slice(&self.max_timestamp_ms.to_be_bytes());
+        buf[40..48].copy_from_slice(&self.file_size.to_be_bytes());
+        buf[48..56].copy_from_slice(&self.data_size.to_be_bytes());
+        buf[56..60].copy_from_slice(&self.record_count.to_be_bytes());
+        buf[60..64].copy_from_slice(&self.block_count.to_be_bytes());
+        buf[64..68].copy_from_slice(&self.target_block_size.to_be_bytes());
+        buf[68..76].copy_from_slice(&self.offset_index_handle.offset.to_be_bytes());
+        buf[76..80].copy_from_slice(&self.offset_index_handle.size.to_be_bytes());
+        buf[80..88].copy_from_slice(&self.time_index_handle.offset.to_be_bytes());
+        buf[88..92].copy_from_slice(&self.time_index_handle.size.to_be_bytes());
+        buf[92..100].copy_from_slice(&self.meta_block_handle.offset.to_be_bytes());
+        buf[100..104].copy_from_slice(&self.meta_block_handle.size.to_be_bytes());
+        buf[104] = self.default_compression as u8;
+        buf[105] = self.checksum_type;
+        buf[106..108].copy_from_slice(&self.flags.to_be_bytes());
+        // bytes 108..114 are reserved (zeroed)
+        buf[114..116].copy_from_slice(&self.version.to_be_bytes());
+    }
+
+    /// Compute the CRC32 over footer bytes `[0..116]`.
+    pub fn compute_crc32(&self) -> u32 {
+        let mut buf = [0u8; S3_EXTENT_FOOTER_SIZE];
+        self.encode_body(&mut buf);
+        crc32fast::hash(&buf[..116])
+    }
+
+    /// Encode this footer into a fixed 128-byte array, computing `footer_crc32`
+    /// over bytes `[0..116]` automatically.
+    pub fn encode(&self) -> [u8; S3_EXTENT_FOOTER_SIZE] {
+        let mut buf = [0u8; S3_EXTENT_FOOTER_SIZE];
+        self.encode_body(&mut buf);
+        let crc32 = crc32fast::hash(&buf[..116]);
+        buf[116..120].copy_from_slice(&crc32.to_be_bytes());
+        buf[120..128].copy_from_slice(&self.magic.to_be_bytes());
         buf
     }
 
-    /// Decode a header from a byte slice (must be at least 80 bytes).
+    /// Decode and validate a 128-byte footer from the tail of `buf`.
+    ///
+    /// Accepts either an exact 128-byte footer slice, a suffix prefetch buffer,
+    /// or a full S3 extent object buffer (`buf.len() >= 128`).
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
-        if buf.len() < S3_EXTENT_HEADER_SIZE {
-            return Err(HeaderTooShortSnafu { size: buf.len() }.build());
+        if buf.len() < S3_EXTENT_FOOTER_SIZE {
+            return Err(FooterTooShortSnafu { size: buf.len() }.build());
         }
-        let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        if magic != S3_EXTENT_MAGIC {
+        let f = &buf[buf.len() - S3_EXTENT_FOOTER_SIZE..];
+
+        let magic = u64::from_be_bytes(f[120..128].try_into().unwrap());
+        if magic != S3_EXTENT_FOOTER_MAGIC {
             return Err(BadMagicSnafu { magic }.build());
         }
-        let version = u16::from_be_bytes([buf[4], buf[5]]);
+
+        let version = u16::from_be_bytes(f[114..116].try_into().unwrap());
         if version != S3_EXTENT_VERSION {
             return Err(UnsupportedVersionSnafu { version }.build());
         }
-        let flags = u16::from_be_bytes([buf[6], buf[7]]);
-        let stream_id = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-        let start_offset = u64::from_be_bytes(buf[16..24].try_into().unwrap());
-        let end_offset = u64::from_be_bytes(buf[24..32].try_into().unwrap());
-        let record_count = u32::from_be_bytes(buf[32..36].try_into().unwrap());
-        let index_interval = u32::from_be_bytes(buf[36..40].try_into().unwrap());
-        let chunk_count = u32::from_be_bytes(buf[40..44].try_into().unwrap());
-        let data_size = u32::from_be_bytes(buf[44..48].try_into().unwrap());
-        let crc32 = u32::from_be_bytes(buf[48..52].try_into().unwrap());
-        let compression = Compression::from_u8(buf[52])?;
-        let min_timestamp_ms = u64::from_be_bytes(buf[56..64].try_into().unwrap());
-        let max_timestamp_ms = u64::from_be_bytes(buf[64..72].try_into().unwrap());
 
-        Ok(Self {
-            magic,
-            version,
-            flags,
+        let footer_crc32 = u32::from_be_bytes(f[116..120].try_into().unwrap());
+        let actual_crc = crc32fast::hash(&f[..116]);
+        if actual_crc != footer_crc32 {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "footer CRC32 mismatch: expected={footer_crc32:#010x}, actual={actual_crc:#010x}"
+                ),
+            }
+            .build());
+        }
+
+        let checksum_type = f[105];
+        if checksum_type != S3_CHECKSUM_CRC32 {
+            return Err(CorruptDataSnafu {
+                message: format!("unsupported footer checksum_type: {checksum_type}"),
+            }
+            .build());
+        }
+
+        let default_compression = Compression::from_u8(f[104])?;
+        let stream_id = u64::from_be_bytes(f[0..8].try_into().unwrap());
+        let start_offset = u64::from_be_bytes(f[8..16].try_into().unwrap());
+        let end_offset = u64::from_be_bytes(f[16..24].try_into().unwrap());
+        let min_timestamp_ms = u64::from_be_bytes(f[24..32].try_into().unwrap());
+        let max_timestamp_ms = u64::from_be_bytes(f[32..40].try_into().unwrap());
+        let file_size = u64::from_be_bytes(f[40..48].try_into().unwrap());
+        let data_size = u64::from_be_bytes(f[48..56].try_into().unwrap());
+        let record_count = u32::from_be_bytes(f[56..60].try_into().unwrap());
+        let block_count = u32::from_be_bytes(f[60..64].try_into().unwrap());
+        let target_block_size = u32::from_be_bytes(f[64..68].try_into().unwrap());
+        let offset_index_handle = BlockHandle {
+            offset: u64::from_be_bytes(f[68..76].try_into().unwrap()),
+            size: u32::from_be_bytes(f[76..80].try_into().unwrap()),
+        };
+        let time_index_handle = BlockHandle {
+            offset: u64::from_be_bytes(f[80..88].try_into().unwrap()),
+            size: u32::from_be_bytes(f[88..92].try_into().unwrap()),
+        };
+        let meta_block_handle = BlockHandle {
+            offset: u64::from_be_bytes(f[92..100].try_into().unwrap()),
+            size: u32::from_be_bytes(f[100..104].try_into().unwrap()),
+        };
+        let flags = u16::from_be_bytes(f[106..108].try_into().unwrap());
+
+        let footer = Self {
             stream_id,
             start_offset,
             end_offset,
-            record_count,
-            index_interval,
-            chunk_count,
-            data_size,
-            crc32,
-            compression,
             min_timestamp_ms,
             max_timestamp_ms,
-        })
+            file_size,
+            data_size,
+            record_count,
+            block_count,
+            target_block_size,
+            offset_index_handle,
+            time_index_handle,
+            meta_block_handle,
+            default_compression,
+            checksum_type,
+            flags,
+            version,
+            footer_crc32,
+            magic,
+        };
+        footer.validate_layout()?;
+        Ok(footer)
     }
 
-    /// Whether each chunk in this S3 object carries a leading 4-byte CRC32 prefix.
+    fn validate_layout(&self) -> Result<(), CodecError> {
+        let footer_size_u64 = S3_EXTENT_FOOTER_SIZE as u64;
+        if self.file_size < footer_size_u64 {
+            return Err(CorruptDataSnafu {
+                message: format!("footer file_size {} < {}", self.file_size, footer_size_u64),
+            }
+            .build());
+        }
+        if self.start_offset.checked_add(self.record_count as u64) != Some(self.end_offset) {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "footer offset range mismatch: start={} + record_count={} != end={}",
+                    self.start_offset, self.record_count, self.end_offset
+                ),
+            }
+            .build());
+        }
+        if self.min_timestamp_ms > self.max_timestamp_ms {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "footer timestamps inverted: min={} > max={}",
+                    self.min_timestamp_ms, self.max_timestamp_ms
+                ),
+            }
+            .build());
+        }
+
+        let after_indices = if self.record_count == 0 {
+            if self.block_count != 0
+                || self.data_size != 0
+                || self.offset_index_handle != BlockHandle::default()
+                || self.time_index_handle != BlockHandle::default()
+            {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "empty extent footer must have zero blocks/data/indices: block_count={}, data_size={}, offset_idx={:?}, time_idx={:?}",
+                        self.block_count,
+                        self.data_size,
+                        self.offset_index_handle,
+                        self.time_index_handle,
+                    ),
+                }
+                .build());
+            }
+            0u64
+        } else {
+            if self.block_count == 0 || self.block_count > self.record_count {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "invalid block_count {} for record_count {}",
+                        self.block_count, self.record_count
+                    ),
+                }
+                .build());
+            }
+            if self.data_size < BLOCK_TRAILER_SIZE as u64 {
+                return Err(CorruptDataSnafu {
+                    message: format!("non-empty extent data_size too small: {}", self.data_size),
+                }
+                .build());
+            }
+            if self.offset_index_handle.offset != self.data_size
+                || (self.offset_index_handle.size as usize) < BLOCK_TRAILER_SIZE
+            {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "invalid offset_index_handle {:?} for data_size {}",
+                        self.offset_index_handle, self.data_size
+                    ),
+                }
+                .build());
+            }
+            let offset_idx_end = self.offset_index_handle.end_offset().ok_or_else(|| {
+                CorruptDataSnafu {
+                    message: "offset_index_handle overflow".to_string(),
+                }
+                .build()
+            })?;
+            if self.time_index_handle.offset != offset_idx_end
+                || (self.time_index_handle.size as usize) < BLOCK_TRAILER_SIZE
+            {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "invalid time_index_handle {:?} (expected offset {})",
+                        self.time_index_handle, offset_idx_end
+                    ),
+                }
+                .build());
+            }
+            self.time_index_handle.end_offset().ok_or_else(|| {
+                CorruptDataSnafu {
+                    message: "time_index_handle overflow".to_string(),
+                }
+                .build()
+            })?
+        };
+
+        let expected_footer_offset = if self.meta_block_handle.size > 0 {
+            if self.meta_block_handle.offset != after_indices
+                || (self.meta_block_handle.size as usize) < BLOCK_TRAILER_SIZE
+            {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "invalid meta_block_handle {:?} (expected offset {})",
+                        self.meta_block_handle, after_indices
+                    ),
+                }
+                .build());
+            }
+            self.meta_block_handle.end_offset().ok_or_else(|| {
+                CorruptDataSnafu {
+                    message: "meta_block_handle overflow".to_string(),
+                }
+                .build()
+            })?
+        } else {
+            if self.meta_block_handle.offset != 0 {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "absent meta_block_handle has non-zero offset {}",
+                        self.meta_block_handle.offset
+                    ),
+                }
+                .build());
+            }
+            after_indices
+        };
+
+        let expected_file_size = expected_footer_offset
+            .checked_add(footer_size_u64)
+            .ok_or_else(|| {
+                CorruptDataSnafu {
+                    message: "file_size overflow".to_string(),
+                }
+                .build()
+            })?;
+        if self.file_size != expected_file_size {
+            return Err(CorruptDataSnafu {
+                message: format!(
+                    "footer file_size mismatch: header says {}, layout requires {}",
+                    self.file_size, expected_file_size
+                ),
+            }
+            .build());
+        }
+        Ok(())
+    }
+
+    /// Byte offset where the sparse index section begins (`data_size` for non-empty extents).
     #[inline]
-    pub fn has_chunk_crc32(&self) -> bool {
-        self.flags & S3_FLAG_CHUNK_CRC32 != 0
+    pub fn indices_start_offset(&self) -> u64 {
+        if self.block_count == 0 {
+            self.file_size - S3_EXTENT_FOOTER_SIZE as u64
+        } else {
+            self.offset_index_handle.offset
+        }
     }
 
-    /// Byte offset where the chunk offset index starts (immediately after header).
-    pub fn index_offset(&self) -> usize {
-        S3_EXTENT_HEADER_SIZE
-    }
-
-    /// Byte offset where the chunk max-timestamp index starts (after chunk offset index).
-    pub fn timestamp_index_offset(&self) -> usize {
-        S3_EXTENT_HEADER_SIZE + self.chunk_count as usize * 4
-    }
-
-    /// Byte offset where the data section starts (after header + offset index + timestamp index).
-    pub fn data_offset(&self) -> usize {
-        S3_EXTENT_HEADER_SIZE + self.chunk_count as usize * 12
+    /// Exclusive byte offset where the sparse index section ends.
+    #[inline]
+    pub fn indices_end_offset(&self) -> u64 {
+        if self.block_count == 0 {
+            self.file_size - S3_EXTENT_FOOTER_SIZE as u64
+        } else {
+            self.time_index_handle.offset + self.time_index_handle.size as u64
+        }
     }
 }
 
@@ -263,29 +558,81 @@ pub fn s3_key(namespace: &str, stream_id: StreamId, start_offset: u64, end_offse
     )
 }
 
+// ── Uniform Block Framing (5-byte RocksDB-style Trailer) ────────────────────
+
+/// Append a single block `[contents][compression_type: u8][crc32: u32 BE]` into `out`,
+/// automatically falling back to `Compression::None` if compression does not shrink `raw`.
+///
+/// Returns the total stored byte length appended (including the 5-byte trailer).
+pub fn encode_block_into(out: &mut Vec<u8>, raw: &[u8], preferred: Compression) -> u32 {
+    let start_len = out.len();
+    let (actual_comp, compressed_owned) = match preferred {
+        Compression::None => (Compression::None, None),
+        Compression::Zstd | Compression::Lz4 => {
+            let c = preferred.compress(raw);
+            if c.len() < raw.len() {
+                (preferred, Some(c))
+            } else {
+                (Compression::None, None)
+            }
+        }
+    };
+    let body: &[u8] = compressed_owned.as_deref().unwrap_or(raw);
+    out.extend_from_slice(body);
+    out.push(actual_comp as u8);
+    let crc = crc32fast::hash(&out[start_len..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    u32::try_from(out.len() - start_len).expect("encoded block exceeds u32::MAX bytes")
+}
+
+/// Verify the 5-byte trailer `[compression_type: u8][crc32: u32 BE]` and decompress
+/// a stored block (Data Block or Index Block).
+pub fn decode_block(stored: &[u8], max_decompressed_size: usize) -> Result<Vec<u8>, CodecError> {
+    if stored.len() < BLOCK_TRAILER_SIZE {
+        return Err(CorruptDataSnafu {
+            message: format!(
+                "block truncated before 5-byte trailer: {} bytes",
+                stored.len()
+            ),
+        }
+        .build());
+    }
+    let crc_pos = stored.len() - 4;
+    let expected_crc = u32::from_be_bytes(stored[crc_pos..].try_into().unwrap());
+    let actual_crc = crc32fast::hash(&stored[..crc_pos]);
+    if actual_crc != expected_crc {
+        return Err(CorruptDataSnafu {
+            message: format!(
+                "block CRC32 mismatch: expected={expected_crc:#010x}, actual={actual_crc:#010x}"
+            ),
+        }
+        .build());
+    }
+    let compression = Compression::from_u8(stored[crc_pos - 1])?;
+    let body = &stored[..crc_pos - 1];
+    compression.decompress(body, max_decompressed_size)
+}
+
 // ── Encode ──────────────────────────────────────────────────────────────────
 
-/// Lightweight zero-copy snapshot of a sealed extent's range and chunk boundaries.
+/// Lightweight O(1) zero-copy snapshot of a sealed extent's committed range.
 ///
-/// Captured in microseconds under `stream.inner.read()` so the lock can be
-/// released immediately and the heavy encoding + CRC32 work can run on a
-/// background blocking thread (`tokio::task::spawn_blocking`) without blocking
-/// Tokio async workers or stream rollovers.
+/// Captured in ~50 ns under `stream.inner.read()` with zero heap allocations so
+/// the lock is released immediately and all record scanning, Data Block cutting,
+/// sparse index building, compression, and CRC32 work run off-thread on
+/// `tokio::task::spawn_blocking`.
 pub struct ExtentFlushSnapshot {
     pub stream_id: StreamId,
     pub start_offset: u64,
     pub actual_end_offset: u64,
     pub record_count: u32,
-    pub index_interval: u32,
     pub min_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub data: Bytes,
-    pub chunk_starts: Vec<u32>,
-    pub chunk_max_timestamps: Vec<u64>,
 }
 
 impl ExtentFlushSnapshot {
-    /// Capture a zero-copy snapshot of `[extent.start_offset, min(end_offset, local_end))`.
+    /// Capture an O(1) zero-copy snapshot of `[extent.start_offset, min(end_offset, local_end))`.
     pub fn from_extent(stream_id: StreamId, extent: &Extent, end_offset: u64) -> Self {
         let start_offset = extent.start_offset.0;
         let local_count = extent.message_count() as u32;
@@ -330,167 +677,203 @@ impl ExtentFlushSnapshot {
             }
         };
 
-        // Choose `index_interval` (starting at 64, halving down to 1) so no
-        // multi-record chunk exceeds `TARGET_MAX_CHUNK_RAW_BYTES` (ISSUE-005).
-        let mut index_interval = S3_INDEX_INTERVAL;
-        let chunk_starts = if record_count == 0 {
-            Vec::new()
-        } else {
-            loop {
-                let chunk_count = record_count.div_ceil(index_interval);
-                let mut starts = Vec::with_capacity(chunk_count as usize);
-                let mut max_chunk_bytes = 0usize;
-                for i in 0..chunk_count {
-                    let chunk_start_seq = (i * index_interval) as u64;
-                    let byte_start = if chunk_start_seq == 0 {
-                        0u32
-                    } else {
-                        extent.index_lookup(chunk_start_seq).unwrap_or(0) as u32
-                    };
-                    if let Some(&prev_start) = starts.last() {
-                        max_chunk_bytes = max_chunk_bytes
-                            .max((byte_start as usize).saturating_sub(prev_start as usize));
-                    }
-                    starts.push(byte_start);
-                }
-                if let Some(&last_start) = starts.last() {
-                    max_chunk_bytes =
-                        max_chunk_bytes.max(data.len().saturating_sub(last_start as usize));
-                }
-                if max_chunk_bytes <= TARGET_MAX_CHUNK_RAW_BYTES || index_interval == 1 {
-                    break starts;
-                }
-                index_interval = (index_interval / 2).max(1);
-            }
-        };
-
-        let mut chunk_max_timestamps = Vec::with_capacity(chunk_starts.len());
-        for i in 0..chunk_starts.len() as u32 {
-            let chunk_end_exclusive = ((i + 1) * index_interval).min(record_count);
-            let last_seq = chunk_end_exclusive.saturating_sub(1) as u64;
-            chunk_max_timestamps.push(extent.record_timestamp_at_seq(last_seq).unwrap_or(0));
-        }
-
         Self {
             stream_id,
             start_offset,
             actual_end_offset,
             record_count,
-            index_interval,
             min_timestamp_ms,
             max_timestamp_ms,
             data,
-            chunk_starts,
-            chunk_max_timestamps,
         }
     }
 
-    /// Encode this snapshot into the S3 v3 `.dat` file format
-    /// (`header + chunk_offsets + chunk_max_timestamps + data`)
-    /// using a single pre-sized allocation.
-    ///
-    /// Every chunk is prefixed with a 4-byte big-endian CRC32 over its stored
-    /// bytes (`S3_FLAG_CHUNK_CRC32`) so range reads validate per-chunk integrity.
+    /// Encode this snapshot into the S3 v4 SST `.dat` format using the default
+    /// `DEFAULT_S3_DATA_BLOCK_BYTES` (128 KiB) target Data Block size.
     pub fn encode(self, compression: Compression) -> Vec<u8> {
-        let chunk_count = self.chunk_starts.len() as u32;
-        let offset_index_size = self.chunk_starts.len() * 4;
-        let ts_index_size = self.chunk_max_timestamps.len() * 8;
-        let header_and_indices_len = S3_EXTENT_HEADER_SIZE + offset_index_size + ts_index_size;
-        let per_chunk_crc_overhead = self.chunk_starts.len() * 4;
+        self.encode_with_block_size(compression, DEFAULT_S3_DATA_BLOCK_BYTES)
+    }
 
-        let mut out =
-            Vec::with_capacity(header_and_indices_len + self.data.len() + per_chunk_crc_overhead);
-        // Reserve space for header + offset index + max-timestamp index up front.
-        out.resize(header_and_indices_len, 0);
+    /// Forward-only single-pass SST encoder with a configurable target Data Block size.
+    pub fn encode_with_block_size(
+        self,
+        compression: Compression,
+        target_block_size: usize,
+    ) -> Vec<u8> {
+        let target_block_size = target_block_size.max(RECORD_HEADER_SIZE);
 
-        let ts_index_base = S3_EXTENT_HEADER_SIZE + offset_index_size;
-        for (i, &max_ts) in self.chunk_max_timestamps.iter().enumerate() {
-            let ts_pos = ts_index_base + i * 8;
-            out[ts_pos..ts_pos + 8].copy_from_slice(&max_ts.to_be_bytes());
-        }
-
-        let data_len = self.data.len();
-        for i in 0..self.chunk_starts.len() {
-            let byte_start = self.chunk_starts[i] as usize;
-            let byte_end = if i + 1 < self.chunk_starts.len() {
-                self.chunk_starts[i + 1] as usize
-            } else {
-                data_len
+        if self.record_count == 0 {
+            let mut footer = S3ExtentFooter {
+                stream_id: self.stream_id.0 as u64,
+                start_offset: self.start_offset,
+                end_offset: self.actual_end_offset,
+                min_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                file_size: S3_EXTENT_FOOTER_SIZE as u64,
+                data_size: 0,
+                record_count: 0,
+                block_count: 0,
+                target_block_size: target_block_size as u32,
+                offset_index_handle: BlockHandle::default(),
+                time_index_handle: BlockHandle::default(),
+                meta_block_handle: BlockHandle::default(),
+                default_compression: compression,
+                checksum_type: S3_CHECKSUM_CRC32,
+                flags: 0,
+                version: S3_EXTENT_VERSION,
+                footer_crc32: 0,
+                magic: S3_EXTENT_FOOTER_MAGIC,
             };
-            let stored_offset = (out.len() - header_and_indices_len) as u32;
-            let idx_pos = S3_EXTENT_HEADER_SIZE + i * 4;
-            out[idx_pos..idx_pos + 4].copy_from_slice(&stored_offset.to_be_bytes());
-
-            let raw_chunk = &self.data[byte_start..byte_end];
-            match compression {
-                Compression::None => {
-                    let chunk_crc = crc32fast::hash(raw_chunk);
-                    out.extend_from_slice(&chunk_crc.to_be_bytes());
-                    out.extend_from_slice(raw_chunk);
-                }
-                Compression::Zstd | Compression::Lz4 => {
-                    let compressed_chunk = compression.compress(raw_chunk);
-                    let chunk_crc = crc32fast::hash(&compressed_chunk);
-                    out.extend_from_slice(&chunk_crc.to_be_bytes());
-                    out.extend_from_slice(&compressed_chunk);
-                }
-            }
+            footer.footer_crc32 = footer.compute_crc32();
+            return footer.encode().to_vec();
         }
 
-        let data_size = (out.len() - header_and_indices_len) as u32;
+        let est_blocks = self.data.len().div_ceil(target_block_size).max(1);
+        let est_overhead = est_blocks * (BLOCK_TRAILER_SIZE + OFFSET_INDEX_ENTRY_SIZE + TIME_INDEX_ENTRY_SIZE)
+            + 2 * BLOCK_TRAILER_SIZE
+            + S3_EXTENT_FOOTER_SIZE;
+        let mut out = Vec::with_capacity(self.data.len() + est_overhead);
 
-        // Whole-object CRC32 over offset index + timestamp index + chunk data.
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&out[S3_EXTENT_HEADER_SIZE..]);
-        let crc32 = hasher.finalize();
+        let mut offset_index: Vec<OffsetIndexEntry> = Vec::with_capacity(est_blocks);
+        let mut time_index: Vec<u64> = Vec::with_capacity(est_blocks);
 
-        let header = S3ExtentHeader {
-            magic: S3_EXTENT_MAGIC,
-            version: S3_EXTENT_VERSION,
-            flags: S3_FLAG_CHUNK_CRC32,
+        let data = self.data.as_ref();
+        let data_len = data.len();
+        let mut pos = 0usize;
+        let mut seq = 0u32;
+
+        let mut block_start_seq = 0u32;
+        let mut block_start_pos = 0usize;
+        let mut running_max_ts = 0u64;
+        let mut min_ts_seen = u64::MAX;
+
+        while seq < self.record_count {
+            debug_assert!(
+                pos + RECORD_HEADER_SIZE <= data_len,
+                "extent snapshot truncated at record {seq} (pos={pos}, len={data_len})"
+            );
+            let payload_len =
+                u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let rec_ts =
+                u64::from_be_bytes(data[pos + 4..pos + RECORD_HEADER_SIZE].try_into().unwrap());
+            let rec_bytes = RECORD_HEADER_SIZE + payload_len;
+            debug_assert!(
+                pos + rec_bytes <= data_len,
+                "extent snapshot payload truncated at record {seq}"
+            );
+
+            let cur_block_raw_bytes = pos - block_start_pos;
+            if cur_block_raw_bytes > 0 && cur_block_raw_bytes + rec_bytes > target_block_size {
+                offset_index.push(OffsetIndexEntry {
+                    rel_offset: block_start_seq,
+                    block_offset: out.len() as u64,
+                });
+                time_index.push(running_max_ts);
+                encode_block_into(&mut out, &data[block_start_pos..pos], compression);
+
+                block_start_seq = seq;
+                block_start_pos = pos;
+            }
+
+            if rec_ts < min_ts_seen {
+                min_ts_seen = rec_ts;
+            }
+            if rec_ts > running_max_ts {
+                running_max_ts = rec_ts;
+            }
+            pos += rec_bytes;
+            seq += 1;
+        }
+
+        // Flush final Data Block.
+        offset_index.push(OffsetIndexEntry {
+            rel_offset: block_start_seq,
+            block_offset: out.len() as u64,
+        });
+        time_index.push(running_max_ts);
+        encode_block_into(&mut out, &data[block_start_pos..pos], compression);
+
+        let block_count = offset_index.len() as u32;
+        let data_size = out.len() as u64;
+
+        // Encode OffsetIndexBlock.
+        let mut raw_offset_idx = Vec::with_capacity(offset_index.len() * OFFSET_INDEX_ENTRY_SIZE);
+        for entry in &offset_index {
+            raw_offset_idx.extend_from_slice(&entry.rel_offset.to_be_bytes());
+            raw_offset_idx.extend_from_slice(&entry.block_offset.to_be_bytes());
+        }
+        let offset_idx_comp = if raw_offset_idx.len() >= MIN_COMPRESS_INDEX_BYTES {
+            compression
+        } else {
+            Compression::None
+        };
+        let offset_index_offset = out.len() as u64;
+        let offset_index_size = encode_block_into(&mut out, &raw_offset_idx, offset_idx_comp);
+
+        // Encode TimeIndexBlock.
+        let mut raw_time_idx = Vec::with_capacity(time_index.len() * TIME_INDEX_ENTRY_SIZE);
+        for &ts in &time_index {
+            raw_time_idx.extend_from_slice(&ts.to_be_bytes());
+        }
+        let time_idx_comp = if raw_time_idx.len() >= MIN_COMPRESS_INDEX_BYTES {
+            compression
+        } else {
+            Compression::None
+        };
+        let time_index_offset = out.len() as u64;
+        let time_index_size = encode_block_into(&mut out, &raw_time_idx, time_idx_comp);
+
+        let file_size = (out.len() + S3_EXTENT_FOOTER_SIZE) as u64;
+        let min_timestamp_ms = if min_ts_seen == u64::MAX {
+            self.min_timestamp_ms
+        } else {
+            self.min_timestamp_ms.min(min_ts_seen)
+        };
+        let max_timestamp_ms = self.max_timestamp_ms.max(running_max_ts);
+
+        let mut footer = S3ExtentFooter {
             stream_id: self.stream_id.0 as u64,
             start_offset: self.start_offset,
             end_offset: self.actual_end_offset,
-            record_count: self.record_count,
-            index_interval: self.index_interval,
-            chunk_count,
+            min_timestamp_ms,
+            max_timestamp_ms,
+            file_size,
             data_size,
-            crc32,
-            compression,
-            min_timestamp_ms: self.min_timestamp_ms,
-            max_timestamp_ms: self.max_timestamp_ms,
+            record_count: self.record_count,
+            block_count,
+            target_block_size: target_block_size as u32,
+            offset_index_handle: BlockHandle::new(offset_index_offset, offset_index_size),
+            time_index_handle: BlockHandle::new(time_index_offset, time_index_size),
+            meta_block_handle: BlockHandle::default(),
+            default_compression: compression,
+            checksum_type: S3_CHECKSUM_CRC32,
+            flags: 0,
+            version: S3_EXTENT_VERSION,
+            footer_crc32: 0,
+            magic: S3_EXTENT_FOOTER_MAGIC,
         };
-        out[..S3_EXTENT_HEADER_SIZE].copy_from_slice(&header.encode());
+        footer.footer_crc32 = footer.compute_crc32();
+        out.extend_from_slice(&footer.encode());
         out
     }
 }
 
-/// Encode a sealed extent into the S3 file format with chunk-based compression.
-///
-/// Records are grouped into chunks of `S3_INDEX_INTERVAL` (64) records each.
-/// Each chunk is compressed independently with the given `compression` algorithm.
-/// The chunk index stores the byte offset of each compressed chunk within the
-/// data section.
-///
-/// The extent must be sealed. Returns the complete file bytes
-/// (header + chunk index + compressed data).
+/// Encode a sealed extent into the S3 v4 SST file format with byte-targeted
+/// Data Blocks (`DEFAULT_S3_DATA_BLOCK_BYTES`) and dual sparse indices.
 pub fn encode_extent(stream_id: StreamId, extent: &Extent, compression: Compression) -> Vec<u8> {
     let end_offset = extent.start_offset.0 + extent.message_count();
     ExtentFlushSnapshot::from_extent(stream_id, extent, end_offset).encode(compression)
 }
 
-/// Encode a sealed extent for S3 upload, respecting an authoritative end_offset.
+/// Encode a sealed extent for S3 upload, respecting an authoritative `end_offset`.
 ///
 /// During DR flush, a secondary may hold more or fewer records than the
 /// quorum-committed point:
 /// - **More data**: encodes only `[start_offset, end_offset)`, trimming excess.
 /// - **Less data**: encodes all local data `[start_offset, local_end)` under a
-///   different S3 key so it doesn't overwrite the canonical object. The canonical
-///   key is reserved for replicas with full data.
+///   different S3 key so it doesn't overwrite the canonical object.
 ///
-/// Returns `(encoded_bytes, actual_end_offset)`. The caller must use
-/// `actual_end_offset` (not the requested `end_offset`) to build the S3 key.
-/// When `actual_end_offset == end_offset`, the upload uses the canonical key.
+/// Returns `(encoded_bytes, actual_end_offset)`.
 pub fn encode_extent_range(
     stream_id: StreamId,
     extent: &Extent,
@@ -504,177 +887,184 @@ pub fn encode_extent_range(
 
 // ── Decode / Cold-Read Helpers ──────────────────────────────────────────────
 
-/// Header flag indicating every stored chunk is prefixed with a 4-byte
-/// big-endian CRC32 checksum over its stored chunk bytes (`[crc32: u32 BE][payload]`).
-/// Enables per-chunk integrity verification on partial byte-range cold reads (ISSUE-011).
-pub const S3_FLAG_CHUNK_CRC32: u16 = 0x0001;
-
-/// Target raw byte ceiling per multi-record chunk (32 MiB).
-///
-/// When large records would cause a 64-record chunk to exceed this ceiling
-/// (e.g. 64 × 1 MiB + 256 B > 64 MiB), `ExtentFlushSnapshot` dynamically halves
-/// `index_interval` (`64 → 32 → 16 → 8 → 4 → 2 → 1`) so every chunk stays
-/// bounded and readable after eviction (ISSUE-005).
-pub const TARGET_MAX_CHUNK_RAW_BYTES: usize = 32 * 1024 * 1024;
-
-/// Maximum decompressed size accepted for a single chunk (256 MiB, matching
-/// `DEFAULT_MAX_EXTENT_CAPACITY` so any single record that fits in an extent
-/// is guaranteed readable after flush & eviction).
-pub const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
-
-/// Decode the chunk offset index from the bytes starting at `header.index_offset()`.
-///
-/// `index_bytes` must contain at least `header.chunk_count * 4` bytes.
-pub fn decode_chunk_index(
-    header: &S3ExtentHeader,
-    index_bytes: &[u8],
-) -> Result<Vec<u32>, CodecError> {
-    let needed = header.chunk_count as usize * 4;
-    if index_bytes.len() < needed {
+/// Decode and validate the Kafka-style sparse offset index (`OffsetIndexBlock`).
+pub fn decode_offset_index(
+    footer: &S3ExtentFooter,
+    stored_block: &[u8],
+) -> Result<Vec<OffsetIndexEntry>, CodecError> {
+    if footer.block_count == 0 {
+        return Ok(Vec::new());
+    }
+    let expected_raw_len = (footer.block_count as usize)
+        .checked_mul(OFFSET_INDEX_ENTRY_SIZE)
+        .ok_or_else(|| {
+            CorruptDataSnafu {
+                message: "offset index length overflow".to_string(),
+            }
+            .build()
+        })?;
+    let raw = decode_block(stored_block, expected_raw_len)?;
+    if raw.len() != expected_raw_len {
         return Err(CorruptDataSnafu {
             message: format!(
-                "chunk index truncated: got {} bytes, need {needed}",
-                index_bytes.len()
+                "offset index raw size mismatch: got {}, expected {}",
+                raw.len(),
+                expected_raw_len
             ),
         }
         .build());
     }
-    let mut offsets = Vec::with_capacity(header.chunk_count as usize);
-    for i in 0..header.chunk_count as usize {
-        let pos = i * 4;
-        let off = u32::from_be_bytes([
-            index_bytes[pos],
-            index_bytes[pos + 1],
-            index_bytes[pos + 2],
-            index_bytes[pos + 3],
-        ]);
-        if off > header.data_size {
-            return Err(CorruptDataSnafu {
-                message: format!(
-                    "chunk {i} offset {off} exceeds data_size {}",
-                    header.data_size
-                ),
+
+    let mut entries = Vec::with_capacity(footer.block_count as usize);
+    for i in 0..footer.block_count as usize {
+        let pos = i * OFFSET_INDEX_ENTRY_SIZE;
+        let rel_offset = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let block_offset = u64::from_be_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
+        if i == 0 {
+            if rel_offset != 0 || block_offset != 0 {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "first offset index entry must start at (0, 0), got ({rel_offset}, {block_offset})"
+                    ),
+                }
+                .build());
             }
-            .build());
-        }
-        if let Some(&prev) = offsets.last()
-            && off < prev
-        {
-            return Err(CorruptDataSnafu {
-                message: format!("chunk index not monotonic at chunk {i}: {off} < {prev}"),
+        } else {
+            let prev: OffsetIndexEntry = entries[i - 1];
+            if rel_offset <= prev.rel_offset || rel_offset >= footer.record_count {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "offset index rel_offset out of order at block {i}: {rel_offset} (prev={}, record_count={})",
+                        prev.rel_offset, footer.record_count
+                    ),
+                }
+                .build());
             }
-            .build());
+            if block_offset < prev.block_offset + BLOCK_TRAILER_SIZE as u64
+                || block_offset >= footer.data_size
+            {
+                return Err(CorruptDataSnafu {
+                    message: format!(
+                        "offset index block_offset invalid at block {i}: {block_offset} (prev={}, data_size={})",
+                        prev.block_offset, footer.data_size
+                    ),
+                }
+                .build());
+            }
         }
-        offsets.push(off);
+        entries.push(OffsetIndexEntry {
+            rel_offset,
+            block_offset,
+        });
     }
-    Ok(offsets)
+    if let Some(last) = entries.last()
+        && footer.data_size < last.block_offset + BLOCK_TRAILER_SIZE as u64
+    {
+        return Err(CorruptDataSnafu {
+            message: format!(
+                "final data block too small: block_offset={}, data_size={}",
+                last.block_offset, footer.data_size
+            ),
+        }
+        .build());
+    }
+    Ok(entries)
 }
 
-/// Decode the chunk max-timestamp index from the bytes starting at
-/// `header.timestamp_index_offset()`.
-///
-/// `ts_bytes` must contain at least `header.chunk_count * 8` bytes.
-pub fn decode_chunk_max_timestamps(
-    header: &S3ExtentHeader,
-    ts_bytes: &[u8],
+/// Decode and validate the sparse max-timestamp index (`TimeIndexBlock`).
+pub fn decode_time_index(
+    footer: &S3ExtentFooter,
+    stored_block: &[u8],
 ) -> Result<Vec<u64>, CodecError> {
-    let needed = header.chunk_count as usize * 8;
-    if ts_bytes.len() < needed {
+    if footer.block_count == 0 {
+        return Ok(Vec::new());
+    }
+    let expected_raw_len = (footer.block_count as usize)
+        .checked_mul(TIME_INDEX_ENTRY_SIZE)
+        .ok_or_else(|| {
+            CorruptDataSnafu {
+                message: "time index length overflow".to_string(),
+            }
+            .build()
+        })?;
+    let raw = decode_block(stored_block, expected_raw_len)?;
+    if raw.len() != expected_raw_len {
         return Err(CorruptDataSnafu {
             message: format!(
-                "chunk timestamp index truncated: got {} bytes, need {needed}",
-                ts_bytes.len()
+                "time index raw size mismatch: got {}, expected {}",
+                raw.len(),
+                expected_raw_len
             ),
         }
         .build());
     }
-    let mut timestamps = Vec::with_capacity(header.chunk_count as usize);
-    for i in 0..header.chunk_count as usize {
-        let pos = i * 8;
-        let ts = u64::from_be_bytes(ts_bytes[pos..pos + 8].try_into().unwrap());
+
+    let mut timestamps = Vec::with_capacity(footer.block_count as usize);
+    for i in 0..footer.block_count as usize {
+        let pos = i * TIME_INDEX_ENTRY_SIZE;
+        let ts = u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap());
         if let Some(&prev) = timestamps.last()
             && ts < prev
         {
             return Err(CorruptDataSnafu {
-                message: format!(
-                    "chunk max-timestamp index not monotonic at chunk {i}: {ts} < {prev}"
-                ),
+                message: format!("time index not monotonic at block {i}: {ts} < {prev}"),
             }
             .build());
         }
         timestamps.push(ts);
     }
-    Ok(timestamps)
-}
-
-/// Compute the byte range `(start, end_exclusive)` within the full S3 object
-/// for chunk `chunk_idx`.
-pub fn chunk_byte_range(
-    header: &S3ExtentHeader,
-    chunk_offsets: &[u32],
-    chunk_idx: u32,
-) -> Result<(usize, usize), CodecError> {
-    let idx = chunk_idx as usize;
-    if idx >= chunk_offsets.len() {
+    if let Some(&last_ts) = timestamps.last()
+        && last_ts > footer.max_timestamp_ms
+    {
         return Err(CorruptDataSnafu {
             message: format!(
-                "chunk index {chunk_idx} out of bounds (chunk_count={})",
-                chunk_offsets.len()
+                "time index max {} exceeds footer max_timestamp_ms {}",
+                last_ts, footer.max_timestamp_ms
             ),
         }
         .build());
     }
-    let data_base = header.data_offset();
-    let rel_start = chunk_offsets[idx] as usize;
-    let rel_end = if idx + 1 < chunk_offsets.len() {
-        chunk_offsets[idx + 1] as usize
-    } else {
-        header.data_size as usize
-    };
-    if rel_end < rel_start {
+    Ok(timestamps)
+}
+
+/// Compute the byte range `(start, end_exclusive)` within the S3 object for Data Block `block_idx`.
+pub fn data_block_byte_range(
+    footer: &S3ExtentFooter,
+    offset_index: &[OffsetIndexEntry],
+    block_idx: u32,
+) -> Result<(u64, u64), CodecError> {
+    let idx = block_idx as usize;
+    if idx >= offset_index.len() {
         return Err(CorruptDataSnafu {
-            message: format!("invalid chunk {chunk_idx} range: {rel_start}..{rel_end}"),
+            message: format!(
+                "data block index {block_idx} out of bounds (block_count={})",
+                offset_index.len()
+            ),
         }
         .build());
     }
-    Ok((data_base + rel_start, data_base + rel_end))
+    let start = offset_index[idx].block_offset;
+    let end = if idx + 1 < offset_index.len() {
+        offset_index[idx + 1].block_offset
+    } else {
+        footer.data_size
+    };
+    if end < start + BLOCK_TRAILER_SIZE as u64 || end > footer.data_size {
+        return Err(CorruptDataSnafu {
+            message: format!("invalid data block {block_idx} byte range: {start}..{end}"),
+        }
+        .build());
+    }
+    Ok((start, end))
 }
 
-/// Decompress a single chunk (validating its 4-byte CRC32 prefix when
-/// `has_chunk_crc32` is true) and parse its `[len:u32 BE][timestamp_ms:u64 BE][payload]` records.
-pub fn decode_chunk_records(
-    compression: Compression,
-    stored_chunk: &[u8],
+/// Verify the 5-byte block trailer CRC32, decompress a Data Block, and parse its
+/// `[len: u32 BE][timestamp_ms: u64 BE][payload]` records.
+pub fn decode_data_block_records(
+    stored_block: &[u8],
     max_decompressed_size: usize,
-    has_chunk_crc32: bool,
 ) -> Result<Vec<CachedRecord>, CodecError> {
-    let compressed_chunk = if has_chunk_crc32 {
-        if stored_chunk.len() < 4 {
-            return Err(CorruptDataSnafu {
-                message: format!(
-                    "chunk truncated before 4-byte CRC32 prefix: {} bytes",
-                    stored_chunk.len()
-                ),
-            }
-            .build());
-        }
-        let expected_crc = u32::from_be_bytes(stored_chunk[0..4].try_into().unwrap());
-        let body = &stored_chunk[4..];
-        let actual_crc = crc32fast::hash(body);
-        if actual_crc != expected_crc {
-            return Err(CorruptDataSnafu {
-                message: format!(
-                    "chunk CRC32 mismatch: expected={expected_crc:#010x}, actual={actual_crc:#010x}"
-                ),
-            }
-            .build());
-        }
-        body
-    } else {
-        stored_chunk
-    };
-
-    let raw = compression.decompress(compressed_chunk, max_decompressed_size)?;
+    let raw = decode_block(stored_block, max_decompressed_size)?;
     let mut records = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -684,7 +1074,7 @@ pub fn decode_chunk_records(
             }
             .build());
         }
-        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        let len = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
         let timestamp_ms =
             u64::from_be_bytes(raw[pos + 4..pos + RECORD_HEADER_SIZE].try_into().unwrap());
         pos += RECORD_HEADER_SIZE;
@@ -713,16 +1103,16 @@ pub fn decode_chunk_records(
 #[snafu(visibility(pub))]
 #[snafu_virtstack::stack_trace_debug]
 pub enum CodecError {
-    #[snafu(display("header too short: {size} bytes (need {S3_EXTENT_HEADER_SIZE})"))]
-    HeaderTooShort {
+    #[snafu(display("footer too short: {size} bytes (need {S3_EXTENT_FOOTER_SIZE})"))]
+    FooterTooShort {
         size: usize,
         #[snafu(implicit)]
         location: snafu::Location,
     },
 
-    #[snafu(display("bad magic: {magic:#010x} (expected {S3_EXTENT_MAGIC:#010x})"))]
+    #[snafu(display("bad magic: {magic:#018x} (expected {S3_EXTENT_FOOTER_MAGIC:#018x})"))]
     BadMagic {
-        magic: u32,
+        magic: u64,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -770,14 +1160,8 @@ mod tests {
     use super::*;
     use common::types::{Epoch, ExtentId, Offset};
 
-    /// Helper: create a sealed extent with N records of given payloads.
     fn sealed_extent(payloads: &[&[u8]]) -> Extent {
-        let extent = Extent::with_capacity(
-            ExtentId(1),
-            Offset(0),
-            1024 * 1024, // 1 MiB
-            Epoch(0),
-        );
+        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
         for payload in payloads {
             extent
                 .append(Bytes::copy_from_slice(payload))
@@ -787,10 +1171,9 @@ mod tests {
         extent
     }
 
-    /// Helper: create a sealed extent with start_offset.
     fn sealed_extent_at(start_offset: u64, payloads: &[&[u8]]) -> Extent {
         let extent =
-            Extent::with_capacity(ExtentId(1), Offset(start_offset), 1024 * 1024, Epoch(0));
+            Extent::with_capacity(ExtentId(1), Offset(start_offset), 2 * 1024 * 1024, Epoch(0));
         for payload in payloads {
             extent
                 .append(Bytes::copy_from_slice(payload))
@@ -800,114 +1183,101 @@ mod tests {
         extent
     }
 
-    /// Verify CRC32 over index + data in encoded bytes.
-    fn verify_crc32(encoded: &[u8], header: &S3ExtentHeader) {
-        let index_and_data = &encoded[S3_EXTENT_HEADER_SIZE..];
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(index_and_data);
-        assert_eq!(header.crc32, hasher.finalize(), "CRC32 mismatch");
+    fn decode_all_blocks(encoded: &[u8]) -> (S3ExtentFooter, Vec<OffsetIndexEntry>, Vec<u64>, Vec<CachedRecord>) {
+        let footer = S3ExtentFooter::decode(encoded).expect("decode footer");
+        assert_eq!(footer.file_size as usize, encoded.len());
+        if footer.block_count == 0 {
+            return (footer, Vec::new(), Vec::new(), Vec::new());
+        }
+        let off_start = footer.offset_index_handle.offset as usize;
+        let off_end = footer.offset_index_handle.end_offset().unwrap() as usize;
+        let offset_index = decode_offset_index(&footer, &encoded[off_start..off_end]).unwrap();
+
+        let ts_start = footer.time_index_handle.offset as usize;
+        let ts_end = footer.time_index_handle.end_offset().unwrap() as usize;
+        let time_index = decode_time_index(&footer, &encoded[ts_start..ts_end]).unwrap();
+
+        let mut all_records = Vec::new();
+        for b in 0..footer.block_count {
+            let (bs, be) = data_block_byte_range(&footer, &offset_index, b).unwrap();
+            let recs = decode_data_block_records(
+                &encoded[bs as usize..be as usize],
+                DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
+            )
+            .unwrap();
+            all_records.extend(recs);
+        }
+        (footer, offset_index, time_index, all_records)
     }
 
-    /// Decompress a single chunk from encoded bytes.
-    fn decompress_chunk(encoded: &[u8], header: &S3ExtentHeader, chunk_idx: u32) -> Vec<u8> {
-        let data_start = header.data_offset();
-        let idx_base = S3_EXTENT_HEADER_SIZE + chunk_idx as usize * 4;
-        let chunk_byte_start =
-            u32::from_be_bytes(encoded[idx_base..idx_base + 4].try_into().unwrap()) as usize;
-        let chunk_byte_end = if chunk_idx + 1 < header.chunk_count {
-            let next_base = idx_base + 4;
-            u32::from_be_bytes(encoded[next_base..next_base + 4].try_into().unwrap()) as usize
-        } else {
-            header.data_size as usize
-        };
-        let stored = &encoded[data_start + chunk_byte_start..data_start + chunk_byte_end];
-        let compressed = if header.has_chunk_crc32() {
-            let expected = u32::from_be_bytes(stored[0..4].try_into().unwrap());
-            let body = &stored[4..];
-            assert_eq!(crc32fast::hash(body), expected, "chunk CRC32 mismatch");
-            body
-        } else {
-            stored
-        };
-        header
-            .compression
-            .decompress(compressed, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)
-            .expect("decompress should succeed")
-    }
-
-    // ── Header tests ────────────────────────────────────────────────────────
+    // ── Footer tests ────────────────────────────────────────────────────────
 
     #[test]
-    fn header_encode_decode_round_trip() {
-        let header = S3ExtentHeader {
-            magic: S3_EXTENT_MAGIC,
-            version: S3_EXTENT_VERSION,
-            flags: 0,
+    fn footer_encode_decode_round_trip() {
+        let mut footer = S3ExtentFooter {
             stream_id: 42,
             start_offset: 1000,
             end_offset: 2000,
-            record_count: 1000,
-            index_interval: S3_INDEX_INTERVAL,
-            chunk_count: 16,
-            data_size: 50000,
-            crc32: 0xDEADBEEF,
-            compression: Compression::None,
             min_timestamp_ms: 1_764_580_000_000,
             max_timestamp_ms: 1_764_580_060_000,
+            file_size: 50000 + 200 + 133 + S3_EXTENT_FOOTER_SIZE as u64,
+            data_size: 50000,
+            record_count: 1000,
+            block_count: 16,
+            target_block_size: DEFAULT_S3_DATA_BLOCK_BYTES as u32,
+            offset_index_handle: BlockHandle::new(50000, 200),
+            time_index_handle: BlockHandle::new(50200, 133),
+            meta_block_handle: BlockHandle::default(),
+            default_compression: Compression::Zstd,
+            checksum_type: S3_CHECKSUM_CRC32,
+            flags: 0,
+            version: S3_EXTENT_VERSION,
+            footer_crc32: 0,
+            magic: S3_EXTENT_FOOTER_MAGIC,
         };
+        footer.footer_crc32 = footer.compute_crc32();
 
-        let encoded = header.encode();
-        assert_eq!(encoded.len(), S3_EXTENT_HEADER_SIZE);
+        let encoded = footer.encode();
+        assert_eq!(encoded.len(), S3_EXTENT_FOOTER_SIZE);
 
-        let decoded = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header, decoded);
+        let decoded = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer, decoded);
     }
 
     #[test]
-    fn header_compression_field_round_trip() {
-        for comp in [Compression::None, Compression::Zstd, Compression::Lz4] {
-            let header = S3ExtentHeader {
-                magic: S3_EXTENT_MAGIC,
-                version: S3_EXTENT_VERSION,
-                flags: 0,
-                stream_id: 1,
-                start_offset: 0,
-                end_offset: 100,
-                record_count: 100,
-                index_interval: S3_INDEX_INTERVAL,
-                chunk_count: 2,
-                data_size: 5000,
-                crc32: 0,
-                compression: comp,
-                min_timestamp_ms: 10,
-                max_timestamp_ms: 20,
-            };
-            let buf = header.encode();
-            let decoded = S3ExtentHeader::decode(&buf).unwrap();
-            assert_eq!(
-                decoded.compression, comp,
-                "compression round-trip for {comp:?}"
-            );
-        }
-    }
+    fn footer_rejects_bad_magic_version_crc_and_short_buf() {
+        let extent = sealed_extent(&[b"abc"]);
+        let encoded = encode_extent(StreamId(1), &extent, Compression::None);
 
-    #[test]
-    fn header_decode_bad_magic() {
-        let mut buf = [0u8; S3_EXTENT_HEADER_SIZE];
-        buf[0..4].copy_from_slice(&0xBAD_u32.to_be_bytes());
+        // Short buffer
         assert!(matches!(
-            S3ExtentHeader::decode(&buf),
+            S3ExtentFooter::decode(&encoded[..64]),
+            Err(CodecError::FooterTooShort { .. })
+        ));
+
+        // Bad magic
+        let mut bad_magic = encoded.clone();
+        let last = bad_magic.len() - 1;
+        bad_magic[last] ^= 0xFF;
+        assert!(matches!(
+            S3ExtentFooter::decode(&bad_magic),
             Err(CodecError::BadMagic { .. })
         ));
-    }
 
-    #[test]
-    fn header_decode_too_short() {
-        let buf = [0u8; 32];
+        // Bad version (bytes 114..116 of footer)
+        let mut bad_ver = encoded.clone();
+        let f_base = bad_ver.len() - S3_EXTENT_FOOTER_SIZE;
+        bad_ver[f_base + 114..f_base + 116].copy_from_slice(&3u16.to_be_bytes());
         assert!(matches!(
-            S3ExtentHeader::decode(&buf),
-            Err(CodecError::HeaderTooShort { .. })
+            S3ExtentFooter::decode(&bad_ver),
+            Err(CodecError::UnsupportedVersion { version: 3, .. })
         ));
+
+        // Corrupted footer body byte -> CRC32 mismatch
+        let mut bad_crc = encoded.clone();
+        bad_crc[f_base] ^= 0x01;
+        let err = S3ExtentFooter::decode(&bad_crc).unwrap_err();
+        assert!(err.to_string().contains("footer CRC32 mismatch"), "{err}");
     }
 
     #[test]
@@ -916,225 +1286,221 @@ mod tests {
         assert_eq!(key, "default/data/42/1000_2000.dat");
     }
 
-    // ── Compression::None tests ─────────────────────────────────────────────
+    // ── Encode / Decode tests ───────────────────────────────────────────────
 
     #[test]
-    fn encode_empty_extent_no_compression() {
+    fn encode_empty_extent_is_exact_128b_footer() {
         let extent = sealed_extent(&[]);
         let encoded = encode_extent(StreamId(1), &extent, Compression::None);
 
-        // Should be just the header (no index, no data).
-        assert_eq!(encoded.len(), S3_EXTENT_HEADER_SIZE);
-
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 0);
-        assert_eq!(header.chunk_count, 0);
-        assert_eq!(header.data_size, 0);
-        assert_eq!(header.start_offset, 0);
-        assert_eq!(header.end_offset, 0);
-        assert_eq!(header.compression, Compression::None);
+        assert_eq!(encoded.len(), S3_EXTENT_FOOTER_SIZE);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer.record_count, 0);
+        assert_eq!(footer.block_count, 0);
+        assert_eq!(footer.data_size, 0);
+        assert_eq!(footer.file_size, S3_EXTENT_FOOTER_SIZE as u64);
+        assert_eq!(footer.start_offset, 0);
+        assert_eq!(footer.end_offset, 0);
     }
 
     #[test]
-    fn encode_small_extent_no_compression() {
-        // 3 records — fewer than index_interval (64), so 1 chunk.
+    fn encode_small_extent_single_block() {
         let extent = sealed_extent(&[b"aaa", b"bbb", b"ccc"]);
         let encoded = encode_extent(StreamId(5), &extent, Compression::None);
 
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.stream_id, 5);
-        assert_eq!(header.record_count, 3);
-        assert_eq!(header.chunk_count, 1); // ceil(3/64) = 1
-        assert_eq!(header.start_offset, 0);
-        assert_eq!(header.end_offset, 3);
-        assert_eq!(header.compression, Compression::None);
-
-        // With no compression: 4-byte chunk CRC32 prefix + 3 records x (12 + 3) = 49
-        assert!(header.has_chunk_crc32());
-        assert_eq!(header.data_size, 4 + 45);
-
-        // Total: 80 header + 4 offset index + 8 ts index + 49 data = 141
-        assert_eq!(encoded.len(), 80 + 4 + 8 + 4 + 45);
-
-        // First chunk index entry should be 0.
-        let idx0 = u32::from_be_bytes(encoded[80..84].try_into().unwrap());
-        assert_eq!(idx0, 0);
-
-        verify_crc32(&encoded, &header);
-
-        // Decompress chunk 0 and verify it matches raw data.
-        let decompressed = decompress_chunk(&encoded, &header, 0);
-        assert_eq!(decompressed.len(), 45);
+        let (footer, offset_idx, time_idx, recs) = decode_all_blocks(&encoded);
+        assert_eq!(footer.stream_id, 5);
+        assert_eq!(footer.record_count, 3);
+        assert_eq!(footer.block_count, 1);
+        assert_eq!(footer.start_offset, 0);
+        assert_eq!(footer.end_offset, 3);
+        // 3 * (12 + 3) = 45 bytes raw + 5 byte block trailer = 50 bytes data section
+        assert_eq!(footer.data_size, 50);
+        assert_eq!(offset_idx, vec![OffsetIndexEntry { rel_offset: 0, block_offset: 0 }]);
+        assert_eq!(time_idx.len(), 1);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].payload.as_ref(), b"aaa");
+        assert_eq!(recs[2].payload.as_ref(), b"ccc");
     }
 
     #[test]
-    fn encode_extent_multiple_chunks_no_compression() {
-        // 200 records — ceil(200/64) = 4 chunks.
-        let payloads: Vec<Vec<u8>> = (0..200)
-            .map(|i| format!("record-{i:04}").into_bytes())
-            .collect();
-        let payload_refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
-        let extent = sealed_extent(&payload_refs);
-        let encoded = encode_extent(StreamId(10), &extent, Compression::None);
+    fn encode_multi_block_all_compressions_and_sparse_indices() {
+        // 300 records x ~60B each (~18 KiB) with 4 KiB target block size -> 5 blocks.
+        let ext = Extent::with_capacity(ExtentId(1), Offset(100), 1024 * 1024, Epoch(0));
+        for i in 0..300u64 {
+            let payload = format!("record-{i:04}-compressible-payload-data-for-sst-block");
+            ext.append_with_timestamp(Bytes::from(payload), 10_000 + i * 10)
+                .unwrap();
+        }
+        ext.seal(None);
 
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 200);
-        assert_eq!(header.chunk_count, 4);
-        assert_eq!(header.end_offset, 200);
-        assert_eq!(header.compression, Compression::None);
+        let raw_encoded = ExtentFlushSnapshot::from_extent(StreamId(10), &ext, 400)
+            .encode_with_block_size(Compression::None, 4096);
+        let raw_footer = S3ExtentFooter::decode(&raw_encoded).unwrap();
+        assert!(raw_footer.block_count >= 4, "expected >=4 blocks, got {}", raw_footer.block_count);
 
-        verify_crc32(&encoded, &header);
+        for comp in [Compression::None, Compression::Zstd, Compression::Lz4] {
+            let encoded = ExtentFlushSnapshot::from_extent(StreamId(10), &ext, 400)
+                .encode_with_block_size(comp, 4096);
+            let (footer, offset_idx, time_idx, recs) = decode_all_blocks(&encoded);
 
-        // Verify each chunk decompresses to the correct records.
-        for chunk_idx in 0..4u32 {
-            let decompressed = decompress_chunk(&encoded, &header, chunk_idx);
-            let first_seq = chunk_idx * S3_INDEX_INTERVAL;
+            assert_eq!(footer.version, S3_EXTENT_VERSION);
+            assert_eq!(footer.start_offset, 100);
+            assert_eq!(footer.end_offset, 400);
+            assert_eq!(footer.record_count, 300);
+            assert_eq!(footer.min_timestamp_ms, 10_000);
+            assert_eq!(footer.max_timestamp_ms, 10_000 + 299 * 10);
+            assert_eq!(footer.default_compression, comp);
+            assert_eq!(offset_idx.len(), footer.block_count as usize);
+            assert_eq!(time_idx.len(), footer.block_count as usize);
+            assert_eq!(recs.len(), 300);
 
-            // Read the first record from the decompressed chunk (12B header).
-            let len = u32::from_be_bytes(decompressed[0..4].try_into().unwrap()) as usize;
-            let record = &decompressed[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + len];
-            let expected = format!("record-{first_seq:04}");
+            if comp != Compression::None {
+                assert!(
+                    footer.data_size < raw_footer.data_size,
+                    "{comp:?} should shrink data_size: {} vs {}",
+                    footer.data_size,
+                    raw_footer.data_size
+                );
+            }
+
+            // Verify every block's time_index entry matches the max timestamp of that block.
+            for b in 0..footer.block_count as usize {
+                let seq_start = offset_idx[b].rel_offset as usize;
+                let seq_end = if b + 1 < offset_idx.len() {
+                    offset_idx[b + 1].rel_offset as usize
+                } else {
+                    footer.record_count as usize
+                };
+                assert_eq!(time_idx[b], 10_000 + (seq_end - 1) as u64 * 10);
+                assert_eq!(recs[seq_start].timestamp_ms, 10_000 + seq_start as u64 * 10);
+            }
+        }
+    }
+
+    #[test]
+    fn incompressible_block_auto_bypasses_to_none_trailer() {
+        // Pseudo-random incompressible bytes (LCG).
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut noise = vec![0u8; 4096];
+        for b in &mut noise {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+
+        let extent = sealed_extent(&[&noise]);
+        for comp in [Compression::Zstd, Compression::Lz4] {
+            let encoded = encode_extent(StreamId(7), &extent, comp);
+            let footer = S3ExtentFooter::decode(&encoded).unwrap();
+            let offset_idx = decode_offset_index(
+                &footer,
+                &encoded[footer.offset_index_handle.offset as usize
+                    ..footer.offset_index_handle.end_offset().unwrap() as usize],
+            )
+            .unwrap();
+            let (bs, be) = data_block_byte_range(&footer, &offset_idx, 0).unwrap();
+            let stored = &encoded[bs as usize..be as usize];
+            let trailer_comp = stored[stored.len() - BLOCK_TRAILER_SIZE];
             assert_eq!(
-                record,
-                expected.as_bytes(),
-                "chunk {chunk_idx} first record"
+                trailer_comp,
+                Compression::None as u8,
+                "incompressible block under {comp:?} must store Compression::None in trailer"
             );
+            let recs = decode_data_block_records(stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES).unwrap();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].payload.as_ref(), noise.as_slice());
         }
     }
 
     #[test]
-    fn encode_extent_with_nonzero_start_offset() {
-        let extent = sealed_extent_at(500, &[b"hello", b"world"]);
-        let encoded = encode_extent(StreamId(7), &extent, Compression::None);
+    fn oversized_single_record_forms_dedicated_block() {
+        // A 512 KiB record exceeds DEFAULT_S3_DATA_BLOCK_BYTES (128 KiB) -> dedicated 1-record block.
+        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
+        ext.append(Bytes::from_static(b"small-before")).unwrap();
+        ext.append(Bytes::from(vec![0xABu8; 512 * 1024])).unwrap();
+        ext.append(Bytes::from_static(b"small-after")).unwrap();
+        ext.seal(None);
 
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.start_offset, 500);
-        assert_eq!(header.end_offset, 502);
-        assert_eq!(header.record_count, 2);
+        let encoded = encode_extent(StreamId(9), &ext, Compression::Lz4);
+        let (footer, offset_idx, _, recs) = decode_all_blocks(&encoded);
+        assert_eq!(footer.block_count, 3);
+        assert_eq!(offset_idx[0].rel_offset, 0);
+        assert_eq!(offset_idx[1].rel_offset, 1);
+        assert_eq!(offset_idx[2].rel_offset, 2);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].payload.as_ref(), b"small-before");
+        assert_eq!(recs[1].payload.len(), 512 * 1024);
+        assert_eq!(recs[2].payload.as_ref(), b"small-after");
     }
 
     #[test]
-    fn data_offset_and_index_offset() {
-        let header = S3ExtentHeader {
-            magic: S3_EXTENT_MAGIC,
-            version: S3_EXTENT_VERSION,
-            flags: 0,
-            stream_id: 1,
-            start_offset: 0,
-            end_offset: 256,
-            record_count: 256,
-            index_interval: S3_INDEX_INTERVAL,
-            chunk_count: 4,
-            data_size: 10000,
-            crc32: 0,
-            compression: Compression::None,
-            min_timestamp_ms: 1000,
-            max_timestamp_ms: 2000,
-        };
+    fn encode_extent_range_trim_and_partial() {
+        let extent = sealed_extent_at(100, &[b"a", b"b", b"c", b"d", b"e"]);
 
-        assert_eq!(header.index_offset(), 80);
-        assert_eq!(header.timestamp_index_offset(), 80 + 4 * 4);
-        assert_eq!(header.data_offset(), 80 + 4 * 12); // 80 + 48 = 128
+        // Trim excess local records
+        let (enc_trim, actual_trim) =
+            encode_extent_range(StreamId(1), &extent, Compression::None, 103);
+        assert_eq!(actual_trim, 103);
+        let (f_trim, _, _, recs_trim) = decode_all_blocks(&enc_trim);
+        assert_eq!(f_trim.record_count, 3);
+        assert_eq!(f_trim.end_offset, 103);
+        assert_eq!(recs_trim.len(), 3);
+
+        // Partial local records (< requested end_offset)
+        let (enc_part, actual_part) =
+            encode_extent_range(StreamId(1), &extent, Compression::None, 110);
+        assert_eq!(actual_part, 105);
+        let (f_part, _, _, recs_part) = decode_all_blocks(&enc_part);
+        assert_eq!(f_part.record_count, 5);
+        assert_eq!(f_part.end_offset, 105);
+        assert_eq!(recs_part.len(), 5);
+
+        // Zero requested records
+        let (enc_empty, actual_empty) =
+            encode_extent_range(StreamId(1), &extent, Compression::None, 100);
+        assert_eq!(actual_empty, 100);
+        let f_empty = S3ExtentFooter::decode(&enc_empty).unwrap();
+        assert_eq!(f_empty.record_count, 0);
+        assert_eq!(enc_empty.len(), S3_EXTENT_FOOTER_SIZE);
     }
 
-    // ── Compression tests ───────────────────────────────────────────────────
-
     #[test]
-    fn encode_extent_zstd_compression() {
-        let payloads: Vec<Vec<u8>> = (0..200)
-            .map(|i| format!("record-{i:04}-padding-data-for-compression").into_bytes())
-            .collect();
-        let payload_refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
-        let extent = sealed_extent(&payload_refs);
-
-        let encoded = encode_extent(StreamId(20), &extent, Compression::Zstd);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-
-        assert_eq!(header.record_count, 200);
-        assert_eq!(header.chunk_count, 4);
-        assert_eq!(header.compression, Compression::Zstd);
-
-        // Compressed data should be smaller than raw.
-        let raw_encoded = encode_extent(StreamId(20), &extent, Compression::None);
-        let raw_header = S3ExtentHeader::decode(&raw_encoded).unwrap();
-        assert!(
-            header.data_size < raw_header.data_size,
-            "zstd should compress: {} vs {} raw",
-            header.data_size,
-            raw_header.data_size,
-        );
-
-        verify_crc32(&encoded, &header);
-
-        // Decompress each chunk and verify first record.
-        for chunk_idx in 0..4u32 {
-            let decompressed = decompress_chunk(&encoded, &header, chunk_idx);
-            let first_seq = chunk_idx * S3_INDEX_INTERVAL;
-            let len = u32::from_be_bytes(decompressed[0..4].try_into().unwrap()) as usize;
-            let record = &decompressed[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + len];
-            let expected = format!("record-{first_seq:04}-padding-data-for-compression");
-            assert_eq!(record, expected.as_bytes(), "zstd chunk {chunk_idx}");
+    fn recycled_extent_stale_index_does_not_truncate_or_panic_s3_flush() {
+        let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+        for i in 0..20u32 {
+            ext.append(Bytes::from(format!("g1-{i:07}"))).unwrap();
         }
-    }
+        ext.seal(None);
 
-    #[test]
-    fn encode_extent_lz4_compression() {
-        let payloads: Vec<Vec<u8>> = (0..200)
-            .map(|i| format!("record-{i:04}-padding-data-for-compression").into_bytes())
-            .collect();
-        let payload_refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
-        let extent = sealed_extent(&payload_refs);
-
-        let encoded = encode_extent(StreamId(30), &extent, Compression::Lz4);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-
-        assert_eq!(header.record_count, 200);
-        assert_eq!(header.chunk_count, 4);
-        assert_eq!(header.compression, Compression::Lz4);
-
-        // Compressed should be smaller than raw.
-        let raw_encoded = encode_extent(StreamId(30), &extent, Compression::None);
-        let raw_header = S3ExtentHeader::decode(&raw_encoded).unwrap();
-        assert!(
-            header.data_size < raw_header.data_size,
-            "lz4 should compress: {} vs {} raw",
-            header.data_size,
-            raw_header.data_size,
-        );
-
-        verify_crc32(&encoded, &header);
-
-        // Decompress each chunk and verify first record.
-        for chunk_idx in 0..4u32 {
-            let decompressed = decompress_chunk(&encoded, &header, chunk_idx);
-            let first_seq = chunk_idx * S3_INDEX_INTERVAL;
-            let len = u32::from_be_bytes(decompressed[0..4].try_into().unwrap()) as usize;
-            let record = &decompressed[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + len];
-            let expected = format!("record-{first_seq:04}-padding-data-for-compression");
-            assert_eq!(record, expected.as_bytes(), "lz4 chunk {chunk_idx}");
+        ext.reset(ExtentId(2), Offset(20), Epoch(0));
+        for i in 0..5u32 {
+            ext.append(Bytes::from(vec![b'A' + i as u8; 200])).unwrap();
         }
+        ext.seal(None);
+        let snap2 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 25);
+        assert_eq!(snap2.record_count, 5);
+        let enc2 = snap2.encode(Compression::None);
+        let (_, _, _, recs2) = decode_all_blocks(&enc2);
+        assert_eq!(recs2.len(), 5);
+        for (i, rec) in recs2.iter().enumerate() {
+            assert_eq!(rec.payload.as_ref(), vec![b'A' + i as u8; 200].as_slice());
+        }
+
+        ext.reset(ExtentId(3), Offset(25), Epoch(0));
+        for i in 0..3u32 {
+            ext.append(Bytes::from(format!("t{i:03}"))).unwrap();
+        }
+        ext.seal(None);
+        let snap3 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 28);
+        let enc3 = snap3.encode(Compression::Lz4);
+        let (_, _, _, recs3) = decode_all_blocks(&enc3);
+        assert_eq!(recs3.len(), 3);
+        assert_eq!(recs3[0].payload.as_ref(), b"t000");
+        assert_eq!(recs3[2].payload.as_ref(), b"t002");
     }
 
     #[test]
-    fn encode_small_extent_zstd() {
-        // 3 records, single chunk — should still compress/decompress correctly.
-        let extent = sealed_extent(&[b"aaa", b"bbb", b"ccc"]);
-        let encoded = encode_extent(StreamId(5), &extent, Compression::Zstd);
-
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 3);
-        assert_eq!(header.chunk_count, 1);
-        assert_eq!(header.compression, Compression::Zstd);
-
-        verify_crc32(&encoded, &header);
-
-        let decompressed = decompress_chunk(&encoded, &header, 0);
-        // Raw: 3 records x (12 + 3) = 45 bytes.
-        assert_eq!(decompressed.len(), 45);
-    }
-
-    #[test]
-    fn compression_from_config() {
+    fn compression_config_and_tag_round_trip() {
         assert_eq!(Compression::from_config("none").unwrap(), Compression::None);
         assert_eq!(Compression::from_config("").unwrap(), Compression::None);
         assert_eq!(Compression::from_config("zstd").unwrap(), Compression::Zstd);
@@ -1142,183 +1508,10 @@ mod tests {
         assert_eq!(Compression::from_config("lz4").unwrap(), Compression::Lz4);
         assert_eq!(Compression::from_config("LZ4").unwrap(), Compression::Lz4);
         assert!(Compression::from_config("brotli").is_err());
-    }
 
-    #[test]
-    fn compression_from_u8_round_trip() {
         for val in 0..=2u8 {
-            let comp = Compression::from_u8(val).unwrap();
-            assert_eq!(comp as u8, val);
+            assert_eq!(Compression::from_u8(val).unwrap() as u8, val);
         }
         assert!(Compression::from_u8(3).is_err());
-        assert!(Compression::from_u8(255).is_err());
-    }
-
-    // ── encode_extent_range tests ────────────────────────────────────────────
-
-    #[test]
-    fn encode_extent_range_full_data() {
-        // Extent has exactly end_offset - start_offset records → canonical
-        let extent = sealed_extent(&[b"aaa", b"bbb", b"ccc"]);
-        let (encoded, actual_end) = encode_extent_range(StreamId(1), &extent, Compression::None, 3);
-        assert_eq!(actual_end, 3); // canonical
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.start_offset, 0);
-        assert_eq!(header.end_offset, 3);
-        assert_eq!(header.record_count, 3);
-        verify_crc32(&encoded, &header);
-    }
-
-    #[test]
-    fn encode_extent_range_more_local_data() {
-        // Extent has 5 records, request only 3 → trims, canonical
-        let extent = sealed_extent(&[b"a", b"b", b"c", b"d", b"e"]);
-        let (encoded, actual_end) = encode_extent_range(StreamId(1), &extent, Compression::None, 3);
-        assert_eq!(actual_end, 3);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 3);
-        assert_eq!(header.end_offset, 3);
-        verify_crc32(&encoded, &header);
-    }
-
-    #[test]
-    fn encode_extent_range_less_local_data() {
-        // Extent has 3 records, request 5 → partial, actual_end < requested
-        let extent = sealed_extent(&[b"a", b"b", b"c"]);
-        let (encoded, actual_end) = encode_extent_range(StreamId(1), &extent, Compression::None, 5);
-        assert_eq!(actual_end, 3); // partial: only 3 records available
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 3);
-        assert_eq!(header.end_offset, 3);
-        verify_crc32(&encoded, &header);
-    }
-
-    #[test]
-    fn encode_extent_range_zero_records() {
-        // end_offset == start_offset → empty
-        let extent = sealed_extent(&[b"a", b"b"]);
-        let (encoded, actual_end) = encode_extent_range(StreamId(1), &extent, Compression::None, 0);
-        assert_eq!(actual_end, 0);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.record_count, 0);
-        assert_eq!(header.end_offset, 0);
-    }
-
-    #[test]
-    fn encode_extent_range_nonzero_start() {
-        // start_offset=100, 3 records, request end_offset=103 → canonical
-        let extent = sealed_extent_at(100, &[b"x", b"y", b"z"]);
-        let (encoded, actual_end) =
-            encode_extent_range(StreamId(5), &extent, Compression::None, 103);
-        assert_eq!(actual_end, 103);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.start_offset, 100);
-        assert_eq!(header.end_offset, 103);
-        assert_eq!(header.record_count, 3);
-        verify_crc32(&encoded, &header);
-    }
-
-    #[test]
-    fn encode_extent_range_partial_key_differs() {
-        // When local < requested, S3 key uses actual_end (partial key)
-        // which differs from the canonical key using requested end
-        let extent = sealed_extent(&[b"a", b"b"]);
-        let (_, actual_end) = encode_extent_range(StreamId(42), &extent, Compression::None, 5);
-        let canonical_key = s3_key("ns", StreamId(42), 0, 5);
-        let partial_key = s3_key("ns", StreamId(42), 0, actual_end);
-        assert_ne!(canonical_key, partial_key);
-        assert_eq!(actual_end, 2);
-        assert!(canonical_key.contains("0_5.dat"));
-        assert!(partial_key.contains("0_2.dat"));
-    }
-
-    #[test]
-    fn recycled_extent_stale_index_does_not_truncate_or_panic_s3_flush() {
-        // Regression test for blocking.md #4:
-        // Gen 1 writes 20 small records; Gen 2 reuses the arena via reset() and
-        // writes 5 larger records (stale index[5] < Gen 2 committed bytes -> previously
-        // silently truncated S3 object!); Gen 3 writes 3 tiny records (stale index[3]
-        // > Gen 3 committed bytes -> previously panicked inside full_data.slice!).
-        let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        for i in 0..20u32 {
-            ext.append(Bytes::from(format!("g1-{i:07}"))).unwrap();
-        }
-        ext.seal(None);
-
-        // Gen 2: 5 larger records (200B each) -> total 1020B; Gen 1's index[5] was ~70B!
-        ext.reset(ExtentId(2), Offset(20), Epoch(0));
-        for i in 0..5u32 {
-            ext.append(Bytes::from(vec![b'A' + i as u8; 200])).unwrap();
-        }
-        ext.seal(None);
-        assert_eq!(
-            ext.index_lookup(5),
-            None,
-            "index_lookup past committed_count must return None on recycled extent"
-        );
-        let snap2 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 25);
-        assert_eq!(snap2.record_count, 5);
-        assert_eq!(snap2.data.len(), 5 * (RECORD_HEADER_SIZE + 200));
-        let encoded2 = snap2.encode(Compression::None);
-        let header2 = S3ExtentHeader::decode(&encoded2).unwrap();
-        let idx2 = decode_chunk_index(&header2, &encoded2[header2.index_offset()..]).unwrap();
-        let (s, e) = chunk_byte_range(&header2, &idx2, 0).unwrap();
-        let recs2 = decode_chunk_records(
-            Compression::None,
-            &encoded2[s..e],
-            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-            header2.has_chunk_crc32(),
-        )
-        .unwrap();
-        assert_eq!(recs2.len(), 5);
-        for (i, rec) in recs2.iter().enumerate() {
-            assert_eq!(rec.payload.as_ref(), vec![b'A' + i as u8; 200].as_slice());
-        }
-
-        // Gen 3: 3 tiny records (4B each) -> total 48B; Gen 2's index[3] was 636B > 48B!
-        ext.reset(ExtentId(3), Offset(25), Epoch(0));
-        for i in 0..3u32 {
-            ext.append(Bytes::from(format!("t{i:03}"))).unwrap();
-        }
-        ext.seal(None);
-        assert_eq!(ext.index_lookup(3), None);
-        let snap3 = ExtentFlushSnapshot::from_extent(StreamId(1), &ext, 28);
-        assert_eq!(snap3.record_count, 3);
-        assert_eq!(snap3.data.len(), 3 * (RECORD_HEADER_SIZE + 4));
-        let encoded3 = snap3.encode(Compression::Lz4);
-        let header3 = S3ExtentHeader::decode(&encoded3).unwrap();
-        let idx3 = decode_chunk_index(&header3, &encoded3[header3.index_offset()..]).unwrap();
-        let (s3, e3) = chunk_byte_range(&header3, &idx3, 0).unwrap();
-        let recs3 = decode_chunk_records(
-            Compression::Lz4,
-            &encoded3[s3..e3],
-            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-            header3.has_chunk_crc32(),
-        )
-        .unwrap();
-        assert_eq!(recs3.len(), 3);
-        assert_eq!(recs3[0].payload.as_ref(), b"t000");
-        assert_eq!(recs3[2].payload.as_ref(), b"t002");
-    }
-
-    #[test]
-    fn v3_chunk_max_timestamps_round_trip() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(100), 1024 * 1024, Epoch(0));
-        for i in 0..150u64 {
-            ext.append_with_timestamp(Bytes::from(format!("m-{i}")), 10_000 + i * 10)
-                .unwrap();
-        }
-        ext.seal(None);
-        let encoded = encode_extent(StreamId(1), &ext, Compression::Zstd);
-        let header = S3ExtentHeader::decode(&encoded).unwrap();
-        assert_eq!(header.version, 3);
-        assert_eq!(header.min_timestamp_ms, 10_000);
-        assert_eq!(header.max_timestamp_ms, 10_000 + 149 * 10);
-        assert_eq!(header.chunk_count, 3);
-        let ts_idx =
-            decode_chunk_max_timestamps(&header, &encoded[header.timestamp_index_offset()..])
-                .unwrap();
-        // Chunks: [0..64) -> last=63, [64..128) -> last=127, [128..150) -> last=149.
-        assert_eq!(ts_idx, vec![10_000 + 630, 10_000 + 1270, 10_000 + 1490]);
     }
 }

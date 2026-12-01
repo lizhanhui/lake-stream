@@ -536,42 +536,35 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 **`encode_extent_range`**: Encodes records in the range `[start, min(end_offset, local_count))` — the replica writes what it has, never padding or fabricating missing records.
 
 ```
-┌─ Header (fixed 80 bytes) ──────────────────────────────┐
-│  magic              : u32  (0x53455854 "SEXT")          │
-│  version            : u16  (3)                          │
-│  flags              : u16  (bit 0 = S3_FLAG_CHUNK_CRC32)│
-│  stream_id          : u64                               │
-│  start_offset       : u64                               │
-│  end_offset         : u64  (exclusive)                  │
-│  record_count       : u32                               │
-│  index_interval     : u32  (<= 64; halves down to 1 so  │
-│                             raw chunks stay <= 32 MiB)  │
-│  chunk_count        : u32  (ceil(record_count/interval))│
-│  data_size          : u32  (total stored chunk bytes)   │
-│  crc32              : u32  (over indices + data)        │
-│  compression        : u8   (0=none, 1=zstd, 2=lz4)     │
-│  _pad               : [u8; 3]                           │
-│  min_timestamp_ms   : u64  (0 when record_count == 0)   │
-│  max_timestamp_ms   : u64  (0 when record_count == 0)   │
-│  _reserved          : [u8; 8]                           │
-├─ Chunk Offset Index ────────────────────────────────────┤
-│  [chunk_count × u32 BE]                                 │
-│  entry[i] = byte offset of chunk[i] within data section │
-├─ Chunk Max-Timestamp Index ─────────────────────────────┤
-│  [chunk_count × u64 BE]                                 │
-│  ts[i] = max timestamp_ms of records in chunk[i]        │
-├─ Data (compressed chunks) ──────────────────────────────┤
-│  chunk[0]: [crc32:u32 BE] + compress(records[0..64])    │
-│  chunk[1]: [crc32:u32 BE] + compress(records[64..128])  │
-│  ...                                                    │
-│  Each chunk is independently (de)compressible.          │
-│  Uncompressed: [len:u32 BE][ts:u64 BE][payload]...      │
-└─────────────────────────────────────────────────────────┘
+<beginning_of_file> (byte 0)
+┌─ Data Section [0 .. footer.data_size) ───────────────────────────────────┐
+│  Data Block 0:     [compressed_or_raw_records][compression: u8][crc: u32]│
+│  Data Block 1:     [compressed_or_raw_records][compression: u8][crc: u32]│
+│  ...                                                                     │
+│  Each Data Block targets ~128 KiB raw and is independently compressed    │
+│  (auto-bypassing to Compression::None when compressed >= raw).           │
+│  Uncompressed: [len: u32 BE][timestamp_ms: u64 BE][payload]...           │
+├─ Sparse Index & Meta Section [footer.data_size .. file_size - 128) ──────┤
+│  Offset Index Block (Kafka sparse .index):                               │
+│    uncompressed: B × [rel_offset: u32 BE][block_offset: u64 BE]          │
+│    stored:       [entries][compression: u8][crc32: u32 BE]               │
+│  Time Index Block (sparse .timeindex):                                   │
+│    uncompressed: B × [max_timestamp_ms: u64 BE]                          │
+│    stored:       [entries][compression: u8][crc32: u32 BE]               │
+│  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
+├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes, v4) ────────────┤
+│  stream_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms,│
+│  file_size, data_size, record_count, block_count, target_block_size,     │
+│  offset_index_handle, time_index_handle, meta_block_handle,              │
+│  default_compression, checksum_type(1), flags, reserved,                 │
+│  version(4), footer_crc32, magic(0x4C4B5354_53455854 "LKSTSEXT")         │
+└──────────────────────────────────────────────────────────────────────────┘
+<end_of_file> (byte footer.file_size)
 ```
 
-**Chunk-based compression**: Records are grouped into chunks of 64 (aligned with the sparse index interval). Each chunk is compressed independently using the configured algorithm (zstd or lz4), enabling random-access reads without decompressing the entire object. The chunk index stores byte offsets into the compressed data section, so a reader can fetch a single chunk via an S3 range read and decompress it locally.
+**RocksDB-style SST Footer & Byte-Targeted Data Blocks**: Records are partitioned into byte-targeted Data Blocks (`DEFAULT_S3_DATA_BLOCK_BYTES = 128 KiB` raw; single records `> 128 KiB` form dedicated 1-record blocks) framed with uniform 5-byte trailers (`[compression_type: u8][crc32: u32 BE]`). A 256 MiB extent produces at most `2,048` Data Blocks regardless of record size, keeping both sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`) + the 128-byte EOF footer under `40.1 KiB` uncompressed (`~10 KiB` compressed).
 
-**Index interval = 64**: Chosen to ensure the header + chunk index fits within a 1 MiB initial S3 range read even for large extents (~1 GiB data, ~1 KiB avg record size → ~16K records → 256 chunks → 1 KiB index).
+**1-IOPS Suffix Prefetch & Tail Hydration**: Cold readers issue `Range: bytes=-65536` (`S3Client::get_object_suffix`) to fetch the footer and both sparse indices in a single S3 GET (with single-flight deduplication and a 32 MiB byte-bounded footer cache). Small extents (`<= 64 KiB`, common for `TimeBasedFlush`) hydrate Data Blocks directly from that suffix buffer in **1 S3 GET total**; multi-block sequential reads coalesce contiguous uncached Data Blocks into bounded range requests (`<= 4 MiB`). See [docs/plan/index.md](plan/index.md) for the full v4 specification.
 
 **Flush role**: In the normal path, an autonomously sealed extent waits off the hot path until `AckQueue` confirms write quorum (`PendingSealBarrier` -> `FLAG_QUORUM_SEALED`) and SM acknowledges `UpdateExtentSealed` (`UpdateExtentAck { epoch_active: true }` -> `FLAG_SM_SEAL_ACKED`), and only then enters the Primary's background `s3_flusher`. The flusher retries indefinitely with exponential backoff capped at 30s (on retry, an S3 HEAD check skips the upload if a peer already uploaded the canonical key). If the Primary dies before uploading, SM sends `FlushExtent` (0x1B) to **ALL** replicas — Primary outage is a data integrity emergency, so all secondaries upload concurrently (S3 PUT is idempotent). This happens immediately during fallback seal (when SM detects the Primary is dead or restarted) and as a catch-all via a periodic staleness scan (`flush_staleness_threshold_ms`, default 300 000 ms). After successful upload, the EN sends an ACKed `UpdateExtentFlushed` RPC to SM, which enforces strict `Sealed → Flushed` (and idempotent `Flushed → Flushed`) at exact `(epoch, start_offset, end_offset)` in MySQL. SM then delivers ACKed `ForwardFlushed` RPCs (`ForwardFlushedAck`, up to 3 bounded retries) to all alive replicas so they can mark the extent eligible for memory eviction.
 
