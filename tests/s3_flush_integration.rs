@@ -29,7 +29,7 @@ use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
-use extent_node::s3_codec::{S3ExtentHeader, s3_key};
+use extent_node::s3_codec::{S3ExtentFooter, s3_key};
 use log::info;
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
@@ -302,7 +302,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
 
     // Download and verify header.
     let data = s3.get_object(&key).await.expect("get_object");
-    let header = S3ExtentHeader::decode(&data).expect("decode header");
+    let header = S3ExtentFooter::decode(&data).expect("decode header");
     assert_eq!(header.record_count, 100);
     assert_eq!(header.start_offset, flushed_extent.start_offset);
     assert_eq!(header.end_offset, flushed_extent.end_offset);
@@ -383,7 +383,7 @@ async fn dr_flush_after_primary_killed() {
     assert!(s3.exists(&key).await, "S3 object should exist (DR flush)");
 
     let data = s3.get_object(&key).await.expect("get_object");
-    let header = S3ExtentHeader::decode(&data).expect("decode header");
+    let header = S3ExtentFooter::decode(&data).expect("decode header");
     assert!(
         header.record_count >= 50,
         "should have at least 50 records, got {}",
@@ -793,7 +793,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
             .expect("flushed extent must carry s3_key");
         assert!(s3.exists(key).await, "S3 object {key} must exist");
         let data = s3.get_object(key).await.expect("get_object");
-        let header = S3ExtentHeader::decode(&data).expect("decode header");
+        let header = S3ExtentFooter::decode(&data).expect("decode header");
         total_records += header.record_count;
         let _ = s3.delete_object(key).await;
     }
@@ -1273,7 +1273,7 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
         "S3 object {s3_key_rf1} must exist"
     );
     let raw_obj = s3.get_object(s3_key_rf1).await.unwrap();
-    let hdr = S3ExtentHeader::decode(&raw_obj).unwrap();
+    let hdr = S3ExtentFooter::decode(&raw_obj).unwrap();
     assert_eq!(hdr.record_count, 15);
 
     // Cold read all 15 RF=1 records via surviving en2/en3!

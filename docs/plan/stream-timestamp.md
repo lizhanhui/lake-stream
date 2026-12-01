@@ -140,40 +140,12 @@ Key properties:
 - **Zero-copy `ReadResp`**: `Extent::read_wire_slice(byte_pos, count, max_bytes)` walks `count` 12-byte headers in the arena (`pos += 12 + len`) and returns `(emitted_count, arena.slice(start_pos..pos))` — a zero-copy `Bytes` slice transmitted directly via `writev`, eliminating the per-read `BytesMut` allocation and payload `memcpy` in `handle_read`.
 - **Zero-copy `ForwardBatch`**: `AppendBatch` on the client-to-Primary hop remains `[len: u32 BE][payload]...` (no client timestamp). Primary's `append_raw_batch` writes `[len: u32 BE][batch_ts: u64 BE][payload]` into `ArenaBuffer`, updates SIMD CRC32 over the written arena slice, and forwards `extent.committed_slice(start_byte_pos, end_byte_pos)` zero-copy to Secondaries.
 
-### 2. S3 Extent Object Layout v3 (`components/extent-node/src/s3_codec.rs`)
+### 2. S3 Extent Object Layout (superseded by v4 SST Footer in `docs/plan/index.md`)
 
-```text
-┌─ Header (fixed 80 bytes, all big-endian) ──────────────────────┐
-│  0..4   magic              : u32  (0x53455854 "SEXT")          │
-│  4..6   version            : u16  (3)                          │
-│  6..8   flags              : u16  (bit 0 = S3_FLAG_CHUNK_CRC32)│
-│  8..16  stream_id          : u64                               │
-│ 16..24  start_offset       : u64                               │
-│ 24..32  end_offset         : u64  (exclusive)                  │
-│ 32..36  record_count       : u32                               │
-│ 36..40  index_interval     : u32  (<= 64; halves to keep <=32M)│
-│ 40..44  chunk_count        : u32  (ceil(record_count/interval))│
-│ 44..48  data_size          : u32  (total stored chunk bytes)   │
-│ 48..52  crc32              : u32  (over indices + data)        │
-│ 52..53  compression        : u8   (0=none, 1=zstd, 2=lz4)      │
-│ 53..56  _pad               : [u8; 3]                           │
-│ 56..64  min_timestamp_ms   : u64  (0 when record_count == 0)   │
-│ 64..72  max_timestamp_ms   : u64  (0 when record_count == 0)   │
-│ 72..80  _reserved          : [u8; 8]                           │
-├─ Chunk Offset Index (chunk_count × 4 bytes) ───────────────────┤
-│  [chunk_count × u32 BE] — byte offset of chunk[i] in Data      │
-├─ Chunk Max-Timestamp Index (chunk_count × 8 bytes) ────────────┤
-│  [chunk_count × u64 BE] — max timestamp_ms of records in chunk │
-├─ Data (compressed chunks, starting at 80 + chunk_count × 12) ──┤
-│  chunk[i]: [chunk_crc32: u32 BE] + compress(records_slice)     │
-│  Uncompressed slice: [len: u32 BE][timestamp_ms: u64 BE][data] │
-└────────────────────────────────────────────────────────────────┘
-```
-
-Cold lookup efficiency (`S3ReadCache::lookup_timestamp_by_key`):
-1. **Header + dual index fit in 1 range read**: Even for a 256 MiB extent with 1 KiB records (`4,096` chunks of 64 records), `80 + 4,096 × 12 = 49,232 B < 64 KiB` (`INITIAL_INDEX_RANGE_BYTES`).
-2. **Zero-chunk shortcut**: When `target_ts <= header.min_timestamp_ms` (and `header.start_offset >= min_offset`), returns `(header.start_offset, header.min_timestamp_ms)` without fetching or decompressing any data chunk.
-3. **Single-chunk fetch + warm read cache**: Otherwise, `chunk_max_timestamps.partition_point(|&ts| ts < target_ts)` pinpoints the exact 64-record chunk, loads it via single-flight `load_chunk` into `ByteBoundedChunkCache` (`Arc<Vec<CachedRecord>>`), and binary-searches within those `<= 64` records. When the consumer immediately calls `Read(offset)`, that chunk is already warm in `S3ReadCache` (**0 extra S3 calls**).
+Initially implemented as v3 (`80 B` front header + fixed 64-record chunk arrays) and subsequently upgraded to **v4 SST Footer** (`components/extent-node/src/s3_codec.rs`, `components/extent-node/src/s3_reader.rs` — see [docs/plan/index.md](index.md)):
+- Byte-targeted `128 KiB` Data Blocks with uniform 5-byte `[compression_type: u8][crc32: u32 BE]` trailers.
+- Dual sparse index blocks (`OffsetIndexBlock` + `TimeIndexBlock`) followed by a fixed 128-byte EOF `S3ExtentFooter` (`magic = "LKSTSEXT"`, `footer_crc32`, `min_timestamp_ms`, `max_timestamp_ms`, `file_size`).
+- Cold lookup (`S3ReadCache::lookup_timestamp_by_key`) fetches the footer + both sparse indices in 1 suffix `GET` (`Range: bytes=-65536`), returns immediately on `min_timestamp_ms` / `max_timestamp_ms` shortcuts, hydrates covered Data Blocks with 0 extra S3 IOPS, or fetches the single target Data Block and warms `S3ReadCache` for the follow-up `Read`.
 
 ### 3. MySQL Schema (`components/stream-manager/migrations/V1__initial_schema.sql`)
 

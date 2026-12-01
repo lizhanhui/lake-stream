@@ -182,8 +182,8 @@ impl S3Client {
     pub async fn get_object_range(
         &self,
         key: &str,
-        start: usize,
-        end_inclusive: usize,
+        start: u64,
+        end_inclusive: u64,
     ) -> Result<Vec<u8>, S3Error> {
         let range = format!("bytes={start}-{end_inclusive}");
         let resp = self
@@ -200,6 +200,58 @@ impl S3Client {
                 }
                 .into_error(e.into())
             })?;
+
+        let data = resp
+            .body
+            .collect()
+            .await
+            .map_err(|e| {
+                BodyReadFailedSnafu {
+                    key: key.to_string(),
+                }
+                .into_error(e)
+            })?
+            .into_bytes();
+
+        Ok(data.into())
+    }
+
+    /// Download the last `suffix_bytes` of an object from S3 using an RFC 9110
+    /// suffix byte-range request (`Range: bytes=-{suffix_bytes}`).
+    ///
+    /// Standard S3, Tencent COS, and MinIO return `min(file_size, suffix_bytes)`
+    /// bytes in a single GET request without requiring a prior HEAD call. If an
+    /// S3-compatible proxy rejects an oversized suffix with HTTP 416 InvalidRange,
+    /// transparently falls back to `get_object(key)`.
+    pub async fn get_object_suffix(
+        &self,
+        key: &str,
+        suffix_bytes: usize,
+    ) -> Result<Vec<u8>, S3Error> {
+        let range = format!("bytes=-{}", suffix_bytes.max(1));
+        let resp = match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .range(range)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                let is_invalid_range = e
+                    .raw_response()
+                    .is_some_and(|raw| raw.status().as_u16() == 416);
+                if is_invalid_range {
+                    return self.get_object(key).await;
+                }
+                return Err(GetFailedSnafu {
+                    key: key.to_string(),
+                }
+                .into_error(e.into()));
+            }
+        };
 
         let data = resp
             .body
