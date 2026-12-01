@@ -1,5 +1,6 @@
 //! S3 cold reader with SST suffix prefetch, byte-bounded LRU caches, single-flight
-//! miss deduplication, tail block hydration, and coalesced multi-block range reads.
+//! miss deduplication across footers and single/multi-block reads, tail block hydration,
+//! and coalesced multi-block range reads.
 //!
 //! Caches:
 //! - Parsed v4 SST footers + dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`)
@@ -8,9 +9,9 @@
 //!   `(StreamId, ExtentId, s3_key, block_idx)`, bounded by both entry count and
 //!   total cached payload bytes (`max_cached_bytes`).
 //!
-//! Concurrent misses on the same footer or Data Block coalesce via single-flight
-//! `watch` notifications, and concurrent S3 fetches/decompressions are bounded by
-//! a global semaphore.
+//! Concurrent misses on the same footer, single Data Block, or coalesced multi-block
+//! run coalesce via single-flight `watch` notifications, and concurrent S3 fetches /
+//! decompressions are bounded by a global semaphore.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -30,7 +31,8 @@ use crate::s3::S3Client;
 use crate::s3_codec::{
     CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, OFFSET_INDEX_ENTRY_SIZE, OffsetIndexEntry,
     S3_EXTENT_FOOTER_SIZE, S3ExtentFooter, TIME_INDEX_ENTRY_SIZE, data_block_byte_range,
-    decode_data_block_records, decode_offset_index, decode_time_index, s3_key,
+    data_block_record_count, decode_data_block_records_exact, decode_offset_index,
+    decode_time_index, s3_key,
 };
 use crate::stream::EvictedExtentMeta;
 
@@ -65,6 +67,10 @@ const MAX_COALESCED_S3_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// matching `MAX_READ_RESP_PAYLOAD_BYTES` in `store::read` so cold reads never
 /// fetch extra S3 Data Blocks that would be truncated before transmission).
 const MAX_READ_WIRE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Offload single-block decompression to `tokio::task::spawn_blocking` above this
+/// stored byte size so large blocks and multi-block runs never stall async workers.
+const BLOCKING_DECODE_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// Abstract byte-range and suffix fetcher so cold reads can be unit-tested without live S3.
 pub trait RangeFetcher: Send + Sync {
@@ -142,15 +148,18 @@ pub struct S3ReadCacheStats {
 struct ByteBoundedLru<K: Hash + Eq, V> {
     lru: LruCache<K, (V, usize)>,
     cached_bytes: usize,
+    max_entries: usize,
     max_bytes: usize,
 }
 
 impl<K: Hash + Eq, V: Clone> ByteBoundedLru<K, V> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
-        let cap = NonZeroUsize::new(max_entries.max(1)).expect("non-zero cache capacity");
+        let max_entries = max_entries.max(1);
+        let cap = NonZeroUsize::new(max_entries).expect("non-zero cache capacity");
         Self {
             lru: LruCache::new(cap),
             cached_bytes: 0,
+            max_entries,
             max_bytes,
         }
     }
@@ -180,6 +189,25 @@ impl<K: Hash + Eq, V: Clone> ByteBoundedLru<K, V> {
     }
 }
 
+/// RAII single-flight guard removing one or more keys and waking all followers on drop.
+struct MultiSingleFlightGuard<'a, K: Hash + Eq> {
+    map: &'a Mutex<HashMap<K, watch::Receiver<bool>>>,
+    keys: Vec<K>,
+    tx: watch::Sender<bool>,
+}
+
+impl<K: Hash + Eq> Drop for MultiSingleFlightGuard<'_, K> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.map.lock();
+            for k in &self.keys {
+                guard.remove(k);
+            }
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
 /// Result of a cold S3 extent timestamp lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum S3TimestampLookup {
@@ -199,6 +227,8 @@ pub struct S3ReadCache {
     in_flight_chunks: Mutex<HashMap<ChunkCacheKey, watch::Receiver<bool>>>,
     fetch_sem: Arc<Semaphore>,
     tail_prefetch_bytes: usize,
+    max_coalesced_read_bytes: u64,
+    max_read_wire_bytes: usize,
 }
 
 impl S3ReadCache {
@@ -252,12 +282,33 @@ impl S3ReadCache {
             in_flight_chunks: Mutex::new(HashMap::new()),
             fetch_sem: Arc::new(Semaphore::new(max_concurrent_fetches.max(1))),
             tail_prefetch_bytes: TAIL_FOOTER_PREFETCH_BYTES,
+            max_coalesced_read_bytes: MAX_COALESCED_S3_READ_BYTES,
+            max_read_wire_bytes: MAX_READ_WIRE_BYTES,
         }
+    }
+
+    /// Override the footer/sparse-index cache byte budget (defaults to 32 MiB).
+    pub fn with_footer_byte_limit(self, max_footer_bytes: usize) -> Self {
+        let max_entries = self.footers.lock().max_entries;
+        *self.footers.lock() = ByteBoundedLru::new(max_entries, max_footer_bytes);
+        self
     }
 
     #[cfg(test)]
     fn with_tail_prefetch_bytes(mut self, tail_prefetch_bytes: usize) -> Self {
         self.tail_prefetch_bytes = tail_prefetch_bytes.max(S3_EXTENT_FOOTER_SIZE);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_max_coalesced_read_bytes(mut self, max_coalesced_read_bytes: u64) -> Self {
+        self.max_coalesced_read_bytes = max_coalesced_read_bytes.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_max_read_wire_bytes(mut self, max_read_wire_bytes: usize) -> Self {
+        self.max_read_wire_bytes = max_read_wire_bytes.max(1);
         self
     }
 
@@ -281,13 +332,49 @@ impl S3ReadCache {
             .await
     }
 
+    /// Decode a single stored Data Block and verify its record count against `OffsetIndexBlock`.
+    fn decode_block_checked(
+        key: &str,
+        cached_footer: &CachedFooterIndex,
+        block_idx: u32,
+        stored: &[u8],
+    ) -> Result<(Arc<Vec<CachedRecord>>, usize), StorageError> {
+        let expected_records = data_block_record_count(
+            &cached_footer.footer,
+            &cached_footer.offset_index,
+            block_idx,
+        )
+        .map_err(|e| {
+            InternalSnafu {
+                message: format!("S3 data block {block_idx} index error for {key}: {e}"),
+            }
+            .build()
+        })?;
+        let decoded = decode_data_block_records_exact(
+            stored,
+            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
+            expected_records,
+        )
+        .map_err(|e| {
+            InternalSnafu {
+                message: format!("S3 data block {block_idx} decode failed for {key}: {e}"),
+            }
+            .build()
+        })?;
+        let entry_bytes: usize = decoded
+            .iter()
+            .map(|r| RECORD_HEADER_SIZE + r.payload.len())
+            .sum();
+        Ok((Arc::new(decoded), entry_bytes))
+    }
+
     /// Load and cache the v4 SST footer + dual sparse indices via a single-flight
     /// suffix range read (`Range: bytes=-{tail_prefetch_bytes}`).
     ///
-    /// Returns `(cached_footer, maybe_fresh_tail)`. When this call performed the
-    /// suffix GET itself, `maybe_fresh_tail` carries `(tail_start_offset, tail_bytes)`
-    /// so the caller can hydrate any Data Block already present in the suffix buffer
-    /// with 0 extra S3 IOPS.
+    /// Before releasing the single-flight guard and waking followers, any Data Blocks
+    /// completely contained in the fetched suffix buffer are decoded and populated into
+    /// `self.chunks` so concurrent cold readers on small extents (`<= 64 KiB`) all hit
+    /// the chunk cache with **0 extra S3 range GETs**.
     async fn load_footer_index<F: RangeFetcher>(
         &self,
         fetcher: &F,
@@ -302,7 +389,7 @@ impl S3ReadCache {
                 return Ok((idx, None));
             }
 
-            // Single-flight deduplication across concurrent cold misses on the same extent.
+            // Lock order: `in_flight_footers` before `footers`.
             let leader_tx = {
                 let mut inflight = self.in_flight_footers.lock();
                 if let Some(idx) = self.footers.lock().get(&footer_key) {
@@ -325,20 +412,9 @@ impl S3ReadCache {
                 }
             };
 
-            struct SingleFlightGuard<'a, K: Hash + Eq> {
-                map: &'a Mutex<HashMap<K, watch::Receiver<bool>>>,
-                key: K,
-                tx: watch::Sender<bool>,
-            }
-            impl<K: Hash + Eq> Drop for SingleFlightGuard<'_, K> {
-                fn drop(&mut self) {
-                    self.map.lock().remove(&self.key);
-                    let _ = self.tx.send(true);
-                }
-            }
-            let _sf_guard = SingleFlightGuard {
+            let _sf_guard = MultiSingleFlightGuard {
                 map: &self.in_flight_footers,
-                key: footer_key.clone(),
+                keys: vec![footer_key.clone()],
                 tx,
             };
 
@@ -452,11 +528,49 @@ impl S3ReadCache {
                 offset_index,
                 time_index,
             });
+            let tail_bytes = Bytes::from(tail_vec);
+
+            // Eagerly hydrate every Data Block fully contained in `tail_bytes` BEFORE
+            // caching the footer and dropping `_sf_guard`. Guarantees concurrent cold
+            // readers on small extents (<= 64 KiB) all hit `self.chunks` with 0 range GETs.
+            let covered_blocks: Vec<(u32, usize, usize)> = (0..idx.footer.block_count)
+                .filter_map(|b| {
+                    let (bs, be) = data_block_byte_range(&idx.footer, &idx.offset_index, b).ok()?;
+                    let tail_end = tail_start_offset + tail_bytes.len() as u64;
+                    if bs >= tail_start_offset && be <= tail_end {
+                        Some((
+                            b,
+                            (bs - tail_start_offset) as usize,
+                            (be - tail_start_offset) as usize,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if !covered_blocks.is_empty() {
+                let max_chunk_entries = self.chunks.lock().max_entries;
+                if covered_blocks.len() <= max_chunk_entries {
+                    let mut hydrated = Vec::with_capacity(covered_blocks.len());
+                    for &(b, ls, le) in &covered_blocks {
+                        let (arc, entry_bytes) =
+                            Self::decode_block_checked(key, &idx, b, &tail_bytes[ls..le])?;
+                        hydrated.push((b, arc, entry_bytes));
+                    }
+                    let mut chunks_guard = self.chunks.lock();
+                    for (b, arc, entry_bytes) in hydrated {
+                        let ck = (stream_id, extent_id, Arc::clone(key), b);
+                        chunks_guard.insert(ck, arc, entry_bytes);
+                    }
+                }
+            }
+
             let approx_bytes = idx.approx_bytes();
             self.footers
                 .lock()
                 .insert(footer_key, Arc::clone(&idx), approx_bytes);
-            return Ok((idx, Some((tail_start_offset, Bytes::from(tail_vec)))));
+            return Ok((idx, Some((tail_start_offset, tail_bytes))));
         }
     }
 
@@ -501,21 +615,12 @@ impl S3ReadCache {
             return Ok(None);
         };
         let (_, tail_bytes) = tail.unwrap();
-        let decoded = decode_data_block_records(
+        let (arc, entry_bytes) = Self::decode_block_checked(
+            key,
+            cached_footer,
+            block_idx,
             &tail_bytes[local_start..local_end],
-            DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-        )
-        .map_err(|e| {
-            InternalSnafu {
-                message: format!("S3 data block {block_idx} decode failed for {key}: {e}"),
-            }
-            .build()
-        })?;
-        let entry_bytes: usize = decoded
-            .iter()
-            .map(|r| RECORD_HEADER_SIZE + r.payload.len())
-            .sum();
-        let arc = Arc::new(decoded);
+        )?;
         let cache_key = (stream_id, extent_id, Arc::clone(key), block_idx);
         self.chunks
             .lock()
@@ -523,61 +628,116 @@ impl S3ReadCache {
         Ok(Some(arc))
     }
 
-    /// Load a single Data Block via cache, single-flight coalescing, and bounded concurrency.
-    async fn load_block<F: RangeFetcher>(
+    /// Load one or more contiguous Data Blocks starting at `first_block` (up to `max_block`)
+    /// with full single-flight deduplication across BOTH single-block and coalesced
+    /// multi-block range GETs.
+    ///
+    /// Returns `loaded_blocks` where `loaded_blocks[i]` corresponds to Data Block
+    /// `first_block + i`.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_blocks_coalesced<F: RangeFetcher>(
         &self,
         fetcher: &F,
         key: &Arc<str>,
         stream_id: StreamId,
         extent_id: ExtentId,
-        cached_footer: &CachedFooterIndex,
-        block_idx: u32,
-    ) -> Result<Arc<Vec<CachedRecord>>, StorageError> {
-        let cache_key = (stream_id, extent_id, Arc::clone(key), block_idx);
+        cached_footer: &Arc<CachedFooterIndex>,
+        first_block: u32,
+        max_block: u32,
+        tail: Option<&(u64, Bytes)>,
+    ) -> Result<Vec<Arc<Vec<CachedRecord>>>, StorageError> {
+        let first_key = (stream_id, extent_id, Arc::clone(key), first_block);
 
         loop {
-            if let Some(recs) = self.chunks.lock().get(&cache_key) {
-                return Ok(recs);
+            // Fast path: chunk cache hit.
+            if let Some(recs) = self.chunks.lock().get(&first_key) {
+                return Ok(vec![recs]);
+            }
+            // Tail hydration fallback (if `load_footer_index` skipped pre-hydration on tiny cache).
+            if let Some(recs) = self.hydrate_block_from_tail(
+                key,
+                stream_id,
+                extent_id,
+                cached_footer,
+                first_block,
+                tail,
+            )? {
+                return Ok(vec![recs]);
             }
 
-            // Single-flight: either join an existing leader fetching this block,
-            // or become the leader for `cache_key` (OPEN-002 safe via watch channel).
-            let leader_tx = {
+            // Atomically decide whether to join an active leader for `first_block`
+            // or claim a contiguous run `[first_block..=run_end]` in `in_flight_chunks`.
+            // Lock order is strictly `in_flight_chunks` -> `chunks` everywhere.
+            let claimed = {
                 let mut inflight = self.in_flight_chunks.lock();
-                if let Some(recs) = self.chunks.lock().get(&cache_key) {
-                    return Ok(recs);
+                let mut chunks_guard = self.chunks.lock();
+
+                if let Some(recs) = chunks_guard.get(&first_key) {
+                    return Ok(vec![recs]);
                 }
-                if let Some(existing_rx) = inflight.get(&cache_key) {
+                if let Some(existing_rx) = inflight.get(&first_key) {
                     Err(existing_rx.clone())
                 } else {
+                    let (run_start_byte, mut run_end_byte) = data_block_byte_range(
+                        &cached_footer.footer,
+                        &cached_footer.offset_index,
+                        first_block,
+                    )
+                    .map_err(|e| {
+                        InternalSnafu {
+                            message: format!("S3 data block range failed for {key}: {e}"),
+                        }
+                        .build()
+                    })?;
+
+                    let mut run_end = first_block;
+                    while run_end < max_block {
+                        let next_b = run_end + 1;
+                        let next_key = (stream_id, extent_id, Arc::clone(key), next_b);
+                        if chunks_guard.get(&next_key).is_some() || inflight.contains_key(&next_key)
+                        {
+                            break;
+                        }
+                        if Self::block_covered_by_tail(cached_footer, next_b, tail).is_some() {
+                            break;
+                        }
+                        let Ok((ns, ne)) = data_block_byte_range(
+                            &cached_footer.footer,
+                            &cached_footer.offset_index,
+                            next_b,
+                        ) else {
+                            break;
+                        };
+                        if ns != run_end_byte || ne - run_start_byte > self.max_coalesced_read_bytes
+                        {
+                            break;
+                        }
+                        run_end = next_b;
+                        run_end_byte = ne;
+                    }
+
                     let (tx, rx) = watch::channel(false);
-                    inflight.insert(cache_key.clone(), rx);
-                    Ok(tx)
+                    let mut claimed_keys = Vec::with_capacity((run_end - first_block + 1) as usize);
+                    for b in first_block..=run_end {
+                        let k = (stream_id, extent_id, Arc::clone(key), b);
+                        inflight.insert(k.clone(), rx.clone());
+                        claimed_keys.push(k);
+                    }
+                    Ok((run_end, run_start_byte, run_end_byte, claimed_keys, tx))
                 }
             };
 
-            let tx = match leader_tx {
-                Ok(tx) => tx,
+            let (run_end, run_start_byte, run_end_byte, claimed_keys, tx) = match claimed {
+                Ok(c) => c,
                 Err(mut rx) => {
                     let _ = rx.wait_for(|done| *done).await;
                     continue;
                 }
             };
 
-            struct SingleFlightGuard<'a> {
-                map: &'a Mutex<HashMap<ChunkCacheKey, watch::Receiver<bool>>>,
-                key: ChunkCacheKey,
-                tx: watch::Sender<bool>,
-            }
-            impl Drop for SingleFlightGuard<'_> {
-                fn drop(&mut self) {
-                    self.map.lock().remove(&self.key);
-                    let _ = self.tx.send(true);
-                }
-            }
-            let _sf_guard = SingleFlightGuard {
+            let _sf_guard = MultiSingleFlightGuard {
                 map: &self.in_flight_chunks,
-                key: cache_key.clone(),
+                keys: claimed_keys,
                 tx,
             };
 
@@ -588,134 +748,83 @@ impl S3ReadCache {
                 .build()
             })?;
 
-            let (byte_start, byte_end) = data_block_byte_range(
-                &cached_footer.footer,
-                &cached_footer.offset_index,
-                block_idx,
-            )
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("S3 data block range failed for {key}: {e}"),
+            let expected_len = run_end_byte - run_start_byte;
+            let fetched = fetcher
+                .fetch_range(key, run_start_byte, run_end_byte - 1)
+                .await?;
+            if fetched.len() as u64 != expected_len {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "S3 range truncated for {key}: got {} bytes, expected {}",
+                        fetched.len(),
+                        expected_len
+                    ),
                 }
-                .build()
-            })?;
-            let stored = fetcher.fetch_range(key, byte_start, byte_end - 1).await?;
-            let decoded = decode_data_block_records(&stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)
+                .build());
+            }
+
+            // Offload decompression & record parsing to `spawn_blocking` for multi-block
+            // runs or large blocks so Tokio async workers are never stalled.
+            let should_offload =
+                run_end > first_block || fetched.len() >= BLOCKING_DECODE_THRESHOLD_BYTES;
+            let decoded_blocks: Vec<(u32, Arc<Vec<CachedRecord>>, usize)> = if should_offload {
+                let key_owned = Arc::clone(key);
+                let footer_owned = Arc::clone(cached_footer);
+                tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::with_capacity((run_end - first_block + 1) as usize);
+                    for b in first_block..=run_end {
+                        let (bs, be) = data_block_byte_range(
+                            &footer_owned.footer,
+                            &footer_owned.offset_index,
+                            b,
+                        )
+                        .map_err(|e| {
+                            InternalSnafu {
+                                message: format!("S3 data block range failed for {key_owned}: {e}"),
+                            }
+                            .build()
+                        })?;
+                        let rel_s = (bs - run_start_byte) as usize;
+                        let rel_e = (be - run_start_byte) as usize;
+                        let (arc, entry_bytes) = Self::decode_block_checked(
+                            &key_owned,
+                            &footer_owned,
+                            b,
+                            &fetched[rel_s..rel_e],
+                        )?;
+                        out.push((b, arc, entry_bytes));
+                    }
+                    Ok::<_, StorageError>(out)
+                })
+                .await
                 .map_err(|e| {
                     InternalSnafu {
-                        message: format!("S3 data block {block_idx} decode failed for {key}: {e}"),
+                        message: format!("S3 block decode task failed for {key}: {e}"),
                     }
                     .build()
-                })?;
+                })??
+            } else {
+                let (arc, entry_bytes) =
+                    Self::decode_block_checked(key, cached_footer, first_block, &fetched)?;
+                vec![(first_block, arc, entry_bytes)]
+            };
 
-            let entry_bytes: usize = decoded
-                .iter()
-                .map(|r| RECORD_HEADER_SIZE + r.payload.len())
-                .sum();
-            let arc = Arc::new(decoded);
-            self.chunks
-                .lock()
-                .insert(cache_key, Arc::clone(&arc), entry_bytes);
-            return Ok(arc);
-        }
-    }
-
-    /// Fetch a contiguous run of Data Blocks `[first_block..=last_block]` in a single
-    /// coalesced S3 range GET, verify each block's 5-byte CRC32 trailer independently,
-    /// decompress, and populate the per-block LRU cache.
-    #[allow(clippy::too_many_arguments)]
-    async fn load_block_range<F: RangeFetcher>(
-        &self,
-        fetcher: &F,
-        key: &Arc<str>,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        cached_footer: &CachedFooterIndex,
-        first_block: u32,
-        last_block: u32,
-    ) -> Result<Vec<Arc<Vec<CachedRecord>>>, StorageError> {
-        let (run_start, _) = data_block_byte_range(
-            &cached_footer.footer,
-            &cached_footer.offset_index,
-            first_block,
-        )
-        .map_err(|e| {
-            InternalSnafu {
-                message: format!("S3 data block range failed for {key}: {e}"),
-            }
-            .build()
-        })?;
-        let (_, run_end) = data_block_byte_range(
-            &cached_footer.footer,
-            &cached_footer.offset_index,
-            last_block,
-        )
-        .map_err(|e| {
-            InternalSnafu {
-                message: format!("S3 data block range failed for {key}: {e}"),
-            }
-            .build()
-        })?;
-
-        let _permit = self.fetch_sem.acquire().await.map_err(|_| {
-            InternalSnafu {
-                message: "S3 read concurrency semaphore closed",
-            }
-            .build()
-        })?;
-
-        let expected_len = run_end - run_start;
-        let fetched = fetcher.fetch_range(key, run_start, run_end - 1).await?;
-        if fetched.len() as u64 != expected_len {
-            return Err(InternalSnafu {
-                message: format!(
-                    "S3 coalesced range truncated for {key}: got {} bytes, expected {}",
-                    fetched.len(),
-                    expected_len
-                ),
-            }
-            .build());
-        }
-
-        let mut loaded = Vec::with_capacity((last_block - first_block + 1) as usize);
-        for b in first_block..=last_block {
-            let (bs, be) =
-                data_block_byte_range(&cached_footer.footer, &cached_footer.offset_index, b)
-                    .map_err(|e| {
-                        InternalSnafu {
-                            message: format!("S3 data block range failed for {key}: {e}"),
-                        }
-                        .build()
-                    })?;
-            let rel_s = (bs - run_start) as usize;
-            let rel_e = (be - run_start) as usize;
-            let decoded = decode_data_block_records(
-                &fetched[rel_s..rel_e],
-                DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-            )
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("S3 data block {b} decode failed for {key}: {e}"),
+            let mut result_blocks = Vec::with_capacity(decoded_blocks.len());
+            {
+                let mut chunks_guard = self.chunks.lock();
+                for (b, arc, entry_bytes) in decoded_blocks {
+                    let cache_key = (stream_id, extent_id, Arc::clone(key), b);
+                    chunks_guard.insert(cache_key, Arc::clone(&arc), entry_bytes);
+                    result_blocks.push(arc);
                 }
-                .build()
-            })?;
-            let entry_bytes: usize = decoded
-                .iter()
-                .map(|r| RECORD_HEADER_SIZE + r.payload.len())
-                .sum();
-            let arc = Arc::new(decoded);
-            let cache_key = (stream_id, extent_id, Arc::clone(key), b);
-            self.chunks
-                .lock()
-                .insert(cache_key, Arc::clone(&arc), entry_bytes);
-            loaded.push(arc);
+            }
+            return Ok(result_blocks);
         }
-        Ok(loaded)
     }
 
     /// Statelessly read up to `count` records starting at logical `offset` from an
     /// S3 object identified by its explicit `s3_key`, using suffix footer prefetch,
-    /// tail block hydration, coalesced range reads, and the local LRU cache.
+    /// tail block hydration, single-flight coalesced range reads, and the local LRU cache.
     pub async fn read_extent_by_key<F: RangeFetcher>(
         &self,
         fetcher: &F,
@@ -761,6 +870,7 @@ impl S3ReadCache {
         let mut results = Vec::with_capacity((end_seq_exclusive - start_seq) as usize);
         let mut emitted_wire_bytes = 0usize;
         let mut block_idx = first_block;
+        let max_wire_bytes = self.max_read_wire_bytes;
 
         let emit_block = |b_idx: u32,
                           recs: &[CachedRecord],
@@ -775,7 +885,7 @@ impl S3ReadCache {
             if slice_start < slice_end {
                 for (i, rec) in recs[slice_start..slice_end].iter().enumerate() {
                     let rec_wire = RECORD_HEADER_SIZE + rec.payload.len();
-                    if !results.is_empty() && *emitted_wire_bytes + rec_wire > MAX_READ_WIRE_BYTES {
+                    if !results.is_empty() && *emitted_wire_bytes + rec_wire > max_wire_bytes {
                         return true;
                     }
                     *emitted_wire_bytes += rec_wire;
@@ -792,136 +902,39 @@ impl S3ReadCache {
         };
 
         while block_idx <= last_block {
-            if !results.is_empty() && emitted_wire_bytes >= MAX_READ_WIRE_BYTES {
+            if !results.is_empty() && emitted_wire_bytes >= max_wire_bytes {
                 break;
             }
 
-            // 1. Check LRU chunk cache.
-            let cache_key = (stream_id, extent_id, Arc::clone(&key_arc), block_idx);
-            if let Some(block_records) = self.chunks.lock().get(&cache_key) {
-                let capped = emit_block(
+            let loaded_blocks = self
+                .load_blocks_coalesced(
+                    fetcher,
+                    &key_arc,
+                    stream_id,
+                    extent_id,
+                    &cached_footer,
                     block_idx,
-                    &block_records,
+                    last_block,
+                    maybe_tail.as_ref(),
+                )
+                .await?;
+
+            let mut capped = false;
+            for (offset_i, block_records) in loaded_blocks.iter().enumerate() {
+                if emit_block(
+                    block_idx + offset_i as u32,
+                    block_records,
                     &mut results,
                     &mut emitted_wire_bytes,
-                );
-                if capped {
+                ) {
+                    capped = true;
                     break;
                 }
-                block_idx += 1;
-                continue;
             }
-
-            // 2. Hydrate directly from the fresh suffix buffer (0 extra S3 IOPS).
-            if let Some(block_records) = self.hydrate_block_from_tail(
-                &key_arc,
-                stream_id,
-                extent_id,
-                &cached_footer,
-                block_idx,
-                maybe_tail.as_ref(),
-            )? {
-                let capped = emit_block(
-                    block_idx,
-                    &block_records,
-                    &mut results,
-                    &mut emitted_wire_bytes,
-                );
-                if capped {
-                    break;
-                }
-                block_idx += 1;
-                continue;
+            if capped {
+                break;
             }
-
-            // 3. Coalesce consecutive uncached Data Blocks into a single S3 range GET
-            //    up to `MAX_COALESCED_S3_READ_BYTES`.
-            let (run_start_byte, mut run_end_byte) =
-                data_block_byte_range(footer, &cached_footer.offset_index, block_idx).map_err(
-                    |e| {
-                        InternalSnafu {
-                            message: format!("S3 data block range failed for {key_arc}: {e}"),
-                        }
-                        .build()
-                    },
-                )?;
-            let mut run_end = block_idx;
-            if block_idx < last_block {
-                let mut chunks_guard = self.chunks.lock();
-                while run_end < last_block {
-                    let next_b = run_end + 1;
-                    let next_key = (stream_id, extent_id, Arc::clone(&key_arc), next_b);
-                    if chunks_guard.get(&next_key).is_some() {
-                        break;
-                    }
-                    if Self::block_covered_by_tail(&cached_footer, next_b, maybe_tail.as_ref())
-                        .is_some()
-                    {
-                        break;
-                    }
-                    let Ok((ns, ne)) =
-                        data_block_byte_range(footer, &cached_footer.offset_index, next_b)
-                    else {
-                        break;
-                    };
-                    if ns != run_end_byte || ne - run_start_byte > MAX_COALESCED_S3_READ_BYTES {
-                        break;
-                    }
-                    run_end = next_b;
-                    run_end_byte = ne;
-                }
-            }
-
-            if run_end == block_idx {
-                let block_records = self
-                    .load_block(
-                        fetcher,
-                        &key_arc,
-                        stream_id,
-                        extent_id,
-                        &cached_footer,
-                        block_idx,
-                    )
-                    .await?;
-                let capped = emit_block(
-                    block_idx,
-                    &block_records,
-                    &mut results,
-                    &mut emitted_wire_bytes,
-                );
-                if capped {
-                    break;
-                }
-                block_idx += 1;
-            } else {
-                let loaded_blocks = self
-                    .load_block_range(
-                        fetcher,
-                        &key_arc,
-                        stream_id,
-                        extent_id,
-                        &cached_footer,
-                        block_idx,
-                        run_end,
-                    )
-                    .await?;
-                let mut capped = false;
-                for (offset_i, block_records) in loaded_blocks.iter().enumerate() {
-                    if emit_block(
-                        block_idx + offset_i as u32,
-                        block_records,
-                        &mut results,
-                        &mut emitted_wire_bytes,
-                    ) {
-                        capped = true;
-                        break;
-                    }
-                }
-                if capped {
-                    break;
-                }
-                block_idx = run_end + 1;
-            }
+            block_idx += loaded_blocks.len() as u32;
         }
 
         Ok(results)
@@ -1036,28 +1049,21 @@ impl S3ReadCache {
         }
         let target_block = (first_block + rel_block) as u32;
 
-        // Hydrate from suffix buffer (0 extra S3 IOPS) or fetch the single target Data Block
-        // (warming S3ReadCache for immediate follow-up Read).
-        let block_records = if let Some(recs) = self.hydrate_block_from_tail(
-            &key_arc,
-            stream_id,
-            extent_id,
-            &cached_footer,
-            target_block,
-            maybe_tail.as_ref(),
-        )? {
-            recs
-        } else {
-            self.load_block(
+        // Fetch or hit cache for the single target Data Block (0 extra S3 IOPS if
+        // hydrated from the suffix buffer, else 1 single-flight range GET).
+        let loaded = self
+            .load_blocks_coalesced(
                 fetcher,
                 &key_arc,
                 stream_id,
                 extent_id,
                 &cached_footer,
                 target_block,
+                target_block,
+                maybe_tail.as_ref(),
             )
-            .await?
-        };
+            .await?;
+        let block_records = &loaded[0];
 
         let block_base_seq = cached_footer.offset_index[target_block as usize].rel_offset as usize;
         let slice_start = (lo_seq as usize).saturating_sub(block_base_seq);
@@ -1084,7 +1090,10 @@ impl S3ReadCache {
 mod tests {
     use super::*;
     use crate::extent::Extent;
-    use crate::s3_codec::{Compression, ExtentFlushSnapshot, encode_extent};
+    use crate::s3_codec::{
+        BlockHandle, Compression, ExtentFlushSnapshot, S3_CHECKSUM_CRC32, S3_EXTENT_FOOTER_MAGIC,
+        S3_EXTENT_VERSION, encode_block_into, encode_extent,
+    };
     use bytes::Bytes;
     use common::types::{Epoch, Offset};
     use std::collections::HashMap;
@@ -1095,6 +1104,7 @@ mod tests {
         calls: AtomicUsize,
         suffix_calls: AtomicUsize,
         range_calls: AtomicUsize,
+        recorded_ranges: Mutex<Vec<(u64, u64)>>,
         delay_ms: u64,
     }
 
@@ -1105,6 +1115,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 suffix_calls: AtomicUsize::new(0),
                 range_calls: AtomicUsize::new(0),
+                recorded_ranges: Mutex::new(Vec::new()),
                 delay_ms: 0,
             }
         }
@@ -1124,6 +1135,7 @@ mod tests {
         ) -> Result<Vec<u8>, StorageError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.range_calls.fetch_add(1, Ordering::Relaxed);
+            self.recorded_ranges.lock().push((start, end_inclusive));
             if self.delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
             }
@@ -1213,9 +1225,55 @@ mod tests {
         }
     }
 
+    // ── T-4: Cold lookup_timestamp on small extent = 1 S3 call total ────────
+
     #[tokio::test]
-    async fn large_multi_block_read_coalesces_contiguous_blocks_and_reduces_iops() {
-        // 300 records x 512 B = ~156 KiB across ~10 blocks of 16 KiB (> 64 KiB suffix prefetch).
+    async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
+        let ext = Extent::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
+        for i in 0..80u64 {
+            ext.append_with_timestamp(Bytes::from(format!("small-ts-{i:03}")), 50_000 + i * 10)
+                .unwrap();
+        }
+        ext.seal(None);
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(14), &ext, 90)
+            .encode_with_block_size(Compression::Zstd, 512);
+        assert!(encoded.len() < TAIL_FOOTER_PREFETCH_BYTES);
+        let key = s3_key("ns", StreamId(14), 10, 90);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), encoded);
+        let fetcher = MockFetcher::new(objects);
+        let cache = S3ReadCache::default();
+
+        // Lookup in the middle of the extent: 1 suffix GET, 0 range GETs!
+        let res = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(14), ExtentId(4), 0, 0, 50_420)
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            S3TimestampLookup::Found {
+                offset: Offset(52),
+                timestamp_ms: 50_420,
+            }
+        );
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fetcher.range_calls.load(Ordering::Relaxed), 0);
+
+        // Follow-up read from offset 52: 0 new S3 calls!
+        let recs = cache
+            .read_extent_by_key(&fetcher, &key, StreamId(14), ExtentId(4), 52, 5)
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 5);
+        assert_eq!(recs[0].payload.as_ref(), b"small-ts-042");
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+    }
+
+    // ── T-5: Warm footer read on uncached block = 1 S3 call ─────────────────
+
+    #[tokio::test]
+    async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
         let ext = Extent::with_capacity(ExtentId(3), Offset(0), 512 * 1024, Epoch(1));
         for i in 0..300u32 {
             let mut payload = vec![b'a' + (i % 26) as u8; 512];
@@ -1235,8 +1293,7 @@ mod tests {
         let fetcher = MockFetcher::new(objects);
         let cache = S3ReadCache::default();
 
-        // Read 100 records from offset 0 (spans 3-4 contiguous Data Blocks at start of file):
-        // 1 suffix GET (footer + both sparse indices) + 1 coalesced range GET = 2 S3 calls!
+        // 1. Cold read spanning blocks 0..=3: 1 suffix GET + 1 coalesced range GET = 2 calls.
         let recs = cache
             .read_extent_by_key(&fetcher, &key, StreamId(11), ExtentId(3), 0, 100)
             .await
@@ -1248,13 +1305,22 @@ mod tests {
         }
         assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fetcher.range_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
+
+        // 2. Warm footer read on an uncached single block (offset 150, 1 record): exactly 1 range GET!
+        let single = cache
+            .read_extent_by_key(&fetcher, &key, StreamId(11), ExtentId(3), 150, 1)
+            .await
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(&single[0].payload[0..4], &150u32.to_be_bytes());
+        assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fetcher.range_calls.load(Ordering::Relaxed), 2);
     }
 
+    // ── T-6: Exact index overflow fallback range verification ───────────────
+
     #[tokio::test]
-    async fn oversized_index_fallback_fetches_missing_index_prefix() {
-        // Force index overflow beyond a small tail_prefetch_bytes (256 B) while keeping
-        // 100 blocks (~2 KiB total sparse indices) so fallback prefix fetch is exercised.
+    async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
         let ext = Extent::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
         for i in 0..200u64 {
             ext.append_with_timestamp(Bytes::from(format!("idx-overflow-{i:04}")), 5_000 + i * 5)
@@ -1266,13 +1332,41 @@ mod tests {
         let footer = S3ExtentFooter::decode(&encoded).unwrap();
         assert!(footer.block_count >= 50);
 
+        let prefetch = 256usize;
+        let expected_tail_start = footer.file_size - prefetch as u64;
+        assert!(
+            footer.offset_index_handle.offset < expected_tail_start,
+            "sparse indices must start before tail_start_offset to trigger fallback"
+        );
+
         let key = s3_key("ns", StreamId(12), 50, 250);
         let mut objects = HashMap::new();
         objects.insert(key.clone(), encoded);
         let fetcher = MockFetcher::new(objects);
-        let cache = S3ReadCache::default().with_tail_prefetch_bytes(256);
+        let cache = S3ReadCache::default().with_tail_prefetch_bytes(prefetch);
 
-        // Cold read + timestamp lookup both succeed via fallback index range fetch.
+        // Trigger footer load via zero-data-block timestamp shortcut so ONLY footer+index calls occur.
+        let hit0 = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(12), ExtentId(5), 0, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            hit0,
+            S3TimestampLookup::Found {
+                offset: Offset(50),
+                timestamp_ms: 5_000,
+            }
+        );
+        assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fetcher.range_calls.load(Ordering::Relaxed), 1);
+        let ranges = fetcher.recorded_ranges.lock().clone();
+        assert_eq!(
+            ranges,
+            vec![(footer.offset_index_handle.offset, expected_tail_start - 1)],
+            "fallback GET must fetch exact missing prefix [offset_index_offset .. tail_start - 1]"
+        );
+
+        // Subsequent cold read & timestamp lookup succeed from cached indices.
         let recs = cache
             .read_extent_by_key(&fetcher, &key, StreamId(12), ExtentId(5), 60, 5)
             .await
@@ -1299,6 +1393,344 @@ mod tests {
                 offset: Offset(50 + 123),
                 timestamp_ms: 5_000 + 123 * 5,
             }
+        );
+    }
+
+    // ── T-7 (ISSUE-1): Multi-block single-flight coalescing ─────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multi_block_reads_coalesce_into_single_range_get() {
+        // Reproduces ISSUE-1: 8 concurrent readers requesting 100 records spanning many
+        // 4 KiB zstd blocks (> 64 KiB file so blocks 0..k are not in the tail buffer).
+        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(1));
+        for i in 0..300u32 {
+            // Semi-incompressible per-record bytes so file stays > 64 KiB even under zstd.
+            let mut buf = vec![0u8; 400];
+            let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ (i as u64);
+            for b in &mut buf {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (s >> 56) as u8;
+            }
+            buf[0..4].copy_from_slice(&i.to_be_bytes());
+            ext.append(Bytes::from(buf)).unwrap();
+        }
+        ext.seal(None);
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(20), &ext, 300)
+            .encode_with_block_size(Compression::Zstd, 4096);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert!(footer.file_size > TAIL_FOOTER_PREFETCH_BYTES as u64);
+        assert!(footer.block_count >= 25);
+
+        let key = s3_key("ns", StreamId(20), 0, 300);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), encoded);
+        let fetcher = Arc::new(MockFetcher::new(objects).with_delay(20));
+        let cache = Arc::new(S3ReadCache::default());
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let f = Arc::clone(&fetcher);
+            let k = key.clone();
+            tasks.push(tokio::spawn(async move {
+                c.read_extent_by_key(f.as_ref(), &k, StreamId(20), ExtentId(1), 0, 100)
+                    .await
+                    .unwrap()
+            }));
+        }
+        for t in tasks {
+            let recs = t.await.unwrap();
+            assert_eq!(recs.len(), 100);
+            assert_eq!(&recs[99].payload[0..4], &99u32.to_be_bytes());
+        }
+        assert_eq!(
+            fetcher.suffix_calls.load(Ordering::Relaxed),
+            1,
+            "8 concurrent cold multi-block reads must issue exactly 1 suffix GET"
+        );
+        assert_eq!(
+            fetcher.range_calls.load(Ordering::Relaxed),
+            1,
+            "ISSUE-1: 8 concurrent multi-block reads must coalesce into exactly 1 range GET"
+        );
+    }
+
+    // ── T-8 (ISSUE-2): Concurrent cold readers on small extent = 0 range GETs ─
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
+        // Reproduces ISSUE-2: 8 concurrent cold readers over 30 rounds on a ~4 KiB zstd
+        // extent across multiple 1 KiB blocks must issue 1 suffix GET and 0 range GETs
+        // for BOTH `read_extent_by_key` AND `lookup_timestamp_by_key`.
+        let ext = Extent::with_capacity(ExtentId(2), Offset(100), 64 * 1024, Epoch(1));
+        for i in 0..150u64 {
+            ext.append_with_timestamp(
+                Bytes::from(format!("small-concurrent-msg-{i:04}")),
+                100_000 + i * 10,
+            )
+            .unwrap();
+        }
+        ext.seal(None);
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(22), &ext, 250)
+            .encode_with_block_size(Compression::Zstd, 1024);
+        assert!(encoded.len() < TAIL_FOOTER_PREFETCH_BYTES);
+        let key = s3_key("ns", StreamId(22), 100, 250);
+
+        for round in 0..30u32 {
+            let mut objects = HashMap::new();
+            objects.insert(key.clone(), encoded.clone());
+            let fetcher = Arc::new(MockFetcher::new(objects).with_delay(3));
+            let cache = Arc::new(S3ReadCache::default());
+
+            let mut tasks = Vec::new();
+            for worker in 0..8usize {
+                let c = Arc::clone(&cache);
+                let f = Arc::clone(&fetcher);
+                let k = key.clone();
+                tasks.push(tokio::spawn(async move {
+                    if worker % 2 == 0 {
+                        let recs = c
+                            .read_extent_by_key(f.as_ref(), &k, StreamId(22), ExtentId(2), 100, 150)
+                            .await
+                            .unwrap();
+                        assert_eq!(recs.len(), 150);
+                    } else {
+                        let res = c
+                            .lookup_timestamp_by_key(
+                                f.as_ref(),
+                                &k,
+                                StreamId(22),
+                                ExtentId(2),
+                                0,
+                                0,
+                                100_000 + 75 * 10,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            res,
+                            S3TimestampLookup::Found {
+                                offset: Offset(175),
+                                timestamp_ms: 100_750,
+                            }
+                        );
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert_eq!(
+                fetcher.suffix_calls.load(Ordering::Relaxed),
+                1,
+                "round {round}: expected exactly 1 suffix GET"
+            );
+            assert_eq!(
+                fetcher.range_calls.load(Ordering::Relaxed),
+                0,
+                "ISSUE-2 round {round}: concurrent cold readers on small extent must issue 0 range GETs"
+            );
+        }
+    }
+
+    // ── T-9 & T-10: Wire-byte cap and coalesced range split ─────────────────
+
+    #[tokio::test]
+    async fn read_extent_respects_wire_byte_cap_and_coalesced_split() {
+        // 10 blocks of ~10 KiB each (~100 KiB > 64 KiB suffix prefetch).
+        let ext = Extent::with_capacity(ExtentId(8), Offset(0), 256 * 1024, Epoch(1));
+        for i in 0..100u32 {
+            let mut payload = vec![b'Z'; 1000];
+            payload[0..4].copy_from_slice(&i.to_be_bytes());
+            ext.append(Bytes::from(payload)).unwrap();
+        }
+        ext.seal(None);
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(25), &ext, 100)
+            .encode_with_block_size(Compression::None, 10_200);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer.block_count, 10);
+        assert!(footer.file_size > TAIL_FOOTER_PREFETCH_BYTES as u64);
+        let key = s3_key("ns", StreamId(25), 0, 100);
+
+        // T-10: Cap coalesced range at 22 KiB (~2 blocks) and use a 4 KiB tail prefetch
+        // so blocks 0..=4 all lie before tail_start_offset -> splits cleanly into 3 range GETs:
+        // [0..=1], [2..=3], [4].
+        {
+            let mut objects = HashMap::new();
+            objects.insert(key.clone(), encoded.clone());
+            let fetcher = MockFetcher::new(objects);
+            let cache = S3ReadCache::default()
+                .with_tail_prefetch_bytes(4096)
+                .with_max_coalesced_read_bytes(22 * 1024);
+
+            let recs = cache
+                .read_extent_by_key(&fetcher, &key, StreamId(25), ExtentId(8), 0, 50)
+                .await
+                .unwrap();
+            assert_eq!(recs.len(), 50);
+            assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(fetcher.range_calls.load(Ordering::Relaxed), 3);
+        }
+
+        // T-9: Cap max_read_wire_bytes at 15 KiB (~14 records across blocks 0..=1) while
+        // requesting all 100 records -> stops after blocks 0..=1 without fetching blocks 2..9!
+        {
+            let mut objects = HashMap::new();
+            objects.insert(key.clone(), encoded);
+            let fetcher = MockFetcher::new(objects);
+            let cache = S3ReadCache::default()
+                .with_tail_prefetch_bytes(4096)
+                .with_max_coalesced_read_bytes(11 * 1024)
+                .with_max_read_wire_bytes(15 * 1024);
+
+            let recs = cache
+                .read_extent_by_key(&fetcher, &key, StreamId(25), ExtentId(8), 0, 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                recs.len(),
+                15,
+                "15 * 1012 B = 15,180 B <= 15 KiB (15,360 B)"
+            );
+            assert_eq!(fetcher.suffix_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                fetcher.range_calls.load(Ordering::Relaxed),
+                2,
+                "must stop after block 1 instead of fetching blocks 2..9"
+            );
+        }
+    }
+
+    // ── T-11: Footer cache evicts by byte budget ────────────────────────────
+
+    #[tokio::test]
+    async fn footer_cache_evicts_by_byte_budget() {
+        let mut objects = HashMap::new();
+        let mut keys = Vec::new();
+        for ext_num in 1..=4u32 {
+            let ext = Extent::with_capacity(ExtentId(ext_num), Offset(0), 64 * 1024, Epoch(1));
+            for i in 0..20u32 {
+                ext.append(Bytes::from(format!("f-{ext_num}-{i}"))).unwrap();
+            }
+            ext.seal(None);
+            let enc = ExtentFlushSnapshot::from_extent(StreamId(30), &ext, 20)
+                .encode_with_block_size(Compression::None, 200);
+            let k = s3_key(
+                "ns",
+                StreamId(30),
+                ext_num as u64 * 100,
+                ext_num as u64 * 100 + 20,
+            );
+            objects.insert(k.clone(), enc);
+            keys.push((ExtentId(ext_num), k));
+        }
+        let fetcher = MockFetcher::new(objects);
+        // Each footer entry is ~128 + 2*20 = 168 B; budget 250 B fits at most 1 footer!
+        let cache = S3ReadCache::default().with_footer_byte_limit(250);
+
+        for (eid, k) in &keys {
+            let recs = cache
+                .read_extent_by_key(&fetcher, k, StreamId(30), *eid, 0, 1)
+                .await
+                .unwrap();
+            assert_eq!(recs.len(), 1);
+            assert!(
+                cache.stats().cached_footer_bytes <= 250,
+                "cached_footer_bytes {} exceeded 250 B budget",
+                cache.stats().cached_footer_bytes
+            );
+        }
+        assert!(cache.stats().cached_footers <= 1);
+        // Re-reading extent 1 after eviction re-fetches cleanly.
+        let calls_before = fetcher.suffix_calls.load(Ordering::Relaxed);
+        let recs = cache
+            .read_extent_by_key(&fetcher, &keys[0].1, StreamId(30), keys[0].0, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            fetcher.suffix_calls.load(Ordering::Relaxed),
+            calls_before + 1
+        );
+    }
+
+    // ── ISSUE-4: Corrupted block record count mismatch rejected on read ─────
+
+    #[tokio::test]
+    async fn corrupted_block_record_count_mismatch_is_rejected_by_reader() {
+        // Craft a valid-CRC SST where block 0 actually contains 2 records,
+        // while OffsetIndexBlock claims block 0 has 3 records (next rel_offset = 3).
+        let mut raw_b0 = Vec::new();
+        for i in 0..2u64 {
+            let p = format!("b0-{i}");
+            raw_b0.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            raw_b0.extend_from_slice(&(1000 + i).to_be_bytes());
+            raw_b0.extend_from_slice(p.as_bytes());
+        }
+        let mut raw_b1 = Vec::new();
+        let p = b"b1-0";
+        raw_b1.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        raw_b1.extend_from_slice(&2000u64.to_be_bytes());
+        raw_b1.extend_from_slice(p);
+
+        let mut obj = Vec::new();
+        let b0_off = 0u64;
+        let _b0_sz = encode_block_into(&mut obj, &raw_b0, Compression::None);
+        let b1_off = obj.len() as u64;
+        let _b1_sz = encode_block_into(&mut obj, &raw_b1, Compression::None);
+        let data_size = obj.len() as u64;
+
+        let mut raw_off_idx = Vec::new();
+        raw_off_idx.extend_from_slice(&0u32.to_be_bytes());
+        raw_off_idx.extend_from_slice(&b0_off.to_be_bytes());
+        raw_off_idx.extend_from_slice(&3u32.to_be_bytes()); // lies: claims 3 records in block 0!
+        raw_off_idx.extend_from_slice(&b1_off.to_be_bytes());
+        let off_idx_off = obj.len() as u64;
+        let off_idx_sz = encode_block_into(&mut obj, &raw_off_idx, Compression::None);
+
+        let mut raw_ts_idx = Vec::new();
+        raw_ts_idx.extend_from_slice(&1001u64.to_be_bytes());
+        raw_ts_idx.extend_from_slice(&2000u64.to_be_bytes());
+        let ts_idx_off = obj.len() as u64;
+        let ts_idx_sz = encode_block_into(&mut obj, &raw_ts_idx, Compression::None);
+
+        let mut footer = S3ExtentFooter {
+            stream_id: 44,
+            start_offset: 0,
+            end_offset: 4,
+            min_timestamp_ms: 1000,
+            max_timestamp_ms: 2000,
+            file_size: (obj.len() + S3_EXTENT_FOOTER_SIZE) as u64,
+            data_size,
+            record_count: 4,
+            block_count: 2,
+            target_block_size: 1024,
+            offset_index_handle: BlockHandle::new(off_idx_off, off_idx_sz),
+            time_index_handle: BlockHandle::new(ts_idx_off, ts_idx_sz),
+            meta_block_handle: BlockHandle::default(),
+            default_compression: Compression::None,
+            checksum_type: S3_CHECKSUM_CRC32,
+            flags: 0,
+            version: S3_EXTENT_VERSION,
+            footer_crc32: 0,
+            magic: S3_EXTENT_FOOTER_MAGIC,
+        };
+        footer.footer_crc32 = footer.compute_crc32();
+        obj.extend_from_slice(&footer.encode());
+
+        let key = s3_key("ns", StreamId(44), 0, 4);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), obj);
+        let fetcher = MockFetcher::new(objects);
+        let cache = S3ReadCache::default();
+
+        let err = cache
+            .read_extent_by_key(&fetcher, &key, StreamId(44), ExtentId(1), 0, 4)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("record count mismatch"),
+            "expected record count mismatch error, got: {err}"
         );
     }
 
@@ -1395,7 +1827,6 @@ mod tests {
 
     #[tokio::test]
     async fn byte_bounded_cache_and_single_flight_dedup_for_footers_and_blocks() {
-        // 3 blocks of ~32 KiB each (> 64 KiB total so block 0 requires an explicit range GET).
         let ext = Extent::with_capacity(ExtentId(5), Offset(0), 256 * 1024, Epoch(0));
         let payload = Bytes::from(vec![b'X'; 512]);
         for _ in 0..192 {
@@ -1416,9 +1847,6 @@ mod tests {
         // Cap chunk cache at 48 KiB -> fits at most 1 x ~33 KiB block at a time.
         let cache = Arc::new(S3ReadCache::with_limits(16, 4096, 48 * 1024, 4));
 
-        // 8 concurrent cold readers hitting block 0:
-        // - 8 footer misses coalesce into 1 suffix GET
-        // - 8 block-0 misses coalesce into 1 range GET
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let c = Arc::clone(&cache);
@@ -1452,7 +1880,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn single_flight_no_lost_wakeup_on_success_failure_and_cancellation() {
-        // Multi-block object (> 64 KiB) so block 0 always hits `load_block` single-flight path.
         let ext = Extent::with_capacity(ExtentId(7), Offset(0), 256 * 1024, Epoch(0));
         let pad = vec![b'P'; 1024];
         for _ in 0..100u32 {
@@ -1666,9 +2093,11 @@ mod tests {
         );
     }
 
+    // ── T-12 included: shortcuts, gap skip, duplicates, trim & max_offset ───
+
     #[tokio::test]
-    async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_warm_cache() {
-        // Build an extent > 64 KiB with 4 Data Blocks so block 0 & block 1 lie before tail prefetch:
+    async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
+        // Build an extent > 64 KiB with 4 Data Blocks:
         // Block 0: seq 0..30   -> ts = 10_000 ..= 10_140 (duplicate pairs)
         // Block 1: seq 30..60  -> ts = 20_000 ..= 20_140 (gap 10_140 < 15_000 < 20_000!)
         // Block 2: seq 60..90  -> ts = 20_140 (straddles block 1/2 boundary!), 30_000..
@@ -1678,7 +2107,7 @@ mod tests {
             let ts = match i {
                 0..30 => 10_000 + (i / 2) * 10,
                 30..60 => 20_000 + ((i - 30) / 2) * 10,
-                60 => 20_140, // duplicates block 1's last timestamp across block boundary!
+                60 => 20_140,
                 61..90 => 30_000 + (i - 61) * 10,
                 _ => 40_000 + (i - 90) * 10,
             };
@@ -1729,8 +2158,7 @@ mod tests {
         );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
 
-        // 3. Gap query target_ts = 15_000 (between block 0 max 10_140 and block 1 min 20_000):
-        //    TimeIndexBlock skips block 0 in RAM and fetches ONLY block 1 (+1 range GET)!
+        // 3. Gap query target_ts = 15_000: skips block 0 in RAM, fetches ONLY block 1 (+1 range GET)!
         let gap_res = cache
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 15_000)
             .await
@@ -1745,7 +2173,7 @@ mod tests {
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
 
         // 4. Duplicate timestamp straddling block 1 (seq 58, 59) and block 2 (seq 60):
-        //    resolves to the FIRST offset in block 1 (offset 158) with 0 new S3 calls (block 1 warm)!
+        //    resolves to FIRST offset in block 1 (offset 158) with 0 new S3 calls (block 1 warm)!
         let dup_res = cache
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 20_140)
             .await
@@ -1759,7 +2187,7 @@ mod tests {
         );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
 
-        // 5. Immediate follow-up Read at offset 158 hits the warm block cache (0 new S3 calls!).
+        // 5. Immediate follow-up Read at offset 158 hits warm block cache (0 new S3 calls!).
         let recs = cache
             .read_extent_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 158, 2)
             .await
@@ -1783,5 +2211,32 @@ mod tests {
                 timestamp_ms: 20_140,
             }
         );
+
+        // 7. T-12: Positive max_offset < footer.end_offset clamps last_block and NotFound end_offset:
+        //    max_offset = 158 excludes seq 58.. (ts 20_140+) -> NotFound { end_offset: 158 }!
+        let clamped_miss = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 158, 20_140)
+            .await
+            .unwrap();
+        assert_eq!(
+            clamped_miss,
+            S3TimestampLookup::NotFound {
+                end_offset: Offset(158),
+            }
+        );
+        //    max_offset = 130 clamps last_block to block 0 (max_ts = 10_140) so target_ts = 15_000
+        //    returns NotFound { end_offset: 130 } without fetching block 0 or block 1!
+        let calls_before = fetcher.calls.load(Ordering::Relaxed);
+        let clamped_block = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 130, 15_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            clamped_block,
+            S3TimestampLookup::NotFound {
+                end_offset: Offset(130),
+            }
+        );
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), calls_before);
     }
 }

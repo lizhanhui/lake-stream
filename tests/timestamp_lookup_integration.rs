@@ -5,7 +5,7 @@
 //! 2. **Kafka `ListOffsets` across multi-extent rollovers, duplicate timestamps,
 //!    epoch failover monotonic timestamp floor, and `trim_offset` retention GC**.
 //! 3. **Cold S3 timestamp lookup after flush + memory eviction and replica replacement**
-//!    (header + chunk max-timestamp index binary search + warm `S3ReadCache` follow-up read).
+//!    (v4 SST footer + `TimeIndexBlock` binary search + warm `S3ReadCache` follow-up read).
 
 mod support;
 
@@ -338,8 +338,8 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
 /// - Flushes sealed extents to S3 and evicts them from RAM (even stops original EN and
 ///   starts a fresh replacement EN!).
 /// - Verifies:
-///   1. Historical timestamp lookup resolves exact offset via stateless S3 v3
-///      (`min_timestamp_ms` / `max_timestamp_ms` + `chunk_max_timestamps` index),
+///   1. Historical timestamp lookup resolves exact offset via stateless S3 v4 SST
+///      (`min_timestamp_ms` / `max_timestamp_ms` footer + `TimeIndexBlock` sparse index),
 ///      followed by `ClusterClient::read` verifying exact `(offset, timestamp_ms, payload)`.
 ///   2. Exact SM shortcut (`target_ts <= extent.min_timestamp_ms`) returns immediately.
 ///   3. MQTT idle-stream lookup (`target_ts > evicted_max_ts`) resolves on Primary without S3.
