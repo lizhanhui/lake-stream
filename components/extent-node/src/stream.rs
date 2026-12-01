@@ -747,18 +747,17 @@ impl Stream {
         self.epoch.store(epoch.0, Ordering::Release);
     }
 
-    /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms) under
-    /// single-writer stream leader serialization.
+    /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms).
+    /// Uses atomic `fetch_max` so concurrent `raise_timestamp_floor` calls can
+    /// never be overwritten by a stale load-store pair.
     #[inline]
     pub fn next_timestamp_ms(&self) -> u64 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let prev = self.last_timestamp_ms.load(Ordering::Relaxed);
-        let ts = now_ms.max(prev);
-        self.last_timestamp_ms.store(ts, Ordering::Release);
-        ts
+        let prev = self.last_timestamp_ms.fetch_max(now_ms, Ordering::AcqRel);
+        now_ms.max(prev)
     }
 
     /// Monotonically raise the stream's `last_timestamp_ms` floor (safe from any thread).
@@ -1207,13 +1206,15 @@ impl Stream {
     /// Primary stream-level timestamp lookup fast path (used by MQTT `SUBSCRIBE`
     /// and hot/idle queries without hitting Stream Manager or S3).
     ///
-    /// Bounds visibility to the quorum-committed frontier (`CARBON-001`) and
-    /// returns `NeedSmFallback` only when `StorageClass::S3` has evicted or
-    /// prior-epoch history with `target_ts <= evicted_max_timestamp_ms`.
+    /// Bounds visibility to `[max(trim_offset, req_min_offset), quorum_end)` (`CARBON-001`)
+    /// and returns `NeedSmFallback` only when `StorageClass::S3` has **untrimmed**
+    /// evicted or prior-epoch history (`latest_evicted_end_offset > effective_trim`)
+    /// with `target_ts <= evicted_max_timestamp_ms`.
     pub fn lookup_timestamp_primary(
         &self,
         epoch: Epoch,
         standalone: bool,
+        req_min_offset: u64,
         target_ts: u64,
     ) -> PrimaryTimestampLookup {
         let inner = self.inner.read();
@@ -1235,14 +1236,16 @@ impl Stream {
                 .unwrap_or_else(|| epoch_start.min(local_max))
         };
 
+        let effective_trim = inner.trim_offset.max(req_min_offset);
+
         if inner.storage_class == StorageClass::S3
             && inner.has_evicted_history
+            && inner.latest_evicted_end_offset > effective_trim
             && target_ts <= inner.evicted_max_timestamp_ms
         {
             return PrimaryTimestampLookup::NeedSmFallback;
         }
 
-        let trim = inner.trim_offset;
         for ext in &inner.extents {
             if ext.is_corrupt() {
                 continue;
@@ -1250,11 +1253,11 @@ impl Stream {
             if ext.start_offset.0 >= quorum_end {
                 break;
             }
-            if ext.readable_end_offset().0 <= trim {
+            if ext.readable_end_offset().0 <= effective_trim {
                 continue;
             }
             if let Some((offset, matched_ts)) =
-                ext.lookup_timestamp_in_range(trim, quorum_end, target_ts)
+                ext.lookup_timestamp_in_range(effective_trim, quorum_end, target_ts)
             {
                 return PrimaryTimestampLookup::Resolved {
                     offset,
@@ -1264,7 +1267,7 @@ impl Stream {
         }
 
         PrimaryTimestampLookup::Resolved {
-            offset: Offset(quorum_end.max(trim)),
+            offset: Offset(quorum_end.max(effective_trim)),
             matched_timestamp_ms: None,
         }
     }

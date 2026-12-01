@@ -132,6 +132,17 @@ impl ByteBoundedChunkCache {
     }
 }
 
+/// Result of a cold S3 extent timestamp lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3TimestampLookup {
+    /// Found the earliest visible record in the extent with `timestamp_ms >= target_ts`.
+    Found { offset: Offset, timestamp_ms: u64 },
+    /// No visible record satisfied `target_ts`; carries the resolved exclusive upper
+    /// bound (`min(header.end_offset, max_offset)` when `max_offset > 0`, else
+    /// `header.end_offset`).
+    NotFound { end_offset: Offset },
+}
+
 /// Concurrent O(1) byte-bounded LRU read cache for S3 cold reads with single-flight dedup.
 pub struct S3ReadCache {
     headers: Mutex<LruCache<HeaderCacheKey, Arc<CachedIndex>>>,
@@ -484,7 +495,7 @@ impl S3ReadCache {
         min_offset: u64,
         max_offset: u64,
         target_ts: u64,
-    ) -> Result<Option<(Offset, u64)>, StorageError> {
+    ) -> Result<S3TimestampLookup, StorageError> {
         let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
         let eff_max = if max_offset > 0 {
             max_offset.min(meta.end_offset)
@@ -519,7 +530,7 @@ impl S3ReadCache {
         min_offset: u64,
         max_offset: u64,
         target_ts: u64,
-    ) -> Result<Option<(Offset, u64)>, StorageError> {
+    ) -> Result<S3TimestampLookup, StorageError> {
         let key_arc: Arc<str> = Arc::from(key);
         let cached_index = self
             .load_index(fetcher, &key_arc, stream_id, extent_id)
@@ -531,40 +542,46 @@ impl S3ReadCache {
         } else {
             header.end_offset
         };
+        let not_found = S3TimestampLookup::NotFound {
+            end_offset: Offset(effective_end),
+        };
         let lo_offset = header.start_offset.max(min_offset);
         if header.record_count == 0 || header.index_interval == 0 || lo_offset >= effective_end {
-            return Ok(None);
+            return Ok(not_found);
         }
 
         // O(1) upper-bound rejection without touching any data chunk.
         if target_ts > header.max_timestamp_ms {
-            return Ok(None);
+            return Ok(not_found);
         }
 
         // O(1) zero-chunk-fetch shortcut when the very first record satisfies `target_ts`.
         if lo_offset == header.start_offset && target_ts <= header.min_timestamp_ms {
-            return Ok(Some((Offset(header.start_offset), header.min_timestamp_ms)));
+            return Ok(S3TimestampLookup::Found {
+                offset: Offset(header.start_offset),
+                timestamp_ms: header.min_timestamp_ms,
+            });
         }
 
         let lo_seq = (lo_offset - header.start_offset) as usize;
         let hi_seq =
             ((effective_end - header.start_offset) as usize).min(header.record_count as usize);
         if lo_seq >= hi_seq {
-            return Ok(None);
+            return Ok(not_found);
         }
 
         let interval = header.index_interval as usize;
         let first_chunk = lo_seq / interval;
         let last_chunk = (hi_seq - 1) / interval;
         if last_chunk >= cached_index.chunk_max_timestamps.len() {
-            return Ok(None);
+            return Ok(not_found);
         }
 
         // Binary-search chunk max timestamps over [first_chunk..=last_chunk].
         let ts_slice = &cached_index.chunk_max_timestamps[first_chunk..=last_chunk];
         let rel_chunk = ts_slice.partition_point(|&chunk_max| chunk_max < target_ts);
         if rel_chunk >= ts_slice.len() {
-            return Ok(None);
+            return Ok(not_found);
         }
         let target_chunk = (first_chunk + rel_chunk) as u32;
 
@@ -586,18 +603,18 @@ impl S3ReadCache {
             .saturating_sub(chunk_base_seq)
             .min(chunk_records.len());
         if slice_start >= slice_end {
-            return Ok(None);
+            return Ok(not_found);
         }
         let visible = &chunk_records[slice_start..slice_end];
         let pos = visible.partition_point(|r| r.timestamp_ms < target_ts);
         if pos >= visible.len() {
-            return Ok(None);
+            return Ok(not_found);
         }
         let matched_seq = chunk_base_seq + slice_start + pos;
-        Ok(Some((
-            Offset(header.start_offset + matched_seq as u64),
-            visible[pos].timestamp_ms,
-        )))
+        Ok(S3TimestampLookup::Found {
+            offset: Offset(header.start_offset + matched_seq as u64),
+            timestamp_ms: visible[pos].timestamp_ms,
+        })
     }
 }
 
@@ -1103,15 +1120,27 @@ mod tests {
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 9_000)
             .await
             .unwrap();
-        assert_eq!(res, Some((Offset(100), 10_000)));
+        assert_eq!(
+            res,
+            S3TimestampLookup::Found {
+                offset: Offset(100),
+                timestamp_ms: 10_000,
+            }
+        );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
 
-        // 2. target_ts > max_timestamp_ms: 0 additional S3 fetches!
+        // 2. target_ts > max_timestamp_ms with max_offset=0: 0 additional S3 fetches
+        //    and returns header.end_offset (250) rather than 0 (`MINOR-3`).
         let res = cache
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 99_999)
             .await
             .unwrap();
-        assert_eq!(res, None);
+        assert_eq!(
+            res,
+            S3TimestampLookup::NotFound {
+                end_offset: Offset(250),
+            }
+        );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
 
         // 3. target_ts inside chunk 1 (seq 70 & 71 both have ts = 10_000 + 35*10 = 10_350):
@@ -1120,7 +1149,13 @@ mod tests {
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 10_350)
             .await
             .unwrap();
-        assert_eq!(res, Some((Offset(170), 10_350)));
+        assert_eq!(
+            res,
+            S3TimestampLookup::Found {
+                offset: Offset(170),
+                timestamp_ms: 10_350,
+            }
+        );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
 
         // 4. Immediate follow-up Read at offset 170 hits the warm chunk cache (0 new S3 calls!).
@@ -1141,6 +1176,12 @@ mod tests {
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 171, 250, 10_350)
             .await
             .unwrap();
-        assert_eq!(trimmed, Some((Offset(171), 10_350)));
+        assert_eq!(
+            trimmed,
+            S3TimestampLookup::Found {
+                offset: Offset(171),
+                timestamp_ms: 10_350,
+            }
+        );
     }
 }

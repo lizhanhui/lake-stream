@@ -512,6 +512,37 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
         );
     }
 
+    // 2d. Direct stateless StreamClient::lookup_timestamp with max_offset = 0 on a miss
+    //     must return header.end_offset (140), NOT Offset(0) (`MINOR-3`).
+    let s3_ext = sm_client
+        .describe_stream(stream_id, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.state == ExtentState::Flushed && e.s3_key.is_some())
+        .expect("flushed extent with s3_key");
+    let direct_en2 = StreamClient::connect(&en2.addr().to_string())
+        .await
+        .unwrap();
+    let direct_miss = direct_en2
+        .lookup_timestamp(
+            stream_id,
+            *ts_by_offset.last().unwrap() + 100_000,
+            Some(common::types::ExtentId(s3_ext.extent_id)),
+            0,
+            0,
+            s3_ext.s3_key.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        direct_miss,
+        client::LookupTimestampOutcome::Resolved(TimestampLookupResult {
+            offset: Offset(140),
+            matched_timestamp_ms: None,
+        })
+    );
+
     // Cleanup uploaded S3 objects.
     for ext in sm_client.describe_stream(stream_id, 0).await.unwrap() {
         if let Some(ref key) = ext.s3_key {
@@ -520,5 +551,220 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     }
 
     en2.stop().await;
+    sm.stop().await;
+}
+
+/// Regression test for `ISSUE-1`: once retention GC trims ALL sealed/flushed history
+/// of an S3 stream (both within the same epoch while the Primary still has stale
+/// `evicted_max_timestamp_ms` and after an epoch bump), `ClusterClient::lookup_timestamp`
+/// with an old timestamp must return the earliest retained offset rather than livelocking
+/// between StreamManager and Primary `NeedSmFallback`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset() {
+    support::init_logging("warn");
+
+    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let probe_cfg = ExtentNodeConfig {
+        s3_profile: profile.clone(),
+        s3_bucket: bucket.clone(),
+        s3_namespace: namespace.clone(),
+        s3_path_style: path_style,
+        ..Default::default()
+    };
+    let s3 = S3Client::new(&probe_cfg)
+        .await
+        .expect("S3Client must initialize for trim-history lookup test");
+    let _ = s3.delete_object(&format!("{namespace}/__probe")).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "ts-trim-en1".to_string(),
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        s3_profile: profile,
+        s3_bucket: bucket,
+        s3_namespace: namespace,
+        s3_path_style: path_style,
+        s3_compression: "lz4".to_string(),
+        flushed_cache_ttl_secs: 1,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+
+    let (stream_id, _e1, _ep1, _) = cluster
+        .create_stream(
+            "ts-issue1-all-trimmed",
+            1,
+            StorageClass::S3,
+            ExtentPolicy {
+                cache: 1,
+                min_capacity: 64 * 1024,
+                max_capacity: 64 * 1024,
+                scale_factor: 1,
+                enable_extent_pool: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Write 20 records in epoch 1, seal, wait for S3 flush + TTL RAM eviction.
+    let mut first_old_ts = 0u64;
+    for i in 0..20u64 {
+        let r = cluster
+            .append(stream_id, Bytes::from(format!("old-rec-{i:02}")))
+            .await
+            .unwrap();
+        if i == 0 {
+            first_old_ts = r.timestamp_ms;
+        }
+    }
+    let (ep2, _) = sm_client.seal(stream_id, Epoch(1)).await.unwrap();
+    assert_eq!(ep2, Epoch(2));
+    assert!(
+        wait_for_flushed_count(&sm_client, stream_id, 1, Duration::from_secs(15)).await,
+        "epoch 1 extent must flush to S3"
+    );
+
+    // Write 10 retained records in epoch 2 (offsets 20..30).
+    sleep(Duration::from_millis(15)).await;
+    let mut first_retained_ts = 0u64;
+    for i in 20..30u64 {
+        let r = cluster
+            .append(stream_id, Bytes::from(format!("retained-rec-{i:02}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+        if i == 20 {
+            first_retained_ts = r.timestamp_ms;
+        }
+    }
+
+    // Wait for TTL eviction of E1 on Primary so `has_evicted_history == true` and
+    // `evicted_max_timestamp_ms >= first_old_ts`.
+    sleep(Duration::from_millis(1_500)).await;
+
+    // Collect S3 key before trimming so we can clean up after the test.
+    let s3_keys: Vec<String> = sm_client
+        .describe_stream(stream_id, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.s3_key)
+        .collect();
+
+    // Backdate E1's `flushed_at` and run retention GC so ALL sealed/flushed history
+    // is deleted and `stream.trim_offset` advances to 20 (same epoch — Primary's
+    // in-memory `trim_offset` is still 0!).
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE extent SET flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND state = 3",
+    )
+    .bind(stream_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gc = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(gc.extents_pruned, 1);
+    assert_eq!(
+        meta.get_stream(stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .trim_offset,
+        20
+    );
+
+    // 1. Same-epoch lookup with an old timestamp (1 and first_old_ts): MUST NOT livelock;
+    //    must return earliest retained offset (20) with its timestamp!
+    for old_ts in [1u64, first_old_ts] {
+        let res = cluster
+            .lookup_timestamp(stream_id, old_ts)
+            .await
+            .expect("lookup of old timestamp after trimming all sealed history must succeed");
+        assert_eq!(
+            res,
+            TimestampLookupResult {
+                offset: Offset(20),
+                matched_timestamp_ms: Some(first_retained_ts),
+            }
+        );
+    }
+
+    // 2. Also verify empty active extent after trimming everything (seal E2, flush, trim E2 -> trim=30).
+    let (ep3, _) = sm_client.seal(stream_id, ep2).await.unwrap();
+    assert_eq!(ep3, Epoch(3));
+    assert!(
+        wait_for_flushed_count(&sm_client, stream_id, 1, Duration::from_secs(15)).await,
+        "epoch 2 extent must flush to S3"
+    );
+    let s3_keys2: Vec<String> = sm_client
+        .describe_stream(stream_id, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.s3_key)
+        .collect();
+    sleep(Duration::from_millis(1_500)).await;
+    sqlx::query(
+        "UPDATE extent SET flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND state = 3",
+    )
+    .bind(stream_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gc2 = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(gc2.extents_pruned, 1);
+    assert_eq!(
+        meta.get_stream(stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .trim_offset,
+        30
+    );
+
+    // Empty active extent at offset 30 -> old timestamp resolves cleanly to Offset(30), None.
+    let empty_res = cluster
+        .lookup_timestamp(stream_id, first_old_ts)
+        .await
+        .expect("lookup on empty active extent after full trim must succeed");
+    assert_eq!(
+        empty_res,
+        TimestampLookupResult {
+            offset: Offset(30),
+            matched_timestamp_ms: None,
+        }
+    );
+
+    for key in s3_keys.into_iter().chain(s3_keys2) {
+        let _ = s3.delete_object(&key).await;
+    }
+    pool.close().await;
+    en.stop().await;
     sm.stop().await;
 }
