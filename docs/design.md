@@ -647,7 +647,7 @@ lookup_timestamp(stream, target_ts)
   -> Historical / cold fallback:
        SM SeekTimestamp(stream, target_ts) -> earliest Sealed/Flushed extent with max_timestamp >= target_ts
        If target_ts <= extent.min_timestamp: return (start_offset, min_timestamp) immediately (0 EN/S3)
-       Else EN LookupTimestamp(stream, target_ts, extent_id, s3_key) -> binary search RAM or S3 chunk_max_timestamps
+       Else EN LookupTimestamp(stream, target_ts, extent_id, s3_key) -> binary search RAM or S3 v4 SST footer + TimeIndexBlock + single Data Block
 ```
 
 See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete timestamp specification.
@@ -674,7 +674,7 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 - Integration tests with multi-node setup
 
 ### Phase 3: S3 Flush and Read
-- S3 extent codec: chunk-compressed binary format with 64-byte header, sparse chunk index, and independently compressible 64-record chunks (zstd/lz4/none)
+- S3 extent codec: v4 RocksDB-style SST format with byte-targeted `128 KiB` Data Blocks, 5-byte block trailers, dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`), and a fixed 128-byte EOF footer (`zstd`/`lz4`/`none`)
 - S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents in ~20 µs under `stream.inner.read()`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `aws-sdk-s3` with indefinite retry (exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
 - S3 multipart upload: objects above `s3_multipart_threshold` (default 64 MiB) are split into `s3_multipart_part_size` chunks (default 8 MiB) and uploaded concurrently (up to `s3_multipart_concurrency` parts in flight, default 8). Each part has independent retry with exponential backoff. On failure, uploaded parts are cleaned up via `abort_multipart_upload`.
 - UpdateExtentFlushed RPC: uploader (Primary on normal flush, or Secondary on DR flush) → SM after successful upload (request-response with `UpdateExtentAck`); SM enforces strict `Sealed → Flushed` in MySQL

@@ -604,3 +604,140 @@ pub enum S3Error {
         location: snafu::Location,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Build an `S3Client` aimed at a local mock HTTP endpoint.
+    fn mock_s3_client(endpoint_url: &str) -> S3Client {
+        let creds = s3::config::Credentials::new("test", "test", None, None, "test");
+        let conf = s3::Config::builder()
+            .behavior_version_latest()
+            .region(s3::config::Region::new("us-east-1"))
+            .endpoint_url(endpoint_url)
+            .credentials_provider(creds)
+            .force_path_style(true)
+            .build();
+        S3Client {
+            client: s3::Client::from_conf(conf),
+            bucket: "test-bucket".to_string(),
+            namespace: "ns".to_string(),
+            compression: Compression::None,
+            multipart_threshold: 64 * 1024 * 1024,
+            part_size: 8 * 1024 * 1024,
+            concurrency: 4,
+            attempt_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// T-14: Verify `S3Client::get_object_suffix` sends `Range: bytes=-{N}` on normal
+    /// HTTP 206 responses and transparently falls back to full `get_object` when a
+    /// strict proxy rejects an oversized suffix range with HTTP 416 InvalidRange.
+    #[tokio::test]
+    async fn get_object_suffix_handles_206_and_416_fallback() {
+        let body = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reject_oversized_with_416 = Arc::new(AtomicBool::new(false));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let seen_ranges = Arc::new(parking_lot::Mutex::new(Vec::<Option<String>>::new()));
+
+        let body_srv = body.clone();
+        let reject_flag = Arc::clone(&reject_oversized_with_416);
+        let req_cnt = Arc::clone(&request_count);
+        let ranges_srv = Arc::clone(&seen_ranges);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body_srv.clone();
+                let reject_flag = Arc::clone(&reject_flag);
+                let req_cnt = Arc::clone(&req_cnt);
+                let ranges_srv = Arc::clone(&ranges_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    req_cnt.fetch_add(1, Ordering::Relaxed);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+                    ranges_srv.lock().push(range_hdr.clone());
+
+                    if let Some(ref r) = range_hdr
+                        && let Some(suffix_str) = r.strip_prefix("bytes=-")
+                        && let Ok(suffix_n) = suffix_str.parse::<usize>()
+                    {
+                        if reject_flag.load(Ordering::Relaxed) && suffix_n > body.len() {
+                            let err_xml = "<Error><Code>InvalidRange</Code></Error>";
+                            let resp = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                err_xml.len(),
+                                err_xml
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let start = body.len().saturating_sub(suffix_n);
+                        let slice = &body[start..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            start,
+                            body.len() - 1,
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let client = mock_s3_client(&format!("http://{addr}"));
+
+        // 1. Standard 206 suffix GET (last 10 bytes).
+        let tail = client
+            .get_object_suffix("ns/data/1/0_1.dat", 10)
+            .await
+            .unwrap();
+        assert_eq!(tail, &body[body.len() - 10..]);
+        assert_eq!(
+            seen_ranges.lock().as_slice(),
+            &[Some("bytes=-10".to_string())]
+        );
+
+        // 2. Oversized suffix rejected with HTTP 416 -> falls back cleanly to full GET.
+        seen_ranges.lock().clear();
+        reject_oversized_with_416.store(true, Ordering::Relaxed);
+        let full = client
+            .get_object_suffix("ns/data/1/0_1.dat", 65536)
+            .await
+            .unwrap();
+        assert_eq!(full, body);
+        assert_eq!(
+            seen_ranges.lock().as_slice(),
+            &[Some("bytes=-65536".to_string()), None]
+        );
+
+        server_task.abort();
+    }
+}
