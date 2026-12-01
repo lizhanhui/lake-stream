@@ -20,12 +20,21 @@ mysql:
 streamManager:
   replicas: 2
   port: 9800
-  # HTTP health & cluster drain-safety port (`/healthz`, `/readyz`, `/cluster/drain-safe`, `0` disables).
+  # HTTP health, Prometheus `/metrics`, & cluster drain-safety port (`/healthz`, `/readyz`, `/metrics`, `/cluster/drain-safe`, `0` disables).
   healthPort: 9810
   heartbeatCheckIntervalMs: 3000
   leadershipLeaseDurationSecs: 10
   flushStalenessThresholdMs: 300000
+  # Metadata retention TTL in seconds (default 3 days = 259200s; `0` disables GC — `CARBON-015`).
+  # Set slightly shorter than the S3 bucket lifecycle TTL so StreamManager stops routing to objects before S3 expires them.
+  metadataRetentionSecs: 259200
+  metadataGcIntervalSecs: 60
+  metadataGcBatchSize: 1000
   otlpEndpoint: ""
+  observability:
+    otlpMetricsEndpoint: ""
+    metricsExportIntervalSecs: 5
+    prometheusScrapeAnnotations: true
   terminationGracePeriodSeconds: 30
   podAnnotations: {}
   resources:

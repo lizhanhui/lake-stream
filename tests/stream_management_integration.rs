@@ -476,3 +476,302 @@ async fn carbon_014_sm_query_offset_returns_unknown_stream_for_missing_stream() 
     en.stop().await;
     sm.stop().await;
 }
+
+/// CARBON-015: Metadata retention GC prunes a strict contiguous prefix of expired
+/// `Flushed` extents (and `StorageClass::Memory` `Sealed` extents), never skips over
+/// an unflushed `Sealed` extent (preventing offset holes), advances `stream.trim_offset`,
+/// cleans up orphaned historical `stream_replica` rows, rejects `Seek` below `trim_offset`
+/// with `InvalidOffset`, and scopes `describe_stream_extents(count=1)` cleanly.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_015_metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
+    support::init_logging("warn");
+
+    let cfg = sm_config();
+    let mysql_url = cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(en_config(&sm_addr)).await;
+    sleep(Duration::from_millis(600)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(2)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+
+    // ── Part 1: S3 stream contiguous prefix trim + no-hole guarantee ──
+    let (s3_sid, e1, ep1, pri) = sm_client
+        .create_stream(
+            "carbon015-s3-gc",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e1, ExtentId(1));
+    assert_eq!(ep1, Epoch(1));
+
+    let en_client = StreamClient::connect(&pri).await.unwrap();
+    for i in 0..10u64 {
+        let r = en_client
+            .append(s3_sid, ep1, Bytes::from(format!("s3-e1-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Seal epoch 1 -> epoch 2 (E1=[0,10) Sealed, E2=[10,..) Active).
+    let (ep2, _) = sm_client.seal(s3_sid, ep1).await.unwrap();
+    assert_eq!(ep2, Epoch(2));
+    for i in 10..20u64 {
+        let r = en_client
+            .append(s3_sid, ep2, Bytes::from(format!("s3-e2-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+    // Seal epoch 2 -> epoch 3 (E2=[10,20) Sealed, E3=[20,..) Active).
+    let (ep3, _) = sm_client.seal(s3_sid, ep2).await.unwrap();
+    assert_eq!(ep3, Epoch(3));
+    for i in 20..30u64 {
+        let r = en_client
+            .append(s3_sid, ep3, Bytes::from(format!("s3-e3-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+    // Seal epoch 3 -> epoch 4 (E3=[20,30) Sealed, E4=[30,..) Active).
+    let (ep4, _) = sm_client.seal(s3_sid, ep3).await.unwrap();
+    assert_eq!(ep4, Epoch(4));
+
+    // Mark E1 and E3 as expired Flushed (2 hours ago), but leave E2 as unflushed Sealed.
+    sqlx::query(
+        "UPDATE extent SET state = 3, s3_key = 'test/e1', flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 1",
+    )
+    .bind(s3_sid.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE extent SET state = 3, s3_key = 'test/e3', flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 3",
+    )
+    .bind(s3_sid.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // First GC pass (retention = 60s): MUST prune E1 only, stopping before unflushed Sealed E2!
+    let stats1 = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(
+        stats1.extents_pruned, 1,
+        "only E1 may be pruned before Sealed E2"
+    );
+    assert_eq!(
+        stats1.replicas_pruned, 1,
+        "orphaned epoch 1 replica must be pruned"
+    );
+    assert_eq!(stats1.streams_trimmed, 1);
+
+    let s3_row = meta.get_stream(s3_sid).await.unwrap().unwrap();
+    assert_eq!(s3_row.trim_offset, 10);
+
+    // Seek below trim_offset (0..10) must fail with InvalidOffset; offset 10 still resolves to E2.
+    let err = sm_client
+        .seek(s3_sid, Offset(5))
+        .await
+        .expect_err("seek below trim_offset must fail");
+    assert!(
+        matches!(err, StorageError::InvalidOffset { .. }),
+        "expected InvalidOffset below trim floor, got {err:?}"
+    );
+    let e2_info = sm_client.seek(s3_sid, Offset(10)).await.unwrap();
+    assert_eq!(e2_info.extent_id, 2);
+
+    // Now mark E2 as expired Flushed and run GC again: E2 and E3 both prune contiguously,
+    // advancing trim_offset to 30 while preserving Active E4 (epoch 4).
+    sqlx::query(
+        "UPDATE extent SET state = 3, s3_key = 'test/e2', flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 2",
+    )
+    .bind(s3_sid.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stats2 = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(
+        stats2.extents_pruned, 2,
+        "E2 and E3 should prune contiguously"
+    );
+    assert_eq!(
+        stats2.replicas_pruned, 2,
+        "orphaned epoch 2 and epoch 3 replicas must be pruned"
+    );
+
+    let s3_row2 = meta.get_stream(s3_sid).await.unwrap().unwrap();
+    assert_eq!(s3_row2.trim_offset, 30);
+
+    let remaining = sm_client.describe_stream(s3_sid, 0).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].extent_id, 4);
+    assert_eq!(remaining[0].epoch, Epoch(4));
+    assert_eq!(remaining[0].replicas.len(), 1);
+
+    // Scoped DescribeStream(count = 1) returns only the active extent with its epoch's replica.
+    let latest = sm_client.describe_stream(s3_sid, 1).await.unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].extent_id, 4);
+    assert_eq!(latest[0].replicas.len(), 1);
+
+    // Seek at 29 fails with InvalidOffset; Seek at 30 returns Active E4.
+    let err29 = sm_client.seek(s3_sid, Offset(29)).await.unwrap_err();
+    assert!(matches!(err29, StorageError::InvalidOffset { .. }));
+    let e4_info = sm_client.seek(s3_sid, Offset(30)).await.unwrap();
+    assert_eq!(e4_info.extent_id, 4);
+
+    // ── Part 2: StorageClass::Memory stream prunes expired Sealed extents ──
+    let (mem_sid, _m1, mem_ep1, mem_pri) = sm_client
+        .create_stream(
+            "carbon015-mem-gc",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let mem_en = StreamClient::connect(&mem_pri).await.unwrap();
+    for i in 0..5u64 {
+        let r = mem_en
+            .append(mem_sid, mem_ep1, Bytes::from(format!("mem-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+    let (mem_ep2, _) = sm_client.seal(mem_sid, mem_ep1).await.unwrap();
+    assert_eq!(mem_ep2, Epoch(2));
+
+    // Backdate Memory Sealed E1 past retention TTL (never Flushed).
+    sqlx::query(
+        "UPDATE extent SET sealed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 1",
+    )
+    .bind(mem_sid.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mem_stats = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(
+        mem_stats.extents_pruned, 1,
+        "expired Memory Sealed extent must be pruned"
+    );
+    assert_eq!(
+        mem_stats.replicas_pruned, 1,
+        "orphaned Memory epoch 1 replica must be pruned"
+    );
+
+    let mem_row = meta.get_stream(mem_sid).await.unwrap().unwrap();
+    assert_eq!(mem_row.trim_offset, 5);
+    let mem_err = sm_client.seek(mem_sid, Offset(2)).await.unwrap_err();
+    assert!(matches!(mem_err, StorageError::InvalidOffset { .. }));
+    let mem_active = sm_client.seek(mem_sid, Offset(5)).await.unwrap();
+    assert_eq!(mem_active.extent_id, 2);
+
+    pool.close().await;
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// CARBON-015: StreamManager exposes Prometheus `GET /metrics` alongside `/healthz`
+/// and `/readyz` on its existing `health_port`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn carbon_015_sm_metrics_and_health_http_scrape() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    support::init_logging("warn");
+
+    // Pick a free ephemeral local port for health/metrics HTTP.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = sm_config();
+    cfg.health_port = health_port;
+    cfg.metadata_retention_secs = 60;
+    cfg.metadata_gc_interval_secs = 1;
+    let _meta = support::clean_database(&cfg.mysql_url()).await;
+
+    let sm = StreamManager::start(cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let health_addr = sm
+        .health_addr()
+        .expect("SM health/metrics server must bind");
+
+    let en = ExtentNode::start(en_config(&sm_addr)).await;
+    sleep(Duration::from_millis(700)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (sid, _eid, ep1, _) = sm_client
+        .create_stream(
+            "carbon015-metrics",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_ep2, _) = sm_client.seal(sid, ep1).await.unwrap();
+    sleep(Duration::from_millis(1200)).await;
+
+    let http_get = |path: &'static str| async move {
+        let mut sock = tokio::net::TcpStream::connect(health_addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).await.unwrap();
+        resp
+    };
+
+    let healthz = http_get("/healthz").await;
+    assert!(healthz.starts_with("HTTP/1.1 200 OK"), "healthz: {healthz}");
+    assert!(healthz.ends_with("ok\n"));
+
+    let readyz = http_get("/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 OK"), "readyz: {readyz}");
+
+    let metrics = http_get("/metrics").await;
+    assert!(metrics.starts_with("HTTP/1.1 200 OK"), "metrics: {metrics}");
+    assert!(metrics.contains("text/plain; version=0.0.4"));
+    for expected in [
+        "sm_is_leader{",
+        "sm_leadership_transitions_total{",
+        "sm_nodes_count{",
+        "sm_streams_total{",
+        "sm_extents_count{",
+        "sm_failovers_total{",
+        "sm_seal_phase1_duration_us_count{",
+        "sm_seal_total_duration_us_count{",
+        "sm_unrecoverable_sealed_extents_total{",
+        "sm_gc_runs_total{",
+        "sm_gc_extents_pruned_total{",
+        "sm_rpc_requests_total{",
+        "sm_mysql_errors_total{",
+        "sm_tcp_connections_active{",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "SM /metrics missing `{expected}`:\n{metrics}"
+        );
+    }
+
+    en.stop().await;
+    sm.stop().await;
+}

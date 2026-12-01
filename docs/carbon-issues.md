@@ -395,7 +395,7 @@ Start newly created streams at `Epoch(1)` in `CreateStream` (reserving `Epoch(0)
 
 ### `CARBON-015` — P2: Unbounded MySQL `extent` / `stream_replica` growth vs S3 lifecycle TTL, unscoped `describe_stream_extents` replica scan, missing SM metrics, and `docs/frame-format.md` drift
 
-- **Status:** `[ ]` Open
+- **Status:** `[x]` Fixed
 - **References:**
   - `components/stream-manager/src/metadata.rs:1115-1195` (`describe_stream_extents`)
   - `components/stream-manager/migrations/V1__initial_schema.sql:16-47`

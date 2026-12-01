@@ -588,6 +588,11 @@ Stored in MySQL. Uses sqlx (async MySQL client) and Refinery (schema migrations)
 
 Database tables are defined in [migration SQL files](../components/stream-manager/migrations/).
 
+### Metadata Retention GC & Observability
+
+- **Metadata retention GC (`metadata_retention_secs`):** When enabled (default `0` in config; `259200` / 3 days in Helm `values.yaml`, configured slightly shorter than the S3 bucket lifecycle TTL), the Stream Manager leader periodically (`metadata_gc_interval_secs`, default `60s`; bounded by `metadata_gc_batch_size`, default `1000`) trims a strict contiguous prefix of expired `Flushed` extents (and `StorageClass::Memory` `Sealed` extents) per stream while preserving at least the stream's latest anchor extent, advances `stream.trim_offset`, and deletes orphaned historical `stream_replica` epochs (`epoch < stream.epoch` with no remaining extents). `Seek` rejects offsets `< stream.trim_offset` with `InvalidOffset`, and `DescribeStream` scopes `stream_replica` lookups strictly to the returned extent epochs.
+- **HTTP Health, Prometheus `/metrics`, & OTLP Export (`health_port`, default `9810` in Helm):** Serves `GET /healthz`, `GET /readyz` (MySQL ping), `GET /cluster/drain-safe`, and `GET /metrics` (leadership state, failover counts, Phase 1 / total seal durations, stale-flush / unrecoverable-extent escalations, retention GC counters, MySQL errors, and cluster node/stream/extent inventory gauges), plus optional periodic OTLP/HTTP metrics push (`otlp_metrics_endpoint`).
+
 ### Stream Manager High Availability
 
 The Stream Manager is fully stateless — all durable state lives in MySQL. This enables multi-active SM deployments for high availability.

@@ -24,7 +24,12 @@ data:
     heartbeat_check_interval_ms = {{ .Values.streamManager.heartbeatCheckIntervalMs | int64 }}
     leadership_lease_duration_secs = {{ .Values.streamManager.leadershipLeaseDurationSecs | int64 }}
     flush_staleness_threshold_ms = {{ .Values.streamManager.flushStalenessThresholdMs | int64 }}
+    metadata_retention_secs = {{ .Values.streamManager.metadataRetentionSecs | int64 }}
+    metadata_gc_interval_secs = {{ .Values.streamManager.metadataGcIntervalSecs | int64 }}
+    metadata_gc_batch_size = {{ .Values.streamManager.metadataGcBatchSize | int64 }}
     otlp_endpoint = {{ .Values.streamManager.otlpEndpoint | quote }}
+    otlp_metrics_endpoint = {{ .Values.streamManager.observability.otlpMetricsEndpoint | quote }}
+    metrics_export_interval_secs = {{ .Values.streamManager.observability.metricsExportIntervalSecs | int64 }}
     health_port = {{ .Values.streamManager.healthPort | int64 }}
     EOF
     exec /app/stream-manager --config /tmp/config.toml

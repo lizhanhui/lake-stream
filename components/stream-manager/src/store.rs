@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::allocator::Allocator;
 use crate::metadata::{EpochSealResult, MetadataStore};
+use crate::metrics::StreamManagerMetrics;
 use bytes::Bytes;
 use common::config::{
     DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY,
@@ -326,9 +327,8 @@ pub struct StreamManagerStore {
     /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
     /// recovery (`CARBON-016`).
     stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
-    /// Total number of Sealed extents escalated as unrecoverable (0 alive replicas
-    /// or repeated flush cycles without reaching `Flushed` — `CARBON-016`).
-    unrecoverable_sealed_extents_total: Arc<AtomicU64>,
+    /// Lock-free control-plane metrics exposed via Prometheus `/metrics` & OTLP (`CARBON-015`).
+    metrics: Arc<StreamManagerMetrics>,
 }
 
 impl StreamManagerStore {
@@ -351,14 +351,20 @@ impl StreamManagerStore {
             allocator,
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
             stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
-            unrecoverable_sealed_extents_total: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(StreamManagerMetrics::default()),
         }
+    }
+
+    /// Access lock-free StreamManager metrics (`CARBON-015`).
+    pub fn metrics(&self) -> &Arc<StreamManagerMetrics> {
+        &self.metrics
     }
 
     /// Number of Sealed extents escalated as unrecoverable by `flush_stale_extents`
     /// (`CARBON-016`).
     pub fn unrecoverable_sealed_extents_count(&self) -> u64 {
-        self.unrecoverable_sealed_extents_total
+        self.metrics
+            .unrecoverable_sealed_extents_total
             .load(Ordering::Relaxed)
     }
 
@@ -624,6 +630,9 @@ impl RequestHandler for StreamManagerStore {
         frame: Frame,
         _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
     ) -> Option<Frame> {
+        self.metrics
+            .rpc_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         let response = match frame.opcode() {
             Opcode::Connect => self.handle_connect(frame).await,
             Opcode::Heartbeat => self.handle_heartbeat(frame).await,
@@ -2156,6 +2165,7 @@ impl StreamManagerStore {
         stream_id: StreamId,
         expected_epoch: Epoch,
     ) -> Result<(Epoch, Offset, String), StorageError> {
+        let seal_t0 = Instant::now();
         let current_epoch = self.store.get_stream_epoch(stream_id).await?;
         if expected_epoch.0 < current_epoch.0 {
             info!(
@@ -2257,6 +2267,7 @@ impl StreamManagerStore {
         // Primary continuity verification (ISSUE3-001) and Secondary-only fallback
         // (ISSUE3-004). Reconciled extents are persisted atomically inside
         // `bump_epoch_and_seal_allocate` below (ISSUE3-002).
+        let phase1_t0 = Instant::now();
         let SealResolution {
             sealed_extent_id,
             sealed_start_offset,
@@ -2272,6 +2283,7 @@ impl StreamManagerStore {
                 expected_epoch,
             )
             .await?;
+        self.metrics.record_seal_phase1(phase1_t0.elapsed());
 
         // Pick new replica set BEFORE touching the DB so an allocation error
         // never mutates stream.epoch. Exclude replicas that just failed/timed out
@@ -2444,6 +2456,7 @@ impl StreamManagerStore {
                     }
                 }
 
+                self.metrics.record_seal_total(seal_t0.elapsed());
                 Ok((new_epoch, Offset(effective_end_offset), new_primary_addr))
             }
         }
@@ -2454,23 +2467,41 @@ impl StreamManagerStore {
         info!("Epoch-based seal: stream={}, epoch={}", stream_id, epoch);
 
         match self.seal_and_advance_epoch(stream_id, epoch).await {
-            Ok((new_epoch, offset, primary_addr)) => Frame::new(
-                VariableHeader::SealStreamManagerResp {
+            Ok((new_epoch, offset, primary_addr)) => {
+                self.metrics
+                    .client_seals_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Frame::new(
+                    VariableHeader::SealStreamManagerResp {
+                        request_id,
+                        stream_id,
+                        offset,
+                        new_epoch,
+                        primary_addr: Bytes::copy_from_slice(primary_addr.as_bytes()),
+                    },
+                    None,
+                )
+            }
+            Err(StorageError::EpochStale { .. }) => {
+                self.metrics
+                    .client_seals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Frame::seal_stream_manager_resp_error(
                     request_id,
                     stream_id,
-                    offset,
-                    new_epoch,
-                    primary_addr: Bytes::copy_from_slice(primary_addr.as_bytes()),
-                },
-                None,
-            ),
-            Err(StorageError::EpochStale { .. }) => Frame::seal_stream_manager_resp_error(
-                request_id,
-                stream_id,
-                ErrorCode::EpochStale,
-                &format!("requested epoch {} exceeds current stream epoch", epoch),
-            ),
+                    ErrorCode::EpochStale,
+                    &format!("requested epoch {} exceeds current stream epoch", epoch),
+                )
+            }
             Err(e) => {
+                self.metrics
+                    .client_seals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if matches!(e, StorageError::Database { .. }) {
+                    self.metrics
+                        .mysql_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 error!("epoch seal failed for stream {}: {e}", stream_id);
                 Frame::seal_stream_manager_resp_error(
                     request_id,
@@ -2868,7 +2899,8 @@ impl StreamManagerStore {
             };
 
             if should_escalate {
-                self.unrecoverable_sealed_extents_total
+                self.metrics
+                    .unrecoverable_sealed_extents_total
                     .fetch_add(1, Ordering::Relaxed);
                 error!(
                     "UNRECOVERABLE_SEALED_EXTENT: stream={} extent={} epoch={} range=[{}, {}) \
@@ -2888,6 +2920,9 @@ impl StreamManagerStore {
                 continue;
             }
 
+            self.metrics
+                .stale_flushes_delegated_total
+                .fetch_add(1, Ordering::Relaxed);
             self.send_flush_extent_to_all_replicas(
                 &alive_replicas,
                 extent.stream_id,

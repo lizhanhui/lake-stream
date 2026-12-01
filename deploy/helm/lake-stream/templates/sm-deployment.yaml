@@ -18,6 +18,11 @@ spec:
         app.kubernetes.io/component: stream-manager
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-sm.yaml") . | sha256sum }}
+        {{- if and .Values.streamManager.observability.prometheusScrapeAnnotations (gt (int .Values.streamManager.healthPort) 0) }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.streamManager.healthPort | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
         {{- with .Values.streamManager.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

@@ -9,6 +9,7 @@ CREATE TABLE stream (
     enable_extent_pool   TINYINT UNSIGNED NOT NULL DEFAULT 0,
     storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 0,
     epoch                INT NOT NULL DEFAULT 1,
+    trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
 );
@@ -41,6 +42,7 @@ CREATE TABLE extent (
     PRIMARY KEY (stream_id, extent_id),
     INDEX idx_stream_state (stream_id, state),
     INDEX idx_state_sealed_at (state, sealed_at),
+    INDEX idx_state_flushed_at (state, flushed_at),
     INDEX idx_state_ready (state, primary_ready),
     INDEX idx_commit_pending (commit_pending),
     INDEX idx_stream_end_offset (stream_id, end_offset)

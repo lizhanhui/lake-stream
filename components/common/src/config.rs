@@ -82,6 +82,16 @@ pub const DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_SECS: u64 = 60;
 /// Default interval (seconds) between OTLP metrics exports.
 pub const DEFAULT_METRICS_EXPORT_INTERVAL_SECS: u64 = 5;
 
+/// Default metadata retention TTL (seconds) for expired `Flushed` (and Memory-class `Sealed`)
+/// extents (`0` = disabled; set slightly below S3 bucket lifecycle TTL in production).
+pub const DEFAULT_METADATA_RETENTION_SECS: u64 = 0;
+
+/// Default interval (seconds) between StreamManager leader metadata retention GC passes.
+pub const DEFAULT_METADATA_GC_INTERVAL_SECS: u64 = 60;
+
+/// Default maximum number of expired extent rows pruned per StreamManager GC pass.
+pub const DEFAULT_METADATA_GC_BATCH_SIZE: u32 = 1000;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -347,10 +357,27 @@ pub struct StreamManagerConfig {
     /// `http://127.0.0.1:4000/v1/otlp/v1/traces`). Empty disables OTLP export
     /// unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
     pub otlp_endpoint: String,
-    /// Optional HTTP health & cluster drain-safety port (`0` = disabled; e.g. `9810`
-    /// serves `GET /healthz`, `GET /readyz`, and `GET /cluster/drain-safe` on
-    /// `{bind_ip}:{health_port}` — `CARBON-009`).
+    /// Optional HTTP health, Prometheus `/metrics`, & cluster drain-safety port
+    /// (`0` = disabled; e.g. `9810` serves `GET /healthz`, `GET /readyz`,
+    /// `GET /metrics`, and `GET /cluster/drain-safe` on `{bind_ip}:{health_port}`).
     pub health_port: u16,
+    /// Optional OpenTelemetry OTLP/HTTP metrics endpoint (e.g. GreptimeDB at
+    /// `http://127.0.0.1:4000/v1/otlp/v1/metrics`). Empty disables OTLP metrics
+    /// push unless overridden by `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    pub otlp_metrics_endpoint: String,
+    /// Interval (seconds) between StreamManager OTLP metrics exports. Defaults to 5s.
+    pub metrics_export_interval_secs: u64,
+    /// Metadata retention TTL in seconds (`0` = disabled). Leader GC prunes
+    /// contiguous-prefix `Flushed` extents (and `StorageClass::Memory` `Sealed`
+    /// extents) older than this threshold, advances `stream.trim_offset`, and
+    /// removes orphaned historical `stream_replica` rows (`CARBON-015`).
+    /// In production, configure slightly shorter than the S3 bucket lifecycle TTL.
+    pub metadata_retention_secs: u64,
+    /// Interval (seconds) between StreamManager leader metadata GC passes. Defaults to 60s.
+    pub metadata_gc_interval_secs: u64,
+    /// Maximum number of expired extent rows pruned per GC pass. Defaults to 1000.
+    pub metadata_gc_batch_size: u32,
 }
 
 impl std::fmt::Debug for StreamManagerConfig {
@@ -381,6 +408,14 @@ impl std::fmt::Debug for StreamManagerConfig {
             )
             .field("otlp_endpoint", &self.otlp_endpoint)
             .field("health_port", &self.health_port)
+            .field("otlp_metrics_endpoint", &self.otlp_metrics_endpoint)
+            .field(
+                "metrics_export_interval_secs",
+                &self.metrics_export_interval_secs,
+            )
+            .field("metadata_retention_secs", &self.metadata_retention_secs)
+            .field("metadata_gc_interval_secs", &self.metadata_gc_interval_secs)
+            .field("metadata_gc_batch_size", &self.metadata_gc_batch_size)
             .finish()
     }
 }
@@ -404,6 +439,11 @@ impl Default for StreamManagerConfig {
             flush_staleness_threshold_ms: default_flush_staleness_threshold_ms(),
             otlp_endpoint: String::new(),
             health_port: 0,
+            otlp_metrics_endpoint: String::new(),
+            metrics_export_interval_secs: DEFAULT_METRICS_EXPORT_INTERVAL_SECS,
+            metadata_retention_secs: DEFAULT_METADATA_RETENTION_SECS,
+            metadata_gc_interval_secs: DEFAULT_METADATA_GC_INTERVAL_SECS,
+            metadata_gc_batch_size: DEFAULT_METADATA_GC_BATCH_SIZE,
         }
     }
 }

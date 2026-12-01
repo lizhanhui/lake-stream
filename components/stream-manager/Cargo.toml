@@ -9,6 +9,10 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 log = { workspace = true }
 fastrace = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+parking_lot = { workspace = true }
 snafu = { workspace = true }
 sqlx = { workspace = true }
 refinery = { workspace = true }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future;
 use log::{error, info, warn};
@@ -12,6 +12,17 @@ use crate::store::StreamManagerStore;
 /// during a leader maintenance pass (ISSUE3-003).
 const MAX_CONCURRENT_FAILOVERS: usize = 16;
 
+/// Metadata retention GC configuration for the leader maintenance loop (`CARBON-015`).
+#[derive(Debug, Clone, Copy)]
+pub struct MetadataGcConfig {
+    /// Retention TTL in seconds (`0` disables metadata pruning).
+    pub retention_secs: u64,
+    /// Minimum interval between retention GC passes.
+    pub interval: Duration,
+    /// Maximum expired extent rows pruned per pass.
+    pub batch_size: u32,
+}
+
 /// Background task that manages SM leadership lease and checks for expired ExtentNode nodes.
 ///
 /// Only the lease holder (leader) runs failover. All SM instances compete for
@@ -22,6 +33,7 @@ const MAX_CONCURRENT_FAILOVERS: usize = 16;
 ///    background task (stopping immediately if leadership is lost — ISSUE4-004).
 /// 3. Repairs any unready active extents (`primary_ready = 0`).
 /// 4. Scans for stale sealed extents and delegates DR flush to secondaries.
+/// 5. Periodically runs metadata retention GC (`CARBON-015`) when configured.
 ///
 /// Returns when the shutdown signal is received.
 pub async fn run_heartbeat_checker(
@@ -30,15 +42,18 @@ pub async fn run_heartbeat_checker(
     check_interval: Duration,
     lease_duration_secs: u32,
     flush_staleness_threshold_ms: u32,
+    gc_config: MetadataGcConfig,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     info!("heartbeat checker started, interval={check_interval:?}");
     let mut is_leader = false;
+    let mut last_gc_at: Option<Instant> = None;
 
     loop {
         // Acquire or renew leadership lease (runs immediately on first iteration
         // so the SM doesn't wait a full check_interval before competing).
         let store = sm_store.store();
+        let metrics = sm_store.metrics();
         let lease_result = if is_leader {
             store.renew_leadership(&node_id, lease_duration_secs).await
         } else {
@@ -62,7 +77,18 @@ pub async fn run_heartbeat_checker(
             }
             Err(e) => {
                 warn!("leadership lease operation failed: {e}");
+                metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
                 is_leader = false;
+            }
+        }
+        metrics.set_leader(is_leader);
+
+        // Refresh cached cluster inventory for non-blocking OTLP metrics export.
+        match store.get_inventory_metrics().await {
+            Ok(inv) => metrics.update_inventory_cache(inv),
+            Err(e) => {
+                warn!("heartbeat checker: inventory metrics query failed: {e}");
+                metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -81,6 +107,7 @@ pub async fn run_heartbeat_checker(
                             "lost SM leadership lease mid-failover pass; aborting remaining work"
                         );
                         is_leader = false;
+                        metrics.set_leader(false);
                     } else {
                         if dead_count > 0 || recovered_count > 0 || repaired_count > 0 {
                             info!(
@@ -92,9 +119,47 @@ pub async fn run_heartbeat_checker(
                         sm_store
                             .flush_stale_extents(flush_staleness_threshold_ms)
                             .await;
+
+                        // Periodic metadata retention GC (`CARBON-015`).
+                        if gc_config.retention_secs > 0
+                            && last_gc_at.is_none_or(|t| t.elapsed() >= gc_config.interval)
+                        {
+                            last_gc_at = Some(Instant::now());
+                            match store
+                                .prune_expired_metadata(
+                                    gc_config.retention_secs,
+                                    gc_config.batch_size,
+                                )
+                                .await
+                            {
+                                Ok(gc) => {
+                                    metrics.gc_runs_ok_total.fetch_add(1, Ordering::Relaxed);
+                                    if gc.extents_pruned > 0 || gc.replicas_pruned > 0 {
+                                        metrics
+                                            .gc_extents_pruned_total
+                                            .fetch_add(gc.extents_pruned, Ordering::Relaxed);
+                                        metrics
+                                            .gc_replicas_pruned_total
+                                            .fetch_add(gc.replicas_pruned, Ordering::Relaxed);
+                                        info!(
+                                            "metadata retention GC pruned {} extent(s) and {} orphaned replica(s) across {} stream(s)",
+                                            gc.extents_pruned,
+                                            gc.replicas_pruned,
+                                            gc.streams_trimmed
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    metrics.gc_runs_err_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
+                                    warn!("metadata retention GC error: {e}");
+                                }
+                            }
+                        }
                     }
                 }
                 Err(e) => {
+                    metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
                     error!("heartbeat checker error: {e}");
                 }
             }
@@ -105,10 +170,11 @@ pub async fn run_heartbeat_checker(
             _ = tokio::time::sleep(check_interval) => {}
             _ = shutdown_rx.recv() => {
                 info!("heartbeat checker received shutdown signal");
-                if is_leader
-                    && let Err(e) = sm_store.store().release_leadership(&node_id).await
-                {
-                    warn!("failed to release leadership on shutdown: {e}");
+                if is_leader {
+                    metrics.set_leader(false);
+                    if let Err(e) = sm_store.store().release_leadership(&node_id).await {
+                        warn!("failed to release leadership on shutdown: {e}");
+                    }
                 }
                 break;
             }
@@ -252,6 +318,9 @@ pub async fn check_expired_and_recover_with_lease(
                     );
                     match sm.seal_and_advance_epoch(stream_id, epoch).await {
                         Ok((new_epoch, end_offset, new_primary)) => {
+                            sm.metrics()
+                                .proactive_failovers_ok_total
+                                .fetch_add(1, Ordering::Relaxed);
                             info!(
                                 "heartbeat checker: failed over stream {} from epoch {} to {} \
                                  (end_offset={}, new_primary={new_primary})",
@@ -260,6 +329,9 @@ pub async fn check_expired_and_recover_with_lease(
                             true
                         }
                         Err(e) => {
+                            sm.metrics()
+                                .proactive_failovers_err_total
+                                .fetch_add(1, Ordering::Relaxed);
                             warn!(
                                 "heartbeat checker: proactive failover failed for stream {} epoch {} (will retry): {e}",
                                 stream_id, epoch
@@ -291,7 +363,17 @@ pub async fn check_expired_and_recover_with_lease(
     // retry any pending Phase 2 SealExtentNodeCommit deliveries (ISSUE5-001).
     let repaired_count = sm_store.repair_unready_extents().await;
     let committed_count = sm_store.repair_pending_seal_commits().await;
+    if repaired_count > 0 {
+        sm_store
+            .metrics()
+            .unready_extents_repaired_total
+            .fetch_add(repaired_count as u64, Ordering::Relaxed);
+    }
     if committed_count > 0 {
+        sm_store
+            .metrics()
+            .phase2_commits_repaired_total
+            .fetch_add(committed_count as u64, Ordering::Relaxed);
         info!("heartbeat checker: completed {committed_count} pending Phase 2 seal commit(s)");
     }
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
-    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, NetworkSnafu,
-    NotPrimarySnafu, StorageError, UnknownStreamSnafu,
+    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, InvalidOffsetSnafu,
+    NetworkSnafu, NotPrimarySnafu, StorageError, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{
@@ -490,6 +490,12 @@ impl StreamClient {
         Err(match error_code {
             Some(ErrorCode::UnknownStream) => UnknownStreamSnafu {
                 stream_id: resp.stream_id(),
+            }
+            .build(),
+            Some(ErrorCode::InvalidOffset) => InvalidOffsetSnafu {
+                stream_id: resp.stream_id(),
+                requested: resp.offset(),
+                max: Offset(0),
             }
             .build(),
             Some(ErrorCode::ExtentSealed) => ExtentSealedSnafu {

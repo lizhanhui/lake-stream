@@ -1,0 +1,555 @@
+//! Control-plane & lifecycle metrics for `StreamManager` (`CARBON-015`).
+//!
+//! All hot-path counters live in [`StreamManagerMetrics`] as lock-free atomics
+//! (`Ordering::Relaxed`). Cluster inventory gauges (node counts, stream count,
+//! extent counts by state) are queried lazily on `GET /metrics` scrapes and
+//! cached periodically by the leader heartbeat checker for non-blocking OTLP
+//! metrics export.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use log::{info, warn};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use parking_lot::Mutex;
+
+use crate::metadata::ClusterInventorySnapshot;
+
+/// Lock-free monotonic counters, latency accumulators, and leadership state for `StreamManager`.
+pub struct StreamManagerMetrics {
+    pub is_leader: AtomicBool,
+    pub leadership_transitions_total: AtomicU64,
+
+    pub proactive_failovers_ok_total: AtomicU64,
+    pub proactive_failovers_err_total: AtomicU64,
+    pub client_seals_ok_total: AtomicU64,
+    pub client_seals_err_total: AtomicU64,
+
+    pub seal_phase1_duration_us_sum: AtomicU64,
+    pub seal_phase1_duration_us_count: AtomicU64,
+    pub seal_total_duration_us_sum: AtomicU64,
+    pub seal_total_duration_us_count: AtomicU64,
+
+    pub unready_extents_repaired_total: AtomicU64,
+    pub phase2_commits_repaired_total: AtomicU64,
+    pub stale_flushes_delegated_total: AtomicU64,
+    pub unrecoverable_sealed_extents_total: AtomicU64,
+
+    pub gc_runs_ok_total: AtomicU64,
+    pub gc_runs_err_total: AtomicU64,
+    pub gc_extents_pruned_total: AtomicU64,
+    pub gc_replicas_pruned_total: AtomicU64,
+
+    pub rpc_requests_total: AtomicU64,
+    pub mysql_errors_total: AtomicU64,
+    pub active_tcp_connections: Arc<AtomicU64>,
+
+    cached_inventory: Mutex<ClusterInventorySnapshot>,
+}
+
+impl Default for StreamManagerMetrics {
+    fn default() -> Self {
+        Self {
+            is_leader: AtomicBool::new(false),
+            leadership_transitions_total: AtomicU64::new(0),
+            proactive_failovers_ok_total: AtomicU64::new(0),
+            proactive_failovers_err_total: AtomicU64::new(0),
+            client_seals_ok_total: AtomicU64::new(0),
+            client_seals_err_total: AtomicU64::new(0),
+            seal_phase1_duration_us_sum: AtomicU64::new(0),
+            seal_phase1_duration_us_count: AtomicU64::new(0),
+            seal_total_duration_us_sum: AtomicU64::new(0),
+            seal_total_duration_us_count: AtomicU64::new(0),
+            unready_extents_repaired_total: AtomicU64::new(0),
+            phase2_commits_repaired_total: AtomicU64::new(0),
+            stale_flushes_delegated_total: AtomicU64::new(0),
+            unrecoverable_sealed_extents_total: AtomicU64::new(0),
+            gc_runs_ok_total: AtomicU64::new(0),
+            gc_runs_err_total: AtomicU64::new(0),
+            gc_extents_pruned_total: AtomicU64::new(0),
+            gc_replicas_pruned_total: AtomicU64::new(0),
+            rpc_requests_total: AtomicU64::new(0),
+            mysql_errors_total: AtomicU64::new(0),
+            active_tcp_connections: Arc::new(AtomicU64::new(0)),
+            cached_inventory: Mutex::new(ClusterInventorySnapshot::default()),
+        }
+    }
+}
+
+impl StreamManagerMetrics {
+    pub fn set_leader(&self, leader: bool) {
+        let prev = self.is_leader.swap(leader, Ordering::Relaxed);
+        if prev != leader {
+            self.leadership_transitions_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_seal_phase1(&self, elapsed: Duration) {
+        self.seal_phase1_duration_us_sum
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        self.seal_phase1_duration_us_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_seal_total(&self, elapsed: Duration) {
+        self.seal_total_duration_us_sum
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        self.seal_total_duration_us_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn update_inventory_cache(&self, snap: ClusterInventorySnapshot) {
+        *self.cached_inventory.lock() = snap;
+    }
+
+    pub fn cached_inventory(&self) -> ClusterInventorySnapshot {
+        *self.cached_inventory.lock()
+    }
+
+    /// Render metrics in Prometheus text exposition format (version 0.0.4).
+    pub fn render_prometheus(&self, node_id: &str, inv: &ClusterInventorySnapshot) -> String {
+        let escaped = escape_label_value(node_id);
+        let base = format!("node_id=\"{escaped}\"");
+        let mut out = String::with_capacity(4096);
+
+        let is_leader = u64::from(self.is_leader.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "# HELP sm_is_leader Whether this StreamManager currently holds the leadership lease (1=leader, 0=standby).\n\
+             # TYPE sm_is_leader gauge\n\
+             sm_is_leader{{{base}}} {is_leader}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_leadership_transitions_total Total leadership state transitions observed by this StreamManager.\n\
+             # TYPE sm_leadership_transitions_total counter\n\
+             sm_leadership_transitions_total{{{base}}} {}",
+            self.leadership_transitions_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_nodes_count Number of registered ExtentNodes by state.\n\
+             # TYPE sm_nodes_count gauge\n\
+             sm_nodes_count{{{base},state=\"alive\"}} {}\n\
+             sm_nodes_count{{{base},state=\"dead\"}} {}",
+            inv.nodes_alive, inv.nodes_dead
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_streams_total Total number of streams in metadata.\n\
+             # TYPE sm_streams_total gauge\n\
+             sm_streams_total{{{base}}} {}",
+            inv.streams_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_extents_count Number of extents in metadata by state.\n\
+             # TYPE sm_extents_count gauge\n\
+             sm_extents_count{{{base},state=\"active\"}} {}\n\
+             sm_extents_count{{{base},state=\"sealed\"}} {}\n\
+             sm_extents_count{{{base},state=\"flushed\"}} {}",
+            inv.extents_active, inv.extents_sealed, inv.extents_flushed
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_failovers_total Total stream failover / epoch seal operations by trigger and outcome.\n\
+             # TYPE sm_failovers_total counter\n\
+             sm_failovers_total{{{base},trigger=\"proactive\",status=\"ok\"}} {}\n\
+             sm_failovers_total{{{base},trigger=\"proactive\",status=\"error\"}} {}\n\
+             sm_failovers_total{{{base},trigger=\"client\",status=\"ok\"}} {}\n\
+             sm_failovers_total{{{base},trigger=\"client\",status=\"error\"}} {}",
+            self.proactive_failovers_ok_total.load(Ordering::Relaxed),
+            self.proactive_failovers_err_total.load(Ordering::Relaxed),
+            self.client_seals_ok_total.load(Ordering::Relaxed),
+            self.client_seals_err_total.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_seal_phase1_duration_us_sum Cumulative Phase 1 seal duration in microseconds.\n\
+             # TYPE sm_seal_phase1_duration_us_sum counter\n\
+             sm_seal_phase1_duration_us_sum{{{base}}} {}\n\
+             # HELP sm_seal_phase1_duration_us_count Total Phase 1 seal executions.\n\
+             # TYPE sm_seal_phase1_duration_us_count counter\n\
+             sm_seal_phase1_duration_us_count{{{base}}} {}",
+            self.seal_phase1_duration_us_sum.load(Ordering::Relaxed),
+            self.seal_phase1_duration_us_count.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_seal_total_duration_us_sum Cumulative end-to-end seal_and_advance_epoch duration in microseconds.\n\
+             # TYPE sm_seal_total_duration_us_sum counter\n\
+             sm_seal_total_duration_us_sum{{{base}}} {}\n\
+             # HELP sm_seal_total_duration_us_count Total end-to-end seal_and_advance_epoch executions.\n\
+             # TYPE sm_seal_total_duration_us_count counter\n\
+             sm_seal_total_duration_us_count{{{base}}} {}",
+            self.seal_total_duration_us_sum.load(Ordering::Relaxed),
+            self.seal_total_duration_us_count.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_unready_extents_repaired_total Unready successor extents repaired by leader ticks.\n\
+             # TYPE sm_unready_extents_repaired_total counter\n\
+             sm_unready_extents_repaired_total{{{base}}} {}",
+            self.unready_extents_repaired_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_phase2_commits_repaired_total Pending Phase 2 seal commits completed by leader ticks.\n\
+             # TYPE sm_phase2_commits_repaired_total counter\n\
+             sm_phase2_commits_repaired_total{{{base}}} {}",
+            self.phase2_commits_repaired_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_stale_flushes_delegated_total Stale sealed extents delegated for DR S3 flush.\n\
+             # TYPE sm_stale_flushes_delegated_total counter\n\
+             sm_stale_flushes_delegated_total{{{base}}} {}",
+            self.stale_flushes_delegated_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_unrecoverable_sealed_extents_total Sealed extents escalated as unrecoverable (CARBON-016).\n\
+             # TYPE sm_unrecoverable_sealed_extents_total counter\n\
+             sm_unrecoverable_sealed_extents_total{{{base}}} {}",
+            self.unrecoverable_sealed_extents_total
+                .load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_gc_runs_total Total metadata retention GC passes by outcome.\n\
+             # TYPE sm_gc_runs_total counter\n\
+             sm_gc_runs_total{{{base},status=\"ok\"}} {}\n\
+             sm_gc_runs_total{{{base},status=\"error\"}} {}",
+            self.gc_runs_ok_total.load(Ordering::Relaxed),
+            self.gc_runs_err_total.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_gc_extents_pruned_total Total expired extent rows pruned by retention GC.\n\
+             # TYPE sm_gc_extents_pruned_total counter\n\
+             sm_gc_extents_pruned_total{{{base}}} {}",
+            self.gc_extents_pruned_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_gc_replicas_pruned_total Total orphaned stream_replica rows pruned by retention GC.\n\
+             # TYPE sm_gc_replicas_pruned_total counter\n\
+             sm_gc_replicas_pruned_total{{{base}}} {}",
+            self.gc_replicas_pruned_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_rpc_requests_total Total RPC frames handled by StreamManager.\n\
+             # TYPE sm_rpc_requests_total counter\n\
+             sm_rpc_requests_total{{{base}}} {}",
+            self.rpc_requests_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_mysql_errors_total Total MySQL metadata operation errors encountered by StreamManager.\n\
+             # TYPE sm_mysql_errors_total counter\n\
+             sm_mysql_errors_total{{{base}}} {}",
+            self.mysql_errors_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_tcp_connections_active Active inbound TCP connections to StreamManager.\n\
+             # TYPE sm_tcp_connections_active gauge\n\
+             sm_tcp_connections_active{{{base}}} {}",
+            self.active_tcp_connections.load(Ordering::Relaxed)
+        );
+
+        out
+    }
+}
+
+fn escape_label_value(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn resolve_otlp_metrics_endpoint(configured: &str) -> Option<String> {
+    if !configured.is_empty() {
+        return Some(configured.to_string());
+    }
+    if let Ok(ep) = std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        && !ep.is_empty()
+    {
+        return Some(ep);
+    }
+    if let Ok(base) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        && !base.is_empty()
+    {
+        let trimmed = base.trim_end_matches('/');
+        return Some(format!("{trimmed}/v1/metrics"));
+    }
+    None
+}
+
+fn resolve_otlp_metrics_headers() -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    for env_key in [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    ] {
+        if let Ok(raw) = std::env::var(env_key) {
+            for pair in raw.split(',') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() {
+                        headers.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    headers
+}
+
+/// Handle to the active OpenTelemetry OTLP/HTTP metrics provider for `StreamManager`.
+pub struct OtlpMetricsHandle {
+    provider: SdkMeterProvider,
+    _instruments: Vec<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl OtlpMetricsHandle {
+    pub fn shutdown(self) {
+        if let Err(e) = self.provider.shutdown() {
+            warn!("StreamManager OTLP metrics provider shutdown error: {e}");
+        }
+    }
+}
+
+/// Initialize periodic OTLP/HTTP metrics push for `StreamManager`.
+/// Returns `None` if no endpoint is configured.
+pub fn init_otlp_metrics(
+    configured_endpoint: &str,
+    export_interval_secs: u64,
+    node_id: &str,
+    metrics: Arc<StreamManagerMetrics>,
+) -> Option<OtlpMetricsHandle> {
+    let endpoint = resolve_otlp_metrics_endpoint(configured_endpoint)?;
+    let headers = resolve_otlp_metrics_headers();
+
+    let mut exporter_builder = MetricExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(endpoint.clone())
+        .with_timeout(Duration::from_secs(5));
+    if !headers.is_empty() {
+        exporter_builder = exporter_builder.with_headers(headers);
+    }
+    let exporter = match exporter_builder.build() {
+        Ok(exp) => exp,
+        Err(e) => {
+            warn!("failed to build StreamManager OTLP metrics exporter for {endpoint}: {e}");
+            return None;
+        }
+    };
+
+    let interval = Duration::from_secs(export_interval_secs.max(1));
+    let reader = PeriodicReader::builder(exporter)
+        .with_interval(interval)
+        .build();
+
+    let resource = Resource::builder()
+        .with_service_name("stream-manager")
+        .with_attributes([
+            KeyValue::new("service.instance.id", node_id.to_string()),
+            KeyValue::new("node_id", node_id.to_string()),
+        ])
+        .build();
+
+    let provider = SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_reader(reader)
+        .build();
+
+    let meter = provider.meter("lake-stream.stream-manager");
+    let base_attrs: Arc<[KeyValue]> = Arc::from([KeyValue::new("node_id", node_id.to_string())]);
+    let mut instruments: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
+
+    macro_rules! obs_gauge {
+        ($name:expr, $desc:expr, |$m:ident| $expr:expr) => {{
+            let m = Arc::clone(&metrics);
+            let attrs = Arc::clone(&base_attrs);
+            let inst = meter
+                .u64_observable_gauge($name)
+                .with_description($desc)
+                .with_callback(move |obs| {
+                    let $m = &m;
+                    obs.observe($expr, &attrs);
+                })
+                .build();
+            instruments.push(Box::new(inst));
+        }};
+    }
+
+    macro_rules! obs_counter {
+        ($name:expr, $desc:expr, |$m:ident| $expr:expr) => {{
+            let m = Arc::clone(&metrics);
+            let attrs = Arc::clone(&base_attrs);
+            let inst = meter
+                .u64_observable_counter($name)
+                .with_description($desc)
+                .with_callback(move |obs| {
+                    let $m = &m;
+                    obs.observe($expr, &attrs);
+                })
+                .build();
+            instruments.push(Box::new(inst));
+        }};
+    }
+
+    obs_gauge!("sm.is_leader", "Leadership lease state (1=leader)", |m| {
+        u64::from(m.is_leader.load(Ordering::Relaxed))
+    });
+    obs_gauge!("sm.nodes.alive", "Alive ExtentNodes", |m| {
+        m.cached_inventory().nodes_alive
+    });
+    obs_gauge!("sm.nodes.dead", "Dead ExtentNodes", |m| {
+        m.cached_inventory().nodes_dead
+    });
+    obs_gauge!("sm.streams.total", "Total streams in metadata", |m| {
+        m.cached_inventory().streams_total
+    });
+    obs_gauge!("sm.extents.active", "Active extents in metadata", |m| {
+        m.cached_inventory().extents_active
+    });
+    obs_gauge!("sm.extents.sealed", "Sealed extents in metadata", |m| {
+        m.cached_inventory().extents_sealed
+    });
+    obs_gauge!("sm.extents.flushed", "Flushed extents in metadata", |m| {
+        m.cached_inventory().extents_flushed
+    });
+    obs_gauge!("sm.tcp.connections_active", "Active TCP connections", |m| {
+        m.active_tcp_connections.load(Ordering::Relaxed)
+    });
+
+    obs_counter!(
+        "sm.leadership.transitions",
+        "Leadership state transitions",
+        |m| m.leadership_transitions_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.failovers.proactive.ok",
+        "Successful proactive failovers",
+        |m| m.proactive_failovers_ok_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.failovers.proactive.error",
+        "Failed proactive failovers",
+        |m| m.proactive_failovers_err_total.load(Ordering::Relaxed)
+    );
+    obs_counter!("sm.failovers.client.ok", "Successful client seals", |m| m
+        .client_seals_ok_total
+        .load(Ordering::Relaxed));
+    obs_counter!("sm.failovers.client.error", "Failed client seals", |m| {
+        m.client_seals_err_total.load(Ordering::Relaxed)
+    });
+    obs_counter!(
+        "sm.seal.phase1_duration_us_sum",
+        "Cumulative Phase 1 seal duration (us)",
+        |m| m.seal_phase1_duration_us_sum.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.seal.total_duration_us_sum",
+        "Cumulative total seal duration (us)",
+        |m| m.seal_total_duration_us_sum.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.unrecoverable_sealed_extents",
+        "Sealed extents escalated as unrecoverable",
+        |m| m.unrecoverable_sealed_extents_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.gc.extents_pruned",
+        "Expired extent rows pruned by retention GC",
+        |m| m.gc_extents_pruned_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.gc.replicas_pruned",
+        "Orphaned stream_replica rows pruned by retention GC",
+        |m| m.gc_replicas_pruned_total.load(Ordering::Relaxed)
+    );
+    obs_counter!("sm.rpc.requests", "Total RPC requests handled", |m| {
+        m.rpc_requests_total.load(Ordering::Relaxed)
+    });
+    obs_counter!("sm.mysql.errors", "Total MySQL metadata errors", |m| {
+        m.mysql_errors_total.load(Ordering::Relaxed)
+    });
+
+    info!(
+        "StreamManager OTLP metrics push initialized: endpoint={endpoint}, interval={interval:?}"
+    );
+
+    Some(OtlpMetricsHandle {
+        provider,
+        _instruments: instruments,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prometheus_exposition_renders_core_sm_metrics() {
+        let m = StreamManagerMetrics::default();
+        m.set_leader(true);
+        m.proactive_failovers_ok_total
+            .fetch_add(3, Ordering::Relaxed);
+        m.gc_extents_pruned_total.fetch_add(42, Ordering::Relaxed);
+        m.unrecoverable_sealed_extents_total
+            .fetch_add(1, Ordering::Relaxed);
+        m.record_seal_phase1(Duration::from_millis(5));
+        m.record_seal_total(Duration::from_millis(20));
+
+        let inv = ClusterInventorySnapshot {
+            nodes_alive: 3,
+            nodes_dead: 1,
+            streams_total: 12,
+            extents_active: 12,
+            extents_sealed: 2,
+            extents_flushed: 100,
+        };
+        let rendered = m.render_prometheus("9.134.132.135:9800", &inv);
+        assert!(rendered.contains("sm_is_leader{node_id=\"9.134.132.135:9800\"} 1"));
+        assert!(
+            rendered.contains("sm_leadership_transitions_total{node_id=\"9.134.132.135:9800\"} 1")
+        );
+        assert!(
+            rendered.contains("sm_nodes_count{node_id=\"9.134.132.135:9800\",state=\"alive\"} 3")
+        );
+        assert!(
+            rendered
+                .contains("sm_extents_count{node_id=\"9.134.132.135:9800\",state=\"flushed\"} 100")
+        );
+        assert!(rendered.contains("sm_failovers_total{node_id=\"9.134.132.135:9800\",trigger=\"proactive\",status=\"ok\"} 3"));
+        assert!(rendered.contains("sm_gc_extents_pruned_total{node_id=\"9.134.132.135:9800\"} 42"));
+        assert!(
+            rendered.contains(
+                "sm_unrecoverable_sealed_extents_total{node_id=\"9.134.132.135:9800\"} 1"
+            )
+        );
+        assert!(
+            rendered.contains("sm_seal_phase1_duration_us_count{node_id=\"9.134.132.135:9800\"} 1")
+        );
+    }
+}

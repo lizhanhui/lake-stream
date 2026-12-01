@@ -46,8 +46,8 @@ All request-response opcodes use a uniform flag convention:
 Lower flag bits (0x02, 0x04) are available for per-opcode request-side semantics:
 - APPEND: 0x02 = FLAG_SYSTEM_TICK (synthetic capacity-scaling tick)
 - DESCRIBE_STREAM: 0x02 = FLAG_DESCRIBE_STREAM_BY_NAME (name-based lookup)
-- FORWARD: uses 0x00/0x01/0x02/0x03 for forward variants (no response)
-- UPDATE_EXTENT: uses 0x00/0x01/0x02 for sealed/progress/flushed (fire-and-forget, no response)
+- FORWARD: uses `0x00` (Forward/ForwardBatch), `0x01` (ForwardInitExtent), `0x02` (ForwardChecksum) without response, and request-response `0x03` (`ForwardFlushed`) / `0x04` (`ForwardFlushedAck`)
+- UPDATE_EXTENT: request-response lifecycle RPCs using `0x00` (`UpdateExtentSealed`), `0x02` (`UpdateExtentFlushed`), and `0x04` (`UpdateExtentProgress` / `UpdateExtentProgressBatch`), answered with `0x01` (`UpdateExtentAck`) or `0x80` (`UpdateExtentError`)
 
 **Data path (0x01-0x0F) -- Client <-> Extent Node**
 
@@ -300,7 +300,7 @@ Payload:
 
 ##### 0x07 SEAL_EXTENT_NODE (Stream Manager <-> Extent Node)
 
-Two-phase seal protocol. **Phase 1 (Prepare)**: SM queries each EN to seal its last mutable extent and report the committed offset. SM collects responses and computes the quorum-committed offset. **Phase 2 (Commit)**: SM broadcasts the authoritative committed offset to all replicas so they correct their local seal point. Phase 2 is fire-and-forget.
+Two-phase seal protocol. **Phase 1 (Prepare)**: SM queries each EN to seal its last mutable extent and report the committed offset. SM collects responses and computes the quorum-committed offset. **Phase 2 (Commit)**: SM broadcasts the authoritative committed offset to all replicas so they correct their local seal point; replicas acknowledge with `SealExtentNodeCommitResp` (`flag=0x03`).
 
 **Prepare (flag=0x00): SM -> EN**
 
@@ -616,7 +616,7 @@ Payload:
 
 ##### 0x17 WATERMARK (Secondary -> Primary)
 
-Extent-qualified cumulative ACK from Secondary to Primary. The Primary computes quorum independently for each `extent_id`; a watermark for a successor extent cannot acknowledge pending records from its predecessor.
+Monotonic within-epoch cumulative ACK from Secondary to Primary. Watermarks advance monotonically across autonomous rollover extents within the same `epoch` (ordered by `(extent_id, offset)`), so a watermark on a successor extent confirms all prior offsets of predecessor extents in that epoch.
 
 ```
 Fixed Header (8B)
@@ -647,7 +647,7 @@ FlatBuffers Message::UpdateExtentSealed (flags=0x00):
 No Bulk Payload.
 ```
 
-**flag=0x04 UpdateExtentProgress** — Periodic progress report for an active extent. SM uses this for monitoring and offset queries.
+**flag=0x04 UpdateExtentProgress / UpdateExtentProgressBatch** — Periodic delta-only quorum-committed offset progress report sent by Primaries on a dedicated SM progress connection (keeping lifecycle RPCs free of head-of-line blocking).
 
 ```
 FlatBuffers Message::UpdateExtentProgress (flags=0x04):
@@ -655,7 +655,11 @@ FlatBuffers Message::UpdateExtentProgress (flags=0x04):
   stream_id      : uint32    -- stream being reported
   epoch          : uint32    -- current epoch
   extent_id      : uint32    -- active extent
-  current_offset : uint64    -- current committed offset
+  current_offset : uint64    -- quorum-committed offset
+
+FlatBuffers Message::UpdateExtentProgressBatch (flags=0x04):
+  request_id     : uint32                  -- correlates request/response
+  entries        : [ExtentProgressEntry]   -- batched (stream_id, epoch, extent_id, current_offset)
 No Bulk Payload.
 ```
 
@@ -770,20 +774,6 @@ Variable Header (14B):
 Payload:
   [payload_len   : u32]
   [payload       : bytes]  -- human-readable error message
-```
-
-**Cluster management (0x20-0x2F) -- Stream Manager -> Extent Node/Client**
-
-##### 0x20 STREAM_MANAGER_MEMBERSHIP_CHANGE (Stream Manager -> Extent Node/Client)
-
-Stream Manager cluster membership update. Extent Nodes and clients update their connection pools.
-
-```
-Fixed Header (8B)
-Payload:
-  [payload_len  : u32]
-  [payload      : bytes]  -- list of active SM peer addresses
-                             [num_addrs:u16][addr_len:u16][addr]...
 ```
 
 **Management (0x30-0x3F) -- Client <-> Stream Manager**
