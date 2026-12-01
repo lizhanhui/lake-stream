@@ -32,6 +32,8 @@ CREATE TABLE extent (
     extent_id      INT NOT NULL,
     start_offset   BIGINT NOT NULL,
     end_offset     BIGINT NOT NULL DEFAULT 0,
+    min_timestamp  BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    max_timestamp  BIGINT UNSIGNED NOT NULL DEFAULT 0,
     state          TINYINT NOT NULL DEFAULT 1,
     primary_ready  TINYINT UNSIGNED NOT NULL DEFAULT 1,
     commit_pending TINYINT UNSIGNED NOT NULL DEFAULT 0,
@@ -45,7 +47,8 @@ CREATE TABLE extent (
     INDEX idx_state_flushed_at (state, flushed_at),
     INDEX idx_state_ready (state, primary_ready),
     INDEX idx_commit_pending (commit_pending),
-    INDEX idx_stream_end_offset (stream_id, end_offset)
+    INDEX idx_stream_end_offset (stream_id, end_offset),
+    INDEX idx_stream_state_max_ts (stream_id, state, max_timestamp)
 );
 
 CREATE TABLE stream_sequence (

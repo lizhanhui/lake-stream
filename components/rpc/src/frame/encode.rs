@@ -101,6 +101,8 @@ fn build_fb_extent_summaries<'a>(
                     start_offset: s.start_offset,
                     end_offset: s.end_offset,
                     state: to_fb_extent_state(s.state),
+                    min_timestamp_ms: s.min_timestamp_ms,
+                    max_timestamp_ms: s.max_timestamp_ms,
                 },
             )
         })
@@ -157,6 +159,8 @@ fn build_fb_extent_infos<'a>(
                     epoch: ext.epoch.0,
                     replicas,
                     s3_key,
+                    min_timestamp_ms: ext.min_timestamp_ms,
+                    max_timestamp_ms: ext.max_timestamp_ms,
                 },
             )
         })
@@ -311,6 +315,7 @@ impl Frame {
                 epoch,
                 extent_id,
                 offset,
+                timestamp_ms,
             } => (
                 fb::Message::AppendAck,
                 fb::AppendAck::create(
@@ -321,6 +326,7 @@ impl Frame {
                         epoch: epoch.0,
                         extent_id: extent_id.0,
                         offset: offset.0,
+                        timestamp_ms: *timestamp_ms,
                     },
                 )
                 .as_union_value(),
@@ -370,6 +376,7 @@ impl Frame {
                 extent_id,
                 base_offset,
                 record_count,
+                timestamp_ms,
             } => (
                 fb::Message::AppendBatchAck,
                 fb::AppendBatchAck::create(
@@ -381,6 +388,7 @@ impl Frame {
                         extent_id: extent_id.0,
                         base_offset: base_offset.0,
                         record_count: *record_count,
+                        timestamp_ms: *timestamp_ms,
                     },
                 )
                 .as_union_value(),
@@ -532,6 +540,8 @@ impl Frame {
                 start_offset,
                 end_offset,
                 predecessors,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => {
                 let preds_off = build_fb_extent_summaries(fbb, predecessors);
                 (
@@ -546,6 +556,8 @@ impl Frame {
                             start_offset: *start_offset,
                             end_offset: *end_offset,
                             predecessors: preds_off,
+                            min_timestamp_ms: *min_timestamp_ms,
+                            max_timestamp_ms: *max_timestamp_ms,
                         },
                     )
                     .as_union_value(),
@@ -714,6 +726,74 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
+            VariableHeader::LookupTimestamp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+                extent_id,
+                min_offset,
+                max_offset,
+                s3_key,
+            } => {
+                let key_off = s3_key
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .map(|k| fbb.create_string(k));
+                (
+                    fb::Message::LookupTimestamp,
+                    fb::LookupTimestamp::create(
+                        fbb,
+                        &fb::LookupTimestampArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            timestamp_ms: *timestamp_ms,
+                            has_extent_id: extent_id.is_some(),
+                            extent_id: extent_id.map_or(0, |e| e.0),
+                            min_offset: *min_offset,
+                            max_offset: *max_offset,
+                            s3_key: key_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::LookupTimestampResp {
+                request_id,
+                stream_id,
+                offset,
+                matched_timestamp_ms,
+                need_sm_fallback,
+            } => (
+                fb::Message::LookupTimestampResp,
+                fb::LookupTimestampResp::create(
+                    fbb,
+                    &fb::LookupTimestampRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        offset: offset.0,
+                        matched_timestamp_ms: matched_timestamp_ms.unwrap_or(0),
+                        found: matched_timestamp_ms.is_some(),
+                        need_sm_fallback: *need_sm_fallback,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::LookupTimestampRespError {
+                request_id,
+                stream_id,
+                error_code,
+            } => (
+                fb::Message::LookupTimestampRespError,
+                fb::LookupTimestampRespError::create(
+                    fbb,
+                    &fb::LookupTimestampRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
             VariableHeader::Connect {
                 request_id,
                 node_id,
@@ -862,6 +942,8 @@ impl Frame {
                 start_offset,
                 config,
                 replica_addrs,
+                timestamp_floor_ms,
+                trim_offset,
             } => {
                 let fb_policy = to_fb_policy(config.policy);
                 let addrs_off = if replica_addrs.is_empty() {
@@ -885,6 +967,8 @@ impl Frame {
                             storage_class: to_fb_storage_class(config.storage_class),
                             policy: Some(&fb_policy),
                             replica_addrs: addrs_off,
+                            timestamp_floor_ms: *timestamp_floor_ms,
+                            trim_offset: *trim_offset,
                         },
                     )
                     .as_union_value(),
@@ -951,6 +1035,8 @@ impl Frame {
                 end_offset,
                 new_extent_id,
                 new_extent_capacity,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => (
                 fb::Message::UpdateExtentSealed,
                 fb::UpdateExtentSealed::create(
@@ -964,6 +1050,8 @@ impl Frame {
                         end_offset: end_offset.0,
                         new_extent_id: new_extent_id.0,
                         new_extent_capacity: *new_extent_capacity,
+                        min_timestamp_ms: *min_timestamp_ms,
+                        max_timestamp_ms: *max_timestamp_ms,
                     },
                 )
                 .as_union_value(),
@@ -1013,6 +1101,8 @@ impl Frame {
                 start_offset,
                 end_offset,
                 s3_key,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => {
                 let s3_key_off = s3_key
                     .as_deref()
@@ -1030,6 +1120,8 @@ impl Frame {
                             start_offset: start_offset.0,
                             end_offset: end_offset.0,
                             s3_key: s3_key_off,
+                            min_timestamp_ms: *min_timestamp_ms,
+                            max_timestamp_ms: *max_timestamp_ms,
                         },
                     )
                     .as_union_value(),
@@ -1130,6 +1222,7 @@ impl Frame {
                 epoch,
                 offset,
                 byte_pos,
+                timestamp_ms,
             } => (
                 fb::Message::Forward,
                 fb::Forward::create(
@@ -1140,6 +1233,7 @@ impl Frame {
                         epoch: epoch.0,
                         offset: offset.0,
                         byte_pos: *byte_pos,
+                        timestamp_ms: *timestamp_ms,
                     },
                 )
                 .as_union_value(),
@@ -1470,6 +1564,74 @@ impl Frame {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         offset: offset.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::SeekTimestamp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+            } => (
+                fb::Message::SeekTimestamp,
+                fb::SeekTimestamp::create(
+                    fbb,
+                    &fb::SeekTimestampArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        timestamp_ms: *timestamp_ms,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::SeekTimestampResp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+                trim_offset,
+                exact_match,
+                extents,
+            } => {
+                let extents_off = build_fb_extent_infos(fbb, extents);
+                let (has_exact, exact_offset, has_exact_timestamp, exact_timestamp_ms) =
+                    match exact_match {
+                        Some((off, Some(ts))) => (true, off.0, true, *ts),
+                        Some((off, None)) => (true, off.0, false, 0),
+                        None => (false, 0, false, 0),
+                    };
+                (
+                    fb::Message::SeekTimestampResp,
+                    fb::SeekTimestampResp::create(
+                        fbb,
+                        &fb::SeekTimestampRespArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            timestamp_ms: *timestamp_ms,
+                            trim_offset: *trim_offset,
+                            has_exact,
+                            exact_offset,
+                            has_exact_timestamp,
+                            exact_timestamp_ms,
+                            extents: extents_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::SeekTimestampRespError {
+                request_id,
+                stream_id,
+                timestamp_ms,
+                error_code,
+            } => (
+                fb::Message::SeekTimestampRespError,
+                fb::SeekTimestampRespError::create(
+                    fbb,
+                    &fb::SeekTimestampRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        timestamp_ms: *timestamp_ms,
                         error_code: to_fb_error_code(*error_code),
                     },
                 )

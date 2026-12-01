@@ -12,7 +12,11 @@ use common::errors::{
     ExtentFullSnafu, ExtentSealedSnafu, InternalSnafu, ReplicationGapSnafu,
     ReplicationPositionMismatchSnafu,
 };
-use common::types::{Epoch, ExtentId, ExtentState, Offset};
+use common::types::{Epoch, ExtentId, ExtentState, Offset, StreamRecord};
+
+/// Byte size of the inline record header in the arena and S3 chunks:
+/// `[payload_len: u32 BE (4B)][timestamp_ms: u64 BE (8B)]`.
+pub const RECORD_HEADER_SIZE: usize = 12;
 
 /// Sentinel for unwritten index entries.
 /// We use 0 so the index can be allocated with `alloc_zeroed` (OS provides
@@ -24,8 +28,8 @@ const INDEX_UNSET: u32 = 0;
 
 /// Sentinel value for `limit`: extent is not sealed.
 const LIMIT_OPEN: u64 = u64::MAX;
-/// Minimum record size in bytes: 4-byte length prefix + 0-byte (empty) payload.
-const MIN_RECORD_SIZE: u32 = 4;
+/// Minimum record size in bytes: 12-byte header (4B length + 8B timestamp) + 0-byte payload.
+const MIN_RECORD_SIZE: u32 = RECORD_HEADER_SIZE as u32;
 
 /// Forward-flags bitmap: checked inline during `send_forward()`
 /// to guarantee ordering relative to Forward frames.
@@ -115,17 +119,17 @@ impl AsRef<[u8]> for OwnedArenaSlice {
     }
 }
 
-/// Result of a successful append: the logical offset and the byte position
-/// within the arena where the record was written. The byte position is stored
-/// in the extent's internal compressed index for O(1) random reads and
-/// replicated to secondaries for bit-for-bit identical arena layouts.
+/// Result of a successful append: the logical offset, byte position within the
+/// arena, and server-assigned `LogAppendTime` (`timestamp_ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
     /// Logical offset assigned to this record (start_offset + sequence number).
     pub offset: Offset,
     /// Byte position from the beginning of the arena where this record starts.
-    /// The record is stored as `[payload_len: u32 BE][payload: bytes]` at this position.
+    /// The record is stored as `[payload_len: u32 BE][timestamp_ms: u64 BE][payload]` at this position.
     pub byte_pos: u64,
+    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    pub timestamp_ms: u64,
 }
 
 /// A lock-free extent backed by a pre-allocated contiguous memory arena.
@@ -632,14 +636,32 @@ impl Extent {
         }
     }
 
-    /// Append a message. Returns the assigned logical offset and the byte
-    /// position within the arena.
+    /// Current wall-clock time in Unix epoch milliseconds (used by test convenience wrappers).
+    fn wall_clock_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    /// Append a message using the current wall-clock timestamp.
     ///
-    /// In production, the store layer performs stream-level leader election and
+    /// In production, the store layer performs stream-level leader election,
+    /// obtains a monotonic timestamp from `Stream::next_timestamp_ms()`, and
     /// calls `append_inner()` directly. This method is a convenience wrapper
     /// for unit tests where single-threaded access is guaranteed.
     pub fn append(&self, payload: Bytes) -> Result<AppendResult, StorageError> {
-        self.append_inner(payload)
+        self.append_inner(payload, Self::wall_clock_ms())
+    }
+
+    /// Append a message with an explicit `timestamp_ms` (for deterministic tests
+    /// and single-writer callers).
+    pub fn append_with_timestamp(
+        &self,
+        payload: Bytes,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        self.append_inner(payload, timestamp_ms)
     }
 
     /// Single-writer append: plain loads/stores on cursors.
@@ -650,7 +672,11 @@ impl Extent {
     /// guaranteed by the store-level leader election (`in_flight` counter).
     /// In tests/benchmarks, single-threaded or `append()` wrapper provides
     /// the guarantee.
-    pub(crate) fn append_inner(&self, payload: Bytes) -> Result<AppendResult, StorageError> {
+    pub(crate) fn append_inner(
+        &self,
+        payload: Bytes,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
         // Check seal limit.
         let limit = self.limit.load(Ordering::Acquire);
         if limit != LIMIT_OPEN {
@@ -661,8 +687,8 @@ impl Extent {
         }
 
         let payload_len = payload.len();
-        // Record layout: [len: 4 bytes][payload: payload_len bytes]
-        let record_len = 4 + payload_len;
+        // Record layout: [len: u32 BE (4B)][timestamp_ms: u64 BE (8B)][payload: payload_len bytes]
+        let record_len = RECORD_HEADER_SIZE + payload_len;
 
         // 1. Reserve byte slot (plain load + store, single writer).
         let byte_pos = self.write_cursor.load(Ordering::Relaxed);
@@ -676,22 +702,28 @@ impl Extent {
         let seq = self.record_count.load(Ordering::Relaxed);
         self.record_count.store(seq + 1, Ordering::Relaxed);
 
+        let mut header = [0u8; RECORD_HEADER_SIZE];
+        header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+
         // 3. Write record into reserved region.
         unsafe {
             let dst = self.buf.add(byte_pos as usize);
-            // Write length prefix (big-endian u32).
-            std::ptr::copy_nonoverlapping((payload_len as u32).to_be_bytes().as_ptr(), dst, 4);
-            // Write payload bytes.
+            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
             if payload_len > 0 {
-                std::ptr::copy_nonoverlapping(payload.as_ref().as_ptr(), dst.add(4), payload_len);
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ref().as_ptr(),
+                    dst.add(RECORD_HEADER_SIZE),
+                    payload_len,
+                );
             }
         }
 
-        // 3b. Update incremental CRC32 with the same [len][payload] record bytes.
+        // 3b. Update incremental CRC32 with the same [len][timestamp_ms][payload] bytes.
         // Single-writer guarantee means no contention on the hasher.
         unsafe {
             let h = &mut *self.hasher.get();
-            h.update(&(payload_len as u32).to_be_bytes());
+            h.update(&header);
             if payload_len > 0 {
                 h.update(&payload);
             }
@@ -708,6 +740,7 @@ impl Extent {
         Ok(AppendResult {
             offset: Offset(self.start_offset.0 + seq),
             byte_pos,
+            timestamp_ms,
         })
     }
 
@@ -719,9 +752,13 @@ impl Extent {
             .slice(start_byte_pos as usize..end_byte_pos as usize)
     }
 
-    /// Validate that `raw_records` contains exactly `record_count` contiguous
-    /// `[len: u32 BE][payload]` records whose total byte length equals `raw_records.len()`.
-    fn validate_raw_batch(raw_records: &[u8], record_count: u32) -> Result<(), StorageError> {
+    /// Validate that `raw_records` (client `AppendBatch` wire payload) contains
+    /// exactly `record_count` contiguous `[len: u32 BE][payload]` records whose
+    /// total byte length equals `raw_records.len()`.
+    fn validate_raw_client_batch(
+        raw_records: &[u8],
+        record_count: u32,
+    ) -> Result<(), StorageError> {
         let mut pos = 0usize;
         for idx in 0..record_count {
             if pos + 4 > raw_records.len() {
@@ -762,19 +799,76 @@ impl Extent {
         Ok(())
     }
 
-    /// Single-writer contiguous batch append of `record_count` arena-formatted records
-    /// (`[len: u32 BE][payload]...`).
+    /// Validate that `raw_arena_records` (`ForwardBatch` wire payload) contains
+    /// exactly `record_count` contiguous `[len: u32 BE][timestamp_ms: u64 BE][payload]`
+    /// records whose total byte length equals `raw_arena_records.len()`.
+    /// Returns the maximum `timestamp_ms` observed in the batch.
+    fn validate_raw_arena_batch(
+        raw_arena_records: &[u8],
+        record_count: u32,
+    ) -> Result<u64, StorageError> {
+        let mut pos = 0usize;
+        let mut max_ts = 0u64;
+        for idx in 0..record_count {
+            if pos + RECORD_HEADER_SIZE > raw_arena_records.len() {
+                return Err(common::errors::InvalidFrameSnafu {
+                    message: format!(
+                        "truncated arena batch payload: expected {record_count} records, truncated at record {idx} header"
+                    ),
+                }
+                .build());
+            }
+            let len = u32::from_be_bytes([
+                raw_arena_records[pos],
+                raw_arena_records[pos + 1],
+                raw_arena_records[pos + 2],
+                raw_arena_records[pos + 3],
+            ]) as usize;
+            let ts = u64::from_be_bytes(
+                raw_arena_records[pos + 4..pos + RECORD_HEADER_SIZE]
+                    .try_into()
+                    .unwrap(),
+            );
+            max_ts = max_ts.max(ts);
+            pos += RECORD_HEADER_SIZE;
+            if pos + len > raw_arena_records.len() {
+                return Err(common::errors::InvalidFrameSnafu {
+                    message: format!(
+                        "truncated arena batch payload: record {idx} declares {len} bytes, only {} remaining",
+                        raw_arena_records.len() - pos
+                    ),
+                }
+                .build());
+            }
+            pos += len;
+        }
+        if pos != raw_arena_records.len() {
+            return Err(common::errors::InvalidFrameSnafu {
+                message: format!(
+                    "malformed arena batch payload: {} trailing byte(s) after {record_count} records",
+                    raw_arena_records.len() - pos
+                ),
+            }
+            .build());
+        }
+        Ok(max_ts)
+    }
+
+    /// Single-writer contiguous batch append of `record_count` client-formatted records
+    /// (`[len: u32 BE][payload]...`), stamping each record inline with `timestamp_ms`.
     ///
-    /// Performs a single contiguous `memcpy` into the arena, a single SIMD
-    /// `crc32fast::Hasher::update(raw_records)`, populates index entries for all
-    /// `record_count` records, and advances committed state once.
+    /// Writes `[len: u32 BE][timestamp_ms: u64 BE][payload]` into the arena, performs
+    /// a single SIMD `crc32fast::Hasher::update` over the written arena slice, populates
+    /// index entries for all `record_count` records, and advances committed state once.
     ///
-    /// Returns `AppendResult { offset: base_offset, byte_pos: start_byte_pos }`.
+    /// Returns `(AppendResult, end_byte_pos)` so the caller can zero-copy slice
+    /// `extent.committed_slice(res.byte_pos, end_byte_pos)` for `ForwardBatch`.
     pub(crate) fn append_raw_batch(
         &self,
-        raw_records: &[u8],
+        raw_client_records: &[u8],
         record_count: u32,
-    ) -> Result<AppendResult, StorageError> {
+        timestamp_ms: u64,
+    ) -> Result<(AppendResult, u64), StorageError> {
         if record_count == 0 {
             return Err(common::errors::InvalidFrameSnafu {
                 message: "append_raw_batch requires record_count > 0",
@@ -789,63 +883,97 @@ impl Extent {
         }
 
         let byte_pos = self.write_cursor.load(Ordering::Relaxed);
-        let batch_bytes = raw_records.len() as u64;
-        if byte_pos + batch_bytes > self.capacity as u64 {
+        // Each client record adds an 8-byte timestamp_ms in the arena layout.
+        let batch_arena_bytes = raw_client_records
+            .len()
+            .checked_add(8usize.saturating_mul(record_count as usize))
+            .ok_or_else(|| {
+                common::errors::InvalidFrameSnafu {
+                    message: "batch byte length overflow",
+                }
+                .build()
+            })? as u64;
+        if byte_pos + batch_arena_bytes > self.capacity as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
-        Self::validate_raw_batch(raw_records, record_count)?;
+        Self::validate_raw_client_batch(raw_client_records, record_count)?;
 
-        // 1. Single contiguous memcpy + single SIMD CRC32 update.
+        let ts_bytes = timestamp_ms.to_be_bytes();
+        let mut src_pos = 0usize;
+        let mut dst_pos = byte_pos as usize;
+
+        // 1. Copy client records into arena with inline 8-byte timestamps.
         unsafe {
-            let dst = self.buf.add(byte_pos as usize);
-            std::ptr::copy_nonoverlapping(raw_records.as_ptr(), dst, raw_records.len());
-            (&mut *self.hasher.get()).update(raw_records);
+            for _ in 0..record_count {
+                let len_bytes = &raw_client_records[src_pos..src_pos + 4];
+                let len =
+                    u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                        as usize;
+                let dst = self.buf.add(dst_pos);
+                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst, 4);
+                std::ptr::copy_nonoverlapping(ts_bytes.as_ptr(), dst.add(4), 8);
+                if len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        raw_client_records.as_ptr().add(src_pos + 4),
+                        dst.add(RECORD_HEADER_SIZE),
+                        len,
+                    );
+                }
+                src_pos += 4 + len;
+                dst_pos += RECORD_HEADER_SIZE + len;
+            }
+            // Single SIMD CRC32 update over the newly written arena slice.
+            let written = std::slice::from_raw_parts(
+                self.buf.add(byte_pos as usize),
+                batch_arena_bytes as usize,
+            );
+            (&mut *self.hasher.get()).update(written);
         }
 
         // 2. Advance cursors and populate internal compressed index.
-        let new_byte_pos = byte_pos + batch_bytes;
+        let new_byte_pos = byte_pos + batch_arena_bytes;
         let new_seq = seq + record_count as u64;
         self.write_cursor.store(new_byte_pos, Ordering::Relaxed);
         self.record_count.store(new_seq, Ordering::Relaxed);
         self.committed_bytes.store(new_byte_pos, Ordering::Release);
 
-        let mut rel = 0usize;
+        let mut src_rel = 0usize;
+        let mut arena_rel = 0u64;
         for i in 0..record_count as u64 {
-            self.index_record(seq + i, byte_pos + rel as u64);
+            self.index_record(seq + i, byte_pos + arena_rel);
             let len = u32::from_be_bytes([
-                raw_records[rel],
-                raw_records[rel + 1],
-                raw_records[rel + 2],
-                raw_records[rel + 3],
+                raw_client_records[src_rel],
+                raw_client_records[src_rel + 1],
+                raw_client_records[src_rel + 2],
+                raw_client_records[src_rel + 3],
             ]) as usize;
-            rel += 4 + len;
+            src_rel += 4 + len;
+            arena_rel += (RECORD_HEADER_SIZE + len) as u64;
         }
         self.committed_offset
             .store(self.start_offset.0 + new_seq, Ordering::Release);
 
-        Ok(AppendResult {
-            offset: Offset(self.start_offset.0 + seq),
-            byte_pos,
-        })
+        Ok((
+            AppendResult {
+                offset: Offset(self.start_offset.0 + seq),
+                byte_pos,
+                timestamp_ms,
+            },
+            new_byte_pos,
+        ))
     }
 
-    /// Replicate a record at the exact position assigned by the primary.
+    /// Replicate a record at the exact position and timestamp assigned by the primary.
     ///
     /// This method is used by secondaries to write records at the same
-    /// `byte_pos` and logical offset as the primary, ensuring bit-for-bit
-    /// identical arena layouts across replicas.
-    ///
-    /// Forward frames normally arrive in strict offset order through the
-    /// per-address FIFO channel, but the transport can lose frames. Offset and
-    /// byte-position checks enforce a contiguous frontier before CRC32 and
-    /// committed state are advanced.
-    ///
-    /// Returns the logical offset on success.
+    /// `byte_pos`, `timestamp_ms`, and logical offset as the primary, ensuring
+    /// bit-for-bit identical arena layouts across replicas.
     pub fn replicate(
         &self,
         offset: Offset,
         byte_pos: u64,
+        timestamp_ms: u64,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
         let _replication_guard = self
@@ -865,9 +993,6 @@ impl Extent {
         }
         let seq = offset.0 - self.start_offset.0;
 
-        // A Watermark is cumulative, so only the next contiguous record may
-        // advance it. FIFO transport does not imply lossless transport: a full
-        // channel or failed TCP session can discard an earlier Forward frame.
         let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
         if offset != expected_offset {
             return Err(ReplicationGapSnafu {
@@ -878,8 +1003,6 @@ impl Extent {
             .build());
         }
 
-        // Identical offsets are not sufficient for bit-for-bit replicas. A
-        // mismatched byte position indicates a missing or divergent record.
         let expected_byte_pos = self.committed_bytes.load(Ordering::Acquire);
         if byte_pos != expected_byte_pos {
             return Err(ReplicationPositionMismatchSnafu {
@@ -897,40 +1020,41 @@ impl Extent {
         }
 
         let payload_len = payload.len();
-        let record_len = 4 + payload_len;
+        let record_len = RECORD_HEADER_SIZE + payload_len;
 
         // Check capacity.
         if byte_pos + record_len as u64 > self.capacity as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
+        let mut header = [0u8; RECORD_HEADER_SIZE];
+        header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+
         // Write record at exact byte_pos (same layout as append).
         unsafe {
             let dst = self.buf.add(byte_pos as usize);
-            // Write length prefix (big-endian u32).
-            std::ptr::copy_nonoverlapping((payload_len as u32).to_be_bytes().as_ptr(), dst, 4);
-            // Write payload bytes.
+            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
             if payload_len > 0 {
-                std::ptr::copy_nonoverlapping(payload.as_ref().as_ptr(), dst.add(4), payload_len);
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ref().as_ptr(),
+                    dst.add(RECORD_HEADER_SIZE),
+                    payload_len,
+                );
             }
         }
 
-        // Increment record_count (plain store — in-order guarantee means
-        // single-connection sequential processing, same as append_inner).
         let count = self.record_count.load(Ordering::Relaxed);
         self.record_count.store(count + 1, Ordering::Relaxed);
 
-        // Update incremental CRC32 inline (in-order arrival means we can
-        // hash directly from the payload, no arena re-read needed).
         unsafe {
             let h = &mut *self.hasher.get();
-            h.update(&(payload_len as u32).to_be_bytes());
+            h.update(&header);
             if payload_len > 0 {
                 h.update(&payload);
             }
         }
 
-        // Advance committed state directly (no index walk needed).
         let new_committed_bytes = byte_pos + record_len as u64;
         self.committed_bytes
             .store(new_committed_bytes, Ordering::Release);
@@ -938,16 +1062,20 @@ impl Extent {
         self.committed_offset
             .store(self.start_offset.0 + seq + 1, Ordering::Release);
 
-        Ok(AppendResult { offset, byte_pos })
+        Ok(AppendResult {
+            offset,
+            byte_pos,
+            timestamp_ms,
+        })
     }
 
-    /// Replicate a batch of contiguous records under a single `replication_lock`
-    /// acquisition, advancing `committed_bytes`, index entries, and `committed_offset`
-    /// in order and returning `(count, total_payload_bytes)`.
+    /// Replicate a batch of contiguous records `(offset, byte_pos, timestamp_ms, payload)`
+    /// under a single `replication_lock` acquisition, returning
+    /// `(count, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_batch(
         &self,
-        records: &[(Offset, u64, &[u8])],
-    ) -> Result<(usize, u64), StorageError> {
+        records: &[(Offset, u64, u64, &[u8])],
+    ) -> Result<(usize, u64, u64), StorageError> {
         let _replication_guard = self
             .replication_lock
             .lock()
@@ -958,8 +1086,9 @@ impl Extent {
         let mut count = self.record_count.load(Ordering::Relaxed);
         let limit = self.limit.load(Ordering::Acquire);
         let mut total_payload_bytes = 0u64;
+        let mut max_ts = 0u64;
 
-        for &(offset, byte_pos, payload) in records {
+        for &(offset, byte_pos, timestamp_ms, payload) in records {
             if offset.0 < self.start_offset.0 {
                 return Err(InternalSnafu {
                     message: format!(
@@ -992,16 +1121,24 @@ impl Extent {
             }
 
             let payload_len = payload.len();
-            let record_len = 4 + payload_len;
+            let record_len = RECORD_HEADER_SIZE + payload_len;
             if byte_pos + record_len as u64 > self.capacity as u64 {
                 return Err(ExtentFullSnafu { extent_id: self.id }.build());
             }
 
+            let mut header = [0u8; RECORD_HEADER_SIZE];
+            header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+            header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+
             unsafe {
                 let dst = self.buf.add(byte_pos as usize);
-                std::ptr::copy_nonoverlapping((payload_len as u32).to_be_bytes().as_ptr(), dst, 4);
+                std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
                 if payload_len > 0 {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(4), payload_len);
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        dst.add(RECORD_HEADER_SIZE),
+                        payload_len,
+                    );
                 }
             }
 
@@ -1010,7 +1147,7 @@ impl Extent {
 
             unsafe {
                 let h = &mut *self.hasher.get();
-                h.update(&(payload_len as u32).to_be_bytes());
+                h.update(&header);
                 if payload_len > 0 {
                     h.update(payload);
                 }
@@ -1027,21 +1164,25 @@ impl Extent {
             expected_offset = new_committed_offset;
             expected_byte_pos = new_committed_bytes;
             total_payload_bytes += payload_len as u64;
+            max_ts = max_ts.max(timestamp_ms);
         }
 
-        Ok((records.len(), total_payload_bytes))
+        Ok((records.len(), total_payload_bytes, max_ts))
     }
 
-    /// Replicate a contiguous `ForwardBatch` payload (`[len: u32 BE][payload]...`)
-    /// at `(start_offset, start_byte_pos)` under a single `replication_lock`:
-    /// single contiguous `memcpy` + single SIMD `crc32.update` + index populate.
+    /// Replicate a contiguous `ForwardBatch` payload
+    /// (`[len: u32 BE][timestamp_ms: u64 BE][payload]...`) at `(start_offset, start_byte_pos)`
+    /// under a single `replication_lock`: single contiguous `memcpy` + single SIMD
+    /// `crc32.update` + index populate.
+    ///
+    /// Returns `(count, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_raw_batch(
         &self,
         start_offset: Offset,
         start_byte_pos: u64,
         record_count: u32,
-        raw_records: &[u8],
-    ) -> Result<(usize, u64), StorageError> {
+        raw_arena_records: &[u8],
+    ) -> Result<(usize, u64, u64), StorageError> {
         if record_count == 0 {
             return Err(common::errors::InvalidFrameSnafu {
                 message: "replicate_raw_batch requires record_count > 0",
@@ -1090,17 +1231,17 @@ impl Extent {
             return Err(ExtentSealedSnafu { extent_id: self.id }.build());
         }
 
-        let batch_bytes = raw_records.len() as u64;
+        let batch_bytes = raw_arena_records.len() as u64;
         if start_byte_pos + batch_bytes > self.capacity as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
-        Self::validate_raw_batch(raw_records, record_count)?;
+        let max_ts = Self::validate_raw_arena_batch(raw_arena_records, record_count)?;
 
         unsafe {
             let dst = self.buf.add(start_byte_pos as usize);
-            std::ptr::copy_nonoverlapping(raw_records.as_ptr(), dst, raw_records.len());
-            (&mut *self.hasher.get()).update(raw_records);
+            std::ptr::copy_nonoverlapping(raw_arena_records.as_ptr(), dst, raw_arena_records.len());
+            (&mut *self.hasher.get()).update(raw_arena_records);
         }
 
         let new_count = self.record_count.load(Ordering::Relaxed) + record_count as u64;
@@ -1114,29 +1255,30 @@ impl Extent {
         for i in 0..record_count as u64 {
             self.index_record(seq + i, start_byte_pos + rel as u64);
             let len = u32::from_be_bytes([
-                raw_records[rel],
-                raw_records[rel + 1],
-                raw_records[rel + 2],
-                raw_records[rel + 3],
+                raw_arena_records[rel],
+                raw_arena_records[rel + 1],
+                raw_arena_records[rel + 2],
+                raw_arena_records[rel + 3],
             ]) as usize;
             total_payload_bytes += len as u64;
-            rel += 4 + len;
+            rel += RECORD_HEADER_SIZE + len;
         }
         self.committed_offset
             .store(start_offset.0 + record_count as u64, Ordering::Release);
 
-        Ok((record_count as usize, total_payload_bytes))
+        Ok((record_count as usize, total_payload_bytes, max_ts))
     }
 
-    /// Read `count` records starting from the given byte position in the arena.
+    /// Read `count` records starting from the given byte position and base offset in the arena.
     ///
-    /// The caller provides the byte position (resolved from the extent's
-    /// internal compressed index or `AppendResult.byte_pos`). Records are self-contained
-    /// (`[len: u32 BE][payload]`), so reading walks forward from the given position.
-    ///
-    /// Returns zero-copy `Bytes` slices referencing the arena buffer.
+    /// Returns zero-copy `StreamRecord`s referencing the arena buffer.
     /// Only data within the committed byte range is visible.
-    pub fn read(&self, byte_pos: u64, count: u32) -> Result<Vec<Bytes>, StorageError> {
+    pub fn read_records(
+        &self,
+        byte_pos: u64,
+        base_offset: Offset,
+        count: u32,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
         let mut pos = byte_pos as usize;
 
@@ -1147,27 +1289,184 @@ impl Extent {
         let mut result = Vec::with_capacity(count as usize);
         let arena = self.arena_as_bytes();
 
-        for _ in 0..count {
-            if pos + 4 > committed_byte_pos {
+        for i in 0..count {
+            if pos + RECORD_HEADER_SIZE > committed_byte_pos {
                 break;
             }
 
             let len =
                 u32::from_be_bytes([arena[pos], arena[pos + 1], arena[pos + 2], arena[pos + 3]])
                     as usize;
+            let timestamp_ms =
+                u64::from_be_bytes(arena[pos + 4..pos + RECORD_HEADER_SIZE].try_into().unwrap());
 
-            let payload_start = pos + 4;
+            let payload_start = pos + RECORD_HEADER_SIZE;
             let payload_end = payload_start + len;
 
             if payload_end > committed_byte_pos {
                 break;
             }
 
-            result.push(arena.slice(payload_start..payload_end));
+            result.push(StreamRecord {
+                offset: Offset(base_offset.0 + i as u64),
+                timestamp_ms,
+                payload: arena.slice(payload_start..payload_end),
+            });
             pos = payload_end;
         }
 
         Ok(result)
+    }
+
+    /// Zero-copy wire slice for `ReadResp` bulk payload: walks up to `count`
+    /// records starting at `byte_pos` without exceeding `max_bytes` (while always
+    /// emitting at least 1 record if available) and returns
+    /// `(emitted_count, total_payload_bytes, arena_wire_slice)`.
+    ///
+    /// Because the arena format `[len: u32 BE][timestamp_ms: u64 BE][payload]`
+    /// matches `ReadResp`'s bulk payload wire format identically, `handle_read`
+    /// transmits the slice directly via `writev` with zero copies.
+    pub fn read_wire_slice(
+        &self,
+        byte_pos: u64,
+        count: u32,
+        max_bytes: usize,
+    ) -> (u32, u64, Bytes) {
+        let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let start_pos = byte_pos as usize;
+        if count == 0 || start_pos >= committed_byte_pos {
+            return (0, 0, Bytes::new());
+        }
+
+        let arena = self.arena_as_bytes();
+        let mut pos = start_pos;
+        let mut emitted = 0u32;
+        let mut payload_bytes = 0u64;
+
+        for _ in 0..count {
+            if pos + RECORD_HEADER_SIZE > committed_byte_pos {
+                break;
+            }
+            let len =
+                u32::from_be_bytes([arena[pos], arena[pos + 1], arena[pos + 2], arena[pos + 3]])
+                    as usize;
+            let rec_end = pos + RECORD_HEADER_SIZE + len;
+            if rec_end > committed_byte_pos {
+                break;
+            }
+            let next_total = rec_end - start_pos;
+            if emitted > 0 && next_total > max_bytes {
+                break;
+            }
+            emitted += 1;
+            payload_bytes += len as u64;
+            pos = rec_end;
+        }
+
+        if emitted == 0 {
+            (0, 0, Bytes::new())
+        } else {
+            (emitted, payload_bytes, arena.slice(start_pos..pos))
+        }
+    }
+
+    /// Read `count` payloads starting from the given byte position in the arena.
+    pub fn read(&self, byte_pos: u64, count: u32) -> Result<Vec<Bytes>, StorageError> {
+        Ok(self
+            .read_records(byte_pos, Offset(0), count)?
+            .into_iter()
+            .map(|r| r.payload)
+            .collect())
+    }
+
+    /// Read the inline `timestamp_ms` of the `seq`-th committed record (0-based
+    /// within this extent) in O(1) via `ExtentIndex`.
+    #[inline]
+    pub fn record_timestamp_at_seq(&self, seq: u64) -> Option<u64> {
+        let byte_pos = self.index_lookup(seq)? as usize;
+        let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
+        if byte_pos + RECORD_HEADER_SIZE > committed_byte_pos {
+            return None;
+        }
+        // SAFETY: `byte_pos + RECORD_HEADER_SIZE <= committed_byte_pos <= capacity`,
+        // and the Acquire load of `index_lookup` synchronizes with the writer's
+        // Release store after writing the record header into `self.buf`.
+        let ts_bytes = unsafe {
+            let ptr = self.buf.add(byte_pos + 4);
+            std::slice::from_raw_parts(ptr, 8)
+        };
+        Some(u64::from_be_bytes(ts_bytes.try_into().unwrap()))
+    }
+
+    /// Return `(min_timestamp_ms, max_timestamp_ms)` for the committed prefix
+    /// `[start_offset, min(end_offset, readable_end_offset))` in O(1), or `None`
+    /// if the prefix contains 0 records.
+    pub fn timestamp_bounds_up_to(&self, end_offset: u64) -> Option<(u64, u64)> {
+        let count = end_offset
+            .saturating_sub(self.start_offset.0)
+            .min(self.readable_count());
+        if count == 0 {
+            return None;
+        }
+        let min_ts = self.record_timestamp_at_seq(0)?;
+        let max_ts = self.record_timestamp_at_seq(count - 1)?;
+        Some((min_ts, max_ts))
+    }
+
+    /// Return `(min_timestamp_ms, max_timestamp_ms)` across all externally
+    /// readable records in this extent in O(1), or `None` if empty.
+    pub fn timestamp_bounds(&self) -> Option<(u64, u64)> {
+        self.timestamp_bounds_up_to(self.readable_end_offset().0)
+    }
+
+    /// Binary-search records in `[max(start_offset, min_offset), min(readable_end_offset, max_offset_exclusive))`
+    /// for the smallest offset whose `timestamp_ms >= target_ts`.
+    ///
+    /// Returns `Some((offset, matched_timestamp_ms))` on hit, or `None` if no
+    /// record in the bounded range has `timestamp_ms >= target_ts`.
+    pub fn lookup_timestamp_in_range(
+        &self,
+        min_offset: u64,
+        max_offset_exclusive: u64,
+        target_ts: u64,
+    ) -> Option<(Offset, u64)> {
+        let readable_end = self.readable_end_offset().0.min(max_offset_exclusive);
+        let lo_offset = self.start_offset.0.max(min_offset);
+        if lo_offset >= readable_end {
+            return None;
+        }
+
+        let lo_seq = lo_offset - self.start_offset.0;
+        let hi_seq = readable_end - self.start_offset.0;
+
+        // O(1) upper bound rejection.
+        if self.record_timestamp_at_seq(hi_seq - 1)? < target_ts {
+            return None;
+        }
+        // O(1) lower bound shortcut (exact match on first visible record).
+        let first_ts = self.record_timestamp_at_seq(lo_seq)?;
+        if first_ts >= target_ts {
+            return Some((Offset(lo_offset), first_ts));
+        }
+
+        // Standard lower-bound binary search over [lo_seq, hi_seq).
+        let mut left = lo_seq;
+        let mut right = hi_seq;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let ts = self.record_timestamp_at_seq(mid)?;
+            if ts < target_ts {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        if left < hi_seq {
+            let ts = self.record_timestamp_at_seq(left)?;
+            Some((Offset(self.start_offset.0 + left), ts))
+        } else {
+            None
+        }
     }
 
     /// Record byte_pos in the internal index. Called after successful commit.
@@ -1544,9 +1843,9 @@ mod tests {
         assert_eq!(r1.offset, Offset(1));
         assert_eq!(r2.offset, Offset(2));
         assert_eq!(r0.byte_pos, 0);
-        // "msg0" = 4 bytes payload, record = 4 + 4 = 8 bytes
-        assert_eq!(r1.byte_pos, 8);
-        assert_eq!(r2.byte_pos, 16);
+        // "msg0" = 4 bytes payload, record = 12 + 4 = 16 bytes
+        assert_eq!(r1.byte_pos, 16);
+        assert_eq!(r2.byte_pos, 32);
         assert_eq!(ext.message_count(), 3);
         assert_eq!(ext.next_offset(), Offset(3));
 
@@ -1613,29 +1912,33 @@ mod tests {
 
     #[test]
     fn extent_full_returns_error() {
-        // Tiny capacity: 16 bytes. Each record is 4 (len prefix) + payload.
-        // "hello" = 5 bytes -> record = 9 bytes. Two records = 18 bytes > 16.
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 16, Epoch(0));
-        ext.append(Bytes::from_static(b"hello")).unwrap(); // 9 bytes, fits
-        let result = ext.append(Bytes::from_static(b"world")); // 9 bytes, doesn't fit
+        // Tiny capacity: 32 bytes. Each record is 12 (header) + payload.
+        // "hello" = 5 bytes -> record = 17 bytes. Two records = 34 bytes > 32.
+        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 32, Epoch(0));
+        ext.append(Bytes::from_static(b"hello")).unwrap(); // 17 bytes, fits
+        let result = ext.append(Bytes::from_static(b"world")); // 17 bytes, doesn't fit
         assert!(matches!(result, Err(StorageError::ExtentFull { .. })));
     }
 
     #[test]
     fn committed_data_returns_arena_slice() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append(Bytes::from_static(b"abc")).unwrap();
-        ext.append(Bytes::from_static(b"de")).unwrap();
+        ext.append_with_timestamp(Bytes::from_static(b"abc"), 1000)
+            .unwrap();
+        ext.append_with_timestamp(Bytes::from_static(b"de"), 2000)
+            .unwrap();
 
         let data = ext.committed_data();
-        // Record 0: [00 00 00 03] [a b c]   = 7 bytes
-        // Record 1: [00 00 00 02] [d e]      = 6 bytes
-        // Total = 13 bytes
-        assert_eq!(data.len(), 13);
-        assert_eq!(&data[0..4], &[0, 0, 0, 3]); // len of "abc"
-        assert_eq!(&data[4..7], b"abc");
-        assert_eq!(&data[7..11], &[0, 0, 0, 2]); // len of "de"
-        assert_eq!(&data[11..13], b"de");
+        // Record 0: [len=3: 4B][ts=1000: 8B][a b c] = 15 bytes
+        // Record 1: [len=2: 4B][ts=2000: 8B][d e]   = 14 bytes
+        // Total = 29 bytes
+        assert_eq!(data.len(), 29);
+        assert_eq!(&data[0..4], &[0, 0, 0, 3]);
+        assert_eq!(&data[4..12], &1000u64.to_be_bytes());
+        assert_eq!(&data[12..15], b"abc");
+        assert_eq!(&data[15..19], &[0, 0, 0, 2]);
+        assert_eq!(&data[19..27], &2000u64.to_be_bytes());
+        assert_eq!(&data[27..29], b"de");
     }
 
     #[test]
@@ -1678,23 +1981,23 @@ mod tests {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
 
         let r0 = ext
-            .replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
         assert_eq!(r0.offset, Offset(0));
         assert_eq!(r0.byte_pos, 0);
 
-        // "msg0" = 4 bytes payload, record = 4 + 4 = 8 bytes
+        // "msg0" = 4 bytes payload, record = 12 + 4 = 16 bytes
         let r1 = ext
-            .replicate(Offset(1), 8, Bytes::from_static(b"msg1"))
+            .replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"))
             .unwrap();
         assert_eq!(r1.offset, Offset(1));
-        assert_eq!(r1.byte_pos, 8);
+        assert_eq!(r1.byte_pos, 16);
 
         let r2 = ext
-            .replicate(Offset(2), 16, Bytes::from_static(b"msg2"))
+            .replicate(Offset(2), 32, 1002, Bytes::from_static(b"msg2"))
             .unwrap();
         assert_eq!(r2.offset, Offset(2));
-        assert_eq!(r2.byte_pos, 16);
+        assert_eq!(r2.byte_pos, 32);
 
         assert_eq!(ext.message_count(), 3);
         assert_eq!(ext.next_offset(), Offset(3));
@@ -1710,10 +2013,10 @@ mod tests {
     #[test]
     fn replicate_rejects_offset_gap_without_advancing_frontier() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
 
-        let result = ext.replicate(Offset(2), 8, Bytes::from_static(b"msg2"));
+        let result = ext.replicate(Offset(2), 16, 1002, Bytes::from_static(b"msg2"));
 
         assert!(matches!(
             result,
@@ -1728,11 +2031,11 @@ mod tests {
         assert_eq!(ext.record_count.load(Ordering::Acquire), 1);
         assert_eq!(ext.index_lookup(1), None);
         assert_eq!(ext.index_lookup(2), None);
-        assert_eq!(ext.committed_data().len(), 8);
+        assert_eq!(ext.committed_data().len(), 16);
 
         let control = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(0));
         control
-            .replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
         ext.seal(None);
         control.seal(None);
@@ -1758,7 +2061,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                ext.replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+                ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             }));
         }
 
@@ -1781,22 +2084,22 @@ mod tests {
         );
         assert_eq!(ext.next_offset(), Offset(1));
         assert_eq!(ext.message_count(), 1);
-        assert_eq!(ext.committed_data().len(), 8);
+        assert_eq!(ext.committed_data().len(), 16);
     }
 
     #[test]
     fn replicate_rejects_byte_position_gap_without_advancing_frontier() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
 
-        let result = ext.replicate(Offset(1), 9, Bytes::from_static(b"msg1"));
+        let result = ext.replicate(Offset(1), 17, 1001, Bytes::from_static(b"msg1"));
 
         assert!(matches!(
             result,
             Err(StorageError::ReplicationPositionMismatch {
-                expected_byte_pos: 8,
-                received_byte_pos: 9,
+                expected_byte_pos: 16,
+                received_byte_pos: 17,
                 ..
             })
         ));
@@ -1804,11 +2107,11 @@ mod tests {
         assert_eq!(ext.message_count(), 1);
         assert_eq!(ext.record_count.load(Ordering::Acquire), 1);
         assert_eq!(ext.index_lookup(1), None);
-        assert_eq!(ext.committed_data().len(), 8);
+        assert_eq!(ext.committed_data().len(), 16);
 
         let control = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(0));
         control
-            .replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
         ext.seal(None);
         control.seal(None);
@@ -1827,11 +2130,16 @@ mod tests {
             Bytes::from_static(b"foo"),
         ];
 
-        // Append on primary, replicate on secondary with same positions.
+        // Append on primary, replicate on secondary with same positions and timestamps.
         for payload in &payloads {
             let result = primary.append(payload.clone()).unwrap();
             secondary
-                .replicate(result.offset, result.byte_pos, payload.clone())
+                .replicate(
+                    result.offset,
+                    result.byte_pos,
+                    result.timestamp_ms,
+                    payload.clone(),
+                )
                 .unwrap();
         }
 
@@ -1843,12 +2151,12 @@ mod tests {
     #[test]
     fn replicate_sealed_extent_rejects() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
         ext.seal(Some(1)); // seal at 1 record
 
         // Replicate at offset=1 (at limit) should fail.
-        let result = ext.replicate(Offset(1), 8, Bytes::from_static(b"msg1"));
+        let result = ext.replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"));
         assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
     }
 
@@ -1860,7 +2168,7 @@ mod tests {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
 
         // Secondary receives 1 of 3 expected messages before seal.
-        ext.replicate(Offset(0), 0, Bytes::from_static(b"msg0"))
+        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
             .unwrap();
         assert_eq!(ext.message_count(), 1);
 
@@ -1870,16 +2178,16 @@ mod tests {
 
         // Late contiguous forwards within the sealed range should succeed.
         let r1 = ext
-            .replicate(Offset(1), 8, Bytes::from_static(b"msg1"))
+            .replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"))
             .unwrap();
         assert_eq!(r1.offset, Offset(1));
         let r2 = ext
-            .replicate(Offset(2), 16, Bytes::from_static(b"msg2"))
+            .replicate(Offset(2), 32, 1002, Bytes::from_static(b"msg2"))
             .unwrap();
         assert_eq!(r2.offset, Offset(2));
 
         // Now at the limit — further forwards should be rejected.
-        let result = ext.replicate(Offset(3), 24, Bytes::from_static(b"should-fail"));
+        let result = ext.replicate(Offset(3), 48, 1003, Bytes::from_static(b"should-fail"));
         assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
     }
 
@@ -1961,13 +2269,28 @@ mod tests {
         // Simulate secondary receiving the same records via replicate() IN ORDER.
         let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
         secondary
-            .replicate(Offset(0), r0.byte_pos, Bytes::from_static(b"hello"))
+            .replicate(
+                Offset(0),
+                r0.byte_pos,
+                r0.timestamp_ms,
+                Bytes::from_static(b"hello"),
+            )
             .unwrap();
         secondary
-            .replicate(Offset(1), r1.byte_pos, Bytes::from_static(b"world"))
+            .replicate(
+                Offset(1),
+                r1.byte_pos,
+                r1.timestamp_ms,
+                Bytes::from_static(b"world"),
+            )
             .unwrap();
         secondary
-            .replicate(Offset(2), r2.byte_pos, Bytes::from_static(b"!"))
+            .replicate(
+                Offset(2),
+                r2.byte_pos,
+                r2.timestamp_ms,
+                Bytes::from_static(b"!"),
+            )
             .unwrap();
 
         // Seal the secondary to set the limit, then store primary checksum.
@@ -1997,13 +2320,28 @@ mod tests {
         let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
 
         secondary
-            .replicate(Offset(0), r0.byte_pos, Bytes::from_static(b"hello"))
+            .replicate(
+                Offset(0),
+                r0.byte_pos,
+                r0.timestamp_ms,
+                Bytes::from_static(b"hello"),
+            )
             .unwrap();
         secondary
-            .replicate(Offset(1), r1.byte_pos, Bytes::from_static(b"world"))
+            .replicate(
+                Offset(1),
+                r1.byte_pos,
+                r1.timestamp_ms,
+                Bytes::from_static(b"world"),
+            )
             .unwrap();
         secondary
-            .replicate(Offset(2), r2.byte_pos, Bytes::from_static(b"!"))
+            .replicate(
+                Offset(2),
+                r2.byte_pos,
+                r2.timestamp_ms,
+                Bytes::from_static(b"!"),
+            )
             .unwrap();
 
         // Seal and store primary checksum.
@@ -2028,10 +2366,20 @@ mod tests {
 
         // Records arrive in order.
         secondary
-            .replicate(Offset(0), r0.byte_pos, Bytes::from_static(b"hello"))
+            .replicate(
+                Offset(0),
+                r0.byte_pos,
+                r0.timestamp_ms,
+                Bytes::from_static(b"hello"),
+            )
             .unwrap();
         secondary
-            .replicate(Offset(1), r1.byte_pos, Bytes::from_static(b"world"))
+            .replicate(
+                Offset(1),
+                r1.byte_pos,
+                r1.timestamp_ms,
+                Bytes::from_static(b"world"),
+            )
             .unwrap();
 
         // Seal and store primary checksum.
@@ -2114,22 +2462,21 @@ mod tests {
 
     #[test]
     fn empty_payloads_fit_in_internal_index_without_tail_loss() {
-        // Capacity = 100 bytes => 25 empty records (4 bytes each).
-        // Previously MIN_RECORD_SIZE=5 sized the index to 20, dropping records 20..24.
-        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 100, Epoch(0));
+        // Capacity = 300 bytes => 25 empty records (12 bytes each).
+        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 300, Epoch(0));
         for i in 0..25u64 {
             let res = extent
                 .append(Bytes::new())
                 .expect("empty append should fit");
             assert_eq!(res.offset, Offset(i));
-            assert_eq!(res.byte_pos, i * 4);
+            assert_eq!(res.byte_pos, i * RECORD_HEADER_SIZE as u64);
         }
         assert!(extent.append(Bytes::new()).is_err());
 
         // Every single record including the tail (20..24) must resolve via index_lookup.
         for i in 0..25u64 {
-            assert_eq!(extent.index_lookup(i), Some(i * 4));
-            let recs = extent.read(i * 4, 1).unwrap();
+            assert_eq!(extent.index_lookup(i), Some(i * RECORD_HEADER_SIZE as u64));
+            let recs = extent.read(i * RECORD_HEADER_SIZE as u64, 1).unwrap();
             assert_eq!(recs, vec![Bytes::new()]);
         }
     }
@@ -2145,7 +2492,12 @@ mod tests {
 
         let secondary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
         secondary
-            .replicate(r0.offset, r0.byte_pos, Bytes::from_static(b"alpha"))
+            .replicate(
+                r0.offset,
+                r0.byte_pos,
+                r0.timestamp_ms,
+                Bytes::from_static(b"alpha"),
+            )
             .unwrap();
         // ForwardChecksum arrives before the last record.
         secondary.store_primary_checksum_with_bytes(crc, bytes);
@@ -2154,10 +2506,82 @@ mod tests {
 
         // Final record arrives — secondary automatically seals and verifies CRC32.
         secondary
-            .replicate(r1.offset, r1.byte_pos, Bytes::from_static(b"beta"))
+            .replicate(
+                r1.offset,
+                r1.byte_pos,
+                r1.timestamp_ms,
+                Bytes::from_static(b"beta"),
+            )
             .unwrap();
         assert_eq!(secondary.try_verify_checksum(), Some(true));
         assert!(secondary.is_sealed());
+    }
+
+    #[test]
+    fn timestamp_lookup_duplicate_bounds_and_seal_truncation() {
+        let mut ext = Extent::with_capacity(ExtentId(1), Offset(100), 4096, Epoch(1));
+        assert_eq!(ext.timestamp_bounds(), None);
+        assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 1000), None);
+
+        // Offsets 100..107 with duplicate timestamps (1000, 2000, 2000, 2000, 3000, 5000, 5000).
+        let ts_list = [1000u64, 2000, 2000, 2000, 3000, 5000, 5000];
+        for (i, &ts) in ts_list.iter().enumerate() {
+            ext.append_with_timestamp(Bytes::from(format!("r{i}")), ts)
+                .unwrap();
+        }
+        assert_eq!(ext.timestamp_bounds(), Some((1000, 5000)));
+        assert_eq!(ext.timestamp_bounds_up_to(104), Some((1000, 2000)));
+
+        // Exact and between-value lookups return the FIRST matching offset.
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 500),
+            Some((Offset(100), 1000))
+        );
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 1000),
+            Some((Offset(100), 1000))
+        );
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 1500),
+            Some((Offset(101), 2000))
+        );
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 2000),
+            Some((Offset(101), 2000))
+        );
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 2001),
+            Some((Offset(104), 3000))
+        );
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 5000),
+            Some((Offset(105), 5000))
+        );
+        assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 5001), None);
+
+        // Respect min_offset (trim_offset) and max_offset_exclusive (quorum bound).
+        assert_eq!(
+            ext.lookup_timestamp_in_range(103, 106, 1000),
+            Some((Offset(103), 2000))
+        );
+        assert_eq!(ext.lookup_timestamp_in_range(103, 105, 5000), None);
+
+        // Downward seal correction clamps readable bounds automatically.
+        ext.seal(None);
+        ext.correct_seal_offset(104);
+        assert_eq!(ext.timestamp_bounds(), Some((1000, 2000)));
+        assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 3000), None);
+
+        // Pool reset clears visibility of prior-generation timestamps cleanly.
+        ext.reset(ExtentId(2), Offset(200), Epoch(2));
+        assert_eq!(ext.timestamp_bounds(), None);
+        ext.append_with_timestamp(Bytes::from_static(b"fresh"), 9000)
+            .unwrap();
+        assert_eq!(ext.timestamp_bounds(), Some((9000, 9000)));
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 8000),
+            Some((Offset(200), 9000))
+        );
     }
 
     #[test]

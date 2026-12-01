@@ -282,16 +282,25 @@ impl ExtentNodeStore {
     /// Returns a cumulative Watermark with the contiguous committed offset,
     /// or None if the forward cannot be processed (bad frame, unknown stream, etc.).
     pub(crate) fn handle_forward(&self, frame: Frame) -> Option<Frame> {
-        let (stream_id, extent_id, epoch, offset, byte_pos) = match &frame.variable_header {
-            VariableHeader::Forward {
-                stream_id,
-                extent_id,
-                epoch,
-                offset,
-                byte_pos,
-            } => (*stream_id, *extent_id, *epoch, *offset, *byte_pos),
-            _ => return None,
-        };
+        let (stream_id, extent_id, epoch, offset, byte_pos, timestamp_ms) =
+            match &frame.variable_header {
+                VariableHeader::Forward {
+                    stream_id,
+                    extent_id,
+                    epoch,
+                    offset,
+                    byte_pos,
+                    timestamp_ms,
+                } => (
+                    *stream_id,
+                    *extent_id,
+                    *epoch,
+                    *offset,
+                    *byte_pos,
+                    *timestamp_ms,
+                ),
+                _ => return None,
+            };
         let _transition = self.role_transition.read().unwrap();
 
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
@@ -343,6 +352,7 @@ impl ExtentNodeStore {
             extent_id,
             offset,
             byte_pos,
+            timestamp_ms,
             frame.payload.clone().unwrap_or_default(),
         );
 
@@ -492,7 +502,8 @@ impl ExtentNodeStore {
             return None;
         }
 
-        let mut records: smallvec::SmallVec<[(Offset, u64, &[u8]); 32]> =
+        type ForwardRecord<'a> = (Offset, u64, u64, &'a [u8]);
+        let mut records: smallvec::SmallVec<[ForwardRecord<'_>; 32]> =
             smallvec::SmallVec::with_capacity(frames.len());
         for frame in frames {
             match &frame.variable_header {
@@ -502,9 +513,10 @@ impl ExtentNodeStore {
                     epoch: ep,
                     offset,
                     byte_pos,
+                    timestamp_ms,
                 } if *s == stream_id && *e == extent_id && *ep == epoch => {
                     let payload = frame.payload.as_deref().unwrap_or(&[]);
-                    records.push((*offset, *byte_pos, payload));
+                    records.push((*offset, *byte_pos, *timestamp_ms, payload));
                 }
                 _ => {
                     self.quarantine_forwarding(stream_id, epoch);

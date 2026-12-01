@@ -55,6 +55,8 @@ fn register_secondary_extent_sync(
             start_offset,
             config,
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     ))
@@ -74,6 +76,8 @@ async fn register_stream(store: &ExtentNodeStore, stream_id: u32, req_id: u32) -
                     start_offset: Offset(0),
                     config: test_config(stream_id, 1),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -104,6 +108,8 @@ async fn register_stream_at_epoch(
                     start_offset: Offset(0),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -256,7 +262,9 @@ async fn append_read_query_offset() {
     let mut payload = &resp_payload[..];
     for i in 0..3 {
         let len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        payload = &payload[4..];
+        let ts = u64::from_be_bytes(payload[4..12].try_into().unwrap());
+        assert!(ts > 0);
+        payload = &payload[12..];
         let msg = &payload[..len];
         assert_eq!(msg, format!("msg{i}").as_bytes());
         payload = &payload[len..];
@@ -290,7 +298,7 @@ async fn append_read_query_offset() {
         resp_payload[2],
         resp_payload[3],
     ]) as usize;
-    assert_eq!(&resp_payload[4..4 + len], b"msg1");
+    assert_eq!(&resp_payload[12..12 + len], b"msg1");
 }
 
 #[tokio::test]
@@ -308,6 +316,8 @@ async fn register_extent_creates_stream() {
                     start_offset: Offset(0),
                     config: test_config(42, 2),
                     replica_addrs: vec!["127.0.0.1:9802".to_string()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -424,6 +434,8 @@ async fn register_extent_uses_wire_start_offset_on_fresh_node() {
                     start_offset: Offset(1_000),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -488,6 +500,8 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
                     start_offset: Offset(1_000),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -552,6 +566,8 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
                     start_offset: Offset(1_000),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -576,6 +592,8 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
                     start_offset: Offset(0),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -604,6 +622,8 @@ async fn register_extent_accepts_secondary_role() {
                     start_offset: Offset(0),
                     config: test_config(stream_id.0, 2),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -678,6 +698,8 @@ async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
                     start_offset: Offset(20),
                     config: primary_config,
                     replica_addrs: vec!["127.0.0.1:9802".to_string()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -747,6 +769,7 @@ async fn forward_rejects_primary_role_without_mutation() {
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"must not replicate into primary")),
     ));
@@ -772,6 +795,8 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
                     start_offset: Offset(100),
                     config,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -824,6 +849,8 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
                     start_offset: Offset(10),
                     config: first,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -844,6 +871,8 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
                     start_offset: Offset(10),
                     config: conflicting,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -954,6 +983,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
                     epoch: Epoch(7),
                     offset: Offset(2),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"gap")),
             ))
@@ -1030,6 +1060,7 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
                     epoch: Epoch(7),
                     offset: Offset(0),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"only-prefix")),
             ))
@@ -1097,6 +1128,8 @@ async fn register_extent_then_append_rf1() {
                     start_offset: Offset(0),
                     config: test_config(10, 1),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -1154,6 +1187,8 @@ async fn primary_append_defers_and_broadcasts() {
                     start_offset: Offset(0),
                     config: test_config(10, 3),
                     replica_addrs: vec![addr1.clone(), addr2.clone()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -1263,6 +1298,7 @@ async fn secondary_returns_watermark() {
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"forwarded msg")),
             ),
@@ -1301,6 +1337,7 @@ async fn secondary_withholds_watermark_after_forward_gap() {
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"msg0")),
             ),
@@ -1318,7 +1355,8 @@ async fn secondary_withholds_watermark_after_forward_gap() {
                     extent_id,
                     epoch: Epoch(0),
                     offset: Offset(2),
-                    byte_pos: 8,
+                    byte_pos: 16,
+                    timestamp_ms: 1002,
                 },
                 Some(Bytes::from_static(b"msg2")),
             ),
@@ -1351,6 +1389,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             response_tx: resp_tx.clone(),
             assigned_offset: i,
             record_count: 0,
+            timestamp_ms: 1000 + i,
             created_at: fastant::Instant::now(),
         });
     }
@@ -1408,6 +1447,7 @@ async fn pending_ack_timeout() {
         response_tx: resp_tx.clone(),
         assigned_offset: 0,
         record_count: 0,
+        timestamp_ms: 1000,
         created_at: fastant::Instant::now(),
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1421,6 +1461,7 @@ async fn pending_ack_timeout() {
         response_tx: resp_tx.clone(),
         assigned_offset: 1,
         record_count: 0,
+        timestamp_ms: 1001,
         created_at: fastant::Instant::now(),
     });
 
@@ -1572,7 +1613,7 @@ async fn concurrent_multi_stream_appends() {
         ]) as usize;
         assert_eq!(len, PAYLOAD_SIZE, "task {task_idx}: payload size mismatch");
         assert_eq!(
-            resp_payload[4], expected_byte,
+            resp_payload[12], expected_byte,
             "task {task_idx}: payload content mismatch"
         );
     }
@@ -1844,7 +1885,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
     assert!(!reg.is_error_response());
 
     for i in 0u32..2 {
-        let byte_pos = i as u64 * 8;
+        let byte_pos = i as u64 * 16;
         let resp = store
             .handle_frame(
                 Frame::new(
@@ -1854,6 +1895,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                         epoch: Epoch(0),
                         offset: Offset(i as u64),
                         byte_pos,
+                        timestamp_ms: 1000 + i as u64,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
                 ),
@@ -1889,7 +1931,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
     }
 
     for i in 2u32..4 {
-        let byte_pos = i as u64 * 8;
+        let byte_pos = i as u64 * 16;
         let resp = store
             .handle_frame(
                 Frame::new(
@@ -1899,6 +1941,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                         epoch: Epoch(0),
                         offset: Offset(i as u64),
                         byte_pos,
+                        timestamp_ms: 1000 + i as u64,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
                 ),
@@ -1919,7 +1962,8 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                     extent_id: ExtentId(50),
                     epoch: Epoch(0),
                     offset: Offset(4),
-                    byte_pos: 32,
+                    byte_pos: 64,
+                    timestamp_ms: 1004,
                 },
                 Some(Bytes::from_static(b"should-fail")),
             ),
@@ -2649,6 +2693,7 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
             epoch: Epoch(1),
             offset: Offset(1_000),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"msg0")),
     );
@@ -2704,6 +2749,8 @@ async fn seal_predecessor_payload_includes_state_byte() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -2753,6 +2800,8 @@ async fn memory_stream_does_not_flush_on_sm_seal() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -2805,6 +2854,8 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -2854,6 +2905,8 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -2925,6 +2978,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"hello")),
     );
@@ -2987,6 +3041,8 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3014,6 +3070,8 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3053,6 +3111,8 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3115,6 +3175,8 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3231,6 +3293,8 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3386,6 +3450,8 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3506,6 +3572,8 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                 },
             },
             replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -3547,6 +3615,7 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"hello")),
     );
@@ -3703,7 +3772,8 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
                 extent_id: ExtentId(1),
                 epoch: Epoch(0),
                 offset: Offset(i),
-                byte_pos: i * 8,
+                byte_pos: i * 16,
+                timestamp_ms: 1000 + i,
             },
             Some(Bytes::from_static(b"1234")),
         ));
@@ -3727,6 +3797,8 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
                     start_offset: Offset(5),
                     config: cfg,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -3838,6 +3910,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"stale-write")),
     ));
@@ -3857,6 +3930,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
             epoch: Epoch(1),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"epoch1-write")),
     ));
@@ -3884,6 +3958,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             epoch: Epoch(3),
             offset: Offset(0),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"ok")),
     ));
@@ -3942,7 +4017,8 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             extent_id: ExtentId(10),
             epoch: Epoch(3),
             offset: Offset(1),
-            byte_pos: 6,
+            byte_pos: 14,
+            timestamp_ms: 1001,
         },
         Some(Bytes::from_static(b"late")),
     ));
@@ -3959,6 +4035,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             epoch: Epoch(4),
             offset: Offset(1),
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"new-epoch")),
     ));
@@ -3993,6 +4070,8 @@ async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby()
                     start_offset: Offset(0),
                     config: cfg,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4085,6 +4164,8 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
                     start_offset: Offset(0),
                     config: cfg,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4168,6 +4249,8 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
                     start_offset: Offset(12),
                     config: cfg1,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4236,6 +4319,8 @@ async fn seal_prepare_rejects_absent_stream_and_succeeds_for_registered_replicas
                     start_offset: Offset(0),
                     config: test_config(primary_sid.0, 1),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4283,6 +4368,8 @@ async fn seal_prepare_rejects_absent_stream_and_succeeds_for_registered_replicas
                     start_offset: Offset(0),
                     config: test_config(sec_sid.0, 2),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4369,6 +4456,8 @@ async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
                     start_offset: Offset(0),
                     config: cfg_small,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4395,6 +4484,8 @@ async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
                     start_offset: Offset(0),
                     config: cfg_huge,
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4432,6 +4523,8 @@ async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flus
                     start_offset: Offset(0),
                     config: test_config(stream_id.0, 1),
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4542,6 +4635,8 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
                     start_offset: Offset(0),
                     config: cfg,
                     replica_addrs: vec!["127.0.0.1:19991".to_string()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),
@@ -4554,7 +4649,7 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
     // Write 3 x 2048B records: records 0 & 1 fill E1 (4096B), record 2 triggers
     // autonomous rollover to E2 immediately without waiting for Secondary watermark.
     let (resp_tx, _resp_rx) = mpsc::channel(16);
-    let payload = Bytes::from(vec![b'x'; 2044]); // 4B len + 2044B = 2048B
+    let payload = Bytes::from(vec![b'x'; 2036]); // 12B hdr + 2036B = 2048B
     for i in 0..3u32 {
         let _ = store
             .handle_frame(
@@ -4706,6 +4801,7 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"sec-only")),
             ),
@@ -4738,6 +4834,8 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                 },
             },
             replica_addrs: vec!["127.0.0.1:19991".to_string()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -4750,7 +4848,7 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
     );
 
     let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(16);
-    let payload = Bytes::from_static(&[b'p'; 24]); // 28B per record -> 2 records = 56B, 3rd rolls to E2.
+    let payload = Bytes::from_static(&[b'p'; 16]); // 28B per record (12B hdr + 16B) -> 2 records = 56B, 3rd rolls to E2.
 
     // Append record 0 and record 1 on E1 without Secondary watermark -> 0 quorum progress!
     for req_id in [10u32, 11u32] {
@@ -4812,13 +4910,17 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                     ExtentId(1),
                     Offset(0),
                     0,
-                    common::types::ExtentState::Active
+                    common::types::ExtentState::Active,
+                    0,
+                    0,
                 ),
                 (
                     ExtentId(2),
                     Offset(2),
                     2,
-                    common::types::ExtentState::Active
+                    common::types::ExtentState::Active,
+                    0,
+                    0,
                 ),
             ]
         );
@@ -4879,7 +4981,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("rec-{i}"));
-        let len = 4 + p.len() as u64;
+        let len = crate::extent::RECORD_HEADER_SIZE as u64 + p.len() as u64;
         let wm = store
             .handle_frame(
                 Frame::new(
@@ -4889,6 +4991,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                         epoch: Epoch(0),
                         offset: Offset(i),
                         byte_pos: bp,
+                        timestamp_ms: 1000,
                     },
                     Some(p),
                 ),
@@ -4909,6 +5012,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     epoch: Epoch(0),
                     offset: Offset(4),
                     byte_pos: bp,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"gap")),
             ),
@@ -5094,6 +5198,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                         epoch: Epoch(0),
                         offset: Offset(off),
                         byte_pos: 0,
+                        timestamp_ms: 1000,
                     },
                     Some(Bytes::from_static(b"x")),
                 ),
@@ -5169,6 +5274,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"idle-0")),
             ),
@@ -5217,6 +5323,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                     epoch: Epoch(0),
                     offset: Offset(1),
                     byte_pos: 0,
+                    timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"resumed-1")),
             ),
@@ -5331,6 +5438,8 @@ async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents()
                     },
                 },
                 replica_addrs: addrs,
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         );
@@ -5443,6 +5552,8 @@ async fn carbon_005_seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_an
                     },
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         );
@@ -5604,6 +5715,8 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                     },
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         );
@@ -5627,6 +5740,7 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                         epoch: Epoch(0),
                         offset: Offset(0),
                         byte_pos: 0,
+                        timestamp_ms: 1000,
                     },
                     Some(Bytes::from_static(b"sec")),
                 ),
@@ -5838,6 +5952,8 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 0,
+            min_timestamp_ms: 0,
+            max_timestamp_ms: 0,
             new_extent_id: None,
             new_extent_capacity: 0,
         });
@@ -5896,6 +6012,8 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
                 },
             },
             replica_addrs: vec![],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );
@@ -5914,6 +6032,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
             offset: Offset(0),
             epoch,
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"rec-0")),
     );
@@ -5984,6 +6103,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
             offset: Offset(1),
             epoch,
             byte_pos: 0,
+            timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"rec-1")),
     );
@@ -6029,6 +6149,8 @@ async fn carbon_012_rollover_emits_forward_checksum_before_successor_init() {
                 },
             },
             replica_addrs: vec!["127.0.0.1:19999".to_string()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
         },
         None,
     );

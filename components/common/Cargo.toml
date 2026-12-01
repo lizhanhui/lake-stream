@@ -5,6 +5,7 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 
 [dependencies]
+bytes = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 sqlx = { workspace = true }

@@ -32,6 +32,8 @@ struct SealPrepareReply {
     extent_id: ExtentId,
     start_offset: u64,
     end_offset: u64,
+    min_timestamp_ms: u64,
+    max_timestamp_ms: u64,
     predecessors: Vec<common::types::ExtentSummary>,
 }
 
@@ -41,12 +43,14 @@ pub struct SealResolution {
     pub sealed_extent_id: ExtentId,
     pub sealed_start_offset: u64,
     pub end_offset: u64,
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
     /// True when Primary was unreachable, timed out, or restarted in-place without
     /// Primary state for the sealed epoch (requiring immediate DR flush on S3 streams).
     pub primary_lost_state: bool,
     /// Authoritative sealed extents (autonomous predecessors + sealed tail) to be
     /// persisted atomically inside `bump_epoch_and_seal_allocate`.
-    pub reconciled_extents: Vec<(ExtentId, u64, u64, common::types::ExtentState)>,
+    pub reconciled_extents: Vec<(ExtentId, u64, u64, common::types::ExtentState, u64, u64)>,
     /// Replica addresses that timed out or errored during Phase 1 `SealExtentNodePrepare`,
     /// excluded when picking the replacement epoch's replica set.
     pub failed_addrs: Vec<String>,
@@ -237,11 +241,15 @@ async fn seal_extent_node_pooled(
             start_offset: so,
             end_offset,
             predecessors,
+            min_timestamp_ms,
+            max_timestamp_ms,
             ..
         } => Ok(SealPrepareReply {
             extent_id,
             start_offset: so,
             end_offset,
+            min_timestamp_ms,
+            max_timestamp_ms,
             predecessors,
         }),
         other => Err(InternalSnafu {
@@ -536,6 +544,13 @@ impl StreamManagerStore {
         start_offset: u64,
         replicas: &[(String, u8)],
     ) -> Result<(), StorageError> {
+        let (timestamp_floor_ms, trim_offset) = if start_offset > 0 {
+            self.store
+                .get_stream_timestamp_floor_and_trim(config.stream_id)
+                .await?
+        } else {
+            (0, 0)
+        };
         let secondary_addrs: Vec<String> = replicas
             .iter()
             .filter(|(_, role)| *role != common::types::ROLE_PRIMARY)
@@ -566,6 +581,8 @@ impl StreamManagerStore {
                                         start_offset: Offset(start_offset),
                                         config,
                                         replica_addrs,
+                                        timestamp_floor_ms,
+                                        trim_offset,
                                     },
                                     None,
                                 ),
@@ -643,6 +660,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::DescribeStream => self.handle_describe_stream(frame).await,
             Opcode::DescribeExtent => self.handle_describe_extent(frame).await,
             Opcode::Seek => self.handle_seek(frame).await,
+            Opcode::SeekTimestamp => self.handle_seek_timestamp(frame).await,
             Opcode::UpdateExtent => self.handle_extent_update(frame).await,
             Opcode::ReportExtents
             | Opcode::RegisterExtent
@@ -1097,24 +1115,51 @@ impl StreamManagerStore {
         }
 
         let build_primary_resolution = |reply: SealPrepareReply| -> SealResolution {
-            let mut merged: std::collections::BTreeMap<u32, (u64, u64)> =
+            let mut merged: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
                 std::collections::BTreeMap::new();
             for p in &reply.predecessors {
                 if p.extent_id.0 <= reply.extent_id.0 {
-                    merged.insert(p.extent_id.0, (p.start_offset, p.end_offset));
+                    merged.insert(
+                        p.extent_id.0,
+                        (
+                            p.start_offset,
+                            p.end_offset,
+                            p.min_timestamp_ms,
+                            p.max_timestamp_ms,
+                        ),
+                    );
                 }
             }
             if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
-                merged.insert(reply.extent_id.0, (reply.start_offset, reply.end_offset));
+                merged.insert(
+                    reply.extent_id.0,
+                    (
+                        reply.start_offset,
+                        reply.end_offset,
+                        reply.min_timestamp_ms,
+                        reply.max_timestamp_ms,
+                    ),
+                );
             }
             let reconciled_extents = merged
                 .into_iter()
-                .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
+                .map(|(eid, (so, eo, min_ts, max_ts))| {
+                    (
+                        ExtentId(eid),
+                        so,
+                        eo,
+                        common::types::ExtentState::Sealed,
+                        min_ts,
+                        max_ts,
+                    )
+                })
                 .collect();
             SealResolution {
                 sealed_extent_id: reply.extent_id,
                 sealed_start_offset: reply.start_offset,
                 end_offset: reply.end_offset,
+                min_timestamp_ms: reply.min_timestamp_ms,
+                max_timestamp_ms: reply.max_timestamp_ms,
                 primary_lost_state: false,
                 reconciled_extents,
                 failed_addrs: Vec::new(),
@@ -1190,8 +1235,8 @@ impl StreamManagerStore {
         }
         let seal_results = future::join_all(seal_futures).await;
 
-        let mut secondary_resps: Vec<(ExtentId, u64, u64)> = Vec::new();
-        let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64)> =
+        let mut secondary_resps: Vec<(ExtentId, u64, u64, u64, u64)> = Vec::new();
+        let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
             std::collections::BTreeMap::new();
 
         for (addr, role, result) in &seal_results {
@@ -1201,19 +1246,35 @@ impl StreamManagerStore {
                         "Secondary {addr} reports extent={} offset={} for stream {:?}",
                         reply.extent_id, reply.end_offset, stream_id
                     );
-                    secondary_resps.push((reply.extent_id, reply.start_offset, reply.end_offset));
+                    secondary_resps.push((
+                        reply.extent_id,
+                        reply.start_offset,
+                        reply.end_offset,
+                        reply.min_timestamp_ms,
+                        reply.max_timestamp_ms,
+                    ));
                     for p in &reply.predecessors {
                         merged_preds
                             .entry(p.extent_id.0)
-                            .and_modify(|(so, eo)| {
+                            .and_modify(|(so, eo, min_ts, max_ts)| {
                                 if *so == 0 && p.start_offset > 0 {
                                     *so = p.start_offset;
                                 }
                                 if p.end_offset > *eo {
                                     *eo = p.end_offset;
+                                    *min_ts = p.min_timestamp_ms;
+                                    *max_ts = p.max_timestamp_ms;
+                                } else if p.end_offset == *eo && *max_ts == 0 {
+                                    *min_ts = p.min_timestamp_ms;
+                                    *max_ts = p.max_timestamp_ms;
                                 }
                             })
-                            .or_insert((p.start_offset, p.end_offset));
+                            .or_insert((
+                                p.start_offset,
+                                p.end_offset,
+                                p.min_timestamp_ms,
+                                p.max_timestamp_ms,
+                            ));
                     }
                 }
                 Err(e) => {
@@ -1223,61 +1284,71 @@ impl StreamManagerStore {
             }
         }
 
-        let (sealed_eid, sealed_start, committed) = match resolve_secondary_seal_quorum(
-            rf,
-            &secondary_resps,
-        ) {
-            Ok(res) => res,
-            Err(quorum_err) => {
-                // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
-                // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
-                // the Primary once with the full RPC timeout.
-                if probe_failure == PrimaryProbeFailure::TimedOut
-                    && let Some(ref addr) = primary_addr
-                {
-                    warn!(
-                        "Secondary quorum unavailable for stream {} epoch {} after 100ms Primary probe timeout; \
-                             retrying Primary {addr} with full RPC timeout",
-                        stream_id, epoch
-                    );
-                    match seal_extent_node_pooled(
-                        &self.en_pool,
-                        addr,
-                        stream_id,
-                        epoch,
-                        extent_id,
-                        start_offset,
-                    )
-                    .await
+        let (sealed_eid, sealed_start, committed, sealed_min_ts, sealed_max_ts) =
+            match resolve_secondary_seal_quorum(rf, &secondary_resps) {
+                Ok(res) => res,
+                Err(quorum_err) => {
+                    // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
+                    // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
+                    // the Primary once with the full RPC timeout.
+                    if probe_failure == PrimaryProbeFailure::TimedOut
+                        && let Some(ref addr) = primary_addr
                     {
-                        Ok(reply) => {
-                            info!(
-                                "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
-                                stream_id, epoch, reply.extent_id, reply.end_offset
-                            );
-                            return Ok(build_primary_resolution(reply));
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
-                                stream_id, epoch
-                            );
+                        warn!(
+                            "Secondary quorum unavailable for stream {} epoch {} after 100ms Primary probe timeout; \
+                             retrying Primary {addr} with full RPC timeout",
+                            stream_id, epoch
+                        );
+                        match seal_extent_node_pooled(
+                            &self.en_pool,
+                            addr,
+                            stream_id,
+                            epoch,
+                            extent_id,
+                            start_offset,
+                        )
+                        .await
+                        {
+                            Ok(reply) => {
+                                info!(
+                                    "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
+                                    stream_id, epoch, reply.extent_id, reply.end_offset
+                                );
+                                return Ok(build_primary_resolution(reply));
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
+                                    stream_id, epoch
+                                );
+                            }
                         }
                     }
+                    return Err(quorum_err);
                 }
-                return Err(quorum_err);
-            }
-        };
+            };
 
         // Keep only predecessor extents at or before the quorum-resolved tail extent,
         // and include the tail extent itself with the exact quorum-resolved offsets.
         merged_preds.retain(|eid, _| *eid < sealed_eid.0);
         if sealed_eid.0 > extent_id.0 || !merged_preds.is_empty() {
-            merged_preds.insert(sealed_eid.0, (sealed_start, committed));
+            merged_preds.insert(
+                sealed_eid.0,
+                (sealed_start, committed, sealed_min_ts, sealed_max_ts),
+            );
         }
         let reconciled_extents = merged_preds
             .into_iter()
-            .map(|(eid, (so, eo))| (ExtentId(eid), so, eo, common::types::ExtentState::Sealed))
+            .map(|(eid, (so, eo, min_ts, max_ts))| {
+                (
+                    ExtentId(eid),
+                    so,
+                    eo,
+                    common::types::ExtentState::Sealed,
+                    min_ts,
+                    max_ts,
+                )
+            })
             .collect();
 
         // Distinguish a slow live Primary (100ms probe timeout while still Alive at
@@ -1307,6 +1378,8 @@ impl StreamManagerStore {
             sealed_extent_id: sealed_eid,
             sealed_start_offset: sealed_start,
             end_offset: committed,
+            min_timestamp_ms: sealed_min_ts,
+            max_timestamp_ms: sealed_max_ts,
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
@@ -1505,6 +1578,58 @@ impl StreamManagerStore {
                     ErrorCode::InternalError,
                     &e.to_string(),
                     ExtentId(0),
+                )
+            }
+        }
+    }
+
+    /// SeekTimestamp (0x36): resolve a target millisecond timestamp to either an
+    /// immediate exact offset or the candidate `ExtentInfo` (sealed/flushed/active).
+    #[fastrace::trace(name = "sm.seek_timestamp")]
+    async fn handle_seek_timestamp(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, timestamp_ms) = match &frame.variable_header {
+            VariableHeader::SeekTimestamp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+            } => (*request_id, *stream_id, *timestamp_ms),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid SeekTimestamp frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        match self.store.seek_timestamp(stream_id, timestamp_ms).await {
+            Ok(Some(res)) => Frame::new(
+                VariableHeader::SeekTimestampResp {
+                    request_id,
+                    stream_id,
+                    timestamp_ms,
+                    trim_offset: res.trim_offset,
+                    exact_match: res.exact_match,
+                    extents: res.extents,
+                },
+                None,
+            ),
+            Ok(None) => Frame::seek_timestamp_resp_error(
+                request_id,
+                stream_id,
+                timestamp_ms,
+                ErrorCode::UnknownStream,
+                &format!("stream {} not found", stream_id),
+            ),
+            Err(e) => {
+                error!("seek_timestamp failed: {e}");
+                Frame::seek_timestamp_resp_error(
+                    request_id,
+                    stream_id,
+                    timestamp_ms,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
                 )
             }
         }
@@ -2272,6 +2397,8 @@ impl StreamManagerStore {
             sealed_extent_id,
             sealed_start_offset,
             end_offset,
+            min_timestamp_ms,
+            max_timestamp_ms,
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
@@ -2320,6 +2447,8 @@ impl StreamManagerStore {
                 expected_epoch,
                 sealed_extent_id,
                 end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
                 &new_replicas,
                 &reconciled_extents,
             )
@@ -2531,6 +2660,8 @@ impl StreamManagerStore {
                 end_offset,
                 new_extent_id,
                 new_extent_capacity: _,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => {
                 info!(
                     "UpdateExtentSealed: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
@@ -2544,6 +2675,8 @@ impl StreamManagerStore {
                         *sealed_extent_id,
                         start_offset.0,
                         end_offset.0,
+                        *min_timestamp_ms,
+                        *max_timestamp_ms,
                         *new_extent_id,
                     )
                     .await
@@ -2645,6 +2778,8 @@ impl StreamManagerStore {
                 start_offset,
                 end_offset,
                 s3_key,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => {
                 info!(
                     "UpdateExtentFlushed: stream={}, epoch={}, extent={}, start_offset={}, end_offset={}",
@@ -2659,6 +2794,8 @@ impl StreamManagerStore {
                         start_offset.0,
                         end_offset.0,
                         s3_key.as_deref(),
+                        *min_timestamp_ms,
+                        *max_timestamp_ms,
                     )
                     .await
                 {
@@ -3016,12 +3153,12 @@ pub(crate) fn fallback_seal_quorum(rf: usize) -> usize {
     rf.saturating_sub(write_quorum) + 1
 }
 
-/// Resolve `(sealed_extent_id, sealed_start_offset, committed_end_offset)` from
+/// Resolve `(sealed_extent_id, sealed_start_offset, committed_end_offset, min_ts, max_ts)` from
 /// secondary seal responses when the Primary is unreachable.
 pub(crate) fn resolve_secondary_seal_quorum(
     rf: usize,
-    secondary_responses: &[(ExtentId, u64, u64)],
-) -> Result<(ExtentId, u64, u64), StorageError> {
+    secondary_responses: &[(ExtentId, u64, u64, u64, u64)],
+) -> Result<(ExtentId, u64, u64, u64, u64), StorageError> {
     let required = fallback_seal_quorum(rf);
     if secondary_responses.len() < required {
         return Err(InternalSnafu {
@@ -3035,7 +3172,7 @@ pub(crate) fn resolve_secondary_seal_quorum(
     secondary_responses
         .iter()
         .copied()
-        .max_by_key(|&(eid, _, end_offset)| (eid.0, end_offset))
+        .max_by_key(|&(eid, _, end_offset, _, _)| (eid.0, end_offset))
         .ok_or_else(|| {
             InternalSnafu {
                 message: "no ExtentNodes responded to seal",
@@ -3061,15 +3198,20 @@ mod tests {
     fn rf3_fallback_seal_rejects_single_secondary_to_prevent_split_brain() {
         // Under RF=3, sealing only 1 secondary leaves {Primary, Secondary2}
         // able to form a 2-node write quorum — must fail closed.
-        let res = resolve_secondary_seal_quorum(3, &[(ExtentId(1), 0, 100)]);
+        let res = resolve_secondary_seal_quorum(3, &[(ExtentId(1), 0, 100, 1000, 1100)]);
         assert!(res.is_err());
 
         // Sealing both secondaries intersects every RF=3 write quorum and picks
         // the highest (extent_id, end_offset), preserving all ACKed writes and
         // autonomous extent rollovers.
-        let picked =
-            resolve_secondary_seal_quorum(3, &[(ExtentId(1), 0, 900), (ExtentId(2), 1000, 1050)])
-                .expect("2 sealed secondaries satisfy RF=3 seal quorum");
-        assert_eq!(picked, (ExtentId(2), 1000, 1050));
+        let picked = resolve_secondary_seal_quorum(
+            3,
+            &[
+                (ExtentId(1), 0, 900, 1000, 1900),
+                (ExtentId(2), 1000, 1050, 2000, 2050),
+            ],
+        )
+        .expect("2 sealed secondaries satisfy RF=3 seal quorum");
+        assert_eq!(picked, (ExtentId(2), 1000, 1050, 2000, 2050));
     }
 }

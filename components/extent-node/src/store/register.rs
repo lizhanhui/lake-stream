@@ -14,30 +14,35 @@ impl ExtentNodeStore {
     ///
     /// Creates the stream locally (with the StreamManager-assigned stream_id) and stores replica info.
     pub(crate) fn handle_register_extent(&self, frame: Frame) -> Frame {
-        let (extent_id, role, start_offset, config, replica_addrs) = match &frame.variable_header {
-            VariableHeader::RegisterExtent {
-                extent_id,
-                role,
-                start_offset,
-                config,
-                replica_addrs,
-                ..
-            } => (
-                *extent_id,
-                *role,
-                *start_offset,
-                *config,
-                replica_addrs.clone(),
-            ),
-            _ => {
-                return Frame::error_from_request(
-                    &frame,
-                    ErrorCode::InternalError,
-                    "invalid RegisterExtent frame",
-                    ExtentId(0),
-                );
-            }
-        };
+        let (extent_id, role, start_offset, config, replica_addrs, timestamp_floor_ms, trim_offset) =
+            match &frame.variable_header {
+                VariableHeader::RegisterExtent {
+                    extent_id,
+                    role,
+                    start_offset,
+                    config,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    ..
+                } => (
+                    *extent_id,
+                    *role,
+                    *start_offset,
+                    *config,
+                    replica_addrs.clone(),
+                    *timestamp_floor_ms,
+                    *trim_offset,
+                ),
+                _ => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        "invalid RegisterExtent frame",
+                        ExtentId(0),
+                    );
+                }
+            };
 
         let stream_id = config.stream_id;
         let epoch = config.epoch;
@@ -167,6 +172,7 @@ impl ExtentNodeStore {
                     );
                 }
             }
+            stream.apply_epoch_metadata(timestamp_floor_ms, trim_offset);
         }
 
         let role_name = if role == ROLE_PRIMARY {

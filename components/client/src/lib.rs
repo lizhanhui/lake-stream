@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
     EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, InvalidOffsetSnafu,
@@ -12,7 +12,7 @@ use common::errors::{
 use common::hasher::IdentityBuildHasher;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, Offset, Opcode,
-    StorageClass, StreamId,
+    StorageClass, StreamId, StreamRecord, TimestampLookupResult,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -30,25 +30,47 @@ const MAX_COALESCED_RECORDS: usize = 64;
 /// Maximum raw byte size of one auto-coalesced `AppendBatch` payload (256 KiB).
 const MAX_COALESCED_BYTES: usize = 256 * 1024;
 
-/// Result of a successful append: the logical offset assigned to this record,
-/// plus the extent and epoch the record landed on (for diagnostics).
+/// Result of a successful append: the logical offset and `LogAppendTime` assigned
+/// to this record, plus the extent and epoch the record landed on (for diagnostics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
     /// Logical offset assigned to this record.
     pub offset: Offset,
+    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    pub timestamp_ms: u64,
     /// The extent the record was written to (server-assigned, for diagnostics).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
 }
 
 /// Result of a successful batch append: the first assigned logical offset (`base_offset`),
-/// total number of appended records (`record_count`), and extent/epoch diagnostics.
+/// total number of appended records (`record_count`), assigned `timestamp_ms`, and
+/// extent/epoch diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendBatchResult {
     pub base_offset: Offset,
     pub record_count: u32,
+    pub timestamp_ms: u64,
     pub extent_id: ExtentId,
     pub epoch: Epoch,
+}
+
+/// Response from StreamManager `SeekTimestamp` (`0x36`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekTimestampResolution {
+    pub trim_offset: u64,
+    pub exact_match: Option<(Offset, Option<u64>)>,
+    pub extents: Vec<ExtentInfo>,
+}
+
+/// Response from ExtentNode `LookupTimestamp` (`0x0C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupTimestampOutcome {
+    /// Resolved directly by the ExtentNode (in RAM, S3, or live tail).
+    Resolved(TimestampLookupResult),
+    /// Primary has evicted/prior-epoch history that may contain `timestamp_ms`;
+    /// caller should fall back to StreamManager `SeekTimestamp`.
+    NeedSmFallback,
 }
 
 type ResponseTx = oneshot::Sender<Result<Frame, StorageError>>;
@@ -345,10 +367,11 @@ impl StreamClient {
                                 epoch,
                                 extent_id,
                                 base_offset,
+                                timestamp_ms,
                                 ..
                             } => {
-                                let (sid, ep, eid, base) =
-                                    (*stream_id, *epoch, *extent_id, base_offset.0);
+                                let (sid, ep, eid, base, ts) =
+                                    (*stream_id, *epoch, *extent_id, base_offset.0, *timestamp_ms);
                                 for (i, (orig_req_id, tx)) in waiters.into_iter().enumerate() {
                                     let ack = Frame::new(
                                         VariableHeader::AppendAck {
@@ -357,6 +380,7 @@ impl StreamClient {
                                             epoch: ep,
                                             extent_id: eid,
                                             offset: Offset(base + i as u64),
+                                            timestamp_ms: ts,
                                         },
                                         None,
                                     );
@@ -589,9 +613,11 @@ impl StreamClient {
                 extent_id,
                 epoch,
                 offset,
+                timestamp_ms,
                 ..
             } => Ok(AppendResult {
                 offset: *offset,
+                timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
             }),
@@ -604,8 +630,9 @@ impl StreamClient {
 
     /// Append a batch of records in a single `AppendBatch` frame (`[len: u32 BE][payload]...`).
     ///
-    /// Returns [`AppendBatchResult`] with the first assigned offset (`base_offset`) and
-    /// `record_count`; record `i` received logical offset `base_offset + i`.
+    /// Returns [`AppendBatchResult`] with the first assigned offset (`base_offset`),
+    /// `record_count`, and Primary-assigned `timestamp_ms`; record `i` received logical
+    /// offset `base_offset + i`.
     pub async fn append_batch(
         &self,
         stream_id: StreamId,
@@ -643,10 +670,12 @@ impl StreamClient {
                 epoch,
                 base_offset,
                 record_count,
+                timestamp_ms,
                 ..
             } => Ok(AppendBatchResult {
                 base_offset: *base_offset,
                 record_count: *record_count,
+                timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
             }),
@@ -657,7 +686,8 @@ impl StreamClient {
         }
     }
 
-    /// Read `count` messages from a stream starting at `offset`.
+    /// Read `count` records (with offset, server-assigned `timestamp_ms`, and payload)
+    /// from a stream starting at `offset`.
     ///
     /// The server resolves byte positions internally via the extent's internal index,
     /// so only the logical offset is needed.
@@ -667,12 +697,12 @@ impl StreamClient {
         extent_id: ExtentId,
         offset: Offset,
         count: u16,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         self.read_with_s3_key(stream_id, extent_id, offset, count, None)
             .await
     }
 
-    /// Read `count` messages from a stream starting at `offset`, optionally supplying
+    /// Read `count` records from a stream starting at `offset`, optionally supplying
     /// an authoritative `s3_key` for stateless cold S3 reads on any live ExtentNode.
     pub async fn read_with_s3_key(
         &self,
@@ -681,7 +711,7 @@ impl StreamClient {
         offset: Offset,
         count: u16,
         s3_key: Option<&str>,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         let req = Frame::new(
             VariableHeader::Read {
                 request_id: self.alloc_request_id(),
@@ -696,8 +726,8 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        let msg_count = match &resp.variable_header {
-            VariableHeader::ReadResp { count, .. } => *count as usize,
+        let (base_offset, msg_count) = match &resp.variable_header {
+            VariableHeader::ReadResp { offset, count, .. } => (*offset, *count as usize),
             other => {
                 return Err(InvalidFrameSnafu {
                     message: format!("expected ReadResp, got {:?}", other.opcode()),
@@ -706,46 +736,104 @@ impl StreamClient {
             }
         };
 
-        // Decode payload: [u32 len][bytes] repeated. Validate that every
-        // advertised record is present and complete instead of silently
-        // returning a truncated partial batch (Finding 24).
-        let mut messages = Vec::with_capacity(msg_count);
-        let mut buf: &[u8] = resp.payload.as_deref().unwrap_or_default();
+        // Decode payload: [u32 BE len][u64 BE timestamp_ms][payload] repeated.
+        let mut records = Vec::with_capacity(msg_count);
+        let raw_payload = resp.payload.unwrap_or_default();
+        let mut pos = 0usize;
+        let total_len = raw_payload.len();
 
         for idx in 0..msg_count {
-            if buf.remaining() < 4 {
+            if pos + 12 > total_len {
                 return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated ReadResp payload: expected {msg_count} records, truncated at record {idx} length prefix"
+                        "truncated ReadResp payload: expected {msg_count} records, truncated at record {idx} header"
                     ),
                 }
                 .build());
             }
-            let len = buf.get_u32() as usize;
-            if buf.remaining() < len {
+            let len = u32::from_be_bytes(raw_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            let timestamp_ms =
+                u64::from_be_bytes(raw_payload[pos + 4..pos + 12].try_into().unwrap());
+            pos += 12;
+            if pos + len > total_len {
                 return Err(InvalidFrameSnafu {
                     message: format!(
                         "truncated ReadResp payload: record {idx} declares {len} bytes, only {} remaining",
-                        buf.remaining()
+                        total_len - pos
                     ),
                 }
                 .build());
             }
-            messages.push(Bytes::copy_from_slice(&buf[..len]));
-            buf.advance(len);
+            records.push(StreamRecord {
+                offset: Offset(base_offset.0 + idx as u64),
+                timestamp_ms,
+                payload: raw_payload.slice(pos..pos + len),
+            });
+            pos += len;
         }
 
-        if buf.has_remaining() {
+        if pos != total_len {
             return Err(InvalidFrameSnafu {
                 message: format!(
                     "malformed ReadResp payload: {} unexpected trailing byte(s) after {msg_count} record(s)",
-                    buf.remaining()
+                    total_len - pos
                 ),
             }
             .build());
         }
 
-        Ok(messages)
+        Ok(records)
+    }
+
+    /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
+    ///
+    /// - When `extent_id` is `None`: stream-scoped Primary fast path.
+    /// - When `extent_id` is `Some`: extent-scoped hot RAM or stateless S3 cold lookup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_timestamp(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        extent_id: Option<ExtentId>,
+        min_offset: u64,
+        max_offset: u64,
+        s3_key: Option<&str>,
+    ) -> Result<LookupTimestampOutcome, StorageError> {
+        let req = Frame::new(
+            VariableHeader::LookupTimestamp {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                timestamp_ms,
+                extent_id,
+                min_offset,
+                max_offset,
+                s3_key: s3_key.map(str::to_string),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::LookupTimestampResp {
+                offset,
+                matched_timestamp_ms,
+                need_sm_fallback,
+                ..
+            } => {
+                if need_sm_fallback {
+                    Ok(LookupTimestampOutcome::NeedSmFallback)
+                } else {
+                    Ok(LookupTimestampOutcome::Resolved(TimestampLookupResult {
+                        offset,
+                        matched_timestamp_ms,
+                    }))
+                }
+            }
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected LookupTimestampResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
     }
 
     /// Query the max offset (exclusive) for a stream.
@@ -1010,6 +1098,40 @@ impl StreamClient {
         })
     }
 
+    /// SeekTimestamp: resolve a target millisecond timestamp against StreamManager metadata.
+    pub async fn seek_timestamp(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+    ) -> Result<SeekTimestampResolution, StorageError> {
+        let req = Frame::new(
+            VariableHeader::SeekTimestamp {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                timestamp_ms,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::SeekTimestampResp {
+                trim_offset,
+                exact_match,
+                extents,
+                ..
+            } => Ok(SeekTimestampResolution {
+                trim_offset,
+                exact_match,
+                extents,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected SeekTimestampResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
     // ── High-level operations ──
 
     /// Describe a stream by name, returning the resolved StreamId and extent info.
@@ -1240,7 +1362,7 @@ impl ClusterClient {
         offset: Offset,
         count: u16,
         s3_key: Option<&str>,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         let had_pooled = self.en_pool.lock().await.contains_key(addr);
         let en = self.get_extent_node_client(addr).await?;
         match en
@@ -1667,7 +1789,7 @@ impl ClusterClient {
         stream_id: StreamId,
         offset: Offset,
         count: u16,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -1705,7 +1827,7 @@ impl ClusterClient {
         stream_id: StreamId,
         offset: Offset,
         count: u16,
-    ) -> Result<(Vec<Bytes>, bool), StorageError> {
+    ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let sm = self.get_sm_client().await?;
         let extent_info = sm.seek(stream_id, offset).await?;
         let extent_id = ExtentId(extent_info.extent_id);
@@ -1761,13 +1883,13 @@ impl ClusterClient {
         //   whereas Secondary (`role != 0`) empty defers until peers are checked.
         let classify = |addr: &str,
                         role: u8,
-                        res: Result<Vec<Bytes>, StorageError>|
-         -> Result<Option<(Vec<Bytes>, bool)>, StorageError> {
+                        res: Result<Vec<StreamRecord>, StorageError>|
+         -> Result<Option<(Vec<StreamRecord>, bool)>, StorageError> {
             match res {
                 Ok(mut msgs) => {
                     msgs.truncate(limit);
                     if !msgs.is_empty() {
-                        let wire_bytes: usize = msgs.iter().map(|m| 4 + m.len()).sum();
+                        let wire_bytes: usize = msgs.iter().map(|m| 12 + m.payload.len()).sum();
                         let reached_active_tail = state == ExtentState::Active
                             && role == common::types::ROLE_PRIMARY
                             && msgs.len() < limit
@@ -1914,6 +2036,245 @@ impl ClusterClient {
                     "no live replica available to read stream {stream_id} extent {}",
                     extent_info.extent_id
                 ),
+            }
+            .build()
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_timestamp_on_en_with_reconnect(
+        &self,
+        addr: &str,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        extent_id: Option<ExtentId>,
+        min_offset: u64,
+        max_offset: u64,
+        s3_key: Option<&str>,
+    ) -> Result<LookupTimestampOutcome, StorageError> {
+        let had_pooled = self.en_pool.lock().await.contains_key(addr);
+        let en = self.get_extent_node_client(addr).await?;
+        match en
+            .lookup_timestamp(
+                stream_id,
+                timestamp_ms,
+                extent_id,
+                min_offset,
+                max_offset,
+                s3_key,
+            )
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
+                self.evict_extent_node_client(addr).await;
+                let fresh = self.get_extent_node_client(addr).await?;
+                match fresh
+                    .lookup_timestamp(
+                        stream_id,
+                        timestamp_ms,
+                        extent_id,
+                        min_offset,
+                        max_offset,
+                        s3_key,
+                    )
+                    .await
+                {
+                    Ok(outcome) => Ok(outcome),
+                    Err(retry_err) => {
+                        if matches!(retry_err, StorageError::Network { .. }) {
+                            self.evict_extent_node_client(addr).await;
+                        }
+                        Err(retry_err)
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(e, StorageError::Network { .. }) {
+                    self.evict_extent_node_client(addr).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Resolve a target Unix millisecond timestamp to the earliest retained stream
+    /// offset with `record.timestamp_ms >= timestamp_ms` (or the quorum-committed
+    /// live tail `next_offset` with `matched_timestamp_ms: None` if all records
+    /// precede `timestamp_ms` or the stream is empty).
+    ///
+    /// Fast path: when a Primary route is cached for `stream_id`, queries the Primary
+    /// directly in 1 RTT (0 MySQL queries, 0 S3 calls) — ideal for MQTT `SUBSCRIBE`.
+    /// Falls back automatically to `StreamManager::SeekTimestamp` + EN/S3 cold lookup
+    /// for historical timestamps (e.g. Kafka `ListOffsets`).
+    pub async fn lookup_timestamp(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+    ) -> Result<TimestampLookupResult, StorageError> {
+        // 1. Hot 1-RTT Primary fast path when route is cached.
+        if let Some(route) = self.routes.lock().await.get(&stream_id).cloned() {
+            match self
+                .lookup_timestamp_on_en_with_reconnect(
+                    &route.primary_addr,
+                    stream_id,
+                    timestamp_ms,
+                    None,
+                    0,
+                    0,
+                    None,
+                )
+                .await
+            {
+                Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),
+                Ok(LookupTimestampOutcome::NeedSmFallback) => {}
+                Err(StorageError::NotPrimary { .. })
+                | Err(StorageError::EpochStale { .. })
+                | Err(StorageError::UnknownStream { .. })
+                | Err(StorageError::Network { .. }) => {
+                    self.routes.lock().await.remove(&stream_id);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 2. Historical / cold / uncached path via StreamManager SeekTimestamp.
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err: Option<StorageError> = None;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let sm = self.get_sm_client().await?;
+            let seek_res = match sm.seek_timestamp(stream_id, timestamp_ms).await {
+                Ok(r) => r,
+                Err(e) if matches!(e, StorageError::Network { .. }) => {
+                    self.invalidate_sm_client().await;
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            // Exact resolution directly from SM metadata (0 EN/S3 RTT).
+            if let Some((offset, matched_timestamp_ms)) = seek_res.exact_match {
+                return Ok(TimestampLookupResult {
+                    offset,
+                    matched_timestamp_ms,
+                });
+            }
+
+            let Some(extent_info) = seek_res.extents.into_iter().next() else {
+                return Ok(TimestampLookupResult {
+                    offset: Offset(seek_res.trim_offset),
+                    matched_timestamp_ms: None,
+                });
+            };
+
+            if extent_info.state == ExtentState::Active {
+                let primary_addr = extent_info
+                    .replicas
+                    .iter()
+                    .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
+                    .or_else(|| extent_info.replicas.iter().find(|r| r.is_alive))
+                    .map(|r| r.node_addr.clone());
+                let Some(addr) = primary_addr else {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "no live primary available for timestamp lookup on stream {stream_id}"
+                        ),
+                    }
+                    .build());
+                };
+                self.routes.lock().await.insert(
+                    stream_id,
+                    StreamRoute {
+                        epoch: extent_info.epoch,
+                        primary_addr: addr.clone(),
+                    },
+                );
+                match self
+                    .lookup_timestamp_on_en_with_reconnect(
+                        &addr,
+                        stream_id,
+                        timestamp_ms,
+                        None,
+                        0,
+                        0,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),
+                    Ok(LookupTimestampOutcome::NeedSmFallback) => {
+                        // A rollover + flush raced between SM and Primary; retry SM.
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e,
+                            StorageError::NotPrimary { .. }
+                                | StorageError::EpochStale { .. }
+                                | StorageError::UnknownStream { .. }
+                                | StorageError::Network { .. }
+                        ) =>
+                    {
+                        self.routes.lock().await.remove(&stream_id);
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Sealed or Flushed extent: query live replicas (with s3_key for stateless cold S3 lookup).
+            let cold_s3_key = if extent_info.state == ExtentState::Flushed {
+                extent_info.s3_key.as_deref()
+            } else {
+                None
+            };
+            let live_replicas: Vec<String> = extent_info
+                .replicas
+                .iter()
+                .filter(|r| r.is_alive)
+                .map(|r| r.node_addr.clone())
+                .collect();
+
+            if live_replicas.is_empty() {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "no live replica available for timestamp lookup on stream {stream_id} extent {}",
+                        extent_info.extent_id
+                    ),
+                }
+                .build());
+            }
+
+            let mut replica_err: Option<StorageError> = None;
+            for addr in &live_replicas {
+                match self
+                    .lookup_timestamp_on_en_with_reconnect(
+                        addr,
+                        stream_id,
+                        timestamp_ms,
+                        Some(ExtentId(extent_info.extent_id)),
+                        seek_res.trim_offset,
+                        extent_info.end_offset,
+                        cold_s3_key,
+                    )
+                    .await
+                {
+                    Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),
+                    Ok(LookupTimestampOutcome::NeedSmFallback) => break,
+                    Err(e) => replica_err = Some(e),
+                }
+            }
+            if let Some(e) = replica_err {
+                last_err = Some(e);
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("lookup_timestamp failed for stream {stream_id}"),
             }
             .build()
         }))

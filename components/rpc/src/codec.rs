@@ -63,6 +63,7 @@ mod tests {
                 epoch: Epoch(0),
                 offset: Offset(3),
                 byte_pos: 42,
+                timestamp_ms: 1_764_580_000_001,
             },
             Some(Bytes::from_static(b"replicated payload")),
         );

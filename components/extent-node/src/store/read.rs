@@ -1,8 +1,15 @@
 use bytes::{BufMut, BytesMut};
-use common::types::{ErrorCode, ExtentId};
+use common::types::{ErrorCode, ExtentId, Offset};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::ExtentNodeStore;
+use crate::extent::RECORD_HEADER_SIZE;
+use crate::stream::PrimaryTimestampLookup;
+
+/// Cap `ReadResp` bulk payload to 32 MiB (safely below `MAX_FRAME_BODY_LEN = 64 MiB`)
+/// while always emitting at least 1 record so large multi-record reads never
+/// exceed the wire limit and drop the client TCP connection (#9).
+const MAX_READ_RESP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 impl ExtentNodeStore {
     #[fastrace::trace(name = "en.read")]
@@ -13,17 +20,22 @@ impl ExtentNodeStore {
         let count = frame.count();
         let explicit_s3_key = frame.s3_key().map(str::to_string);
 
-        // Fast path: check in-memory extent first (drop papaya pin guard before any .await).
+        // Fast path: zero-copy arena wire slice (drop papaya pin guard before any .await).
         let (stream_found, in_memory_result, evicted_meta) = {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
-                    let mut res = stream.read(extent_id, offset, count);
+                    let mut res = stream.read_wire_slice(
+                        extent_id,
+                        offset,
+                        count,
+                        MAX_READ_RESP_PAYLOAD_BYTES,
+                    );
                     // CARBON-002: On an Active extent whose Secondary is quarantined at
                     // that epoch, reading at/beyond the frozen local frontier must error
                     // instead of returning a false empty EOF `Ok(vec![])`.
                     if count > 0
-                        && matches!(res, Ok(ref msgs) if msgs.is_empty())
+                        && matches!(res, Ok((0, _, _)))
                         && let Some((ext_epoch, start_off, is_sealed)) = stream
                             .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()))
                         && !is_sealed
@@ -48,109 +60,108 @@ impl ExtentNodeStore {
             }
         };
 
-        let mut from_s3 = false;
-        let messages = match in_memory_result {
-            Some(Ok(msgs)) => Ok(msgs),
-            other => {
-                // Cold path 1: stateless S3 read using explicit s3_key from the Read frame.
-                // Works on any live ExtentNode even after restarts or replica replacement
-                // when `stream_id` is absent from local memory.
-                if let Some(ref key) = explicit_s3_key
-                    && let Some(s3_client) = self.s3_client.get()
-                {
-                    let expected_prefix =
-                        format!("{}/data/{}/", s3_client.namespace(), stream_id.0);
-                    if !key.starts_with(&expected_prefix)
-                        || key.contains("..")
-                        || key.contains('\0')
-                    {
-                        return Frame::error_from_request(
-                            &frame,
-                            ErrorCode::InvalidOffset,
-                            &format!(
-                                "invalid s3_key for stream {}: must start with '{}'",
-                                stream_id, expected_prefix
-                            ),
-                            extent_id,
-                        );
-                    }
-                    from_s3 = true;
-                    self.s3_read_cache
-                        .read_extent_by_key(
-                            s3_client.as_ref(),
-                            key,
-                            stream_id,
-                            extent_id,
-                            offset.0,
-                            count,
-                        )
-                        .await
-                } else if let Some(meta) = evicted_meta
-                    && let Some(s3_client) = self.s3_client.get()
-                {
-                    // Cold path 2: fallback for direct StreamClient::read callers without s3_key.
-                    from_s3 = true;
-                    self.s3_read_cache
-                        .read_extent(
-                            s3_client.as_ref(),
-                            s3_client.namespace(),
-                            stream_id,
-                            meta,
-                            offset.0,
-                            count,
-                        )
-                        .await
-                } else if !stream_found {
-                    return Frame::error_from_request(
-                        &frame,
-                        ErrorCode::UnknownStream,
-                        &format!("stream {} not found", stream_id),
-                        ExtentId(0),
-                    );
+        // Hot zero-copy memory hit: transmit arena slice directly via `writev`.
+        if let Some(Ok((emitted_count, payload_bytes, wire_slice))) = in_memory_result {
+            self.metrics
+                .reads_memory_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.metrics
+                .read_bytes_total
+                .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+            return Frame::new(
+                VariableHeader::ReadResp {
+                    request_id: frame.request_id(),
+                    stream_id,
+                    offset,
+                    count: emitted_count,
+                },
+                if wire_slice.is_empty() {
+                    None
                 } else {
-                    match other {
-                        Some(Err(in_mem_err)) => Err(in_mem_err),
-                        _ => unreachable!(),
-                    }
-                }
+                    Some(wire_slice)
+                },
+            );
+        }
+
+        // Cold S3 fallback path.
+        let s3_records = if let Some(ref key) = explicit_s3_key
+            && let Some(s3_client) = self.s3_client.get()
+        {
+            let expected_prefix = format!("{}/data/{}/", s3_client.namespace(), stream_id.0);
+            if !key.starts_with(&expected_prefix) || key.contains("..") || key.contains('\0') {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InvalidOffset,
+                    &format!(
+                        "invalid s3_key for stream {}: must start with '{}'",
+                        stream_id, expected_prefix
+                    ),
+                    extent_id,
+                );
+            }
+            self.s3_read_cache
+                .read_extent_by_key(
+                    s3_client.as_ref(),
+                    key,
+                    stream_id,
+                    extent_id,
+                    offset.0,
+                    count,
+                )
+                .await
+        } else if let Some(meta) = evicted_meta
+            && let Some(s3_client) = self.s3_client.get()
+        {
+            self.s3_read_cache
+                .read_extent(
+                    s3_client.as_ref(),
+                    s3_client.namespace(),
+                    stream_id,
+                    meta,
+                    offset.0,
+                    count,
+                )
+                .await
+        } else if !stream_found {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::UnknownStream,
+                &format!("stream {} not found", stream_id),
+                ExtentId(0),
+            );
+        } else {
+            match in_memory_result {
+                Some(Err(in_mem_err)) => Err(in_mem_err),
+                _ => unreachable!(),
             }
         };
 
-        match messages {
-            Ok(messages) => {
-                // Cap ReadResp payload to 32 MiB (safely below MAX_FRAME_BODY_LEN = 64 MiB)
-                // while always emitting at least 1 record so large multi-record reads never
-                // exceed the wire limit and drop the client TCP connection (#9).
-                const MAX_READ_RESP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+        match s3_records {
+            Ok(records) => {
                 let mut emit_count = 0usize;
                 let mut total_size = 0usize;
-                for msg in &messages {
-                    let rec_bytes = 4 + msg.len();
+                for rec in &records {
+                    let rec_bytes = RECORD_HEADER_SIZE + rec.payload.len();
                     if emit_count > 0 && total_size + rec_bytes > MAX_READ_RESP_PAYLOAD_BYTES {
                         break;
                     }
                     total_size += rec_bytes;
                     emit_count += 1;
                 }
-                let emitted = &messages[..emit_count];
-                let payload_bytes: u64 = emitted.iter().map(|m| m.len() as u64).sum();
-                if from_s3 {
-                    self.metrics
-                        .reads_s3_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.metrics
-                        .reads_memory_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                let emitted = &records[..emit_count];
+                let payload_bytes: u64 = emitted.iter().map(|r| r.payload.len() as u64).sum();
+                self.metrics
+                    .reads_s3_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.metrics
                     .read_bytes_total
                     .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
 
                 let mut payload = BytesMut::with_capacity(total_size);
-                for msg in emitted {
-                    payload.put_u32(msg.len() as u32);
-                    payload.extend_from_slice(msg);
+                for rec in emitted {
+                    payload.put_u32(rec.payload.len() as u32);
+                    payload.put_u64(rec.timestamp_ms);
+                    payload.extend_from_slice(&rec.payload);
                 }
                 Frame::new(
                     VariableHeader::ReadResp {
@@ -159,7 +170,11 @@ impl ExtentNodeStore {
                         offset,
                         count: emitted.len() as u32,
                     },
-                    Some(payload.freeze()),
+                    if payload.is_empty() {
+                        None
+                    } else {
+                        Some(payload.freeze())
+                    },
                 )
             }
             Err(e) => Frame::error_from_request(
@@ -194,5 +209,238 @@ impl ExtentNodeStore {
             },
             None,
         )
+    }
+
+    /// Handle `LookupTimestamp` (0x0C):
+    /// - Stream-scoped (`extent_id == None`): 1-RTT Primary fast path across quorum-committed
+    ///   RAM extents (with `need_sm_fallback = true` when historical evicted extents may match).
+    /// - Extent-scoped (`extent_id == Some(eid)`): binary search in RAM or stateless S3 cold
+    ///   lookup via `s3_key` (1 header+index range read + at most 1 chunk range read).
+    #[fastrace::trace(name = "en.lookup_timestamp")]
+    pub(crate) async fn handle_lookup_timestamp(&self, frame: Frame) -> Frame {
+        let (
+            request_id,
+            stream_id,
+            timestamp_ms,
+            extent_id,
+            min_offset,
+            max_offset,
+            explicit_s3_key,
+        ) = match &frame.variable_header {
+            VariableHeader::LookupTimestamp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+                extent_id,
+                min_offset,
+                max_offset,
+                s3_key,
+            } => (
+                *request_id,
+                *stream_id,
+                *timestamp_ms,
+                *extent_id,
+                *min_offset,
+                *max_offset,
+                s3_key.clone(),
+            ),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid LookupTimestamp frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        // ── Mode 1: Stream-level Primary fast path (`extent_id == None`) ──
+        let Some(eid) = extent_id else {
+            let guard = self.streams.pin();
+            let Some(stream) = guard.get(&stream_id) else {
+                return Frame::lookup_timestamp_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::UnknownStream,
+                    &format!("stream {} not found", stream_id),
+                );
+            };
+            let epoch = stream.epoch();
+            let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+                return Frame::lookup_timestamp_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::NotPrimary,
+                    "this extent node is not the stream primary",
+                );
+            };
+            if stream.is_epoch_sealed(epoch) {
+                return Frame::lookup_timestamp_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::NotPrimary,
+                    "stream epoch is sealed on this node",
+                );
+            }
+            return match stream.lookup_timestamp_primary(
+                epoch,
+                replica.is_standalone(),
+                timestamp_ms,
+            ) {
+                PrimaryTimestampLookup::Resolved {
+                    offset,
+                    matched_timestamp_ms,
+                } => Frame::new(
+                    VariableHeader::LookupTimestampResp {
+                        request_id,
+                        stream_id,
+                        offset,
+                        matched_timestamp_ms,
+                        need_sm_fallback: false,
+                    },
+                    None,
+                ),
+                PrimaryTimestampLookup::NeedSmFallback => Frame::new(
+                    VariableHeader::LookupTimestampResp {
+                        request_id,
+                        stream_id,
+                        offset: Offset(0),
+                        matched_timestamp_ms: None,
+                        need_sm_fallback: true,
+                    },
+                    None,
+                ),
+            };
+        };
+
+        // ── Mode 2: Extent-scoped hot RAM or cold S3 lookup ──
+        let (stream_found, in_mem_res, evicted_meta, fallback_end) = {
+            let guard = self.streams.pin();
+            match guard.get(&stream_id) {
+                Some(stream) => {
+                    let mut res =
+                        stream.lookup_timestamp_extent(eid, min_offset, max_offset, timestamp_ms);
+                    if matches!(res, Ok(None))
+                        && let Some((ext_epoch, is_sealed)) =
+                            stream.with_extent(eid, |e| (e.epoch, e.is_sealed()))
+                        && !is_sealed
+                        && self.forwarding_quarantined(stream_id, ext_epoch)
+                    {
+                        res = Err(common::errors::InternalSnafu {
+                            message: format!(
+                                "stream {stream_id}: extent {eid} replica is quarantined at epoch {ext_epoch}"
+                            ),
+                        }
+                        .build());
+                    }
+                    let evicted = if res.is_err() {
+                        stream.evicted_extent_meta(eid)
+                    } else {
+                        None
+                    };
+                    let end = stream
+                        .with_extent(eid, |e| e.readable_end_offset().0)
+                        .unwrap_or(max_offset);
+                    (true, Some(res), evicted, end)
+                }
+                None => (false, None, None, max_offset),
+            }
+        };
+
+        let resolved = match in_mem_res {
+            Some(Ok(found)) => Ok(found),
+            other => {
+                if let Some(ref key) = explicit_s3_key
+                    && let Some(s3_client) = self.s3_client.get()
+                {
+                    let expected_prefix =
+                        format!("{}/data/{}/", s3_client.namespace(), stream_id.0);
+                    if !key.starts_with(&expected_prefix)
+                        || key.contains("..")
+                        || key.contains('\0')
+                    {
+                        return Frame::lookup_timestamp_resp_error(
+                            request_id,
+                            stream_id,
+                            ErrorCode::InvalidOffset,
+                            &format!(
+                                "invalid s3_key for stream {}: must start with '{}'",
+                                stream_id, expected_prefix
+                            ),
+                        );
+                    }
+                    self.s3_read_cache
+                        .lookup_timestamp_by_key(
+                            s3_client.as_ref(),
+                            key,
+                            stream_id,
+                            eid,
+                            min_offset,
+                            max_offset,
+                            timestamp_ms,
+                        )
+                        .await
+                } else if let Some(meta) = evicted_meta
+                    && let Some(s3_client) = self.s3_client.get()
+                {
+                    self.s3_read_cache
+                        .lookup_timestamp_extent(
+                            s3_client.as_ref(),
+                            s3_client.namespace(),
+                            stream_id,
+                            meta,
+                            min_offset,
+                            max_offset,
+                            timestamp_ms,
+                        )
+                        .await
+                } else if !stream_found {
+                    return Frame::lookup_timestamp_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::UnknownStream,
+                        &format!("stream {} not found", stream_id),
+                    );
+                } else {
+                    match other {
+                        Some(Err(e)) => Err(e),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        };
+
+        match resolved {
+            Ok(Some((offset, matched_ts))) => Frame::new(
+                VariableHeader::LookupTimestampResp {
+                    request_id,
+                    stream_id,
+                    offset,
+                    matched_timestamp_ms: Some(matched_ts),
+                    need_sm_fallback: false,
+                },
+                None,
+            ),
+            Ok(None) => Frame::new(
+                VariableHeader::LookupTimestampResp {
+                    request_id,
+                    stream_id,
+                    offset: Offset(if max_offset > 0 {
+                        max_offset
+                    } else {
+                        fallback_end
+                    }),
+                    matched_timestamp_ms: None,
+                    need_sm_fallback: false,
+                },
+                None,
+            ),
+            Err(e) => Frame::lookup_timestamp_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                &e.to_string(),
+            ),
+        }
     }
 }

@@ -248,6 +248,7 @@ fn append_ack_round_trip() {
             epoch: Epoch(3),
             extent_id: ExtentId(2),
             offset: Offset(42),
+            timestamp_ms: 1_764_580_000_123,
         },
         None,
     );
@@ -260,6 +261,13 @@ fn append_ack_round_trip() {
     assert_eq!(decoded.stream_id(), StreamId(1));
     assert_eq!(decoded.epoch(), Epoch(3));
     assert_eq!(decoded.extent_id(), ExtentId(2));
+    assert!(matches!(
+        decoded.variable_header,
+        VariableHeader::AppendAck {
+            timestamp_ms: 1_764_580_000_123,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -342,6 +350,7 @@ fn append_batch_and_forward_batch_round_trip() {
             extent_id: ExtentId(9),
             base_offset: Offset(100),
             record_count: 3,
+            timestamp_ms: 1_764_580_000_456,
         },
         None,
     );
@@ -353,6 +362,13 @@ fn append_batch_and_forward_batch_round_trip() {
     assert_eq!(decoded.extent_id(), ExtentId(9));
     assert_eq!(decoded.offset(), Offset(100));
     assert_eq!(decoded.count(), 3);
+    assert!(matches!(
+        decoded.variable_header,
+        VariableHeader::AppendBatchAck {
+            timestamp_ms: 1_764_580_000_456,
+            ..
+        }
+    ));
 
     let fwd_batch = Frame::new(
         VariableHeader::ForwardBatch {
@@ -512,6 +528,8 @@ fn seal_extent_node_resp_round_trip() {
         start_offset: 0,
         end_offset: 100,
         state: common::types::ExtentState::Sealed,
+        min_timestamp_ms: 1_000,
+        max_timestamp_ms: 2_000,
     }];
     let frame = Frame::new(
         VariableHeader::SealExtentNodeResp {
@@ -522,6 +540,8 @@ fn seal_extent_node_resp_round_trip() {
             start_offset: 100,
             end_offset: 500,
             predecessors: preds.clone(),
+            min_timestamp_ms: 2_001,
+            max_timestamp_ms: 3_000,
         },
         None,
     );
@@ -542,11 +562,15 @@ fn seal_extent_node_resp_round_trip() {
             start_offset,
             end_offset,
             predecessors,
+            min_timestamp_ms,
+            max_timestamp_ms,
             ..
         } => {
             assert_eq!(*start_offset, 100);
             assert_eq!(*end_offset, 500);
             assert_eq!(*predecessors, preds);
+            assert_eq!(*min_timestamp_ms, 2_001);
+            assert_eq!(*max_timestamp_ms, 3_000);
         }
         _ => panic!("expected SealExtentNodeResp"),
     }
@@ -886,6 +910,8 @@ fn update_extent_flushed_round_trip() {
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
             s3_key: None,
+            min_timestamp_ms: 10_000,
+            max_timestamp_ms: 20_000,
         },
         None,
     );
@@ -906,6 +932,8 @@ fn update_extent_flushed_round_trip() {
             start_offset,
             end_offset,
             s3_key,
+            min_timestamp_ms,
+            max_timestamp_ms,
         } => {
             assert_eq!(*request_id, 77);
             assert_eq!(*stream_id, StreamId(91));
@@ -914,6 +942,8 @@ fn update_extent_flushed_round_trip() {
             assert_eq!(*start_offset, Offset(1_234));
             assert_eq!(*end_offset, Offset(9_999));
             assert_eq!(*s3_key, None);
+            assert_eq!(*min_timestamp_ms, 10_000);
+            assert_eq!(*max_timestamp_ms, 20_000);
         }
         _ => panic!("expected UpdateExtentFlushed"),
     }
@@ -933,6 +963,8 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             end_offset: Offset(500),
             new_extent_id: ExtentId(6),
             new_extent_capacity: 16 * 1024 * 1024,
+            min_timestamp_ms: 5_000,
+            max_timestamp_ms: 9_000,
         },
         None,
     );
@@ -953,6 +985,8 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             end_offset,
             new_extent_id,
             new_extent_capacity,
+            min_timestamp_ms,
+            max_timestamp_ms,
         } => {
             assert_eq!(request_id, 101);
             assert_eq!(stream_id, StreamId(42));
@@ -962,6 +996,8 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             assert_eq!(end_offset, Offset(500));
             assert_eq!(new_extent_id, ExtentId(6));
             assert_eq!(new_extent_capacity, 16 * 1024 * 1024);
+            assert_eq!(min_timestamp_ms, 5_000);
+            assert_eq!(max_timestamp_ms, 9_000);
         }
         other => panic!("expected UpdateExtentSealed, got {other:?}"),
     }
@@ -1058,6 +1094,8 @@ fn register_extent_round_trip() {
                 },
             },
             replica_addrs: vec!["127.0.0.1:9802".to_string()],
+            timestamp_floor_ms: 1_764_580_000_000,
+            trim_offset: 500,
         },
         None,
     );
@@ -1076,6 +1114,8 @@ fn register_extent_round_trip() {
             start_offset,
             config,
             replica_addrs,
+            timestamp_floor_ms,
+            trim_offset,
         } => {
             assert_eq!(*request_id, 9);
             assert_eq!(*extent_id, ExtentId(7));
@@ -1085,6 +1125,8 @@ fn register_extent_round_trip() {
             assert_eq!(config.replication_factor, 2);
             assert_eq!(config.epoch, Epoch(3));
             assert_eq!(replica_addrs, &vec!["127.0.0.1:9802".to_string()]);
+            assert_eq!(*timestamp_floor_ms, 1_764_580_000_000);
+            assert_eq!(*trim_offset, 500);
         }
         _ => panic!("expected RegisterExtent"),
     }
@@ -1231,6 +1273,8 @@ fn update_extent_flushed_with_s3_key_round_trip() {
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
             s3_key: Some(key.clone()),
+            min_timestamp_ms: 111,
+            max_timestamp_ms: 222,
         },
         None,
     );
@@ -1239,8 +1283,15 @@ fn update_extent_flushed_with_s3_key_round_trip() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert!(decoded.payload.is_none());
     match &decoded.variable_header {
-        VariableHeader::UpdateExtentFlushed { s3_key, .. } => {
+        VariableHeader::UpdateExtentFlushed {
+            s3_key,
+            min_timestamp_ms,
+            max_timestamp_ms,
+            ..
+        } => {
             assert_eq!(s3_key.as_deref(), Some(key.as_str()));
+            assert_eq!(*min_timestamp_ms, 111);
+            assert_eq!(*max_timestamp_ms, 222);
         }
         other => panic!("expected UpdateExtentFlushed, got {other:?}"),
     }
@@ -1268,6 +1319,8 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
                 },
             ],
             s3_key: Some("ns/data/1/0_500.dat".to_string()),
+            min_timestamp_ms: 1000,
+            max_timestamp_ms: 2000,
         },
         common::types::ExtentInfo {
             extent_id: 2,
@@ -1281,6 +1334,8 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
                 is_alive: true,
             }],
             s3_key: None,
+            min_timestamp_ms: 0,
+            max_timestamp_ms: 0,
         },
     ];
 
@@ -1353,4 +1408,133 @@ fn update_extent_progress_batch_round_trip() {
         }
         other => panic!("expected UpdateExtentProgressBatch, got {other:?}"),
     }
+}
+
+#[test]
+fn lookup_timestamp_and_seek_timestamp_round_trip() {
+    let mut buf = BytesMut::new();
+
+    // 1. LookupTimestamp (extent-scoped with s3_key)
+    let lookup_req = Frame::new(
+        VariableHeader::LookupTimestamp {
+            request_id: 501,
+            stream_id: StreamId(12),
+            timestamp_ms: 1_764_580_000_500,
+            extent_id: Some(ExtentId(9)),
+            min_offset: 100,
+            max_offset: 500,
+            s3_key: Some("prod/data/12/0_500.dat".to_string()),
+        },
+        None,
+    );
+    lookup_req.encode(&mut buf);
+    let dec_req = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec_req.opcode(), Opcode::LookupTimestamp);
+    assert_eq!(dec_req.variable_header, lookup_req.variable_header);
+
+    // 2. LookupTimestampResp (found + tail + sm_fallback)
+    for resp_vh in [
+        VariableHeader::LookupTimestampResp {
+            request_id: 501,
+            stream_id: StreamId(12),
+            offset: Offset(250),
+            matched_timestamp_ms: Some(1_764_580_000_501),
+            need_sm_fallback: false,
+        },
+        VariableHeader::LookupTimestampResp {
+            request_id: 502,
+            stream_id: StreamId(12),
+            offset: Offset(500),
+            matched_timestamp_ms: None,
+            need_sm_fallback: false,
+        },
+        VariableHeader::LookupTimestampResp {
+            request_id: 503,
+            stream_id: StreamId(12),
+            offset: Offset(0),
+            matched_timestamp_ms: None,
+            need_sm_fallback: true,
+        },
+    ] {
+        let f = Frame::new(resp_vh.clone(), None);
+        f.encode(&mut buf);
+        let dec = Frame::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(dec.opcode(), Opcode::LookupTimestamp);
+        assert_eq!(dec.flags(), FLAG_RESPONSE);
+        assert_eq!(dec.variable_header, resp_vh);
+    }
+
+    // 3. LookupTimestampRespError
+    let err = Frame::lookup_timestamp_resp_error(
+        504,
+        StreamId(12),
+        ErrorCode::NotPrimary,
+        "not stream primary",
+    );
+    err.encode(&mut buf);
+    let dec_err = Frame::decode(&mut buf).unwrap().unwrap();
+    assert!(dec_err.is_error_response());
+    assert_eq!(dec_err.error_code(), ErrorCode::NotPrimary as u16);
+    assert_eq!(dec_err.error_message(), "not stream primary");
+
+    // 4. SeekTimestamp + SeekTimestampResp (exact match and extent match) + error
+    let seek_req = Frame::new(
+        VariableHeader::SeekTimestamp {
+            request_id: 601,
+            stream_id: StreamId(77),
+            timestamp_ms: 1_764_580_000_000,
+        },
+        None,
+    );
+    seek_req.encode(&mut buf);
+    let dec_seek = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec_seek.opcode(), Opcode::SeekTimestamp);
+    assert_eq!(dec_seek.variable_header, seek_req.variable_header);
+
+    for exact in [
+        None,
+        Some((Offset(100), Some(1_764_580_000_005))),
+        Some((Offset(500), None)),
+    ] {
+        let seek_resp = Frame::new(
+            VariableHeader::SeekTimestampResp {
+                request_id: 601,
+                stream_id: StreamId(77),
+                timestamp_ms: 1_764_580_000_000,
+                trim_offset: 50,
+                exact_match: exact,
+                extents: vec![common::types::ExtentInfo {
+                    extent_id: 3,
+                    start_offset: 100,
+                    end_offset: 500,
+                    state: common::types::ExtentState::Flushed,
+                    epoch: Epoch(2),
+                    replicas: Vec::new(),
+                    s3_key: Some("ns/data/77/100_500.dat".to_string()),
+                    min_timestamp_ms: 1_764_580_000_005,
+                    max_timestamp_ms: 1_764_580_009_000,
+                }],
+            },
+            None,
+        );
+        seek_resp.encode(&mut buf);
+        let dec = Frame::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(dec.opcode(), Opcode::SeekTimestamp);
+        assert_eq!(dec.flags(), FLAG_RESPONSE);
+        assert_eq!(dec.variable_header, seek_resp.variable_header);
+    }
+
+    let seek_err = Frame::seek_timestamp_resp_error(
+        602,
+        StreamId(77),
+        1234,
+        ErrorCode::UnknownStream,
+        "unknown stream",
+    );
+    seek_err.encode(&mut buf);
+    let dec_seek_err = Frame::decode(&mut buf).unwrap().unwrap();
+    assert!(dec_seek_err.is_error_response());
+    assert_eq!(dec_seek_err.error_code(), ErrorCode::UnknownStream as u16);
+    assert_eq!(dec_seek_err.error_message(), "unknown stream");
+    assert!(buf.is_empty());
 }

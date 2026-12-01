@@ -399,7 +399,7 @@ async fn verify_all_streams(
                 for msg in msgs {
                     let off = cursor;
                     cursor += 1;
-                    match verify_payload(sid.0, &msg) {
+                    match verify_payload(sid.0, &msg.payload) {
                         Ok(seq) => {
                             if let Some(&expected_seq) = acked_map.get(&off) {
                                 if seq != expected_seq {
@@ -566,7 +566,7 @@ async fn run_active_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
                     Ok(msgs) => {
                         let ok_ms = now_unix_ms();
                         for msg in msgs {
-                            if verify_payload(sid.0, &msg).is_err() {
+                            if verify_payload(sid.0, &msg.payload).is_err() {
                                 rt_r.read_corrupt.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 rt_r.read_ok_records.fetch_add(1, Ordering::Relaxed);

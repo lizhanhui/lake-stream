@@ -1160,6 +1160,8 @@ mod tests {
                     },
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         );

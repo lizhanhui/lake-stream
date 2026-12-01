@@ -76,6 +76,8 @@ async fn register_extent(
                     },
                 },
                 replica_addrs: replica_addrs.iter().map(|s| (*s).to_string()).collect(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -132,7 +134,7 @@ async fn broadcast_replication_rf2() {
         .unwrap();
     assert_eq!(msgs.len(), 5);
     for (i, msg) in msgs.iter().enumerate() {
-        assert_eq!(*msg, Bytes::from(format!("msg-{i}")));
+        assert_eq!(msg.payload, Bytes::from(format!("msg-{i}")));
     }
 
     let secondary_client = client::StreamClient::connect(&secondary_addr)
@@ -151,7 +153,7 @@ async fn broadcast_replication_rf2() {
         .unwrap();
     assert_eq!(secondary_msgs.len(), 5);
     for (i, msg) in secondary_msgs.iter().enumerate() {
-        assert_eq!(*msg, Bytes::from(format!("msg-{i}")));
+        assert_eq!(msg.payload, Bytes::from(format!("msg-{i}")));
     }
 }
 
@@ -211,7 +213,7 @@ async fn broadcast_replication_rf3() {
         assert_eq!(msgs.len(), 3, "{label} should have 3 messages");
         for (i, msg) in msgs.iter().enumerate() {
             assert_eq!(
-                *msg,
+                msg.payload,
                 Bytes::from(format!("rf3-msg-{i}")),
                 "{label} message {i} mismatch"
             );
@@ -398,7 +400,7 @@ async fn append_batch_and_auto_coalescing_rf2() {
             .unwrap();
         assert_eq!(msgs.len(), 48, "{label} record count mismatch");
         for (i, msg) in msgs.iter().enumerate().take(16) {
-            assert_eq!(*msg, Bytes::from(format!("batch-msg-{i}")));
+            assert_eq!(msg.payload, Bytes::from(format!("batch-msg-{i}")));
         }
     }
 }

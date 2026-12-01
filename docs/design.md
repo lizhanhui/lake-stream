@@ -365,9 +365,9 @@ Each stream on an Extent Node uses a **pipelined group commit** pattern to maxim
 
 #### Arena Layout
 
-Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Records are stored sequentially in the arena in wire format: `[payload_len: u32 BE][payload: bytes]`. This is the same format as the S3 object body, enabling zero-copy upload of sealed extents.
+Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Records are stored sequentially in the arena in wire format: `[payload_len: u32 BE][timestamp_ms: u64 BE][payload: bytes]` (12-byte inline header, `LogAppendTime` stamped monotonically on the Primary as `max(unix_now_ms(), stream.last_timestamp_ms)`). This is the exact same format as `ReadResp` bulk payloads and S3 chunk bodies, enabling zero-copy `ReadResp` slicing, zero-copy `ForwardBatch` replication, and zero-copy upload of sealed extents.
 
-The arena has no internal index structure. Records are self-contained: a reader can walk forward from any byte position by reading the length prefix and advancing by `4 + len` bytes. Random access is provided by an **internal index** (see below).
+The arena has no separate time index structure. Records are self-contained: a reader can walk forward from any byte position by reading the 12-byte header and advancing by `12 + len` bytes. Random offset access and \(O(\log N)\) timestamp-to-offset binary search are both served directly by the **internal index** (`seq -> byte_pos`) over inline record timestamps.
 
 ```
 Extent Arena (pre-allocated contiguous buffer, configurable size):
@@ -450,7 +450,7 @@ Each extent maintains an **internal index** — a lock-free array mapping sequen
 **Index structure:**
 - `ExtentIndex` (dereferencing to `[AtomicU32]`) — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 256 MiB arenas, max `byte_pos < 2^32`).
 - Entry `i` stores `(byte_pos + 1) as u32` for the `i`-th record (where `i = offset - extent.start_offset`).
-- Capacity = `extent_capacity / 4` (minimum record = 4-byte length prefix + 0-byte empty payload).
+- Capacity = `extent_capacity / 12` (minimum record = 12-byte header `[len: 4B][timestamp_ms: 8B]` + 0-byte empty payload).
 - Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`. On Unix, `ExtentIndex` allocates directly via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` (`munmap` on `Drop`, `alloc_zeroed` fallback on non-Unix) so the kernel provides demand-paged zero pages in ~20 µs with physical RSS proportional only to written records (avoiding synchronous 256 MiB `memset` stalls under jemalloc).
 - Memory savings: 4 bytes per entry vs 8 bytes with `AtomicU64` — halves index memory overhead.
 
@@ -536,9 +536,9 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 **`encode_extent_range`**: Encodes records in the range `[start, min(end_offset, local_count))` — the replica writes what it has, never padding or fabricating missing records.
 
 ```
-┌─ Header (fixed 64 bytes) ──────────────────────────────┐
+┌─ Header (fixed 80 bytes) ──────────────────────────────┐
 │  magic              : u32  (0x53455854 "SEXT")          │
-│  version            : u16  (2)                          │
+│  version            : u16  (3)                          │
 │  flags              : u16  (bit 0 = S3_FLAG_CHUNK_CRC32)│
 │  stream_id          : u64                               │
 │  start_offset       : u64                               │
@@ -548,21 +548,24 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │                             raw chunks stay <= 32 MiB)  │
 │  chunk_count        : u32  (ceil(record_count/interval))│
 │  data_size          : u32  (total stored chunk bytes)   │
-│  crc32              : u32  (over chunk index + data)    │
+│  crc32              : u32  (over indices + data)        │
 │  compression        : u8   (0=none, 1=zstd, 2=lz4)     │
-│  _reserved          : [u8; 11]                          │
-├─ Chunk Index ───────────────────────────────────────────┤
-│  [chunk_count × u32]                                    │
-│  Each entry is the byte offset of chunk i relative to   │
-│  data_offset; each chunk is prefixed with a 4-byte BE   │
-│  CRC32 verified on every cold range read.               │
+│  _pad               : [u8; 3]                           │
+│  min_timestamp_ms   : u64  (0 when record_count == 0)   │
+│  max_timestamp_ms   : u64  (0 when record_count == 0)   │
+│  _reserved          : [u8; 8]                           │
+├─ Chunk Offset Index ────────────────────────────────────┤
+│  [chunk_count × u32 BE]                                 │
 │  entry[i] = byte offset of chunk[i] within data section │
+├─ Chunk Max-Timestamp Index ─────────────────────────────┤
+│  [chunk_count × u64 BE]                                 │
+│  ts[i] = max timestamp_ms of records in chunk[i]        │
 ├─ Data (compressed chunks) ──────────────────────────────┤
-│  chunk[0]: compress(records[0..64])                     │
-│  chunk[1]: compress(records[64..128])                   │
+│  chunk[0]: [crc32:u32 BE] + compress(records[0..64])    │
+│  chunk[1]: [crc32:u32 BE] + compress(records[64..128])  │
 │  ...                                                    │
 │  Each chunk is independently (de)compressible.          │
-│  Uncompressed: [len:u32 BE][payload]... (arena format)  │
+│  Uncompressed: [len:u32 BE][ts:u64 BE][payload]...      │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -635,14 +638,26 @@ Only the leader runs the heartbeat checker (dead node detection + failover). Def
 
 No data is lost because all durable state lives in MySQL. The failover window (during which no heartbeat checker runs and no new streams can be created) is bounded by `lease_duration + heartbeat_check_interval`.
 
-### Offset Translation
+### Offset & Timestamp Translation
 
 ```
 read(stream, offset=1050, count=10)
   -> Find extent where start_offset <= 1050 < end_offset
   -> local_offset = 1050 - start_offset
-  -> Read from extent (memory or S3)
+  -> Read StreamRecord { offset, timestamp_ms, payload } from extent (memory or S3)
+
+lookup_timestamp(stream, target_ts)
+  -> Fast path (cached Primary EN, 1 RTT, 0 MySQL/S3):
+       EN LookupTimestamp(stream, target_ts, extent_id=None)
+       If target_ts > evicted_max_timestamp_ms (MQTT hot/idle SUBSCRIBE):
+         binary-search in-memory extents up to quorum frontier -> { offset, matched_timestamp_ms }
+  -> Historical / cold fallback:
+       SM SeekTimestamp(stream, target_ts) -> earliest Sealed/Flushed extent with max_timestamp >= target_ts
+       If target_ts <= extent.min_timestamp: return (start_offset, min_timestamp) immediately (0 EN/S3)
+       Else EN LookupTimestamp(stream, target_ts, extent_id, s3_key) -> binary search RAM or S3 chunk_max_timestamps
 ```
+
+See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete timestamp specification.
 
 ## Implementation Phases
 

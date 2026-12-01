@@ -583,7 +583,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
         .expect("stateless cold read via replacement EN should succeed");
     assert_eq!(records.len(), 50);
     for (i, rec) in records.iter().enumerate() {
-        assert_eq!(*rec, Bytes::from(format!("cold-msg-{i}")));
+        assert_eq!(rec.payload, Bytes::from(format!("cold-msg-{i}")));
     }
 
     // 5. Verify range read from the middle also succeeds (exercising S3ReadCache).
@@ -593,7 +593,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
         .expect("cached cold range read should succeed");
     assert_eq!(mid_records.len(), 10);
     for (idx, rec) in mid_records.iter().enumerate() {
-        assert_eq!(*rec, Bytes::from(format!("cold-msg-{}", 20 + idx)));
+        assert_eq!(rec.payload, Bytes::from(format!("cold-msg-{}", 20 + idx)));
     }
 
     let _ = s3.delete_object(&persisted_key).await;
@@ -708,7 +708,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
         .expect("cold read should succeed on first call after same-address EN restart");
     assert_eq!(records.len(), 30);
     for (i, rec) in records.iter().enumerate() {
-        assert_eq!(*rec, Bytes::from(format!("restart-msg-{i}")));
+        assert_eq!(rec.payload, Bytes::from(format!("restart-msg-{i}")));
     }
 
     let _ = s3.delete_object(&persisted_key).await;
@@ -952,7 +952,10 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
     let recs_rf2 = cluster.read(s_rf2, Offset(0), 25).await.unwrap();
     assert_eq!(recs_rf2.len(), 25);
     for (i, rec) in recs_rf2.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("idle-{}-msg-{i}", s_rf2.0).as_bytes());
+        assert_eq!(
+            rec.payload.as_ref(),
+            format!("idle-{}-msg-{i}", s_rf2.0).as_bytes()
+        );
     }
 
     // 3. RF=3 failover after TimeBasedFlush + TTL eviction: wait until dead `pri_rf2`
@@ -1025,7 +1028,10 @@ async fn carbon_003_idle_s3_stream_recovers_after_time_based_flush_and_ttl_evict
     let recs_rf3 = cluster.read(s_rf3, Offset(0), 25).await.unwrap();
     assert_eq!(recs_rf3.len(), 25);
     for (i, rec) in recs_rf3.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("idle-{}-msg-{i}", s_rf3.0).as_bytes());
+        assert_eq!(
+            rec.payload.as_ref(),
+            format!("idle-{}-msg-{i}", s_rf3.0).as_bytes()
+        );
     }
 
     for key in created_keys {
@@ -1277,7 +1283,7 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
         .expect("stateless S3 cold read on surviving ENs must return all 15 RF=1 records");
     assert_eq!(cold_recs.len(), 15);
     for (i, rec) in cold_recs.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("rf1-active-{i}").as_bytes());
+        assert_eq!(rec.payload.as_ref(), format!("rf1-active-{i}").as_bytes());
     }
 
     let _ = s3.delete_object(s3_key_rf1).await;
@@ -1350,9 +1356,18 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
     // crashing or flush_tx saturation dropped initial upload) without triggering
     // EN's autonomous flush.
     assert!(
-        meta.record_extent_sealed(stream_id, Epoch(1), e1, 0, 12, common::types::ExtentId(0))
-            .await
-            .unwrap()
+        meta.record_extent_sealed(
+            stream_id,
+            Epoch(1),
+            e1,
+            0,
+            12,
+            0,
+            0,
+            common::types::ExtentId(0),
+        )
+        .await
+        .unwrap()
     );
 
     // Within ~2-5s (`flush_staleness_threshold_ms = 1000`), SM's staleness scan
@@ -1564,7 +1579,7 @@ async fn carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
         .expect("all records written across 3-pod rolling restart must be readable");
     assert_eq!(all_recs.len(), next_expected as usize);
     for (i, rec) in all_recs.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("roll-msg-{i}").as_bytes());
+        assert_eq!(rec.payload.as_ref(), format!("roll-msg-{i}").as_bytes());
     }
 
     for ext in &final_exts {
@@ -1646,6 +1661,8 @@ async fn carbon_016_unrecoverable_sealed_extent_partial_dedup_and_escalation() {
             extent_id,
             0,
             10,
+            0,
+            0,
             common::types::ExtentId(0),
         )
         .await

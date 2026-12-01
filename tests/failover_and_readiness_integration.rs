@@ -74,7 +74,16 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     // Simulate a manager committing bump_epoch_and_seal_allocate targeting an
     // unreachable Primary (127.0.0.1:1), leaving extent 2 with primary_ready=0.
     let res1 = meta
-        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 3, &[("127.0.0.1:1".to_string(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            3,
+            0,
+            0,
+            &[("127.0.0.1:1".to_string(), 0)],
+            &[],
+        )
         .await
         .unwrap();
     let new_e1 = match res1 {
@@ -129,7 +138,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     let en2_addr = en2.addr().to_string();
     let res2 = meta
-        .bump_epoch_and_seal_allocate(s2, Epoch(1), e2, 2, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s2, Epoch(1), e2, 2, 0, 0, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e2 = match res2 {
@@ -180,7 +189,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .unwrap();
 
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, 0, 0, &[(en2_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let new_e3 = match res3 {
@@ -562,11 +571,15 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     assert_eq!(all_mem.len(), (n_mem + 1) as usize);
     for (i, rec) in all_mem.iter().take(n_mem as usize).enumerate() {
         assert!(
-            rec.starts_with(format!("mem-record-{i:03}-").as_bytes()),
+            rec.payload
+                .starts_with(format!("mem-record-{i:03}-").as_bytes()),
             "record {i} mismatch"
         );
     }
-    assert_eq!(all_mem[n_mem as usize].as_ref(), b"after-restart-mem");
+    assert_eq!(
+        all_mem[n_mem as usize].payload.as_ref(),
+        b"after-restart-mem"
+    );
 
     // Verify gap-free metadata across all sealed extents of initial epoch 1 (ISSUE3-002).
     let mem_extents = meta.get_extents(s_mem).await.unwrap();
@@ -651,10 +664,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         .expect("all s_hb records must remain readable");
     assert_eq!(all_hb.len(), (n_hb + 1) as usize);
     for (i, rec) in all_hb.iter().enumerate().take(n_hb as usize) {
-        assert_eq!(rec.as_ref(), format!("hb-record-{i}").as_bytes());
+        assert_eq!(rec.payload.as_ref(), format!("hb-record-{i}").as_bytes());
     }
     assert_eq!(
-        all_hb[n_hb as usize].as_ref(),
+        all_hb[n_hb as usize].payload.as_ref(),
         b"hb-after-incarnation-failover"
     );
 
@@ -702,6 +715,8 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
                     policy: ExtentPolicy::default(),
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -836,6 +851,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                                     start_offset,
                                     end_offset: start_offset + 7,
                                     predecessors: Vec::new(),
+                                    min_timestamp_ms: 0,
+                                    max_timestamp_ms: 0,
                                 },
                                 None,
                             );
@@ -976,6 +993,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     },
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -985,7 +1004,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let mut byte_pos = 0u64;
     for i in 0..4u64 {
         let p = Bytes::from(format!("sec-rec-{i}"));
-        let rec_len = 4 + p.len() as u64;
+        let rec_len = 12 + p.len() as u64;
         sec_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -994,6 +1013,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos,
+                    timestamp_ms: 1000 + i,
                 },
                 Some(p),
             ))
@@ -1081,6 +1101,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     },
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -1090,7 +1112,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let mut bp = 0u64;
     for i in 0..2u64 {
         let p = Bytes::from(format!("rs-rec-{i}"));
-        let len = 4 + p.len() as u64;
+        let len = 12 + p.len() as u64;
         sec_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1099,6 +1121,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    timestamp_ms: 1000 + i,
                 },
                 Some(p),
             ))
@@ -1141,7 +1164,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .await
         .expect("read at offset 4 must route to E3, not shadowed by E1");
     assert_eq!(read4.len(), 1);
-    assert_eq!(read4[0].as_ref(), b"successor-at-offset-4");
+    assert_eq!(read4[0].payload.as_ref(), b"successor-at-offset-4");
 
     slow_task.abort();
     sm.stop().await;
@@ -1216,7 +1239,16 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
     // allocating E2 on `other_addr` at epoch 2 WITHOUT yet delivering Phase 2 Commit
     // to `primary_addr` (so `primary_addr` still holds all 10 "old-*" records!).
     let res = meta
-        .bump_epoch_and_seal_allocate(stream_id, Epoch(1), e1, 4, &[(other_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            stream_id,
+            Epoch(1),
+            e1,
+            4,
+            0,
+            0,
+            &[(other_addr.clone(), 0)],
+            &[],
+        )
         .await
         .unwrap();
     let e2 = match res {
@@ -1242,6 +1274,8 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
                     policy: ExtentPolicy::default(),
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -1298,7 +1332,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
             format!("new-{i}")
         };
         assert_eq!(
-            rec.as_ref(),
+            rec.payload.as_ref(),
             expected.as_bytes(),
             "offset {i} returned discarded old-epoch data instead of authoritative history"
         );
@@ -1438,7 +1472,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     // before Secondaries ever received E2.
     let e2_k = common::types::ExtentId(e1_k.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, e2_k)
+        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, 0, 0, e2_k)
             .await
             .unwrap()
     );
@@ -1479,7 +1513,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
         } else {
             format!("k-ep1-{i}")
         };
-        assert_eq!(rec.as_ref(), expected.as_bytes());
+        assert_eq!(rec.payload.as_ref(), expected.as_bytes());
     }
     // Bring replacement EN back on k_port for Case B (RF=3).
     nodes[k_idx].2 = Some(start_en(k_port, &k_name).await);
@@ -1504,7 +1538,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     }
     let e2_r = common::types::ExtentId(e1_r.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, e2_r)
+        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, 0, 0, e2_r)
             .await
             .unwrap()
     );
@@ -1545,7 +1579,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
         } else {
             format!("r-ep1-{i}")
         };
-        assert_eq!(rec.as_ref(), expected.as_bytes());
+        assert_eq!(rec.payload.as_ref(), expected.as_bytes());
     }
 
     // ── Case C: RF=2 S3 stream, slow (>100ms) live Primary + phantom E2 [3, 8) ──
@@ -1577,7 +1611,11 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                                         start_offset: 0,
                                         end_offset: 3,
                                         state: ExtentState::Sealed,
+                                        min_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
                                     }],
+                                    min_timestamp_ms: 0,
+                                    max_timestamp_ms: 0,
                                 },
                                 None,
                             );
@@ -1652,6 +1690,8 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                     policy: ExtentPolicy::default(),
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -1660,7 +1700,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("s-ep0-{i}"));
-        let len = 4 + p.len() as u64;
+        let len = 12 + p.len() as u64;
         sec_c
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1669,6 +1709,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    timestamp_ms: 1000 + i,
                 },
                 Some(p),
             ))
@@ -1681,7 +1722,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     // Record E1 [0, 3) Sealed + E2 [3, 8) Active (progress) in MySQL before slow-Primary fallback seal.
     let e2_s = common::types::ExtentId(e1_s.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_slow, Epoch(0), e1_s, 0, 3, e2_s)
+        meta.record_extent_sealed(s_slow, Epoch(0), e1_s, 0, 3, 0, 0, e2_s)
             .await
             .unwrap()
     );
@@ -1711,7 +1752,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
         } else {
             format!("s-ep1-{i}")
         };
-        assert_eq!(rec.as_ref(), expected.as_bytes());
+        assert_eq!(rec.payload.as_ref(), expected.as_bytes());
     }
 
     // Verify zero unuploadable phantom extents exist in stale sealed scan across s_killed & s_slow.
@@ -1805,6 +1846,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                             for i in start..end {
                                 let rec = format!("p-rec-{i}");
                                 buf.put_u32(rec.len() as u32);
+                                buf.put_u64(1000 + i);
                                 buf.extend_from_slice(rec.as_bytes());
                             }
                             let resp = rpc::frame::Frame::new(
@@ -1834,6 +1876,8 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                                     start_offset,
                                     end_offset: 8,
                                     predecessors: Vec::new(),
+                                    min_timestamp_ms: 1000,
+                                    max_timestamp_ms: 1007,
                                 },
                                 None,
                             );
@@ -1908,6 +1952,8 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     policy: ExtentPolicy::default(),
                 },
                 replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
             },
             None,
         ))
@@ -1917,7 +1963,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("p-rec-{i}"));
-        let len = 4 + p.len() as u64;
+        let len = 12 + p.len() as u64;
         s1_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1926,6 +1972,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    timestamp_ms: 1000 + i,
                 },
                 Some(p),
             ))
@@ -1942,7 +1989,10 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let rf2_unquarantined = hedged_cluster.read(s_rf2, Offset(3), 5).await.unwrap();
     assert_eq!(rf2_unquarantined.len(), 5);
     for (idx, rec) in rf2_unquarantined.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("p-rec-{}", 3 + idx).as_bytes());
+        assert_eq!(
+            rec.payload.as_ref(),
+            format!("p-rec-{}", 3 + idx).as_bytes()
+        );
     }
 
     // Now quarantine S1 via gapped Forward(offset=5) and verify full read(0, 8) + tail EOF read(8, 4).
@@ -1954,6 +2004,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                 epoch: Epoch(0),
                 offset: Offset(5),
                 byte_pos: bp,
+                timestamp_ms: 1005,
             },
             Some(Bytes::from_static(b"gap")),
         ))
@@ -1964,7 +2015,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let rf2_quarantined = hedged_cluster.read(s_rf2, Offset(0), 8).await.unwrap();
     assert_eq!(rf2_quarantined.len(), 8);
     for (i, rec) in rf2_quarantined.iter().enumerate() {
-        assert_eq!(rec.as_ref(), format!("p-rec-{i}").as_bytes());
+        assert_eq!(rec.payload.as_ref(), format!("p-rec-{i}").as_bytes());
     }
     assert!(
         hedged_cluster
@@ -2016,6 +2067,8 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ))
@@ -2028,7 +2081,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let mut bp_rf3 = 0u64;
     for i in 0..8u64 {
         let p = Bytes::from(format!("rf3-rec-{i}"));
-        let len = 4 + p.len() as u64;
+        let len = 12 + p.len() as u64;
         if i < 3 {
             s1_client
                 .send_frame_no_response(rpc::frame::Frame::new(
@@ -2038,6 +2091,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         epoch: Epoch(0),
                         offset: Offset(i),
                         byte_pos: bp_rf3,
+                        timestamp_ms: 1000 + i,
                     },
                     Some(p.clone()),
                 ))
@@ -2053,6 +2107,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         epoch: Epoch(0),
                         offset: Offset(4),
                         byte_pos: bp_rf3,
+                        timestamp_ms: 1004,
                     },
                     Some(p.clone()),
                 ))
@@ -2067,6 +2122,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp_rf3,
+                    timestamp_ms: 1000 + i,
                 },
                 Some(p),
             ))
@@ -2087,7 +2143,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
         let active_msgs = reader.read(s_rf3, Offset(0), 8).await.unwrap();
         assert_eq!(active_msgs.len(), 8);
         for (i, rec) in active_msgs.iter().enumerate() {
-            assert_eq!(rec.as_ref(), format!("rf3-rec-{i}").as_bytes());
+            assert_eq!(rec.payload.as_ref(), format!("rf3-rec-{i}").as_bytes());
         }
         assert!(reader.read(s_rf3, Offset(8), 4).await.unwrap().is_empty());
     }
@@ -2116,7 +2172,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
             "ClusterClient::read must span incomplete S1 -> complete S2 on Sealed E1 and continue into Active E2"
         );
         for (i, rec) in all_msgs.iter().enumerate() {
-            assert_eq!(rec.as_ref(), format!("rf3-rec-{i}").as_bytes());
+            assert_eq!(rec.payload.as_ref(), format!("rf3-rec-{i}").as_bytes());
         }
     }
 
@@ -2215,7 +2271,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         .await
         .unwrap();
     let res1 = meta
-        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 0, &[(mock_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 0, 0, 0, &[(mock_addr.clone(), 0)], &[])
         .await
         .unwrap();
     assert!(matches!(
@@ -2303,7 +2359,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         .unwrap();
     // Create an unready Epoch(2) pointing at `en_addr` WITHOUT registering Epoch(2) on `en`.
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, &[(en_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, 0, 0, &[(en_addr.clone(), 0)], &[])
         .await
         .unwrap();
     let e3_unready = match res3 {

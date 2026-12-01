@@ -105,6 +105,22 @@ impl Frame {
         )
     }
 
+    pub fn lookup_timestamp_resp_error(
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::LookupTimestampRespError {
+                request_id,
+                stream_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn connect_ack_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
         Frame::with_error_message(
             VariableHeader::ConnectAckError {
@@ -223,6 +239,24 @@ impl Frame {
         )
     }
 
+    pub fn seek_timestamp_resp_error(
+        request_id: u32,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::SeekTimestampRespError {
+                request_id,
+                stream_id,
+                timestamp_ms,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn flush_extent_resp_error(
         request_id: u32,
         stream_id: StreamId,
@@ -322,6 +356,11 @@ impl Frame {
                 request_id,
                 stream_id,
             } => Self::query_offset_resp_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::LookupTimestamp {
+                request_id,
+                stream_id,
+                ..
+            } => Self::lookup_timestamp_resp_error(*request_id, *stream_id, error_code, message),
             VariableHeader::Connect { request_id, .. } => {
                 Self::connect_ack_error(*request_id, error_code, message)
             }
@@ -383,6 +422,17 @@ impl Frame {
                 stream_id,
                 offset,
             } => Self::seek_resp_error(*request_id, *stream_id, *offset, error_code, message),
+            VariableHeader::SeekTimestamp {
+                request_id,
+                stream_id,
+                timestamp_ms,
+            } => Self::seek_timestamp_resp_error(
+                *request_id,
+                *stream_id,
+                *timestamp_ms,
+                error_code,
+                message,
+            ),
             VariableHeader::FlushExtent {
                 request_id,
                 stream_id,
