@@ -1393,6 +1393,40 @@ impl ClusterClient {
                         .build(),
                     );
                 }
+                Err(e @ StorageError::UnknownStream { .. }) => {
+                    // Either SM already moved the stream to a newer epoch/primary, or the
+                    // Primary restarted in-place with empty volatile state. Refresh route
+                    // from SM first; if SM confirms the stream doesn't exist, propagate
+                    // UnknownStream immediately. If SM still points at the same
+                    // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    match self.refresh_route(stream_id).await {
+                        Ok(refreshed)
+                            if refreshed.epoch != route.epoch
+                                || refreshed.primary_addr != route.primary_addr => {}
+                        Ok(_) => {
+                            let sm = self.get_sm_client().await?;
+                            if let Ok((new_epoch, new_primary)) =
+                                sm.seal(stream_id, route.epoch).await
+                                && !new_primary.is_empty()
+                            {
+                                self.routes.lock().await.insert(
+                                    stream_id,
+                                    StreamRoute {
+                                        epoch: new_epoch,
+                                        primary_addr: new_primary,
+                                    },
+                                );
+                            } else {
+                                self.routes.lock().await.remove(&stream_id);
+                            }
+                        }
+                        Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
+                        Err(_) => {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
+                    }
+                    last_err = Some(e);
+                }
                 Err(StorageError::ExtentSealed { .. }) => {
                     // Connection is healthy; seal via SM without evicting shared EN socket (#10).
                     let sm = self.get_sm_client().await?;
@@ -1510,6 +1544,40 @@ impl ClusterClient {
                         }
                         .build(),
                     );
+                }
+                Err(e @ StorageError::UnknownStream { .. }) => {
+                    // Either SM already moved the stream to a newer epoch/primary, or the
+                    // Primary restarted in-place with empty volatile state. Refresh route
+                    // from SM first; if SM confirms the stream doesn't exist, propagate
+                    // UnknownStream immediately. If SM still points at the same
+                    // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    match self.refresh_route(stream_id).await {
+                        Ok(refreshed)
+                            if refreshed.epoch != route.epoch
+                                || refreshed.primary_addr != route.primary_addr => {}
+                        Ok(_) => {
+                            let sm = self.get_sm_client().await?;
+                            if let Ok((new_epoch, new_primary)) =
+                                sm.seal(stream_id, route.epoch).await
+                                && !new_primary.is_empty()
+                            {
+                                self.routes.lock().await.insert(
+                                    stream_id,
+                                    StreamRoute {
+                                        epoch: new_epoch,
+                                        primary_addr: new_primary,
+                                    },
+                                );
+                            } else {
+                                self.routes.lock().await.remove(&stream_id);
+                            }
+                        }
+                        Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
+                        Err(_) => {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
+                    }
+                    last_err = Some(e);
                 }
                 Err(StorageError::ExtentSealed { .. }) => {
                     let sm = self.get_sm_client().await?;
