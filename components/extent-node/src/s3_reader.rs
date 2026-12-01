@@ -99,11 +99,7 @@ impl RangeFetcher for S3Client {
             })
     }
 
-    async fn fetch_suffix(
-        &self,
-        key: &str,
-        suffix_bytes: usize,
-    ) -> Result<Vec<u8>, StorageError> {
+    async fn fetch_suffix(&self, key: &str, suffix_bytes: usize) -> Result<Vec<u8>, StorageError> {
         self.get_object_suffix(key, suffix_bytes)
             .await
             .map_err(|e| {
@@ -434,14 +430,13 @@ impl S3ReadCache {
                     &owned_idx_buf
                 };
 
-                let offset_index = decode_offset_index(&footer, &idx_slice[..off_size]).map_err(
-                    |e| {
+                let offset_index =
+                    decode_offset_index(&footer, &idx_slice[..off_size]).map_err(|e| {
                         InternalSnafu {
                             message: format!("S3 offset index decode failed for {key}: {e}"),
                         }
                         .build()
-                    },
-                )?;
+                    })?;
                 let time_index =
                     decode_time_index(&footer, &idx_slice[off_size..]).map_err(|e| {
                         InternalSnafu {
@@ -472,9 +467,12 @@ impl S3ReadCache {
         tail: Option<&(u64, Bytes)>,
     ) -> Option<(usize, usize)> {
         let (tail_start, tail_bytes) = tail?;
-        let (byte_start, byte_end) =
-            data_block_byte_range(&cached_footer.footer, &cached_footer.offset_index, block_idx)
-                .ok()?;
+        let (byte_start, byte_end) = data_block_byte_range(
+            &cached_footer.footer,
+            &cached_footer.offset_index,
+            block_idx,
+        )
+        .ok()?;
         let tail_end = *tail_start + tail_bytes.len() as u64;
         if byte_start >= *tail_start && byte_end <= tail_end {
             Some((
@@ -602,17 +600,13 @@ impl S3ReadCache {
                 .build()
             })?;
             let stored = fetcher.fetch_range(key, byte_start, byte_end - 1).await?;
-            let decoded =
-                decode_data_block_records(&stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES).map_err(
-                    |e| {
-                        InternalSnafu {
-                            message: format!(
-                                "S3 data block {block_idx} decode failed for {key}: {e}"
-                            ),
-                        }
-                        .build()
-                    },
-                )?;
+            let decoded = decode_data_block_records(&stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)
+                .map_err(|e| {
+                    InternalSnafu {
+                        message: format!("S3 data block {block_idx} decode failed for {key}: {e}"),
+                    }
+                    .build()
+                })?;
 
             let entry_bytes: usize = decoded
                 .iter()
@@ -685,27 +679,26 @@ impl S3ReadCache {
 
         let mut loaded = Vec::with_capacity((last_block - first_block + 1) as usize);
         for b in first_block..=last_block {
-            let (bs, be) = data_block_byte_range(
-                &cached_footer.footer,
-                &cached_footer.offset_index,
-                b,
-            )
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("S3 data block range failed for {key}: {e}"),
-                }
-                .build()
-            })?;
-            let rel_s = (bs - run_start) as usize;
-            let rel_e = (be - run_start) as usize;
-            let decoded =
-                decode_data_block_records(&fetched[rel_s..rel_e], DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)
+            let (bs, be) =
+                data_block_byte_range(&cached_footer.footer, &cached_footer.offset_index, b)
                     .map_err(|e| {
                         InternalSnafu {
-                            message: format!("S3 data block {b} decode failed for {key}: {e}"),
+                            message: format!("S3 data block range failed for {key}: {e}"),
                         }
                         .build()
                     })?;
+            let rel_s = (bs - run_start) as usize;
+            let rel_e = (be - run_start) as usize;
+            let decoded = decode_data_block_records(
+                &fetched[rel_s..rel_e],
+                DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
+            )
+            .map_err(|e| {
+                InternalSnafu {
+                    message: format!("S3 data block {b} decode failed for {key}: {e}"),
+                }
+                .build()
+            })?;
             let entry_bytes: usize = decoded
                 .iter()
                 .map(|r| RECORD_HEADER_SIZE + r.payload.len())
@@ -843,17 +836,15 @@ impl S3ReadCache {
 
             // 3. Coalesce consecutive uncached Data Blocks into a single S3 range GET
             //    up to `MAX_COALESCED_S3_READ_BYTES`.
-            let (run_start_byte, mut run_end_byte) = data_block_byte_range(
-                footer,
-                &cached_footer.offset_index,
-                block_idx,
-            )
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("S3 data block range failed for {key_arc}: {e}"),
-                }
-                .build()
-            })?;
+            let (run_start_byte, mut run_end_byte) =
+                data_block_byte_range(footer, &cached_footer.offset_index, block_idx).map_err(
+                    |e| {
+                        InternalSnafu {
+                            message: format!("S3 data block range failed for {key_arc}: {e}"),
+                        }
+                        .build()
+                    },
+                )?;
             let mut run_end = block_idx;
             if block_idx < last_block {
                 let mut chunks_guard = self.chunks.lock();
@@ -1291,7 +1282,15 @@ mod tests {
         assert_eq!(recs[4].payload.as_ref(), b"idx-overflow-0014");
 
         let ts_hit = cache
-            .lookup_timestamp_by_key(&fetcher, &key, StreamId(12), ExtentId(5), 0, 0, 5_000 + 123 * 5)
+            .lookup_timestamp_by_key(
+                &fetcher,
+                &key,
+                StreamId(12),
+                ExtentId(5),
+                0,
+                0,
+                5_000 + 123 * 5,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1315,7 +1314,10 @@ mod tests {
         for comp in [Compression::Zstd, Compression::Lz4] {
             let encoded = encode_extent(StreamId(9), &ext, comp);
             let footer = S3ExtentFooter::decode(&encoded).unwrap();
-            assert_eq!(footer.block_count, 8, "each 1 MiB record forms its own Data Block");
+            assert_eq!(
+                footer.block_count, 8,
+                "each 1 MiB record forms its own Data Block"
+            );
             let key = s3_key("ns", StreamId(9), 0, 8);
             let mut objects = HashMap::new();
             objects.insert(key.clone(), encoded);

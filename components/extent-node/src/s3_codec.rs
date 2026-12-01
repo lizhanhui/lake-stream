@@ -729,7 +729,8 @@ impl ExtentFlushSnapshot {
         }
 
         let est_blocks = self.data.len().div_ceil(target_block_size).max(1);
-        let est_overhead = est_blocks * (BLOCK_TRAILER_SIZE + OFFSET_INDEX_ENTRY_SIZE + TIME_INDEX_ENTRY_SIZE)
+        let est_overhead = est_blocks
+            * (BLOCK_TRAILER_SIZE + OFFSET_INDEX_ENTRY_SIZE + TIME_INDEX_ENTRY_SIZE)
             + 2 * BLOCK_TRAILER_SIZE
             + S3_EXTENT_FOOTER_SIZE;
         let mut out = Vec::with_capacity(self.data.len() + est_overhead);
@@ -752,8 +753,7 @@ impl ExtentFlushSnapshot {
                 pos + RECORD_HEADER_SIZE <= data_len,
                 "extent snapshot truncated at record {seq} (pos={pos}, len={data_len})"
             );
-            let payload_len =
-                u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let payload_len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let rec_ts =
                 u64::from_be_bytes(data[pos + 4..pos + RECORD_HEADER_SIZE].try_into().unwrap());
             let rec_bytes = RECORD_HEADER_SIZE + payload_len;
@@ -1183,7 +1183,14 @@ mod tests {
         extent
     }
 
-    fn decode_all_blocks(encoded: &[u8]) -> (S3ExtentFooter, Vec<OffsetIndexEntry>, Vec<u64>, Vec<CachedRecord>) {
+    fn decode_all_blocks(
+        encoded: &[u8],
+    ) -> (
+        S3ExtentFooter,
+        Vec<OffsetIndexEntry>,
+        Vec<u64>,
+        Vec<CachedRecord>,
+    ) {
         let footer = S3ExtentFooter::decode(encoded).expect("decode footer");
         assert_eq!(footer.file_size as usize, encoded.len());
         if footer.block_count == 0 {
@@ -1316,7 +1323,13 @@ mod tests {
         assert_eq!(footer.end_offset, 3);
         // 3 * (12 + 3) = 45 bytes raw + 5 byte block trailer = 50 bytes data section
         assert_eq!(footer.data_size, 50);
-        assert_eq!(offset_idx, vec![OffsetIndexEntry { rel_offset: 0, block_offset: 0 }]);
+        assert_eq!(
+            offset_idx,
+            vec![OffsetIndexEntry {
+                rel_offset: 0,
+                block_offset: 0
+            }]
+        );
         assert_eq!(time_idx.len(), 1);
         assert_eq!(recs.len(), 3);
         assert_eq!(recs[0].payload.as_ref(), b"aaa");
@@ -1337,7 +1350,11 @@ mod tests {
         let raw_encoded = ExtentFlushSnapshot::from_extent(StreamId(10), &ext, 400)
             .encode_with_block_size(Compression::None, 4096);
         let raw_footer = S3ExtentFooter::decode(&raw_encoded).unwrap();
-        assert!(raw_footer.block_count >= 4, "expected >=4 blocks, got {}", raw_footer.block_count);
+        assert!(
+            raw_footer.block_count >= 4,
+            "expected >=4 blocks, got {}",
+            raw_footer.block_count
+        );
 
         for comp in [Compression::None, Compression::Zstd, Compression::Lz4] {
             let encoded = ExtentFlushSnapshot::from_extent(StreamId(10), &ext, 400)
@@ -1384,7 +1401,9 @@ mod tests {
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut noise = vec![0u8; 4096];
         for b in &mut noise {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *b = (state >> 56) as u8;
         }
 
@@ -1406,7 +1425,8 @@ mod tests {
                 Compression::None as u8,
                 "incompressible block under {comp:?} must store Compression::None in trailer"
             );
-            let recs = decode_data_block_records(stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES).unwrap();
+            let recs =
+                decode_data_block_records(stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES).unwrap();
             assert_eq!(recs.len(), 1);
             assert_eq!(recs[0].payload.as_ref(), noise.as_slice());
         }
