@@ -48,7 +48,7 @@ lz4 = { version = "1.23.1" }
 flatbuffers = "25.2.10"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.95"
 
