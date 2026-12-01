@@ -43,6 +43,8 @@ pub struct PendingAck {
     pub assigned_offset: u64,
     /// `0` for single-record `AppendAck`; `>= 1` for `AppendBatchAck`.
     pub record_count: u32,
+    /// Server-assigned monotonic `LogAppendTime` (Unix ms) for this record or batch.
+    pub timestamp_ms: u64,
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
@@ -61,6 +63,8 @@ pub struct PendingSealBarrier {
     pub sealed_extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
     pub new_extent_id: Option<ExtentId>,
     pub new_extent_capacity: u32,
 }
@@ -409,6 +413,7 @@ impl AckQueueInner {
                         extent_id: ack.extent_id,
                         base_offset: Offset(base_offset),
                         record_count: ack.record_count,
+                        timestamp_ms: ack.timestamp_ms,
                     },
                     None,
                 )
@@ -420,6 +425,7 @@ impl AckQueueInner {
                         epoch: ack.epoch,
                         extent_id: ack.extent_id,
                         offset: Offset(ack.assigned_offset),
+                        timestamp_ms: ack.timestamp_ms,
                     },
                     None,
                 )
@@ -564,6 +570,8 @@ mod tests {
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 0,
+            min_timestamp_ms: 0,
+            max_timestamp_ms: 0,
             new_extent_id: Some(ExtentId(2)),
             new_extent_capacity: 4096,
         };
@@ -579,6 +587,8 @@ mod tests {
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 5,
+            min_timestamp_ms: 1000,
+            max_timestamp_ms: 1004,
             new_extent_id: Some(ExtentId(2)),
             new_extent_capacity: 8192,
         };
@@ -599,6 +609,8 @@ mod tests {
             sealed_extent_id: ExtentId(2),
             start_offset: 5,
             end_offset: 5,
+            min_timestamp_ms: 0,
+            max_timestamp_ms: 0,
             new_extent_id: Some(ExtentId(3)),
             new_extent_capacity: 4096,
         };
@@ -611,6 +623,8 @@ mod tests {
             sealed_extent_id: ExtentId(3),
             start_offset: 5,
             end_offset: 10,
+            min_timestamp_ms: 2000,
+            max_timestamp_ms: 2004,
             new_extent_id: Some(ExtentId(4)),
             new_extent_capacity: 4096,
         };

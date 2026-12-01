@@ -9,7 +9,7 @@ use common::config::{
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, StreamId};
+use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, StreamId, StreamRecord};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use log::error;
 use parking_lot::RwLock;
@@ -77,12 +77,26 @@ fn drop_extents_off_hot_path(extents: Vec<Extent>) {
 }
 
 /// Lightweight metadata retained after a flushed S3 extent is evicted from
-/// memory, allowing cold reads to locate and range-read the object from S3.
+/// memory, allowing cold reads and recovery to locate the object and its timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvictedExtentMeta {
     pub extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+}
+
+/// Result of a Primary stream-level timestamp lookup (`LookupTimestamp` without `extent_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryTimestampLookup {
+    /// Resolved directly from Primary RAM (or live tail when `matched_timestamp_ms` is `None`).
+    Resolved {
+        offset: Offset,
+        matched_timestamp_ms: Option<u64>,
+    },
+    /// Target timestamp may reside in an evicted or prior-epoch S3 extent; caller should ask SM.
+    NeedSmFallback,
 }
 
 /// Maximum number of evicted S3 extent metadata entries retained per stream in memory
@@ -112,6 +126,17 @@ struct StreamInner {
     /// ensuring `max_offset()` never regresses to `0` when `extents` is empty after
     /// idle TTL eviction (`CARBON-003`).
     latest_evicted_end_offset: u64,
+
+    /// Maximum `timestamp_ms` across evicted extents and prior epochs (`RegisterExtent.timestamp_floor_ms`).
+    /// Used by the Primary `LookupTimestamp` fast path: if `target_ts > evicted_max_timestamp_ms`,
+    /// no evicted/historical extent can contain a matching record.
+    evicted_max_timestamp_ms: u64,
+
+    /// True if this stream has evicted extents or began at `start_offset > 0` (prior-epoch history).
+    has_evicted_history: bool,
+
+    /// Retention GC lower offset floor (`stream.trim_offset`) propagated via `RegisterExtent`.
+    trim_offset: u64,
 
     /// Next extent ID for autonomous creation within the current epoch.
     /// Initialized to `first_extent_id + 1` when SM sends RegisterExtent.
@@ -169,6 +194,8 @@ struct DeferredSuccessor {
     sealed_extent_id: ExtentId,
     start_offset: u64,
     end_offset: u64,
+    min_timestamp_ms: u64,
+    max_timestamp_ms: u64,
     epoch: Epoch,
 }
 
@@ -422,11 +449,15 @@ impl StreamInner {
             if is_s3 && evicted.is_flushed() {
                 let start_offset = evicted.start_offset.0;
                 let end_offset = start_offset + evicted.readable_count();
+                let (min_timestamp_ms, max_timestamp_ms) =
+                    evicted.timestamp_bounds().unwrap_or((0, 0));
                 self.insert_evicted_meta(
                     EvictedExtentMeta {
                         extent_id: evicted.id,
                         start_offset,
                         end_offset,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
                     },
                     evicted.epoch,
                 );
@@ -450,6 +481,8 @@ impl StreamInner {
 
     fn insert_evicted_meta(&mut self, meta: EvictedExtentMeta, epoch: Epoch) {
         self.latest_evicted_end_offset = self.latest_evicted_end_offset.max(meta.end_offset);
+        self.has_evicted_history = true;
+        self.evicted_max_timestamp_ms = self.evicted_max_timestamp_ms.max(meta.max_timestamp_ms);
         if let Some((_, existing)) = self
             .latest_evicted_by_epoch
             .iter_mut()
@@ -543,6 +576,12 @@ pub struct Stream {
     /// from creating new extents in an epoch that SM has already sealed.
     sealed_epoch: AtomicU64,
 
+    /// Monotonic `LogAppendTime` watermark (Unix epoch ms) for this stream.
+    /// Single-writer Primary leader computes `max(now_ms, last_timestamp_ms)`;
+    /// initialized from `RegisterExtent.timestamp_floor_ms` on epoch transitions
+    /// and raised via `fetch_max` during Secondary replication.
+    last_timestamp_ms: AtomicU64,
+
     /// Shared node-level atomic arena capacity budget.
     arena_budget: Arc<ArenaBudget>,
 }
@@ -583,6 +622,9 @@ impl Stream {
                 evicted_extents_order: VecDeque::new(),
                 latest_evicted_by_epoch: VecDeque::new(),
                 latest_evicted_end_offset: 0,
+                evicted_max_timestamp_ms: 0,
+                has_evicted_history: false,
+                trim_offset: 0,
                 next_extent_id: ExtentId(0),
                 min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
@@ -598,6 +640,7 @@ impl Stream {
             })),
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
             sealed_epoch: AtomicU64::new(u64::MAX),
+            last_timestamp_ms: AtomicU64::new(0),
             arena_budget,
         }
     }
@@ -704,6 +747,41 @@ impl Stream {
         self.epoch.store(epoch.0, Ordering::Release);
     }
 
+    /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms) under
+    /// single-writer stream leader serialization.
+    #[inline]
+    pub fn next_timestamp_ms(&self) -> u64 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let prev = self.last_timestamp_ms.load(Ordering::Relaxed);
+        let ts = now_ms.max(prev);
+        self.last_timestamp_ms.store(ts, Ordering::Release);
+        ts
+    }
+
+    /// Monotonically raise the stream's `last_timestamp_ms` floor (safe from any thread).
+    #[inline]
+    pub fn raise_timestamp_floor(&self, floor_ms: u64) {
+        self.last_timestamp_ms.fetch_max(floor_ms, Ordering::AcqRel);
+    }
+
+    /// Current monotonic timestamp watermark on this stream.
+    #[inline]
+    pub fn last_timestamp_ms(&self) -> u64 {
+        self.last_timestamp_ms.load(Ordering::Acquire)
+    }
+
+    /// Apply SM-authoritative epoch metadata (`timestamp_floor_ms`, `trim_offset`)
+    /// propagated via `RegisterExtent`.
+    pub fn apply_epoch_metadata(&self, timestamp_floor_ms: u64, trim_offset: u64) {
+        self.raise_timestamp_floor(timestamp_floor_ms);
+        let mut inner = self.inner.write();
+        inner.evicted_max_timestamp_ms = inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
+        inner.trim_offset = inner.trim_offset.max(trim_offset);
+    }
+
     /// Return the stream-level in_flight counter (for pipelined group commit).
     pub(crate) fn in_flight(&self) -> &AtomicU64 {
         &self.in_flight
@@ -759,6 +837,7 @@ impl Stream {
         extent_id: ExtentId,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
+        let ts = self.next_timestamp_ms();
         let inner = self.inner.read();
         let extent = inner.find_extent(extent_id).ok_or_else(|| {
             InternalSnafu {
@@ -766,16 +845,37 @@ impl Stream {
             }
             .build()
         })?;
-        extent.append(payload)
+        extent.append_inner(payload, ts)
     }
 
-    /// Append to the active extent (single-writer, called by stream-level leader).
+    /// Append a message to the specified extent with an explicit `timestamp_ms` (tests).
+    #[cfg(test)]
+    pub fn append_with_timestamp(
+        &self,
+        extent_id: ExtentId,
+        payload: Bytes,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        self.raise_timestamp_floor(timestamp_ms);
+        let inner = self.inner.read();
+        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {}: extent {} not found", self.id, extent_id),
+            }
+            .build()
+        })?;
+        extent.append_inner(payload, timestamp_ms)
+    }
+
+    /// Append to the active extent (single-writer, called by stream-level leader)
+    /// with the leader-assigned monotonic `timestamp_ms`.
     ///
     /// Returns `Ok((result, extent_id))` on success, or `Err(ExtentFull)` when the
     /// caller should seal + create + retry.
     pub fn try_append_active(
         &self,
         payload: Bytes,
+        timestamp_ms: u64,
     ) -> Result<(AppendResult, ExtentId), StorageError> {
         let inner = self.inner.read();
         let extent = inner.extents.last().ok_or_else(|| {
@@ -784,7 +884,7 @@ impl Stream {
             }
             .build()
         })?;
-        let result = extent.append_inner(payload)?;
+        let result = extent.append_inner(payload, timestamp_ms)?;
         Ok((result, extent.id))
     }
 
@@ -813,7 +913,7 @@ impl Stream {
         &self,
         extent_id: ExtentId,
         expected_epoch: Epoch,
-        records: &[(Offset, u64, &[u8])],
+        records: &[(Offset, u64, u64, &[u8])],
     ) -> Result<Option<ReplicateBatchResult>, StorageError> {
         let inner = self.inner.read();
         let Some(extent) = inner.find_extent(extent_id) else {
@@ -822,7 +922,8 @@ impl Stream {
         if extent.epoch != expected_epoch {
             return Ok(None);
         }
-        let (count, total_bytes) = extent.replicate_batch(records)?;
+        let (count, total_bytes, max_ts) = extent.replicate_batch(records)?;
+        self.raise_timestamp_floor(max_ts);
         let checksum_status = extent.try_verify_checksum();
         let last_offset = extent.last_offset();
         Ok(Some(ReplicateBatchResult {
@@ -851,8 +952,9 @@ impl Stream {
         if extent.epoch != expected_epoch {
             return Ok(None);
         }
-        let (count, total_bytes) =
+        let (count, total_bytes, max_ts) =
             extent.replicate_raw_batch(start_offset, start_byte_pos, record_count, raw_records)?;
+        self.raise_timestamp_floor(max_ts);
         let checksum_status = extent.try_verify_checksum();
         let last_offset = extent.last_offset();
         Ok(Some(ReplicateBatchResult {
@@ -968,6 +1070,7 @@ impl Stream {
         extent_id: ExtentId,
         offset: Offset,
         byte_pos: u64,
+        timestamp_ms: u64,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
         let inner = self.inner.read();
@@ -978,7 +1081,237 @@ impl Stream {
             }
             .build()
         })?;
-        extent.replicate(offset, byte_pos, payload)
+        let res = extent.replicate(offset, byte_pos, timestamp_ms, payload)?;
+        self.raise_timestamp_floor(timestamp_ms);
+        Ok(res)
+    }
+
+    /// Zero-copy wire-formatted read slice for `handle_read`: returns
+    /// `(emitted_count, payload_bytes, wire_bytes)` where `wire_bytes` is a direct
+    /// zero-copy slice of the extent's `ArenaBuffer` (`[len: u32 BE][timestamp_ms: u64 BE][payload]...`).
+    pub fn read_wire_slice(
+        &self,
+        extent_id: ExtentId,
+        offset: Offset,
+        count: u32,
+        max_bytes: usize,
+    ) -> Result<(u32, u64, Bytes), StorageError> {
+        if count == 0 {
+            return Ok((0, 0, Bytes::new()));
+        }
+        let inner = self.inner.read();
+        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {}: extent {} not found", self.id, extent_id),
+            }
+            .build()
+        })?;
+
+        if extent.is_corrupt() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} failed CRC32 verification (corrupt)",
+                    self.id, extent_id
+                ),
+            }
+            .build());
+        }
+
+        let end_offset = extent.next_offset().0;
+        if let Some(sealed_end) = extent.sealed_limit_end_offset()
+            && offset.0 >= extent.start_offset.0
+            && offset.0 < sealed_end
+            && offset.0 >= end_offset
+        {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} replica incomplete at offset {} (local_end={}, sealed_end={})",
+                    self.id, extent_id, offset.0, end_offset, sealed_end
+                ),
+            }
+            .build());
+        }
+        if offset.0 < extent.start_offset.0 || offset.0 >= end_offset {
+            return Ok((0, 0, Bytes::new()));
+        }
+
+        let seq = offset.0 - extent.start_offset.0;
+        let byte_pos = extent.index_lookup(seq).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("index lookup failed for offset {}", offset.0),
+            }
+            .build()
+        })?;
+        let max_readable = (end_offset - offset.0).min(count as u64) as u32;
+        Ok(extent.read_wire_slice(byte_pos, max_readable, max_bytes))
+    }
+
+    /// Read `count` records (with offset + timestamp_ms + payload) starting from
+    /// logical `offset` within the specified extent.
+    pub fn read_records(
+        &self,
+        extent_id: ExtentId,
+        offset: Offset,
+        count: u32,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let inner = self.inner.read();
+        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {}: extent {} not found", self.id, extent_id),
+            }
+            .build()
+        })?;
+
+        if extent.is_corrupt() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} failed CRC32 verification (corrupt)",
+                    self.id, extent_id
+                ),
+            }
+            .build());
+        }
+
+        let end_offset = extent.next_offset().0;
+        if let Some(sealed_end) = extent.sealed_limit_end_offset()
+            && offset.0 >= extent.start_offset.0
+            && offset.0 < sealed_end
+            && offset.0 >= end_offset
+        {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} replica incomplete at offset {} (local_end={}, sealed_end={})",
+                    self.id, extent_id, offset.0, end_offset, sealed_end
+                ),
+            }
+            .build());
+        }
+        if offset.0 < extent.start_offset.0 || offset.0 >= end_offset {
+            return Ok(Vec::new());
+        }
+
+        let seq = offset.0 - extent.start_offset.0;
+        let byte_pos = extent.index_lookup(seq).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("index lookup failed for offset {}", offset.0),
+            }
+            .build()
+        })?;
+        let max_readable = (end_offset - offset.0).min(count as u64) as u32;
+        extent.read_records(byte_pos, offset, max_readable)
+    }
+
+    /// Primary stream-level timestamp lookup fast path (used by MQTT `SUBSCRIBE`
+    /// and hot/idle queries without hitting Stream Manager or S3).
+    ///
+    /// Bounds visibility to the quorum-committed frontier (`CARBON-001`) and
+    /// returns `NeedSmFallback` only when `StorageClass::S3` has evicted or
+    /// prior-epoch history with `target_ts <= evicted_max_timestamp_ms`.
+    pub fn lookup_timestamp_primary(
+        &self,
+        epoch: Epoch,
+        standalone: bool,
+        target_ts: u64,
+    ) -> PrimaryTimestampLookup {
+        let inner = self.inner.read();
+        let local_max = inner.max_end_offset().0;
+        let epoch_start = inner
+            .extents
+            .iter()
+            .find(|e| e.epoch == epoch)
+            .map(|e| e.start_offset.0)
+            .unwrap_or(inner.latest_evicted_end_offset);
+
+        let quorum_end = if standalone {
+            local_max
+        } else {
+            self.ack_queue
+                .get()
+                .and_then(|aq| aq.committed_end_offset(epoch))
+                .map(|q| q.min(local_max))
+                .unwrap_or_else(|| epoch_start.min(local_max))
+        };
+
+        if inner.storage_class == StorageClass::S3
+            && inner.has_evicted_history
+            && target_ts <= inner.evicted_max_timestamp_ms
+        {
+            return PrimaryTimestampLookup::NeedSmFallback;
+        }
+
+        let trim = inner.trim_offset;
+        for ext in &inner.extents {
+            if ext.is_corrupt() {
+                continue;
+            }
+            if ext.start_offset.0 >= quorum_end {
+                break;
+            }
+            if ext.readable_end_offset().0 <= trim {
+                continue;
+            }
+            if let Some((offset, matched_ts)) =
+                ext.lookup_timestamp_in_range(trim, quorum_end, target_ts)
+            {
+                return PrimaryTimestampLookup::Resolved {
+                    offset,
+                    matched_timestamp_ms: Some(matched_ts),
+                };
+            }
+        }
+
+        PrimaryTimestampLookup::Resolved {
+            offset: Offset(quorum_end.max(trim)),
+            matched_timestamp_ms: None,
+        }
+    }
+
+    /// Extent-scoped in-memory timestamp lookup bounded by `[min_offset, max_offset)`.
+    /// Returns `Err` if the extent is absent from RAM, corrupt, or incomplete so the
+    /// caller can fall back to stateless S3 cold lookup or peer failover.
+    pub fn lookup_timestamp_extent(
+        &self,
+        extent_id: ExtentId,
+        min_offset: u64,
+        max_offset: u64,
+        target_ts: u64,
+    ) -> Result<Option<(Offset, u64)>, StorageError> {
+        let inner = self.inner.read();
+        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {}: extent {} not found", self.id, extent_id),
+            }
+            .build()
+        })?;
+        if extent.is_corrupt() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} failed CRC32 verification (corrupt)",
+                    self.id, extent_id
+                ),
+            }
+            .build());
+        }
+        let local_end = extent.readable_end_offset().0;
+        let expected_end = if max_offset > 0 {
+            max_offset
+        } else {
+            extent.sealed_limit_end_offset().unwrap_or(local_end)
+        };
+        if extent.is_sealed() && local_end < expected_end {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} replica incomplete (local_end={}, expected_end={})",
+                    self.id, extent_id, local_end, expected_end
+                ),
+            }
+            .build());
+        }
+        let upper = if max_offset > 0 { max_offset } else { u64::MAX };
+        Ok(extent.lookup_timestamp_in_range(min_offset, upper, target_ts))
     }
 
     /// Read `count` messages starting from the given logical `offset` within
@@ -1087,8 +1420,12 @@ impl Stream {
     }
 
     /// The last sealed extent at the given epoch.
-    /// Returns `(extent_id, start_offset, end_offset)` or None if no sealed extent exists at that epoch.
-    pub fn last_sealed_extent_at_epoch(&self, epoch: Epoch) -> Option<(ExtentId, u64, u64)> {
+    /// Returns `(extent_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms)`
+    /// or None if no sealed extent exists at that epoch.
+    pub fn last_sealed_extent_at_epoch(
+        &self,
+        epoch: Epoch,
+    ) -> Option<(ExtentId, u64, u64, u64, u64)> {
         let inner = self.inner.read();
         inner
             .extents
@@ -1096,23 +1433,37 @@ impl Stream {
             .rev()
             .find(|e| e.epoch == epoch && e.is_sealed())
             .map(|e| {
+                let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
                 (
                     e.id,
                     e.start_offset.0,
                     e.start_offset.0 + e.readable_count(),
+                    min_ts,
+                    max_ts,
                 )
             })
     }
 
     /// The highest flushed+evicted extent recorded for `epoch`, if any (`CARBON-003`).
-    pub fn last_evicted_extent_at_epoch(&self, epoch: Epoch) -> Option<(ExtentId, u64, u64)> {
+    pub fn last_evicted_extent_at_epoch(
+        &self,
+        epoch: Epoch,
+    ) -> Option<(ExtentId, u64, u64, u64, u64)> {
         let inner = self.inner.read();
         inner
             .latest_evicted_by_epoch
             .iter()
             .rev()
             .find(|(ep, _)| *ep == epoch)
-            .map(|(_, ev)| (ev.extent_id, ev.start_offset, ev.end_offset))
+            .map(|(_, ev)| {
+                (
+                    ev.extent_id,
+                    ev.start_offset,
+                    ev.end_offset,
+                    ev.min_timestamp_ms,
+                    ev.max_timestamp_ms,
+                )
+            })
     }
 
     /// The maximum offset (exclusive): the next offset that would be assigned.
@@ -1143,7 +1494,10 @@ impl Stream {
     /// are reported as `Sealed`; unsealed or unquorumed extents are reported as
     /// `Active` with `end_offset = start_offset` so non-quorum offsets never
     /// leak into MySQL metadata (`CARBON-001`).
-    pub fn report_extents(&self, epoch: Epoch) -> Vec<(ExtentId, Offset, u64, ExtentState)> {
+    pub fn report_extents(
+        &self,
+        epoch: Epoch,
+    ) -> Vec<(ExtentId, Offset, u64, ExtentState, u64, u64)> {
         let inner = self.inner.read();
         inner
             .extents
@@ -1152,9 +1506,24 @@ impl Stream {
             .map(|e| {
                 if e.is_sealed() && e.is_quorum_sealed() {
                     let end_offset = e.start_offset.0 + e.readable_count();
-                    (e.id, e.start_offset, end_offset, ExtentState::Sealed)
+                    let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
+                    (
+                        e.id,
+                        e.start_offset,
+                        end_offset,
+                        ExtentState::Sealed,
+                        min_ts,
+                        max_ts,
+                    )
                 } else {
-                    (e.id, e.start_offset, e.start_offset.0, ExtentState::Active)
+                    (
+                        e.id,
+                        e.start_offset,
+                        e.start_offset.0,
+                        ExtentState::Active,
+                        0,
+                        0,
+                    )
                 }
             })
             .collect()
@@ -1440,11 +1809,15 @@ impl Stream {
                 let evicted = inner.extents.remove(0);
                 let start_offset = evicted.start_offset.0;
                 let end_offset = start_offset + evicted.readable_count();
+                let (min_timestamp_ms, max_timestamp_ms) =
+                    evicted.timestamp_bounds().unwrap_or((0, 0));
                 inner.insert_evicted_meta(
                     EvictedExtentMeta {
                         extent_id: evicted.id,
                         start_offset,
                         end_offset,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
                     },
                     evicted.epoch,
                 );
@@ -1506,7 +1879,7 @@ impl Stream {
     pub fn unacked_quorum_sealed_extents(
         &self,
         epoch: Epoch,
-    ) -> Vec<(ExtentId, u64, u64, ExtentId, u32)> {
+    ) -> Vec<(ExtentId, u64, u64, ExtentId, u32, u64, u64)> {
         let inner = self.inner.read();
         let mut out = Vec::new();
         for (i, e) in inner.extents.iter().enumerate() {
@@ -1523,12 +1896,15 @@ impl Stream {
                     .filter(|next| next.epoch == epoch && next.id.0 == e.id.0 + 1)
                     .map(|next| (next.id, next.capacity()))
                     .unwrap_or((ExtentId(0), 0));
+                let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
                 out.push((
                     e.id,
                     e.start_offset.0,
                     e.start_offset.0 + e.readable_count(),
                     new_id,
                     new_cap,
+                    min_ts,
+                    max_ts,
                 ));
             }
         }
@@ -1741,6 +2117,9 @@ impl Stream {
             let mut inner = self.inner.write();
             inner.deferred_successor = None;
             inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
+            if inner.extents.is_empty() && start_offset.0 > 0 {
+                inner.has_evicted_history = true;
+            }
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
@@ -1822,6 +2201,9 @@ impl Stream {
             self.epoch.store(epoch.0, Ordering::Release);
             inner.deferred_successor = None;
             inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
+            if inner.extents.is_empty() && start_offset.0 > 0 {
+                inner.has_evicted_history = true;
+            }
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
@@ -1970,6 +2352,10 @@ impl Stream {
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::Skipped;
             };
+            let (min_timestamp_ms, max_timestamp_ms) = inner
+                .find_extent(active_id)
+                .and_then(|e| e.timestamp_bounds())
+                .unwrap_or((0, 0));
 
             // Compute next extent capacity based on seal reason.
             match reason {
@@ -2010,6 +2396,8 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
                     epoch,
                 });
                 drop(inner);
@@ -2018,6 +2406,8 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
                     epoch,
                 };
             };
@@ -2036,6 +2426,8 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
                     new_extent_id: new_id,
                     epoch,
                     new_extent_capacity: new_capacity,
@@ -2061,17 +2453,25 @@ impl Stream {
         let Some((start_offset, end_offset)) = inner.seal_extent(active_id, None) else {
             return SealOutcome::Skipped;
         };
+        let (min_timestamp_ms, max_timestamp_ms) = inner
+            .find_extent(active_id)
+            .and_then(|e| e.timestamp_bounds())
+            .unwrap_or((0, 0));
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
         inner.deferred_successor = Some(DeferredSuccessor {
             sealed_extent_id: active_id,
             start_offset,
             end_offset,
+            min_timestamp_ms,
+            max_timestamp_ms,
             epoch,
         });
         SealOutcome::SealedOnly {
             sealed_extent_id: active_id,
             start_offset,
             end_offset,
+            min_timestamp_ms,
+            max_timestamp_ms,
             epoch,
         }
     }
@@ -2113,6 +2513,8 @@ impl Stream {
                     sealed_extent_id: deferred.sealed_extent_id,
                     start_offset: deferred.start_offset,
                     end_offset: deferred.end_offset,
+                    min_timestamp_ms: deferred.min_timestamp_ms,
+                    max_timestamp_ms: deferred.max_timestamp_ms,
                     new_extent_id: new_id,
                     epoch: deferred.epoch,
                     new_extent_capacity: new_capacity,
@@ -2156,6 +2558,8 @@ pub struct SealNotification {
     pub sealed_extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
     pub new_extent_id: ExtentId,
     pub epoch: Epoch,
     /// The actual capacity of the newly created extent (adaptive sizing).
@@ -2173,6 +2577,8 @@ pub enum SealOutcome {
         sealed_extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
+        min_timestamp_ms: u64,
+        max_timestamp_ms: u64,
         epoch: Epoch,
     },
     /// No seal occurred (not primary, already sealed, tick not due, or tick seal
@@ -2659,6 +3065,7 @@ mod tests {
                     start_offset: 1,
                     end_offset: 2,
                     epoch: Epoch(0),
+                    ..
                 }
             ),
             "backpressure on ExtentFull should return SealedOnly with real ExtentId, got {result:?}"
@@ -2944,7 +3351,9 @@ mod tests {
         // Reading at or past the corrected seal boundary returns empty.
         assert!(stream.read(ExtentId(1), Offset(106), 5).unwrap().is_empty());
         // committed_data() must match exact byte length of the first 6 records.
-        let expected_bytes: usize = (0..6).map(|i| 4 + format!("rec-{i}").len()).sum();
+        let expected_bytes: usize = (0..6)
+            .map(|i| crate::extent::RECORD_HEADER_SIZE + format!("rec-{i}").len())
+            .sum();
         assert_eq!(
             stream.with_extent(ExtentId(1), |ext| ext.committed_data().len()),
             Some(expected_bytes)
@@ -3051,14 +3460,12 @@ mod tests {
         );
         assert_eq!(stream.inner.read().extents.len(), 2);
         assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());
-        assert_eq!(
-            stream.evicted_extent_meta(ExtentId(0)),
-            Some(EvictedExtentMeta {
-                extent_id: ExtentId(0),
-                start_offset: 0,
-                end_offset: 1,
-            })
-        );
+        let ev = stream.evicted_extent_meta(ExtentId(0)).unwrap();
+        assert_eq!(ev.extent_id, ExtentId(0));
+        assert_eq!(ev.start_offset, 0);
+        assert_eq!(ev.end_offset, 1);
+        assert!(ev.min_timestamp_ms > 0);
+        assert_eq!(ev.min_timestamp_ms, ev.max_timestamp_ms);
     }
 
     #[test]
@@ -3354,7 +3761,7 @@ mod tests {
 
         // Appends succeed immediately on extent 2.
         let (res, eid) = stream
-            .try_append_active(Bytes::from_static(b"after-resume"))
+            .try_append_active(Bytes::from_static(b"after-resume"), 1000)
             .unwrap();
         assert_eq!(eid, ExtentId(2));
         assert_eq!(res.offset, Offset(2));

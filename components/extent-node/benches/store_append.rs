@@ -53,6 +53,8 @@ async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_i
                         },
                     },
                     replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
                 },
                 None,
             ),

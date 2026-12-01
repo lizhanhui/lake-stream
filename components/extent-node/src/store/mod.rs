@@ -506,6 +506,8 @@ impl ExtentNodeStore {
                     end_offset,
                     new_extent_id,
                     new_extent_capacity,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
                 ) in stream.unacked_quorum_sealed_extents(epoch)
                 {
                     if update_tx
@@ -514,6 +516,8 @@ impl ExtentNodeStore {
                             sealed_extent_id,
                             start_offset,
                             end_offset,
+                            min_timestamp_ms,
+                            max_timestamp_ms,
                             new_extent_id,
                             new_extent_capacity,
                             epoch,
@@ -660,6 +664,7 @@ impl RequestHandler for ExtentNodeStore {
             }
             Opcode::Read => Some(self.handle_read(frame).await),
             Opcode::QueryOffset => Some(self.handle_query_offset(frame)),
+            Opcode::LookupTimestamp => Some(self.handle_lookup_timestamp(frame).await),
             Opcode::SealExtentNode => match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit { .. } => Some(self.handle_seal_commit(frame)),
                 _ => Some(self.handle_seal(frame).await),

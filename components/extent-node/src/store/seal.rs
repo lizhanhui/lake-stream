@@ -45,12 +45,18 @@ impl ExtentNodeStore {
         let extents = stream
             .report_extents(epoch)
             .into_iter()
-            .map(|(extent_id, start, end_offset, state)| ExtentSummary {
-                extent_id,
-                start_offset: start.0,
-                end_offset,
-                state,
-            })
+            .map(
+                |(extent_id, start, end_offset, state, min_timestamp_ms, max_timestamp_ms)| {
+                    ExtentSummary {
+                        extent_id,
+                        start_offset: start.0,
+                        end_offset,
+                        state,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
+                    }
+                },
+            )
             .collect();
 
         Frame::new(
@@ -156,31 +162,30 @@ impl ExtentNodeStore {
                 // No active extent — check whether this node holds sealed (or
                 // flushed+evicted) state for `epoch`. If it holds neither, fail
                 // closed with UnknownStream rather than fabricating `start_offset`.
-                let (extent_id, start_offset, end_offset) = if let Some(sealed) =
-                    stream.last_sealed_extent_at_epoch(epoch)
-                {
-                    if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
-                        stream.with_extent(sealed.0, |ext| {
-                            if !ext.is_flushed() {
-                                ext.mark_seal_flush_pending();
-                            }
-                        });
-                    }
-                    sealed
-                } else if let Some(evicted) = stream.last_evicted_extent_at_epoch(epoch) {
-                    evicted
-                } else {
-                    warn!(
-                        "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
-                        stream_id, epoch
-                    );
-                    return Frame::seal_extent_node_resp_error(
-                        request_id,
-                        stream_id,
-                        ErrorCode::UnknownStream,
-                        "replica state missing for epoch",
-                    );
-                };
+                let (extent_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms) =
+                    if let Some(sealed) = stream.last_sealed_extent_at_epoch(epoch) {
+                        if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                            stream.with_extent(sealed.0, |ext| {
+                                if !ext.is_flushed() {
+                                    ext.mark_seal_flush_pending();
+                                }
+                            });
+                        }
+                        sealed
+                    } else if let Some(evicted) = stream.last_evicted_extent_at_epoch(epoch) {
+                        evicted
+                    } else {
+                        warn!(
+                            "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
+                            stream_id, epoch
+                        );
+                        return Frame::seal_extent_node_resp_error(
+                            request_id,
+                            stream_id,
+                            ErrorCode::UnknownStream,
+                            "replica state missing for epoch",
+                        );
+                    };
                 let _ = stream;
                 let predecessors =
                     self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
@@ -193,6 +198,8 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
                     },
                     None,
                 );
@@ -202,6 +209,10 @@ impl ExtentNodeStore {
         match stream.seal(active_id, None) {
             Some((start_offset, end_offset)) => {
                 let sealed_extent_id = active_id;
+                let (min_timestamp_ms, max_timestamp_ms) = stream
+                    .with_extent(sealed_extent_id, |ext| ext.timestamp_bounds())
+                    .flatten()
+                    .unwrap_or((0, 0));
                 // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
                 // authoritative committed `end_offset` so local uncommitted records
                 // beyond quorum are never flushed to S3 under a mismatched key.
@@ -233,6 +244,8 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
                     },
                     None,
                 )
@@ -248,9 +261,11 @@ impl ExtentNodeStore {
                     });
                 }
                 let end_offset = stream.sealed_end_offset(active_id);
-                let start_offset = stream
-                    .with_extent(active_id, |e| e.start_offset.0)
-                    .unwrap_or(req_start_offset);
+                let (start_offset, (min_timestamp_ms, max_timestamp_ms)) = stream
+                    .with_extent(active_id, |e| {
+                        (e.start_offset.0, e.timestamp_bounds().unwrap_or((0, 0)))
+                    })
+                    .unwrap_or((req_start_offset, (0, 0)));
                 let _ = stream;
                 info!(
                     "extent {} for stream {} already sealed, returning end_offset={end_offset} idempotently",
@@ -269,6 +284,8 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
+                        min_timestamp_ms,
+                        max_timestamp_ms,
                     },
                     None,
                 )
@@ -292,16 +309,21 @@ impl ExtentNodeStore {
         let mut predecessors = Vec::new();
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
-            if let Some((start_offset, end_offset, state)) = stream.with_extent(eid, |ext| {
-                let start = ext.start_offset.0;
-                let end = start + ext.readable_count();
-                (start, end, ext.state())
-            }) {
+            if let Some((start_offset, end_offset, state, min_timestamp_ms, max_timestamp_ms)) =
+                stream.with_extent(eid, |ext| {
+                    let start = ext.start_offset.0;
+                    let end = start + ext.readable_count();
+                    let (min_ts, max_ts) = ext.timestamp_bounds().unwrap_or((0, 0));
+                    (start, end, ext.state(), min_ts, max_ts)
+                })
+            {
                 predecessors.push(ExtentSummary {
                     extent_id: eid,
                     start_offset,
                     end_offset,
                     state,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
                 });
             } else if let Some(ev) = stream.evicted_extent_meta(eid) {
                 predecessors.push(ExtentSummary {
@@ -309,6 +331,8 @@ impl ExtentNodeStore {
                     start_offset: ev.start_offset,
                     end_offset: ev.end_offset,
                     state: common::types::ExtentState::Flushed,
+                    min_timestamp_ms: ev.min_timestamp_ms,
+                    max_timestamp_ms: ev.max_timestamp_ms,
                 });
             }
             eid = ExtentId(eid.0 + 1);

@@ -907,6 +907,8 @@ impl StreamManagerClient {
                 sealed_extent_id,
                 start_offset,
                 end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
                 new_extent_id,
                 new_extent_capacity,
                 epoch,
@@ -921,6 +923,8 @@ impl StreamManagerClient {
                         end_offset: Offset(*end_offset),
                         new_extent_id: *new_extent_id,
                         new_extent_capacity: *new_extent_capacity,
+                        min_timestamp_ms: *min_timestamp_ms,
+                        max_timestamp_ms: *max_timestamp_ms,
                     },
                     None,
                 ),
@@ -951,6 +955,8 @@ impl StreamManagerClient {
                 start_offset,
                 end_offset,
                 s3_key,
+                min_timestamp_ms,
+                max_timestamp_ms,
             } => (
                 Frame::new(
                     VariableHeader::UpdateExtentFlushed {
@@ -961,6 +967,8 @@ impl StreamManagerClient {
                         start_offset: Offset(*start_offset),
                         end_offset: Offset(*end_offset),
                         s3_key: (!s3_key.is_empty()).then(|| s3_key.clone()),
+                        min_timestamp_ms: *min_timestamp_ms,
+                        max_timestamp_ms: *max_timestamp_ms,
                     },
                     None,
                 ),

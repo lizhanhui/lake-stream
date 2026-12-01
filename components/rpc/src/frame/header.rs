@@ -35,6 +35,7 @@ pub enum VariableHeader {
         epoch: Epoch,
         extent_id: ExtentId,
         offset: Offset,
+        timestamp_ms: u64,
     },
     AppendAckError {
         request_id: u32,
@@ -44,15 +45,15 @@ pub enum VariableHeader {
         error_code: ErrorCode,
     },
     /// Batched append frame whose bulk payload contains `record_count` contiguous
-    /// arena-formatted records (`[len: u32 BE][payload]...`).
+    /// client-formatted records (`[len: u32 BE][payload]...`).
     AppendBatch {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
         record_count: u32,
     },
-    /// Batch append acknowledgement returning the first assigned offset (`base_offset`)
-    /// and total `record_count`; record `i` received `base_offset + i`.
+    /// Batch append acknowledgement returning the first assigned offset (`base_offset`),
+    /// total `record_count`, and the Primary-assigned `timestamp_ms`; record `i` received `base_offset + i`.
     AppendBatchAck {
         request_id: u32,
         stream_id: StreamId,
@@ -60,6 +61,7 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         base_offset: Offset,
         record_count: u32,
+        timestamp_ms: u64,
     },
     Read {
         request_id: u32,
@@ -117,6 +119,8 @@ pub enum VariableHeader {
         end_offset: u64,
         /// Autonomous predecessor extents (`extent_id_from .. extent_id`) for SM reconciliation.
         predecessors: Vec<ExtentSummary>,
+        min_timestamp_ms: u64,
+        max_timestamp_ms: u64,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -170,6 +174,30 @@ pub enum VariableHeader {
         offset: Offset,
     },
     QueryOffsetRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
+    /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
+    /// When `extent_id` is `None`, queries the Primary across in-memory extents (fast path).
+    /// When `extent_id` is `Some`, queries that specific extent (hot RAM or cold S3 via `s3_key`).
+    LookupTimestamp {
+        request_id: u32,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        extent_id: Option<ExtentId>,
+        min_offset: u64,
+        max_offset: u64,
+        s3_key: Option<String>,
+    },
+    LookupTimestampResp {
+        request_id: u32,
+        stream_id: StreamId,
+        offset: Offset,
+        matched_timestamp_ms: Option<u64>,
+        need_sm_fallback: bool,
+    },
+    LookupTimestampRespError {
         request_id: u32,
         stream_id: StreamId,
         error_code: ErrorCode,
@@ -228,6 +256,10 @@ pub enum VariableHeader {
         config: StreamConfig,
         /// Secondary replica addresses (non-empty for Primary when RF >= 2).
         replica_addrs: Vec<String>,
+        /// Authoritative monotonic timestamp floor (`MAX(max_timestamp)` of prior sealed/flushed extents).
+        timestamp_floor_ms: u64,
+        /// Current stream `trim_offset` floor from retention GC.
+        trim_offset: u64,
     },
     RegisterExtentAck {
         request_id: u32,
@@ -259,6 +291,8 @@ pub enum VariableHeader {
         new_extent_id: ExtentId,
         /// Capacity of the newly created extent (may be different due to adaptive scaling).
         new_extent_capacity: u32,
+        min_timestamp_ms: u64,
+        max_timestamp_ms: u64,
     },
     /// Active extent progress report (UpdateExtent, flag=0x04).
     /// Request-response periodic update of current offset for observability.
@@ -284,6 +318,8 @@ pub enum VariableHeader {
         start_offset: Offset,
         end_offset: Offset,
         s3_key: Option<String>,
+        min_timestamp_ms: u64,
+        max_timestamp_ms: u64,
     },
     /// Successful acknowledgement for an `UpdateExtent*` lifecycle RPC.
     UpdateExtentAck {
@@ -328,9 +364,11 @@ pub enum VariableHeader {
         epoch: Epoch,
         offset: Offset,
         byte_pos: u64,
+        timestamp_ms: u64,
     },
     /// Batched primary→secondary replication frame whose bulk payload is a single
-    /// contiguous zero-copy arena slice (`[len: u32 BE][payload]...`) of `record_count` records.
+    /// contiguous zero-copy arena slice (`[len: u32 BE][timestamp_ms: u64 BE][payload]...`)
+    /// of `record_count` records.
     ForwardBatch {
         stream_id: StreamId,
         extent_id: ExtentId,
@@ -458,6 +496,25 @@ pub enum VariableHeader {
         offset: Offset,
         error_code: ErrorCode,
     },
+    SeekTimestamp {
+        request_id: u32,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+    },
+    SeekTimestampResp {
+        request_id: u32,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        trim_offset: u64,
+        exact_match: Option<(Offset, Option<u64>)>,
+        extents: Vec<ExtentInfo>,
+    },
+    SeekTimestampRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -489,6 +546,9 @@ impl VariableHeader {
             VariableHeader::QueryOffset { .. }
             | VariableHeader::QueryOffsetResp { .. }
             | VariableHeader::QueryOffsetRespError { .. } => Opcode::QueryOffset,
+            VariableHeader::LookupTimestamp { .. }
+            | VariableHeader::LookupTimestampResp { .. }
+            | VariableHeader::LookupTimestampRespError { .. } => Opcode::LookupTimestamp,
             VariableHeader::Connect { .. }
             | VariableHeader::ConnectAck { .. }
             | VariableHeader::ConnectAckError { .. } => Opcode::Connect,
@@ -529,6 +589,9 @@ impl VariableHeader {
             VariableHeader::Seek { .. }
             | VariableHeader::SeekResp { .. }
             | VariableHeader::SeekRespError { .. } => Opcode::Seek,
+            VariableHeader::SeekTimestamp { .. }
+            | VariableHeader::SeekTimestampResp { .. }
+            | VariableHeader::SeekTimestampRespError { .. } => Opcode::SeekTimestamp,
         }
     }
 }

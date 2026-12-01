@@ -242,7 +242,7 @@ async fn multi_sm_leadership_failover() {
     );
     for (i, msg) in messages.iter().enumerate() {
         assert_eq!(
-            msg.as_ref(),
+            msg.payload.as_ref(),
             format!("msg-{i}").as_bytes(),
             "message {i} content mismatch"
         );

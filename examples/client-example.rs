@@ -153,13 +153,13 @@ async fn main() {
 
     info!("[7] Read {} messages from Offset(0):", read_messages.len());
     for (i, msg) in read_messages.iter().enumerate() {
-        info!("    [{i}] {}", String::from_utf8_lossy(msg));
+        info!("    [{i}] {}", String::from_utf8_lossy(&msg.payload));
     }
 
     // Verify contents match.
     assert_eq!(read_messages.len(), messages.len());
     for (original, read) in messages.iter().zip(read_messages.iter()) {
-        assert_eq!(original.as_bytes(), &read[..]);
+        assert_eq!(original.as_bytes(), &read.payload[..]);
     }
     info!("    (verified: all messages match)");
 
@@ -222,14 +222,14 @@ async fn main() {
         info!(
             "    [{}] {}",
             start_offset as usize + i,
-            String::from_utf8_lossy(msg)
+            String::from_utf8_lossy(&msg.payload)
         );
     }
 
     // Verify.
     assert_eq!(read_new.len(), new_messages.len());
     for (original, read) in new_messages.iter().zip(read_new.iter()) {
-        assert_eq!(original.as_bytes(), &read[..]);
+        assert_eq!(original.as_bytes(), &read.payload[..]);
     }
     info!("    (verified: all messages match)");
 

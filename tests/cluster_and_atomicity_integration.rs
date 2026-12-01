@@ -104,8 +104,8 @@ async fn cluster_client_and_sm_atomicity() {
         .await
         .expect("ClusterClient routed read");
     assert_eq!(read_back.len(), 5);
-    assert_eq!(read_back[0].as_ref(), b"payload-0");
-    assert_eq!(read_back[4].as_ref(), b"payload-4");
+    assert_eq!(read_back[0].payload.as_ref(), b"payload-0");
+    assert_eq!(read_back[4].payload.as_ref(), b"payload-4");
 
     // ── 3. Concurrent epoch seals fence cleanly (no double bump) ──
     let c1 = StreamClient::connect(&sm_addr).await.unwrap();
@@ -135,15 +135,24 @@ async fn cluster_client_and_sm_atomicity() {
         .await
         .expect("ClusterClient::read should continue across extent boundaries");
     assert_eq!(across.len(), 6);
-    assert_eq!(across[0].as_ref(), b"payload-0");
-    assert_eq!(across[4].as_ref(), b"payload-4");
-    assert_eq!(across[5].as_ref(), b"after-seal");
+    assert_eq!(across[0].payload.as_ref(), b"payload-0");
+    assert_eq!(across[4].payload.as_ref(), b"payload-4");
+    assert_eq!(across[5].payload.as_ref(), b"after-seal");
 
     // ── 4. record_extent_sealed stores explicit start_offset directly ──
     assert!(
-        meta.record_extent_sealed(stream_id, Epoch(2), ExtentId(10), 500, 600, ExtentId(11))
-            .await
-            .unwrap()
+        meta.record_extent_sealed(
+            stream_id,
+            Epoch(2),
+            ExtentId(10),
+            500,
+            600,
+            1_000,
+            2_000,
+            ExtentId(11),
+        )
+        .await
+        .unwrap()
     );
     meta.reconcile_extents(
         stream_id,
@@ -164,9 +173,18 @@ async fn cluster_client_and_sm_atomicity() {
 
     // ── 5. record_extent_flushed persists s3_key and flushed_at ──
     let expected_key = format!("prod/data/{}/0_5.dat", stream_id.0);
-    meta.record_extent_flushed(stream_id, Epoch(1), extent_id, 0, 5, Some(&expected_key))
-        .await
-        .unwrap();
+    meta.record_extent_flushed(
+        stream_id,
+        Epoch(1),
+        extent_id,
+        0,
+        5,
+        Some(&expected_key),
+        0,
+        0,
+    )
+    .await
+    .unwrap();
 
     let pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)

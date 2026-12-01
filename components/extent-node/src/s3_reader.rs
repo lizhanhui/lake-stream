@@ -13,17 +13,17 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{ExtentId, StreamId};
+use common::types::{ExtentId, Offset, StreamId, StreamRecord};
 use lru::LruCache;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 
 use crate::s3::S3Client;
 use crate::s3_codec::{
-    DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, S3_EXTENT_HEADER_SIZE, S3ExtentHeader, chunk_byte_range,
-    decode_chunk_index, decode_chunk_records, s3_key,
+    CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, S3_EXTENT_HEADER_SIZE, S3ExtentHeader,
+    chunk_byte_range, decode_chunk_index, decode_chunk_max_timestamps, decode_chunk_records,
+    s3_key,
 };
 use crate::stream::EvictedExtentMeta;
 
@@ -72,11 +72,12 @@ impl RangeFetcher for S3Client {
     }
 }
 
-/// Cached S3 extent header + chunk index.
+/// Cached S3 extent header + chunk offset & max-timestamp indices.
 #[derive(Clone)]
 struct CachedIndex {
     header: S3ExtentHeader,
     chunk_offsets: Vec<u32>,
+    chunk_max_timestamps: Vec<u64>,
 }
 
 type HeaderCacheKey = (StreamId, ExtentId, Arc<str>);
@@ -91,7 +92,7 @@ pub struct S3ReadCacheStats {
 }
 
 struct ByteBoundedChunkCache {
-    lru: LruCache<ChunkCacheKey, (Arc<Vec<Bytes>>, usize)>,
+    lru: LruCache<ChunkCacheKey, (Arc<Vec<CachedRecord>>, usize)>,
     cached_bytes: usize,
     max_bytes: usize,
 }
@@ -106,11 +107,11 @@ impl ByteBoundedChunkCache {
         }
     }
 
-    fn get(&mut self, key: &ChunkCacheKey) -> Option<Arc<Vec<Bytes>>> {
+    fn get(&mut self, key: &ChunkCacheKey) -> Option<Arc<Vec<CachedRecord>>> {
         self.lru.get(key).map(|(recs, _)| Arc::clone(recs))
     }
 
-    fn insert(&mut self, key: ChunkCacheKey, recs: Arc<Vec<Bytes>>, entry_bytes: usize) {
+    fn insert(&mut self, key: ChunkCacheKey, recs: Arc<Vec<CachedRecord>>, entry_bytes: usize) {
         // Never exceed the byte budget even if a single giant chunk is larger than `max_bytes`.
         if self.max_bytes == 0 || entry_bytes > self.max_bytes {
             return;
@@ -198,7 +199,7 @@ impl S3ReadCache {
         meta: EvictedExtentMeta,
         offset: u64,
         count: u32,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         if count == 0 || offset < meta.start_offset || offset >= meta.end_offset {
             return Ok(Vec::new());
         }
@@ -206,6 +207,78 @@ impl S3ReadCache {
         let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
         self.read_extent_by_key(fetcher, &key, stream_id, meta.extent_id, offset, count)
             .await
+    }
+
+    /// Load and cache the header + chunk offset index + chunk max-timestamp index.
+    async fn load_index<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        key: &Arc<str>,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<Arc<CachedIndex>, StorageError> {
+        let header_key = (stream_id, extent_id, Arc::clone(key));
+        if let Some(idx) = self.headers.lock().get(&header_key).cloned() {
+            return Ok(idx);
+        }
+
+        let _permit = self.fetch_sem.acquire().await.map_err(|_| {
+            InternalSnafu {
+                message: "S3 read concurrency semaphore closed",
+            }
+            .build()
+        })?;
+        let initial = fetcher
+            .fetch_range(key, 0, INITIAL_INDEX_RANGE_BYTES - 1)
+            .await?;
+        let header = S3ExtentHeader::decode(&initial).map_err(|e| {
+            InternalSnafu {
+                message: format!("S3 header decode failed for {key}: {e}"),
+            }
+            .build()
+        })?;
+        if header.stream_id != stream_id.0 as u64 {
+            return Err(InternalSnafu {
+                message: format!(
+                    "S3 header stream_id mismatch for {key}: expected {}, found {}",
+                    stream_id.0, header.stream_id
+                ),
+            }
+            .build());
+        }
+
+        let indices_end = header.data_offset();
+        let indices_buf = if initial.len() >= indices_end {
+            initial[S3_EXTENT_HEADER_SIZE..indices_end].to_vec()
+        } else {
+            fetcher
+                .fetch_range(key, S3_EXTENT_HEADER_SIZE, indices_end - 1)
+                .await?
+        };
+        let offset_index_len = header.chunk_count as usize * 4;
+        let chunk_offsets = decode_chunk_index(&header, &indices_buf).map_err(|e| {
+            InternalSnafu {
+                message: format!("S3 chunk index decode failed for {key}: {e}"),
+            }
+            .build()
+        })?;
+        let chunk_max_timestamps =
+            decode_chunk_max_timestamps(&header, &indices_buf[offset_index_len..]).map_err(
+                |e| {
+                    InternalSnafu {
+                        message: format!("S3 chunk timestamp index decode failed for {key}: {e}"),
+                    }
+                    .build()
+                },
+            )?;
+
+        let idx = Arc::new(CachedIndex {
+            header,
+            chunk_offsets,
+            chunk_max_timestamps,
+        });
+        self.headers.lock().put(header_key, Arc::clone(&idx));
+        Ok(idx)
     }
 
     /// Load a single chunk via cache, single-flight coalescing, and bounded concurrency.
@@ -217,7 +290,7 @@ impl S3ReadCache {
         extent_id: ExtentId,
         cached_index: &CachedIndex,
         chunk_idx: u32,
-    ) -> Result<Arc<Vec<Bytes>>, StorageError> {
+    ) -> Result<Arc<Vec<CachedRecord>>, StorageError> {
         let cache_key = (stream_id, extent_id, Arc::clone(key), chunk_idx);
 
         loop {
@@ -317,7 +390,7 @@ impl S3ReadCache {
                 .build()
             })?;
 
-            let entry_bytes: usize = decoded.iter().map(|b| b.len()).sum();
+            let entry_bytes: usize = decoded.iter().map(|r| 8 + r.payload.len()).sum();
             let arc = Arc::new(decoded);
             self.chunks
                 .lock()
@@ -337,66 +410,15 @@ impl S3ReadCache {
         extent_id: ExtentId,
         offset: u64,
         count: u32,
-    ) -> Result<Vec<Bytes>, StorageError> {
+    ) -> Result<Vec<StreamRecord>, StorageError> {
         if count == 0 {
             return Ok(Vec::new());
         }
 
-        // 1. Load header + chunk index (cache-first, keyed by (stream_id, extent_id, s3_key)).
         let key_arc: Arc<str> = Arc::from(key);
-        let header_key = (stream_id, extent_id, Arc::clone(&key_arc));
-        let maybe_cached = self.headers.lock().get(&header_key).cloned();
-        let cached_index = match maybe_cached {
-            Some(idx) => idx,
-            None => {
-                let _permit = self.fetch_sem.acquire().await.map_err(|_| {
-                    InternalSnafu {
-                        message: "S3 read concurrency semaphore closed",
-                    }
-                    .build()
-                })?;
-                let initial = fetcher
-                    .fetch_range(key, 0, INITIAL_INDEX_RANGE_BYTES - 1)
-                    .await?;
-                let header = S3ExtentHeader::decode(&initial).map_err(|e| {
-                    InternalSnafu {
-                        message: format!("S3 header decode failed for {key}: {e}"),
-                    }
-                    .build()
-                })?;
-                if header.stream_id != stream_id.0 as u64 {
-                    return Err(InternalSnafu {
-                        message: format!(
-                            "S3 header stream_id mismatch for {key}: expected {}, found {}",
-                            stream_id.0, header.stream_id
-                        ),
-                    }
-                    .build());
-                }
-
-                let index_end = header.data_offset();
-                let index_buf = if initial.len() >= index_end {
-                    initial[S3_EXTENT_HEADER_SIZE..index_end].to_vec()
-                } else {
-                    fetcher
-                        .fetch_range(key, S3_EXTENT_HEADER_SIZE, index_end - 1)
-                        .await?
-                };
-                let chunk_offsets = decode_chunk_index(&header, &index_buf).map_err(|e| {
-                    InternalSnafu {
-                        message: format!("S3 chunk index decode failed for {key}: {e}"),
-                    }
-                    .build()
-                })?;
-
-                let idx = Arc::new(CachedIndex {
-                    header,
-                    chunk_offsets,
-                });
-                self.headers.lock().put(header_key, Arc::clone(&idx));
-                idx
-            }
-        };
+        let cached_index = self
+            .load_index(fetcher, &key_arc, stream_id, extent_id)
+            .await?;
 
         let header = &cached_index.header;
         if header.record_count == 0
@@ -420,7 +442,6 @@ impl S3ReadCache {
 
         let mut results = Vec::with_capacity(end_seq_exclusive - start_seq);
 
-        // 2. Load only the chunks intersecting [start_seq, end_seq_exclusive).
         for chunk_idx in first_chunk..=last_chunk {
             let chunk_records = self
                 .load_chunk(
@@ -437,11 +458,146 @@ impl S3ReadCache {
             let slice_start = start_seq.saturating_sub(chunk_base_seq);
             let slice_end = (end_seq_exclusive - chunk_base_seq).min(chunk_records.len());
             if slice_start < slice_end {
-                results.extend(chunk_records[slice_start..slice_end].iter().cloned());
+                for (i, rec) in chunk_records[slice_start..slice_end].iter().enumerate() {
+                    results.push(StreamRecord {
+                        offset: Offset(
+                            header.start_offset + (chunk_base_seq + slice_start + i) as u64,
+                        ),
+                        timestamp_ms: rec.timestamp_ms,
+                        payload: rec.payload.clone(),
+                    });
+                }
             }
         }
 
         Ok(results)
+    }
+
+    /// Cold-storage timestamp lookup on an evicted S3 extent via `EvictedExtentMeta`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_timestamp_extent<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        namespace: &str,
+        stream_id: StreamId,
+        meta: EvictedExtentMeta,
+        min_offset: u64,
+        max_offset: u64,
+        target_ts: u64,
+    ) -> Result<Option<(Offset, u64)>, StorageError> {
+        let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
+        let eff_max = if max_offset > 0 {
+            max_offset.min(meta.end_offset)
+        } else {
+            meta.end_offset
+        };
+        self.lookup_timestamp_by_key(
+            fetcher,
+            &key,
+            stream_id,
+            meta.extent_id,
+            min_offset,
+            eff_max,
+            target_ts,
+        )
+        .await
+    }
+
+    /// Statelessly resolve the smallest offset in `[max(start_offset, min_offset), min(end_offset, max_offset))`
+    /// with `record.timestamp_ms >= target_ts` in a flushed S3 extent.
+    ///
+    /// Performs 0 data-chunk fetches when `target_ts <= header.min_timestamp_ms`
+    /// (with `min_offset <= start_offset`) or `target_ts > header.max_timestamp_ms`,
+    /// and at most 1 chunk fetch otherwise (warming `S3ReadCache` for the follow-up `Read`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_timestamp_by_key<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        key: &str,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        min_offset: u64,
+        max_offset: u64,
+        target_ts: u64,
+    ) -> Result<Option<(Offset, u64)>, StorageError> {
+        let key_arc: Arc<str> = Arc::from(key);
+        let cached_index = self
+            .load_index(fetcher, &key_arc, stream_id, extent_id)
+            .await?;
+        let header = &cached_index.header;
+
+        let effective_end = if max_offset > 0 {
+            header.end_offset.min(max_offset)
+        } else {
+            header.end_offset
+        };
+        let lo_offset = header.start_offset.max(min_offset);
+        if header.record_count == 0 || header.index_interval == 0 || lo_offset >= effective_end {
+            return Ok(None);
+        }
+
+        // O(1) upper-bound rejection without touching any data chunk.
+        if target_ts > header.max_timestamp_ms {
+            return Ok(None);
+        }
+
+        // O(1) zero-chunk-fetch shortcut when the very first record satisfies `target_ts`.
+        if lo_offset == header.start_offset && target_ts <= header.min_timestamp_ms {
+            return Ok(Some((Offset(header.start_offset), header.min_timestamp_ms)));
+        }
+
+        let lo_seq = (lo_offset - header.start_offset) as usize;
+        let hi_seq =
+            ((effective_end - header.start_offset) as usize).min(header.record_count as usize);
+        if lo_seq >= hi_seq {
+            return Ok(None);
+        }
+
+        let interval = header.index_interval as usize;
+        let first_chunk = lo_seq / interval;
+        let last_chunk = (hi_seq - 1) / interval;
+        if last_chunk >= cached_index.chunk_max_timestamps.len() {
+            return Ok(None);
+        }
+
+        // Binary-search chunk max timestamps over [first_chunk..=last_chunk].
+        let ts_slice = &cached_index.chunk_max_timestamps[first_chunk..=last_chunk];
+        let rel_chunk = ts_slice.partition_point(|&chunk_max| chunk_max < target_ts);
+        if rel_chunk >= ts_slice.len() {
+            return Ok(None);
+        }
+        let target_chunk = (first_chunk + rel_chunk) as u32;
+
+        // Fetch only the single target chunk (warms S3ReadCache for immediate Read).
+        let chunk_records = self
+            .load_chunk(
+                fetcher,
+                &key_arc,
+                stream_id,
+                extent_id,
+                &cached_index,
+                target_chunk,
+            )
+            .await?;
+
+        let chunk_base_seq = target_chunk as usize * interval;
+        let slice_start = lo_seq.saturating_sub(chunk_base_seq);
+        let slice_end = hi_seq
+            .saturating_sub(chunk_base_seq)
+            .min(chunk_records.len());
+        if slice_start >= slice_end {
+            return Ok(None);
+        }
+        let visible = &chunk_records[slice_start..slice_end];
+        let pos = visible.partition_point(|r| r.timestamp_ms < target_ts);
+        if pos >= visible.len() {
+            return Ok(None);
+        }
+        let matched_seq = chunk_base_seq + slice_start + pos;
+        Ok(Some((
+            Offset(header.start_offset + matched_seq as u64),
+            visible[pos].timestamp_ms,
+        )))
     }
 }
 
@@ -450,6 +606,7 @@ mod tests {
     use super::*;
     use crate::extent::Extent;
     use crate::s3_codec::{Compression, encode_extent};
+    use bytes::Bytes;
     use common::types::{Epoch, Offset};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -508,6 +665,8 @@ mod tests {
                 extent_id: ExtentId(7),
                 start_offset: 100,
                 end_offset: 250,
+                min_timestamp_ms: 0,
+                max_timestamp_ms: 0,
             };
 
             // Read across chunk boundary (chunk 0 ends at seq 63 -> offset 163; chunk 1 starts at 164).
@@ -518,7 +677,8 @@ mod tests {
             assert_eq!(msgs.len(), 10);
             for (i, msg) in msgs.iter().enumerate() {
                 let expected = format!("cold-msg-{:04}", 60 + i);
-                assert_eq!(msg.as_ref(), expected.as_bytes());
+                assert_eq!(msg.offset, Offset(160 + i as u64));
+                assert_eq!(msg.payload.as_ref(), expected.as_bytes());
             }
             // 1 initial header+index fetch + 2 chunk range fetches = 3 calls.
             assert_eq!(fetcher.calls.load(Ordering::Relaxed), 3);
@@ -529,7 +689,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(msgs_cached.len(), 5);
-            assert_eq!(msgs_cached[0].as_ref(), b"cold-msg-0062");
+            assert_eq!(msgs_cached[0].payload.as_ref(), b"cold-msg-0062");
             assert_eq!(fetcher.calls.load(Ordering::Relaxed), 3);
         }
     }
@@ -568,8 +728,8 @@ mod tests {
                 .await
                 .expect("64 x 1 MiB records must decode cleanly on cold read");
             assert_eq!(msgs.len(), 64);
-            assert_eq!(msgs[0].len(), 1024 * 1024);
-            assert_eq!(msgs[63].len(), 1024 * 1024);
+            assert_eq!(msgs[0].payload.len(), 1024 * 1024);
+            assert_eq!(msgs[63].payload.len(), 1024 * 1024);
         }
     }
 
@@ -894,14 +1054,14 @@ mod tests {
             .read_extent_by_key(&fetcher, &key_a, StreamId(10), ExtentId(1), 0, 1)
             .await
             .unwrap();
-        assert_eq!(ra[0].as_ref(), b"payload-from-key-A");
+        assert_eq!(ra[0].payload.as_ref(), b"payload-from-key-A");
 
         // Same (StreamId(10), ExtentId(1)), different s3_key -> must NOT return cached key_a!
         let rb = cache
             .read_extent_by_key(&fetcher, &key_b, StreamId(10), ExtentId(1), 0, 1)
             .await
             .unwrap();
-        assert_eq!(rb[0].as_ref(), b"payload-from-key-B");
+        assert_eq!(rb[0].payload.as_ref(), b"payload-from-key-B");
 
         // Object whose header.stream_id == 99 read as StreamId(10) -> must fail!
         let err = cache
@@ -912,5 +1072,75 @@ mod tests {
             err.to_string().contains("stream_id mismatch"),
             "expected stream_id mismatch error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn cold_lookup_timestamp_zero_chunk_shortcut_and_single_chunk_warm_cache() {
+        let ext = Extent::with_capacity(ExtentId(9), Offset(100), 256 * 1024, Epoch(1));
+        for i in 0..150u64 {
+            // Chunk 0: seq 0..64, ts = 10_000 + (i / 2) * 10 (includes duplicate timestamps)
+            // Chunk 1: seq 64..128
+            // Chunk 2: seq 128..150
+            let ts = 10_000 + (i / 2) * 10;
+            ext.append_with_timestamp(Bytes::from(format!("rec-{i:03}")), ts)
+                .unwrap();
+        }
+        ext.seal(None);
+
+        let encoded = encode_extent(StreamId(21), &ext, Compression::Zstd);
+        let key = s3_key("ns", StreamId(21), 100, 250);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), encoded);
+        let fetcher = MockFetcher {
+            objects,
+            calls: AtomicUsize::new(0),
+            delay_ms: 0,
+        };
+        let cache = S3ReadCache::default();
+
+        // 1. target_ts <= min_timestamp_ms: 1 header+index fetch, 0 data-chunk fetches!
+        let res = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 9_000)
+            .await
+            .unwrap();
+        assert_eq!(res, Some((Offset(100), 10_000)));
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+
+        // 2. target_ts > max_timestamp_ms: 0 additional S3 fetches!
+        let res = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 99_999)
+            .await
+            .unwrap();
+        assert_eq!(res, None);
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+
+        // 3. target_ts inside chunk 1 (seq 70 & 71 both have ts = 10_000 + 35*10 = 10_350):
+        //    fetches ONLY chunk 1 (+1 S3 call) and returns the FIRST offset (170).
+        let res = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 10_350)
+            .await
+            .unwrap();
+        assert_eq!(res, Some((Offset(170), 10_350)));
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
+
+        // 4. Immediate follow-up Read at offset 170 hits the warm chunk cache (0 new S3 calls!).
+        let recs = cache
+            .read_extent_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 170, 2)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].offset, Offset(170));
+        assert_eq!(recs[0].timestamp_ms, 10_350);
+        assert_eq!(recs[0].payload.as_ref(), b"rec-070");
+        assert_eq!(recs[1].offset, Offset(171));
+        assert_eq!(recs[1].timestamp_ms, 10_350);
+
+        // 5. Respect min_offset (trim_offset) clamping inside chunk 1.
+        let trimmed = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 171, 250, 10_350)
+            .await
+            .unwrap();
+        assert_eq!(trimmed, Some((Offset(171), 10_350)));
     }
 }

@@ -306,7 +306,7 @@ async fn main() {
                     Ok(msgs) => {
                         ok_reads += 1;
                         for msg in msgs {
-                            if verify_payload(stream_id.0, &msg).is_err() {
+                            if verify_payload(stream_id.0, &msg.payload).is_err() {
                                 corrupt_records += 1;
                             } else {
                                 ok_records += 1;
@@ -637,7 +637,7 @@ async fn main() {
             for msg in batch {
                 let off = cursor;
                 cursor += 1;
-                match verify_payload(stream_id.0, &msg) {
+                match verify_payload(stream_id.0, &msg.payload) {
                     Ok((sid, seq)) => {
                         let actual_packed = pack_id(sid, seq);
                         if let Some(&expected_packed) = acked_map.get(&off) {

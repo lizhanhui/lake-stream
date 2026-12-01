@@ -847,6 +847,7 @@ dependencies = [
 name = "common"
 version = "0.14.0"
 dependencies = [
+ "bytes",
  "nix",
  "serde",
  "snafu",

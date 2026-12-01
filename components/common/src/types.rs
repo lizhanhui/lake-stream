@@ -1,5 +1,7 @@
 use std::fmt::{Display, Formatter, Result};
 
+use bytes::Bytes;
+
 /// Magic byte identifying our wire protocol.
 pub const MAGIC: u8 = 0xEF;
 
@@ -148,6 +150,8 @@ pub enum Opcode {
     QueryOffset = 0x08,
     /// Read messages. Flags: 0x00=request, 0x01=response, 0x80=error.
     Read = 0x0A,
+    /// Lookup offset by timestamp on ExtentNode. Flags: 0x00=request, 0x01=response, 0x80=error.
+    LookupTimestamp = 0x0C,
 
     // -- Lifecycle (0x10-0x1F): ExtentNode <-> StreamManager --
     /// ExtentNode Connect. Flags: 0x00=request, 0x01=ack, 0x80=error.
@@ -176,6 +180,8 @@ pub enum Opcode {
     DescribeExtent = 0x32,
     /// Seek: resolve offset to extent. Flags: 0x00=request, 0x01=response, 0x80=error.
     Seek = 0x34,
+    /// SeekTimestamp: resolve timestamp to extent/offset. Flags: 0x00=request, 0x01=response, 0x80=error.
+    SeekTimestamp = 0x36,
 }
 
 impl Opcode {
@@ -189,6 +195,7 @@ impl Opcode {
             0x07 => Some(Opcode::SealExtentNode),
             0x08 => Some(Opcode::QueryOffset),
             0x0A => Some(Opcode::Read),
+            0x0C => Some(Opcode::LookupTimestamp),
             // Lifecycle
             0x10 => Some(Opcode::Connect),
             0x12 => Some(Opcode::Disconnect),
@@ -202,6 +209,7 @@ impl Opcode {
             0x30 => Some(Opcode::DescribeStream),
             0x32 => Some(Opcode::DescribeExtent),
             0x34 => Some(Opcode::Seek),
+            0x36 => Some(Opcode::SeekTimestamp),
             _ => None,
         }
     }
@@ -333,6 +341,30 @@ pub struct NodeMetrics {
     pub bytes_written_per_sec: u64,
 }
 
+/// A single stream record returned by Read operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRecord {
+    /// Logical offset of this record within the stream.
+    pub offset: Offset,
+    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    pub timestamp_ms: u64,
+    /// Application payload bytes.
+    pub payload: Bytes,
+}
+
+/// Result of resolving a target millisecond timestamp to a stream offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampLookupResult {
+    /// - When `matched_timestamp_ms` is `Some(_)`: the smallest retained offset
+    ///   (`>= trim_offset`) whose `record.timestamp_ms >= target_timestamp_ms`.
+    /// - When `matched_timestamp_ms` is `None`: the stream's quorum-committed
+    ///   exclusive tail (`next_offset`), meaning all existing records have
+    ///   `timestamp_ms < target_timestamp_ms` (or the stream is empty).
+    pub offset: Offset,
+    /// Timestamp of the matched record at `offset`, or `None` if positioned at tail.
+    pub matched_timestamp_ms: Option<u64>,
+}
+
 /// Compact extent summary carried in `SealExtentNodeResp.predecessors` and
 /// `ReportExtentsResp.extents` for autonomous extent reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +373,8 @@ pub struct ExtentSummary {
     pub start_offset: u64,
     pub end_offset: u64,
     pub state: ExtentState,
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
 }
 
 /// Quorum-committed active extent progress entry carried in
@@ -365,6 +399,10 @@ pub struct ExtentInfo {
     /// Authoritative S3 object key when `state == ExtentState::Flushed`, enabling
     /// stateless cold reads on any live ExtentNode regardless of replica restarts.
     pub s3_key: Option<String>,
+    /// Minimum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
+    pub min_timestamp_ms: u64,
+    /// Maximum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
+    pub max_timestamp_ms: u64,
 }
 
 /// One replica of an extent with node health info.

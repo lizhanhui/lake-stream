@@ -50,6 +50,8 @@ fn from_fb_extent_summaries(
                 start_offset: s.start_offset(),
                 end_offset: s.end_offset(),
                 state: from_fb_extent_state(s.state()),
+                min_timestamp_ms: s.min_timestamp_ms(),
+                max_timestamp_ms: s.max_timestamp_ms(),
             })
             .collect(),
         None => Vec::new(),
@@ -83,6 +85,8 @@ fn from_fb_extent_infos(
                     epoch: Epoch(ext.epoch()),
                     replicas,
                     s3_key,
+                    min_timestamp_ms: ext.min_timestamp_ms(),
+                    max_timestamp_ms: ext.max_timestamp_ms(),
                 }
             })
             .collect(),
@@ -268,6 +272,7 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     offset: Offset(m.offset()),
+                    timestamp_ms: m.timestamp_ms(),
                 }
             }
             fb::Message::AppendAckError => {
@@ -298,6 +303,7 @@ impl Frame {
                     extent_id: ExtentId(m.extent_id()),
                     base_offset: Offset(m.base_offset()),
                     record_count: m.record_count(),
+                    timestamp_ms: m.timestamp_ms(),
                 }
             }
             fb::Message::Read => {
@@ -389,6 +395,8 @@ impl Frame {
                     start_offset: m.start_offset(),
                     end_offset: m.end_offset(),
                     predecessors: from_fb_extent_summaries(m.predecessors()),
+                    min_timestamp_ms: m.min_timestamp_ms(),
+                    max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
             fb::Message::SealExtentNodeRespError => {
@@ -482,6 +490,42 @@ impl Frame {
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }
+            fb::Message::LookupTimestamp => {
+                let m = meta.message_as_lookup_timestamp().ok_or_else(missing)?;
+                let extent_id = m.has_extent_id().then(|| ExtentId(m.extent_id()));
+                let s3_key = m.s3_key().filter(|s| !s.is_empty()).map(str::to_string);
+                VariableHeader::LookupTimestamp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    timestamp_ms: m.timestamp_ms(),
+                    extent_id,
+                    min_offset: m.min_offset(),
+                    max_offset: m.max_offset(),
+                    s3_key,
+                }
+            }
+            fb::Message::LookupTimestampResp => {
+                let m = meta
+                    .message_as_lookup_timestamp_resp()
+                    .ok_or_else(missing)?;
+                VariableHeader::LookupTimestampResp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    offset: Offset(m.offset()),
+                    matched_timestamp_ms: m.found().then(|| m.matched_timestamp_ms()),
+                    need_sm_fallback: m.need_sm_fallback(),
+                }
+            }
+            fb::Message::LookupTimestampRespError => {
+                let m = meta
+                    .message_as_lookup_timestamp_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::LookupTimestampRespError {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
             fb::Message::Connect => {
                 let m = meta.message_as_connect().ok_or_else(missing)?;
                 VariableHeader::Connect {
@@ -567,6 +611,8 @@ impl Frame {
                         policy: from_fb_policy(m.policy()),
                     },
                     replica_addrs,
+                    timestamp_floor_ms: m.timestamp_floor_ms(),
+                    trim_offset: m.trim_offset(),
                 }
             }
             fb::Message::RegisterExtentAck => {
@@ -608,6 +654,8 @@ impl Frame {
                     end_offset: Offset(m.end_offset()),
                     new_extent_id: ExtentId(m.new_extent_id()),
                     new_extent_capacity: m.new_extent_capacity(),
+                    min_timestamp_ms: m.min_timestamp_ms(),
+                    max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
             fb::Message::UpdateExtentProgress => {
@@ -655,6 +703,8 @@ impl Frame {
                     start_offset: Offset(m.start_offset()),
                     end_offset: Offset(m.end_offset()),
                     s3_key: m.s3_key().filter(|s| !s.is_empty()).map(str::to_string),
+                    min_timestamp_ms: m.min_timestamp_ms(),
+                    max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
             fb::Message::UpdateExtentAck => {
@@ -710,6 +760,7 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     offset: Offset(m.offset()),
                     byte_pos: m.byte_pos(),
+                    timestamp_ms: m.timestamp_ms(),
                 }
             }
             fb::Message::ForwardBatch => {
@@ -875,6 +926,44 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     offset: Offset(m.offset()),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::SeekTimestamp => {
+                let m = meta.message_as_seek_timestamp().ok_or_else(missing)?;
+                VariableHeader::SeekTimestamp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    timestamp_ms: m.timestamp_ms(),
+                }
+            }
+            fb::Message::SeekTimestampResp => {
+                let m = meta.message_as_seek_timestamp_resp().ok_or_else(missing)?;
+                let exact_match = if m.has_exact() {
+                    Some((
+                        Offset(m.exact_offset()),
+                        m.has_exact_timestamp().then(|| m.exact_timestamp_ms()),
+                    ))
+                } else {
+                    None
+                };
+                VariableHeader::SeekTimestampResp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    timestamp_ms: m.timestamp_ms(),
+                    trim_offset: m.trim_offset(),
+                    exact_match,
+                    extents: from_fb_extent_infos(m.extents()),
+                }
+            }
+            fb::Message::SeekTimestampRespError => {
+                let m = meta
+                    .message_as_seek_timestamp_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::SeekTimestampRespError {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    timestamp_ms: m.timestamp_ms(),
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }

@@ -149,6 +149,9 @@ impl Frame {
             | VariableHeader::QueryOffset { request_id, .. }
             | VariableHeader::QueryOffsetResp { request_id, .. }
             | VariableHeader::QueryOffsetRespError { request_id, .. }
+            | VariableHeader::LookupTimestamp { request_id, .. }
+            | VariableHeader::LookupTimestampResp { request_id, .. }
+            | VariableHeader::LookupTimestampRespError { request_id, .. }
             | VariableHeader::Connect { request_id, .. }
             | VariableHeader::ConnectAck { request_id }
             | VariableHeader::ConnectAckError { request_id, .. }
@@ -173,6 +176,9 @@ impl Frame {
             | VariableHeader::Seek { request_id, .. }
             | VariableHeader::SeekResp { request_id, .. }
             | VariableHeader::SeekRespError { request_id, .. }
+            | VariableHeader::SeekTimestamp { request_id, .. }
+            | VariableHeader::SeekTimestampResp { request_id, .. }
+            | VariableHeader::SeekTimestampRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -215,6 +221,9 @@ impl Frame {
             | VariableHeader::QueryOffset { stream_id, .. }
             | VariableHeader::QueryOffsetResp { stream_id, .. }
             | VariableHeader::QueryOffsetRespError { stream_id, .. }
+            | VariableHeader::LookupTimestamp { stream_id, .. }
+            | VariableHeader::LookupTimestampResp { stream_id, .. }
+            | VariableHeader::LookupTimestampRespError { stream_id, .. }
             | VariableHeader::RegisterExtentAck { stream_id, .. }
             | VariableHeader::RegisterExtentAckError { stream_id, .. }
             | VariableHeader::Watermark { stream_id, .. }
@@ -245,7 +254,10 @@ impl Frame {
             | VariableHeader::DescribeExtentRespError { stream_id, .. }
             | VariableHeader::Seek { stream_id, .. }
             | VariableHeader::SeekResp { stream_id, .. }
-            | VariableHeader::SeekRespError { stream_id, .. } => *stream_id,
+            | VariableHeader::SeekRespError { stream_id, .. }
+            | VariableHeader::SeekTimestamp { stream_id, .. }
+            | VariableHeader::SeekTimestampResp { stream_id, .. }
+            | VariableHeader::SeekTimestampRespError { stream_id, .. } => *stream_id,
             VariableHeader::RegisterExtent { config, .. } => config.stream_id,
             _ => StreamId(0),
         }
@@ -263,6 +275,7 @@ impl Frame {
             | VariableHeader::ReadRespError { offset, .. }
             | VariableHeader::SealStreamManagerResp { offset, .. }
             | VariableHeader::QueryOffsetResp { offset, .. }
+            | VariableHeader::LookupTimestampResp { offset, .. }
             | VariableHeader::Watermark { offset, .. }
             | VariableHeader::Forward { offset, .. }
             | VariableHeader::ForwardBatch {
@@ -385,6 +398,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeRespError { error_code, .. }
             | VariableHeader::CreateStreamRespError { error_code, .. }
             | VariableHeader::QueryOffsetRespError { error_code, .. }
+            | VariableHeader::LookupTimestampRespError { error_code, .. }
             | VariableHeader::ConnectAckError { error_code, .. }
             | VariableHeader::DisconnectAckError { error_code, .. }
             | VariableHeader::HeartbeatError { error_code, .. }
@@ -393,6 +407,7 @@ impl Frame {
             | VariableHeader::DescribeStreamRespError { error_code, .. }
             | VariableHeader::DescribeExtentRespError { error_code, .. }
             | VariableHeader::SeekRespError { error_code, .. }
+            | VariableHeader::SeekTimestampRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -416,6 +431,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeRespError { .. }
             | VariableHeader::CreateStreamRespError { .. }
             | VariableHeader::QueryOffsetRespError { .. }
+            | VariableHeader::LookupTimestampRespError { .. }
             | VariableHeader::ConnectAckError { .. }
             | VariableHeader::DisconnectAckError { .. }
             | VariableHeader::HeartbeatError { .. }
@@ -424,6 +440,7 @@ impl Frame {
             | VariableHeader::DescribeStreamRespError { .. }
             | VariableHeader::DescribeExtentRespError { .. }
             | VariableHeader::SeekRespError { .. }
+            | VariableHeader::SeekTimestampRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -434,6 +451,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeResp { .. }
             | VariableHeader::CreateStreamResp { .. }
             | VariableHeader::QueryOffsetResp { .. }
+            | VariableHeader::LookupTimestampResp { .. }
             | VariableHeader::ConnectAck { .. }
             | VariableHeader::DisconnectAck { .. }
             | VariableHeader::HeartbeatAck { .. }
@@ -442,6 +460,7 @@ impl Frame {
             | VariableHeader::DescribeStreamResp { .. }
             | VariableHeader::DescribeExtentResp { .. }
             | VariableHeader::SeekResp { .. }
+            | VariableHeader::SeekTimestampResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

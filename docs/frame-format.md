@@ -129,12 +129,13 @@ Variable Header:
   [epoch        : u32]    -- epoch at append time (diagnostics)
   [extent_id    : u32]    -- extent that was appended to (diagnostics)
   [offset       : u64]    -- assigned logical sequence number
+  [timestamp_ms : u64]    -- server-assigned monotonic LogAppendTime (Unix ms)
 No Payload.
 ```
 
 **Batch Request (`AppendBatch`, flag=0x00): Client -> Primary**
 
-Contiguous batch append carrying `record_count` arena-formatted records (`[len: u32 BE][payload]...`) in the bulk payload section (used by `StreamClient::append_batch()` and zero-linger auto-coalescing).
+Contiguous batch append carrying `record_count` client-formatted records (`[len: u32 BE][payload]...`) in the bulk payload section (used by `StreamClient::append_batch()` and zero-linger auto-coalescing).
 
 ```
 FlatBuffers Message::AppendBatch:
@@ -156,6 +157,7 @@ FlatBuffers Message::AppendBatchAck:
   extent_id    : uint32    -- extent that was appended to
   base_offset  : uint64    -- assigned logical offset of first record in batch
   record_count : uint32    -- number of committed records
+  timestamp_ms : uint64    -- server-assigned monotonic LogAppendTime (Unix ms) for the batch
 No Bulk Payload.
 ```
 
@@ -440,8 +442,8 @@ Variable Header:
   [offset       : u64]    -- starting offset of the returned batch
   [count        : u32]    -- actual number of messages returned
 Payload:
-  [payload_len  : u32]    -- total length of all encoded messages
-  [payload      : bytes]  -- repeated [msg_len:u32][msg_bytes] per message
+  [payload_len  : u32]    -- total length of all encoded records
+  [payload      : bytes]  -- repeated [msg_len:u32 BE][timestamp_ms:u64 BE][msg_bytes] per record
 ```
 
 **Error (flag=0x80): EN -> Client**
@@ -457,6 +459,38 @@ Variable Header:
 Payload:
   [payload_len : u32]
   [payload     : bytes]  -- human-readable error message
+```
+
+##### 0x0C LOOKUP_TIMESTAMP (Client <-> Extent Node)
+
+Resolve the earliest offset whose `timestamp_ms >= target_timestamp_ms`. Supports both **stream-scoped Primary fast path** (`has_extent_id = false`, 1 RTT with 0 MySQL/S3 calls for MQTT `SUBSCRIBE`) and **extent-scoped RAM / stateless S3 cold lookup** (`has_extent_id = true`, optional `s3_key`).
+
+```fbs
+table LookupTimestamp {
+    request_id: uint32;
+    stream_id: uint32;
+    timestamp_ms: uint64;
+    has_extent_id: bool = false;
+    extent_id: uint32 = 0;
+    min_offset: uint64 = 0;
+    max_offset: uint64 = 0;
+    s3_key: string;
+}
+
+table LookupTimestampResp {
+    request_id: uint32;
+    stream_id: uint32;
+    offset: uint64;
+    matched_timestamp_ms: uint64 = 0;
+    found: bool = false;
+    need_sm_fallback: bool = false;
+}
+
+table LookupTimestampRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
 ```
 
 **Lifecycle (0x10-0x1F) -- Extent Node <-> Stream Manager**
@@ -914,7 +948,38 @@ Payload:
 
 For sealed/flushed extents: `start_offset <= offset < end_offset`. For the active extent: `offset >= start_offset` (end_offset equals start_offset in metadata until sealed).
 
-**ExtentInfo** FlatBuffers table (shared by `DescribeStreamResp.extents`, `DescribeExtentResp.extents`, and `SeekResp.extents`; no `bulk_payload`):
+##### 0x36 SEEK_TIMESTAMP (Client <-> Stream Manager)
+
+Resolve a target millisecond timestamp against MySQL `extent` metadata (`min_timestamp`, `max_timestamp`) and `stream.trim_offset`, returning either an immediate exact offset (`has_exact = true`, avoiding EN/S3 calls) or the candidate `ExtentInfo`.
+
+```fbs
+table SeekTimestamp {
+    request_id: uint32;
+    stream_id: uint32;
+    timestamp_ms: uint64;
+}
+
+table SeekTimestampResp {
+    request_id: uint32;
+    stream_id: uint32;
+    timestamp_ms: uint64;
+    trim_offset: uint64 = 0;
+    has_exact: bool = false;
+    exact_offset: uint64 = 0;
+    has_exact_timestamp: bool = false;
+    exact_timestamp_ms: uint64 = 0;
+    extents: [ExtentInfo];
+}
+
+table SeekTimestampRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    timestamp_ms: uint64;
+    error_code: ErrorCode = InternalError;
+}
+```
+
+**ExtentInfo** FlatBuffers table (shared by `DescribeStreamResp.extents`, `DescribeExtentResp.extents`, `SeekResp.extents`, and `SeekTimestampResp.extents`; no `bulk_payload`):
 
 ```fbs
 table ReplicaDetail {
@@ -931,5 +996,7 @@ table ExtentInfo {
     epoch: uint32;
     replicas: [ReplicaDetail];
     s3_key: string;    // canonical S3 object key when state == Flushed (omitted if absent)
+    min_timestamp_ms: uint64 = 0;
+    max_timestamp_ms: uint64 = 0;
 }
 ```
