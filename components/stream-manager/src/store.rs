@@ -122,8 +122,14 @@ impl EnClientPool {
     }
 
     async fn get(&self, addr: &str) -> Result<Arc<client::StreamClient>, StorageError> {
-        if let Some(existing) = self.clients.lock().await.get(addr).cloned() {
-            return Ok(existing);
+        {
+            let mut map = self.clients.lock().await;
+            if let Some(existing) = map.get(addr) {
+                if !existing.is_closed() {
+                    return Ok(Arc::clone(existing));
+                }
+                map.remove(addr);
+            }
         }
         let fresh = Arc::new(
             client::StreamClient::connect_with_timeouts(
@@ -134,10 +140,13 @@ impl EnClientPool {
             .await?,
         );
         let mut map = self.clients.lock().await;
-        let entry = map
-            .entry(addr.to_string())
-            .or_insert_with(|| Arc::clone(&fresh));
-        Ok(Arc::clone(entry))
+        match map.get(addr) {
+            Some(existing) if !existing.is_closed() => Ok(Arc::clone(existing)),
+            _ => {
+                map.insert(addr.to_string(), Arc::clone(&fresh));
+                Ok(fresh)
+            }
+        }
     }
 
     async fn evict(&self, addr: &str, failed: &Arc<client::StreamClient>) {
@@ -150,7 +159,12 @@ impl EnClientPool {
     /// Send a request-response frame over a pooled connection, retrying once on
     /// stale pooled `StorageError::Network`.
     async fn send_request(&self, addr: &str, frame: Frame) -> Result<Frame, StorageError> {
-        let had_pooled = self.clients.lock().await.contains_key(addr);
+        let had_pooled = self
+            .clients
+            .lock()
+            .await
+            .get(addr)
+            .is_some_and(|c| !c.is_closed());
         let c = self.get(addr).await?;
         match c.send_frame(frame.clone()).await {
             Ok(resp) => Ok(resp),

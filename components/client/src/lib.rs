@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -21,7 +21,7 @@ use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
 
@@ -61,10 +61,31 @@ enum PendingWaiter {
 
 type PendingMap = HashMap<u32, PendingWaiter, IdentityBuildHasher>;
 
+struct PendingState {
+    map: PendingMap,
+    closed: bool,
+}
+
 struct Inner {
     write_tx: mpsc::Sender<Frame>,
-    pending: SyncMutex<PendingMap>,
+    pending: SyncMutex<PendingState>,
     next_request_id: AtomicU32,
+    closed: AtomicBool,
+    close_notify: Notify,
+}
+
+impl Inner {
+    /// Atomically mark this connection closed and fail all pending waiters.
+    ///
+    /// Serialized under the `pending` lock so `send_request` can never insert
+    /// a waiter after `reader_task` or `writer_task` has drained the map.
+    fn close_and_fail_pending(&self, msg: &str) {
+        let mut state = self.pending.lock();
+        state.closed = true;
+        self.closed.store(true, Ordering::Release);
+        StreamClient::fail_pending_map(&mut state.map, msg);
+        self.close_notify.notify_waiters();
+    }
 }
 
 /// A client for communicating with an Extent Node or Stream Manager.
@@ -126,8 +147,13 @@ impl StreamClient {
 
         let inner = Arc::new(Inner {
             write_tx,
-            pending: SyncMutex::new(HashMap::with_hasher(IdentityBuildHasher)),
+            pending: SyncMutex::new(PendingState {
+                map: HashMap::with_hasher(IdentityBuildHasher),
+                closed: false,
+            }),
             next_request_id: AtomicU32::new(1),
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
         });
 
         let writer_handle =
@@ -143,6 +169,11 @@ impl StreamClient {
         })
     }
 
+    /// Returns `true` once the underlying TCP connection has closed or errored.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
     /// Background writer task: drains queued frames, transparently auto-coalesces
     /// consecutive same-`(stream_id, epoch)` `Append` frames into a single
     /// `AppendBatch` (zero linger delay), and transmits via zero-copy `writev`.
@@ -155,7 +186,18 @@ impl StreamClient {
         let mut drained: Vec<Frame> = Vec::with_capacity(64);
         let mut out_frames: Vec<Frame> = Vec::with_capacity(64);
 
-        while let Some(first) = write_rx.recv().await {
+        loop {
+            let first = tokio::select! {
+                biased;
+                _ = inner.close_notify.notified() => break,
+                maybe = write_rx.recv() => match maybe {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            if inner.closed.load(Ordering::Acquire) {
+                break;
+            }
             drained.clear();
             drained.push(first);
             while let Ok(next) = write_rx.try_recv() {
@@ -202,10 +244,14 @@ impl StreamClient {
                         let mut count = 0u32;
 
                         {
-                            let mut pending = inner.pending.lock();
+                            let mut state = inner.pending.lock();
+                            if state.closed {
+                                break;
+                            }
                             for frame in &drained[idx..end] {
                                 let orig_id = frame.request_id();
-                                if let Some(PendingWaiter::Single(tx)) = pending.remove(&orig_id) {
+                                if let Some(PendingWaiter::Single(tx)) = state.map.remove(&orig_id)
+                                {
                                     let bytes = frame.payload.as_deref().unwrap_or(&[]);
                                     packed.put_u32(bytes.len() as u32);
                                     packed.extend_from_slice(bytes);
@@ -214,7 +260,9 @@ impl StreamClient {
                                 }
                             }
                             if count > 0 {
-                                pending.insert(batch_req_id, PendingWaiter::Coalesced(waiters));
+                                state
+                                    .map
+                                    .insert(batch_req_id, PendingWaiter::Coalesced(waiters));
                             }
                         }
 
@@ -239,13 +287,20 @@ impl StreamClient {
                 idx += 1;
             }
 
+            if inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+
             if let Err(e) =
                 write_frames_vectored(&mut write_half, &mut header_buf, &out_frames).await
             {
                 warn!("StreamClient writer error: {e}");
-                break;
+                inner.close_and_fail_pending(&format!("connection write error: {e}"));
+                return;
             }
         }
+
+        inner.close_and_fail_pending("connection closed");
     }
 
     fn fail_pending_map(pending: &mut PendingMap, msg: &str) {
@@ -278,7 +333,7 @@ impl StreamClient {
             match framed_read.next().await {
                 Some(Ok(frame)) => {
                     let request_id = frame.request_id();
-                    let waiter = inner.pending.lock().remove(&request_id);
+                    let waiter = inner.pending.lock().map.remove(&request_id);
                     match waiter {
                         Some(PendingWaiter::Single(tx)) => {
                             // Ignore send error: caller may have timed out and dropped the receiver.
@@ -327,13 +382,11 @@ impl StreamClient {
                 }
                 Some(Err(e)) => {
                     warn!("StreamClient reader error: {e}");
-                    let mut pending = inner.pending.lock();
-                    Self::fail_pending_map(&mut pending, &format!("connection read error: {e}"));
+                    inner.close_and_fail_pending(&format!("connection read error: {e}"));
                     break;
                 }
                 None => {
-                    let mut pending = inner.pending.lock();
-                    Self::fail_pending_map(&mut pending, "connection closed");
+                    inner.close_and_fail_pending("connection closed");
                     break;
                 }
             }
@@ -350,16 +403,23 @@ impl StreamClient {
         let request_id = frame.request_id();
         let (tx, rx) = oneshot::channel();
 
-        // Insert into pending map BEFORE sending to avoid race with reader task.
-        self.inner
-            .pending
-            .lock()
-            .insert(request_id, PendingWaiter::Single(tx));
+        // Check closed state and insert into pending map under the same lock as
+        // `close_and_fail_pending` so a waiter can never be orphaned after EOF/error.
+        {
+            let mut state = self.inner.pending.lock();
+            if state.closed {
+                return Err(NetworkSnafu {
+                    message: "connection closed",
+                }
+                .build());
+            }
+            state.map.insert(request_id, PendingWaiter::Single(tx));
+        }
 
         // Send the frame to the writer task.
         if self.inner.write_tx.send(frame).await.is_err() {
             // Writer task is gone — clean up and report.
-            self.inner.pending.lock().remove(&request_id);
+            self.inner.pending.lock().map.remove(&request_id);
             return Err(NetworkSnafu {
                 message: "connection closed",
             }
@@ -370,7 +430,7 @@ impl StreamClient {
         match tokio::time::timeout(self.request_timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_recv_err)) => {
-                // Sender was dropped (reader task died).
+                // Sender was dropped (reader/writer task died).
                 Err(NetworkSnafu {
                     message: "connection closed",
                 }
@@ -380,9 +440,9 @@ impl StreamClient {
                 // Timed out — `timeout` already dropped `rx`, so `tx.is_closed()`
                 // reflects our departure. Clean up our single slot or any
                 // fully-timed-out `PendingWaiter::Coalesced` batch (`CARBON-014`).
-                let mut pending = self.inner.pending.lock();
-                if pending.remove(&request_id).is_none() {
-                    pending.retain(|_, waiter| match waiter {
+                let mut state = self.inner.pending.lock();
+                if state.map.remove(&request_id).is_none() {
+                    state.map.retain(|_, waiter| match waiter {
                         PendingWaiter::Single(tx) => !tx.is_closed(),
                         PendingWaiter::Coalesced(waiters) => {
                             waiters.iter().any(|(_, tx)| !tx.is_closed())
@@ -405,6 +465,12 @@ impl StreamClient {
     /// Send a raw frame without waiting for a response (fire-and-forget).
     /// Used for async notifications like NOTIFY_SEALED_EXTENT.
     pub async fn send_frame_no_response(&self, frame: Frame) -> Result<(), StorageError> {
+        if self.is_closed() {
+            return Err(NetworkSnafu {
+                message: "connection closed",
+            }
+            .build());
+        }
         self.inner.write_tx.send(frame).await.map_err(|e| {
             NetworkSnafu {
                 message: format!("send failed: {e}"),
@@ -1091,8 +1157,14 @@ impl ClusterClient {
     }
 
     async fn get_sm_client(&self) -> Result<Arc<StreamClient>, StorageError> {
-        if let Some(existing) = self.sm_client.lock().await.clone() {
-            return Ok(existing);
+        {
+            let mut slot = self.sm_client.lock().await;
+            if let Some(existing) = slot.as_ref() {
+                if !existing.is_closed() {
+                    return Ok(Arc::clone(existing));
+                }
+                *slot = None;
+            }
         }
         let mut last_err = None;
         for addr in &self.sm_addrs {
@@ -1128,8 +1200,14 @@ impl ClusterClient {
         &self,
         addr: &str,
     ) -> Result<Arc<StreamClient>, StorageError> {
-        if let Some(existing) = self.en_pool.lock().await.get(addr).cloned() {
-            return Ok(existing);
+        {
+            let mut pool = self.en_pool.lock().await;
+            if let Some(existing) = pool.get(addr) {
+                if !existing.is_closed() {
+                    return Ok(Arc::clone(existing));
+                }
+                pool.remove(addr);
+            }
         }
         let client = Arc::new(
             StreamClient::connect_with_timeouts(addr, self.connect_timeout, self.request_timeout)
@@ -1840,12 +1918,105 @@ mod tests {
             );
         }
 
-        let remaining = client.inner.pending.lock().len();
+        let remaining = client.inner.pending.lock().map.len();
         assert_eq!(
             remaining, 0,
             "CARBON-014: inner.pending must have 0 leaked entries after coalesced append timeouts"
         );
 
         blackhole.abort();
+    }
+
+    /// Regression test for the stale-socket EOF-before-send race:
+    /// When the remote server closes the TCP connection while no request is in
+    /// flight (`reader_task` exits on EOF), a subsequent `send_request()` must
+    /// fail immediately with `StorageError::Network` instead of stalling for
+    /// the full `request_timeout`.
+    #[tokio::test]
+    async fn send_request_fails_fast_after_peer_eof_without_waiting_for_timeout() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let accept_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            // Immediately close server side cleanly (TCP FIN) with no in-flight requests.
+            drop(sock);
+        });
+
+        let client = StreamClient::connect_with_timeouts(
+            &addr,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("connect to ephemeral listener");
+
+        accept_task.await.unwrap();
+        // Give reader_task a moment to observe EOF and exit.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            client.is_closed(),
+            "client must mark itself closed after peer EOF"
+        );
+
+        let t0 = std::time::Instant::now();
+        let res = client
+            .append(StreamId(1), Epoch(1), Bytes::from_static(b"after-eof"))
+            .await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            matches!(res, Err(StorageError::Network { .. })),
+            "expected fast Network error after peer EOF, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected fast failure (<200ms), but waited {elapsed:?} (request_timeout=5s)"
+        );
+        assert_eq!(client.inner.pending.lock().map.len(), 0);
+    }
+
+    /// Regression test for `writer_task` failing with a write error while a
+    /// request is already registered in `inner.pending`: `writer_task` must
+    /// drain `pending` immediately rather than leaving the caller to time out.
+    #[tokio::test]
+    async fn send_request_fails_fast_when_peer_drops_concurrently() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(sock);
+        });
+
+        let client = StreamClient::connect_with_timeouts(
+            &addr,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("connect");
+
+        let t0 = std::time::Instant::now();
+        let res = client
+            .append(StreamId(2), Epoch(1), Bytes::from_static(b"in-flight"))
+            .await;
+        let elapsed = t0.elapsed();
+
+        server.await.unwrap();
+        assert!(
+            matches!(res, Err(StorageError::Network { .. })),
+            "expected Network error when peer drops, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected fast failure (<300ms), but waited {elapsed:?}"
+        );
+        assert_eq!(client.inner.pending.lock().map.len(), 0);
     }
 }
