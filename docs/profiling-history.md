@@ -252,3 +252,50 @@ Profiled after completing all four production-readiness review rounds (`b03366b.
 | **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | `69,067`\* | `269.80 MB/s`\* (`809.4 MB/s` repl.) | `363.8 MB/s`\* | `26.7k` / **`32.5k` (`127.0 MB/s`)** (`3.4 ms` avg) | `15` | `141 / 141` (`100%`) | `2.58 / 1.84 / 1.98 GiB` |
 
 \* 4 KiB sustained rate on `tx1` + `tx2` was bounded by both nodes sharing `tx1`'s single Silo disk (~200 MB/s combined); `tx3` on its dedicated local Silo matched pre-remediation throughput (`200.5 MB/s` RF=2 peak, `171.5k ops/s` 1 KiB peak), and all **`599 / 599` (`100%`)** flushed extents persisted valid `s3_key` entries.
+
+---
+
+## Post-Simplification Profile (`ae64d4b`, Superseded by `b2da499`)
+
+Baseline profiled prior to `CARBON-015`, 12-byte `LogAppendTime` record timestamps (`9399fd6`), and the RocksDB-style v4 SST S3 extent format (`db4533c` / `b2da499`).
+
+### Micro-Benchmarks (`store_append_single` @ `ae64d4b`, `hasher` @ `fb5e355`)
+
+| Benchmark | Payload / Case | Latency (Median) | Throughput |
+|-----------|----------------|-----------------:|-----------:|
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.56 µs`** | `39.14 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.61 µs`** | `151.78 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.02 µs`** | `483.43 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`2.76 µs`** | **`1.38 GiB/s`** |
+| `hasher_lookup` (Identity vs SipHash) | `StreamId` lookup | **`12.8–12.9 ns`** | vs `23.2–23.5 ns` (SipHash) |
+
+### Loopback End-to-End (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
+
+| Benchmark | Payload | Commit | Duration | Active Avg / Steady | Peak 5s | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|--------|----------|---------------------|---------|-----|-----|-------|------------|
+| `pipeline_append` (`4×16`) | **1 KiB** | `ae64d4b` | 15s | **`362,000 ops/s`** (`353.52 MB/s` steady) | **`362.0k`** (`353.5 MB/s`) | `179 µs` | `321 µs` | `425 µs` | `2 µs` rollover |
+| `pipeline_append` (`4×16`) | **4 KiB** | `9dbc2c4` | 20s | **`183,232 ops/s`** (`715.75 MB/s` steady) | **`183.4k`** (`716.3 MB/s`) | `335–336 µs` | `455–463 µs` | `508–563 µs` | `931 µs – 1.1 ms` |
+| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | `9dbc2c4` | 15s | **`179,736 ops/s`** (`175.5 MB/s`) | **`183.6k`** (`179.3 MB/s`) | `342 µs` | `634 µs` | `1.5 ms` | `2.4–2.6 ms` |
+| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | `9dbc2c4` | 15s | **`290,946 ops/s`** (`284.1 MB/s`) | **`294.6k`** (`287.7 MB/s`) | `882 µs` | `2.0 ms` | `3.0 ms` | `3.5–4.2 ms` |
+
+### 3-Node Multi-Stream S3 Matrix (`concurrent_multi_stream_cluster`, 9 streams `3 + 3 + 3`, `2×16`, 30s)
+
+| Scenario | Commit | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | Per-Host Avg (`tx1 / tx2 / tx3`) | Per-Host p99 (`tx1 / tx2 / tx3`) | Errors | S3 Flushed (`with_s3_key`) | Peak EN RSS (`tx1 / tx2 / tx3`) |
+|----------|--------|------------------------:|-----------------------:|-------------|----------------------------------|----------------------------------|-------:|---------------------------:|---------------------------------|
+| **9-Stream RF=1 @ 1 KiB** (`64 MiB` ext) | `a1ad171` | **`512,981`** | **`500.96 MB/s`** | — | `163–269 µs` | `0.5–2.2 ms` | `0` | `233` (`78/76/79`) | — |
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | `ae64d4b` | **`385,290`** | **`376.26 MB/s`** | **`401.6k` (`392.2 MB/s`)** | `898 / 841 / 562 µs` | `1.8 / 2.9 / 2.1 ms` | **`0`** | `181 / 181` (`100%`) | `2.10 / 2.09 / 2.16 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | `ae64d4b` | **`296,700`** | **`289.74 MB/s`** (`869.2 MB/s` repl.) | **`335.9k` (`328.0 MB/s`)** | `905 / 1100 / 927 µs` | `3.2 / 4.4 / 4.7 ms` | **`0`** | `140 / 140` (`100%`) | `3.15 / 2.77 / 3.00 GiB` |
+| **9-Stream RF=1 @ 4 KiB** (`64 MiB` ext) | `a1ad171` | **`130,050`** | **`508.00 MB/s`** | — | `230–386 µs` | `0.5–2.9 ms` | `0` | `228` (`79/70/79`) | — |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | `ae64d4b` | **`121,629`** | **`475.11 MB/s`** | **`145.0k` (`566.4 MB/s`)** | `2.3 / 1.8 / 1.3 ms` | `5.4 / 5.0 / 3.1 ms` | **`0`** | `453 / 453` (`100%`) | `1.15 / 1.09 / 1.16 GiB` |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | `ae64d4b` | **`89,771`** | **`350.67 MB/s`** (`1.05 GB/s` repl.) | **`106.6k` (`416.5 MB/s`)** | `3.5 / 2.8 / 3.2 ms` | `47.3 / 10.6 / 9.6 ms` | `18` | `343 / 343` (`100%`) | `1.65 / 1.32 / 1.30 GiB` |
+
+### 3-Node Single-Stream S3 Matrix (`pipeline_append_cluster`, `4×16`, `max_extent=256 MiB`, primary `tx1`)
+
+| Payload | RF | Commit | Replicas | Peak 5s | Active Avg | Avg | p99 | p99.9 | S3 Flushed | Bottleneck / Observation |
+|---------|---:|--------|----------|---------|------------|-----|-----|-------|------------|--------------------------|
+| **1 KiB** | **1** | `a1ad171` | `tx1` | **`282.6k` (`276.0 MB/s`)** | `180.0k` (`175.8 MB/s`) | **`124 µs`** | **`281 µs`** | **`680 µs`** | `24` (~6 GiB) | Local Silo ~180 MB/s flush ceiling |
+| **1 KiB** | **2** | `a1ad171` | `tx1, tx2` | `66.7k` (`65.1 MB/s`) | `65.5k` (`64.0 MB/s`) | `962 µs` | `1.2 ms` | `2.0 ms` | `11` | `0` errors; bounded by `tx1→tx2` RTT (`0.29 ms`) |
+| **1 KiB** | **3** | `ae64d4b` | `tx1, tx2, tx3` | **`138.2k` (`135.0 MB/s`)** | **`134.2k` (`131.0 MB/s`)** | **`462 µs`** | **`754 µs`** | **`1.1 ms`** | `16 / 16` (25s) | `0` errors, `11–12 µs` rollover; **>2× faster vs RF=2** via hedged quorum |
+| **4 KiB** | **1** | `a1ad171` | `tx1` | **`65.1k` (`254.1 MB/s`)** | `45.8k` (`178.7 MB/s`) | **`224 µs`** | **`457 µs`** | **`1.1 ms`** | `25` (~6.25 GiB) | Local Silo ~180 MB/s flush ceiling |
+| **4 KiB** | **2** | `a1ad171` | `tx1, tx2` | `35.4k` (`138.1 MB/s`) | `34.7k` (`135.5 MB/s`) | `1.8 ms` | `2.4 ms` | `6.5 ms` | `19` (~4.75 GiB) | `0` errors; saturated single `tx1→tx2` TCP flow (`1.15 Gbps`) |
+| **4 KiB** | **3** | `a1ad171` | `tx1, tx2, tx3` | **`52.2k` (`203.8 MB/s`)** | **`41.4k` (`161.7 MB/s`)** | **`1.2 ms`** | **`5.6 ms`** | **`22.1 ms`** | `23` (~5.75 GiB) | Faster `tx1→tx3` link → hits local Silo ~180 MB/s flush ceiling |

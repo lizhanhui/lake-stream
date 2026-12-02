@@ -800,7 +800,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "common",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "nix",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "extent-node"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "lake-stream"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -3330,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "rpc"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "common",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "common",
@@ -3757,14 +3757,14 @@ dependencies = [
 
 [[package]]
 name = "snafu-virtstack"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "snafu-virtstack-macro",
 ]
 
 [[package]]
 name = "snafu-virtstack-macro"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3995,7 +3995,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stream-manager"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "client",
