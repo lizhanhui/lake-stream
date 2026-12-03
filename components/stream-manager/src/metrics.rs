@@ -140,8 +140,9 @@ impl StreamManagerMetrics {
             "# HELP sm_nodes_count Number of registered ExtentNodes by state.\n\
              # TYPE sm_nodes_count gauge\n\
              sm_nodes_count{{{base},state=\"alive\"}} {}\n\
+             sm_nodes_count{{{base},state=\"draining\"}} {}\n\
              sm_nodes_count{{{base},state=\"dead\"}} {}",
-            inv.nodes_alive, inv.nodes_dead
+            inv.nodes_alive, inv.nodes_draining, inv.nodes_dead
         );
         let _ = writeln!(
             out,
@@ -423,6 +424,9 @@ pub fn init_otlp_metrics(
     obs_gauge!("sm.nodes.alive", "Alive ExtentNodes", |m| {
         m.cached_inventory().nodes_alive
     });
+    obs_gauge!("sm.nodes.draining", "Draining ExtentNodes", |m| {
+        m.cached_inventory().nodes_draining
+    });
     obs_gauge!("sm.nodes.dead", "Dead ExtentNodes", |m| {
         m.cached_inventory().nodes_dead
     });
@@ -523,6 +527,7 @@ mod tests {
 
         let inv = ClusterInventorySnapshot {
             nodes_alive: 3,
+            nodes_draining: 1,
             nodes_dead: 1,
             streams_total: 12,
             extents_active: 12,
@@ -536,6 +541,10 @@ mod tests {
         );
         assert!(
             rendered.contains("sm_nodes_count{node_id=\"9.134.132.135:9800\",state=\"alive\"} 3")
+        );
+        assert!(
+            rendered
+                .contains("sm_nodes_count{node_id=\"9.134.132.135:9800\",state=\"draining\"} 1")
         );
         assert!(
             rendered

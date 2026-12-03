@@ -3,8 +3,8 @@ use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
     ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
-    METADATA_LENGTH_FIELD_LEN, NodeMetrics, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass,
-    StreamConfig, StreamId,
+    IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState, Offset,
+    PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig, StreamId,
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
@@ -26,6 +26,11 @@ fn from_fb_extent_state(state: fb::ExtentState) -> ExtentState {
 }
 
 #[inline]
+fn from_fb_node_state(state: fb::NodeState) -> NodeState {
+    NodeState::from_u8(state.0).unwrap_or(NodeState::Unspecified)
+}
+
+#[inline]
 fn from_fb_node_metrics(m: Option<fb::NodeMetrics<'_>>) -> NodeMetrics {
     match m {
         Some(m) => NodeMetrics {
@@ -36,6 +41,34 @@ fn from_fb_node_metrics(m: Option<fb::NodeMetrics<'_>>) -> NodeMetrics {
             bytes_written_per_sec: m.bytes_written_per_sec(),
         },
         None => NodeMetrics::default(),
+    }
+}
+
+fn from_fb_node_detail(n: fb::NodeDetail<'_>) -> NodeDetail {
+    NodeDetail {
+        node_id: n.node_id().unwrap_or_default().to_string(),
+        addr: n.addr().unwrap_or_default().to_string(),
+        state: from_fb_node_state(n.state()),
+        availability_zone: n.availability_zone().unwrap_or_default().to_string(),
+        placement_group: n.placement_group().unwrap_or_default().to_string(),
+        incarnation_id: n.incarnation_id(),
+        heartbeat_interval_ms: n.heartbeat_interval_ms(),
+        last_heartbeat_age_ms: n.last_heartbeat_age_ms(),
+        metrics: n.metrics().map(|m| from_fb_node_metrics(Some(m))),
+        active_primary_count: n.active_primary_count(),
+        active_secondary_count: n.active_secondary_count(),
+        unflushed_sealed_s3_count: n.unflushed_sealed_s3_count(),
+        at_risk_sealed_s3_count: n.at_risk_sealed_s3_count(),
+        drain_safe: n.drain_safe(),
+    }
+}
+
+fn from_fb_node_details(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::NodeDetail<'_>>>>,
+) -> Vec<NodeDetail> {
+    match vec {
+        Some(v) => v.iter().map(from_fb_node_detail).collect(),
+        None => Vec::new(),
     }
 }
 
@@ -964,6 +997,87 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     timestamp_ms: m.timestamp_ms(),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::DescribeNode => {
+                let m = meta.message_as_describe_node().ok_or_else(missing)?;
+                let target = m.target().filter(|s| !s.is_empty()).map(str::to_string);
+                VariableHeader::DescribeNode {
+                    request_id: m.request_id(),
+                    target,
+                }
+            }
+            fb::Message::DescribeNodeResp => {
+                let m = meta.message_as_describe_node_resp().ok_or_else(missing)?;
+                VariableHeader::DescribeNodeResp {
+                    request_id: m.request_id(),
+                    nodes: from_fb_node_details(m.nodes()),
+                }
+            }
+            fb::Message::DescribeNodeRespError => {
+                let m = meta
+                    .message_as_describe_node_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::DescribeNodeRespError {
+                    request_id: m.request_id(),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::IsolateNode => {
+                let m = meta.message_as_isolate_node().ok_or_else(missing)?;
+                VariableHeader::IsolateNode {
+                    request_id: m.request_id(),
+                    target: m.target().unwrap_or_default().to_string(),
+                }
+            }
+            fb::Message::IsolateNodeResp => {
+                let m = meta.message_as_isolate_node_resp().ok_or_else(missing)?;
+                VariableHeader::IsolateNodeResp {
+                    request_id: m.request_id(),
+                    result: IsolateNodeResult {
+                        node_id: m.node_id().unwrap_or_default().to_string(),
+                        addr: m.addr().unwrap_or_default().to_string(),
+                        state: from_fb_node_state(m.state()),
+                        streams_sealed: m.streams_sealed(),
+                        streams_failed: m.streams_failed(),
+                        remaining_active_extents: m.remaining_active_extents(),
+                        unflushed_sealed_s3_extents: m.unflushed_sealed_s3_extents(),
+                        at_risk_sealed_s3_extents: m.at_risk_sealed_s3_extents(),
+                        drain_safe: m.drain_safe(),
+                    },
+                }
+            }
+            fb::Message::IsolateNodeRespError => {
+                let m = meta
+                    .message_as_isolate_node_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::IsolateNodeRespError {
+                    request_id: m.request_id(),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::UnisolateNode => {
+                let m = meta.message_as_unisolate_node().ok_or_else(missing)?;
+                VariableHeader::UnisolateNode {
+                    request_id: m.request_id(),
+                    target: m.target().unwrap_or_default().to_string(),
+                }
+            }
+            fb::Message::UnisolateNodeResp => {
+                let m = meta.message_as_unisolate_node_resp().ok_or_else(missing)?;
+                let node = m.node().ok_or_else(missing)?;
+                VariableHeader::UnisolateNodeResp {
+                    request_id: m.request_id(),
+                    node: from_fb_node_detail(node),
+                }
+            }
+            fb::Message::UnisolateNodeRespError => {
+                let m = meta
+                    .message_as_unisolate_node_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::UnisolateNodeRespError {
+                    request_id: m.request_id(),
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }

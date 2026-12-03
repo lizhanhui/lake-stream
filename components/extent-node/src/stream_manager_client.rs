@@ -59,6 +59,10 @@ pub struct StreamManagerClient {
     heartbeat_handle: Option<JoinHandle<()>>,
     update_handle: Option<JoinHandle<()>>,
     progress_handle: Option<JoinHandle<()>>,
+    /// Node identity and SM addresses retained for `SIGTERM` self-isolation.
+    node_id: String,
+    stream_manager_addrs: Vec<String>,
+    rpc_connect_timeout: Duration,
 }
 
 /// Static registration metadata sent by an ExtentNode in `Connect`.
@@ -111,6 +115,7 @@ impl StreamManagerClient {
         let (prog_shutdown_tx, prog_shutdown_rx) = oneshot::channel::<()>();
         let (barrier_tx, barrier_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let registration_node_id = node_id.clone();
         let registration = NodeRegistration {
             node_id,
             advertise_addr,
@@ -161,7 +166,7 @@ impl StreamManagerClient {
         // Progress task — low-priority delta-batched `UpdateExtentProgressBatch`
         // task isolated on its own lazy connection (`CARBON-006`).
         let prog_store = Arc::clone(&store);
-        let prog_sm_addrs = stream_manager_addrs;
+        let prog_sm_addrs = stream_manager_addrs.clone();
         let prog_shutting_down = Arc::clone(&shutting_down);
         let progress_handle = tokio::spawn(async move {
             Self::progress_loop(
@@ -185,7 +190,117 @@ impl StreamManagerClient {
             heartbeat_handle: Some(heartbeat_handle),
             update_handle: Some(update_handle),
             progress_handle: Some(progress_handle),
+            node_id: registration_node_id,
+            stream_manager_addrs,
+            rpc_connect_timeout,
         }
+    }
+
+    /// Ask StreamManager to isolate this node (`Alive -> Draining`) and trigger
+    /// scheduled 1-RTT seal-and-new failover of all active streams before this
+    /// node closes its TCP accept loop on `SIGTERM`.
+    ///
+    /// Uses a short-lived plain socket (`connect_framed_only`, no `Connect`
+    /// handshake) so it never mutates node incarnation or blocks the heartbeat
+    /// connection. Returns `None` if no SM addresses are configured or all SMs
+    /// fail/time out within `timeout`.
+    pub async fn isolate_self(
+        &self,
+        timeout: Duration,
+    ) -> Option<common::types::IsolateNodeResult> {
+        if self.stream_manager_addrs.is_empty() || timeout.is_zero() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        for addr in &self.stream_manager_addrs {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("isolate_self({}) timed out after {timeout:?}", self.node_id);
+                return None;
+            }
+            let connect_timeout = self.rpc_connect_timeout.min(remaining);
+            let mut framed = match Self::connect_framed_only(addr, connect_timeout).await {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!(
+                        "isolate_self({}): failed to connect to SM {addr}: {e}",
+                        self.node_id
+                    );
+                    continue;
+                }
+            };
+            let req = Frame::new(
+                VariableHeader::IsolateNode {
+                    request_id: 1,
+                    target: self.node_id.clone(),
+                },
+                None,
+            );
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("isolate_self({}) timed out before send", self.node_id);
+                return None;
+            }
+            if let Err(e) = tokio::time::timeout(remaining, framed.send(req)).await {
+                warn!(
+                    "isolate_self({}): send to SM {addr} timed out: {e}",
+                    self.node_id
+                );
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, framed.next()).await {
+                Ok(Some(Ok(resp))) => match resp.variable_header {
+                    VariableHeader::IsolateNodeResp { result, .. } => {
+                        info!(
+                            "isolate_self({}) succeeded via SM {addr}: sealed={}, failed={}, remaining_active={}, unflushed_s3={}, drain_safe={}",
+                            self.node_id,
+                            result.streams_sealed,
+                            result.streams_failed,
+                            result.remaining_active_extents,
+                            result.unflushed_sealed_s3_extents,
+                            result.drain_safe
+                        );
+                        return Some(result);
+                    }
+                    VariableHeader::IsolateNodeRespError { .. } => {
+                        warn!(
+                            "isolate_self({}) rejected by SM {addr}: {}",
+                            self.node_id,
+                            resp.error_message()
+                        );
+                        return None;
+                    }
+                    other => {
+                        warn!(
+                            "isolate_self({}): unexpected response from SM {addr}: {:?}",
+                            self.node_id,
+                            other.opcode()
+                        );
+                    }
+                },
+                Ok(Some(Err(e))) => {
+                    warn!(
+                        "isolate_self({}): read error from SM {addr}: {e}",
+                        self.node_id
+                    );
+                }
+                Ok(None) => {
+                    warn!(
+                        "isolate_self({}): SM {addr} closed connection",
+                        self.node_id
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "isolate_self({}): timed out waiting for SM {addr}",
+                        self.node_id
+                    );
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and

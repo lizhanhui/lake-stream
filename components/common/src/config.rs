@@ -55,6 +55,7 @@ pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 60;
 /// Default grace period (seconds) for draining in-flight and queued S3 flushes
 /// during graceful ExtentNode shutdown (`SIGTERM`).
 pub const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS: u64 = 10;
 
 /// Default TTL (seconds) for retaining flushed S3 extents in memory on idle streams.
 /// Flushed extents older than this are evicted during periodic ticks even when
@@ -232,6 +233,11 @@ pub struct ExtentNodeConfig {
     /// on graceful shutdown (`SIGTERM`). Defaults to 30s.
     pub shutdown_flush_timeout_secs: u64,
 
+    /// Maximum grace period (seconds) for self-isolation (`IsolateNode` RPC) on
+    /// graceful shutdown (`SIGTERM`) before closing TCP ingress (`0` = disabled).
+    /// Defaults to 10s.
+    pub shutdown_isolate_timeout_secs: u64,
+
     /// TTL (seconds) for retaining flushed S3 extents in memory on idle streams
     /// (`0` = disabled; only `cache_extents` count eviction applies). Defaults to 300s.
     pub flushed_cache_ttl_secs: u64,
@@ -288,6 +294,7 @@ impl Default for ExtentNodeConfig {
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
             shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
+            shutdown_isolate_timeout_secs: DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS,
             flushed_cache_ttl_secs: DEFAULT_FLUSHED_CACHE_TTL_SECS,
             otlp_endpoint: String::new(),
             metrics_port: 0,

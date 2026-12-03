@@ -4,7 +4,8 @@ use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary,
-    FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, NodeMetrics, PROTOCOL_VERSION, StorageClass,
+    FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState,
+    PROTOCOL_VERSION, StorageClass,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -36,6 +37,16 @@ fn to_fb_extent_state(state: ExtentState) -> fb::ExtentState {
     }
 }
 
+#[inline]
+fn to_fb_node_state(state: NodeState) -> fb::NodeState {
+    match state {
+        NodeState::Unspecified => fb::NodeState::Unspecified,
+        NodeState::Alive => fb::NodeState::Alive,
+        NodeState::Dead => fb::NodeState::Dead,
+        NodeState::Draining => fb::NodeState::Draining,
+    }
+}
+
 fn build_fb_node_metrics<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     m: &NodeMetrics,
@@ -50,6 +61,51 @@ fn build_fb_node_metrics<'a>(
             bytes_written_per_sec: m.bytes_written_per_sec,
         },
     )
+}
+
+fn build_fb_node_detail<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    node: &NodeDetail,
+) -> flatbuffers::WIPOffset<fb::NodeDetail<'a>> {
+    let node_id = fbb.create_string(&node.node_id);
+    let addr = fbb.create_string(&node.addr);
+    let availability_zone = fbb.create_string(&node.availability_zone);
+    let placement_group = fbb.create_string(&node.placement_group);
+    let metrics = node.metrics.as_ref().map(|m| build_fb_node_metrics(fbb, m));
+    fb::NodeDetail::create(
+        fbb,
+        &fb::NodeDetailArgs {
+            node_id: Some(node_id),
+            addr: Some(addr),
+            state: to_fb_node_state(node.state),
+            availability_zone: Some(availability_zone),
+            placement_group: Some(placement_group),
+            incarnation_id: node.incarnation_id,
+            heartbeat_interval_ms: node.heartbeat_interval_ms,
+            last_heartbeat_age_ms: node.last_heartbeat_age_ms,
+            metrics,
+            active_primary_count: node.active_primary_count,
+            active_secondary_count: node.active_secondary_count,
+            unflushed_sealed_s3_count: node.unflushed_sealed_s3_count,
+            at_risk_sealed_s3_count: node.at_risk_sealed_s3_count,
+            drain_safe: node.drain_safe,
+        },
+    )
+}
+
+fn build_fb_node_details<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    nodes: &[NodeDetail],
+) -> Option<
+    flatbuffers::WIPOffset<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::NodeDetail<'a>>>,
+    >,
+> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let items: Vec<_> = nodes.iter().map(|n| build_fb_node_detail(fbb, n)).collect();
+    Some(fbb.create_vector(&items))
 }
 
 fn build_fb_progress_entries<'a>(
@@ -1632,6 +1688,141 @@ impl Frame {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         timestamp_ms: *timestamp_ms,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DescribeNode { request_id, target } => {
+                let target_off = target.as_deref().map(|t| fbb.create_string(t));
+                (
+                    fb::Message::DescribeNode,
+                    fb::DescribeNode::create(
+                        fbb,
+                        &fb::DescribeNodeArgs {
+                            request_id: *request_id,
+                            target: target_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::DescribeNodeResp { request_id, nodes } => {
+                let nodes_off = build_fb_node_details(fbb, nodes);
+                (
+                    fb::Message::DescribeNodeResp,
+                    fb::DescribeNodeResp::create(
+                        fbb,
+                        &fb::DescribeNodeRespArgs {
+                            request_id: *request_id,
+                            nodes: nodes_off,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::DescribeNodeRespError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::DescribeNodeRespError,
+                fb::DescribeNodeRespError::create(
+                    fbb,
+                    &fb::DescribeNodeRespErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::IsolateNode { request_id, target } => {
+                let target_off = fbb.create_string(target);
+                (
+                    fb::Message::IsolateNode,
+                    fb::IsolateNode::create(
+                        fbb,
+                        &fb::IsolateNodeArgs {
+                            request_id: *request_id,
+                            target: Some(target_off),
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::IsolateNodeResp { request_id, result } => {
+                let node_id_off = fbb.create_string(&result.node_id);
+                let addr_off = fbb.create_string(&result.addr);
+                (
+                    fb::Message::IsolateNodeResp,
+                    fb::IsolateNodeResp::create(
+                        fbb,
+                        &fb::IsolateNodeRespArgs {
+                            request_id: *request_id,
+                            node_id: Some(node_id_off),
+                            addr: Some(addr_off),
+                            state: to_fb_node_state(result.state),
+                            streams_sealed: result.streams_sealed,
+                            streams_failed: result.streams_failed,
+                            remaining_active_extents: result.remaining_active_extents,
+                            unflushed_sealed_s3_extents: result.unflushed_sealed_s3_extents,
+                            at_risk_sealed_s3_extents: result.at_risk_sealed_s3_extents,
+                            drain_safe: result.drain_safe,
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::IsolateNodeRespError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::IsolateNodeRespError,
+                fb::IsolateNodeRespError::create(
+                    fbb,
+                    &fb::IsolateNodeRespErrorArgs {
+                        request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::UnisolateNode { request_id, target } => {
+                let target_off = fbb.create_string(target);
+                (
+                    fb::Message::UnisolateNode,
+                    fb::UnisolateNode::create(
+                        fbb,
+                        &fb::UnisolateNodeArgs {
+                            request_id: *request_id,
+                            target: Some(target_off),
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::UnisolateNodeResp { request_id, node } => {
+                let node_off = build_fb_node_detail(fbb, node);
+                (
+                    fb::Message::UnisolateNodeResp,
+                    fb::UnisolateNodeResp::create(
+                        fbb,
+                        &fb::UnisolateNodeRespArgs {
+                            request_id: *request_id,
+                            node: Some(node_off),
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::UnisolateNodeRespError {
+                request_id,
+                error_code,
+            } => (
+                fb::Message::UnisolateNodeRespError,
+                fb::UnisolateNodeRespError::create(
+                    fbb,
+                    &fb::UnisolateNodeRespErrorArgs {
+                        request_id: *request_id,
                         error_code: to_fb_error_code(*error_code),
                     },
                 )

@@ -568,6 +568,15 @@ impl ExtentNodeStore {
         total
     }
 
+    /// Return whether any stream on this node has an extent awaiting SM Phase 2
+    /// `SealExtentNodeCommit` to enqueue its S3 flush.
+    pub fn has_seal_flush_pending(&self) -> bool {
+        let guard = self.streams.pin();
+        guard
+            .iter()
+            .any(|(_, stream)| stream.has_seal_flush_pending())
+    }
+
     /// Locally seal all non-empty standalone (`RF = 1`) `StorageClass::S3` Primary
     /// active extents on graceful shutdown (`CARBON-004`) so their records are
     /// recorded in SM (`UpdateExtentSealed`) and uploaded by `s3_flusher` before exit.

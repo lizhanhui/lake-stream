@@ -588,6 +588,12 @@ impl Extent {
             != 0
     }
 
+    /// Whether this extent is waiting for SM Phase 2 (`SealExtentNodeCommit`) to
+    /// deliver the authoritative `end_offset` and enqueue its S3 flush.
+    pub fn is_seal_flush_pending(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_SEAL_FLUSH_PENDING != 0
+    }
+
     /// Mark this extent as corrupted after a Secondary CRC32 verification mismatch.
     pub fn mark_corrupt(&self) {
         self.flags.fetch_or(FLAG_CORRUPT, Ordering::Release);

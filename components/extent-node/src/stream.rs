@@ -2007,6 +2007,13 @@ impl Stream {
             .collect()
     }
 
+    /// Return whether any extent in this stream is waiting for SM Phase 2
+    /// `SealExtentNodeCommit` to authorize and enqueue its S3 flush.
+    pub fn has_seal_flush_pending(&self) -> bool {
+        let inner = self.inner.read();
+        inner.extents.iter().any(|e| e.is_seal_flush_pending())
+    }
+
     /// Return the storage class for this stream.
     pub fn storage_class(&self) -> StorageClass {
         self.inner.read().storage_class

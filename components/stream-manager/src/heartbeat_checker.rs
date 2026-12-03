@@ -219,8 +219,21 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Step 2: Scan ALL streams with an active extent, regardless of whether any
-    // node expired on this tick.
+    // node expired on this tick. Also include any active stream hosting a replica
+    // on a `Draining` node so interrupted or transiently-failed isolations are
+    // self-healed automatically.
     let active_streams = store.get_streams_with_active_extents().await?;
+    let draining_streams: std::collections::HashSet<_> = store
+        .get_active_streams_on_draining_nodes()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let cluster_alive_nodes = if draining_streams.is_empty() {
+        0
+    } else {
+        store.get_alive_nodes().await.map(|v| v.len()).unwrap_or(0)
+    };
     let mut unhealthy = Vec::new();
 
     for (stream_id, epoch) in active_streams {
@@ -241,8 +254,10 @@ pub async fn check_expired_and_recover_with_lease(
         let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
         let alive_count = replicas.iter().filter(|r| r.is_alive).count();
         let quorum = replicas.len() / 2 + 1;
+        let drain_evacuable =
+            draining_streams.contains(&(stream_id, epoch)) && cluster_alive_nodes >= quorum;
 
-        if primary_alive && alive_count >= quorum {
+        if primary_alive && alive_count >= quorum && !drain_evacuable {
             continue;
         }
 

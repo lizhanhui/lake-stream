@@ -171,12 +171,14 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 | **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
 | **S3 Flusher** | Rust | Background task on Primary Extent Node. Enqueues autonomous uploads only after quorum drain (`PendingSealBarrier`) and SM `UpdateExtentAck { epoch_active: true }` (or SM-directed `SealExtentNodeCommit` / DR `FlushExtent`). Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects), retrying indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded) and draining queued flushes deterministically on `SIGTERM` within `shutdown_flush_timeout_secs`. Notifies SM via ACKed `UpdateExtentFlushed` RPC (SM enforces strict `Sealed → Flushed` and delivers ACKed `ForwardFlushed` to alive replicas). |
 | **S3 Reader** | Rust | Statelessly fetches flushed extents from S3 via range reads (`s3_key`) with an O(1) bounded `lru::LruCache`. |
+| **Admin CLI (`lsctl`)** | Rust | Cluster inspection and scheduled node decommissioning CLI (`describe extent-node/stream/extent`, `isolate [--wait]`, `unisolate`) speaking the native FlatBuffers RPC protocol to Stream Manager. |
 
 ### Custom TCP Wire Protocol
 
 **Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, zero-split in-place metadata decoding, and zero-copy scatter-gather (`writev`) bulk payload transmission.
 
 - **Write-path batching**: `AppendBatch` / `AppendBatchAck` carry contiguous arena-formatted records (`[len: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
+- **Management & operational RPCs**: `DescribeStream` (`0x30`), `DescribeExtent` (`0x32`), `Seek` (`0x34`), `SeekTimestamp` (`0x36`), `DescribeNode` (`0x38`), `IsolateNode` (`0x3A`), and `UnisolateNode` (`0x3C`) provide full stream/extent/node inspection and scheduled node isolation over the same TCP listener.
 
 [Frame Format](frame-format.md) specifies the exact wire layout, FlatBuffers schema (`components/rpc/flatbuffers/protocol.fbs`), and per-opcode message variants.
 
@@ -188,7 +190,7 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 
 ### Rust Crate Structure (Cargo Workspace)
 
-The Rust storage layer is organized as a **Cargo workspace** with multiple crates. Crates under `components/` are all shared libraries; `src/bin/` contains the binary entry points for the two process types from WAS: **Extent Node** and **Stream Manager**.
+The Rust storage layer is organized as a **Cargo workspace** with multiple crates. Crates under `components/` are all shared libraries; `src/bin/` contains the binary entry points for the two server process types (**Extent Node** and **Stream Manager**) plus the cluster administration CLI (**`lsctl`**).
 
 ```
 lake-stream/                           (Workspace root)
@@ -199,7 +201,8 @@ lake-stream/                           (Workspace root)
 │   ├── telemetry.rs                   -- logforth logging + fastrace OTLP/console tracing setup
 │   └── bin/
 │       ├── extent-node.rs             -- Binary: Extent Node process (depends on extent-node crate)
-│       └── stream-manager.rs          -- Binary: Stream Manager process (depends on stream-manager crate)
+│       ├── stream-manager.rs          -- Binary: Stream Manager process (depends on stream-manager crate)
+│       └── lsctl.rs                   -- Binary: Admin CLI (describe extent-node/stream/extent, isolate, unisolate)
 │
 └── components/                        (All library crates, shared across the workspace)
     │
@@ -512,6 +515,27 @@ On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`),
 5. **Immediate DR flush on fallback seal**: When SM performs a fallback seal (Primary unreachable, offset resolved from secondary quorum) and the old Primary is dead, SM immediately sends `FlushExtent` (0x1B) to **ALL** replicas (including the dead Primary, best-effort). Primary outage is a data integrity emergency — all secondaries upload concurrently to maximize the chance at least one succeeds before further failures. S3 PUT is idempotent so concurrent uploads to the same key are safe. EN deduplicates via an in-progress tracking set.
 6. **Staleness scan (catch-all)**: SM leader periodically scans for sealed extents older than a configurable threshold (`flush_staleness_threshold_ms`, default 300 000 ms) that have not been flushed to S3. For each stale extent, SM sends `FlushExtent` (0x1B) to **ALL** replicas. This catches cases missed by the immediate path (e.g., SM crash between seal and flush delegation, or Primary died after EN-initiated seal). The EN uploads the extent using its existing S3 flusher and sends `UpdateExtentFlushed` back to SM. SM then transitions the extent to Flushed in MySQL and broadcasts `ForwardFlushed` to all replicas.
 
+### Scheduled Decommissioning & Graceful Node Isolation
+
+For planned restarts (rolling software upgrades) and cloud Spot / Preemptible VM reclaim notices, Lake Stream supports fast, zero-disruption evacuation built on top of `seal_and_advance_epoch` and a dedicated `NodeState::Draining (3)` lifecycle state (see [docs/plan/graceful-restart.md](plan/graceful-restart.md)):
+
+1. **Node lifecycle state machine (`Alive <-> Draining -> Dead`)**:
+   - `IsolateNode` (`0x3A`) transitions an `Alive` Extent Node to `Draining`. `Allocator::pick_nodes` / `pick_nodes_excluding` strictly query `state = Alive`, immediately preventing any new streams or failover epochs from being placed on the draining node.
+   - Heartbeats (`update_heartbeat`) and same-process TCP reconnects (matching non-zero `incarnation_id`) **preserve `Draining`** (never reviving to `Alive`). If a `Draining` node restarts with a **new `incarnation_id`** (e.g., upgraded process comes back up with the same `node_id`), `Connect` automatically restores it to `Alive`. Operators can also explicitly cancel isolation without restarting via `UnisolateNode` (`0x3C`).
+   - If a `Draining` node crashes or is forcefully reclaimed mid-drain, heartbeat expiry (`get_expired_nodes`) transitions `Draining -> Dead` and triggers normal DR failover/flush.
+2. **Fast 1-RTT live-Primary evacuation**:
+   - Unlike abrupt `Disconnect` (which marks the node `Dead` and forces a 100ms Primary probe timeout + Secondary fallback), a `Draining` node stays reachable (`is_alive = true` for Phase 1/2 sealing, reads of unflushed `Sealed` extents, `FlushExtent`, and `ForwardFlushed`).
+   - `IsolateNode` pre-checks write-quorum peer availability (`alive_peers >= RF/2 + 1`) before sealing so it never fences a live stream when insufficient `Alive` peers exist, then runs `seal_and_advance_epoch` in bounded-concurrency batches of 16 across all active streams hosted on the node (both Primary and Secondary roles).
+   - Phase 1 `SealExtentNodePrepare` resolves the exact committed offset in 1 RTT (<1ms, zero data loss), MySQL allocates the replacement epoch strictly on `Alive` peers, and Phase 2 `SealExtentNodeCommit` deactivates the old Primary's `ack_queue` and enqueues S3 uploads immediately.
+   - `heartbeat_checker` continuously sweeps any remaining active extents on `Draining` nodes (and `repair_unready_extents` reallocates unready epochs off `Draining` nodes) as a background self-healing safety net.
+   - For `Flushed` extents, `Seek` / `SeekTimestamp` route stateless S3 cold reads to strictly `Alive` nodes whenever no historical replica is `Alive`, steering read traffic away from draining nodes.
+3. **`ExtentNode` `SIGTERM` self-isolation**:
+   - On `SIGTERM` / `SIGINT`, `ExtentNode::stop()` calls SM's `IsolateNode` (`shutdown_isolate_timeout_secs`, default 10s) **while its TCP accept loop is still serving**, waits briefly for async Phase 2 `SealExtentNodeCommit` RPCs to enqueue S3 flushes (`has_seal_flush_pending`), then closes ingress, runs the `CARBON-004` standalone `RF = 1` fallback if SM was unreachable, sends `Disconnect` (`-> Dead`), and drains `s3_flusher` + `UpdateExtentFlushed` ACKs before exit.
+4. **Seamless client failover**:
+   - `ClusterClient::append` / `append_batch` handle `ExtentSealed`, `NotPrimary`, and `EpochStale` transparently (falling back directly to `sm.seal` if `DescribeStream` still hides an in-flight `primary_ready = 0` successor), and `ClusterClient::read` re-seeks once if a draining node finishes flushing `Sealed -> Flushed` and disconnects mid-read.
+5. **Drain observability & `lsctl`**:
+   - `DescribeNode` (`0x38`) reports per-node `state`, topology, heartbeat age, live metrics, active Primary/Secondary counts, unflushed sealed S3 counts, and `drain_safe` (`at_risk_sealed_s3_extents == 0` and no remaining active extents). `lsctl isolate <node> --wait` polls `DescribeNode` until all active streams have moved and all sealed S3 extents on the node are flushed, making it directly usable in upgrade scripts, Kubernetes `preStop` hooks, and Spot reclaim handlers.
+
 ## S3 Flush
 
 ### Triggers
@@ -587,7 +611,7 @@ Database tables are defined in [migration SQL files](../components/stream-manage
 ### Metadata Retention GC & Observability
 
 - **Metadata retention GC (`metadata_retention_secs`):** When enabled (default `0` in config; `259200` / 3 days in Helm `values.yaml`, configured slightly shorter than the S3 bucket lifecycle TTL), the Stream Manager leader periodically (`metadata_gc_interval_secs`, default `60s`; bounded by `metadata_gc_batch_size`, default `1000`) trims a strict contiguous prefix of expired `Flushed` extents (and `StorageClass::Memory` `Sealed` extents) per stream while preserving at least the stream's latest anchor extent, advances `stream.trim_offset`, and deletes orphaned historical `stream_replica` epochs (`epoch < stream.epoch` with no remaining extents). `Seek` rejects offsets `< stream.trim_offset` with `InvalidOffset`, and `DescribeStream` scopes `stream_replica` lookups strictly to the returned extent epochs.
-- **HTTP Health, Prometheus `/metrics`, & OTLP Export (`health_port`, default `9810` in Helm):** Serves `GET /healthz`, `GET /readyz` (MySQL ping), `GET /cluster/drain-safe`, and `GET /metrics` (leadership state, failover counts, Phase 1 / total seal durations, stale-flush / unrecoverable-extent escalations, retention GC counters, MySQL errors, and cluster node/stream/extent inventory gauges), plus optional periodic OTLP/HTTP metrics push (`otlp_metrics_endpoint`).
+- **HTTP Health, Prometheus `/metrics`, & OTLP Export (`health_port`, default `9810` in Helm):** Serves `GET /healthz`, `GET /readyz` (MySQL ping), `GET /cluster/drain-safe`, and `GET /metrics` (leadership state, failover counts, Phase 1 / total seal durations, stale-flush / unrecoverable-extent escalations, retention GC counters, MySQL errors, and cluster node (`alive`/`draining`/`dead`)/stream/extent inventory gauges), plus optional periodic OTLP/HTTP metrics push (`otlp_metrics_endpoint`).
 
 ### Stream Manager High Availability
 
