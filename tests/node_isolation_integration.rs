@@ -1,5 +1,5 @@
 //! Integration tests for graceful ExtentNode decommissioning, isolation API,
-//! `SIGTERM` self-isolation, and the `lsctl` admin CLI.
+//! `SIGTERM` self-isolation, C1/C2/I2/I3 regressions, and the `lsctl` admin CLI.
 
 mod support;
 
@@ -12,12 +12,26 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass};
+use common::types::{
+    Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass, StreamId,
+};
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
+use futures_util::{SinkExt, StreamExt};
+use rpc::codec::FrameCodec;
+use rpc::frame::{Frame, VariableHeader};
 use serial_test::serial;
 use stream_manager::StreamManager;
+use tokio::net::TcpStream;
 use tokio::time::sleep;
+use tokio_util::codec::Framed;
+
+async fn send_raw_frame(addr: &str, frame: Frame) -> Frame {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut framed = Framed::new(stream, FrameCodec);
+    framed.send(frame).await.unwrap();
+    framed.next().await.unwrap().unwrap()
+}
 
 /// Configure local Silo/MinIO S3 test defaults when no AWS env vars are set.
 fn s3_test_config() -> (String, String, String, bool) {
@@ -123,6 +137,7 @@ async fn wait_node_drained(sm_client: &StreamClient, node_id: &str, timeout: Dur
     loop {
         if let Ok(nodes) = sm_client.describe_node(Some(node_id)).await
             && let Some(n) = nodes.first()
+            && n.state == NodeState::Draining
             && n.active_primary_count == 0
             && n.active_secondary_count == 0
             && n.unflushed_sealed_s3_count == 0
@@ -138,15 +153,50 @@ async fn wait_node_drained(sm_client: &StreamClient, node_id: &str, timeout: Dur
     }
 }
 
+async fn wait_counter_at_least(counter: &AtomicU64, target: u64, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while counter.load(Ordering::Acquire) < target {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for counter {} to reach {target}",
+            counter.load(Ordering::Acquire)
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_extent_flushed(
+    sm_client: &StreamClient,
+    stream_id: StreamId,
+    extent_id: u32,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(extents) = sm_client.describe_stream(stream_id, 0).await
+            && extents
+                .iter()
+                .any(|e| e.extent_id == extent_id && e.state == ExtentState::Flushed)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stream {stream_id} extent {extent_id} to reach Flushed"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
+async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexpand() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        heartbeat_check_interval_ms: 250,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -178,7 +228,6 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
     assert_eq!(ep_rf3, Epoch(1));
     assert_eq!(ep_rf1, Epoch(1));
 
-    // Seed initial records on both streams.
     for i in 0..20u64 {
         let r3 = cluster
             .append(s_rf3, Bytes::from(format!("rf3-msg-{i}")))
@@ -248,19 +297,19 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
         }
     });
 
-    sleep(Duration::from_millis(60)).await;
+    wait_counter_at_least(&rf3_written, 25, Duration::from_secs(5)).await;
+    wait_counter_at_least(&rf1_written, 25, Duration::from_secs(5)).await;
 
-    // 1. Isolate the Primary of the RF=3 stream by address.
+    // 1. Isolate the Primary of the RF=3 stream by address (3 Alive peers remain -> full RF=3).
     let iso_res = sm_client.isolate_node(&primary_rf3_addr).await.unwrap();
     assert_eq!(iso_res.state, NodeState::Draining);
     assert!(iso_res.streams_sealed >= 1);
     assert_eq!(iso_res.streams_failed, 0);
+    assert_eq!(iso_res.streams_skipped, 0);
+    assert_eq!(iso_res.streams_degraded, 0);
     assert_eq!(iso_res.remaining_active_extents, 0);
-
-    // Wait for all sealed S3 extents on the isolated Primary to flush to S3.
     wait_node_drained(&sm_client, &iso_res.node_id, Duration::from_secs(15)).await;
 
-    // Verify new active epoch of s_rf3 excludes the isolated node.
     let rf3_extents = sm_client.describe_stream(s_rf3, 0).await.unwrap();
     let active_rf3 = rf3_extents
         .iter()
@@ -277,7 +326,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
     );
     assert_eq!(active_rf3.replicas.len(), 3);
 
-    // 2. Also isolate a Secondary of s_rf3 (we have 3 Alive nodes left, so RF=3 degrades to 2).
+    // 2. Isolate a Secondary of s_rf3 (2 Alive nodes remain -> degrades RF=3 to 2 replicas).
     let secondary_addr = active_rf3
         .replicas
         .iter()
@@ -288,17 +337,22 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
     let iso_sec = sm_client.isolate_node(&secondary_addr).await.unwrap();
     assert_eq!(iso_sec.state, NodeState::Draining);
     assert_eq!(iso_sec.streams_failed, 0);
+    assert_eq!(iso_sec.streams_skipped, 0);
+    assert!(
+        iso_sec.streams_degraded >= 1,
+        "expected streams_degraded >= 1 when degrading RF=3 to 2 replicas: {iso_sec:?}"
+    );
     assert_eq!(iso_sec.remaining_active_extents, 0);
     wait_node_drained(&sm_client, &iso_sec.node_id, Duration::from_secs(15)).await;
 
-    sleep(Duration::from_millis(80)).await;
-    stop_writers.store(true, Ordering::Release);
-    writer3.await.unwrap();
-    writer1.await.unwrap();
-    assert_eq!(write_errors.load(Ordering::Relaxed), 0);
+    let before_reexpand = rf3_written.load(Ordering::Acquire);
+    wait_counter_at_least(&rf3_written, before_reexpand + 5, Duration::from_secs(5)).await;
 
-    // Stop the first isolated node completely; verify all historical + new records
-    // remain readable (cold S3 + live peers) with exact contents and monotonic timestamps.
+    // 3. I3 Option A: Unisolate the secondary so 3 Alive nodes are available again, stop the
+    //    first isolated node (no remaining Draining nodes), and verify `heartbeat_checker`
+    //    automatically re-expands s_rf3 back to full RF=3!
+    sm_client.unisolate_node(&iso_sec.node_id).await.unwrap();
+
     let mut nodes = vec![en1, en2, en3, en4];
     let idx = nodes
         .iter()
@@ -307,6 +361,31 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
     let stopped_node = nodes.remove(idx);
     stopped_node.stop().await;
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exts = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+        if let Some(active) = exts.first()
+            && active.state == ExtentState::Active
+            && active.replicas.len() == 3
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "s_rf3 did not auto-re-expand back to RF=3 once 3 Alive nodes returned: {exts:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    let post_reexpand = rf3_written.load(Ordering::Acquire);
+    wait_counter_at_least(&rf3_written, post_reexpand + 5, Duration::from_secs(5)).await;
+
+    stop_writers.store(true, Ordering::Release);
+    writer3.await.unwrap();
+    writer1.await.unwrap();
+    assert_eq!(write_errors.load(Ordering::Relaxed), 0);
+
+    // Verify all historical + new records remain readable with exact contents & monotonic timestamps.
     let total_rf3 = rf3_written.load(Ordering::Acquire);
     let recs3 = cluster
         .read(s_rf3, Offset(0), total_rf3 as u16)
@@ -340,7 +419,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain() {
+async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_dr_flush() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
@@ -348,6 +427,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain() {
         port: 0,
         heartbeat_check_interval_ms: 200,
         leadership_lease_duration_secs: 3,
+        flush_staleness_threshold_ms: 1000,
         ..StreamManagerConfig::default()
     };
     let mysql_url = sm_cfg.mysql_url();
@@ -355,10 +435,12 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain() {
 
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 400, Some(&s3))).await;
 
-    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "node-alpha", 400, None)).await;
-    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "node-beta", 400, None)).await;
-    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "node-gamma", 400, None)).await;
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "node-alpha", 400, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "node-beta", 400, Some(&s3))).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "node-gamma", 400, Some(&s3))).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
@@ -392,7 +474,8 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain() {
     assert_eq!(iso2.state, NodeState::Draining);
     en1.stop().await;
 
-    let en1_restarted = ExtentNode::start(make_en_cfg(&sm_addr, "node-alpha", 400, None)).await;
+    let en1_restarted =
+        ExtentNode::start(make_en_cfg(&sm_addr, "node-alpha", 400, Some(&s3))).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let d = sm_client.describe_node(Some("node-alpha")).await.unwrap();
@@ -407,42 +490,87 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain() {
         sleep(Duration::from_millis(50)).await;
     }
 
-    // 6. Isolate node-beta and kill it abruptly (crash / Spot force-reclaim mid-drain):
-    //    heartbeat expiry MUST transition Draining -> Dead automatically.
-    let iso_beta = sm_client.isolate_node("node-beta").await.unwrap();
-    assert_eq!(iso_beta.state, NodeState::Draining);
-    en2.kill();
+    // 6. Create an RF=2 S3 stream, identify its Primary, mark it Draining in MySQL
+    //    (simulating crash / Spot force-reclaim mid-drain BEFORE evacuation completes),
+    //    and kill it abruptly: heartbeat expiry MUST transition Draining -> Dead, fail
+    //    over the stream, and trigger DR FlushExtent from the surviving Secondary!
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid, _, primary_addr) = cluster
+        .create_stream(
+            "crash-mid-drain",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    for i in 0..12u64 {
+        cluster
+            .append(sid, Bytes::from(format!("crash-rec-{i}")))
+            .await
+            .unwrap();
+    }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut nodes = vec![en1_restarted, en2, en3];
+    let p_idx = nodes
+        .iter()
+        .position(|n| n.addr().to_string() == primary_addr)
+        .unwrap();
+    let victim_node = nodes.remove(p_idx);
+    let victim_id = sm_client.describe_node(Some(&primary_addr)).await.unwrap()[0]
+        .node_id
+        .clone();
+
+    meta.mark_node_draining(&victim_id).await.unwrap();
+    victim_node.kill();
+
+    // Poll until Draining -> Dead AND the initial extent reaches Flushed via DR FlushExtent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let d = sm_client.describe_node(Some("node-beta")).await.unwrap();
+        let d = sm_client.describe_node(Some(&victim_id)).await.unwrap();
         if d[0].state == NodeState::Dead {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "crashed draining node-beta did not expire to Dead: {:?}",
+            "crashed draining node {victim_id} did not expire to Dead: {:?}",
             d[0]
         );
         sleep(Duration::from_millis(100)).await;
     }
 
-    // Isolating or unisolating a Dead node must be rejected cleanly.
-    assert!(sm_client.isolate_node("node-beta").await.is_err());
-    assert!(sm_client.unisolate_node("node-beta").await.is_err());
+    wait_extent_flushed(&sm_client, sid, eid.0, Duration::from_secs(10)).await;
 
-    en1_restarted.stop().await;
-    en3.stop().await;
+    // Verify all 12 pre-crash records are readable from S3 and new writes succeed.
+    let r = cluster
+        .append(sid, Bytes::from("post-crash-12"))
+        .await
+        .unwrap();
+    assert_eq!(r.offset, Offset(12));
+    let recs = cluster.read(sid, Offset(0), 20).await.unwrap();
+    assert_eq!(recs.len(), 13);
+    for (i, rec) in recs.iter().take(12).enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("crash-rec-{i}")));
+    }
+    assert_eq!(recs[12].payload, Bytes::from("post-crash-12"));
+
+    // Isolating or unisolating a Dead node must be rejected cleanly.
+    assert!(sm_client.isolate_node(&victim_id).await.is_err());
+    assert!(sm_client.unisolate_node(&victim_id).await.is_err());
+
+    for n in nodes {
+        n.stop().await;
+    }
     sm.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn extent_node_sigterm_self_isolation_graceful_failover() {
+async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() {
     support::init_logging("warn");
 
     // Disable background heartbeat_checker ticks (60s) to prove `ExtentNode::stop()`
-    // itself triggers immediate 1-RTT self-isolation before stopping TCP ingress.
+    // itself drives immediate 1-RTT self-isolation before stopping TCP ingress.
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -470,16 +598,35 @@ async fn extent_node_sigterm_self_isolation_graceful_failover() {
         .create_stream("sigterm-rf2", 2, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
-
-    for i in 0..15u64 {
-        let r = cluster
-            .append(s_rf2, Bytes::from(format!("pre-stop-{i}")))
+    let mut s_rf1_on_primary = None;
+    for i in 0..8 {
+        let (sid, _, _, p_addr) = cluster
+            .create_stream(
+                &format!("sigterm-rf1-{i}"),
+                1,
+                StorageClass::S3,
+                ExtentPolicy::default(),
+            )
             .await
             .unwrap();
-        assert_eq!(r.offset, Offset(i));
+        if p_addr == primary_addr {
+            s_rf1_on_primary = Some(sid);
+            break;
+        }
+    }
+    let s_rf1 = s_rf1_on_primary.expect("expected at least one RF=1 stream on primary_addr");
+
+    for i in 0..15u64 {
+        cluster
+            .append(s_rf2, Bytes::from(format!("rf2-pre-{i}")))
+            .await
+            .unwrap();
+        cluster
+            .append(s_rf1, Bytes::from(format!("rf1-pre-{i}")))
+            .await
+            .unwrap();
     }
 
-    // Trigger graceful stop (the exact path executed on SIGTERM) on the Primary.
     let mut nodes = vec![en1, en2, en3];
     let idx = nodes
         .iter()
@@ -487,7 +634,6 @@ async fn extent_node_sigterm_self_isolation_graceful_failover() {
         .unwrap();
     let primary_en = nodes.remove(idx);
 
-    // Keep writing concurrently while Primary stops.
     let stop_flag = Arc::new(AtomicBool::new(false));
     let total_written = Arc::new(AtomicU64::new(15));
     let wc = Arc::clone(&cluster);
@@ -507,37 +653,82 @@ async fn extent_node_sigterm_self_isolation_graceful_failover() {
         }
     });
 
-    sleep(Duration::from_millis(30)).await;
+    wait_counter_at_least(&total_written, 18, Duration::from_secs(5)).await;
     primary_en.stop().await;
-    sleep(Duration::from_millis(80)).await;
+    let after_stop = total_written.load(Ordering::Acquire);
+    wait_counter_at_least(&total_written, after_stop + 5, Duration::from_secs(5)).await;
 
     stop_flag.store(true, Ordering::Release);
     writer.await.unwrap();
 
-    // Verify epoch advanced immediately, old extent flushed to S3, and all records read back.
-    let extents = sm_client.describe_stream(s_rf2, 0).await.unwrap();
-    let active = extents
-        .iter()
-        .find(|e| e.state == ExtentState::Active)
-        .expect("active extent after stop");
-    assert!(active.epoch.0 >= 2);
-    assert!(active.replicas.iter().all(|r| r.node_addr != primary_addr));
+    // Verify RF=2 and RF=1 both moved off primary_addr and flushed extent 1 to S3.
+    for sid in [s_rf2, s_rf1] {
+        let extents = sm_client.describe_stream(sid, 0).await.unwrap();
+        let active = extents
+            .iter()
+            .find(|e| e.state == ExtentState::Active)
+            .expect("active extent after SIGTERM stop");
+        assert!(active.epoch.0 >= 2);
+        assert!(active.replicas.iter().all(|r| r.node_addr != primary_addr));
+        let ext1 = extents
+            .iter()
+            .find(|e| e.extent_id == 1)
+            .expect("initial extent 1");
+        assert_eq!(
+            ext1.state,
+            ExtentState::Flushed,
+            "SIGTERM self-isolated primary must flush sealed extent for stream {sid} to S3"
+        );
+    }
 
-    let pre_stop_ext = extents
-        .iter()
-        .find(|e| e.extent_id == 1)
-        .expect("initial extent 1");
-    assert_eq!(
-        pre_stop_ext.state,
-        ExtentState::Flushed,
-        "SIGTERM self-isolated primary must flush sealed extent to S3 before exiting"
-    );
+    let rf2_count = total_written.load(Ordering::Acquire);
+    let rf2_recs = cluster
+        .read(s_rf2, Offset(0), rf2_count as u16)
+        .await
+        .unwrap();
+    assert_eq!(rf2_recs.len() as u64, rf2_count);
 
-    let count = total_written.load(Ordering::Acquire);
-    let records = cluster.read(s_rf2, Offset(0), count as u16).await.unwrap();
-    assert_eq!(records.len() as u64, count);
-    for (i, rec) in records.iter().enumerate() {
-        assert_eq!(rec.offset, Offset(i as u64));
+    let rf1_recs = cluster.read(s_rf1, Offset(0), 20).await.unwrap();
+    assert_eq!(rf1_recs.len(), 15);
+    for (i, rec) in rf1_recs.iter().enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("rf1-pre-{i}")));
+    }
+
+    // Verify `shutdown_isolate_timeout_secs = 0` still flushes standalone RF=1 via CARBON-004.
+    let mut cfg0 = make_en_cfg(&sm_addr, "sig-en-zero", 5000, Some(&s3));
+    cfg0.shutdown_isolate_timeout_secs = 0;
+    let en_zero = ExtentNode::start(cfg0).await;
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let mut s_zero = None;
+    for i in 0..10 {
+        let (sid, _, _, p_addr) = cluster
+            .create_stream(
+                &format!("sigterm-zero-{i}"),
+                1,
+                StorageClass::S3,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        if p_addr == en_zero.addr().to_string() {
+            s_zero = Some(sid);
+            break;
+        }
+    }
+    if let Some(sid) = s_zero {
+        for i in 0..8u64 {
+            cluster
+                .append(sid, Bytes::from(format!("zero-rec-{i}")))
+                .await
+                .unwrap();
+        }
+        en_zero.stop().await;
+        wait_extent_flushed(&sm_client, sid, 1, Duration::from_secs(10)).await;
+        let recs = cluster.read(sid, Offset(0), 8).await.unwrap();
+        assert_eq!(recs.len(), 8);
+    } else {
+        en_zero.stop().await;
     }
 
     for n in nodes {
@@ -548,13 +739,13 @@ async fn extent_node_sigterm_self_isolation_graceful_failover() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn lsctl_cli_end_to_end_describe_isolate_and_unisolate() {
+async fn c1_rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        heartbeat_check_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -564,11 +755,404 @@ async fn lsctl_cli_end_to_end_describe_isolate_and_unisolate() {
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
     let s3 = s3_test_config();
-    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 1000, Some(&s3))).await;
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 5000, Some(&s3))).await;
 
-    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-1", 1000, Some(&s3))).await;
-    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-2", 1000, Some(&s3))).await;
-    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-3", 1000, Some(&s3))).await;
+    // Disable `isolate_self` on en1 so our manually injected Phase 1 Prepare (with NO
+    // Phase 2 Commit!) exercises the exact C1 post-ingress RF=1 promotion safety net.
+    let mut cfg1 = make_en_cfg(&sm_addr, "c1-en-1", 5000, Some(&s3));
+    cfg1.shutdown_isolate_timeout_secs = 0;
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "c1-en-2", 5000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let mut target_sid = None;
+    for i in 0..8 {
+        let (sid, _, _, p_addr) = cluster
+            .create_stream(
+                &format!("c1-rf1-{i}"),
+                1,
+                StorageClass::S3,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        if p_addr == en1.addr().to_string() {
+            target_sid = Some(sid);
+            break;
+        }
+    }
+    let sid = target_sid.expect("expected an RF=1 stream placed on c1-en-1");
+    for i in 0..10u64 {
+        let r = cluster
+            .append(sid, Bytes::from(format!("c1-record-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Directly send Phase 1 `SealExtentNodePrepare` to en1 WITHOUT sending Phase 2
+    // `SealExtentNodeCommit`. This leaves `epoch = 1` fenced (`is_epoch_sealed == true`)
+    // and extent 1 marked `FLAG_SEAL_FLUSH_PENDING` (NOT `FLAG_FLUSH_AUTHORIZED`).
+    let prep = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 99,
+            stream_id: sid,
+            epoch: Epoch(1),
+            extent_id_from: ExtentId(1),
+            start_offset: 0,
+        },
+        None,
+    );
+    let resp = send_raw_frame(&en1.addr().to_string(), prep).await;
+    assert!(!resp.is_error_response());
+
+    // Stop en1 now — Phase 2 never arrived! C1 fix MUST promote FLAG_SEAL_FLUSH_PENDING
+    // to FLAG_FLUSH_AUTHORIZED, deliver UpdateExtentSealed + S3 upload + UpdateExtentFlushed,
+    // and preserve all 10 ACKed records in S3.
+    en1.stop().await;
+
+    wait_extent_flushed(&sm_client, sid, 1, Duration::from_secs(10)).await;
+
+    // All 10 records MUST be readable via stateless S3 cold read on surviving en2.
+    let recs = cluster.read(sid, Offset(0), 10).await.unwrap();
+    assert_eq!(recs.len(), 10);
+    for (i, rec) in recs.iter().enumerate() {
+        assert_eq!(rec.offset, Offset(i as u64));
+        assert_eq!(rec.payload, Bytes::from(format!("c1-record-{i}")));
+    }
+
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn c2_degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-1", 1000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-2", 1000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-3", 1000, None)).await;
+    let en4 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-4", 1000, None)).await;
+    let en5 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-5", 1000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
+
+    // Create an RF=5 stream across all 5 nodes, then decommission 2 nodes so the
+    // stream degrades to 3 replicas (`replicas.len() = 3`, `configured_rf = 5`,
+    // `epoch_quorum = 2`, `rf_quorum = 3`).
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, _, ep, _) = cluster
+        .create_stream("c2-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(ep, Epoch(1));
+    cluster
+        .append(sid, Bytes::from("before-degrade"))
+        .await
+        .unwrap();
+
+    en4.stop().await;
+    en5.stop().await;
+
+    // Wait until the stream is active on a degraded 3-replica epoch across en1..en3.
+    let degraded_epoch;
+    let degraded_primary_addr;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.state == ExtentState::Active
+            && ext.replicas.len() == 3
+        {
+            degraded_epoch = ext.epoch;
+            degraded_primary_addr = ext
+                .replicas
+                .iter()
+                .find(|r| r.role == 0)
+                .unwrap()
+                .node_addr
+                .clone();
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "RF=5 stream did not degrade to 3 replicas: {exts:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    cluster
+        .append(sid, Bytes::from("before-iso"))
+        .await
+        .unwrap();
+
+    // Now isolate 1 of the 3 surviving nodes -> only 2 Alive nodes remain
+    // (`2 >= epoch_quorum (2)` BUT `2 < rf_quorum (3)`!).
+    // Both `isolate_node` AND `heartbeat_checker` MUST skip before Phase 1 so the
+    // degraded RF=5 stream is NEVER fenced!
+    let iso = sm_client
+        .isolate_node(&degraded_primary_addr)
+        .await
+        .unwrap();
+    assert_eq!(iso.state, NodeState::Draining);
+    assert_eq!(iso.streams_sealed, 0);
+    assert_eq!(iso.streams_skipped, 1);
+    assert_eq!(iso.streams_failed, 0);
+
+    // Wait across multiple heartbeat_checker ticks (200ms interval -> ~4 ticks).
+    sleep(Duration::from_millis(900)).await;
+
+    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    assert_eq!(exts[0].epoch, degraded_epoch);
+
+    // Stream MUST remain writable at `degraded_epoch`!
+    let r = cluster
+        .append(sid, Bytes::from("after-sweeps"))
+        .await
+        .unwrap();
+    assert_eq!(r.offset, Offset(2));
+    let recs = cluster.read(sid, Offset(0), 10).await.unwrap();
+    assert_eq!(recs.len(), 3);
+
+    sm_client.unisolate_node(&iso.node_id).await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    en3.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "sw-en-1", 1000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "sw-en-2", 1000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "sw-en-3", 1000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, _eid, _, primary_addr) = cluster
+        .create_stream(
+            "sweep-test",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster.append(sid, Bytes::from("rec-0")).await.unwrap();
+
+    // 1. Mark primary Draining directly in MySQL (simulating SM crash before isolate_node
+    //    could run batches) and verify heartbeat_checker evacuates it automatically.
+    let primary_id = sm_client.describe_node(Some(&primary_addr)).await.unwrap()[0]
+        .node_id
+        .clone();
+    meta.mark_node_draining(&primary_id).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if exts[0].epoch.0 >= 2 && exts[0].replicas.iter().all(|r| r.node_addr != primary_addr) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "heartbeat_checker did not evacuate draining node {primary_id}: {exts:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Inject an unready (`primary_ready = 0`) successor extent targeting the Draining node
+    //    and verify `repair_unready_extents` reallocates it onto Alive peers automatically.
+    let cur_ext = sm_client.describe_stream(sid, 1).await.unwrap()[0].clone();
+    let alive_peer_addr = cur_ext.replicas[0].node_addr.clone();
+    let _ = meta
+        .bump_epoch_and_seal_allocate(
+            sid,
+            cur_ext.epoch,
+            ExtentId(cur_ext.extent_id),
+            1,
+            0,
+            0,
+            &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if exts[0].epoch.0 > cur_ext.epoch.0
+            && exts[0].state == ExtentState::Active
+            && exts[0].replicas.iter().all(|r| r.node_addr != primary_addr)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "repair_unready_extents did not reallocate off draining node {primary_id}: {exts:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let r = cluster.append(sid, Bytes::from("rec-1")).await.unwrap();
+    assert_eq!(r.offset, Offset(1));
+
+    sm_client.unisolate_node(&primary_id).await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    en3.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn cluster_client_same_route_sm_seal_and_read_reseek() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "cc-en-1", 5000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "cc-en-2", 5000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid, ep1, primary_addr) = cluster
+        .create_stream("cc-retry", 1, StorageClass::Memory, ExtentPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+    cluster.append(sid, Bytes::from("m0")).await.unwrap();
+
+    // Commit an unready (`primary_ready = 0`) epoch 2 in MySQL while fencing epoch 1 on
+    // the old Primary (so old Primary rejects appends while `DescribeStream` still returns
+    // epoch 1). `ClusterClient::append` MUST drive `sm.seal` -> `ensure_epoch_primary_ready`
+    // and succeed cleanly on `new_primary_addr`.
+    let new_primary_addr = if en1.addr().to_string() == primary_addr {
+        en2.addr().to_string()
+    } else {
+        en1.addr().to_string()
+    };
+    let prep = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 1,
+            stream_id: sid,
+            epoch: Epoch(1),
+            extent_id_from: eid,
+            start_offset: 0,
+        },
+        None,
+    );
+    let _ = send_raw_frame(&primary_addr, prep).await;
+    let commit = Frame::new(
+        VariableHeader::SealExtentNodeCommit {
+            request_id: 2,
+            stream_id: sid,
+            extent_id: eid,
+            epoch: Epoch(1),
+            start_offset: 0,
+            end_offset: 1,
+        },
+        None,
+    );
+    let _ = send_raw_frame(&primary_addr, commit).await;
+
+    meta.bump_epoch_and_seal_allocate(
+        sid,
+        Epoch(1),
+        eid,
+        1,
+        0,
+        0,
+        &[(new_primary_addr.clone(), 0)],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let r = cluster.append(sid, Bytes::from("m1")).await.unwrap();
+    assert_eq!(r.offset, Offset(1));
+
+    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    assert_eq!(exts[0].epoch, Epoch(2));
+    assert_eq!(exts[0].replicas[0].node_addr, new_primary_addr);
+
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_failure() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 500, Some(&s3))).await;
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-1", 500, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-2", 500, Some(&s3))).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-3", 500, Some(&s3))).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
@@ -635,7 +1219,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_and_unisolate() {
     );
     assert_eq!(single_val["active_primary_count"].as_u64(), Some(1));
 
-    // 3. `lsctl describe stream <name>` & `<id>`
+    // 3. `lsctl describe stream <name>`
     let out_stream = run_lsctl(&["describe", "stream", "lsctl-test-stream", "-o", "json"]);
     assert!(out_stream.status.success());
     let stream_val: serde_json::Value = serde_json::from_slice(&out_stream.stdout).unwrap();
@@ -678,6 +1262,8 @@ async fn lsctl_cli_end_to_end_describe_isolate_and_unisolate() {
     let iso_val: serde_json::Value = serde_json::from_slice(&out_iso.stdout).unwrap();
     assert_eq!(iso_val["drained"].as_bool(), Some(true));
     assert_eq!(iso_val["isolate"]["streams_sealed"].as_u64(), Some(1));
+    assert_eq!(iso_val["isolate"]["streams_skipped"].as_u64(), Some(0));
+    assert_eq!(iso_val["isolate"]["streams_degraded"].as_u64(), Some(0));
     assert_eq!(
         iso_val["isolate"]["remaining_active_extents"].as_u64(),
         Some(0)
@@ -699,8 +1285,64 @@ async fn lsctl_cli_end_to_end_describe_isolate_and_unisolate() {
     let uniso_val: serde_json::Value = serde_json::from_slice(&out_uniso.stdout).unwrap();
     assert_eq!(uniso_val["state"].as_str(), Some("Alive"));
 
-    en1.stop().await;
-    en2.stop().await;
-    en3.stop().await;
+    // 7. I2 regression: if a node transitions to Dead mid-drain (killed while RF=2
+    //    cannot evacuate on 2 nodes), `lsctl isolate --wait` MUST exit non-zero with
+    //    `drained == false` (never report success on a Dead node!).
+    let mut nodes = vec![en1, en2, en3];
+    let extra = nodes.pop().unwrap();
+    extra.stop().await;
+
+    let victim = nodes.pop().unwrap();
+    let victim_addr = victim.addr().to_string();
+    let victim_id = sm_client.describe_node(Some(&victim_addr)).await.unwrap()[0]
+        .node_id
+        .clone();
+
+    let sm_addr_clone = sm_addr.clone();
+    let victim_id_clone = victim_id.clone();
+    let wait_task = tokio::task::spawn_blocking(move || {
+        Command::new(lsctl_bin)
+            .arg("--sm-addr")
+            .arg(&sm_addr_clone)
+            .args([
+                "isolate",
+                &victim_id_clone,
+                "--wait",
+                "--timeout",
+                "10",
+                "--poll-interval-ms",
+                "100",
+                "-o",
+                "json",
+            ])
+            .output()
+            .expect("failed to execute lsctl")
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(d) = sm_client.describe_node(Some(&victim_id)).await
+            && d.first().is_some_and(|n| n.state == NodeState::Draining)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        sleep(Duration::from_millis(50)).await;
+    }
+    victim.kill();
+
+    let dead_out = wait_task.await.unwrap();
+    assert!(
+        !dead_out.status.success(),
+        "lsctl isolate --wait MUST exit non-zero when node dies before drain completes! stdout={}",
+        String::from_utf8_lossy(&dead_out.stdout)
+    );
+    let dead_val: serde_json::Value = serde_json::from_slice(&dead_out.stdout).unwrap();
+    assert_eq!(dead_val["drained"].as_bool(), Some(false));
+    assert_eq!(dead_val["final_node"]["state"].as_str(), Some("Dead"));
+
+    for n in nodes {
+        n.stop().await;
+    }
     sm.stop().await;
 }

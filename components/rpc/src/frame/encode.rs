@@ -1767,6 +1767,8 @@ impl Frame {
                             unflushed_sealed_s3_extents: result.unflushed_sealed_s3_extents,
                             at_risk_sealed_s3_extents: result.at_risk_sealed_s3_extents,
                             drain_safe: result.drain_safe,
+                            streams_skipped: result.streams_skipped,
+                            streams_degraded: result.streams_degraded,
                         },
                     )
                     .as_union_value(),

@@ -1973,7 +1973,18 @@ impl ClusterClient {
                 .await
             {
                 Ok(res) => return Ok(res),
-                Err(e) if attempt == 0 && state != ExtentState::Flushed => {
+                // Only re-seek on transient replica transport/availability errors (e.g.
+                // a draining node flushed `Sealed -> Flushed` and disconnected right after
+                // `sm.seek`, or all live replicas became unreachable); genuine protocol
+                // errors like `InvalidOffset` / `UnknownStream` fail immediately.
+                Err(e)
+                    if attempt == 0
+                        && state != ExtentState::Flushed
+                        && matches!(
+                            e,
+                            StorageError::Network { .. } | StorageError::Internal { .. }
+                        ) =>
+                {
                     last_err = Some(e);
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }

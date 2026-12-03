@@ -2014,6 +2014,49 @@ impl Stream {
         inner.extents.iter().any(|e| e.is_seal_flush_pending())
     }
 
+    /// Promote any sealed S3 extents at `epoch` still waiting on Phase 2
+    /// `SealExtentNodeCommit` (`FLAG_SEAL_FLUSH_PENDING`) — along with any
+    /// unflushed sealed predecessors in that epoch — directly to
+    /// `FLAG_FLUSH_AUTHORIZED` during standalone (`RF = 1`) graceful shutdown.
+    pub fn promote_pending_seal_flushes_for_shutdown(
+        &self,
+        epoch: Epoch,
+    ) -> Vec<(ExtentId, u64, u64, u64, u64, Epoch)> {
+        let inner = self.inner.read();
+        if inner.storage_class != StorageClass::S3 {
+            return Vec::new();
+        }
+        let has_pending = inner
+            .extents
+            .iter()
+            .any(|e| e.epoch == epoch && e.is_seal_flush_pending());
+        if !has_pending {
+            return Vec::new();
+        }
+        let mut promoted = Vec::new();
+        for ext in &inner.extents {
+            if ext.epoch != epoch
+                || !ext.is_sealed()
+                || ext.is_flushed()
+                || ext.is_corrupt()
+                || ext.readable_count() == 0
+            {
+                continue;
+            }
+            let was_pending = ext.take_seal_flush_pending();
+            if was_pending || !ext.is_flush_authorized() {
+                ext.mark_quorum_sealed();
+                ext.mark_sm_seal_acked();
+                ext.mark_flush_authorized();
+                let start = ext.start_offset.0;
+                let end = start + ext.readable_count();
+                let (min_ts, max_ts) = ext.timestamp_bounds().unwrap_or((0, 0));
+                promoted.push((ext.id, start, end, min_ts, max_ts, ext.epoch));
+            }
+        }
+        promoted
+    }
+
     /// Return the storage class for this stream.
     pub fn storage_class(&self) -> StorageClass {
         self.inner.read().storage_class

@@ -466,6 +466,8 @@ fn print_isolate_result(res: &IsolateNodeResult) {
     println!("Address:                    {}", res.addr);
     println!("State:                      {}", res.state);
     println!("Streams Sealed:             {}", res.streams_sealed);
+    println!("Streams Degraded:           {}", res.streams_degraded);
+    println!("Streams Skipped:            {}", res.streams_skipped);
     println!("Streams Failed:             {}", res.streams_failed);
     println!(
         "Remaining Active Extents:   {}",
@@ -496,11 +498,11 @@ async fn resolve_stream_and_describe(
 }
 
 fn is_node_fully_drained(node: &NodeDetail) -> bool {
-    node.state == NodeState::Dead
-        || (node.active_primary_count == 0
-            && node.active_secondary_count == 0
-            && node.unflushed_sealed_s3_count == 0
-            && node.drain_safe)
+    node.state == NodeState::Draining
+        && node.active_primary_count == 0
+        && node.active_secondary_count == 0
+        && node.unflushed_sealed_s3_count == 0
+        && node.drain_safe
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
@@ -622,6 +624,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let mut active_client = client;
             let mut final_node: Option<NodeDetail> = None;
             let mut drained = false;
+            let mut abort_reason: Option<String> = None;
 
             loop {
                 let poll = match active_client
@@ -644,6 +647,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 if let Ok(mut nodes) = poll
                     && let Some(node) = nodes.pop()
                 {
+                    if node.state == NodeState::Dead {
+                        abort_reason = Some(format!(
+                            "node '{}' transitioned to Dead before drain completed (at_risk_sealed_s3={})",
+                            node.node_id, node.at_risk_sealed_s3_count
+                        ));
+                        final_node = Some(node);
+                        break;
+                    }
+                    if node.state == NodeState::Alive {
+                        abort_reason = Some(format!(
+                            "node '{}' returned to Alive (unisolated or restarted) before drain completed",
+                            node.node_id
+                        ));
+                        final_node = Some(node);
+                        break;
+                    }
                     let done = is_node_fully_drained(&node);
                     if !done {
                         eprintln!(
@@ -694,10 +713,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
 
             if !drained {
-                return Err(format!(
-                    "timed out after {}s waiting for node '{}' to finish draining",
-                    args.timeout_secs, target
-                ));
+                return Err(abort_reason.unwrap_or_else(|| {
+                    format!(
+                        "timed out after {}s waiting for node '{}' to finish draining",
+                        args.timeout_secs, target
+                    )
+                }));
             }
         }
         Commands::Unisolate(args) => {
