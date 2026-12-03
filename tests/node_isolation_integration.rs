@@ -871,6 +871,13 @@ async fn c2_degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
 
     en4.stop().await;
     en5.stop().await;
+    // Stopping two Secondaries leaves 3/5 quorum intact with zero epoch bumps.
+    // Explicitly seal so the surviving 3 Alive nodes form a degraded 3-replica
+    // epoch (`epoch_quorum = 2`, `rf_quorum = 3`) for the C2 guard test below.
+    let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+    if cur[0].replicas.len() > 3 {
+        sm_client.seal(sid, cur[0].epoch).await.unwrap();
+    }
 
     // Wait until the stream is active on a degraded 3-replica epoch across en1..en3.
     let degraded_epoch;
@@ -1910,5 +1917,183 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
 
     en1.stop().await;
     en2.stop().await;
+    sm.stop().await;
+}
+
+/// Regression test for two live 3-node SLA findings (`A2`/`B2` and `A6`):
+/// 1. When an `RF=3` Secondary stops gracefully (`ExtentNode::stop()`, `Panic`
+///    self-isolation) on an `N=3` cluster with no spare node, SM MUST leave the
+///    epoch intact (zero epoch bumps, 0 ms write failover pause).
+/// 2. When an `RF=3` Primary crashes abruptly while still `Alive` in MySQL
+///    (before heartbeat expiry) and failover moves the stream to a degraded
+///    2-replica epoch, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST NOT
+///    seal the healthy degraded epoch back onto the dead node — and MUST
+///    re-expand back to full `RF=3` once that node genuinely restarts.
+#[tokio::test]
+#[serial]
+async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bumps() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 150,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    // Long heartbeat interval (30s) so a stopped node whose DB row is flipped
+    // back to `Alive` mimics the exact post-SIGKILL pre-HB-expiry window.
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "sla-en-1", 30_000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "sla-en-2", 30_000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "sla-en-3", 30_000, None)).await;
+    let mut nodes: Vec<(String, String, ExtentNode)> = vec![
+        ("sla-en-1".to_string(), en1.addr().to_string(), en1),
+        ("sla-en-2".to_string(), en2.addr().to_string(), en2),
+        ("sla-en-3".to_string(), en3.addr().to_string(), en3),
+    ];
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid_sec_test, _, _, pri_sec_addr) = cluster
+        .create_stream(
+            "sla-rf3-sec-stop",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (sid_pri_test, _, _, _) = cluster
+        .create_stream(
+            "sla-rf3-pri-reexpand",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    cluster
+        .append(sid_sec_test, Bytes::from("sec-0"))
+        .await
+        .unwrap();
+    cluster
+        .append(sid_pri_test, Bytes::from("pri-0"))
+        .await
+        .unwrap();
+
+    // Part 1 (`A6`): Stop a Secondary of `sid_sec_test` gracefully (`SIGTERM`
+    // -> `IsolateMode::Panic`). With `N=3` and 2/3 quorum intact, SM MUST skip
+    // evacuating `sid_sec_test` (zero epoch bumps, 0 ms failover pause).
+    let sec_idx = nodes
+        .iter()
+        .position(|(_, a, _)| a != &pri_sec_addr)
+        .expect("secondary node for sid_sec_test");
+    let (stopped_id, _, stopped_en) = nodes.remove(sec_idx);
+    stopped_en.stop().await;
+
+    let exts_sec = sm_client.describe_stream(sid_sec_test, 1).await.unwrap();
+    assert_eq!(
+        exts_sec[0].epoch,
+        Epoch(1),
+        "RF=3 Secondary SIGTERM on N=3 must not cause an unnecessary epoch bump: {exts_sec:?}"
+    );
+    cluster
+        .append(sid_sec_test, Bytes::from("sec-1"))
+        .await
+        .unwrap();
+
+    // Bring the 3rd node back online so all 3 nodes are Alive again.
+    let rejoined_en = ExtentNode::start(make_en_cfg(&sm_addr, &stopped_id, 30_000, None)).await;
+    nodes.push((stopped_id, rejoined_en.addr().to_string(), rejoined_en));
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    // Wait briefly if `sid_pri_test` re-expanded back to RF=3.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let cur_pri_addr = loop {
+        let cur = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+        if cur[0].replicas.len() == 3 {
+            break cur[0]
+                .replicas
+                .iter()
+                .find(|r| r.role == 0)
+                .unwrap()
+                .node_addr
+                .clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sid_pri_test did not reach RF=3 before Part 2: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    };
+
+    // Part 2 (`A2`/`B2`): Stop `sid_pri_test`'s Primary (TCP listener closed ->
+    // `Connection refused`), then flip its DB row back to `state = 1` (Alive)
+    // with a fresh heartbeat to reproduce the post-SIGKILL pre-HB-expiry window.
+    let pri_idx = nodes
+        .iter()
+        .position(|(_, a, _)| a == &cur_pri_addr)
+        .expect("primary node for sid_pri_test");
+    let (crashed_id, crashed_addr, crashed_en) = nodes.remove(pri_idx);
+    crashed_en.stop().await;
+
+    let pool = sqlx::MySqlPool::connect(&mysql_url).await.unwrap();
+    sqlx::query("UPDATE node SET state = 1, last_heartbeat = NOW(3) WHERE node_id = ?")
+        .bind(&crashed_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let before = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+    let degraded_ep = before[0].epoch;
+    assert_eq!(before[0].replicas.len(), 2);
+    assert!(
+        !before[0]
+            .replicas
+            .iter()
+            .any(|r| r.node_addr == crashed_addr),
+        "degraded epoch must not include crashed node: {before:?}"
+    );
+
+    // Wait across ~6 heartbeat_checker ticks (150ms each). `ReexpandDegraded`
+    // MUST filter/probe out `crashed_addr` and leave `degraded_ep` untouched!
+    sleep(Duration::from_millis(950)).await;
+    let after_ticks = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+    assert_eq!(
+        after_ticks[0].epoch, degraded_ep,
+        "ReexpandDegraded must NOT bump epoch onto dead unexpired node {crashed_addr}: {after_ticks:?}"
+    );
+    cluster
+        .append(sid_pri_test, Bytes::from("pri-during-outage"))
+        .await
+        .unwrap();
+
+    // Restart the 3rd node -> `Connect` clears suspect status & `ReexpandDegraded`
+    // restores full RF=3!
+    let restarted_en = ExtentNode::start(make_en_cfg(&sm_addr, &crashed_id, 30_000, None)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+        if cur[0].replicas.len() == 3 && cur[0].epoch.0 > degraded_ep.0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sid_pri_test did not re-expand to RF=3 once crashed node restarted: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    restarted_en.stop().await;
+    for (_, _, n) in nodes {
+        n.stop().await;
+    }
     sm.stop().await;
 }

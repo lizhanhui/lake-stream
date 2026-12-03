@@ -283,6 +283,16 @@ impl StreamManagerStore {
         let active_streams = self.store.get_active_streams_on_node(&node.addr).await?;
         let mut counts = EvacuationCounts::default();
         let node_id_ref = node.node_id.as_str();
+        let node_addr_ref = node.addr.as_str();
+        let cluster_alive_nodes = if mode == IsolateMode::Panic {
+            self.store
+                .get_alive_nodes()
+                .await
+                .map(|nodes| nodes.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         enum BatchOutcome {
             Sealed { degraded: bool },
@@ -322,6 +332,42 @@ impl StreamManagerStore {
             }
 
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
+                // In `Panic` mode (e.g., `ExtentNode::stop()` on `SIGTERM`), if this
+                // node is only a Secondary on an `RF >= 3` stream whose remaining
+                // `Alive` replicas already satisfy write quorum (Primary + >= RF/2
+                // Secondaries) AND no spare `Alive` node exists to maintain full RF
+                // (`cluster_alive_nodes < configured_rf`), leave the epoch intact
+                // instead of sealing to degrade `RF=3 -> RF=2`. This preserves 0 ms
+                // failover continuity and zero epoch bumps on `RF=3` Secondary stops.
+                if mode == IsolateMode::Panic
+                    && let Ok(Some(stream_row)) = self.store.get_stream(stream_id).await
+                {
+                    let configured_rf = stream_row.replication_factor as usize;
+                    let quorum = configured_rf / 2 + 1;
+                    if cluster_alive_nodes < configured_rf
+                        && let Ok(replicas) =
+                            self.store.get_replicas_with_liveness(stream_id, epoch).await
+                    {
+                        let target_is_primary = replicas
+                            .iter()
+                            .any(|r| r.role == 0 && r.node_addr == node_addr_ref);
+                        let primary_alive = replicas
+                            .iter()
+                            .any(|r| r.role == 0 && r.is_alive && r.node_addr != node_addr_ref);
+                        let remaining_alive = replicas
+                            .iter()
+                            .filter(|r| r.is_alive && r.node_addr != node_addr_ref)
+                            .count();
+                        if !target_is_primary && primary_alive && remaining_alive >= quorum {
+                            info!(
+                                "isolate_node({}, Panic): skipping Secondary evacuation for stream {} epoch {} (RF={configured_rf}, remaining_alive={remaining_alive} >= quorum={quorum}, no spare node to preserve full RF)",
+                                node_id_ref, stream_id, epoch
+                            );
+                            return BatchOutcome::Skipped;
+                        }
+                    }
+                }
+
                 match self.seal_and_advance_epoch_planned(stream_id, epoch).await {
                     Ok(PlannedSealOutcome::Sealed {
                         new_epoch,

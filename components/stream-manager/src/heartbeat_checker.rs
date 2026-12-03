@@ -246,13 +246,20 @@ pub async fn check_expired_and_recover_with_lease(
             !draining_streams.is_empty()
         }
     };
-    let cluster_alive_nodes = match store.get_alive_nodes().await {
-        Ok(nodes) => nodes.len(),
+    let alive_nodes = match store.get_alive_nodes().await {
+        Ok(nodes) => nodes,
         Err(e) => {
             warn!("heartbeat checker: get_alive_nodes failed: {e}");
-            0
+            Vec::new()
         }
     };
+    let cluster_alive_nodes = alive_nodes.len();
+    // Per-tick cache of fast TCP reachability probes for extra `Alive` nodes
+    // considered for `ReexpandDegraded`. Prevents sealing a healthy degraded
+    // epoch onto a recently crashed node whose heartbeat has not yet expired
+    // (including across multi-SM setups where another SM handled the initial seal).
+    let mut reexpand_probe_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
 
     #[derive(Clone, Copy)]
     enum SweepReason {
@@ -327,22 +334,57 @@ pub async fn check_expired_and_recover_with_lease(
         }
 
         // Healthy degraded epoch (`replicas.len() < configured_rf`): when no node
-        // is actively draining and full RF capacity has returned, gently re-expand.
+        // is actively draining and full RF capacity has genuinely returned, gently
+        // re-expand. Guard against sealing a healthy degraded stream onto a node
+        // that just crashed and has not yet expired its heartbeat (`suspect_addrs`
+        // + fast cached TCP reachability probe on non-replica `Alive` candidates).
         if !has_draining_nodes
             && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK
             && replicas.len() < configured_rf
             && cluster_alive_nodes >= configured_rf
         {
-            reexpansions_queued += 1;
-            work.push(SweepItem {
-                stream_id,
-                epoch,
-                primary_alive,
-                alive_count,
-                target_rf: configured_rf,
-                quorum: configured_rf / 2 + 1,
-                reason: SweepReason::ReexpandDegraded,
-            });
+            let mut reachable_for_reexpand = alive_count;
+            for node in &alive_nodes {
+                if replicas.iter().any(|r| r.node_addr == node.addr) {
+                    continue;
+                }
+                if sm_store.is_addr_suspect(&node.addr) {
+                    continue;
+                }
+                let reachable = if let Some(&cached) = reexpand_probe_cache.get(&node.addr) {
+                    cached
+                } else {
+                    let ok = tokio::time::timeout(
+                        Duration::from_millis(150),
+                        tokio::net::TcpStream::connect(&node.addr),
+                    )
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+                    if !ok {
+                        sm_store.mark_addrs_suspect(std::slice::from_ref(&node.addr));
+                    }
+                    reexpand_probe_cache.insert(node.addr.clone(), ok);
+                    ok
+                };
+                if reachable {
+                    reachable_for_reexpand += 1;
+                    if reachable_for_reexpand >= configured_rf {
+                        break;
+                    }
+                }
+            }
+            if reachable_for_reexpand >= configured_rf {
+                reexpansions_queued += 1;
+                work.push(SweepItem {
+                    stream_id,
+                    epoch,
+                    primary_alive,
+                    alive_count,
+                    target_rf: configured_rf,
+                    quorum: configured_rf / 2 + 1,
+                    reason: SweepReason::ReexpandDegraded,
+                });
+            }
         }
     }
 

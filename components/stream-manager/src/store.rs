@@ -360,6 +360,11 @@ struct StaleFlushState {
     escalated: bool,
 }
 
+/// Safety TTL for `suspect_addrs` entries so decommissioned addresses cannot
+/// accumulate indefinitely in memory. Live nodes clear their entry immediately
+/// on their very next `Heartbeat` or `Connect`.
+const SUSPECT_ADDR_TTL: Duration = Duration::from_secs(60);
+
 /// The Stream Manager's request handler.
 pub struct StreamManagerStore {
     pub(crate) store: MetadataStore,
@@ -368,6 +373,13 @@ pub struct StreamManagerStore {
     /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
     /// recovery (`CARBON-016`).
     stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
+    /// ExtentNode addresses that recently failed Phase 1 seal or `RegisterExtent`
+    /// while still marked `Alive` in MySQL awaiting heartbeat expiry. Cleared
+    /// immediately when the node sends a fresh `Connect` or `Heartbeat`.
+    suspect_addrs: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Cached `node_id -> advertise_addr` mapping populated on `Connect` so
+    /// `handle_heartbeat` can clear `suspect_addrs` without an extra DB lookup.
+    node_id_to_addr: std::sync::Mutex<HashMap<String, String>>,
     /// Lock-free control-plane metrics exposed via Prometheus `/metrics` & OTLP (`CARBON-015`).
     pub(crate) metrics: Arc<StreamManagerMetrics>,
 }
@@ -392,7 +404,43 @@ impl StreamManagerStore {
             allocator,
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
             stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
+            suspect_addrs: std::sync::Mutex::new(HashMap::new()),
+            node_id_to_addr: std::sync::Mutex::new(HashMap::new()),
             metrics: Arc::new(StreamManagerMetrics::default()),
+        }
+    }
+
+    /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,
+    /// `RegisterExtent`, or pre-flight TCP probe) as suspect until they prove
+    /// liveness via `Connect` / `Heartbeat`.
+    pub fn mark_addrs_suspect(&self, addrs: &[String]) {
+        if addrs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.suspect_addrs.lock().unwrap();
+        for addr in addrs {
+            map.insert(addr.clone(), now);
+        }
+    }
+
+    /// Clear suspect status for an ExtentNode address that just proved liveness.
+    pub fn clear_addr_suspect(&self, addr: &str) {
+        let mut map = self.suspect_addrs.lock().unwrap();
+        map.remove(addr);
+    }
+
+    /// Returns `true` if `addr` recently failed an RPC and has not yet sent a
+    /// fresh `Connect` or `Heartbeat` (bounded by `SUSPECT_ADDR_TTL`).
+    pub fn is_addr_suspect(&self, addr: &str) -> bool {
+        let mut map = self.suspect_addrs.lock().unwrap();
+        match map.get(addr) {
+            Some(&ts) if ts.elapsed() < SUSPECT_ADDR_TTL => true,
+            Some(_) => {
+                map.remove(addr);
+                false
+            }
+            None => false,
         }
     }
 
@@ -645,13 +693,16 @@ impl StreamManagerStore {
 
                     match result {
                         Ok(Ok(())) => Ok((addr, role)),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err(InternalSnafu {
-                            message: format!(
-                                "RegisterExtent to ExtentNode {addr} (role={role}) timed out (1s)"
-                            ),
-                        }
-                        .build()),
+                        Ok(Err(e)) => Err((addr, e)),
+                        Err(_) => Err((
+                            addr.clone(),
+                            InternalSnafu {
+                                message: format!(
+                                    "RegisterExtent to ExtentNode {addr} (role={role}) timed out (1s)"
+                                ),
+                            }
+                            .build(),
+                        )),
                     }
                 }
             })
@@ -659,7 +710,10 @@ impl StreamManagerStore {
 
         let results = future::join_all(futures).await;
         for res in results {
-            res?;
+            if let Err((failed_addr, err)) = res {
+                self.mark_addrs_suspect(&[failed_addr]);
+                return Err(err);
+            }
         }
 
         info!(
@@ -772,6 +826,11 @@ impl StreamManagerStore {
         {
             Ok(()) => {
                 self.en_pool.note_incarnation(addr, incarnation_id).await;
+                self.node_id_to_addr
+                    .lock()
+                    .unwrap()
+                    .insert(node_id.to_string(), addr.to_string());
+                self.clear_addr_suspect(addr);
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -809,6 +868,9 @@ impl StreamManagerStore {
 
         match self.store.update_heartbeat(node_id).await {
             Ok(()) => {
+                if let Some(addr) = self.node_id_to_addr.lock().unwrap().get(node_id).cloned() {
+                    self.clear_addr_suspect(&addr);
+                }
                 // Persist metrics to DB for load-aware placement (graceful on failure).
                 if let Err(e) = self.store.persist_node_metrics(node_id, metrics).await {
                     warn!("failed to persist node metrics for {node_id}: {e}");
@@ -2606,6 +2668,11 @@ impl StreamManagerStore {
             .await?
         };
         self.metrics.record_seal_phase1(phase1_t0.elapsed());
+
+        // Record failed Phase 1 replicas as suspect so background `ReexpandDegraded`
+        // sweeps never re-allocate a degraded stream back onto a crashed node
+        // before its heartbeat expires.
+        self.mark_addrs_suspect(&failed_addrs);
 
         // Pick new replica set BEFORE touching the DB so an allocation error
         // never mutates stream.epoch. Exclude replicas that just failed/timed out
