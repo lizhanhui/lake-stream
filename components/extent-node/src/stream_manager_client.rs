@@ -304,6 +304,94 @@ impl StreamManagerClient {
         None
     }
 
+    /// Ask StreamManager to proactively heal stalled/quarantined minority
+    /// Secondary replica(s) on an `RF >= 3` stream (`HealReplica`, `0x1D`).
+    ///
+    /// Uses a short-lived plain socket (`connect_framed_only`, no `Connect`
+    /// handshake) with multi-SM failover so it never mutates node incarnation
+    /// or interferes with heartbeat/update sessions.
+    pub async fn heal_replica_via_addrs(
+        stream_manager_addrs: &[String],
+        connect_timeout: Duration,
+        stream_id: StreamId,
+        epoch: Epoch,
+        stalled_addrs: Vec<String>,
+        timeout: Duration,
+    ) -> Option<(Epoch, common::types::HealReplicaAction)> {
+        if stream_manager_addrs.is_empty() || stalled_addrs.is_empty() || timeout.is_zero() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        for addr in stream_manager_addrs {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("heal_replica({stream_id}, {epoch}) timed out after {timeout:?}");
+                return None;
+            }
+            let conn_timeout = connect_timeout.min(remaining);
+            let mut framed = match Self::connect_framed_only(addr, conn_timeout).await {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!(
+                        "heal_replica({stream_id}, {epoch}): failed to connect to SM {addr}: {e}"
+                    );
+                    continue;
+                }
+            };
+            let req = Frame::new(
+                VariableHeader::HealReplica {
+                    request_id: 1,
+                    stream_id,
+                    epoch,
+                    stalled_addrs: stalled_addrs.clone(),
+                },
+                None,
+            );
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if let Err(e) = tokio::time::timeout(remaining, framed.send(req)).await {
+                warn!("heal_replica({stream_id}, {epoch}): send to SM {addr} timed out: {e}");
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, framed.next()).await {
+                Ok(Some(Ok(resp))) => match resp.variable_header {
+                    VariableHeader::HealReplicaResp {
+                        new_epoch, action, ..
+                    } => {
+                        return Some((new_epoch, action));
+                    }
+                    VariableHeader::HealReplicaRespError { .. } => {
+                        warn!(
+                            "heal_replica({stream_id}, {epoch}) rejected by SM {addr}: {}",
+                            resp.error_message()
+                        );
+                        continue;
+                    }
+                    other => {
+                        warn!(
+                            "heal_replica({stream_id}, {epoch}): unexpected response from SM {addr}: {:?}",
+                            other.opcode()
+                        );
+                    }
+                },
+                Ok(Some(Err(e))) => {
+                    warn!("heal_replica({stream_id}, {epoch}): read error from SM {addr}: {e}");
+                }
+                Ok(None) => {
+                    warn!("heal_replica({stream_id}, {epoch}): SM {addr} closed connection");
+                }
+                Err(_) => {
+                    warn!("heal_replica({stream_id}, {epoch}): timed out waiting for SM {addr}");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and
     /// acknowledged (up to `timeout`). Used during graceful shutdown so every
     /// `UpdateExtentSealed` completes and enqueues its S3 `FlushRequest` before

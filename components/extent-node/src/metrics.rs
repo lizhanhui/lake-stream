@@ -50,6 +50,8 @@ pub struct ExtentNodeMetrics {
     pub reads_s3_total: AtomicU64,
     pub read_bytes_total: AtomicU64,
     pub ack_timeouts_total: AtomicU64,
+    pub secondary_heals_triggered_total: AtomicU64,
+    pub secondary_heals_ok_total: AtomicU64,
     pub s3_flushes_ok_total: AtomicU64,
     pub s3_flushes_err_total: AtomicU64,
     pub s3_flushed_bytes_total: AtomicU64,
@@ -99,6 +101,8 @@ pub struct ResourceMetricsSnapshot {
     pub reads_s3_total: u64,
     pub read_bytes_total: u64,
     pub ack_timeouts_total: u64,
+    pub secondary_heals_triggered_total: u64,
+    pub secondary_heals_ok_total: u64,
 
     // ── S3 Flusher ──
     pub s3_flush_in_flight: u64,
@@ -456,6 +460,16 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         "en_ack_timeouts_total",
         "Pending client ACKs expired due to replication timeout.",
         s.ack_timeouts_total
+    );
+    counter_u64!(
+        "en_secondary_heals_triggered_total",
+        "Proactive HealReplica requests dispatched by Primary for stalled/quarantined minority Secondaries.",
+        s.secondary_heals_triggered_total
+    );
+    counter_u64!(
+        "en_secondary_heals_ok_total",
+        "Proactive HealReplica requests that healed a stream epoch.",
+        s.secondary_heals_ok_total
     );
 
     // S3 flusher
@@ -1057,6 +1071,18 @@ pub fn init_otlp_metrics(
         "Expired PendingAck replication timeouts",
         "1",
         |s| s.ack_timeouts_total
+    );
+    obs_u64_counter!(
+        "en_secondary_heals_triggered_total",
+        "Proactive HealReplica requests dispatched by Primary",
+        "1",
+        |s| s.secondary_heals_triggered_total
+    );
+    obs_u64_counter!(
+        "en_secondary_heals_ok_total",
+        "Proactive HealReplica requests that healed a stream epoch",
+        "1",
+        |s| s.secondary_heals_ok_total
     );
 
     // S3 flusher

@@ -3,8 +3,9 @@ use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
     ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
-    IsolateMode, IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState,
-    Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig, StreamId,
+    HealReplicaAction, IsolateMode, IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail,
+    NodeMetrics, NodeState, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig,
+    StreamId,
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
@@ -33,6 +34,11 @@ fn from_fb_node_state(state: fb::NodeState) -> NodeState {
 #[inline]
 fn from_fb_isolate_mode(mode: fb::IsolateMode) -> IsolateMode {
     IsolateMode::from_u8(mode.0).unwrap_or(IsolateMode::Planned)
+}
+
+#[inline]
+fn from_fb_heal_replica_action(action: fb::HealReplicaAction) -> HealReplicaAction {
+    HealReplicaAction::from_u8(action.0).unwrap_or(HealReplicaAction::SkippedNoSpare)
 }
 
 #[inline]
@@ -1087,6 +1093,38 @@ impl Frame {
                     .ok_or_else(missing)?;
                 VariableHeader::UnisolateNodeRespError {
                     request_id: m.request_id(),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::HealReplica => {
+                let m = meta.message_as_heal_replica().ok_or_else(missing)?;
+                let stalled_addrs = m
+                    .stalled_addrs()
+                    .map(|v| v.iter().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                VariableHeader::HealReplica {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    epoch: Epoch(m.epoch()),
+                    stalled_addrs,
+                }
+            }
+            fb::Message::HealReplicaResp => {
+                let m = meta.message_as_heal_replica_resp().ok_or_else(missing)?;
+                VariableHeader::HealReplicaResp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    new_epoch: Epoch(m.new_epoch()),
+                    action: from_fb_heal_replica_action(m.action()),
+                }
+            }
+            fb::Message::HealReplicaRespError => {
+                let m = meta
+                    .message_as_heal_replica_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::HealReplicaRespError {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
                     error_code: from_fb_error_code(m.error_code())?,
                 }
             }

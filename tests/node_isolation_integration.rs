@@ -3117,3 +3117,398 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     en1.stop().await;
     sm.stop().await;
 }
+
+/// Send a gapped `Forward` frame directly to a Secondary to trigger
+/// `quarantine_forwarding(stream_id, epoch)` (no Watermark returned).
+async fn quarantine_secondary_via_gap(
+    secondary_addr: &str,
+    stream_id: StreamId,
+    extent_id: ExtentId,
+    epoch: Epoch,
+) {
+    let stream = TcpStream::connect(secondary_addr).await.unwrap();
+    let mut framed = Framed::new(stream, FrameCodec);
+    let gap = Frame::new(
+        VariableHeader::Forward {
+            stream_id,
+            extent_id,
+            epoch,
+            offset: Offset(999),
+            byte_pos: 99_999,
+            timestamp_ms: 1_000,
+        },
+        Some(Bytes::from_static(b"quarantine-gap")),
+    );
+    framed.send(gap).await.unwrap();
+    // Give the Secondary a moment to process the gapped Forward and set quarantine.
+    sleep(Duration::from_millis(50)).await;
+}
+
+/// Proactive Primary self-healing (`HealReplica`, `0x1D`) on `N = 3, RF = 3`:
+/// 1. Quarantining Secondary `s2` on `Epoch(1)` leaves `s2` frozen behind write
+///    quorum while `Primary + s1` continue ACKing writes.
+/// 2. Primary's off-hot-path heal sweeper detects the frozen watermark after
+///    `secondary_heal_grace_secs`, calls `HealReplica`, and SM bumps
+///    `Epoch(1) -> Epoch(2)` in 1 RTT — clearing `s2`'s quarantine via `RegisterExtent`.
+/// 3. New writes replicate cleanly to `s2`, and stopping `s1` afterward incurs
+///    zero `500ms` replication-timeout stalls.
+#[tokio::test]
+#[serial]
+async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drain_stall() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let mut cfg1 = make_en_cfg(&sm_addr, "heal3-en-1", 30_000, None);
+    let mut cfg2 = make_en_cfg(&sm_addr, "heal3-en-2", 30_000, None);
+    let mut cfg3 = make_en_cfg(&sm_addr, "heal3-en-3", 30_000, None);
+    cfg1.secondary_heal_grace_secs = 1;
+    cfg2.secondary_heal_grace_secs = 1;
+    cfg3.secondary_heal_grace_secs = 1;
+
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(cfg2).await;
+    let en3 = ExtentNode::start(cfg3).await;
+    let mut nodes = vec![
+        ("heal3-en-1".to_string(), en1.addr().to_string(), en1),
+        ("heal3-en-2".to_string(), en2.addr().to_string(), en2),
+        ("heal3-en-3".to_string(), en3.addr().to_string(), en3),
+    ];
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid1, ep1, primary_addr) = cluster
+        .create_stream(
+            "heal-rf3-n3",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+
+    // Seed initial writes replicated to all 3 replicas.
+    for i in 0..3u64 {
+        cluster
+            .append(sid, Bytes::from(format!("pre-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let sec_addrs: Vec<String> = nodes
+        .iter()
+        .filter(|(_, a, _)| a != &primary_addr)
+        .map(|(_, a, _)| a.clone())
+        .collect();
+    assert_eq!(sec_addrs.len(), 2);
+    let s2_addr = sec_addrs[1].clone();
+
+    // Quarantine `s2` on Epoch(1); writes continue succeeding on Primary + s1.
+    quarantine_secondary_via_gap(&s2_addr, sid, eid1, ep1).await;
+    for i in 3..6u64 {
+        cluster
+            .append(sid, Bytes::from(format!("during-quarantine-{i}")))
+            .await
+            .unwrap();
+    }
+
+    // Primary's heal sweeper must automatically detect `s2` is frozen behind quorum
+    // and bump the stream to Epoch(2) with all 3 replicas live.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let healed_ext = loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.epoch.0 >= 2
+            && ext.state == ExtentState::Active
+            && ext.replicas.len() == 3
+            && ext.replicas.iter().all(|r| r.is_alive)
+        {
+            break ext.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Primary did not proactively heal quarantined Secondary on N=3 RF=3: {exts:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    };
+
+    // Append new records on the healed epoch and verify `s2` now receives them cleanly.
+    let mut last_offset = Offset(0);
+    for i in 0..3u64 {
+        let res = cluster
+            .append(sid, Bytes::from(format!("post-heal-{i}")))
+            .await
+            .unwrap();
+        last_offset = res.offset;
+    }
+    let s2_client = StreamClient::connect(&s2_addr).await.unwrap();
+    let s2_read_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(recs) = s2_client
+            .read(
+                sid,
+                ExtentId(healed_ext.extent_id),
+                Offset(healed_ext.start_offset),
+                10,
+            )
+            .await
+            && recs.len() >= 3
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < s2_read_deadline,
+            "quarantined Secondary s2 did not receive replicated records on healed epoch {}",
+            healed_ext.epoch
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // Stop the *other* Secondary (whichever non-Primary != s2 on healed_ext)
+    // and confirm writes continue immediately with zero 500ms timeout stall!
+    let healed_primary = healed_ext
+        .replicas
+        .iter()
+        .find(|r| r.role == 0)
+        .unwrap()
+        .node_addr
+        .clone();
+    let other_sec_idx = nodes
+        .iter()
+        .position(|(_, a, _)| a != &healed_primary && a != &s2_addr)
+        .unwrap_or_else(|| {
+            nodes
+                .iter()
+                .position(|(_, a, _)| a != &healed_primary)
+                .unwrap()
+        });
+    let (_, _, stopped_sec) = nodes.remove(other_sec_idx);
+    stopped_sec.stop().await;
+
+    let t0 = tokio::time::Instant::now();
+    let res = cluster
+        .append(sid, Bytes::from("after-other-sec-stop"))
+        .await
+        .unwrap();
+    assert_eq!(res.offset, Offset(last_offset.0 + 1));
+    assert!(
+        t0.elapsed() < Duration::from_millis(350),
+        "append after stopping other Secondary stalled for {:?} (expected <350ms, no 500ms replication timeout)",
+        t0.elapsed()
+    );
+
+    for (_, _, en) in nodes {
+        en.stop().await;
+    }
+    sm.stop().await;
+}
+
+/// Proactive Primary self-healing MUST preserve Model 1 0-bump rolling restarts
+/// on `N = 3, RF = 3`: when Secondary `s2` is stopped (`Dead`) with no spare node,
+/// SM returns `SkippedNoSpare` so `Epoch(1)` remains intact even past
+/// `secondary_heal_grace_secs`.
+#[tokio::test]
+#[serial]
+async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_rf3() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 300,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let mut cfg1 = make_en_cfg(&sm_addr, "heal0-en-1", 30_000, None);
+    let mut cfg2 = make_en_cfg(&sm_addr, "heal0-en-2", 30_000, None);
+    let mut cfg3 = make_en_cfg(&sm_addr, "heal0-en-3", 30_000, None);
+    cfg1.secondary_heal_grace_secs = 1;
+    cfg2.secondary_heal_grace_secs = 1;
+    cfg3.secondary_heal_grace_secs = 1;
+
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(cfg2).await;
+    let en3 = ExtentNode::start(cfg3).await;
+    let mut nodes = vec![
+        ("heal0-en-1".to_string(), en1.addr().to_string(), en1),
+        ("heal0-en-2".to_string(), en2.addr().to_string(), en2),
+        ("heal0-en-3".to_string(), en3.addr().to_string(), en3),
+    ];
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, _, ep1, primary_addr) = cluster
+        .create_stream(
+            "heal-rf3-zero-bump",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+    cluster.append(sid, Bytes::from("init-0")).await.unwrap();
+
+    // Stop one Secondary via SIGTERM (Model 1 leaves Epoch(1) intact).
+    let sec_idx = nodes
+        .iter()
+        .position(|(_, a, _)| a != &primary_addr)
+        .unwrap();
+    let (_, dead_sec_addr, dead_sec) = nodes.remove(sec_idx);
+    dead_sec.stop().await;
+
+    // Keep appending for >2s (well past `secondary_heal_grace_secs = 1`).
+    for i in 1..=6u64 {
+        cluster
+            .append(sid, Bytes::from(format!("while-down-{i}")))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(400)).await;
+    }
+
+    // Explicit HealReplica RPC also confirms SkippedNoSpare without bumping epoch.
+    let (resp_epoch, action) = sm_client
+        .heal_replica(sid, Epoch(1), vec![dead_sec_addr])
+        .await
+        .unwrap();
+    assert_eq!(resp_epoch, Epoch(1));
+    assert_eq!(action, common::types::HealReplicaAction::SkippedNoSpare);
+
+    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    assert_eq!(
+        exts[0].epoch,
+        Epoch(1),
+        "Model 1 0-bump Secondary stop must NOT be bumped by HealReplica when no spare node exists: {exts:?}"
+    );
+
+    for (_, _, en) in nodes {
+        en.stop().await;
+    }
+    sm.stop().await;
+}
+
+/// Proactive Primary self-healing on `N = 4, RF = 3`:
+/// When a spare healthy 4th node exists and Secondary `s2` is quarantined,
+/// `HealReplica` excludes `s2` and moves `Epoch(2)` onto the 3 healthy nodes
+/// (including the spare 4th node).
+#[tokio::test]
+#[serial]
+async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let mut ens = Vec::new();
+    for i in 1..=4 {
+        let mut cfg = make_en_cfg(&sm_addr, &format!("heal4-en-{i}"), 30_000, None);
+        cfg.secondary_heal_grace_secs = 1;
+        let en = ExtentNode::start(cfg).await;
+        ens.push((format!("heal4-en-{i}"), en.addr().to_string(), en));
+    }
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid1, ep1, _) = cluster
+        .create_stream(
+            "heal-rf3-n4",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+    cluster.append(sid, Bytes::from("n4-0")).await.unwrap();
+
+    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let replica_addrs: Vec<String> = exts_before[0]
+        .replicas
+        .iter()
+        .map(|r| r.node_addr.clone())
+        .collect();
+    let quarantined_sec_addr = exts_before[0]
+        .replicas
+        .iter()
+        .find(|r| r.role >= 1)
+        .unwrap()
+        .node_addr
+        .clone();
+    let spare_addr = ens
+        .iter()
+        .find(|(_, a, _)| !replica_addrs.contains(a))
+        .unwrap()
+        .1
+        .clone();
+
+    // Quarantine `quarantined_sec_addr` and keep writing so Primary detects the stall.
+    quarantine_secondary_via_gap(&quarantined_sec_addr, sid, eid1, ep1).await;
+    for i in 1..=4u64 {
+        cluster
+            .append(sid, Bytes::from(format!("n4-quarantined-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.epoch.0 >= 2
+            && ext.state == ExtentState::Active
+        {
+            assert_eq!(ext.replicas.len(), 3);
+            assert!(
+                ext.replicas
+                    .iter()
+                    .all(|r| r.node_addr != quarantined_sec_addr),
+                "N=4 HealReplica must exclude stalled Secondary {quarantined_sec_addr}: {:?}",
+                ext.replicas
+            );
+            assert!(
+                ext.replicas.iter().any(|r| r.node_addr == spare_addr),
+                "N=4 HealReplica must promote spare node {spare_addr}: {:?}",
+                ext.replicas
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Primary did not replace quarantined Secondary on N=4 RF=3: {exts:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    for (_, _, en) in ens {
+        en.stop().await;
+    }
+    sm.stop().await;
+}

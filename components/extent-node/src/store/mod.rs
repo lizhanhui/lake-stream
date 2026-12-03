@@ -342,6 +342,44 @@ impl ExtentNodeStore {
         }
     }
 
+    /// Scan all Primary streams on this node for `RF >= 3` minority Secondaries
+    /// whose watermark has remained frozen behind write quorum for at least `grace`.
+    ///
+    /// Returns `(stream_id, epoch, stalled_secondary_addrs)` for streams that
+    /// should be reported to StreamManager via `HealReplica` (`0x1D`).
+    pub fn detect_stalled_secondary_streams(
+        &self,
+        grace: Duration,
+    ) -> Vec<(StreamId, Epoch, Vec<String>)> {
+        let _transition = self.role_transition.read().unwrap();
+        let guard = self.streams.pin();
+        let mut results = Vec::new();
+        for (stream_id, stream) in guard.iter() {
+            let epoch = stream.epoch();
+            let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                continue;
+            };
+            if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
+                continue;
+            }
+            let Some(aq) = stream.ack_queue() else {
+                continue;
+            };
+            let stalled_indices =
+                aq.detect_stalled_secondaries(epoch, ri.replica_addrs.len(), grace);
+            if !stalled_indices.is_empty() {
+                let stalled_addrs: Vec<String> = stalled_indices
+                    .into_iter()
+                    .filter_map(|idx| ri.replica_addrs.get(idx as usize).cloned())
+                    .collect();
+                if !stalled_addrs.is_empty() {
+                    results.push((*stream_id, epoch, stalled_addrs));
+                }
+            }
+        }
+        results
+    }
+
     /// Resolve the secondary index for the given addr within a stream's replica set.
     ///
     /// Returns `None` if the stream has no `ReplicaInfo` or the addr is not among
@@ -405,6 +443,14 @@ impl ExtentNodeStore {
             reads_s3_total: self.metrics.reads_s3_total.load(Ordering::Relaxed),
             read_bytes_total: self.metrics.read_bytes_total.load(Ordering::Relaxed),
             ack_timeouts_total: self.metrics.ack_timeouts_total.load(Ordering::Relaxed),
+            secondary_heals_triggered_total: self
+                .metrics
+                .secondary_heals_triggered_total
+                .load(Ordering::Relaxed),
+            secondary_heals_ok_total: self
+                .metrics
+                .secondary_heals_ok_total
+                .load(Ordering::Relaxed),
             s3_flush_in_flight: self.metrics.s3_flushes_in_flight.load(Ordering::Relaxed),
             s3_flush_queued: self.flush_tx.as_ref().map_or(0, |tx| {
                 (tx.max_capacity().saturating_sub(tx.capacity())) as u64

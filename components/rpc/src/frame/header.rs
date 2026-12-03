@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
-    IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass,
-    StreamConfig, StreamId,
+    HealReplicaAction, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode,
+    StorageClass, StreamConfig, StreamId,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -553,6 +553,27 @@ pub enum VariableHeader {
         request_id: u32,
         error_code: ErrorCode,
     },
+    /// Primary EN reports stalled/quarantined minority Secondary replica(s) to SM
+    /// for proactive epoch healing (`0x1D`, `RF >= 3`).
+    HealReplica {
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        stalled_addrs: Vec<String>,
+    },
+    /// Response from SM for `HealReplica`.
+    HealReplicaResp {
+        request_id: u32,
+        stream_id: StreamId,
+        new_epoch: Epoch,
+        action: HealReplicaAction,
+    },
+    /// Error response from SM for `HealReplica`.
+    HealReplicaRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -639,6 +660,9 @@ impl VariableHeader {
             VariableHeader::UnisolateNode { .. }
             | VariableHeader::UnisolateNodeResp { .. }
             | VariableHeader::UnisolateNodeRespError { .. } => Opcode::UnisolateNode,
+            VariableHeader::HealReplica { .. }
+            | VariableHeader::HealReplicaResp { .. }
+            | VariableHeader::HealReplicaRespError { .. } => Opcode::HealReplica,
         }
     }
 }

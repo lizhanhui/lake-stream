@@ -1689,3 +1689,59 @@ fn roundtrip_node_management_frames() {
     }
     assert!(buf.is_empty());
 }
+
+#[test]
+fn roundtrip_heal_replica_frames() {
+    let mut buf = BytesMut::new();
+
+    let req = Frame::new(
+        VariableHeader::HealReplica {
+            request_id: 801,
+            stream_id: StreamId(42),
+            epoch: Epoch(3),
+            stalled_addrs: vec!["10.0.0.12:9801".to_string(), "10.0.0.13:9801".to_string()],
+        },
+        None,
+    );
+    req.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::HealReplica);
+    assert_eq!(dec.request_id(), 801);
+    assert_eq!(dec.stream_id(), StreamId(42));
+    assert_eq!(dec.variable_header, req.variable_header);
+
+    for action in [
+        common::types::HealReplicaAction::Healed,
+        common::types::HealReplicaAction::SkippedNoSpare,
+        common::types::HealReplicaAction::SkippedStaleEpoch,
+    ] {
+        let resp = Frame::new(
+            VariableHeader::HealReplicaResp {
+                request_id: 801,
+                stream_id: StreamId(42),
+                new_epoch: Epoch(4),
+                action,
+            },
+            None,
+        );
+        resp.encode(&mut buf);
+        let dec = Frame::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(dec.opcode(), Opcode::HealReplica);
+        assert_eq!(dec.flags(), FLAG_RESPONSE);
+        assert_eq!(dec.variable_header, resp.variable_header);
+    }
+
+    let err = Frame::heal_replica_resp_error(
+        802,
+        StreamId(42),
+        ErrorCode::EpochStale,
+        "requested epoch exceeds current epoch",
+    );
+    err.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::HealReplica);
+    assert!(dec.is_error_response());
+    assert_eq!(dec.error_code(), ErrorCode::EpochStale as u16);
+    assert_eq!(dec.error_message(), "requested epoch exceeds current epoch");
+    assert!(buf.is_empty());
+}

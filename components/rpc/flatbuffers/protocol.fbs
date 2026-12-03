@@ -34,6 +34,12 @@ enum IsolateMode : ubyte {
     Panic = 1,
 }
 
+enum HealReplicaAction : ubyte {
+    Healed = 0,
+    SkippedNoSpare = 1,
+    SkippedStaleEpoch = 2,
+}
+
 table NodeMetrics {
     available_memory_bytes: uint64;
     total_memory_bytes: uint64;
@@ -679,6 +685,26 @@ table UnisolateNodeRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table HealReplica {
+    request_id: uint32;
+    stream_id: uint32;
+    epoch: uint32;
+    stalled_addrs: [string];
+}
+
+table HealReplicaResp {
+    request_id: uint32;
+    stream_id: uint32;
+    new_epoch: uint32;
+    action: HealReplicaAction = Healed;
+}
+
+table HealReplicaRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -759,6 +785,9 @@ union Message {
     UnisolateNode,
     UnisolateNodeResp,
     UnisolateNodeRespError,
+    HealReplica,
+    HealReplicaResp,
+    HealReplicaRespError,
 }
 
 table FrameMetadata {

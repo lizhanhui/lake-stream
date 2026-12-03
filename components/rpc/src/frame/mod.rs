@@ -188,6 +188,9 @@ impl Frame {
             | VariableHeader::UnisolateNode { request_id, .. }
             | VariableHeader::UnisolateNodeResp { request_id, .. }
             | VariableHeader::UnisolateNodeRespError { request_id, .. }
+            | VariableHeader::HealReplica { request_id, .. }
+            | VariableHeader::HealReplicaResp { request_id, .. }
+            | VariableHeader::HealReplicaRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -266,7 +269,10 @@ impl Frame {
             | VariableHeader::SeekRespError { stream_id, .. }
             | VariableHeader::SeekTimestamp { stream_id, .. }
             | VariableHeader::SeekTimestampResp { stream_id, .. }
-            | VariableHeader::SeekTimestampRespError { stream_id, .. } => *stream_id,
+            | VariableHeader::SeekTimestampRespError { stream_id, .. }
+            | VariableHeader::HealReplica { stream_id, .. }
+            | VariableHeader::HealReplicaResp { stream_id, .. }
+            | VariableHeader::HealReplicaRespError { stream_id, .. } => *stream_id,
             VariableHeader::RegisterExtent { config, .. } => config.stream_id,
             _ => StreamId(0),
         }
@@ -420,6 +426,7 @@ impl Frame {
             | VariableHeader::DescribeNodeRespError { error_code, .. }
             | VariableHeader::IsolateNodeRespError { error_code, .. }
             | VariableHeader::UnisolateNodeRespError { error_code, .. }
+            | VariableHeader::HealReplicaRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -456,6 +463,7 @@ impl Frame {
             | VariableHeader::DescribeNodeRespError { .. }
             | VariableHeader::IsolateNodeRespError { .. }
             | VariableHeader::UnisolateNodeRespError { .. }
+            | VariableHeader::HealReplicaRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -479,6 +487,7 @@ impl Frame {
             | VariableHeader::DescribeNodeResp { .. }
             | VariableHeader::IsolateNodeResp { .. }
             | VariableHeader::UnisolateNodeResp { .. }
+            | VariableHeader::HealReplicaResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

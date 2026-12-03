@@ -113,6 +113,10 @@ pub struct AckQueueInner {
     /// `u64::MAX` = never reported for the corresponding extent.
     acked: [u64; MAX_SECONDARIES],
 
+    /// Cold-path stall tracker per secondary (`(observed_acked, first_seen_lagging_at)`),
+    /// touched ONLY by the periodic `detect_stalled_secondaries` sweep (0 ns hot-path cost).
+    stall_observed_at: [Option<(u64, Instant)>; MAX_SECONDARIES],
+
     /// Number of secondary ACKs needed for quorum.
     pub required_acks: u32,
 
@@ -136,6 +140,7 @@ impl AckQueue {
                 pending_seals: VecDeque::new(),
                 extents: [None; MAX_SECONDARIES],
                 acked: [u64::MAX; MAX_SECONDARIES],
+                stall_observed_at: [None; MAX_SECONDARIES],
                 required_acks: required_secondary_acks,
                 replication_timeout,
             }),
@@ -205,6 +210,7 @@ impl AckQueue {
         inner.fail_all_pending("Primary assignment changed");
         inner.extents = [None; MAX_SECONDARIES];
         inner.acked = [u64::MAX; MAX_SECONDARIES];
+        inner.stall_observed_at = [None; MAX_SECONDARIES];
         inner.required_acks = required_acks;
         self.active_epoch.store(epoch.0 as u64, Ordering::Release);
     }
@@ -290,6 +296,59 @@ impl AckQueue {
         (expired, ready_seals)
     }
 
+    /// Detect minority Secondaries on an `RF >= 3` stream whose cumulative
+    /// watermark has remained strictly behind the quorum frontier (`acked[idx] < q`
+    /// or `u64::MAX`) with zero forward progress for at least `grace`.
+    ///
+    /// Called off the hot path from the periodic heal sweeper. Zero cost on
+    /// `enqueue`, `update_watermark`, and `drain_quorum`.
+    pub fn detect_stalled_secondaries(
+        &self,
+        epoch: Epoch,
+        num_secondaries: usize,
+        grace: Duration,
+    ) -> SmallVec<[u8; 4]> {
+        let mut stalled = SmallVec::new();
+        if !self.is_active_at(epoch) {
+            return stalled;
+        }
+        let mut inner = self.inner.lock();
+        if !self.is_active_at(epoch) {
+            return stalled;
+        }
+        // Only applicable when there is a minority Secondary beyond write quorum
+        // (`RF >= 3`, i.e., `num_secondaries > required_acks`). On `RF = 2`, a
+        // stalled Secondary already blocks quorum and trips `replication_timeout`.
+        if num_secondaries <= inner.required_acks as usize {
+            return stalled;
+        }
+        let Some(quorum_off) = inner.quorum_offset() else {
+            return stalled;
+        };
+        let now = Instant::now();
+        let limit = num_secondaries.min(MAX_SECONDARIES);
+        for idx in 0..limit {
+            let acked = inner.acked[idx];
+            if acked != u64::MAX && acked >= quorum_off {
+                inner.stall_observed_at[idx] = None;
+                continue;
+            }
+            match inner.stall_observed_at[idx] {
+                Some((prev_acked, since)) if prev_acked == acked => {
+                    if now.saturating_duration_since(since) >= grace {
+                        stalled.push(idx as u8);
+                    }
+                }
+                _ => {
+                    // First observation of lag, OR secondary strictly advanced since
+                    // the last sweep (actively catching up) — reset timer.
+                    inner.stall_observed_at[idx] = Some((acked, now));
+                }
+            }
+        }
+        stalled
+    }
+
     /// Lock the consumer-side state for watermark processing.
     ///
     /// Call [`AckQueueInner::receive_pending`] first to drain the channel,
@@ -303,6 +362,7 @@ impl AckQueueInner {
     fn fail_all_pending(&mut self, message: &str) {
         self.receive_pending();
         self.pending_seals.clear();
+        self.stall_observed_at = [None; MAX_SECONDARIES];
         while let Some(ack) = self.pending.pop_front() {
             let frame = Frame::append_ack_error(
                 ack.request_id,
@@ -643,5 +703,62 @@ mod tests {
         aq.activate(Epoch(1), 1);
         let (_, ready_after_bump) = aq.update_watermark(Epoch(1), ExtentId(4), 0, 100);
         assert!(ready_after_bump.is_empty());
+    }
+
+    #[test]
+    fn detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine() {
+        // RF=2 (required_acks=1, num_secondaries=1) never reports minority stalls.
+        let aq_rf2 = AckQueue::new(1);
+        aq_rf2.activate(Epoch(1), 1);
+        aq_rf2.update_watermark(Epoch(1), ExtentId(1), 0, 10);
+        assert!(
+            aq_rf2
+                .detect_stalled_secondaries(Epoch(1), 1, Duration::ZERO)
+                .is_empty()
+        );
+
+        // RF=3 (required_acks=1, num_secondaries=2):
+        let aq = AckQueue::new(1);
+        aq.activate(Epoch(1), 1);
+
+        // Before any quorum watermark arrives, nothing is stalled.
+        assert!(
+            aq.detect_stalled_secondaries(Epoch(1), 2, Duration::ZERO)
+                .is_empty()
+        );
+
+        // Secondary 0 advances to 10; Secondary 1 has never reported (u64::MAX).
+        aq.update_watermark(Epoch(1), ExtentId(1), 0, 10);
+        let grace = Duration::from_millis(30);
+
+        // First observation only starts the stall timer (avoids idle-to-active false positive).
+        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
+
+        // If Secondary 1 makes progress (even while still behind quorum 20), timer resets.
+        aq.update_watermark(Epoch(1), ExtentId(1), 0, 20);
+        aq.update_watermark(Epoch(1), ExtentId(1), 1, 5);
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty(),
+            "advancing lagging secondary must reset stall timer"
+        );
+
+        // Now Secondary 1 freezes at 5 (quarantined) while quorum stays at 20.
+        std::thread::sleep(Duration::from_millis(35));
+        let stalled = aq.detect_stalled_secondaries(Epoch(1), 2, grace);
+        assert_eq!(stalled.as_slice(), &[1u8]);
+
+        // Once Secondary 1 catches up to quorum 20, stall clears immediately.
+        aq.update_watermark(Epoch(1), ExtentId(1), 1, 20);
+        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
+
+        // Re-activating for a new epoch resets stall state cleanly.
+        aq.update_watermark(Epoch(1), ExtentId(1), 0, 30);
+        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
+        aq.activate(Epoch(2), 1);
+        assert!(
+            aq.detect_stalled_secondaries(Epoch(2), 2, Duration::ZERO)
+                .is_empty()
+        );
     }
 }
