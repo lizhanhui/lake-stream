@@ -139,6 +139,18 @@ impl StreamManagerStore {
         if old_replicas.is_empty() {
             return Ok(false);
         }
+        // `SealedOnly` in `Panic` mode exists to flush in-memory S3 data before a
+        // node dies when no replacement quorum exists. Ephemeral `Memory` streams
+        // never flush to S3, so skip them without fencing.
+        let storage_class = self
+            .store
+            .get_stream(stream_id)
+            .await?
+            .map(|r| r.storage_class)
+            .unwrap_or(StorageClass::S3);
+        if storage_class != StorageClass::S3 {
+            return Ok(false);
+        }
 
         let SealResolution {
             sealed_extent_id,
@@ -157,6 +169,13 @@ impl StreamManagerStore {
                 expected_epoch,
             )
             .await?;
+
+        // Do not convert an empty active extent (`end_offset <= sealed_start_offset`
+        // with no reconciled predecessors) into `SealedOnly`: there are 0 bytes to
+        // upload to S3, and keeping the empty row `Active` preserves tail `Seek`.
+        if end_offset <= sealed_start_offset && reconciled_extents.is_empty() {
+            return Ok(false);
+        }
 
         let Some((effective_sealed_eid, effective_end_offset)) = self
             .store
@@ -185,13 +204,7 @@ impl StreamManagerStore {
             effective_end_offset,
         );
 
-        let storage_class = self
-            .store
-            .get_stream(stream_id)
-            .await?
-            .map(|r| r.storage_class)
-            .unwrap_or(StorageClass::S3);
-        if primary_lost_state && storage_class == StorageClass::S3 {
+        if primary_lost_state {
             self.flush_sealed_epoch_on_primary_loss(
                 &old_replicas,
                 stream_id,

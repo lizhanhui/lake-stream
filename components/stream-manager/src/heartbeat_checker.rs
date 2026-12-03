@@ -347,24 +347,52 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Also reopen any stream with NO active extent (e.g., sealed as `SealedOnly`
-    // and flushed to S3 during graceful `SIGTERM` on `N = 2, RF = 2`) as soon as
-    // `cluster_alive_nodes >= RF/2 + 1` write-quorum capacity returns.
+    // and flushed to S3 during graceful `SIGTERM` / `Panic` on `N = 2, RF = 2`)
+    // as soon as `cluster_alive_nodes >= RF/2 + 1` write-quorum capacity returns.
+    //
+    // Guard against touching healthy `Sealed`-only streams (such as S3 backpressure
+    // `SealedOnly` streams waiting to resume `DeferredSuccessor`, or `CARBON-016`
+    // unrecoverable lagging-replica extents): when an unflushed `Sealed` extent
+    // still exists, only reopen if the current epoch's replica set is unhealthy
+    // (`!primary_alive || alive_count < epoch_quorum`).
     match store.get_streams_without_active_extent().await {
         Ok(sealed_only_streams) => {
-            for (stream_id, epoch, configured_rf_u8) in sealed_only_streams {
+            for (stream_id, epoch, configured_rf_u8, has_sealed) in sealed_only_streams {
                 let configured_rf = configured_rf_u8 as usize;
                 let rf_quorum = configured_rf / 2 + 1;
-                if cluster_alive_nodes >= rf_quorum {
-                    work.push(SweepItem {
-                        stream_id,
-                        epoch,
-                        primary_alive: false,
-                        alive_count: 0,
-                        target_rf: configured_rf,
-                        quorum: rf_quorum,
-                        reason: SweepReason::ReopenSealedOnly,
-                    });
+                if cluster_alive_nodes < rf_quorum {
+                    continue;
                 }
+                if has_sealed {
+                    let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!(
+                                "heartbeat checker: get_replicas_with_liveness({}, {}) failed for sealed-only check: {e}",
+                                stream_id, epoch
+                            );
+                            continue;
+                        }
+                    };
+                    if replicas.is_empty() {
+                        continue;
+                    }
+                    let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
+                    let alive_count = replicas.iter().filter(|r| r.is_alive).count();
+                    let epoch_quorum = replicas.len() / 2 + 1;
+                    if primary_alive && alive_count >= epoch_quorum {
+                        continue;
+                    }
+                }
+                work.push(SweepItem {
+                    stream_id,
+                    epoch,
+                    primary_alive: false,
+                    alive_count: 0,
+                    target_rf: configured_rf,
+                    quorum: rf_quorum,
+                    reason: SweepReason::ReopenSealedOnly,
+                });
             }
         }
         Err(e) => {
