@@ -556,27 +556,11 @@ impl MetadataStore {
     pub async fn get_streams_with_active_extents(
         &self,
     ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT e.stream_id, s.epoch \
-             FROM extent e \
-             INNER JOIN stream s ON e.stream_id = s.stream_id \
-             WHERE e.state = ?",
-        )
-        .bind(ExtentState::Active.as_u8())
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "get_streams_with_active_extents",
-        })?;
-
-        Ok(rows
+        Ok(self
+            .get_streams_with_active_extents_and_rf()
+            .await?
             .into_iter()
-            .map(|r| {
-                (
-                    StreamId(r.get::<u32, _>("stream_id")),
-                    Epoch(r.get::<i32, _>("epoch") as u32),
-                )
-            })
+            .map(|(sid, ep, _)| (sid, ep))
             .collect())
     }
 
@@ -774,6 +758,57 @@ impl MetadataStore {
             true,
         )
         .await
+    }
+
+    /// Upsert one reconciled autonomous predecessor/sealed extent inside an open
+    /// MySQL transaction without ever regressing `Flushed -> Sealed`.
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_reconciled_extent_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        end_offset: u64,
+        min_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        context_msg: &'static str,
+    ) -> Result<(), StorageError> {
+        let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
+            (min_timestamp_ms, max_timestamp_ms)
+        } else {
+            (0, 0)
+        };
+        sqlx::query(
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
+             ON DUPLICATE KEY UPDATE \
+               start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
+               end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
+               min_timestamp = IF(state = ? OR VALUES(min_timestamp) = 0, min_timestamp, VALUES(min_timestamp)), \
+               max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
+               sealed_at = IF(state = ?, IFNULL(sealed_at, NOW(3)), sealed_at), \
+               state = IF(state = ?, VALUES(state), state)",
+        )
+        .bind(stream_id.0)
+        .bind(extent_id.0 as i64)
+        .bind(start_offset as i64)
+        .bind(end_offset as i64)
+        .bind(eff_min_ts)
+        .bind(eff_max_ts)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(expected_epoch.0 as i32)
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .execute(&mut **tx)
+        .await
+        .context(DatabaseSnafu {
+            message: context_msg,
+        })?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -980,38 +1015,18 @@ impl MetadataStore {
             } else {
                 (*rec_end).min(effective_end_offset)
             };
-            let (eff_min_ts, eff_max_ts) = if clamped_rec_end > *rec_start {
-                (*rec_min_ts, *rec_max_ts)
-            } else {
-                (0, 0)
-            };
-            sqlx::query(
-                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
-                 ON DUPLICATE KEY UPDATE \
-                   start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
-                   end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
-                   min_timestamp = IF(state = ? OR VALUES(min_timestamp) = 0, min_timestamp, VALUES(min_timestamp)), \
-                   max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
-                   sealed_at = IF(state = 1, IFNULL(sealed_at, NOW(3)), sealed_at), \
-                   state = IF(state = 1, VALUES(state), state)",
+            Self::upsert_reconciled_extent_tx(
+                &mut tx,
+                stream_id,
+                expected_epoch,
+                *rec_eid,
+                *rec_start,
+                clamped_rec_end,
+                *rec_min_ts,
+                *rec_max_ts,
+                "reconcile extent inside epoch seal tx",
             )
-            .bind(stream_id.0)
-            .bind(rec_eid.0 as i64)
-            .bind(*rec_start as i64)
-            .bind(clamped_rec_end as i64)
-            .bind(eff_min_ts)
-            .bind(eff_max_ts)
-            .bind(ExtentState::Sealed.as_u8())
-            .bind(expected_epoch.0 as i32)
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Flushed.as_u8())
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "reconcile extent inside epoch seal tx",
-            })?;
+            .await?;
         }
 
         // Step 3a: Prune any non-Flushed phantom/superseded extents in
@@ -3416,36 +3431,18 @@ impl MetadataStore {
 
         // Upsert reconciled autonomous predecessor extents as Sealed (never regressing Flushed).
         for &(eid, so, eo, _state, min_ts, max_ts) in reconciled_extents {
-            let (eff_min_ts, eff_max_ts) = if eo > so { (min_ts, max_ts) } else { (0, 0) };
-            sqlx::query(
-                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
-                 ON DUPLICATE KEY UPDATE \
-                   start_offset = VALUES(start_offset), \
-                   end_offset = IF(state = ?, end_offset, VALUES(end_offset)), \
-                   min_timestamp = IF(state = ? OR VALUES(min_timestamp) = 0, min_timestamp, VALUES(min_timestamp)), \
-                   max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
-                   sealed_at = IFNULL(sealed_at, NOW(3)), \
-                   state = IF(state = ?, state, ?)",
+            Self::upsert_reconciled_extent_tx(
+                &mut tx,
+                stream_id,
+                expected_epoch,
+                eid,
+                so,
+                eo,
+                min_ts,
+                max_ts,
+                "seal_epoch_only upsert reconciled extent",
             )
-            .bind(stream_id.0)
-            .bind(eid.0 as i64)
-            .bind(so as i64)
-            .bind(eo as i64)
-            .bind(eff_min_ts)
-            .bind(eff_max_ts)
-            .bind(ExtentState::Sealed.as_u8())
-            .bind(expected_epoch.0 as i32)
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Flushed.as_u8())
-            .bind(ExtentState::Sealed.as_u8())
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "seal_epoch_only upsert reconciled extent",
-            })?;
+            .await?;
         }
 
         // Seal target extent and mark commit_pending = 1 so Phase 2 Commit delivers.

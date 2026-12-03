@@ -262,15 +262,18 @@ pub async fn check_expired_and_recover_with_lease(
         ReopenSealedOnly,
     }
 
-    let mut work: Vec<(
-        common::types::StreamId,
-        common::types::Epoch,
-        bool,
-        usize,
-        usize,
-        usize,
-        SweepReason,
-    )> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct SweepItem {
+        stream_id: common::types::StreamId,
+        epoch: common::types::Epoch,
+        primary_alive: bool,
+        alive_count: usize,
+        target_rf: usize,
+        quorum: usize,
+        reason: SweepReason,
+    }
+
+    let mut work: Vec<SweepItem> = Vec::new();
     let mut reexpansions_queued = 0usize;
 
     for (stream_id, epoch, configured_rf_u8) in active_streams {
@@ -294,15 +297,15 @@ pub async fn check_expired_and_recover_with_lease(
         let epoch_quorum = replicas.len() / 2 + 1;
 
         if !primary_alive || alive_count < epoch_quorum {
-            work.push((
+            work.push(SweepItem {
                 stream_id,
                 epoch,
                 primary_alive,
                 alive_count,
-                replicas.len(),
-                epoch_quorum,
-                SweepReason::Failure,
-            ));
+                target_rf: replicas.len(),
+                quorum: epoch_quorum,
+                reason: SweepReason::Failure,
+            });
             continue;
         }
 
@@ -310,15 +313,15 @@ pub async fn check_expired_and_recover_with_lease(
         if draining_streams.contains(&(stream_id, epoch)) {
             let rf_quorum = configured_rf / 2 + 1;
             if cluster_alive_nodes >= rf_quorum {
-                work.push((
+                work.push(SweepItem {
                     stream_id,
                     epoch,
                     primary_alive,
                     alive_count,
-                    configured_rf,
-                    rf_quorum,
-                    SweepReason::DrainEvacuation,
-                ));
+                    target_rf: configured_rf,
+                    quorum: rf_quorum,
+                    reason: SweepReason::DrainEvacuation,
+                });
             }
             continue;
         }
@@ -331,15 +334,15 @@ pub async fn check_expired_and_recover_with_lease(
             && cluster_alive_nodes >= configured_rf
         {
             reexpansions_queued += 1;
-            work.push((
+            work.push(SweepItem {
                 stream_id,
                 epoch,
                 primary_alive,
                 alive_count,
-                configured_rf,
-                configured_rf / 2 + 1,
-                SweepReason::ReexpandDegraded,
-            ));
+                target_rf: configured_rf,
+                quorum: configured_rf / 2 + 1,
+                reason: SweepReason::ReexpandDegraded,
+            });
         }
     }
 
@@ -352,15 +355,15 @@ pub async fn check_expired_and_recover_with_lease(
                 let configured_rf = configured_rf_u8 as usize;
                 let rf_quorum = configured_rf / 2 + 1;
                 if cluster_alive_nodes >= rf_quorum {
-                    work.push((
+                    work.push(SweepItem {
                         stream_id,
                         epoch,
-                        false,
-                        0,
-                        configured_rf,
-                        rf_quorum,
-                        SweepReason::ReopenSealedOnly,
-                    ));
+                        primary_alive: false,
+                        alive_count: 0,
+                        target_rf: configured_rf,
+                        quorum: rf_quorum,
+                        reason: SweepReason::ReopenSealedOnly,
+                    });
                 }
             }
         }
@@ -416,11 +419,19 @@ pub async fn check_expired_and_recover_with_lease(
             break;
         }
 
-        let futs = batch.iter().map(
-            |&(stream_id, epoch, primary_alive, alive_count, rf, quorum, reason)| {
-                let sm = Arc::clone(sm_store);
-                let lost = Arc::clone(&lease_lost);
-                async move {
+        let futs = batch.iter().map(|&item| {
+            let SweepItem {
+                stream_id,
+                epoch,
+                primary_alive,
+                alive_count,
+                target_rf: rf,
+                quorum,
+                reason,
+            } = item;
+            let sm = Arc::clone(sm_store);
+            let lost = Arc::clone(&lease_lost);
+            async move {
                     if lost.load(Ordering::Acquire) {
                         return false;
                     }
