@@ -1535,6 +1535,44 @@ impl ClusterClient {
         Ok(stream_id)
     }
 
+    /// Refresh cached route after `NotPrimary` / `EpochStale`.
+    ///
+    /// During scheduled isolation/failover, Phase 2 `SealExtentNodeCommit` can
+    /// deactivate the old Primary's `ack_queue` ~1ms before `RegisterExtent` flips
+    /// `primary_ready = 1` on the new Primary. If `DescribeStream` still returns
+    /// the old `(epoch, primary_addr)`, call `sm.seal` to drive/await readiness.
+    async fn handle_stale_route(
+        &self,
+        stream_id: StreamId,
+        route: &StreamRoute,
+    ) -> Result<(), StorageError> {
+        match self.refresh_route(stream_id).await {
+            Ok(refreshed)
+                if refreshed.epoch != route.epoch
+                    || refreshed.primary_addr != route.primary_addr => {}
+            Ok(_) => {
+                let sm = self.get_sm_client().await?;
+                if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
+                    && !new_primary.is_empty()
+                {
+                    self.routes.lock().await.insert(
+                        stream_id,
+                        StreamRoute {
+                            epoch: new_epoch,
+                            primary_addr: new_primary,
+                        },
+                    );
+                } else {
+                    self.routes.lock().await.remove(&stream_id);
+                }
+            }
+            Err(_) => {
+                self.routes.lock().await.remove(&stream_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Append a record to `stream_id`, automatically routing to the cached
     /// Primary ExtentNode and refreshing/retrying on epoch or topology changes.
     pub async fn append(
@@ -1580,35 +1618,7 @@ impl ClusterClient {
             match en.append(stream_id, route.epoch, payload.clone()).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    // During scheduled isolation/failover, Phase 2 SealExtentNodeCommit can
-                    // deactivate the old Primary's ack_queue ~1ms before RegisterExtent flips
-                    // `primary_ready = 1` on the new Primary. If DescribeStream still returns
-                    // the old (epoch, primary_addr), call `sm.seal` to drive/await readiness.
-                    match self.refresh_route(stream_id).await {
-                        Ok(refreshed)
-                            if refreshed.epoch != route.epoch
-                                || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => {
-                            let sm = self.get_sm_client().await?;
-                            if let Ok((new_epoch, new_primary)) =
-                                sm.seal(stream_id, route.epoch).await
-                                && !new_primary.is_empty()
-                            {
-                                self.routes.lock().await.insert(
-                                    stream_id,
-                                    StreamRoute {
-                                        epoch: new_epoch,
-                                        primary_addr: new_primary,
-                                    },
-                                );
-                            } else {
-                                self.routes.lock().await.remove(&stream_id);
-                            }
-                        }
-                        Err(_) => {
-                            self.routes.lock().await.remove(&stream_id);
-                        }
-                    }
+                    self.handle_stale_route(stream_id, &route).await?;
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1763,31 +1773,7 @@ impl ClusterClient {
             match en.append_batch(stream_id, route.epoch, payloads).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    match self.refresh_route(stream_id).await {
-                        Ok(refreshed)
-                            if refreshed.epoch != route.epoch
-                                || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => {
-                            let sm = self.get_sm_client().await?;
-                            if let Ok((new_epoch, new_primary)) =
-                                sm.seal(stream_id, route.epoch).await
-                                && !new_primary.is_empty()
-                            {
-                                self.routes.lock().await.insert(
-                                    stream_id,
-                                    StreamRoute {
-                                        epoch: new_epoch,
-                                        primary_addr: new_primary,
-                                    },
-                                );
-                            } else {
-                                self.routes.lock().await.remove(&stream_id);
-                            }
-                        }
-                        Err(_) => {
-                            self.routes.lock().await.remove(&stream_id);
-                        }
-                    }
+                    self.handle_stale_route(stream_id, &route).await?;
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1967,19 +1953,17 @@ impl ClusterClient {
                 }
                 Err(e) => return Err(e),
             };
-            let state = extent_info.state;
             match self
                 .read_single_extent_from_info(stream_id, offset, count, extent_info)
                 .await
             {
                 Ok(res) => return Ok(res),
-                // Only re-seek on transient replica transport/availability errors (e.g.
+                // Re-seek once on transient replica transport/availability errors (e.g.
                 // a draining node flushed `Sealed -> Flushed` and disconnected right after
-                // `sm.seek`, or all live replicas became unreachable); genuine protocol
-                // errors like `InvalidOffset` / `UnknownStream` fail immediately.
+                // `sm.seek`, or a `Flushed` cold-read replica exited mid-read); genuine
+                // protocol errors like `InvalidOffset` / `UnknownStream` fail immediately.
                 Err(e)
                     if attempt == 0
-                        && state != ExtentState::Flushed
                         && matches!(
                             e,
                             StorageError::Network { .. } | StorageError::Internal { .. }
