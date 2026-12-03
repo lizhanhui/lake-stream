@@ -11,9 +11,9 @@ use common::errors::{
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateNodeResult,
-    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId, StreamRecord,
-    TimestampLookupResult,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode,
+    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
+    StreamRecord, TimestampLookupResult,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -1156,13 +1156,25 @@ impl StreamClient {
         }
     }
 
-    /// Isolate an ExtentNode (`Alive -> Draining`) and trigger scheduled seal-and-new
-    /// failover of all active streams hosted on that node.
+    /// Isolate an ExtentNode (`Alive -> Draining`) in `IsolateMode::Planned` mode.
     pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
+        self.isolate_node_with_mode(target, IsolateMode::Planned)
+            .await
+    }
+
+    /// Isolate an ExtentNode (`Alive -> Draining`) with an explicit [`IsolateMode`]
+    /// (`Planned` for rolling upgrades / maintenance, or `Panic` for Spot reclaim /
+    /// emergency drains with `SealedOnly` durability safety nets and peer S3 offload).
+    pub async fn isolate_node_with_mode(
+        &self,
+        target: &str,
+        mode: IsolateMode,
+    ) -> Result<IsolateNodeResult, StorageError> {
         let req = Frame::new(
             VariableHeader::IsolateNode {
                 request_id: self.alloc_request_id(),
                 target: target.to_owned(),
+                mode,
             },
             None,
         );

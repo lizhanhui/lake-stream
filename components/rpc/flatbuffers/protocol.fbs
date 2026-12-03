@@ -29,6 +29,11 @@ enum NodeState : ubyte {
     Draining = 3,
 }
 
+enum IsolateMode : ubyte {
+    Planned = 0,
+    Panic = 1,
+}
+
 table NodeMetrics {
     available_memory_bytes: uint64;
     total_memory_bytes: uint64;
@@ -635,6 +640,7 @@ table DescribeNodeRespError {
 table IsolateNode {
     request_id: uint32;
     target: string;
+    mode: IsolateMode = Planned;
 }
 
 table IsolateNodeResp {
@@ -650,6 +656,7 @@ table IsolateNodeResp {
     drain_safe: bool = false;
     streams_skipped: uint32 = 0;
     streams_degraded: uint32 = 0;
+    streams_sealed_only: uint32 = 0;
 }
 
 table IsolateNodeRespError {

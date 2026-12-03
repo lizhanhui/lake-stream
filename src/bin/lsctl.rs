@@ -4,7 +4,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::StreamClient;
 use common::errors::StorageError;
 use common::types::{
-    ExtentId, ExtentInfo, ExtentState, IsolateNodeResult, NodeDetail, NodeState, StreamId,
+    ExtentId, ExtentInfo, ExtentState, IsolateMode, IsolateNodeResult, NodeDetail, NodeState,
+    StreamId,
 };
 use serde::Serialize;
 
@@ -12,6 +13,21 @@ use serde::Serialize;
 enum OutputFormat {
     Table,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliIsolateMode {
+    Planned,
+    Panic,
+}
+
+impl From<CliIsolateMode> for IsolateMode {
+    fn from(m: CliIsolateMode) -> Self {
+        match m {
+            CliIsolateMode::Planned => IsolateMode::Planned,
+            CliIsolateMode::Panic => IsolateMode::Panic,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -87,15 +103,16 @@ EXAMPLES:
     /// Isolate an ExtentNode (Alive -> Draining) and fail over its active streams.
     #[command(after_help = "\
 EXAMPLES:
-  # Trigger immediate isolation and return summary
+  # Planned evacuation (default): skips under-quorum streams without fencing
   lsctl isolate en-1
-  lsctl isolate extent-node 10.0.0.11:9801
+  lsctl isolate extent-node 10.0.0.11:9801 --wait --timeout 120
 
-  # Isolate and block until active extents == 0, sealed S3 extents are flushed, and drain_safe == true
-  lsctl isolate en-1 --wait --timeout 120 --poll-interval-ms 500
+  # Panic / Spot-reclaim evacuation: seals under-quorum streams SealedOnly and
+  # offloads Primary sealed S3 flushes to a healthy Secondary peer
+  lsctl isolate en-1 --mode panic --wait --timeout 60
 
   # Script-friendly JSON output (exits 0 only when fully drained, non-zero on timeout or node death)
-  lsctl -o json isolate en-1 --wait")]
+  lsctl -o json isolate en-1 --mode panic --wait")]
     Isolate(IsolateArgs),
     /// Return a Draining ExtentNode back to Alive.
     #[command(after_help = "\
@@ -137,6 +154,16 @@ struct IsolateArgs {
     /// Target ExtentNode (`<node_id_or_addr>` or `extent-node <node_id_or_addr>`).
     #[arg(required = true, num_args = 1..=2, value_name = "NODE_ID_OR_ADDR")]
     target: Vec<String>,
+
+    /// Isolation mode: `planned` (skip under-quorum streams without fencing) or
+    /// `panic` (seal under-quorum streams SealedOnly for S3 durability + peer flush offload).
+    #[arg(
+        long = "mode",
+        short = 'm',
+        value_enum,
+        default_value_t = CliIsolateMode::Planned
+    )]
+    mode: CliIsolateMode,
 
     /// Wait until active extents == 0, all sealed S3 extents on this node are flushed,
     /// and the node is drain-safe before exiting.
@@ -508,6 +535,7 @@ fn print_isolate_result(res: &IsolateNodeResult) {
     println!("Address:                    {}", res.addr);
     println!("State:                      {}", res.state);
     println!("Streams Sealed:             {}", res.streams_sealed);
+    println!("Streams Sealed-Only:        {}", res.streams_sealed_only);
     println!("Streams Degraded:           {}", res.streams_degraded);
     println!("Streams Skipped:            {}", res.streams_skipped);
     println!("Streams Failed:             {}", res.streams_failed);
@@ -643,8 +671,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Isolate(args) => {
             let target = parse_node_target(&args.target)?;
+            let mode: IsolateMode = args.mode.into();
             let isolate_res = client
-                .isolate_node(&target)
+                .isolate_node_with_mode(&target, mode)
                 .await
                 .map_err(|e| format!("isolate extent-node '{target}' failed: {e}"))?;
 

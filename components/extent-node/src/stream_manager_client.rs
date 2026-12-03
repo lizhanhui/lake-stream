@@ -233,6 +233,7 @@ impl StreamManagerClient {
                 VariableHeader::IsolateNode {
                     request_id: 1,
                     target: self.node_id.clone(),
+                    mode: common::types::IsolateMode::Panic,
                 },
                 None,
             );

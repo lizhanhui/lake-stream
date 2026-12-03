@@ -4,8 +4,8 @@ use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary,
-    FRAME_LENGTH_FIELD_LEN, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState,
-    PROTOCOL_VERSION, StorageClass,
+    FRAME_LENGTH_FIELD_LEN, IsolateMode, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics,
+    NodeState, PROTOCOL_VERSION, StorageClass,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -44,6 +44,14 @@ fn to_fb_node_state(state: NodeState) -> fb::NodeState {
         NodeState::Alive => fb::NodeState::Alive,
         NodeState::Dead => fb::NodeState::Dead,
         NodeState::Draining => fb::NodeState::Draining,
+    }
+}
+
+#[inline]
+fn to_fb_isolate_mode(mode: IsolateMode) -> fb::IsolateMode {
+    match mode {
+        IsolateMode::Planned => fb::IsolateMode::Planned,
+        IsolateMode::Panic => fb::IsolateMode::Panic,
     }
 }
 
@@ -1735,7 +1743,11 @@ impl Frame {
                 )
                 .as_union_value(),
             ),
-            VariableHeader::IsolateNode { request_id, target } => {
+            VariableHeader::IsolateNode {
+                request_id,
+                target,
+                mode,
+            } => {
                 let target_off = fbb.create_string(target);
                 (
                     fb::Message::IsolateNode,
@@ -1744,6 +1756,7 @@ impl Frame {
                         &fb::IsolateNodeArgs {
                             request_id: *request_id,
                             target: Some(target_off),
+                            mode: to_fb_isolate_mode(*mode),
                         },
                     )
                     .as_union_value(),
@@ -1769,6 +1782,7 @@ impl Frame {
                             drain_safe: result.drain_safe,
                             streams_skipped: result.streams_skipped,
                             streams_degraded: result.streams_degraded,
+                            streams_sealed_only: result.streams_sealed_only,
                         },
                     )
                     .as_union_value(),

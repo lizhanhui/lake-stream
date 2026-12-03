@@ -1772,3 +1772,143 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     en2_new.stop().await;
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 1000, Some(&s3))).await;
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "p-en-1", 1000, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "p-en-2", 1000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid, _, primary_addr) = cluster
+        .create_stream("panic-n2-rf2", 2, StorageClass::S3, ExtentPolicy::default())
+        .await
+        .unwrap();
+    for i in 0..10u64 {
+        cluster
+            .append(sid, Bytes::from(format!("panic-rec-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let secondary_addr = if en1.addr().to_string() == primary_addr {
+        en2.addr().to_string()
+    } else {
+        en1.addr().to_string()
+    };
+    let secondary_id = sm_client
+        .describe_node(Some(&secondary_addr))
+        .await
+        .unwrap()[0]
+        .node_id
+        .clone();
+
+    // 1. `IsolateMode::Planned` on Secondary (N=2, RF=2) MUST skip without fencing.
+    let planned = sm_client
+        .isolate_node_with_mode(&secondary_id, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
+    assert_eq!(planned.streams_sealed, 0);
+    assert_eq!(planned.streams_sealed_only, 0);
+    assert_eq!(planned.streams_skipped, 1);
+    // Stream remains writable at Epoch(1)!
+    let r = cluster
+        .append(sid, Bytes::from("panic-rec-10"))
+        .await
+        .unwrap();
+    assert_eq!(r.offset, Offset(10));
+
+    // 2. `lsctl isolate --mode panic --wait` targeting the SECONDARY on N=2, RF=2:
+    //    SM MUST seal Primary `SealedOnly` (`streams_sealed_only == 1`), Primary uploads
+    //    extent 1 to S3 immediately, and `--wait` exits 0 once Flushed and drain_safe!
+    let lsctl_bin = env!("CARGO_BIN_EXE_lsctl");
+    let out = Command::new(lsctl_bin)
+        .arg("--sm-addr")
+        .arg(&sm_addr)
+        .args([
+            "isolate",
+            &secondary_id,
+            "--mode",
+            "panic",
+            "--wait",
+            "--timeout",
+            "15",
+            "--poll-interval-ms",
+            "100",
+            "-o",
+            "json",
+        ])
+        .output()
+        .expect("failed to execute lsctl isolate --mode panic");
+    assert!(
+        out.status.success(),
+        "lsctl isolate --mode panic --wait failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["drained"].as_bool(), Some(true));
+    assert_eq!(val["isolate"]["streams_sealed_only"].as_u64(), Some(1));
+    assert_eq!(val["isolate"]["streams_skipped"].as_u64(), Some(0));
+
+    // Extent 1 MUST already be Flushed in S3 at exact [0, 11)!
+    let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+    assert_eq!(exts.len(), 1);
+    assert_eq!(exts[0].extent_id, eid.0);
+    assert_eq!(exts[0].state, ExtentState::Flushed);
+    assert_eq!(exts[0].end_offset, 11);
+
+    // 3. Unisolate Secondary -> 2 Alive nodes return -> heartbeat_checker proactively
+    //    reopens Epoch(2) directly from Flushed metadata and writes resume at Offset(11)!
+    sm_client.unisolate_node(&secondary_id).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(top) = cur.first()
+            && top.state == ExtentState::Active
+            && top.epoch.0 >= 2
+            && top.start_offset == 11
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stream did not proactively reopen after Panic SealedOnly + unisolate: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let r2 = cluster
+        .append(sid, Bytes::from("panic-rec-11"))
+        .await
+        .unwrap();
+    assert_eq!(r2.offset, Offset(11));
+    let all = cluster.read(sid, Offset(0), 12).await.unwrap();
+    assert_eq!(all.len(), 12);
+    for (i, rec) in all.iter().enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("panic-rec-{i}")));
+    }
+
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}

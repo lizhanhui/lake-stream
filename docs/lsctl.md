@@ -116,26 +116,30 @@ Isolate an Extent Node (`Alive -> Draining`) and trigger scheduled 1-RTT seal-an
 Both `lsctl isolate <NODE_ID_OR_ADDR>` and `lsctl isolate extent-node <NODE_ID_OR_ADDR>` (or `node` / `en`) are accepted.
 
 ```bash
-# Trigger immediate isolation and print evacuation summary
+# Planned evacuation (default): skips under-quorum streams without fencing
 lsctl isolate en-1
-
-# Isolate and block until fully drained and safe to stop / upgrade / reclaim
 lsctl isolate extent-node en-1 --wait --timeout 120 --poll-interval-ms 500
 
+# Panic / Spot-reclaim evacuation: actively seals under-quorum streams SealedOnly
+# so they flush to S3 immediately, and offloads Primary sealed S3 uploads to a healthy Secondary
+lsctl isolate en-1 --mode panic --wait --timeout 60
+
 # Script-friendly JSON output (progress logs go to stderr; JSON goes to stdout)
-lsctl -o json isolate en-1 --wait --timeout 90
+lsctl -o json isolate en-1 --mode panic --wait --timeout 90
 ```
 
 | Option | Short | Default | Description |
 |---|---|---|---|
+| `--mode <MODE>` | `-m` | `planned` | Isolation policy: `planned` (rolling upgrades/maintenance — skip under-quorum streams without fencing) or `panic` (Spot reclaim / emergency — seal under-quorum streams `SealedOnly` for immediate S3 durability + targeted peer flush offload when target is Primary). |
 | `--wait` | `-w` | `false` | Poll `DescribeNode` until `state == Draining`, `active_primary_count == 0`, `active_secondary_count == 0`, `unflushed_sealed_s3_count == 0`, and `drain_safe == true`. |
 | `--timeout <SECS>` | — | `120` | Maximum seconds to wait when `--wait` is set. |
 | `--poll-interval-ms <MS>` | — | `500` | Poll interval in milliseconds when `--wait` is set (minimum `50`). |
 
 **Summary fields:**
 - `Streams Sealed`: Active streams evacuated to new epochs during this RPC pass.
+- `Streams Sealed-Only`: Under-quorum streams sealed in place (`SealedOnly`, no active successor) in `--mode panic` so their data flushes durably to S3 before the node dies; automatically reopened by Stream Manager once quorum returns.
 - `Streams Degraded`: Subset of sealed streams placed on a degraded replica set (`RF/2 + 1 <= replicas < RF`, e.g., `RF = 3` on 2 remaining `Alive` nodes). Stream Manager automatically re-expands degraded epochs back to full `RF` once capacity returns and no node is draining.
-- `Streams Skipped`: Streams skipped **before** Phase 1 because fewer than `RF/2 + 1` `Alive` peers remained (preserving full redundancy for `RF = 1/2` and avoiding fencing unwritable streams).
+- `Streams Skipped`: Under-quorum streams skipped **before** Phase 1 in `--mode planned` because fewer than `RF/2 + 1` `Alive` peers remained (preserving full redundancy for `RF = 1/2` and avoiding fencing unwritable streams).
 - `Streams Failed`: Streams that encountered an unexpected seal/registration error (automatically retried by Stream Manager's leader sweep).
 - `Remaining Active Extents`, `Unflushed Sealed S3`, `At-Risk Sealed S3`, `Drain Safe`: Post-pass status of the node.
 
@@ -185,8 +189,9 @@ set -euo pipefail
 export LS_SM_ADDR="sm-1.internal:9800,sm-2.internal:9800"
 NODE_ID="$(hostname)"
 
-# Evacuate streams and wait for S3 flush within the Spot notice window (e.g., 90s)
-if lsctl isolate "${NODE_ID}" --wait --timeout 90 --poll-interval-ms 250; then
+# Evacuate streams in panic mode (seals under-quorum streams SealedOnly + offloads
+# Primary S3 uploads to a healthy Secondary) and wait within the Spot notice window
+if lsctl isolate "${NODE_ID}" --mode panic --wait --timeout 90 --poll-interval-ms 250; then
   echo "Node ${NODE_ID} drained safely; stopping extent-node"
   systemctl stop extent-node
 else
