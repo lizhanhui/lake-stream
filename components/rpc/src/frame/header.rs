@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
-    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamConfig,
-    StreamId,
+    IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass,
+    StreamConfig, StreamId,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -531,6 +531,7 @@ pub enum VariableHeader {
     IsolateNode {
         request_id: u32,
         target: String,
+        mode: IsolateMode,
     },
     IsolateNodeResp {
         request_id: u32,

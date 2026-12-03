@@ -1595,17 +1595,23 @@ fn roundtrip_node_management_frames() {
     assert_eq!(dec.flags(), FLAG_RESPONSE);
     assert_eq!(dec.variable_header, desc_resp.variable_header);
 
-    let iso_req = Frame::new(
-        VariableHeader::IsolateNode {
-            request_id: 702,
-            target: "en-1".to_string(),
-        },
-        None,
-    );
-    iso_req.encode(&mut buf);
-    let dec = Frame::decode(&mut buf).unwrap().unwrap();
-    assert_eq!(dec.opcode(), Opcode::IsolateNode);
-    assert_eq!(dec.variable_header, iso_req.variable_header);
+    for mode in [
+        common::types::IsolateMode::Planned,
+        common::types::IsolateMode::Panic,
+    ] {
+        let iso_req = Frame::new(
+            VariableHeader::IsolateNode {
+                request_id: 702,
+                target: "en-1".to_string(),
+                mode,
+            },
+            None,
+        );
+        iso_req.encode(&mut buf);
+        let dec = Frame::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(dec.opcode(), Opcode::IsolateNode);
+        assert_eq!(dec.variable_header, iso_req.variable_header);
+    }
 
     let iso_resp = Frame::new(
         VariableHeader::IsolateNodeResp {
@@ -1618,6 +1624,7 @@ fn roundtrip_node_management_frames() {
                 streams_failed: 0,
                 streams_skipped: 1,
                 streams_degraded: 2,
+                streams_sealed_only: 1,
                 remaining_active_extents: 0,
                 unflushed_sealed_s3_extents: 2,
                 at_risk_sealed_s3_extents: 1,

@@ -245,9 +245,10 @@ lsctl --sm-addr 127.0.0.1:9800 describe extent-node en-1
 lsctl --sm-addr 127.0.0.1:9800 describe stream my-stream
 lsctl --sm-addr 127.0.0.1:9800 describe extent my-stream 1
 
-# Isolate an ExtentNode (Alive -> Draining), fail over all active streams via 1-RTT seal-and-new,
-# and block until all sealed S3 extents on the node have flushed and it is safe to stop/reclaim
+# Isolate an ExtentNode (`--mode planned` default, or `--mode panic` for Spot reclaim / emergency),
+# fail over all active streams via 1-RTT seal-and-new, and block until safe to stop/reclaim
 lsctl --sm-addr 127.0.0.1:9800 isolate extent-node en-1 --wait --timeout 120
+lsctl --sm-addr 127.0.0.1:9800 isolate extent-node en-1 --mode panic --wait --timeout 60
 
 # Return a Draining node back to Alive without restarting (restarting with a new incarnation_id also auto-rejoins)
 lsctl --sm-addr 127.0.0.1:9800 unisolate en-1

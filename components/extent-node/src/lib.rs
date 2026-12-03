@@ -345,7 +345,9 @@ impl ExtentNode {
                 let rpc_budget = remaining.min(Duration::from_secs(7));
                 match self.stream_manager_client.isolate_self(rpc_budget).await {
                     Some(res) => {
-                        if res.remaining_active_extents == 0 || res.streams_sealed == 0 {
+                        if res.remaining_active_extents == 0
+                            || (res.streams_sealed == 0 && res.streams_sealed_only == 0)
+                        {
                             break;
                         }
                     }

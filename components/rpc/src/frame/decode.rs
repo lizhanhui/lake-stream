@@ -3,8 +3,8 @@ use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
     ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
-    IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState, Offset,
-    PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig, StreamId,
+    IsolateMode, IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState,
+    Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig, StreamId,
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
@@ -28,6 +28,11 @@ fn from_fb_extent_state(state: fb::ExtentState) -> ExtentState {
 #[inline]
 fn from_fb_node_state(state: fb::NodeState) -> NodeState {
     NodeState::from_u8(state.0).unwrap_or(NodeState::Unspecified)
+}
+
+#[inline]
+fn from_fb_isolate_mode(mode: fb::IsolateMode) -> IsolateMode {
+    IsolateMode::from_u8(mode.0).unwrap_or(IsolateMode::Planned)
 }
 
 #[inline]
@@ -1029,6 +1034,7 @@ impl Frame {
                 VariableHeader::IsolateNode {
                     request_id: m.request_id(),
                     target: m.target().unwrap_or_default().to_string(),
+                    mode: from_fb_isolate_mode(m.mode()),
                 }
             }
             fb::Message::IsolateNodeResp => {
@@ -1043,6 +1049,7 @@ impl Frame {
                         streams_failed: m.streams_failed(),
                         streams_skipped: m.streams_skipped(),
                         streams_degraded: m.streams_degraded(),
+                        streams_sealed_only: m.streams_sealed_only(),
                         remaining_active_extents: m.remaining_active_extents(),
                         unflushed_sealed_s3_extents: m.unflushed_sealed_s3_extents(),
                         at_risk_sealed_s3_extents: m.at_risk_sealed_s3_extents(),

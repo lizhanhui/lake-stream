@@ -389,6 +389,49 @@ pub struct NodeDetail {
     pub drain_safe: bool,
 }
 
+/// Isolation policy for `IsolateNode` RPC (`0x3A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[repr(u8)]
+pub enum IsolateMode {
+    /// Planned evacuation (rolling upgrades / maintenance): evacuates streams with
+    /// `>= RF/2 + 1` Alive peers and skips under-quorum streams without fencing.
+    #[default]
+    Planned = 0,
+    /// Emergency / Spot-reclaim / `SIGTERM` evacuation with durability safety nets:
+    /// evacuates streams with `>= RF/2 + 1` Alive peers, actively seals remaining
+    /// under-quorum streams as `SealedOnly` so they flush to S3 immediately, and
+    /// offloads sealed S3 uploads where the target node is Primary to a healthy
+    /// Alive Secondary peer.
+    Panic = 1,
+}
+
+impl IsolateMode {
+    pub fn from_u8(value: u8) -> Option<IsolateMode> {
+        match value {
+            0 => Some(IsolateMode::Planned),
+            1 => Some(IsolateMode::Panic),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolateMode::Planned => "Planned",
+            IsolateMode::Panic => "Panic",
+        }
+    }
+}
+
+impl std::fmt::Display for IsolateMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Summary returned by `IsolateNode`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct IsolateNodeResult {
@@ -401,6 +444,9 @@ pub struct IsolateNodeResult {
     pub streams_skipped: u32,
     /// Streams evacuated onto a degraded replica count (`replicas < RF`, `>= RF/2 + 1`).
     pub streams_degraded: u32,
+    /// Streams sealed as `SealedOnly` (no active successor) in `IsolateMode::Panic`
+    /// so their records flush durably to S3 when fewer than `RF/2 + 1` Alive peers remain.
+    pub streams_sealed_only: u32,
     pub remaining_active_extents: u32,
     pub unflushed_sealed_s3_extents: u32,
     pub at_risk_sealed_s3_extents: u64,
