@@ -596,13 +596,17 @@ impl MetadataStore {
 
     /// Get all streams that currently have NO `Active` extent (e.g., after a
     /// graceful `SIGTERM` `SealedOnly` flush on `N = 2, RF = 2` or backpressure
-    /// seal) so `heartbeat_checker` can proactively reopen them once write quorum
-    /// capacity returns.
+    /// seal), along with whether any unflushed `Sealed` extent still exists on
+    /// the stream (`has_sealed_extent`).
     pub async fn get_streams_without_active_extent(
         &self,
-    ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
+    ) -> Result<Vec<(StreamId, Epoch, u8, bool)>, StorageError> {
         let rows = sqlx::query(
-            "SELECT s.stream_id, s.epoch, s.replication_factor \
+            "SELECT s.stream_id, s.epoch, s.replication_factor, \
+                    EXISTS ( \
+                        SELECT 1 FROM extent es \
+                        WHERE es.stream_id = s.stream_id AND es.state = ? \
+                    ) AS has_sealed \
              FROM stream s \
              WHERE NOT EXISTS ( \
                  SELECT 1 FROM extent e \
@@ -610,6 +614,7 @@ impl MetadataStore {
              ) \
              ORDER BY s.stream_id ASC",
         )
+        .bind(ExtentState::Sealed.as_u8())
         .bind(ExtentState::Active.as_u8())
         .fetch_all(&self.pool)
         .await
@@ -624,6 +629,7 @@ impl MetadataStore {
                     StreamId(r.get::<u32, _>("stream_id")),
                     Epoch(r.get::<i32, _>("epoch") as u32),
                     r.get::<u8, _>("replication_factor"),
+                    r.get::<i64, _>("has_sealed") != 0,
                 )
             })
             .collect())
