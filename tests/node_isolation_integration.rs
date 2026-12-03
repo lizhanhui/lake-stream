@@ -326,7 +326,11 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     );
     assert_eq!(active_rf3.replicas.len(), 3);
 
-    // 2. Isolate a Secondary of s_rf3 (2 Alive nodes remain -> degrades RF=3 to 2 replicas).
+    // 2a. Model 1: Isolate a Secondary of s_rf3 when 2 Alive nodes remain (N=3, RF=3):
+    //     Planned mode shares the unified 0-bump Secondary rule — skips s_rf3 with
+    //     zero epoch bumps and reports `drain_safe = true` (and unisolating restores
+    //     3/3 replicas seamlessly without sealing).
+    let epoch_before_sec_iso = active_rf3.epoch;
     let secondary_addr = active_rf3
         .replicas
         .iter()
@@ -337,21 +341,61 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     let iso_sec = sm_client.isolate_node(&secondary_addr).await.unwrap();
     assert_eq!(iso_sec.state, NodeState::Draining);
     assert_eq!(iso_sec.streams_failed, 0);
-    assert_eq!(iso_sec.streams_skipped, 0);
-    assert!(
-        iso_sec.streams_degraded >= 1,
-        "expected streams_degraded >= 1 when degrading RF=3 to 2 replicas: {iso_sec:?}"
+    assert_eq!(iso_sec.streams_skipped, 1);
+    assert_eq!(iso_sec.streams_degraded, 0);
+    assert_eq!(iso_sec.remaining_active_extents, 1);
+    // Wait briefly in case `secondary_addr` also hosted `s_rf1` and is finishing
+    // its Primary S3 flush; `s_rf3` stays at `active_secondary_count == 1` yet
+    // `drain_safe` becomes `true`!
+    let sec_safe_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = sm_client
+            .describe_node(Some(&iso_sec.node_id))
+            .await
+            .unwrap();
+        if cur[0].active_primary_count == 0 && cur[0].drain_safe {
+            assert_eq!(cur[0].active_secondary_count, 1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sec_safe_deadline,
+            "quorum-safe RF=3 Secondary skip did not reach drain_safe=true: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let rf3_after_sec = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+    assert_eq!(
+        rf3_after_sec[0].epoch, epoch_before_sec_iso,
+        "Model 1: Planned Secondary isolation on N=3 RF=3 must not bump epoch"
     );
-    assert_eq!(iso_sec.remaining_active_extents, 0);
-    wait_node_drained(&sm_client, &iso_sec.node_id, Duration::from_secs(15)).await;
+    sm_client.unisolate_node(&iso_sec.node_id).await.unwrap();
+
+    // 2b. Isolate the PRIMARY of s_rf3 when 2 Alive nodes remain -> degrades RF=3 to 2 replicas.
+    let current_primary_addr = active_rf3
+        .replicas
+        .iter()
+        .find(|r| r.role == 0)
+        .expect("primary replica")
+        .node_addr
+        .clone();
+    let iso_pri2 = sm_client.isolate_node(&current_primary_addr).await.unwrap();
+    assert_eq!(iso_pri2.state, NodeState::Draining);
+    assert_eq!(iso_pri2.streams_failed, 0);
+    assert_eq!(iso_pri2.streams_skipped, 0);
+    assert!(
+        iso_pri2.streams_degraded >= 1,
+        "expected streams_degraded >= 1 when evacuating RF=3 Primary to 2 replicas: {iso_pri2:?}"
+    );
+    assert_eq!(iso_pri2.remaining_active_extents, 0);
+    wait_node_drained(&sm_client, &iso_pri2.node_id, Duration::from_secs(15)).await;
 
     let before_reexpand = rf3_written.load(Ordering::Acquire);
     wait_counter_at_least(&rf3_written, before_reexpand + 5, Duration::from_secs(5)).await;
 
-    // 3. I3 Option A: Unisolate the secondary so 3 Alive nodes are available again, stop the
-    //    first isolated node (no remaining Draining nodes), and verify `heartbeat_checker`
+    // 3. Unisolate `iso_pri2` so 3 Alive nodes are available again (even while the
+    //    first isolated node stays Draining — ISO-6), and verify `heartbeat_checker`
     //    automatically re-expands s_rf3 back to full RF=3!
-    sm_client.unisolate_node(&iso_sec.node_id).await.unwrap();
+    sm_client.unisolate_node(&iso_pri2.node_id).await.unwrap();
 
     let mut nodes = vec![en1, en2, en3, en4];
     let idx = nodes
@@ -2512,4 +2556,564 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     // Once Extent(1) and Extent(2) are Flushed, cluster safety clears!
     let cluster_safety_after = meta.get_cluster_drain_safety(None).await.unwrap();
     assert_eq!(cluster_safety_after.at_risk_sealed_s3_extents, 0);
+}
+
+/// ISO-4 regression test:
+/// When an extent in `expected_epoch` is already `Flushed` at `[start, X)` (e.g.,
+/// from a Primary's shutdown `SealedOnly` upload at quorum-committed `X`), a
+/// subsequent `bump_epoch_and_seal_allocate` resolving unacked `Y > X` from a
+/// Secondary MUST clamp `effective_end_offset` down to immutable `X` so `Epoch(E+1)`
+/// starts at `X` with zero `[X, Y)` offset hole (both for non-empty and 0-record
+/// `Flushed` tails).
+#[tokio::test]
+#[serial]
+async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
+    let sm_cfg = StreamManagerConfig::default();
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    meta.register_node_with_incarnation("iso4-n1", "127.0.0.1:41001", 30_000, "", "", 101)
+        .await
+        .unwrap();
+    meta.register_node_with_incarnation("iso4-n2", "127.0.0.1:41002", 30_000, "", "", 102)
+        .await
+        .unwrap();
+
+    // Case 1: Non-empty Flushed tail `[0, 80)` raced against Secondary reporting `Y = 120`.
+    let ep1 = Epoch(1);
+    let (sid1, eid1) = meta
+        .create_stream_with_initial_extent(
+            "iso4-nonempty-flushed",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:41001".to_string(), 0),
+                ("127.0.0.1:41002".to_string(), 1),
+            ],
+            ep1,
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(sid1, eid1).await.unwrap();
+    meta.record_extent_sealed(sid1, ep1, eid1, 0, 80, 1000, 1800, ExtentId(0))
+        .await
+        .unwrap();
+    assert!(
+        meta.record_extent_flushed(sid1, ep1, eid1, 0, 80, Some("ns/1/0_80.dat"), 1000, 1800)
+            .await
+            .unwrap()
+    );
+
+    let seal_res = meta
+        .bump_epoch_and_seal_allocate(
+            sid1,
+            ep1,
+            eid1,
+            120,
+            1000,
+            2400,
+            &[
+                ("127.0.0.1:41002".to_string(), 0),
+                ("127.0.0.1:41001".to_string(), 1),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    match seal_res {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            effective_sealed_extent_id,
+            effective_end_offset,
+        } => {
+            assert_eq!(new_epoch, Epoch(2));
+            assert_eq!(effective_sealed_extent_id, eid1);
+            assert_eq!(
+                effective_end_offset, 80,
+                "effective_end_offset must clamp to immutable Flushed end_offset 80, not 120"
+            );
+            let exts = meta.get_extents(sid1).await.unwrap();
+            let e1 = exts.iter().find(|e| e.extent_id == eid1).unwrap();
+            let e2 = exts.iter().find(|e| e.extent_id == new_extent_id).unwrap();
+            assert_eq!(e1.state, ExtentState::Flushed);
+            assert_eq!((e1.start_offset, e1.end_offset), (0, 80));
+            assert_eq!(
+                e2.start_offset, 80,
+                "Epoch(2) must start contiguously at 80 with zero [80, 120) gap"
+            );
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    }
+
+    // Case 2: 0-record Flushed tail `[80, 80)` after Flushed `[0, 80)`, raced
+    // against Secondary reporting unacked `Y = 95`.
+    let (sid2, e2_1) = meta
+        .create_stream_with_initial_extent(
+            "iso4-empty-flushed-tail",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:41001".to_string(), 0),
+                ("127.0.0.1:41002".to_string(), 1),
+            ],
+            ep1,
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(sid2, e2_1).await.unwrap();
+    meta.record_extent_sealed(sid2, ep1, e2_1, 0, 80, 1000, 1800, ExtentId(2))
+        .await
+        .unwrap();
+    assert!(
+        meta.record_extent_flushed(sid2, ep1, e2_1, 0, 80, Some("ns/2/0_80.dat"), 1000, 1800)
+            .await
+            .unwrap()
+    );
+    meta.seal_epoch_only(sid2, ep1, ExtentId(2), 80, 0, 0, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let seal_res2 = meta
+        .bump_epoch_and_seal_allocate(
+            sid2,
+            ep1,
+            ExtentId(2),
+            95,
+            0,
+            0,
+            &[
+                ("127.0.0.1:41002".to_string(), 0),
+                ("127.0.0.1:41001".to_string(), 1),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    match seal_res2 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_extent_id,
+            effective_end_offset,
+            ..
+        } => {
+            assert_eq!(effective_end_offset, 80);
+            let exts = meta.get_extents(sid2).await.unwrap();
+            let next = exts.iter().find(|e| e.extent_id == new_extent_id).unwrap();
+            assert_eq!(next.start_offset, 80);
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    }
+}
+
+/// ISO-2 & ISO-6 regression test:
+/// - ISO-2: On an `N = 3, RF = 3` cluster, two concurrently `Panic`-isolated
+///   Secondaries MUST NOT count each other (`Draining`) as surviving quorum peers;
+///   the second `Panic` isolation MUST seal the stream `SealedOnly` instead of skipping.
+/// - ISO-6: When an unrelated 4th node stays `Draining` while 3 strictly-`Alive`
+///   nodes are available, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST still
+///   re-expand a degraded 2-replica `RF = 3` epoch back to full 3/3 strictly-`Alive`
+///   replicas without placing any replica on the `Draining` node.
+#[tokio::test]
+#[serial]
+async fn iso2_concurrent_rf3_panic_secondary_and_iso6_reexpand_while_draining() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        // Long heartbeat check interval during Part A so `heartbeat_checker` does
+        // not race our explicit `isolate_node_with_mode` assertions; Part B drives
+        // `check_expired_and_recover` or waits on a short-interval SM? Use 150ms
+        // after Part A by testing ISO-2 first with a short-interval SM? No — we
+        // can run Part A and Part B cleanly on a single 250ms SM (Part A takes
+        // <30ms, or better: stop Part A's SM? No, 5000ms interval + explicit
+        // `sm` check — let's use 500ms and run Part A immediately!).
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-1", 30_000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-2", 30_000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-3", 30_000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, _, _, primary_addr) = cluster
+        .create_stream(
+            "iso2-rf3-stream",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster.append(sid, Bytes::from("msg-0")).await.unwrap();
+
+    let all_nodes = [
+        ("iso26-en-1", en1.addr().to_string()),
+        ("iso26-en-2", en2.addr().to_string()),
+        ("iso26-en-3", en3.addr().to_string()),
+    ];
+    let secondaries: Vec<(&str, String)> = all_nodes
+        .iter()
+        .filter(|(_, addr)| addr != &primary_addr)
+        .cloned()
+        .collect();
+    assert_eq!(secondaries.len(), 2);
+
+    // Part A (ISO-2):
+    // 1. Panic-isolate Secondary #1: Primary + Secondary #2 are strictly Alive (2 >= quorum 2),
+    //    no spare node (2 < RF 3) -> Secondary #1 skips (0 epoch bumps).
+    let iso1 = sm_client
+        .isolate_node_with_mode(secondaries[0].0, common::types::IsolateMode::Panic)
+        .await
+        .unwrap();
+    assert_eq!(iso1.state, NodeState::Draining);
+    assert_eq!(
+        iso1.streams_skipped, 1,
+        "first Secondary should skip: {iso1:?}"
+    );
+
+    // 2. Immediately Panic-isolate Secondary #2 while Secondary #1 is STILL Draining:
+    //    Only Primary is strictly Alive (1 < quorum 2). Secondary #2 MUST NOT count
+    //    Draining Secondary #1 as a surviving peer -> MUST seal SealedOnly!
+    let iso2 = sm_client
+        .isolate_node_with_mode(secondaries[1].0, common::types::IsolateMode::Panic)
+        .await
+        .unwrap();
+    assert_eq!(iso2.state, NodeState::Draining);
+    assert_eq!(
+        iso2.streams_skipped, 0,
+        "second concurrently Draining Secondary must NOT skip: {iso2:?}"
+    );
+    assert_eq!(
+        iso2.streams_sealed_only, 1,
+        "second concurrently Draining Secondary must seal SealedOnly: {iso2:?}"
+    );
+
+    // Part B (ISO-6):
+    // Unisolate both secondaries so stream reopens at RF=3, then start a 4th node,
+    // keep Secondary #1 Draining while degrading an RF=3 stream onto 2 Alive nodes,
+    // then unisolate Secondary #2 so 3 strictly-Alive nodes exist while Secondary #1
+    // REMAINS Draining. Verify `heartbeat_checker` re-expands back to 3/3 strictly-Alive
+    // replicas despite Secondary #1 staying Draining!
+    sm_client.unisolate_node(secondaries[0].0).await.unwrap();
+    sm_client.unisolate_node(secondaries[1].0).await.unwrap();
+
+    // Wait for `sid` to reopen as Active on 3 Alive nodes.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if exts.first().is_some_and(|e| e.state == ExtentState::Active) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sid did not reopen after unisolating secondaries: {exts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let en4 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-4", 30_000, None)).await;
+    wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
+
+    // Isolate `iso26-en-4` (stays Draining for the rest of the test!) AND Planned-isolate
+    // one replica of `sid` so only 2 Alive nodes remain -> `sid` degrades to 2 replicas.
+    sm_client.isolate_node("iso26-en-4").await.unwrap();
+    let active_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let victim_addr = active_before[0].replicas[0].node_addr.clone();
+    let victim_iso = sm_client.isolate_node(&victim_addr).await.unwrap();
+    assert_eq!(victim_iso.streams_degraded, 1);
+
+    let degraded = sm_client.describe_stream(sid, 1).await.unwrap();
+    assert_eq!(degraded[0].replicas.len(), 2);
+
+    // Unisolate `victim` while `iso26-en-4` REMAINS `Draining`!
+    // Now 3 strictly-`Alive` nodes exist + 1 unrelated `Draining` node (`iso26-en-4`).
+    sm_client.unisolate_node(&victim_iso.node_id).await.unwrap();
+
+    let reexpand_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.state == ExtentState::Active
+            && ext.replicas.len() == 3
+            && ext.replicas.iter().all(|r| r.is_alive)
+        {
+            assert!(
+                ext.replicas
+                    .iter()
+                    .all(|r| r.node_addr != en4.addr().to_string()),
+                "re-expanded epoch must NOT place any replica on Draining node en4: {:?}",
+                ext.replicas
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reexpand_deadline,
+            "ISO-6: degraded RF=3 stream did not re-expand while unrelated en4 remained Draining: {exts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Confirm `iso26-en-4` is STILL Draining.
+    let en4_detail = sm_client.describe_node(Some("iso26-en-4")).await.unwrap();
+    assert_eq!(en4_detail[0].state, NodeState::Draining);
+
+    en4.stop().await;
+    en3.stop().await;
+    en2.stop().await;
+    en1.stop().await;
+    sm.stop().await;
+}
+
+/// ISO-5 regression test:
+/// On an `N = 3, RF = 3` cluster with fast heartbeat checker ticks (150ms):
+/// 1. `lsctl isolate <secondary> --mode panic --wait` skips the quorum-safe
+///    `RF = 3` Secondary stream (0 epoch bumps) AND exits `0` cleanly without
+///    hanging for `active_secondary_count == 0`.
+/// 2. Multiple `heartbeat_checker` ticks while that Secondary remains `Draining`
+///    MUST NOT undo the skip (`DrainEvacuation` leaves `Epoch(1)` intact).
+#[tokio::test]
+#[serial]
+async fn iso5_heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait_succeeds() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 150,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "iso5-en-1", 30_000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "iso5-en-2", 30_000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "iso5-en-3", 30_000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, _, _, primary_addr) = cluster
+        .create_stream(
+            "iso5-rf3-stream",
+            3,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster.append(sid, Bytes::from("iso5-0")).await.unwrap();
+
+    let secondary_id = [
+        ("iso5-en-1", en1.addr().to_string()),
+        ("iso5-en-2", en2.addr().to_string()),
+        ("iso5-en-3", en3.addr().to_string()),
+    ]
+    .into_iter()
+    .find(|(_, addr)| addr != &primary_addr)
+    .map(|(id, _)| id.to_string())
+    .unwrap();
+
+    let lsctl_bin = env!("CARGO_BIN_EXE_lsctl");
+    let out = tokio::process::Command::new(lsctl_bin)
+        .args([
+            "--sm-addr",
+            &sm_addr,
+            "isolate",
+            &secondary_id,
+            "--mode",
+            "panic",
+            "--wait",
+            "--timeout",
+            "5",
+            "--poll-interval-ms",
+            "100",
+        ])
+        .output()
+        .await
+        .expect("failed to execute lsctl isolate --mode panic --wait");
+    assert!(
+        out.status.success(),
+        "lsctl isolate --mode panic --wait on N=3 RF=3 Secondary must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Let several 150ms `heartbeat_checker` ticks run while `secondary_id` stays Draining.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    assert_eq!(
+        exts[0].epoch,
+        Epoch(1),
+        "ISO-5: heartbeat DrainEvacuation must NOT bump RF=3 Secondary skipped epoch: {exts:?}"
+    );
+    cluster.append(sid, Bytes::from("iso5-1")).await.unwrap();
+
+    en3.stop().await;
+    en2.stop().await;
+    en1.stop().await;
+    sm.stop().await;
+}
+
+/// Model 1 unified 0-bump Secondary drain regression test:
+/// 1. `lsctl isolate <secondary> --mode planned --wait` on `N = 3, RF = 3` S3
+///    with an unflushed `Sealed` extent (Trap #1: hot S3 rollover while Secondary
+///    is skipped) MUST succeed (`exit 0`, `drain_safe = true`, `0` epoch bumps)
+///    without livelocking on `unflushed_sealed_s3_count > 0`.
+/// 2. On `N = 2, RF = 2`, a `StorageClass::Memory` Secondary skipped by
+///    `IsolateMode::Planned` MUST report `drain_safe = false` (Trap #2: blocking
+///    active secondary covers Memory streams as well as S3).
+#[tokio::test]
+#[serial]
+async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_blocks_drain_safe() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    // No S3 configured on ENs so we can inject an unflushed Sealed S3 extent
+    // directly in metadata (simulating a hot S3 stream with in-flight uploads on Primary).
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "m1-en-1", 30_000, None)).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "m1-en-2", 30_000, None)).await;
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "m1-en-3", 30_000, None)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid_s3, _, _, primary_addr) = cluster
+        .create_stream("m1-rf3-s3", 3, StorageClass::S3, ExtentPolicy::default())
+        .await
+        .unwrap();
+    cluster.append(sid_s3, Bytes::from("m1-0")).await.unwrap();
+
+    // Simulate an autonomous rollover leaving Extent(1) [0, 1) Sealed (unflushed)
+    // and Extent(2) [1, 1) Active at Epoch(1) — just like a hot S3 stream whose
+    // Primary is still uploading Extent(1) while a Secondary drains.
+    meta.record_extent_sealed(sid_s3, Epoch(1), ExtentId(1), 0, 1, 1000, 1000, ExtentId(2))
+        .await
+        .unwrap();
+
+    let secondary_id = [
+        ("m1-en-1", en1.addr().to_string()),
+        ("m1-en-2", en2.addr().to_string()),
+        ("m1-en-3", en3.addr().to_string()),
+    ]
+    .into_iter()
+    .find(|(_, addr)| addr != &primary_addr)
+    .map(|(id, _)| id.to_string())
+    .unwrap();
+
+    // Part 1 (Trap #1): `lsctl isolate --mode planned --wait` on `secondary_id`
+    // MUST succeed (exit 0, 0 epoch bumps, drain_safe = true) EVEN THOUGH
+    // `unflushed_sealed_s3_count == 1` (since Primary + other Secondary are both
+    // strictly Alive -> 2 surviving copies, zero livelock!).
+    let lsctl_bin = env!("CARGO_BIN_EXE_lsctl");
+    let out = tokio::process::Command::new(lsctl_bin)
+        .args([
+            "--sm-addr",
+            &sm_addr,
+            "isolate",
+            &secondary_id,
+            "--mode",
+            "planned",
+            "--wait",
+            "--timeout",
+            "5",
+            "--poll-interval-ms",
+            "100",
+        ])
+        .output()
+        .await
+        .expect("failed to execute lsctl isolate --mode planned --wait");
+    assert!(
+        out.status.success(),
+        "Model 1: lsctl isolate --mode planned --wait on N=3 RF=3 Secondary with hot S3 rollover must not livelock: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let sec_detail = sm_client.describe_node(Some(&secondary_id)).await.unwrap();
+    assert_eq!(sec_detail[0].state, NodeState::Draining);
+    assert_eq!(sec_detail[0].active_secondary_count, 1);
+    assert_eq!(sec_detail[0].unflushed_sealed_s3_count, 1);
+    assert!(
+        sec_detail[0].drain_safe,
+        "quorum-safe RF=3 Secondary with 2 strictly-Alive copies of Sealed S3 extent must report drain_safe=true: {sec_detail:?}"
+    );
+    let s3_exts = sm_client.describe_stream(sid_s3, 1).await.unwrap();
+    assert_eq!(
+        s3_exts[0].epoch,
+        Epoch(1),
+        "Model 1: Planned Secondary isolation on N=3 RF=3 must not bump epoch"
+    );
+
+    // Part 2 (Trap #2): On an N = 2, RF = 2 cluster with a `StorageClass::Memory`
+    // stream, isolating its Secondary in `Planned` mode skips without fencing AND
+    // MUST report `drain_safe = false` (Memory secondaries below quorum still block).
+    // Remove `en3` and keep only 2 Alive nodes (`en1`, `en2`).
+    sm_client.unisolate_node(&secondary_id).await.unwrap();
+    // Mark Extent(1) Flushed so it doesn't interfere with Part 2's drain_safe check.
+    meta.record_extent_flushed(
+        sid_s3,
+        Epoch(1),
+        ExtentId(1),
+        0,
+        1,
+        Some("ns/1/0_1.dat"),
+        1000,
+        1000,
+    )
+    .await
+    .unwrap();
+    en3.stop().await;
+
+    let (sid_mem, _, _, mem_primary_addr) = cluster
+        .create_stream(
+            "m1-rf2-mem",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster.append(sid_mem, Bytes::from("mem-0")).await.unwrap();
+    let mem_secondary_id = if en1.addr().to_string() == mem_primary_addr {
+        "m1-en-2"
+    } else {
+        "m1-en-1"
+    };
+    let mem_iso = sm_client.isolate_node(mem_secondary_id).await.unwrap();
+    assert_eq!(mem_iso.state, NodeState::Draining);
+    assert!(
+        !mem_iso.drain_safe,
+        "Model 1 Trap #2: N=2 RF=2 Memory Secondary skipped by Planned must report drain_safe=false: {mem_iso:?}"
+    );
+
+    en2.stop().await;
+    en1.stop().await;
+    sm.stop().await;
 }

@@ -1,12 +1,13 @@
 //! Node administration & scheduled decommissioning (`DescribeNode`, `IsolateNode`,
 //! `UnisolateNode`, `Panic` `SealedOnly` durability seals, and targeted peer S3 offload).
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, IsolateMode, IsolateNodeResult, NodeState, StreamId,
+    Epoch, ErrorCode, ExtentId, IsolateMode, IsolateNodeResult, NodeState, ReplicaDetail, StreamId,
 };
 use futures_util::future;
 use log::{error, info, warn};
@@ -34,6 +35,118 @@ struct EvacuationCounts {
 }
 
 impl StreamManagerStore {
+    /// Shared predicate (ISO-2 / ISO-5) deciding whether an active stream hosting
+    /// a `Draining` Secondary on an `N <= RF` cluster should be left intact
+    /// (0 epoch bumps, 0 ms write pause) rather than degraded to `RF - 1`:
+    /// - No spare strictly-`Alive` node exists (`cluster_alive_nodes < configured_rf`).
+    /// - The stream's Primary is strictly `NodeState::Alive` (never `Draining` or `exclude_addr`).
+    /// - Surviving strictly-`Alive` replicas (excluding `Draining` peers and
+    ///   `exclude_addr`) still satisfy write quorum (`>= configured_rf / 2 + 1`).
+    pub(crate) fn should_skip_draining_secondary_evacuation(
+        replicas: &[(ReplicaDetail, NodeState)],
+        configured_rf: usize,
+        cluster_alive_nodes: usize,
+        exclude_addr: Option<&str>,
+    ) -> bool {
+        if cluster_alive_nodes >= configured_rf {
+            return false;
+        }
+        let quorum = configured_rf / 2 + 1;
+        let primary_strictly_alive = replicas.iter().any(|(r, st)| {
+            r.role == 0
+                && r.is_alive
+                && *st == NodeState::Alive
+                && exclude_addr.is_none_or(|ex| r.node_addr != ex)
+        });
+        let remaining_strictly_alive = replicas
+            .iter()
+            .filter(|(r, st)| {
+                r.is_alive
+                    && *st == NodeState::Alive
+                    && exclude_addr.is_none_or(|ex| r.node_addr != ex)
+            })
+            .count();
+        primary_strictly_alive && remaining_strictly_alive >= quorum
+    }
+
+    /// Cached fast (150ms) TCP reachability check against a strictly-`Alive`
+    /// node, honoring `SuspectRegistry` and marking newly unreachable peers
+    /// suspect immediately (Subcase 3: pre-heartbeat-expiry dead peer).
+    pub(crate) async fn is_alive_peer_reachable_cached(
+        &self,
+        addr: &str,
+        alive_by_addr: &HashMap<&str, &NodeRow>,
+        probe_cache: &tokio::sync::Mutex<HashMap<String, bool>>,
+    ) -> bool {
+        let Some(peer_node) = alive_by_addr.get(addr) else {
+            return false;
+        };
+        if self.is_node_suspect(peer_node) {
+            return false;
+        }
+        {
+            let cache = probe_cache.lock().await;
+            if let Some(&cached) = cache.get(addr) {
+                return cached;
+            }
+        }
+        let ok = tokio::time::timeout(
+            Duration::from_millis(150),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok());
+        if !ok {
+            self.mark_addrs_suspect(&[addr.to_string()]);
+        }
+        probe_cache.lock().await.insert(addr.to_string(), ok);
+        ok
+    }
+
+    /// Unified Model 1 skip check (ISO-2 / ISO-5 + pre-HB-expiry reachability):
+    /// returns `true` iff `should_skip_draining_secondary_evacuation` holds AND
+    /// the surviving Primary plus `>= quorum` surviving strictly-`Alive` peers
+    /// are non-suspect and TCP-reachable.
+    pub(crate) async fn should_skip_draining_secondary_evacuation_verified(
+        &self,
+        replicas: &[(ReplicaDetail, NodeState)],
+        configured_rf: usize,
+        alive_nodes: &[NodeRow],
+        alive_by_addr: &HashMap<&str, &NodeRow>,
+        probe_cache: &tokio::sync::Mutex<HashMap<String, bool>>,
+        exclude_addr: Option<&str>,
+    ) -> bool {
+        if !Self::should_skip_draining_secondary_evacuation(
+            replicas,
+            configured_rf,
+            alive_nodes.len(),
+            exclude_addr,
+        ) {
+            return false;
+        }
+        let quorum = configured_rf / 2 + 1;
+        let mut primary_reachable = false;
+        let mut reachable_count = 0usize;
+        for (r, st) in replicas {
+            if !r.is_alive
+                || *st != NodeState::Alive
+                || exclude_addr.is_some_and(|ex| r.node_addr == ex)
+            {
+                continue;
+            }
+            if self
+                .is_alive_peer_reachable_cached(&r.node_addr, alive_by_addr, probe_cache)
+                .await
+            {
+                if r.role == 0 {
+                    primary_reachable = true;
+                }
+                reachable_count += 1;
+            }
+        }
+        primary_reachable && reachable_count >= quorum
+    }
+
     /// DescribeNode: inspect one ExtentNode (by `node_id` or `addr`) or list all nodes.
     pub(crate) async fn handle_describe_node(&self, frame: Frame) -> Frame {
         let (request_id, target) = match &frame.variable_header {
@@ -219,13 +332,19 @@ impl StreamManagerStore {
     /// Isolate an ExtentNode (`Alive -> Draining`) and trigger scheduled seal-and-new
     /// failover of active streams hosted on that node (Primary and Secondary).
     ///
-    /// - `IsolateMode::Planned`: evacuates streams with `>= RF/2 + 1` Alive peers
-    ///   and skips under-quorum streams without fencing (`streams_skipped`).
-    /// - `IsolateMode::Panic`: evacuates streams with `>= RF/2 + 1` Alive peers,
-    ///   actively seals remaining under-quorum streams as `SealedOnly`
+    /// Both `Planned` and `Panic` share the unified 0-bump Secondary rule (Model 1):
+    /// - Evacuate Primaries and Secondaries whenever a spare `Alive` node exists
+    ///   (`cluster_alive_nodes >= configured_rf`).
+    /// - Leave quorum-safe `RF >= 3` Secondaries intact when no spare node exists
+    ///   (`cluster_alive_nodes < configured_rf`) and surviving strictly-`Alive`,
+    ///   TCP-reachable peers (including Primary) still satisfy write quorum.
+    ///
+    /// They differ strictly on under-quorum streams (`cluster_alive_nodes < RF/2 + 1`):
+    /// - `IsolateMode::Planned`: skips under-quorum streams without fencing (`streams_skipped`).
+    /// - `IsolateMode::Panic`: seals under-quorum streams in place as `SealedOnly`
     ///   (`streams_sealed_only`) so they flush to S3 immediately, and offloads
-    ///   unflushed sealed S3 extents where the target node is Primary to one
-    ///   healthy `Alive` Secondary peer.
+    ///   unflushed sealed S3 extents where the target node is Primary to all
+    ///   strictly-`Alive` Secondary peers.
     pub async fn isolate_node(
         &self,
         target: &str,
@@ -274,15 +393,13 @@ impl StreamManagerStore {
         let mut counts = EvacuationCounts::default();
         let node_id_ref = node.node_id.as_str();
         let node_addr_ref = node.addr.as_str();
-        let cluster_alive_nodes = if mode == IsolateMode::Panic {
-            self.store
-                .get_alive_nodes()
-                .await
-                .map(|nodes| nodes.len())
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let alive_nodes = self.store.get_alive_nodes().await.unwrap_or_default();
+        let alive_by_addr: HashMap<&str, &NodeRow> =
+            alive_nodes.iter().map(|n| (n.addr.as_str(), n)).collect();
+        let probe_cache = tokio::sync::Mutex::new(HashMap::<String, bool>::new());
+        let alive_nodes_ref = &alive_nodes;
+        let alive_by_addr_ref = &alive_by_addr;
+        let probe_cache_ref = &probe_cache;
 
         enum BatchOutcome {
             Sealed { degraded: bool },
@@ -322,39 +439,39 @@ impl StreamManagerStore {
             }
 
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
-                // In `Panic` mode (e.g., `ExtentNode::stop()` on `SIGTERM`), if this
-                // node is only a Secondary on an `RF >= 3` stream whose remaining
-                // `Alive` replicas already satisfy write quorum (Primary + >= RF/2
-                // Secondaries) AND no spare `Alive` node exists to maintain full RF
-                // (`cluster_alive_nodes < configured_rf`), leave the epoch intact
-                // instead of sealing to degrade `RF=3 -> RF=2`. This preserves 0 ms
-                // failover continuity and zero epoch bumps on `RF=3` Secondary stops.
-                if mode == IsolateMode::Panic
-                    && let Ok(Some(stream_row)) = self.store.get_stream(stream_id).await
-                {
+                // Unified Model 1 rule (both `Planned` and `Panic`): if this node is
+                // only a Secondary on an `RF >= 3` stream whose remaining strictly-
+                // `Alive`, TCP-reachable replicas already satisfy write quorum
+                // (Primary + >= RF/2 Secondaries) AND no spare `Alive` node exists
+                // to maintain full RF (`cluster_alive_nodes < configured_rf`), leave
+                // the epoch intact instead of sealing to degrade `RF=3 -> RF=2`.
+                if let Ok(Some(stream_row)) = self.store.get_stream(stream_id).await {
                     let configured_rf = stream_row.replication_factor as usize;
-                    let quorum = configured_rf / 2 + 1;
-                    if cluster_alive_nodes < configured_rf
-                        && let Ok(replicas) =
-                            self.store.get_replicas_with_liveness(stream_id, epoch).await
+                    if alive_nodes_ref.len() < configured_rf
+                        && let Ok(replicas) = self
+                            .store
+                            .get_replicas_with_node_state(stream_id, epoch)
+                            .await
+                        && self
+                            .should_skip_draining_secondary_evacuation_verified(
+                                &replicas,
+                                configured_rf,
+                                alive_nodes_ref,
+                                alive_by_addr_ref,
+                                probe_cache_ref,
+                                Some(node_addr_ref),
+                            )
+                            .await
                     {
-                        let target_is_primary = replicas
-                            .iter()
-                            .any(|r| r.role == 0 && r.node_addr == node_addr_ref);
-                        let primary_alive = replicas
-                            .iter()
-                            .any(|r| r.role == 0 && r.is_alive && r.node_addr != node_addr_ref);
-                        let remaining_alive = replicas
-                            .iter()
-                            .filter(|r| r.is_alive && r.node_addr != node_addr_ref)
-                            .count();
-                        if !target_is_primary && primary_alive && remaining_alive >= quorum {
-                            info!(
-                                "isolate_node({}, Panic): skipping Secondary evacuation for stream {} epoch {} (RF={configured_rf}, remaining_alive={remaining_alive} >= quorum={quorum}, no spare node to preserve full RF)",
-                                node_id_ref, stream_id, epoch
-                            );
-                            return BatchOutcome::Skipped;
-                        }
+                        info!(
+                            "isolate_node({}, {}): skipping Secondary evacuation for stream {} epoch {} (RF={configured_rf}, cluster_alive={}, no spare node to preserve full RF)",
+                            node_id_ref,
+                            mode,
+                            stream_id,
+                            epoch,
+                            alive_nodes_ref.len()
+                        );
+                        return BatchOutcome::Skipped;
                     }
                 }
 
@@ -440,7 +557,7 @@ impl StreamManagerStore {
     /// Proactively delegate `FlushExtent` for unflushed sealed S3 extents on `node`:
     /// - Always delegate to all surviving alive replicas if Primary is unreachable.
     /// - In `IsolateMode::Panic`, when `node` IS the Primary of an `RF >= 2` sealed
-    ///   S3 extent, offload `FlushExtent` to one strictly-`Alive` Secondary peer.
+    ///   S3 extent, offload `FlushExtent` to all strictly-`Alive` Secondary peers.
     async fn offload_sealed_s3_extents_pass(
         &self,
         node: &NodeRow,
@@ -538,54 +655,50 @@ impl StreamManagerStore {
         Ok(())
     }
 
-    /// Snapshot post-pass node state, remaining counts, and drain safety for `IsolateNodeResp`.
+    /// Snapshot post-pass node state, remaining counts, and drain safety for `IsolateNodeResp`
+    /// using the exact same `describe_nodes` computation so `IsolateNodeResp.drain_safe` and
+    /// `DescribeNodeResp.drain_safe` are always identical.
     async fn build_isolate_result(
         &self,
         node: NodeRow,
         counts: EvacuationCounts,
     ) -> Result<IsolateNodeResult, StorageError> {
-        let current_state = match self.store.resolve_node(&node.node_id).await {
-            Ok(Some(n)) => n.state,
-            Ok(None) => NodeState::Dead,
-            Err(e) => {
-                warn!(
-                    "isolate_node({}): failed to re-read node state: {e}",
-                    node.node_id
-                );
-                NodeState::Draining
-            }
-        };
-        let remaining_active_extents = self
+        let detail = self
             .store
-            .get_active_streams_on_node(&node.addr)
+            .describe_nodes(Some(&node.node_id))
             .await?
-            .len() as u32;
-        let unflushed_sealed_s3_extents = self
-            .store
-            .get_unflushed_sealed_s3_extents_on_node(&node.addr)
-            .await?
-            .len() as u32;
-        let safety = self
-            .store
-            .get_cluster_drain_safety(Some(&node.node_id))
-            .await?;
-
-        Ok(IsolateNodeResult {
-            node_id: node.node_id,
-            addr: node.addr,
-            state: current_state,
-            streams_sealed: counts.sealed,
-            streams_failed: counts.failed,
-            streams_skipped: counts.skipped,
-            streams_degraded: counts.degraded,
-            streams_sealed_only: counts.sealed_only,
-            remaining_active_extents,
-            unflushed_sealed_s3_extents,
-            at_risk_sealed_s3_extents: safety.at_risk_sealed_s3_extents,
-            drain_safe: current_state != NodeState::Dead
-                && safety.is_safe()
-                && remaining_active_extents == 0,
-        })
+            .into_iter()
+            .next();
+        match detail {
+            Some(d) => Ok(IsolateNodeResult {
+                node_id: d.node_id,
+                addr: d.addr,
+                state: d.state,
+                streams_sealed: counts.sealed,
+                streams_failed: counts.failed,
+                streams_skipped: counts.skipped,
+                streams_degraded: counts.degraded,
+                streams_sealed_only: counts.sealed_only,
+                remaining_active_extents: d.active_primary_count + d.active_secondary_count,
+                unflushed_sealed_s3_extents: d.unflushed_sealed_s3_count,
+                at_risk_sealed_s3_extents: d.at_risk_sealed_s3_count,
+                drain_safe: d.drain_safe,
+            }),
+            None => Ok(IsolateNodeResult {
+                node_id: node.node_id,
+                addr: node.addr,
+                state: NodeState::Dead,
+                streams_sealed: counts.sealed,
+                streams_failed: counts.failed,
+                streams_skipped: counts.skipped,
+                streams_degraded: counts.degraded,
+                streams_sealed_only: counts.sealed_only,
+                remaining_active_extents: 0,
+                unflushed_sealed_s3_extents: 0,
+                at_risk_sealed_s3_extents: 0,
+                drain_safe: false,
+            }),
+        }
     }
 
     /// IsolateNode RPC handler.

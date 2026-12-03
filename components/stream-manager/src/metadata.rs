@@ -2707,6 +2707,18 @@ impl MetadataStore {
 
         let all_metrics = self.get_all_node_metrics().await?;
 
+        // Total strictly-`Alive` node count for Model 1 Secondary evacuation safety.
+        let total_alive_nodes: i64 =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM node WHERE state = ?")
+                .bind(NodeState::Alive.as_u8())
+                .fetch_one(&self.pool)
+                .await
+                .context(DatabaseSnafu {
+                    message: "describe_nodes (total alive nodes)",
+                })?
+                .get::<i64, _>("cnt")
+                .max(0);
+
         // Active Primary / Secondary counts per live/draining node_id.
         let active_rows = sqlx::query(
             "SELECT n.node_id, \
@@ -2735,33 +2747,121 @@ impl MetadataStore {
             active_counts.insert(nid, (p, s));
         }
 
-        // Unflushed non-empty Sealed S3 extents per live/draining node_id.
-        let sealed_rows = sqlx::query(
-            "SELECT n.node_id, \
-                    COUNT(DISTINCT CONCAT(e.stream_id, ':', e.extent_id)) AS sealed_cnt \
-             FROM extent e \
-             INNER JOIN stream s ON e.stream_id = s.stream_id \
-             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-             INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
-             WHERE s.storage_class = 0 \
-               AND e.state = ? \
-               AND e.start_offset < e.end_offset \
-               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
-             GROUP BY n.node_id",
+        // Blocking active Secondary counts per node (across BOTH S3 and Memory
+        // streams — Model 1): an active Secondary on `target` is non-blocking
+        // ONLY when no spare strictly-`Alive` node exists (`cluster_alive_excl < RF`),
+        // the stream's Primary is strictly `Alive`, and surviving strictly-`Alive`
+        // copies excluding `target` satisfy write quorum (`>= FLOOR(RF / 2) + 1`).
+        let blocking_sec_rows = sqlx::query(
+            "SELECT target.node_id, COUNT(*) AS blocking_cnt \
+             FROM ( \
+               SELECT e.stream_id, e.extent_id, e.epoch, s.replication_factor, \
+                      COALESCE(SUM(CASE \
+                        WHEN n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                        THEN 1 ELSE 0 END), 0) AS strictly_alive_copies, \
+                      COALESCE(MAX(CASE \
+                        WHEN r.role = 0 AND n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                        THEN 1 ELSE 0 END), 0) AS strictly_alive_primary \
+               FROM extent e \
+               INNER JOIN stream s ON e.stream_id = s.stream_id \
+               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               WHERE e.state = ? \
+               GROUP BY e.stream_id, e.extent_id, e.epoch, s.replication_factor \
+             ) AS ext_health \
+             INNER JOIN stream_replica tr \
+               ON tr.stream_id = ext_health.stream_id \
+              AND tr.epoch = ext_health.epoch \
+              AND tr.role > 0 \
+             INNER JOIN node target \
+               ON tr.node_addr = target.addr \
+              AND target.state IN (?, ?) \
+              AND (tr.node_incarnation = 0 OR tr.node_incarnation = target.incarnation_id) \
+             WHERE NOT ( \
+               (? - CASE WHEN target.state = ? THEN 1 ELSE 0 END) < ext_health.replication_factor \
+               AND ext_health.strictly_alive_primary = 1 \
+               AND (ext_health.strictly_alive_copies - CASE WHEN target.state = ? THEN 1 ELSE 0 END) \
+                   >= FLOOR(ext_health.replication_factor / 2) + 1 \
+             ) \
+             GROUP BY target.node_id",
         )
         .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
+        .bind(total_alive_nodes)
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_nodes (blocking active secondaries)",
+        })?;
+        let mut blocking_secondary_counts: HashMap<String, u32> = HashMap::new();
+        for r in blocking_sec_rows {
+            let nid: String = r.get("node_id");
+            let cnt = r.get::<i64, _>("blocking_cnt").max(0) as u32;
+            blocking_secondary_counts.insert(nid, cnt);
+        }
+
+        // Unflushed non-empty Sealed S3 extents per live/draining node_id, plus
+        // the subset that blocks draining `target`:
+        // - any sealed S3 extent where `target` is Primary (`role = 0`, owns the upload), OR
+        // - any sealed S3 extent where fewer than 2 strictly-`Alive` copies remain
+        //   without `target` (preventing single-copy exposure on `N = 2, RF = 2`,
+        //   while avoiding livelock on hot `N = 3, RF = 3` streams where `target`
+        //   is a skipped Secondary and 2 strictly-`Alive` peers hold every extent).
+        let sealed_rows = sqlx::query(
+            "SELECT target.node_id, \
+                    COUNT(DISTINCT CONCAT(ext_sealed.stream_id, ':', ext_sealed.extent_id)) AS sealed_cnt, \
+                    COUNT(DISTINCT CASE \
+                      WHEN tr.role = 0 \
+                        OR (ext_sealed.strictly_alive_copies - CASE WHEN target.state = ? THEN 1 ELSE 0 END) < 2 \
+                      THEN CONCAT(ext_sealed.stream_id, ':', ext_sealed.extent_id) \
+                    END) AS blocking_sealed_cnt \
+             FROM ( \
+               SELECT e.stream_id, e.extent_id, e.epoch, \
+                      COALESCE(SUM(CASE \
+                        WHEN n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                        THEN 1 ELSE 0 END), 0) AS strictly_alive_copies \
+               FROM extent e \
+               INNER JOIN stream s ON e.stream_id = s.stream_id \
+               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               WHERE s.storage_class = 0 \
+                 AND e.state = ? \
+                 AND e.start_offset < e.end_offset \
+               GROUP BY e.stream_id, e.extent_id, e.epoch \
+             ) AS ext_sealed \
+             INNER JOIN stream_replica tr \
+               ON tr.stream_id = ext_sealed.stream_id AND tr.epoch = ext_sealed.epoch \
+             INNER JOIN node target \
+               ON tr.node_addr = target.addr AND target.state IN (?, ?) \
+              AND (tr.node_incarnation = 0 OR tr.node_incarnation = target.incarnation_id) \
+             GROUP BY target.node_id",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
         .bind(ExtentState::Sealed.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
             message: "describe_nodes (sealed counts)",
         })?;
-        let mut sealed_counts: HashMap<String, u32> = HashMap::new();
+        let mut sealed_counts: HashMap<String, (u32, u32)> = HashMap::new();
         for r in sealed_rows {
             let nid: String = r.get("node_id");
             let cnt = r.get::<i64, _>("sealed_cnt").max(0) as u32;
-            sealed_counts.insert(nid, cnt);
+            let blocking = r.get::<i64, _>("blocking_sealed_cnt").max(0) as u32;
+            sealed_counts.insert(nid, (cnt, blocking));
         }
 
         // Bulk sealed S3 at-risk counts in 1 grouped scan:
@@ -2861,7 +2961,12 @@ impl MetadataStore {
 
             let (active_primary_count, active_secondary_count) =
                 active_counts.get(&node_id).copied().unwrap_or((0, 0));
-            let unflushed_sealed_s3_count = sealed_counts.get(&node_id).copied().unwrap_or(0);
+            let blocking_secondary_count = blocking_secondary_counts
+                .get(&node_id)
+                .copied()
+                .unwrap_or(0);
+            let (unflushed_sealed_s3_count, blocking_sealed_s3_count) =
+                sealed_counts.get(&node_id).copied().unwrap_or((0, 0));
 
             let (at_risk_sealed_s3_count, drain_safe) = if state == NodeState::Dead {
                 (global_zero_copy_sealed, false)
@@ -2871,7 +2976,8 @@ impl MetadataStore {
                 let safe = at_risk == 0
                     && global_degraded_active == 0
                     && active_primary_count == 0
-                    && active_secondary_count == 0;
+                    && blocking_secondary_count == 0
+                    && blocking_sealed_s3_count == 0;
                 (at_risk, safe)
             };
 
@@ -3423,6 +3529,10 @@ impl MetadataStore {
         .max(0) as u32;
 
         let clamped_end = end_offset.max(prior_epoch_floor).max(trim_offset);
+        let max_flushed_end = flushed_floor
+            .as_ref()
+            .map(|row| row.get::<i64, _>("end_offset").max(0) as u64)
+            .unwrap_or(0);
         let (effective_sealed_eid, effective_end_offset) = match flushed_floor {
             Some(row) => {
                 let flushed_eid = ExtentId(row.get::<i64, _>("extent_id") as u32);
@@ -3443,6 +3553,48 @@ impl MetadataStore {
             }
             None => (extent_id, clamped_end),
         };
+
+        // ISO-4: If `effective_sealed_eid` itself is already `Flushed` in
+        // `expected_epoch`, its S3 object and `[start_offset, end_offset)` are
+        // immutable (Step 3b only updates `Active`/`Sealed` rows). Never advance
+        // `effective_end_offset` past an already-Flushed tail extent (e.g., when
+        // a Primary's shutdown `SealedOnly` upload at quorum-committed `X`
+        // commits before a Secondary fallback seal resolves unacked `Y > X`),
+        // which would leave a permanent `[X, Y)` offset hole before `Epoch(E+1)`.
+        let target_flushed_end: Option<u64> = sqlx::query(
+            "SELECT end_offset FROM extent \
+             WHERE stream_id = ? AND epoch = ? AND extent_id = ? AND state = ?",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .bind(effective_sealed_eid.0 as i64)
+        .bind(ExtentState::Flushed.as_u8())
+        .fetch_optional(&mut **tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "query target flushed end inside epoch seal tx",
+        })?
+        .map(|r| r.get::<i64, _>("end_offset").max(0) as u64);
+
+        let effective_end_offset = match target_flushed_end {
+            Some(flushed_end) if effective_end_offset > flushed_end => {
+                let capped = flushed_end
+                    .max(max_flushed_end)
+                    .max(prior_epoch_floor)
+                    .max(trim_offset);
+                log::warn!(
+                    "seal_epoch_extents_tx: clamping stream {} epoch {} seal end_offset {} down to immutable Flushed extent {} end_offset {}",
+                    stream_id,
+                    expected_epoch,
+                    effective_end_offset,
+                    effective_sealed_eid,
+                    capped
+                );
+                capped
+            }
+            _ => effective_end_offset,
+        };
+        let clamped_end = clamped_end.min(effective_end_offset);
 
         // Step 2b: Atomically reconcile any autonomous predecessor/sealed extents
         // from `expected_epoch` at or before `effective_sealed_eid` inside the same
