@@ -62,6 +62,8 @@ pub struct ExtentNode {
     otlp_metrics: Option<OtlpMetricsHandle>,
     /// Timeout for `SIGTERM` self-isolation (`IsolateNode` RPC) before closing ingress.
     shutdown_isolate_timeout: Duration,
+    /// Timeout for draining S3 flushes during graceful shutdown (`SIGTERM`).
+    shutdown_flush_timeout: Duration,
 }
 
 impl ExtentNode {
@@ -298,6 +300,7 @@ impl ExtentNode {
             downstream,
             otlp_metrics,
             shutdown_isolate_timeout: Duration::from_secs(config.shutdown_isolate_timeout_secs),
+            shutdown_flush_timeout: Duration::from_secs(config.shutdown_flush_timeout_secs),
         }
     }
 
@@ -329,7 +332,7 @@ impl ExtentNode {
         info!("ExtentNode stopping...");
         // 1. Self-isolate via StreamManager while TCP server is still accepting
         //    SealExtentNodePrepare / SealExtentNodeCommit RPCs. Because SM bounds
-        //    each IsolateNode RPC pass on dense nodes, loop until all evacuable
+        //    each IsolateNode RPC pass to 5s on dense nodes, loop until all evacuable
         //    active streams have moved or `shutdown_isolate_timeout` expires.
         let isolate_deadline = tokio::time::Instant::now() + self.shutdown_isolate_timeout;
         if !self.shutdown_isolate_timeout.is_zero() {
@@ -339,7 +342,8 @@ impl ExtentNode {
                 if remaining.is_zero() {
                     break;
                 }
-                match self.stream_manager_client.isolate_self(remaining).await {
+                let rpc_budget = remaining.min(Duration::from_secs(7));
+                match self.stream_manager_client.isolate_self(rpc_budget).await {
                     Some(res) => {
                         if res.remaining_active_extents == 0 || res.streams_sealed == 0 {
                             break;
@@ -349,20 +353,17 @@ impl ExtentNode {
                 }
             }
         }
-        // 2. Reject any new Phase 1 `SealExtentNodePrepare` RPCs BEFORE draining
-        //    in-flight Phase 2 `SealExtentNodeCommit` RPCs so no late Prepare can
-        //    fence an epoch whose Commit can no longer arrive once ingress closes.
+        // 2. Atomically reject new Phase 1 `SealExtentNodePrepare` RPCs BEFORE
+        //    draining admitted Prepares and in-flight Phase 2 `SealExtentNodeCommit`
+        //    RPCs so no late Prepare can fence an epoch whose Commit can no longer
+        //    arrive once ingress closes (R2-1).
         self.store.reject_new_seal_prepares();
-        // Unconditionally wait for any already-prepared extents awaiting Phase 2
-        // Commit (whether initiated by `isolate_self` or an external operator),
-        // bounded by the remaining isolate budget (minimum 2s grace window when
-        // pending commits exist).
-        if self.store.has_seal_flush_pending() {
+        if self.store.has_active_seal_prepares() || self.store.has_seal_flush_pending() {
             let now = tokio::time::Instant::now();
             let remaining = isolate_deadline.saturating_duration_since(now);
             let grace = remaining.clamp(Duration::from_millis(500), Duration::from_secs(2));
             let commit_wait_deadline = now + grace;
-            while self.store.has_seal_flush_pending()
+            while (self.store.has_active_seal_prepares() || self.store.has_seal_flush_pending())
                 && tokio::time::Instant::now() < commit_wait_deadline
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -373,23 +374,52 @@ impl ExtentNode {
         for handle in self.task_handles {
             let _ = handle.await;
         }
-        // 4. Fallback (`CARBON-004` + C1 safety net): seal any remaining unsealed
-        //    standalone RF=1 S3 active extents AND promote any standalone RF=1
-        //    extents still `FLAG_SEAL_FLUSH_PENDING` (if Phase 2 Commit never
-        //    landed before ingress closed), then flush UpdateExtentSealed RPCs
-        //    and enqueue all authorized S3 uploads before disconnecting.
-        self.store.seal_standalone_s3_active_extents_for_shutdown();
-        self.store
-            .promote_standalone_pending_seal_flushes_for_shutdown();
+        // 4. Fallback (`CARBON-004` + R2-1/R2-2/R2-3 safety net): seal any remaining
+        //    standalone RF=1 S3 active extents (including fenced-but-still-Active ones)
+        //    AND promote any standalone RF=1 extents across ALL epochs still holding
+        //    `FLAG_SEAL_FLUSH_PENDING`. Deliver every `UpdateExtentSealed` with awaited
+        //    backpressure and confirm SM ACKs before disconnecting.
+        let mut shutdown_updates = self
+            .store
+            .seal_standalone_s3_active_extents_for_shutdown_updates();
+        shutdown_updates.extend(
+            self.store
+                .promote_standalone_pending_seal_flushes_for_shutdown(),
+        );
+        let update_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        if !shutdown_updates.is_empty()
+            && !self
+                .store
+                .deliver_shutdown_sealed_updates(shutdown_updates, update_deadline)
+                .await
+        {
+            log::warn!(
+                "ExtentNode stop: some shutdown UpdateExtentSealed notifications were not enqueued before deadline"
+            );
+        }
         self.store.reconcile_unflushed_extents();
-        self.stream_manager_client
-            .flush_pending_updates(Duration::from_secs(2))
-            .await;
-        self.store.reconcile_unflushed_extents();
+        let remaining_update_wait =
+            update_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !self
+            .stream_manager_client
+            .flush_pending_updates(remaining_update_wait.max(Duration::from_secs(2)))
+            .await
+        {
+            log::warn!(
+                "ExtentNode stop: flush_pending_updates did not observe SM ACK barrier before timeout"
+            );
+        }
         // 5. Immediately send Disconnect on the heartbeat connection so SM marks
         //    this node Dead right away instead of keeping it Alive/Draining during S3 drain.
         self.stream_manager_client.disconnect_heartbeat().await;
-        // 6. Drain S3 flusher (in-flight + queued uploads emit UpdateExtentFlushed).
+        // 6. Enqueue ALL `FLAG_FLUSH_AUTHORIZED` unflushed S3 extents with awaited
+        //    backpressure (R2-4) while `s3_flusher` is still actively draining
+        //    `flush_rx`, then signal `flusher_shutdown_tx` and await completion.
+        let flush_deadline =
+            tokio::time::Instant::now() + self.shutdown_flush_timeout.max(Duration::from_secs(5));
+        self.store
+            .enqueue_all_authorized_flushes_for_shutdown(flush_deadline)
+            .await;
         if let Some(tx) = self.flusher_shutdown_tx {
             let _ = tx.send(());
         }

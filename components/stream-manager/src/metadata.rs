@@ -580,6 +580,36 @@ impl MetadataStore {
             .collect())
     }
 
+    /// Get all streams that have at least one active extent, along with each
+    /// stream's configured `replication_factor` in a single query (`R2-7`).
+    pub async fn get_streams_with_active_extents_and_rf(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT e.stream_id, s.epoch, s.replication_factor \
+             FROM extent e \
+             INNER JOIN stream s ON e.stream_id = s.stream_id \
+             WHERE e.state = ?",
+        )
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_streams_with_active_extents_and_rf",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                    r.get::<u8, _>("replication_factor"),
+                )
+            })
+            .collect())
+    }
+
     /// Get the replication factor for a stream.
     pub async fn get_stream_replication_factor(
         &self,
@@ -1108,10 +1138,12 @@ impl MetadataStore {
 
         // Step 6: Insert stream_replica rows for (stream_id, new_epoch), snapshotting
         // each node's current process incarnation_id for in-place restart detection.
+        // Match both `Alive` and `Draining` so pre-picked candidates that concurrently
+        // started draining during Phase 1 (R2-5) still snapshot their live incarnation.
         for (addr, role) in nodes {
             sqlx::query(
                 "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
-                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state = ? LIMIT 1), 0))",
+                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state IN (?, ?) LIMIT 1), 0))",
             )
             .bind(stream_id.0)
             .bind(new_epoch.0 as i32)
@@ -1119,6 +1151,7 @@ impl MetadataStore {
             .bind(*role)
             .bind(addr)
             .bind(NodeState::Alive.as_u8())
+            .bind(NodeState::Draining.as_u8())
             .execute(&mut *tx)
             .await
             .context(DatabaseSnafu {

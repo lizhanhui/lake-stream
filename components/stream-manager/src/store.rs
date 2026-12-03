@@ -1735,28 +1735,47 @@ impl StreamManagerStore {
                     }
                 }
             });
-            for outcome in future::join_all(futs).await {
-                match outcome {
-                    BatchOutcome::Sealed { degraded } => {
-                        streams_sealed += 1;
-                        if degraded {
-                            streams_degraded += 1;
+            let batch_deadline = tokio::time::Instant::from_std(pass_deadline);
+            match tokio::time::timeout_at(batch_deadline, future::join_all(futs)).await {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        match outcome {
+                            BatchOutcome::Sealed { degraded } => {
+                                streams_sealed += 1;
+                                if degraded {
+                                    streams_degraded += 1;
+                                }
+                            }
+                            BatchOutcome::Skipped => streams_skipped += 1,
+                            BatchOutcome::Failed => streams_failed += 1,
                         }
                     }
-                    BatchOutcome::Skipped => streams_skipped += 1,
-                    BatchOutcome::Failed => streams_failed += 1,
+                }
+                Err(_) => {
+                    warn!(
+                        "isolate_node({}): pass budget ({:?}) expired mid-batch (sealed={} so far); remaining streams will continue via caller/heartbeat_checker",
+                        node.node_id, ISOLATE_PASS_BUDGET, streams_sealed
+                    );
+                    break;
                 }
             }
         }
 
         // Proactively delegate DR FlushExtent for any unflushed sealed S3 extents
-        // on this node whose Primary is no longer reachable, so Spot/upgrade drains
-        // do not wait for `flush_staleness_threshold_ms`.
+        // on this node whose Primary is no longer reachable, bounded by `pass_deadline`
+        // so post-pass work never overruns the RPC budget (R2-6).
         let unflushed = self
             .store
             .get_unflushed_sealed_s3_extents_on_node(&node.addr)
             .await?;
         for ext in &unflushed {
+            if Instant::now() >= pass_deadline {
+                warn!(
+                    "isolate_node({}): pass budget reached during DR flush scan; remaining sealed extents will be handled by flush_stale_extents",
+                    node.node_id
+                );
+                break;
+            }
             match self
                 .store
                 .get_replicas_with_liveness(ext.stream_id, ext.epoch)
@@ -2880,22 +2899,39 @@ impl StreamManagerStore {
             .build());
         }
 
-        // For planned evacuations / re-expansions, check configured RF quorum
-        // capacity against live `Alive` nodes BEFORE sending Phase 1 Prepare
-        // so we never fence a healthy Primary when no successor can be placed.
+        // For planned evacuations / re-expansions, pre-select replacement candidates
+        // from strictly `Alive` nodes BEFORE sending Phase 1 Prepare (R2-5):
+        // - If fewer than `quorum` Alive nodes exist, skip cleanly without fencing.
+        // - Retaining `planned_candidates` also closes the concurrent-isolation race
+        //   where another node turns `Draining` mid-Phase-1: we still prefer fresh
+        //   `Alive` candidates after Phase 1, but fall back to `planned_candidates`
+        //   (excluding any Phase-1 failed addrs) so the fenced stream never wedges
+        //   unwritable.
         let replication_factor =
             self.store.get_stream_replication_factor(stream_id).await? as usize;
         let quorum = replication_factor / 2 + 1;
-        if mode == SealMode::PlannedEvacuation {
-            let available_alive = self.store.get_alive_nodes().await?.len();
-            if available_alive < quorum {
+        let planned_candidates = if mode == SealMode::PlannedEvacuation {
+            let alive_nodes = self.store.get_alive_nodes().await?;
+            if alive_nodes.len() < quorum {
                 return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
                     configured_rf: replication_factor,
                     required_quorum: quorum,
-                    available_alive,
+                    available_alive: alive_nodes.len(),
                 });
             }
-        }
+            match self.allocator.pick_nodes(replication_factor, quorum).await {
+                Ok(picked) => Some(picked),
+                Err(_) => {
+                    return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
+                        configured_rf: replication_factor,
+                        required_quorum: quorum,
+                        available_alive: self.store.get_alive_nodes().await?.len(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
 
         // Phase 1 + Fallback: single bounded Primary probe (100ms for RF>=2) with
         // Primary continuity verification (ISSUE3-001) and Secondary-only fallback
@@ -2932,10 +2968,32 @@ impl StreamManagerStore {
         let (storage_class, enable_extent_pool) = stream_row
             .map(|r| (r.storage_class, r.enable_extent_pool))
             .unwrap_or((StorageClass::S3, false));
-        let nodes = self
+        let nodes = match self
             .allocator
             .pick_nodes_excluding(replication_factor, quorum, &failed_addrs)
-            .await?;
+            .await
+        {
+            Ok(fresh) => fresh,
+            Err(alloc_err) => {
+                if let Some(prepicked) = planned_candidates {
+                    let surviving: Vec<_> = prepicked
+                        .into_iter()
+                        .filter(|n| !failed_addrs.iter().any(|f| f == &n.addr))
+                        .collect();
+                    if surviving.len() >= quorum {
+                        warn!(
+                            "seal_and_advance_epoch_planned: concurrent isolation reduced Alive peers below quorum ({quorum}) for stream {stream_id} during Phase 1; using {} pre-selected candidate(s) to keep stream writable",
+                            surviving.len()
+                        );
+                        surviving
+                    } else {
+                        return Err(alloc_err);
+                    }
+                } else {
+                    return Err(alloc_err);
+                }
+            }
+        };
         let degraded = nodes.len() < replication_factor;
 
         let new_replicas: Vec<(String, u8)> = nodes

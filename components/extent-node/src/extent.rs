@@ -2,7 +2,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -33,39 +33,44 @@ const MIN_RECORD_SIZE: u32 = RECORD_HEADER_SIZE as u32;
 
 /// Forward-flags bitmap: checked inline during `send_forward()`
 /// to guarantee ordering relative to Forward frames.
-pub const FLAG_INIT_FORWARD: u8 = 0x01;
+pub const FLAG_INIT_FORWARD: u16 = 0x01;
 
 /// ForwardChecksum has been received from primary (secondary side).
 /// Used by `try_verify_checksum()` to know when to compare.
-const FLAG_CHECKSUM_RECEIVED: u8 = 0x02;
+const FLAG_CHECKSUM_RECEIVED: u16 = 0x02;
 
 /// Extent has been flushed to S3 and is eligible for memory eviction.
 /// Set by Primary locally after upload, and by Secondaries on ForwardFlushed.
-pub const FLAG_FLUSHED: u8 = 0x04;
+pub const FLAG_FLUSHED: u16 = 0x04;
 
 /// Extent was sealed on the Primary during SM Phase 1 (`SealExtentNodePrepare`)
 /// and is awaiting Phase 2 (`SealExtentNodeCommit`) to enqueue its S3 flush
 /// with SM's authoritative committed `end_offset`.
-const FLAG_SEAL_FLUSH_PENDING: u8 = 0x08;
+const FLAG_SEAL_FLUSH_PENDING: u16 = 0x08;
 
 /// Secondary CRC32 checksum verification failed — this replica's extent data
 /// is corrupted and must never be served to readers or uploaded to S3.
-const FLAG_CORRUPT: u8 = 0x10;
+const FLAG_CORRUPT: u16 = 0x10;
 
 /// Autonomous seal has reached write quorum (`Primary + RF/2 Secondaries`), or
 /// the extent was sealed under RF=1 / SM-committed seal.
-pub const FLAG_QUORUM_SEALED: u8 = 0x20;
+pub const FLAG_QUORUM_SEALED: u16 = 0x20;
 
 /// Stream Manager has acknowledged `UpdateExtentSealed` for this extent (or
 /// standalone / SM-directed commit/flush), allowing S3 flush to proceed.
-pub const FLAG_SM_SEAL_ACKED: u8 = 0x40;
+pub const FLAG_SM_SEAL_ACKED: u16 = 0x40;
 
 /// Primary S3 upload has been authoritatively authorized at this extent's
 /// current sealed range (via `UpdateExtentAck { epoch_active: true }`,
 /// standalone `complete_quorum_seal`, or Phase 2 `SealExtentNodeCommit`),
 /// allowing `reconcile_unflushed_extents()` to retry dropped `flush_tx` sends
 /// even after the epoch is sealed or Primary role moves (`CARBON-005`).
-pub const FLAG_FLUSH_AUTHORIZED: u8 = 0x80;
+pub const FLAG_FLUSH_AUTHORIZED: u16 = 0x80;
+
+/// Extent was owned by a standalone (`RF = 1`) Primary when sealed during SM
+/// Phase 1 (`SealExtentNodePrepare`), preserving standalone RF=1 shutdown
+/// durability even if a newer epoch is subsequently registered on this node.
+const FLAG_STANDALONE_PRIMARY: u16 = 0x0100;
 
 /// Owns the raw heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
@@ -227,14 +232,15 @@ pub struct Extent {
     /// Capacity = extent_capacity / MIN_RECORD_SIZE.
     index: ExtentIndex,
 
-    /// Bitmap of extent lifecycle flags (AtomicU8):
+    /// Bitmap of extent lifecycle flags (AtomicU16):
     /// - `FLAG_INIT_FORWARD` (0x01): prepend ForwardInitExtent before first Forward
     ///   (checked inline during `send_forward()`)
     /// - `FLAG_CHECKSUM_RECEIVED` (0x02): ForwardChecksum received from primary
     ///   (secondary side, checked by `try_verify_checksum()`)
     /// - `FLAG_FLUSHED` (0x04): extent flushed to S3, eligible for eviction
     ///   (set by Primary after upload, by Secondaries on ForwardFlushed)
-    flags: AtomicU8,
+    /// - `FLAG_STANDALONE_PRIMARY` (0x0100): sealed under standalone RF=1 Primary
+    flags: AtomicU16,
 
     /// Serializes validation and mutation for Forward frames. Normal traffic
     /// arrives on one FIFO connection, but multiple connections can call the
@@ -500,7 +506,7 @@ impl Extent {
             committed_bytes: AtomicU64::new(0),
             limit: AtomicU64::new(LIMIT_OPEN),
             index,
-            flags: AtomicU8::new(FLAG_INIT_FORWARD),
+            flags: AtomicU16::new(FLAG_INIT_FORWARD),
             replication_lock: Mutex::new(()),
             hasher: UnsafeCell::new(crc32fast::Hasher::new()),
             finalized_crc32: AtomicU32::new(0),
@@ -592,6 +598,19 @@ impl Extent {
     /// deliver the authoritative `end_offset` and enqueue its S3 flush.
     pub fn is_seal_flush_pending(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_SEAL_FLUSH_PENDING != 0
+    }
+
+    /// Record that this extent was owned by a standalone (`RF = 1`) Primary when
+    /// sealed in Phase 1, so graceful shutdown can safely promote it even if a
+    /// newer epoch is later registered on this node (R2-2).
+    pub fn mark_standalone_primary(&self) {
+        self.flags
+            .fetch_or(FLAG_STANDALONE_PRIMARY, Ordering::Release);
+    }
+
+    /// Whether this extent was marked as owned by a standalone (`RF = 1`) Primary.
+    pub fn is_standalone_primary(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_STANDALONE_PRIMARY != 0
     }
 
     /// Mark this extent as corrupted after a Secondary CRC32 verification mismatch.

@@ -103,6 +103,10 @@ pub struct ExtentNodeStore {
     /// and closing TCP ingress so no late `SealExtentNodePrepare` can fence an
     /// epoch whose Phase 2 `SealExtentNodeCommit` can no longer arrive.
     pub(crate) rejecting_seal_prepare: AtomicBool,
+    /// Number of currently admitted `SealExtentNodePrepare` handlers in flight
+    /// (incremented atomically under `role_transition.write()` alongside
+    /// `rejecting_seal_prepare` check — R2-1).
+    pub(crate) active_seal_prepares: AtomicU64,
 }
 
 impl ExtentNodeStore {
@@ -129,6 +133,7 @@ impl ExtentNodeStore {
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
             flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
             rejecting_seal_prepare: AtomicBool::new(false),
+            active_seal_prepares: AtomicU64::new(0),
         }
     }
 
@@ -575,9 +580,18 @@ impl ExtentNodeStore {
 
     /// Stop accepting new Phase 1 `SealExtentNodePrepare` requests while still
     /// allowing in-flight Phase 2 `SealExtentNodeCommit` RPCs to complete during
-    /// graceful shutdown.
+    /// graceful shutdown. Acquires `role_transition.write()` so any Prepare
+    /// admitted before this returns is guaranteed to be reflected in
+    /// `active_seal_prepares` (R2-1).
     pub fn reject_new_seal_prepares(&self) {
+        let _transition = self.role_transition.write().unwrap();
         self.rejecting_seal_prepare.store(true, Ordering::Release);
+    }
+
+    /// Return whether any admitted `SealExtentNodePrepare` handler is currently
+    /// executing (e.g. draining in-flight writers before calling `stream.seal()`).
+    pub fn has_active_seal_prepares(&self) -> bool {
+        self.active_seal_prepares.load(Ordering::Acquire) > 0
     }
 
     /// Return whether any stream on this node has an extent awaiting SM Phase 2
@@ -591,58 +605,55 @@ impl ExtentNodeStore {
 
     /// Post-ingress safety net for standalone (`RF = 1`) S3 Primary extents that
     /// were fenced by Phase 1 `SealExtentNodePrepare` (`FLAG_SEAL_FLUSH_PENDING`)
-    /// but did not receive Phase 2 `SealExtentNodeCommit` before TCP ingress closed.
+    /// across **any** epoch (including older epochs replaced by a newer
+    /// `RegisterExtent` on this node — R2-2) and did not receive Phase 2
+    /// `SealExtentNodeCommit` before TCP ingress closed.
     ///
-    /// Because `RF = 1` has no secondary quorum, the Primary's local Phase 1
-    /// sealed `end_offset` is authoritative. Promoting these extents directly to
-    /// `FLAG_FLUSH_AUTHORIZED` (and emitting a best-effort `UpdateExtentSealed`
-    /// in case SM crashed before DB commit) ensures `reconcile_unflushed_extents()`
-    /// uploads every ACKed record to S3 before process exit.
-    pub fn promote_standalone_pending_seal_flushes_for_shutdown(&self) -> usize {
+    /// Returns the `ExtentUpdate::Sealed` notifications to be delivered to SM
+    /// with awaited backpressure via [`Self::deliver_shutdown_sealed_updates`]
+    /// (R2-3). Does NOT falsely mark `FLAG_SM_SEAL_ACKED` locally.
+    pub fn promote_standalone_pending_seal_flushes_for_shutdown(&self) -> Vec<ExtentUpdate> {
         if self.flush_tx.is_none() {
-            return 0;
+            return Vec::new();
         }
         let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
-        let mut promoted_count = 0usize;
+        let mut updates = Vec::new();
         for (stream_id, stream) in guard.iter() {
             if stream.storage_class() != StorageClass::S3 {
                 continue;
             }
             let epoch = stream.epoch();
-            let Some(replica) = self.primary_replica_at(*stream_id, epoch) else {
-                continue;
-            };
-            if !replica.is_standalone() {
-                continue;
-            }
-            let promoted = stream.promote_pending_seal_flushes_for_shutdown(epoch);
+            let current_epoch_standalone = self
+                .primary_replica_at(*stream_id, epoch)
+                .is_some_and(|r| r.is_standalone());
+            let promoted =
+                stream.promote_pending_seal_flushes_for_shutdown(current_epoch_standalone);
             for (eid, start_offset, end_offset, min_ts, max_ts, ext_epoch) in promoted {
-                promoted_count += 1;
-                if let Some(ref update_tx) = self.update_tx {
-                    let _ = update_tx.try_send(ExtentUpdate::Sealed {
-                        stream_id: *stream_id,
-                        sealed_extent_id: eid,
-                        start_offset,
-                        end_offset,
-                        min_timestamp_ms: min_ts,
-                        max_timestamp_ms: max_ts,
-                        new_extent_id: ExtentId(0),
-                        new_extent_capacity: 0,
-                        epoch: ext_epoch,
-                    });
-                }
+                updates.push(ExtentUpdate::Sealed {
+                    stream_id: *stream_id,
+                    sealed_extent_id: eid,
+                    start_offset,
+                    end_offset,
+                    min_timestamp_ms: min_ts,
+                    max_timestamp_ms: max_ts,
+                    new_extent_id: ExtentId(0),
+                    new_extent_capacity: 0,
+                    epoch: ext_epoch,
+                });
             }
         }
-        promoted_count
+        updates
     }
 
     /// Locally seal all non-empty standalone (`RF = 1`) `StorageClass::S3` Primary
-    /// active extents on graceful shutdown (`CARBON-004`) so their records are
-    /// recorded in SM (`UpdateExtentSealed`) and uploaded by `s3_flusher` before exit.
-    pub fn seal_standalone_s3_active_extents_for_shutdown(&self) -> usize {
+    /// active extents on graceful shutdown (`CARBON-004` + R2-1) — including any
+    /// standalone RF=1 active extent whose epoch was fenced by an interrupted
+    /// Phase 1 Prepare before ingress closed — and return their `ExtentUpdate::Sealed`
+    /// notifications for backpressure-aware delivery to SM.
+    pub fn seal_standalone_s3_active_extents_for_shutdown_updates(&self) -> Vec<ExtentUpdate> {
         if self.flush_tx.is_none() {
-            return 0;
+            return Vec::new();
         }
         let candidates: Vec<(StreamId, Epoch)> = {
             let _transition = self.role_transition.read().unwrap();
@@ -651,9 +662,6 @@ impl ExtentNodeStore {
                 .iter()
                 .filter_map(|(stream_id, stream)| {
                     let epoch = stream.epoch();
-                    if self.is_epoch_sealed(*stream_id, epoch) {
-                        return None;
-                    }
                     let replica = self.primary_replica_at(*stream_id, epoch)?;
                     if !replica.is_standalone() || stream.storage_class() != StorageClass::S3 {
                         return None;
@@ -665,14 +673,13 @@ impl ExtentNodeStore {
                 .collect()
         };
 
-        let mut sealed_count = 0usize;
+        let mut updates = Vec::new();
         for (stream_id, epoch) in candidates {
             let outcome = {
                 let _transition = self.role_transition.read().unwrap();
-                if self.is_epoch_sealed(stream_id, epoch)
-                    || self
-                        .primary_replica_at(stream_id, epoch)
-                        .is_none_or(|r| !r.is_standalone())
+                if self
+                    .primary_replica_at(stream_id, epoch)
+                    .is_none_or(|r| !r.is_standalone())
                 {
                     crate::stream::SealOutcome::Skipped
                 } else if let Some(stream) = self.streams.pin().get(&stream_id) {
@@ -681,12 +688,165 @@ impl ExtentNodeStore {
                     crate::stream::SealOutcome::Skipped
                 }
             };
-            if matches!(outcome, crate::stream::SealOutcome::SealedOnly { .. }) {
-                self.dispatch_seal_outcome(stream_id, &outcome);
-                sealed_count += 1;
+            if let crate::stream::SealOutcome::SealedOnly {
+                sealed_extent_id,
+                start_offset,
+                end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
+                epoch,
+                ..
+            } = outcome
+            {
+                if let Some(stream) = self.streams.pin().get(&stream_id) {
+                    stream.mark_extent_quorum_sealed(sealed_extent_id);
+                    if self.update_tx.is_none() {
+                        stream.mark_extent_sm_seal_acked(sealed_extent_id);
+                        stream.mark_extent_flush_authorized(sealed_extent_id);
+                    }
+                }
+                updates.push(ExtentUpdate::Sealed {
+                    stream_id,
+                    sealed_extent_id,
+                    start_offset,
+                    end_offset,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
+                    new_extent_id: ExtentId(0),
+                    new_extent_capacity: 0,
+                    epoch,
+                });
             }
         }
-        sealed_count
+        updates
+    }
+
+    /// Synchronous convenience wrapper over
+    /// [`Self::seal_standalone_s3_active_extents_for_shutdown_updates`] that best-effort
+    /// enqueues updates via `try_send` and returns the count sealed.
+    pub fn seal_standalone_s3_active_extents_for_shutdown(&self) -> usize {
+        let updates = self.seal_standalone_s3_active_extents_for_shutdown_updates();
+        let count = updates.len();
+        if let Some(ref update_tx) = self.update_tx {
+            for upd in updates {
+                let _ = update_tx.try_send(upd);
+            }
+        }
+        count
+    }
+
+    /// Deliver shutdown `ExtentUpdate::Sealed` notifications to `update_tx` with
+    /// awaited backpressure (never silently dropping on a full 1024-entry channel
+    /// — R2-3). Returns `true` iff every update was enqueued before `deadline`.
+    pub async fn deliver_shutdown_sealed_updates(
+        &self,
+        updates: Vec<ExtentUpdate>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let Some(ref update_tx) = self.update_tx else {
+            return true;
+        };
+        let mut all_sent = true;
+        for update in updates {
+            match tokio::time::timeout_at(deadline, update_tx.send(update)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("deliver_shutdown_sealed_updates: update channel closed");
+                    all_sent = false;
+                    break;
+                }
+                Err(_) => {
+                    warn!(
+                        "deliver_shutdown_sealed_updates: timed out waiting for update queue capacity"
+                    );
+                    all_sent = false;
+                    break;
+                }
+            }
+        }
+        all_sent
+    }
+
+    /// Enqueue every `FLAG_FLUSH_AUTHORIZED` unflushed S3 extent across all streams
+    /// into `flush_tx` with awaited backpressure up to `deadline` (R2-4), ensuring
+    /// shutdown S3 drain never silently drops authorized extents when `flush_tx` is
+    /// full while S3 workers are draining.
+    ///
+    /// Returns the number of extents enqueued in this pass. Logs an error if any
+    /// authorized extents could not be enqueued before `deadline`.
+    pub async fn enqueue_all_authorized_flushes_for_shutdown(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> usize {
+        let Some(ref flush_tx) = self.flush_tx else {
+            return 0;
+        };
+
+        let pending: Vec<FlushRequest> = {
+            let _transition = self.role_transition.read().unwrap();
+            let guard = self.streams.pin();
+            let mut reqs = Vec::new();
+            for (stream_id, stream) in guard.iter() {
+                for (extent_id, start_offset, end_offset, ext_epoch) in
+                    stream.flush_authorized_extents()
+                {
+                    if stream.start_flush(extent_id) {
+                        reqs.push(FlushRequest {
+                            stream_id: *stream_id,
+                            extent_id,
+                            start_offset,
+                            end_offset,
+                            epoch: ext_epoch,
+                        });
+                    }
+                }
+            }
+            reqs
+        };
+
+        let total = pending.len();
+        let mut enqueued = 0usize;
+        let mut iter = pending.into_iter();
+        while let Some(req) = iter.next() {
+            let sid = req.stream_id;
+            let eid = req.extent_id;
+            match tokio::time::timeout_at(deadline, flush_tx.send(req)).await {
+                Ok(Ok(())) => {
+                    enqueued += 1;
+                }
+                Ok(Err(_)) => {
+                    if let Some(stream) = self.streams.pin().get(&sid) {
+                        stream.finish_flush(eid);
+                    }
+                    for rem in iter {
+                        if let Some(stream) = self.streams.pin().get(&rem.stream_id) {
+                            stream.finish_flush(rem.extent_id);
+                        }
+                    }
+                    log::error!(
+                        "enqueue_all_authorized_flushes_for_shutdown: flush channel closed with {}/{total} authorized extent(s) unqueued",
+                        total - enqueued
+                    );
+                    break;
+                }
+                Err(_) => {
+                    if let Some(stream) = self.streams.pin().get(&sid) {
+                        stream.finish_flush(eid);
+                    }
+                    for rem in iter {
+                        if let Some(stream) = self.streams.pin().get(&rem.stream_id) {
+                            stream.finish_flush(rem.extent_id);
+                        }
+                    }
+                    log::error!(
+                        "enqueue_all_authorized_flushes_for_shutdown: timed out with {}/{total} authorized extent(s) still unqueued",
+                        total - enqueued
+                    );
+                    break;
+                }
+            }
+        }
+        enqueued
     }
 
     /// Lightweight iterator over (StreamId, Epoch) for all active streams.
