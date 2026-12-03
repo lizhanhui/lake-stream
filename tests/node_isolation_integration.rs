@@ -1346,3 +1346,144 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     }
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn g1_g2_cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conflict() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 5000, Some(&s3))).await;
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "g1-en-1", 5000, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "g1-en-2", 5000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    // 1. G1: Create an RF=1 S3 stream, write records, isolate its Primary (so it stays
+    //    running in `Draining` state while extent 1 flushes to S3). Verify `Seek` and
+    //    `SeekTimestamp` steer cold reads exclusively to the strictly-`Alive` peer
+    //    (demoting the `Draining` historical Primary to `is_alive = false`).
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid, _, primary_addr) = cluster
+        .create_stream("g1-cold", 1, StorageClass::S3, ExtentPolicy::default())
+        .await
+        .unwrap();
+    for i in 0..5u64 {
+        cluster
+            .append(sid, Bytes::from(format!("cold-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let iso = sm_client.isolate_node(&primary_addr).await.unwrap();
+    assert_eq!(iso.state, NodeState::Draining);
+    wait_extent_flushed(&sm_client, sid, eid.0, Duration::from_secs(10)).await;
+
+    let peer_addr = if en1.addr().to_string() == primary_addr {
+        en2.addr().to_string()
+    } else {
+        en1.addr().to_string()
+    };
+
+    // Seek MUST put strictly-Alive `peer_addr` first and demote Draining `primary_addr`.
+    let seek_info = sm_client.seek(sid, Offset(0)).await.unwrap();
+    assert_eq!(seek_info.state, ExtentState::Flushed);
+    let live_seek_addrs: Vec<&str> = seek_info
+        .replicas
+        .iter()
+        .filter(|r| r.is_alive)
+        .map(|r| r.node_addr.as_str())
+        .collect();
+    assert_eq!(
+        live_seek_addrs,
+        vec![peer_addr.as_str()],
+        "Flushed cold read must route to strictly-Alive peer, not Draining primary: {:?}",
+        seek_info.replicas
+    );
+
+    // SeekTimestamp MUST also steer away from the Draining historical primary.
+    let seek_ts = sm_client.seek_timestamp(sid, 0).await.unwrap();
+    assert_eq!(seek_ts.extents.len(), 1);
+    let live_ts_addrs: Vec<&str> = seek_ts.extents[0]
+        .replicas
+        .iter()
+        .filter(|r| r.is_alive)
+        .map(|r| r.node_addr.as_str())
+        .collect();
+    assert_eq!(live_ts_addrs, vec![peer_addr.as_str()]);
+
+    // Reading via ClusterClient succeeds cleanly even while primary is Draining or stopped.
+    let recs = cluster.read(sid, Offset(0), 5).await.unwrap();
+    assert_eq!(recs.len(), 5);
+    for (i, rec) in recs.iter().enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("cold-{i}")));
+    }
+
+    // 2. G2: Stop the draining node (`Dead`); verify `get_active_streams_on_node` and
+    //    `get_unflushed_sealed_s3_extents_on_node` return empty (no `n.incarnation_id IS NULL`
+    //    false positives on Dead nodes).
+    let mut nodes = vec![en1, en2];
+    let p_idx = nodes
+        .iter()
+        .position(|n| n.addr().to_string() == primary_addr)
+        .unwrap();
+    let stopped_primary = nodes.remove(p_idx);
+    stopped_primary.stop().await;
+
+    let active_on_dead = meta
+        .get_active_streams_on_node(&primary_addr)
+        .await
+        .unwrap();
+    assert!(active_on_dead.is_empty());
+    let sealed_on_dead = meta
+        .get_unflushed_sealed_s3_extents_on_node(&primary_addr)
+        .await
+        .unwrap();
+    assert!(sealed_on_dead.is_empty());
+
+    // 3. Unisolate address conflict: register a Draining node and a separate Alive node
+    //    sharing the same `addr`, and verify `unisolate_node` rejects the conflict cleanly.
+    meta.register_node_with_incarnation("conflict-old", "10.99.0.1:9801", 5000, "", "", 101)
+        .await
+        .unwrap();
+    meta.mark_node_draining("conflict-old").await.unwrap();
+    meta.register_node_with_incarnation("conflict-new", "10.99.0.1:9801", 5000, "", "", 202)
+        .await
+        .unwrap();
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node SET state = ? WHERE node_id = 'conflict-old'")
+        .bind(NodeState::Draining.as_u8())
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let conflict_err = sm_client.unisolate_node("conflict-old").await;
+    assert!(
+        conflict_err.is_err(),
+        "unisolate_node must fail when another Alive node owns the same addr"
+    );
+
+    for n in nodes {
+        n.stop().await;
+    }
+    sm.stop().await;
+}

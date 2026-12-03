@@ -1705,6 +1705,85 @@ impl MetadataStore {
         }
     }
 
+    /// Order and filter replicas for `seek_extent` / `seek_timestamp`.
+    ///
+    /// For `Flushed` extents carrying an authoritative `s3_key` (which any `Alive`
+    /// node can serve statelessly from S3):
+    /// - Strictly `Alive` nodes are always placed first so cold reads never hit a
+    ///   `Draining` node while healthy `Alive` peers exist.
+    /// - When no historical replica is strictly `Alive`, currently `Alive` cluster
+    ///   nodes are placed ahead of any historical `Draining` replicas (which are
+    ///   demoted to `is_alive = false` whenever at least one `Alive` node exists).
+    async fn resolve_seek_replicas(
+        &self,
+        replicas_with_state: Vec<(ReplicaDetail, NodeState)>,
+        is_flushed_with_key: bool,
+    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+        if !is_flushed_with_key {
+            return Ok(replicas_with_state.into_iter().map(|(r, _)| r).collect());
+        }
+
+        let mut strictly_alive = Vec::new();
+        let mut draining = Vec::new();
+        let mut dead = Vec::new();
+        for (rep, st) in replicas_with_state {
+            if rep.is_alive && st == NodeState::Alive {
+                strictly_alive.push(rep);
+            } else if rep.is_alive && st == NodeState::Draining {
+                draining.push(rep);
+            } else {
+                dead.push(rep);
+            }
+        }
+
+        if !strictly_alive.is_empty() {
+            // Healthy strictly-Alive historical replicas exist: steer cold reads
+            // exclusively to them (demote Draining replicas so readers skip them).
+            for r in &mut draining {
+                r.is_alive = false;
+            }
+            strictly_alive.extend(draining);
+            strictly_alive.extend(dead);
+            return Ok(strictly_alive);
+        }
+
+        // No historical replica is strictly Alive (all are Dead/restarted/Draining):
+        // prefer currently Alive cluster nodes for stateless S3 cold reads.
+        let alive_nodes = self.get_alive_nodes().await?;
+        if !alive_nodes.is_empty() {
+            let mut result = Vec::with_capacity(alive_nodes.len() + draining.len() + dead.len());
+            for node in alive_nodes {
+                result.push(ReplicaDetail {
+                    node_addr: node.addr,
+                    role: 1,
+                    is_alive: true,
+                });
+            }
+            for mut r in draining {
+                if !result
+                    .iter()
+                    .any(|existing| existing.node_addr == r.node_addr)
+                {
+                    r.is_alive = false;
+                    result.push(r);
+                }
+            }
+            for r in dead {
+                if !result
+                    .iter()
+                    .any(|existing| existing.node_addr == r.node_addr)
+                {
+                    result.push(r);
+                }
+            }
+            return Ok(result);
+        }
+
+        // Last-resort fallback when literally zero Alive nodes exist in the cluster.
+        draining.extend(dead);
+        Ok(draining)
+    }
+
     /// Seek: find the extent containing the given logical offset.
     ///
     /// Resolution order:
@@ -1762,30 +1841,10 @@ impl MetadataStore {
             let replicas_with_state = self
                 .get_replicas_with_node_state(stream_id, ext.epoch)
                 .await?;
-            let has_strictly_alive = replicas_with_state
-                .iter()
-                .any(|(rep, st)| rep.is_alive && *st == NodeState::Alive);
-            let mut replicas: Vec<ReplicaDetail> = replicas_with_state
-                .into_iter()
-                .map(|(rep, _)| rep)
-                .collect();
-            // Stateless S3 cold-read routing: if the extent is Flushed with an S3 key
-            // and no historical replica is strictly Alive (e.g. dead/restarted/draining),
-            // route to any Alive ENs so cold reads steer away from draining nodes.
-            if ext.state == ExtentState::Flushed && ext.s3_key.is_some() && !has_strictly_alive {
-                let alive_nodes = self.get_alive_nodes().await?;
-                for node in alive_nodes {
-                    if let Some(existing) = replicas.iter_mut().find(|r| r.node_addr == node.addr) {
-                        existing.is_alive = true;
-                    } else {
-                        replicas.push(ReplicaDetail {
-                            node_addr: node.addr,
-                            role: 1,
-                            is_alive: true,
-                        });
-                    }
-                }
-            }
+            let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+            let replicas = self
+                .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                .await?;
             return Ok(Some(ExtentInfo {
                 extent_id: ext.extent_id.0,
                 start_offset: ext.start_offset,
@@ -1921,27 +1980,10 @@ impl MetadataStore {
             let replicas_with_state = self
                 .get_replicas_with_node_state(stream_id, ext.epoch)
                 .await?;
-            let has_strictly_alive = replicas_with_state
-                .iter()
-                .any(|(rep, st)| rep.is_alive && *st == NodeState::Alive);
-            let mut replicas: Vec<ReplicaDetail> = replicas_with_state
-                .into_iter()
-                .map(|(rep, _)| rep)
-                .collect();
-            if ext.state == ExtentState::Flushed && ext.s3_key.is_some() && !has_strictly_alive {
-                let alive_nodes = self.get_alive_nodes().await?;
-                for node in alive_nodes {
-                    if let Some(existing) = replicas.iter_mut().find(|r| r.node_addr == node.addr) {
-                        existing.is_alive = true;
-                    } else {
-                        replicas.push(ReplicaDetail {
-                            node_addr: node.addr,
-                            role: 1,
-                            is_alive: true,
-                        });
-                    }
-                }
-            }
+            let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+            let replicas = self
+                .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                .await?;
             let exact_match =
                 if target_ts <= ext.min_timestamp_ms && ext.start_offset >= trim_offset {
                     Some((Offset(ext.start_offset), Some(ext.min_timestamp_ms)))
@@ -2458,7 +2500,8 @@ impl MetadataStore {
     }
 
     /// Return distinct `(stream_id, epoch)` pairs for `Active` extents that have a
-    /// matching-incarnation replica hosted on `node_addr` (Primary or Secondary).
+    /// matching-incarnation replica hosted on a live (`Alive` or `Draining`) node
+    /// at `node_addr` (Primary or Secondary).
     pub async fn get_active_streams_on_node(
         &self,
         node_addr: &str,
@@ -2467,10 +2510,10 @@ impl MetadataStore {
             "SELECT DISTINCT e.stream_id, e.epoch \
              FROM extent e \
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
              WHERE r.node_addr = ? \
                AND e.state = ? \
-               AND (r.node_incarnation = 0 OR n.incarnation_id IS NULL OR r.node_incarnation = n.incarnation_id) \
+               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
              ORDER BY e.stream_id ASC",
         )
         .bind(NodeState::Alive.as_u8())
@@ -2554,7 +2597,7 @@ impl MetadataStore {
     }
 
     /// Return non-empty `Sealed` (unflushed) S3 extents that have a matching-incarnation
-    /// replica on `node_addr`.
+    /// replica on a live (`Alive` or `Draining`) node at `node_addr`.
     pub async fn get_unflushed_sealed_s3_extents_on_node(
         &self,
         node_addr: &str,
@@ -2564,12 +2607,12 @@ impl MetadataStore {
              FROM extent e \
              INNER JOIN stream s ON e.stream_id = s.stream_id \
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
              WHERE r.node_addr = ? \
                AND s.storage_class = 0 \
                AND e.state = ? \
                AND e.start_offset < e.end_offset \
-               AND (r.node_incarnation = 0 OR n.incarnation_id IS NULL OR r.node_incarnation = n.incarnation_id) \
+               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
              ORDER BY e.stream_id ASC, e.extent_id ASC",
         )
         .bind(NodeState::Alive.as_u8())
