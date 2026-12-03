@@ -281,6 +281,8 @@ impl ExtentNode {
             let heal_rpc_timeout =
                 Duration::from_millis(config.request_timeout_ms).max(Duration::from_secs(2));
             let heal_grace = Duration::from_secs(config.secondary_heal_grace_secs);
+            // Sweep at half the grace period (`grace_secs * 1000 / 2 = grace_secs * 500` ms)
+            // so detection latency stays close to `grace`, clamped to `[200ms, 1000ms]` (L4).
             let heal_poll_interval =
                 Duration::from_millis((config.secondary_heal_grace_secs * 500).clamp(200, 1000));
             let initial_backoff = heal_grace.min(Duration::from_secs(5));
@@ -298,14 +300,18 @@ impl ExtentNode {
                 loop {
                     tokio::select! {
                         _ = sweeper.tick() => {
+                            // Prune backoff entries ONLY when the stream is no longer a
+                            // local Primary at `prev_epoch` (epoch advanced or demoted).
+                            // Do NOT clear on an empty stall tick so flapping stalls on
+                            // the same epoch still escalate toward `MAX_HEAL_BACKOFF` (H2).
+                            backoff_map.retain(|sid, (ep, _, _)| {
+                                heal_store.primary_replica_at(*sid, *ep).is_some()
+                            });
+
                             let stalled = heal_store.detect_stalled_secondary_streams(heal_grace);
                             if stalled.is_empty() {
-                                backoff_map.clear();
                                 continue;
                             }
-                            let stalled_ids: std::collections::HashSet<_> =
-                                stalled.iter().map(|(sid, _, _)| *sid).collect();
-                            backoff_map.retain(|sid, _| stalled_ids.contains(sid));
 
                             let now = tokio::time::Instant::now();
                             let mut dispatched = 0usize;
@@ -345,13 +351,20 @@ impl ExtentNode {
                                             "proactive secondary heal succeeded: stream={} epoch={} -> {} (stalled={:?})",
                                             stream_id, epoch, new_epoch, stalled_addrs
                                         );
-                                        backoff_map.remove(&stream_id);
+                                        // Hold a short backoff on the old epoch until the
+                                        // new epoch's `RegisterExtent` lands locally (which
+                                        // changes `epoch` and invalidates this entry).
+                                        backoff_map.insert(
+                                            stream_id,
+                                            (epoch, after + initial_backoff, initial_backoff),
+                                        );
                                     }
-                                    Some((_, common::types::HealReplicaAction::SkippedStaleEpoch)) => {
-                                        backoff_map.remove(&stream_id);
-                                    }
-                                    Some((_, common::types::HealReplicaAction::SkippedNoSpare))
+                                    Some((_, common::types::HealReplicaAction::SkippedStaleEpoch))
+                                    | Some((_, common::types::HealReplicaAction::SkippedNoSpare))
                                     | None => {
+                                        // Escalate backoff on `SkippedStaleEpoch` too (H2) so
+                                        // the EN never busy-loops RPCs while waiting for a
+                                        // concurrent epoch bump's `RegisterExtent` to arrive.
                                         let next_backoff = match backoff_map.get(&stream_id) {
                                             Some(&(prev_epoch, _, prev_backoff))
                                                 if prev_epoch == epoch =>

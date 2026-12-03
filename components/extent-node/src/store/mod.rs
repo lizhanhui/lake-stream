@@ -351,26 +351,30 @@ impl ExtentNodeStore {
         &self,
         grace: Duration,
     ) -> Vec<(StreamId, Epoch, Vec<String>)> {
-        let _transition = self.role_transition.read().unwrap();
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            let epoch = stream.epoch();
-            let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
-                continue;
+            // Narrow `role_transition.read()` to one stream's role/epoch snapshot
+            // rather than holding it across the entire scan (L2).
+            let (epoch, replica_addrs) = {
+                let _transition = self.role_transition.read().unwrap();
+                let epoch = stream.epoch();
+                let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                    continue;
+                };
+                if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
+                    continue;
+                }
+                (epoch, ri.replica_addrs.clone())
             };
-            if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
-                continue;
-            }
             let Some(aq) = stream.ack_queue() else {
                 continue;
             };
-            let stalled_indices =
-                aq.detect_stalled_secondaries(epoch, ri.replica_addrs.len(), grace);
+            let stalled_indices = aq.detect_stalled_secondaries(epoch, replica_addrs.len(), grace);
             if !stalled_indices.is_empty() {
                 let stalled_addrs: Vec<String> = stalled_indices
                     .into_iter()
-                    .filter_map(|idx| ri.replica_addrs.get(idx as usize).cloned())
+                    .filter_map(|idx| replica_addrs.get(idx as usize).cloned())
                     .collect();
                 if !stalled_addrs.is_empty() {
                     results.push((*stream_id, epoch, stalled_addrs));
