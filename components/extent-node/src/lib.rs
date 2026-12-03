@@ -374,14 +374,29 @@ impl ExtentNode {
         for handle in self.task_handles {
             let _ = handle.await;
         }
-        // 4. Fallback (`CARBON-004` + R2-1/R2-2/R2-3 safety net): seal any remaining
-        //    standalone RF=1 S3 active extents (including fenced-but-still-Active ones)
-        //    AND promote any standalone RF=1 extents across ALL epochs still holding
-        //    `FLAG_SEAL_FLUSH_PENDING`. Deliver every `UpdateExtentSealed` with awaited
-        //    backpressure and confirm SM ACKs before disconnecting.
+        // 4. Fallback (`CARBON-004` + R2-1/R2-2/R2-3 + N=2/RF=2 SealedOnly safety net):
+        //    - Seal any remaining standalone RF=1 S3 active extents (including
+        //      fenced-but-still-Active ones).
+        //    - Seal any remaining RF>=2 S3 Primary active extents that could not
+        //      evacuate due to `< quorum` peers (e.g. `N = 2, RF = 2`) at their
+        //      exact quorum-committed offset while downstream is still open, so
+        //      they flush durably to S3 and avoid Secondary-only fallback seals.
+        //    - Promote any standalone RF=1 extents across ALL epochs still holding
+        //      `FLAG_SEAL_FLUSH_PENDING`.
+        //    Deliver every `UpdateExtentSealed` with awaited backpressure and
+        //    confirm SM ACKs before disconnecting.
         let mut shutdown_updates = self
             .store
             .seal_standalone_s3_active_extents_for_shutdown_updates();
+        let quorum_wait = self
+            .store
+            .replication_timeout
+            .min(Duration::from_millis(500));
+        shutdown_updates.extend(
+            self.store
+                .seal_replicated_s3_primary_extents_for_shutdown(quorum_wait)
+                .await,
+        );
         shutdown_updates.extend(
             self.store
                 .promote_standalone_pending_seal_flushes_for_shutdown(),

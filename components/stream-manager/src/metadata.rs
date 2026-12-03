@@ -610,6 +610,41 @@ impl MetadataStore {
             .collect())
     }
 
+    /// Get all streams that currently have NO `Active` extent (e.g., after a
+    /// graceful `SIGTERM` `SealedOnly` flush on `N = 2, RF = 2` or backpressure
+    /// seal) so `heartbeat_checker` can proactively reopen them once write quorum
+    /// capacity returns.
+    pub async fn get_streams_without_active_extent(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT s.stream_id, s.epoch, s.replication_factor \
+             FROM stream s \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM extent e \
+                 WHERE e.stream_id = s.stream_id AND e.state = ? \
+             ) \
+             ORDER BY s.stream_id ASC",
+        )
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_streams_without_active_extent",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                    r.get::<u8, _>("replication_factor"),
+                )
+            })
+            .collect())
+    }
+
     /// Get the replication factor for a stream.
     pub async fn get_stream_replication_factor(
         &self,

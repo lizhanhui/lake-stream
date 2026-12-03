@@ -1651,3 +1651,124 @@ async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concu
     en5.stop().await;
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 1000, Some(&s3))).await;
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-1", 1000, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-2", 1000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid, eid, ep, primary_addr) = cluster
+        .create_stream(
+            "n2-rf2-stream",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep, Epoch(1));
+    assert_eq!(eid, ExtentId(1));
+
+    for i in 0..15u64 {
+        let r = cluster
+            .append(sid, Bytes::from(format!("n2-rec-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+
+    // Stop the Primary on an N=2, RF=2 cluster (only 1 Alive peer remains < quorum 2).
+    // SIGTERM MUST seal extent 1 at quorum-committed offset 15 (`SealedOnly`), upload
+    // to S3, and record `Flushed` BEFORE exiting — avoiding Secondary-only fallback!
+    let mut nodes = vec![en1, en2];
+    let p_idx = nodes
+        .iter()
+        .position(|n| n.addr().to_string() == primary_addr)
+        .unwrap();
+    let primary_en = nodes.remove(p_idx);
+    let secondary_en = nodes.remove(0);
+
+    primary_en.stop().await;
+
+    // Immediately verify extent 1 is Flushed in MySQL at exact [0, 15) and readable from S3.
+    let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+    assert_eq!(exts.len(), 1);
+    assert_eq!(exts[0].extent_id, 1);
+    assert_eq!(exts[0].state, ExtentState::Flushed);
+    assert_eq!(exts[0].start_offset, 0);
+    assert_eq!(exts[0].end_offset, 15);
+    assert!(exts[0].s3_key.is_some());
+
+    let pre_recs = cluster.read(sid, Offset(0), 15).await.unwrap();
+    assert_eq!(pre_recs.len(), 15);
+    for (i, rec) in pre_recs.iter().enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("n2-rec-{i}")));
+    }
+
+    // Also stop the Secondary (simulating full 2-node restart with zero RAM copies left)
+    // and start 2 fresh nodes: SM MUST reopen Epoch(2) directly from Flushed metadata!
+    secondary_en.stop().await;
+    let en1_new = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-1", 1000, Some(&s3))).await;
+    let en2_new = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-2", 1000, Some(&s3))).await;
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    // Poll until heartbeat_checker proactively reopens Epoch(2) as Active at start_offset=15.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(top) = cur.first()
+            && top.state == ExtentState::Active
+            && top.epoch.0 >= 2
+            && top.start_offset == 15
+            && top.replicas.len() == 2
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "heartbeat_checker did not proactively reopen SealedOnly stream: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // Resume writes and verify all 20 records (15 from S3 + 5 new in RAM) read back intact.
+    for i in 15..20u64 {
+        let r = cluster
+            .append(sid, Bytes::from(format!("n2-rec-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(r.offset, Offset(i));
+    }
+    let all_recs = cluster.read(sid, Offset(0), 20).await.unwrap();
+    assert_eq!(all_recs.len(), 20);
+    for (i, rec) in all_recs.iter().enumerate() {
+        assert_eq!(rec.offset, Offset(i as u64));
+        assert_eq!(rec.payload, Bytes::from(format!("n2-rec-{i}")));
+    }
+
+    en1_new.stop().await;
+    en2_new.stop().await;
+    sm.stop().await;
+}

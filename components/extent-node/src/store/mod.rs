@@ -735,6 +735,159 @@ impl ExtentNodeStore {
         count
     }
 
+    /// Quorum-bounded `SealedOnly` shutdown seal for remaining `RF >= 2` S3
+    /// Primary active extents that could not be evacuated during `isolate_self`
+    /// because fewer than `RF/2 + 1` Alive peers remained (e.g., `N = 2, RF = 2`).
+    ///
+    /// Runs AFTER TCP ingress closes (no new appends can arrive) and WHILE
+    /// `self.downstream` is still connected so in-flight secondary watermarks
+    /// can finish settling:
+    /// 1. Briefly awaits any unresolved `PendingAck`s up to `wait_budget`.
+    /// 2. Seals each non-empty active extent strictly at its quorum-committed
+    ///    frontier (`AckQueue::committed_end_offset`), fencing the epoch locally,
+    ///    sending `ForwardChecksum` to Secondaries, and returning
+    ///    `ExtentUpdate::Sealed { new_extent_id: 0 }` so SM transitions
+    ///    `Active -> Sealed` and `s3_flusher` uploads `[start_offset, end_offset)`
+    ///    to S3 before process exit — avoiding Secondary-only fallback seals and
+    ///    eliminating single-RAM-copy exposure while this node is restarting.
+    pub async fn seal_replicated_s3_primary_extents_for_shutdown(
+        &self,
+        wait_budget: Duration,
+    ) -> Vec<ExtentUpdate> {
+        if self.flush_tx.is_none() {
+            return Vec::new();
+        }
+
+        // Step 1: Wait briefly for any already-forwarded appends to receive
+        // secondary watermarks while downstream TCP sessions are still open.
+        if !wait_budget.is_zero() {
+            let deadline = tokio::time::Instant::now() + wait_budget;
+            loop {
+                let any_pending = {
+                    let _transition = self.role_transition.read().unwrap();
+                    let guard = self.streams.pin();
+                    guard.iter().any(|(stream_id, stream)| {
+                        let epoch = stream.epoch();
+                        if self.is_epoch_sealed(*stream_id, epoch)
+                            || stream.storage_class() != StorageClass::S3
+                        {
+                            return false;
+                        }
+                        let Some(replica) = self.primary_replica_at(*stream_id, epoch) else {
+                            return false;
+                        };
+                        !replica.is_standalone()
+                            && stream
+                                .ack_queue()
+                                .is_some_and(|aq| aq.has_pending_acks(epoch))
+                    })
+                };
+                if !any_pending || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // Step 2: Discover unfenced RF >= 2 S3 Primary streams with active extents.
+        let candidates: Vec<(StreamId, Epoch)> = {
+            let _transition = self.role_transition.read().unwrap();
+            let guard = self.streams.pin();
+            guard
+                .iter()
+                .filter_map(|(stream_id, stream)| {
+                    let epoch = stream.epoch();
+                    if self.is_epoch_sealed(*stream_id, epoch)
+                        || stream.storage_class() != StorageClass::S3
+                    {
+                        return None;
+                    }
+                    let replica = self.primary_replica_at(*stream_id, epoch)?;
+                    if replica.is_standalone() {
+                        return None;
+                    }
+                    stream
+                        .active_extent_bounds_at_epoch(epoch)
+                        .filter(|(start, next)| next > start)
+                        .map(|_| (*stream_id, epoch))
+                })
+                .collect()
+        };
+
+        let mut updates = Vec::new();
+        for (stream_id, epoch) in candidates {
+            let (sealed_outcome, crc_finalized) = {
+                let _transition = self.role_transition.write().unwrap();
+                if self.is_epoch_sealed(stream_id, epoch)
+                    || self
+                        .primary_replica_at(stream_id, epoch)
+                        .is_none_or(|r| r.is_standalone())
+                {
+                    (crate::stream::SealOutcome::Skipped, false)
+                } else if let Some(stream) = self.streams.pin().get(&stream_id) {
+                    let bounds = stream.active_extent_bounds_at_epoch(epoch);
+                    let committed = stream
+                        .ack_queue()
+                        .and_then(|aq| aq.committed_end_offset(epoch));
+                    match (bounds, committed) {
+                        (Some((start_offset, next_offset)), Some(committed_end))
+                            if committed_end > start_offset =>
+                        {
+                            let target_end = committed_end.clamp(start_offset, next_offset);
+                            let (outcome, full_match) =
+                                stream.seal_active_only_at_offset(target_end);
+                            if let crate::stream::SealOutcome::SealedOnly {
+                                sealed_extent_id, ..
+                            } = &outcome
+                            {
+                                // Do NOT call `mark_epoch_sealed` here: TCP ingress is
+                                // already closed (no writers can enter), and leaving the
+                                // epoch unfenced locally lets SM's `UpdateExtentAck`
+                                // authorize & enqueue the S3 flush via `enqueue_acked_flush`.
+                                stream.mark_extent_quorum_sealed(*sealed_extent_id);
+                                if self.update_tx.is_none() {
+                                    stream.mark_extent_sm_seal_acked(*sealed_extent_id);
+                                    stream.mark_extent_flush_authorized(*sealed_extent_id);
+                                }
+                            }
+                            (outcome, full_match)
+                        }
+                        _ => (crate::stream::SealOutcome::Skipped, false),
+                    }
+                } else {
+                    (crate::stream::SealOutcome::Skipped, false)
+                }
+            };
+
+            if let crate::stream::SealOutcome::SealedOnly {
+                sealed_extent_id,
+                start_offset,
+                end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
+                epoch,
+            } = sealed_outcome
+            {
+                if crc_finalized {
+                    // Send finalized CRC32 to secondaries while downstream is still open.
+                    self.send_forward_checksum(stream_id, sealed_extent_id);
+                }
+                updates.push(ExtentUpdate::Sealed {
+                    stream_id,
+                    sealed_extent_id,
+                    start_offset,
+                    end_offset,
+                    min_timestamp_ms,
+                    max_timestamp_ms,
+                    new_extent_id: ExtentId(0),
+                    new_extent_capacity: 0,
+                    epoch,
+                });
+            }
+        }
+        updates
+    }
+
     /// Deliver shutdown `ExtentUpdate::Sealed` notifications to `update_tx` with
     /// awaited backpressure (never silently dropping on a full 1024-entry channel
     /// — R2-3). Returns `true` iff every update was enqueued before `deadline`.

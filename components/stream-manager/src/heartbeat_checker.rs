@@ -259,6 +259,7 @@ pub async fn check_expired_and_recover_with_lease(
         Failure,
         DrainEvacuation,
         ReexpandDegraded,
+        ReopenSealedOnly,
     }
 
     let mut work: Vec<(
@@ -339,6 +340,32 @@ pub async fn check_expired_and_recover_with_lease(
                 configured_rf / 2 + 1,
                 SweepReason::ReexpandDegraded,
             ));
+        }
+    }
+
+    // Also reopen any stream with NO active extent (e.g., sealed as `SealedOnly`
+    // and flushed to S3 during graceful `SIGTERM` on `N = 2, RF = 2`) as soon as
+    // `cluster_alive_nodes >= RF/2 + 1` write-quorum capacity returns.
+    match store.get_streams_without_active_extent().await {
+        Ok(sealed_only_streams) => {
+            for (stream_id, epoch, configured_rf_u8) in sealed_only_streams {
+                let configured_rf = configured_rf_u8 as usize;
+                let rf_quorum = configured_rf / 2 + 1;
+                if cluster_alive_nodes >= rf_quorum {
+                    work.push((
+                        stream_id,
+                        epoch,
+                        false,
+                        0,
+                        configured_rf,
+                        rf_quorum,
+                        SweepReason::ReopenSealedOnly,
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            warn!("heartbeat checker: get_streams_without_active_extent failed: {e}");
         }
     }
 
@@ -428,10 +455,13 @@ pub async fn check_expired_and_recover_with_lease(
                                 }
                             }
                         }
-                        SweepReason::DrainEvacuation | SweepReason::ReexpandDegraded => {
+                        SweepReason::DrainEvacuation
+                        | SweepReason::ReexpandDegraded
+                        | SweepReason::ReopenSealedOnly => {
                             let label = match reason {
                                 SweepReason::DrainEvacuation => "drain evacuation",
                                 SweepReason::ReexpandDegraded => "degraded-RF re-expansion",
+                                SweepReason::ReopenSealedOnly => "sealed-only stream reopen",
                                 SweepReason::Failure => unreachable!(),
                             };
                             info!(
