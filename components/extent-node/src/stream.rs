@@ -2509,11 +2509,62 @@ impl Stream {
     /// Seal the current active extent without allocating a successor (used when
     /// `ExtentFull` hits the node-level `max_memory_bytes` budget).
     pub fn seal_active_only(&self) -> SealOutcome {
+        self.seal_active_only_inner(None, true)
+    }
+
+    /// Seal the current active extent at an explicit quorum-committed offset
+    /// without allocating a successor or setting `deferred_successor` (used on
+    /// graceful `SIGTERM` shutdown when no replacement quorum exists, e.g.,
+    /// `N = 2, RF = 2`, so the extent can flush to S3 before exit).
+    ///
+    /// When `committed_end_offset` equals the active extent's `next_offset`,
+    /// takes the Primary `seal(None)` path so the incremental CRC32 is finalized
+    /// for `ForwardChecksum`.
+    pub fn seal_active_only_at_offset(&self, committed_end_offset: u64) -> (SealOutcome, bool) {
+        let mut inner = self.inner.write();
+        let Some(last) = inner.extents.last() else {
+            return (SealOutcome::Skipped, false);
+        };
+        let active_id = last.id;
+        let full_match = committed_end_offset == last.next_offset().0;
+        let seal_arg = if full_match {
+            None
+        } else {
+            Some(committed_end_offset)
+        };
+        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, seal_arg) else {
+            return (SealOutcome::Skipped, false);
+        };
+        let (min_timestamp_ms, max_timestamp_ms) = inner
+            .find_extent(active_id)
+            .and_then(|e| e.timestamp_bounds())
+            .unwrap_or((0, 0));
+        let epoch = Epoch(self.epoch.load(Ordering::Acquire));
+        inner.deferred_successor = None;
+        (
+            SealOutcome::SealedOnly {
+                sealed_extent_id: active_id,
+                start_offset,
+                end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
+                epoch,
+            },
+            full_match,
+        )
+    }
+
+    fn seal_active_only_inner(
+        &self,
+        committed_end_offset: Option<u64>,
+        set_deferred_successor: bool,
+    ) -> SealOutcome {
         let mut inner = self.inner.write();
         let Some(active_id) = inner.extents.last().map(|e| e.id) else {
             return SealOutcome::Skipped;
         };
-        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, None) else {
+        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, committed_end_offset)
+        else {
             return SealOutcome::Skipped;
         };
         let (min_timestamp_ms, max_timestamp_ms) = inner
@@ -2521,14 +2572,18 @@ impl Stream {
             .and_then(|e| e.timestamp_bounds())
             .unwrap_or((0, 0));
         let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-        inner.deferred_successor = Some(DeferredSuccessor {
-            sealed_extent_id: active_id,
-            start_offset,
-            end_offset,
-            min_timestamp_ms,
-            max_timestamp_ms,
-            epoch,
-        });
+        if set_deferred_successor {
+            inner.deferred_successor = Some(DeferredSuccessor {
+                sealed_extent_id: active_id,
+                start_offset,
+                end_offset,
+                min_timestamp_ms,
+                max_timestamp_ms,
+                epoch,
+            });
+        } else {
+            inner.deferred_successor = None;
+        }
         SealOutcome::SealedOnly {
             sealed_extent_id: active_id,
             start_offset,
@@ -2537,6 +2592,17 @@ impl Stream {
             max_timestamp_ms,
             epoch,
         }
+    }
+
+    /// Return `(start_offset, next_offset)` of the active mutable extent at `epoch`,
+    /// or `None` if no open active extent exists at `epoch`.
+    pub fn active_extent_bounds_at_epoch(&self, epoch: Epoch) -> Option<(u64, u64)> {
+        let inner = self.inner.read();
+        let last = inner.extents.last()?;
+        if last.epoch != epoch || last.is_sealed() {
+            return None;
+        }
+        Some((last.start_offset.0, last.next_offset().0))
     }
 
     /// Whether this stream has a deferred successor waiting for backpressure relief.

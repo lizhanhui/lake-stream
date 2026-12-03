@@ -2807,10 +2807,10 @@ impl StreamManagerStore {
         }
 
         // Look up the active extent (or latest extent at expected_epoch if an
-        // autonomous `SealedOnly` backpressure seal already sealed it without a
+        // autonomous or shutdown `SealedOnly` seal already sealed it without a
         // within-epoch successor) and replicas for expected_epoch.
-        let active = match self.store.get_active_extent(stream_id).await? {
-            Some(ext) => ext,
+        let (active, has_active_extent) = match self.store.get_active_extent(stream_id).await? {
+            Some(ext) => (ext, true),
             None => {
                 // Re-check epoch in case a concurrent seal just advanced it.
                 let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
@@ -2830,7 +2830,7 @@ impl StreamManagerStore {
                     .get_latest_extent_at_epoch(stream_id, expected_epoch)
                     .await?
                 {
-                    Some(ext) => ext,
+                    Some(ext) => (ext, false),
                     None => {
                         return Err(InternalSnafu {
                             message: format!(
@@ -2937,6 +2937,12 @@ impl StreamManagerStore {
         // Primary continuity verification (ISSUE3-001) and Secondary-only fallback
         // (ISSUE3-004). Reconciled extents are persisted atomically inside
         // `bump_epoch_and_seal_allocate` below (ISSUE3-002).
+        //
+        // Fast path for durable `SealedOnly` epochs: when no `Active` extent exists
+        // at `expected_epoch` AND the latest extent is already `Flushed` to S3, its
+        // `(start_offset, end_offset, min_timestamp, max_timestamp)` is immutable in
+        // MySQL. Skip probing old/restarted replicas so reopening `Epoch(E + 1)`
+        // succeeds even if all prior replicas restarted or evicted the flushed extent.
         let phase1_t0 = Instant::now();
         let SealResolution {
             sealed_extent_id,
@@ -2947,14 +2953,30 @@ impl StreamManagerStore {
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
-        } = self
-            .resolve_committed_offset(
+        } = if !has_active_extent && active.state == common::types::ExtentState::Flushed {
+            info!(
+                "Epoch seal: stream {} epoch {} has no active extent and tail extent {} is already Flushed (end_offset={}); reopening directly from durable metadata",
+                stream_id, expected_epoch, active.extent_id, active.end_offset
+            );
+            SealResolution {
+                sealed_extent_id: active.extent_id,
+                sealed_start_offset: active.start_offset,
+                end_offset: active.end_offset,
+                min_timestamp_ms: active.min_timestamp_ms,
+                max_timestamp_ms: active.max_timestamp_ms,
+                primary_lost_state: false,
+                reconciled_extents: Vec::new(),
+                failed_addrs: Vec::new(),
+            }
+        } else {
+            self.resolve_committed_offset(
                 stream_id,
                 active.extent_id,
                 active.start_offset,
                 expected_epoch,
             )
-            .await?;
+            .await?
+        };
         self.metrics.record_seal_phase1(phase1_t0.elapsed());
 
         // Pick new replica set BEFORE touching the DB so an allocation error

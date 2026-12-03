@@ -178,6 +178,17 @@ impl AckQueue {
             .map(|q| q.saturating_add(1))
     }
 
+    /// Return whether there are unresolved client `PendingAck`s awaiting
+    /// secondary watermarks at `epoch`.
+    pub fn has_pending_acks(&self, epoch: Epoch) -> bool {
+        if !self.is_active_at(epoch) {
+            return false;
+        }
+        let mut inner = self.inner.lock();
+        inner.receive_pending();
+        !inner.pending.is_empty()
+    }
+
     /// Activate this queue for a Primary assignment. A new epoch or quorum
     /// topology invalidates all old pending acknowledgments and watermarks.
     pub fn activate(&self, epoch: Epoch, required_acks: u32) {
