@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
-    NodeMetrics, Offset, Opcode, StorageClass, StreamConfig, StreamId,
+    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamConfig,
+    StreamId,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -515,6 +516,42 @@ pub enum VariableHeader {
         timestamp_ms: u64,
         error_code: ErrorCode,
     },
+    DescribeNode {
+        request_id: u32,
+        target: Option<String>,
+    },
+    DescribeNodeResp {
+        request_id: u32,
+        nodes: Vec<NodeDetail>,
+    },
+    DescribeNodeRespError {
+        request_id: u32,
+        error_code: ErrorCode,
+    },
+    IsolateNode {
+        request_id: u32,
+        target: String,
+    },
+    IsolateNodeResp {
+        request_id: u32,
+        result: IsolateNodeResult,
+    },
+    IsolateNodeRespError {
+        request_id: u32,
+        error_code: ErrorCode,
+    },
+    UnisolateNode {
+        request_id: u32,
+        target: String,
+    },
+    UnisolateNodeResp {
+        request_id: u32,
+        node: NodeDetail,
+    },
+    UnisolateNodeRespError {
+        request_id: u32,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -592,6 +629,15 @@ impl VariableHeader {
             VariableHeader::SeekTimestamp { .. }
             | VariableHeader::SeekTimestampResp { .. }
             | VariableHeader::SeekTimestampRespError { .. } => Opcode::SeekTimestamp,
+            VariableHeader::DescribeNode { .. }
+            | VariableHeader::DescribeNodeResp { .. }
+            | VariableHeader::DescribeNodeRespError { .. } => Opcode::DescribeNode,
+            VariableHeader::IsolateNode { .. }
+            | VariableHeader::IsolateNodeResp { .. }
+            | VariableHeader::IsolateNodeRespError { .. } => Opcode::IsolateNode,
+            VariableHeader::UnisolateNode { .. }
+            | VariableHeader::UnisolateNodeResp { .. }
+            | VariableHeader::UnisolateNodeRespError { .. } => Opcode::UnisolateNode,
         }
     }
 }

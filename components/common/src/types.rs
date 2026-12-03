@@ -182,6 +182,15 @@ pub enum Opcode {
     Seek = 0x34,
     /// SeekTimestamp: resolve timestamp to extent/offset. Flags: 0x00=request, 0x01=response, 0x80=error.
     SeekTimestamp = 0x36,
+    /// Describe one or all ExtentNodes (state, topology, metrics, drain status).
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    DescribeNode = 0x38,
+    /// Isolate an ExtentNode (`Alive -> Draining`) and fail over its active streams.
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    IsolateNode = 0x3A,
+    /// Return a `Draining` ExtentNode back to `Alive`.
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    UnisolateNode = 0x3C,
 }
 
 impl Opcode {
@@ -210,6 +219,9 @@ impl Opcode {
             0x32 => Some(Opcode::DescribeExtent),
             0x34 => Some(Opcode::Seek),
             0x36 => Some(Opcode::SeekTimestamp),
+            0x38 => Some(Opcode::DescribeNode),
+            0x3A => Some(Opcode::IsolateNode),
+            0x3C => Some(Opcode::UnisolateNode),
             _ => None,
         }
     }
@@ -298,12 +310,13 @@ impl ExtentState {
 }
 
 /// Operational state of an ExtentNode node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[repr(u8)]
 pub enum NodeState {
     Unspecified = 0,
     Alive = 1,
     Dead = 2,
+    Draining = 3,
 }
 
 impl NodeState {
@@ -312,12 +325,28 @@ impl NodeState {
             0 => Some(NodeState::Unspecified),
             1 => Some(NodeState::Alive),
             2 => Some(NodeState::Dead),
+            3 => Some(NodeState::Draining),
             _ => None,
         }
     }
 
     pub fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeState::Unspecified => "Unspecified",
+            NodeState::Alive => "Alive",
+            NodeState::Dead => "Dead",
+            NodeState::Draining => "Draining",
+        }
+    }
+}
+
+impl std::fmt::Display for NodeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -327,7 +356,7 @@ pub const ROLE_SECONDARY: u8 = 1;
 
 /// Runtime metrics reported by an ExtentNode in each heartbeat.
 /// Used by StreamManager's allocator for load-aware extent placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct NodeMetrics {
     /// Available (free) memory in bytes.
     pub available_memory_bytes: u64,
@@ -339,6 +368,39 @@ pub struct NodeMetrics {
     pub active_extent_count: u32,
     /// Bytes written per second (measured over last heartbeat interval).
     pub bytes_written_per_sec: u64,
+}
+
+/// Detailed status of an ExtentNode returned by `DescribeNode` / `UnisolateNode`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NodeDetail {
+    pub node_id: String,
+    pub addr: String,
+    pub state: NodeState,
+    pub availability_zone: String,
+    pub placement_group: String,
+    pub incarnation_id: u64,
+    pub heartbeat_interval_ms: u32,
+    pub last_heartbeat_age_ms: u64,
+    pub metrics: Option<NodeMetrics>,
+    pub active_primary_count: u32,
+    pub active_secondary_count: u32,
+    pub unflushed_sealed_s3_count: u32,
+    pub at_risk_sealed_s3_count: u64,
+    pub drain_safe: bool,
+}
+
+/// Summary returned by `IsolateNode`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IsolateNodeResult {
+    pub node_id: String,
+    pub addr: String,
+    pub state: NodeState,
+    pub streams_sealed: u32,
+    pub streams_failed: u32,
+    pub remaining_active_extents: u32,
+    pub unflushed_sealed_s3_extents: u32,
+    pub at_risk_sealed_s3_extents: u64,
+    pub drain_safe: bool,
 }
 
 /// A single stream record returned by Read operations.

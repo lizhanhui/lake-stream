@@ -179,6 +179,15 @@ impl Frame {
             | VariableHeader::SeekTimestamp { request_id, .. }
             | VariableHeader::SeekTimestampResp { request_id, .. }
             | VariableHeader::SeekTimestampRespError { request_id, .. }
+            | VariableHeader::DescribeNode { request_id, .. }
+            | VariableHeader::DescribeNodeResp { request_id, .. }
+            | VariableHeader::DescribeNodeRespError { request_id, .. }
+            | VariableHeader::IsolateNode { request_id, .. }
+            | VariableHeader::IsolateNodeResp { request_id, .. }
+            | VariableHeader::IsolateNodeRespError { request_id, .. }
+            | VariableHeader::UnisolateNode { request_id, .. }
+            | VariableHeader::UnisolateNodeResp { request_id, .. }
+            | VariableHeader::UnisolateNodeRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -408,6 +417,9 @@ impl Frame {
             | VariableHeader::DescribeExtentRespError { error_code, .. }
             | VariableHeader::SeekRespError { error_code, .. }
             | VariableHeader::SeekTimestampRespError { error_code, .. }
+            | VariableHeader::DescribeNodeRespError { error_code, .. }
+            | VariableHeader::IsolateNodeRespError { error_code, .. }
+            | VariableHeader::UnisolateNodeRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -441,6 +453,9 @@ impl Frame {
             | VariableHeader::DescribeExtentRespError { .. }
             | VariableHeader::SeekRespError { .. }
             | VariableHeader::SeekTimestampRespError { .. }
+            | VariableHeader::DescribeNodeRespError { .. }
+            | VariableHeader::IsolateNodeRespError { .. }
+            | VariableHeader::UnisolateNodeRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -461,6 +476,9 @@ impl Frame {
             | VariableHeader::DescribeExtentResp { .. }
             | VariableHeader::SeekResp { .. }
             | VariableHeader::SeekTimestampResp { .. }
+            | VariableHeader::DescribeNodeResp { .. }
+            | VariableHeader::IsolateNodeResp { .. }
+            | VariableHeader::UnisolateNodeResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

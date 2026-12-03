@@ -11,8 +11,9 @@ use common::errors::{
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeMetrics, Offset, Opcode,
-    StorageClass, StreamId, StreamRecord, TimestampLookupResult,
+    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateNodeResult,
+    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId, StreamRecord,
+    TimestampLookupResult,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -1132,6 +1133,70 @@ impl StreamClient {
         }
     }
 
+    /// Describe one ExtentNode (by `node_id` or `addr`) or all registered nodes (`target = None`).
+    pub async fn describe_node(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Vec<NodeDetail>, StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeNode {
+                request_id: self.alloc_request_id(),
+                target: target.map(str::to_owned),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::DescribeNodeResp { nodes, .. } => Ok(nodes),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DescribeNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Isolate an ExtentNode (`Alive -> Draining`) and trigger scheduled seal-and-new
+    /// failover of all active streams hosted on that node.
+    pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
+        let req = Frame::new(
+            VariableHeader::IsolateNode {
+                request_id: self.alloc_request_id(),
+                target: target.to_owned(),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::IsolateNodeResp { result, .. } => Ok(result),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected IsolateNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Return a `Draining` ExtentNode back to `Alive`.
+    pub async fn unisolate_node(&self, target: &str) -> Result<NodeDetail, StorageError> {
+        let req = Frame::new(
+            VariableHeader::UnisolateNode {
+                request_id: self.alloc_request_id(),
+                target: target.to_owned(),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::UnisolateNodeResp { node, .. } => Ok(node),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected UnisolateNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
     // ── High-level operations ──
 
     /// Describe a stream by name, returning the resolved StreamId and extent info.
@@ -1477,10 +1542,13 @@ impl ClusterClient {
         stream_id: StreamId,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
-        const MAX_ATTEMPTS: usize = 3;
+        const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
 
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
@@ -1512,7 +1580,35 @@ impl ClusterClient {
             match en.append(stream_id, route.epoch, payload.clone()).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    let _ = self.refresh_route(stream_id).await;
+                    // During scheduled isolation/failover, Phase 2 SealExtentNodeCommit can
+                    // deactivate the old Primary's ack_queue ~1ms before RegisterExtent flips
+                    // `primary_ready = 1` on the new Primary. If DescribeStream still returns
+                    // the old (epoch, primary_addr), call `sm.seal` to drive/await readiness.
+                    match self.refresh_route(stream_id).await {
+                        Ok(refreshed)
+                            if refreshed.epoch != route.epoch
+                                || refreshed.primary_addr != route.primary_addr => {}
+                        Ok(_) => {
+                            let sm = self.get_sm_client().await?;
+                            if let Ok((new_epoch, new_primary)) =
+                                sm.seal(stream_id, route.epoch).await
+                                && !new_primary.is_empty()
+                            {
+                                self.routes.lock().await.insert(
+                                    stream_id,
+                                    StreamRoute {
+                                        epoch: new_epoch,
+                                        primary_addr: new_primary,
+                                    },
+                                );
+                            } else {
+                                self.routes.lock().await.remove(&stream_id);
+                            }
+                        }
+                        Err(_) => {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
+                    }
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1629,10 +1725,13 @@ impl ClusterClient {
         stream_id: StreamId,
         payloads: &[Bytes],
     ) -> Result<AppendBatchResult, StorageError> {
-        const MAX_ATTEMPTS: usize = 3;
+        const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
 
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
@@ -1664,7 +1763,31 @@ impl ClusterClient {
             match en.append_batch(stream_id, route.epoch, payloads).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    let _ = self.refresh_route(stream_id).await;
+                    match self.refresh_route(stream_id).await {
+                        Ok(refreshed)
+                            if refreshed.epoch != route.epoch
+                                || refreshed.primary_addr != route.primary_addr => {}
+                        Ok(_) => {
+                            let sm = self.get_sm_client().await?;
+                            if let Ok((new_epoch, new_primary)) =
+                                sm.seal(stream_id, route.epoch).await
+                                && !new_primary.is_empty()
+                            {
+                                self.routes.lock().await.insert(
+                                    stream_id,
+                                    StreamRoute {
+                                        epoch: new_epoch,
+                                        primary_addr: new_primary,
+                                    },
+                                );
+                            } else {
+                                self.routes.lock().await.remove(&stream_id);
+                            }
+                        }
+                        Err(_) => {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
+                    }
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1818,6 +1941,11 @@ impl ClusterClient {
 
     /// Read records from the single extent owning `offset` via `seek` + pooled/hedged EN read.
     ///
+    /// Retries `seek` once if SM disconnects or if all `live_replicas` fail on a
+    /// non-`Flushed` extent (e.g. a draining node flushed `Sealed -> Flushed` and
+    /// stopped right after `sm.seek`, so a fresh `seek` returns the S3 key and
+    /// stateless cold-read replicas).
+    ///
     /// Returns `(records, stop_after_batch)` where `stop_after_batch` is `true` only
     /// when the authoritative Primary of an `Active` extent returned fewer records
     /// than requested (without hitting the 32 MiB frame ceiling), proving `next_offset`
@@ -1828,8 +1956,47 @@ impl ClusterClient {
         offset: Offset,
         count: u16,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
-        let sm = self.get_sm_client().await?;
-        let extent_info = sm.seek(stream_id, offset).await?;
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            let extent_info = match sm.seek(stream_id, offset).await {
+                Ok(info) => info,
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let state = extent_info.state;
+            match self
+                .read_single_extent_from_info(stream_id, offset, count, extent_info)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if attempt == 0 && state != ExtentState::Flushed => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!(
+                    "read_single_extent failed for stream {stream_id} offset {offset}"
+                ),
+            }
+            .build()
+        }))
+    }
+
+    async fn read_single_extent_from_info(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        count: u16,
+        extent_info: ExtentInfo,
+    ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
         // ISSUE5-001: Clamp per-extent reads for non-Active extents to the

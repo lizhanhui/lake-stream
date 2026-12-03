@@ -185,7 +185,8 @@ Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's
 lake-stream/
 ├── src/bin/
 │   ├── extent-node.rs              # Extent Node binary
-│   └── stream-manager.rs           # Stream Manager binary
+│   ├── stream-manager.rs           # Stream Manager binary
+│   └── lsctl.rs                    # Cluster admin & decommissioning CLI binary
 ├── components/
 │   ├── common/                     # Shared types, config, errors
 │   ├── rpc/                        # Custom TCP wire protocol (FlatBuffers metadata, frame, codec, writev)
@@ -230,6 +231,32 @@ cargo run --release --bin extent-node -- --config conf/extent-node.toml
 cargo run --release --bin stream-manager
 cargo run --release --bin extent-node
 ```
+
+### Cluster Operations (`lsctl`) & Graceful Decommissioning
+
+`lsctl` is the cluster administration CLI for inspecting nodes/streams/extents and performing scheduled, zero-disruption `ExtentNode` decommissioning (rolling upgrades, maintenance, or cloud Spot VM reclaim notices):
+
+```bash
+# List all registered ExtentNodes (state, topology, active primaries/secondaries, sealed S3, drain safety)
+lsctl --sm-addr 127.0.0.1:9800 describe extent-node
+
+# Inspect a specific ExtentNode (by node_id or host:port), stream (by ID or name), or extent
+lsctl --sm-addr 127.0.0.1:9800 describe extent-node en-1
+lsctl --sm-addr 127.0.0.1:9800 describe stream my-stream
+lsctl --sm-addr 127.0.0.1:9800 describe extent my-stream 1
+
+# Isolate an ExtentNode (Alive -> Draining), fail over all active streams via 1-RTT seal-and-new,
+# and block until all sealed S3 extents on the node have flushed and it is safe to stop/reclaim
+lsctl --sm-addr 127.0.0.1:9800 isolate extent-node en-1 --wait --timeout 120
+
+# Return a Draining node back to Alive without restarting (restarting with a new incarnation_id also auto-rejoins)
+lsctl --sm-addr 127.0.0.1:9800 unisolate en-1
+
+# Script-friendly JSON output (supports comma-separated failover --sm-addr or LS_SM_ADDR env var)
+LS_SM_ADDR=10.0.0.1:9800,10.0.0.2:9800 lsctl -o json describe extent-node
+```
+
+`ExtentNode` also automatically calls `IsolateNode` on `SIGTERM` / `SIGINT` (`shutdown_isolate_timeout_secs`, default `10s`) while its TCP listener is still serving Phase 1/2 seal RPCs, then drains in-flight S3 uploads before exiting. See [docs/plan/graceful-restart.md](docs/plan/graceful-restart.md) for the full decommissioning design.
 
 ### Run Tests
 

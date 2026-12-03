@@ -13,8 +13,8 @@ use common::config::{
 };
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, Offset, Opcode, StorageClass,
-    StreamConfig, StreamId,
+    Epoch, ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, IsolateNodeResult, NodeState,
+    Offset, Opcode, StorageClass, StreamConfig, StreamId,
 };
 use futures_util::future;
 use log::{error, info, warn};
@@ -661,6 +661,9 @@ impl RequestHandler for StreamManagerStore {
             Opcode::DescribeExtent => self.handle_describe_extent(frame).await,
             Opcode::Seek => self.handle_seek(frame).await,
             Opcode::SeekTimestamp => self.handle_seek_timestamp(frame).await,
+            Opcode::DescribeNode => self.handle_describe_node(frame).await,
+            Opcode::IsolateNode => self.handle_isolate_node(frame).await,
+            Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
             Opcode::UpdateExtent => self.handle_extent_update(frame).await,
             Opcode::ReportExtents
             | Opcode::RegisterExtent
@@ -1544,6 +1547,304 @@ impl StreamManagerStore {
         }
     }
 
+    /// DescribeNode: inspect one ExtentNode (by `node_id` or `addr`) or list all nodes.
+    async fn handle_describe_node(&self, frame: Frame) -> Frame {
+        let (request_id, target) = match &frame.variable_header {
+            VariableHeader::DescribeNode { request_id, target } => (*request_id, target.clone()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid DescribeNode frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        match self.store.describe_nodes(target.as_deref()).await {
+            Ok(nodes) => {
+                if let Some(ref t) = target
+                    && !t.is_empty()
+                    && nodes.is_empty()
+                {
+                    return Frame::describe_node_resp_error(
+                        request_id,
+                        ErrorCode::InternalError,
+                        &format!("extent node '{t}' not found"),
+                    );
+                }
+                Frame::new(VariableHeader::DescribeNodeResp { request_id, nodes }, None)
+            }
+            Err(e) => {
+                error!("describe_nodes failed: {e}");
+                Frame::describe_node_resp_error(
+                    request_id,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                )
+            }
+        }
+    }
+
+    /// Isolate an ExtentNode (`Alive -> Draining`) and trigger scheduled seal-and-new
+    /// failover of all active streams hosted on that node (Primary and Secondary).
+    pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
+        const ISOLATE_CONCURRENT_FAILOVERS: usize = 16;
+
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(InternalSnafu {
+                message: "isolate_node target must not be empty",
+            }
+            .build());
+        }
+
+        let resolved = self.store.resolve_node(trimmed).await?.ok_or_else(|| {
+            InternalSnafu {
+                message: format!("extent node '{trimmed}' not found"),
+            }
+            .build()
+        })?;
+
+        let node = self.store.mark_node_draining(&resolved.node_id).await?;
+        info!(
+            "isolate_node: marked node {} (addr={}) as Draining",
+            node.node_id, node.addr
+        );
+
+        // Seal and fail over every active stream having a replica on this node
+        // (both Primary and Secondary roles) in bounded-concurrency batches.
+        // Pre-check that enough `Alive` peers exist to satisfy each stream's write
+        // quorum BEFORE calling `seal_and_advance_epoch` so we never fence a live
+        // Primary when no successor epoch can be allocated.
+        let active_streams = self.store.get_active_streams_on_node(&node.addr).await?;
+        let alive_peer_count = self.store.get_alive_nodes().await?.len();
+        let mut streams_sealed: u32 = 0;
+        let mut streams_failed: u32 = 0;
+
+        let mut evacuable = Vec::with_capacity(active_streams.len());
+        for (stream_id, epoch) in active_streams {
+            let rf = self.store.get_stream_replication_factor(stream_id).await? as usize;
+            let quorum = rf / 2 + 1;
+            if alive_peer_count < quorum {
+                warn!(
+                    "isolate_node({}): skipping stream {} epoch {} — need at least {} Alive node(s) for write quorum (RF={}), only {} available",
+                    node.node_id, stream_id, epoch, quorum, rf, alive_peer_count
+                );
+                streams_failed += 1;
+                continue;
+            }
+            evacuable.push((stream_id, epoch));
+        }
+
+        let node_id_ref = node.node_id.as_str();
+        for batch in evacuable.chunks(ISOLATE_CONCURRENT_FAILOVERS) {
+            let futs = batch.iter().map(|&(stream_id, epoch)| async move {
+                match self.seal_and_advance_epoch(stream_id, epoch).await {
+                    Ok((new_epoch, end_offset, new_primary)) => {
+                        self.metrics
+                            .proactive_failovers_ok_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        info!(
+                            "isolate_node({}): evacuated stream {} epoch {} -> {} (end_offset={}, new_primary={})",
+                            node_id_ref, stream_id, epoch, new_epoch, end_offset.0, new_primary
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        self.metrics
+                            .proactive_failovers_err_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            "isolate_node({}): failed to evacuate stream {} epoch {}: {e}",
+                            node_id_ref, stream_id, epoch
+                        );
+                        false
+                    }
+                }
+            });
+            for ok in future::join_all(futs).await {
+                if ok {
+                    streams_sealed += 1;
+                } else {
+                    streams_failed += 1;
+                }
+            }
+        }
+
+        // Proactively delegate DR FlushExtent for any unflushed sealed S3 extents
+        // on this node whose Primary is no longer reachable, so Spot/upgrade drains
+        // do not wait for `flush_staleness_threshold_ms`.
+        let unflushed = self
+            .store
+            .get_unflushed_sealed_s3_extents_on_node(&node.addr)
+            .await?;
+        for ext in &unflushed {
+            if let Ok(replicas) = self
+                .store
+                .get_replicas_with_liveness(ext.stream_id, ext.epoch)
+                .await
+            {
+                let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
+                if !primary_alive {
+                    let alive_replicas: Vec<crate::metadata::StreamReplicaRow> = replicas
+                        .into_iter()
+                        .filter(|r| r.is_alive)
+                        .map(|r| crate::metadata::StreamReplicaRow {
+                            stream_id: ext.stream_id,
+                            epoch: ext.epoch,
+                            node_addr: r.node_addr,
+                            role: r.role,
+                        })
+                        .collect();
+                    if !alive_replicas.is_empty() {
+                        self.send_flush_extent_to_all_replicas(
+                            &alive_replicas,
+                            ext.stream_id,
+                            ext.extent_id,
+                            ext.epoch,
+                            ext.start_offset,
+                            ext.end_offset,
+                            "isolate_node",
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        let remaining_active_extents = self
+            .store
+            .get_active_streams_on_node(&node.addr)
+            .await?
+            .len() as u32;
+        let unflushed_sealed_s3_extents = self
+            .store
+            .get_unflushed_sealed_s3_extents_on_node(&node.addr)
+            .await?
+            .len() as u32;
+        let safety = self
+            .store
+            .get_cluster_drain_safety(Some(&node.node_id))
+            .await?;
+
+        Ok(IsolateNodeResult {
+            node_id: node.node_id,
+            addr: node.addr,
+            state: NodeState::Draining,
+            streams_sealed,
+            streams_failed,
+            remaining_active_extents,
+            unflushed_sealed_s3_extents,
+            at_risk_sealed_s3_extents: safety.at_risk_sealed_s3_extents,
+            drain_safe: safety.is_safe() && remaining_active_extents == 0,
+        })
+    }
+
+    /// IsolateNode RPC handler.
+    async fn handle_isolate_node(&self, frame: Frame) -> Frame {
+        let (request_id, target) = match &frame.variable_header {
+            VariableHeader::IsolateNode { request_id, target } => (*request_id, target.clone()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid IsolateNode frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        match self.isolate_node(&target).await {
+            Ok(result) => Frame::new(VariableHeader::IsolateNodeResp { request_id, result }, None),
+            Err(e) => {
+                warn!("isolate_node('{target}') failed: {e}");
+                Frame::isolate_node_resp_error(request_id, ErrorCode::InternalError, &e.to_string())
+            }
+        }
+    }
+
+    /// UnisolateNode RPC handler: transition a `Draining` node back to `Alive`.
+    async fn handle_unisolate_node(&self, frame: Frame) -> Frame {
+        let (request_id, target) = match &frame.variable_header {
+            VariableHeader::UnisolateNode { request_id, target } => (*request_id, target.clone()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid UnisolateNode frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Frame::unisolate_node_resp_error(
+                request_id,
+                ErrorCode::InternalError,
+                "unisolate_node target must not be empty",
+            );
+        }
+
+        let resolved = match self.store.resolve_node(trimmed).await {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                return Frame::unisolate_node_resp_error(
+                    request_id,
+                    ErrorCode::InternalError,
+                    &format!("extent node '{trimmed}' not found"),
+                );
+            }
+            Err(e) => {
+                error!("unisolate_node resolve_node failed: {e}");
+                return Frame::unisolate_node_resp_error(
+                    request_id,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                );
+            }
+        };
+
+        if let Err(e) = self
+            .store
+            .mark_node_alive_from_draining(&resolved.node_id)
+            .await
+        {
+            warn!("unisolate_node('{}') failed: {e}", resolved.node_id);
+            return Frame::unisolate_node_resp_error(
+                request_id,
+                ErrorCode::InternalError,
+                &e.to_string(),
+            );
+        }
+
+        info!(
+            "unisolate_node: restored node {} (addr={}) to Alive",
+            resolved.node_id, resolved.addr
+        );
+
+        match self.store.describe_nodes(Some(&resolved.node_id)).await {
+            Ok(mut nodes) if !nodes.is_empty() => Frame::new(
+                VariableHeader::UnisolateNodeResp {
+                    request_id,
+                    node: nodes.remove(0),
+                },
+                None,
+            ),
+            Ok(_) => Frame::unisolate_node_resp_error(
+                request_id,
+                ErrorCode::InternalError,
+                &format!("node '{}' disappeared after unisolate", resolved.node_id),
+            ),
+            Err(e) => Frame::unisolate_node_resp_error(
+                request_id,
+                ErrorCode::InternalError,
+                &e.to_string(),
+            ),
+        }
+    }
+
     /// Seek: resolve a logical offset to the extent that contains it.
     ///
     /// Uses the frame header's offset field as the target offset (no payload needed).
@@ -2078,6 +2379,27 @@ impl StreamManagerStore {
         };
         let mut repaired = 0usize;
         for ext in unready {
+            // If any replica of this never-activated (`primary_ready = 0`) epoch
+            // is currently `Draining`, reallocate onto `Alive` peers immediately
+            // rather than activating an epoch on a node being decommissioned.
+            if self
+                .store
+                .has_draining_replica(ext.stream_id, ext.epoch)
+                .await
+                .unwrap_or(false)
+                && self
+                    .reallocate_unready_epoch(
+                        ext.stream_id,
+                        ext.epoch,
+                        ext.extent_id,
+                        ext.start_offset,
+                    )
+                    .await
+                    .is_ok()
+            {
+                repaired += 1;
+                continue;
+            }
             match self
                 .ensure_epoch_primary_ready(ext.stream_id, ext.epoch)
                 .await

@@ -40,9 +40,10 @@ COPY deploy/config.toml /usr/local/cargo/config.toml
 
 # Build release binaries (and optionally the cluster benchmark binary) with --locked.
 RUN mkdir -p /out \
-    && cargo build --release --locked --bin stream-manager --bin extent-node \
+    && cargo build --release --locked --bin stream-manager --bin extent-node --bin lsctl \
     && cp /build/target/release/stream-manager /out/stream-manager \
     && cp /build/target/release/extent-node /out/extent-node \
+    && cp /build/target/release/lsctl /out/lsctl \
     && if [ "${BUILD_BENCHMARK}" = "true" ]; then \
         cargo build --release --locked --bench pipeline_append_cluster \
         && bench_bin="$(find /build/target/release/deps -maxdepth 1 -type f -executable -name 'pipeline_append_cluster-*' | head -n 1)" \

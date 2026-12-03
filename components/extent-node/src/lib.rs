@@ -60,6 +60,8 @@ pub struct ExtentNode {
     downstream: Arc<DownstreamPool>,
     /// Optional OTLP/HTTP metrics provider flushed on graceful shutdown.
     otlp_metrics: Option<OtlpMetricsHandle>,
+    /// Timeout for `SIGTERM` self-isolation (`IsolateNode` RPC) before closing ingress.
+    shutdown_isolate_timeout: Duration,
 }
 
 impl ExtentNode {
@@ -295,6 +297,7 @@ impl ExtentNode {
             stream_manager_client,
             downstream,
             otlp_metrics,
+            shutdown_isolate_timeout: Duration::from_secs(config.shutdown_isolate_timeout_secs),
         }
     }
 
@@ -309,47 +312,68 @@ impl ExtentNode {
     }
 
     /// Gracefully stop the ExtentNode:
-    /// 1. Stop the TCP accept loop and periodic tick task.
-    /// 2. Seal non-empty standalone (`RF = 1`) S3 active extents, reconcile
-    ///    quorum-sealed extents, and flush `UpdateExtentSealed` RPCs so all
-    ///    `FlushRequest`s are enqueued.
-    /// 3. Immediately send `Disconnect` on the heartbeat connection (`CARBON-004`)
-    ///    so SM marks this node `Dead`, stops new placements, and fails over
-    ///    `RF >= 2` streams without waiting up to `shutdown_flush_timeout_secs`.
-    /// 4. Drain the S3 flusher within `shutdown_flush_timeout_secs`.
-    /// 5. Drain pending `UpdateExtentFlushed` ACKs on the update connection.
-    /// 6. Tear down downstream secondary connections and OTLP metrics.
+    /// 1. Ask StreamManager to isolate this node (`Alive -> Draining`) and seal-and-new
+    ///    fail over all active streams while TCP ingress is STILL serving Phase 1/2 seal
+    ///    RPCs (fast 1-RTT live-Primary path for both `RF = 1` and `RF >= 2`). Briefly wait
+    ///    for async Phase 2 `SealExtentNodeCommit` RPCs to enqueue S3 flushes.
+    /// 2. Stop the TCP accept loop and periodic tick task.
+    /// 3. Fallback (`CARBON-004`): seal any remaining non-empty standalone (`RF = 1`)
+    ///    S3 active extents, reconcile quorum-sealed extents, and flush `UpdateExtentSealed`
+    ///    RPCs in case SM was unreachable during Step 1.
+    /// 4. Immediately send `Disconnect` on the heartbeat connection (`CARBON-004`)
+    ///    so SM marks this node `Dead` right away instead of keeping it reachable during S3 drain.
+    /// 5. Drain the S3 flusher within `shutdown_flush_timeout_secs`.
+    /// 6. Drain pending `UpdateExtentFlushed` ACKs on the update connection.
+    /// 7. Tear down downstream secondary connections and OTLP metrics.
     pub async fn stop(mut self) {
         info!("ExtentNode stopping...");
-        // 1. Stop accept loop and tick task first so no new writes arrive.
+        // 1. Self-isolate via StreamManager while TCP server is still accepting
+        //    SealExtentNodePrepare / SealExtentNodeCommit RPCs.
+        if !self.shutdown_isolate_timeout.is_zero()
+            && let Some(res) = self
+                .stream_manager_client
+                .isolate_self(self.shutdown_isolate_timeout)
+                .await
+            && res.streams_sealed > 0
+        {
+            // Give SM's async Phase 2 `SealExtentNodeCommit` tasks a brief window
+            // to deliver commit + enqueue S3 flushes before closing TCP ingress.
+            let commit_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while self.store.has_seal_flush_pending()
+                && tokio::time::Instant::now() < commit_wait_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        // 2. Stop accept loop and tick task so no new writes arrive.
         let _ = self.shutdown_tx.send(());
         for handle in self.task_handles {
             let _ = handle.await;
         }
-        // 2. Seal non-empty RF=1 S3 active extents, reconcile quorum-sealed extents,
-        //    and flush pending UpdateExtentSealed RPCs so SM ACKs enqueue all
-        //    remaining FlushRequests before disconnecting and draining S3.
+        // 3. Fallback (`CARBON-004`): seal any remaining non-empty RF=1 S3 active
+        //    extents, reconcile quorum-sealed extents, and flush pending
+        //    UpdateExtentSealed RPCs before disconnecting and draining S3.
         self.store.seal_standalone_s3_active_extents_for_shutdown();
         self.store.reconcile_unflushed_extents();
         self.stream_manager_client
             .flush_pending_updates(Duration::from_secs(2))
             .await;
         self.store.reconcile_unflushed_extents();
-        // 3. Immediately send Disconnect on the heartbeat connection so SM marks
-        //    this node Dead right away instead of keeping it Alive during S3 drain.
+        // 4. Immediately send Disconnect on the heartbeat connection so SM marks
+        //    this node Dead right away instead of keeping it Alive/Draining during S3 drain.
         self.stream_manager_client.disconnect_heartbeat().await;
-        // 4. Drain S3 flusher (in-flight + queued uploads emit UpdateExtentFlushed).
+        // 5. Drain S3 flusher (in-flight + queued uploads emit UpdateExtentFlushed).
         if let Some(tx) = self.flusher_shutdown_tx {
             let _ = tx.send(());
         }
         if let Some(handle) = self.flusher_handle {
             let _ = handle.await;
         }
-        // 5. Drain pending UpdateExtentFlushed ACKs and close the update connection.
+        // 6. Drain pending UpdateExtentFlushed ACKs and close the update connection.
         self.stream_manager_client.stop_updates().await;
-        // 6. Abort downstream reader tasks (they block on TCP reads indefinitely).
+        // 7. Abort downstream reader tasks (they block on TCP reads indefinitely).
         self.downstream.shutdown();
-        // 7. Flush and shut down OTLP metrics provider if enabled.
+        // 8. Flush and shut down OTLP metrics provider if enabled.
         if let Some(otlp) = self.otlp_metrics {
             otlp.shutdown();
         }

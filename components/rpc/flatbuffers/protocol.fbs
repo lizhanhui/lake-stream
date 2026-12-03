@@ -22,12 +22,36 @@ enum ExtentState : ubyte {
     Flushed = 3,
 }
 
+enum NodeState : ubyte {
+    Unspecified = 0,
+    Alive = 1,
+    Dead = 2,
+    Draining = 3,
+}
+
 table NodeMetrics {
     available_memory_bytes: uint64;
     total_memory_bytes: uint64;
     appends_per_sec: uint32;
     active_extent_count: uint32;
     bytes_written_per_sec: uint64;
+}
+
+table NodeDetail {
+    node_id: string;
+    addr: string;
+    state: NodeState = Unspecified;
+    availability_zone: string;
+    placement_group: string;
+    incarnation_id: uint64 = 0;
+    heartbeat_interval_ms: uint32 = 0;
+    last_heartbeat_age_ms: uint64 = 0;
+    metrics: NodeMetrics;
+    active_primary_count: uint32 = 0;
+    active_secondary_count: uint32 = 0;
+    unflushed_sealed_s3_count: uint32 = 0;
+    at_risk_sealed_s3_count: uint64 = 0;
+    drain_safe: bool = false;
 }
 
 table ReplicaDetail {
@@ -593,6 +617,59 @@ table SeekTimestampRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table DescribeNode {
+    request_id: uint32;
+    target: string;
+}
+
+table DescribeNodeResp {
+    request_id: uint32;
+    nodes: [NodeDetail];
+}
+
+table DescribeNodeRespError {
+    request_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
+table IsolateNode {
+    request_id: uint32;
+    target: string;
+}
+
+table IsolateNodeResp {
+    request_id: uint32;
+    node_id: string;
+    addr: string;
+    state: NodeState = Unspecified;
+    streams_sealed: uint32 = 0;
+    streams_failed: uint32 = 0;
+    remaining_active_extents: uint32 = 0;
+    unflushed_sealed_s3_extents: uint32 = 0;
+    at_risk_sealed_s3_extents: uint64 = 0;
+    drain_safe: bool = false;
+}
+
+table IsolateNodeRespError {
+    request_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
+table UnisolateNode {
+    request_id: uint32;
+    target: string;
+}
+
+table UnisolateNodeResp {
+    request_id: uint32;
+    node: NodeDetail;
+}
+
+table UnisolateNodeRespError {
+    request_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -664,6 +741,15 @@ union Message {
     SeekTimestamp,
     SeekTimestampResp,
     SeekTimestampRespError,
+    DescribeNode,
+    DescribeNodeResp,
+    DescribeNodeRespError,
+    IsolateNode,
+    IsolateNodeResp,
+    IsolateNodeRespError,
+    UnisolateNode,
+    UnisolateNodeResp,
+    UnisolateNodeRespError,
 }
 
 table FrameMetadata {

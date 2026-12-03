@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeMetrics,
-    NodeState, Offset, ReplicaDetail, StorageClass, StreamId,
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeDetail,
+    NodeMetrics, NodeState, Offset, ReplicaDetail, StorageClass, StreamId,
 };
 use log::info;
 use snafu::ResultExt;
@@ -42,6 +42,7 @@ pub struct MetadataGcStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClusterInventorySnapshot {
     pub nodes_alive: u64,
+    pub nodes_draining: u64,
     pub nodes_dead: u64,
     pub streams_total: u64,
     pub extents_active: u64,
@@ -284,14 +285,14 @@ impl MetadataStore {
             "SELECT COUNT(*) AS cnt FROM ( \
                SELECT e.stream_id, e.extent_id, \
                       COALESCE(SUM(CASE \
-                        WHEN n.state = ? \
+                        WHEN n.state IN (?, ?) \
                          AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
                          AND (? = '' OR n.node_id != ?) \
                         THEN 1 ELSE 0 END), 0) AS alive_copies \
                FROM extent e \
                INNER JOIN stream s ON e.stream_id = s.stream_id \
                LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
                WHERE s.storage_class = 0 \
                  AND e.state = ? \
                  AND e.start_offset < e.end_offset \
@@ -300,9 +301,11 @@ impl MetadataStore {
              ) AS at_risk",
         )
         .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
         .bind(exclude)
         .bind(exclude)
         .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
         .bind(ExtentState::Sealed.as_u8())
         .bind(sealed_threshold)
         .fetch_one(&self.pool)
@@ -1465,28 +1468,30 @@ impl MetadataStore {
 
     // ── Management API queries ──
 
-    /// Get replicas for a (stream, epoch) with node liveness info, ordered by role (Primary first).
+    /// Get replicas for a (stream, epoch) with node liveness info and raw `NodeState`,
+    /// ordered by role (Primary first).
     ///
-    /// A replica is considered alive only when the serving node is `Alive` AND its
-    /// current process `incarnation_id` matches the incarnation recorded when this
-    /// epoch was assigned (`node_incarnation == 0` disables the check for legacy/test
-    /// fixtures). An in-place ExtentNode restart on the same IP immediately marks
-    /// prior-incarnation replicas stale so proactive failover triggers without waiting
-    /// for heartbeat expiry (ISSUE3-001).
-    pub async fn get_replicas_with_liveness(
+    /// A replica is considered alive (reachable with live RAM state) when the serving
+    /// node is `Alive` or `Draining` AND its current process `incarnation_id` matches
+    /// the incarnation recorded when this epoch was assigned (`node_incarnation == 0`
+    /// disables the check for legacy/test fixtures). An in-place ExtentNode restart on
+    /// the same IP immediately marks prior-incarnation replicas stale so proactive
+    /// failover triggers without waiting for heartbeat expiry (ISSUE3-001).
+    async fn get_replicas_with_node_state(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
-    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+    ) -> Result<Vec<(ReplicaDetail, NodeState)>, StorageError> {
         let rows = sqlx::query(
             "SELECT r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
                     r.node_incarnation, n.incarnation_id AS current_incarnation \
              FROM stream_replica r \
-             LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
              WHERE r.stream_id = ? AND r.epoch = ? \
              ORDER BY r.role",
         )
         .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
         .bind(stream_id.0)
         .bind(epoch.0 as i32)
         .fetch_all(&self.pool)
@@ -1499,15 +1504,34 @@ impl MetadataStore {
             .into_iter()
             .map(|r| {
                 let state_val = r.get::<i8, _>("node_state") as u8;
+                let node_state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
                 let replica_inc = r.get::<u64, _>("node_incarnation");
                 let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
                 let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
-                ReplicaDetail {
-                    node_addr: r.get("node_addr"),
-                    role: r.get::<i8, _>("role") as u8,
-                    is_alive: state_val == NodeState::Alive.as_u8() && incarnation_matches,
-                }
+                let reachable = matches!(node_state, NodeState::Alive | NodeState::Draining);
+                (
+                    ReplicaDetail {
+                        node_addr: r.get("node_addr"),
+                        role: r.get::<i8, _>("role") as u8,
+                        is_alive: reachable && incarnation_matches,
+                    },
+                    node_state,
+                )
             })
+            .collect())
+    }
+
+    /// Get replicas for a (stream, epoch) with node liveness info, ordered by role (Primary first).
+    pub async fn get_replicas_with_liveness(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+        Ok(self
+            .get_replicas_with_node_state(stream_id, epoch)
+            .await?
+            .into_iter()
+            .map(|(detail, _)| detail)
             .collect())
     }
 
@@ -1564,11 +1588,12 @@ impl MetadataStore {
                 "SELECT r.epoch, r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
                         r.node_incarnation, n.incarnation_id AS current_incarnation \
                  FROM stream_replica r \
-                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
                  WHERE r.stream_id = ? AND r.epoch = ? \
                  ORDER BY r.epoch, r.role",
             )
             .bind(NodeState::Alive.as_u8())
+            .bind(NodeState::Draining.as_u8())
             .bind(stream_id.0)
             .bind(unique_epochs[0])
             .fetch_all(&self.pool)
@@ -1578,10 +1603,12 @@ impl MetadataStore {
                 "SELECT r.epoch, r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
                         r.node_incarnation, n.incarnation_id AS current_incarnation \
                  FROM stream_replica r \
-                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ",
+                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (",
             );
             qb.push_bind(NodeState::Alive.as_u8());
-            qb.push(" WHERE r.stream_id = ");
+            qb.push(", ");
+            qb.push_bind(NodeState::Draining.as_u8());
+            qb.push(") WHERE r.stream_id = ");
             qb.push_bind(stream_id.0);
             qb.push(" AND r.epoch IN (");
             let mut separated = qb.separated(", ");
@@ -1599,16 +1626,18 @@ impl MetadataStore {
         for r in replica_rows {
             let epoch = Epoch(r.get::<i32, _>("epoch") as u32);
             let state_val = r.get::<i8, _>("node_state") as u8;
+            let node_state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
             let replica_inc = r.get::<u64, _>("node_incarnation");
             let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
             let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
+            let reachable = matches!(node_state, NodeState::Alive | NodeState::Draining);
             replicas_by_epoch
                 .entry(epoch)
                 .or_default()
                 .push(ReplicaDetail {
                     node_addr: r.get("node_addr"),
                     role: r.get::<i8, _>("role") as u8,
-                    is_alive: state_val == NodeState::Alive.as_u8() && incarnation_matches,
+                    is_alive: reachable && incarnation_matches,
                 });
         }
 
@@ -1730,15 +1759,20 @@ impl MetadataStore {
 
         if let Some(r) = row {
             let ext = Self::map_extent_row(r);
-            let mut replicas = self
-                .get_replicas_with_liveness(stream_id, ext.epoch)
+            let replicas_with_state = self
+                .get_replicas_with_node_state(stream_id, ext.epoch)
                 .await?;
+            let has_strictly_alive = replicas_with_state
+                .iter()
+                .any(|(rep, st)| rep.is_alive && *st == NodeState::Alive);
+            let mut replicas: Vec<ReplicaDetail> = replicas_with_state
+                .into_iter()
+                .map(|(rep, _)| rep)
+                .collect();
             // Stateless S3 cold-read routing: if the extent is Flushed with an S3 key
-            // and all historical replicas are dead/replaced, route to any live ENs.
-            if ext.state == ExtentState::Flushed
-                && ext.s3_key.is_some()
-                && !replicas.iter().any(|r| r.is_alive)
-            {
+            // and no historical replica is strictly Alive (e.g. dead/restarted/draining),
+            // route to any Alive ENs so cold reads steer away from draining nodes.
+            if ext.state == ExtentState::Flushed && ext.s3_key.is_some() && !has_strictly_alive {
                 let alive_nodes = self.get_alive_nodes().await?;
                 for node in alive_nodes {
                     if let Some(existing) = replicas.iter_mut().find(|r| r.node_addr == node.addr) {
@@ -1884,13 +1918,17 @@ impl MetadataStore {
 
         if let Some(r) = sealed_row {
             let ext = Self::map_extent_row(r);
-            let mut replicas = self
-                .get_replicas_with_liveness(stream_id, ext.epoch)
+            let replicas_with_state = self
+                .get_replicas_with_node_state(stream_id, ext.epoch)
                 .await?;
-            if ext.state == ExtentState::Flushed
-                && ext.s3_key.is_some()
-                && !replicas.iter().any(|r| r.is_alive)
-            {
+            let has_strictly_alive = replicas_with_state
+                .iter()
+                .any(|(rep, st)| rep.is_alive && *st == NodeState::Alive);
+            let mut replicas: Vec<ReplicaDetail> = replicas_with_state
+                .into_iter()
+                .map(|(rep, _)| rep)
+                .collect();
+            if ext.state == ExtentState::Flushed && ext.s3_key.is_some() && !has_strictly_alive {
                 let alive_nodes = self.get_alive_nodes().await?;
                 for node in alive_nodes {
                     if let Some(existing) = replicas.iter_mut().find(|r| r.node_addr == node.addr) {
@@ -2011,6 +2049,11 @@ impl MetadataStore {
     }
 
     /// Register (or update) an ExtentNode node including its per-process `incarnation_id`.
+    ///
+    /// If the same `node_id` reconnects with the **same** non-zero `incarnation_id`
+    /// while `Draining`, its `Draining` state is preserved across transient TCP
+    /// reconnects. When the node restarts with a **new** `incarnation_id` (e.g.
+    /// after a rolling software upgrade), it automatically rejoins as `Alive`.
     pub async fn register_node_with_incarnation(
         &self,
         node_id: &str,
@@ -2021,24 +2064,31 @@ impl MetadataStore {
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
         // If another node_id previously owned this exact addr, mark that stale
-        // registration Dead so addr -> Alive node mapping remains unique.
-        sqlx::query("UPDATE node SET state = ? WHERE addr = ? AND node_id != ? AND state = ?")
-            .bind(NodeState::Dead.as_u8())
-            .bind(addr)
-            .bind(node_id)
-            .bind(NodeState::Alive.as_u8())
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "expire stale node_id sharing addr",
-            })?;
+        // registration Dead so addr -> Alive/Draining node mapping remains unique.
+        sqlx::query(
+            "UPDATE node SET state = ? WHERE addr = ? AND node_id != ? AND state IN (?, ?)",
+        )
+        .bind(NodeState::Dead.as_u8())
+        .bind(addr)
+        .bind(node_id)
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "expire stale node_id sharing addr",
+        })?;
 
+        // NOTE: In MySQL `ON DUPLICATE KEY UPDATE`, assignments are evaluated left-to-right.
+        // `state` MUST appear before `incarnation_id` so the conditional compares against
+        // the previously persisted `incarnation_id`.
         sqlx::query(
             "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, availability_zone, placement_group, incarnation_id) \
              VALUES (?, ?, ?, NOW(3), ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
-             last_heartbeat = NOW(3), state = VALUES(state), \
+             last_heartbeat = NOW(3), \
+             state = IF(state = ? AND incarnation_id != 0 AND incarnation_id = VALUES(incarnation_id), state, VALUES(state)), \
              availability_zone = VALUES(availability_zone), \
              placement_group = VALUES(placement_group), \
              incarnation_id = VALUES(incarnation_id)",
@@ -2050,6 +2100,7 @@ impl MetadataStore {
         .bind(availability_zone)
         .bind(placement_group)
         .bind(incarnation_id)
+        .bind(NodeState::Draining.as_u8())
         .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -2059,29 +2110,34 @@ impl MetadataStore {
     }
 
     /// Update heartbeat timestamp for a node and restore it to Alive if it was
-    /// transiently marked Dead, ONLY when no other `Alive` `node_id` currently
-    /// owns the same `addr` (`CARBON-013`).
+    /// transiently marked Dead, ONLY when no other `Alive`/`Draining` `node_id`
+    /// currently owns the same `addr` (`CARBON-013`).
+    ///
+    /// A `Draining` node refreshes `last_heartbeat` while strictly preserving
+    /// `state = Draining` (never revived to `Alive` by heartbeats).
     ///
     /// Uses a two-step approach to avoid InnoDB deadlocks under concurrent
     /// heartbeats:
     /// 1. Fast path (steady state): point-lookup `UPDATE` on `PRIMARY KEY (node_id)`
-    ///    guarded by `AND state = Alive`, acquiring a single record lock with no
-    ///    peer-row scan.
+    ///    guarded by `AND state IN (Alive, Draining)`, acquiring a single record lock
+    ///    with no peer-row scan.
     /// 2. Slow path (node currently `Dead`, absent, or updated in the same ms):
     ///    non-locking lookup of `(addr, state)`, followed (only when `Dead`) by an
     ///    `addr`-scoped `SELECT ... WHERE addr = ? FOR UPDATE` + conditional revival
     ///    in a short transaction so concurrent same-`addr` revivals serialize on
     ///    `idx_node_addr` without locking unrelated nodes.
     pub async fn update_heartbeat(&self, node_id: &str) -> Result<(), StorageError> {
-        let res =
-            sqlx::query("UPDATE node SET last_heartbeat = NOW(3) WHERE node_id = ? AND state = ?")
-                .bind(node_id)
-                .bind(NodeState::Alive.as_u8())
-                .execute(&self.pool)
-                .await
-                .context(DatabaseSnafu {
-                    message: "update_heartbeat",
-                })?;
+        let res = sqlx::query(
+            "UPDATE node SET last_heartbeat = NOW(3) WHERE node_id = ? AND state IN (?, ?)",
+        )
+        .bind(node_id)
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "update_heartbeat",
+        })?;
 
         if res.rows_affected() > 0 {
             return Ok(());
@@ -2097,7 +2153,8 @@ impl MetadataStore {
         let Some(row) = row else {
             return Ok(());
         };
-        if row.get::<i8, _>("state") as u8 == NodeState::Alive.as_u8() {
+        let state = row.get::<i8, _>("state") as u8;
+        if state == NodeState::Alive.as_u8() || state == NodeState::Draining.as_u8() {
             return Ok(());
         }
         let addr: String = row.get("addr");
@@ -2117,15 +2174,17 @@ impl MetadataStore {
                 message: "update_heartbeat lock addr rows",
             })?;
 
-        let self_present = rows
-            .iter()
-            .any(|r| r.get::<String, _>("node_id") == node_id);
+        let self_is_dead = rows.iter().any(|r| {
+            r.get::<String, _>("node_id") == node_id
+                && r.get::<i8, _>("state") as u8 == NodeState::Dead.as_u8()
+        });
         let active_peer_exists = rows.iter().any(|r| {
+            let st = r.get::<i8, _>("state") as u8;
             r.get::<String, _>("node_id") != node_id
-                && r.get::<i8, _>("state") as u8 == NodeState::Alive.as_u8()
+                && (st == NodeState::Alive.as_u8() || st == NodeState::Draining.as_u8())
         });
 
-        if self_present && !active_peer_exists {
+        if self_is_dead && !active_peer_exists {
             sqlx::query("UPDATE node SET last_heartbeat = NOW(3), state = ? WHERE node_id = ?")
                 .bind(NodeState::Alive.as_u8())
                 .bind(node_id)
@@ -2142,7 +2201,7 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// Get all alive nodes.
+    /// Get all alive nodes (eligible for new placements; excludes `Draining` and `Dead`).
     pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
@@ -2160,14 +2219,17 @@ impl MetadataStore {
 
     /// Get nodes whose last_heartbeat is older than 1.5x their declared interval
     /// using millisecond-accurate `NOW(3)` / `MICROSECOND` arithmetic.
+    /// Includes both `Alive` and `Draining` nodes so a node that crashes or is
+    /// forcefully reclaimed mid-drain transitions to `Dead`.
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
              FROM node \
-             WHERE state = ? \
+             WHERE state IN (?, ?) \
              AND last_heartbeat < NOW(3) - INTERVAL (heartbeat_interval_ms * 1500) MICROSECOND",
         )
         .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -2188,6 +2250,498 @@ impl MetadataStore {
                 message: "mark_node_dead",
             })?;
         Ok(())
+    }
+
+    /// Resolve a node by `node_id` first, falling back to `addr` (preferring an
+    /// `Alive` or `Draining` registration over historical `Dead` rows).
+    pub async fn resolve_node(&self, target: &str) -> Result<Option<NodeRow>, StorageError> {
+        let by_id = sqlx::query(
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node WHERE node_id = ?",
+        )
+        .bind(target)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "resolve_node (by node_id)",
+        })?;
+        if let Some(row) = by_id {
+            return Ok(Some(Self::map_node_row(row)));
+        }
+
+        let by_addr = sqlx::query(
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node WHERE addr = ? \
+             ORDER BY CASE WHEN state IN (?, ?) THEN 0 ELSE 1 END, last_heartbeat DESC",
+        )
+        .bind(target)
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "resolve_node (by addr)",
+        })?;
+
+        let live_matches: Vec<NodeRow> = by_addr
+            .iter()
+            .filter(|r| {
+                let st = r.get::<i8, _>("state") as u8;
+                st == NodeState::Alive.as_u8() || st == NodeState::Draining.as_u8()
+            })
+            .map(|r| NodeRow {
+                node_id: r.get("node_id"),
+                addr: r.get("addr"),
+                heartbeat_interval_ms: r.get("heartbeat_interval_ms"),
+                state: NodeState::from_u8(r.get::<i8, _>("state") as u8)
+                    .unwrap_or(NodeState::Unspecified),
+                availability_zone: r.get("availability_zone"),
+                placement_group: r.get("placement_group"),
+            })
+            .collect();
+        if live_matches.len() > 1 {
+            return Err(InternalSnafu {
+                message: format!(
+                    "ambiguous node address '{target}' matched {} active registrations; specify node_id",
+                    live_matches.len()
+                ),
+            }
+            .build());
+        }
+        if let Some(first) = live_matches.into_iter().next() {
+            return Ok(Some(first));
+        }
+
+        Ok(by_addr.into_iter().next().map(Self::map_node_row))
+    }
+
+    /// Transition an `Alive` node to `Draining` (idempotent if already `Draining`).
+    /// Rejects `Dead` or unknown nodes with a clear error.
+    pub async fn mark_node_draining(&self, node_id: &str) -> Result<NodeRow, StorageError> {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "mark_node_draining acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "mark_node_draining begin transaction",
+        })?;
+
+        let row = sqlx::query(
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node WHERE node_id = ? FOR UPDATE",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "mark_node_draining select",
+        })?;
+
+        let Some(row) = row else {
+            return Err(InternalSnafu {
+                message: format!("extent node '{node_id}' not found"),
+            }
+            .build());
+        };
+        let mut node = Self::map_node_row(row);
+        match node.state {
+            NodeState::Alive => {
+                sqlx::query("UPDATE node SET state = ? WHERE node_id = ?")
+                    .bind(NodeState::Draining.as_u8())
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "mark_node_draining update",
+                    })?;
+                node.state = NodeState::Draining;
+            }
+            NodeState::Draining => {}
+            other => {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "cannot isolate node '{node_id}' in state {} (expected Alive or Draining)",
+                        other
+                    ),
+                }
+                .build());
+            }
+        }
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "mark_node_draining commit",
+        })?;
+        Ok(node)
+    }
+
+    /// Transition a `Draining` node back to `Alive` (idempotent if already `Alive`).
+    /// Rejects `Dead` or unknown nodes, and refuses revival if another `Alive`/`Draining`
+    /// node currently owns the same `addr`.
+    pub async fn mark_node_alive_from_draining(
+        &self,
+        node_id: &str,
+    ) -> Result<NodeRow, StorageError> {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "mark_node_alive_from_draining acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "mark_node_alive_from_draining begin transaction",
+        })?;
+
+        let row = sqlx::query(
+            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+             FROM node WHERE node_id = ? FOR UPDATE",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "mark_node_alive_from_draining select",
+        })?;
+
+        let Some(row) = row else {
+            return Err(InternalSnafu {
+                message: format!("extent node '{node_id}' not found"),
+            }
+            .build());
+        };
+        let mut node = Self::map_node_row(row);
+        match node.state {
+            NodeState::Alive => {}
+            NodeState::Draining => {
+                let peers =
+                    sqlx::query("SELECT node_id, state FROM node WHERE addr = ? FOR UPDATE")
+                        .bind(&node.addr)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .context(DatabaseSnafu {
+                            message: "mark_node_alive_from_draining lock addr peers",
+                        })?;
+                let peer_conflict = peers.iter().any(|r| {
+                    let st = r.get::<i8, _>("state") as u8;
+                    r.get::<String, _>("node_id") != node_id
+                        && (st == NodeState::Alive.as_u8() || st == NodeState::Draining.as_u8())
+                });
+                if peer_conflict {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "cannot unisolate node '{node_id}': another active node already owns addr {}",
+                            node.addr
+                        ),
+                    }
+                    .build());
+                }
+                sqlx::query("UPDATE node SET state = ?, last_heartbeat = NOW(3) WHERE node_id = ?")
+                    .bind(NodeState::Alive.as_u8())
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "mark_node_alive_from_draining update",
+                    })?;
+                node.state = NodeState::Alive;
+            }
+            other => {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "cannot unisolate node '{node_id}' in state {} (expected Draining or Alive)",
+                        other
+                    ),
+                }
+                .build());
+            }
+        }
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "mark_node_alive_from_draining commit",
+        })?;
+        Ok(node)
+    }
+
+    /// Return distinct `(stream_id, epoch)` pairs for `Active` extents that have a
+    /// matching-incarnation replica hosted on `node_addr` (Primary or Secondary).
+    pub async fn get_active_streams_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT e.stream_id, e.epoch \
+             FROM extent e \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE r.node_addr = ? \
+               AND e.state = ? \
+               AND (r.node_incarnation = 0 OR n.incarnation_id IS NULL OR r.node_incarnation = n.incarnation_id) \
+             ORDER BY e.stream_id ASC",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(node_addr)
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_active_streams_on_node",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                )
+            })
+            .collect())
+    }
+
+    /// Return distinct `(stream_id, epoch)` pairs for `Active` extents that have any
+    /// matching-incarnation replica on a `Draining` node (used by `heartbeat_checker`
+    /// as the background self-healing sweep).
+    pub async fn get_active_streams_on_draining_nodes(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT e.stream_id, e.epoch \
+             FROM extent e \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+             WHERE e.state = ? \
+               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+             ORDER BY e.stream_id ASC",
+        )
+        .bind(NodeState::Draining.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_active_streams_on_draining_nodes",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                )
+            })
+            .collect())
+    }
+
+    /// Check whether any replica of `(stream_id, epoch)` currently resides on a
+    /// `Draining` node (used by `repair_unready_extents`).
+    pub async fn has_draining_replica(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        let row = sqlx::query(
+            "SELECT 1 \
+             FROM stream_replica r \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+             WHERE r.stream_id = ? AND r.epoch = ? \
+             LIMIT 1",
+        )
+        .bind(NodeState::Draining.as_u8())
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "has_draining_replica",
+        })?;
+        Ok(row.is_some())
+    }
+
+    /// Return non-empty `Sealed` (unflushed) S3 extents that have a matching-incarnation
+    /// replica on `node_addr`.
+    pub async fn get_unflushed_sealed_s3_extents_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<StaleExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT e.stream_id, e.extent_id, e.epoch, e.start_offset, e.end_offset \
+             FROM extent e \
+             INNER JOIN stream s ON e.stream_id = s.stream_id \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE r.node_addr = ? \
+               AND s.storage_class = 0 \
+               AND e.state = ? \
+               AND e.start_offset < e.end_offset \
+               AND (r.node_incarnation = 0 OR n.incarnation_id IS NULL OR r.node_incarnation = n.incarnation_id) \
+             ORDER BY e.stream_id ASC, e.extent_id ASC",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(node_addr)
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_unflushed_sealed_s3_extents_on_node",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| StaleExtentRow {
+                stream_id: StreamId(row.get::<u32, _>("stream_id")),
+                extent_id: ExtentId(row.get::<i64, _>("extent_id") as u32),
+                epoch: Epoch(row.get::<i32, _>("epoch") as u32),
+                start_offset: row.get::<i64, _>("start_offset") as u64,
+                end_offset: row.get::<i64, _>("end_offset") as u64,
+            })
+            .collect())
+    }
+
+    /// Describe one node (matched by `node_id` or `addr`) or all registered nodes,
+    /// including heartbeat age, live metrics, active Primary/Secondary counts,
+    /// unflushed sealed S3 extent counts, and per-node drain safety status.
+    pub async fn describe_nodes(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Vec<NodeDetail>, StorageError> {
+        let target_id: Option<String> = match target.filter(|t| !t.is_empty()) {
+            Some(t) => match self.resolve_node(t).await? {
+                Some(n) => Some(n.node_id),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+
+        let node_rows = if let Some(ref nid) = target_id {
+            sqlx::query(
+                "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, \
+                        placement_group, incarnation_id, \
+                        GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
+                 FROM node WHERE node_id = ?",
+            )
+            .bind(nid)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, \
+                        placement_group, incarnation_id, \
+                        GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
+                 FROM node ORDER BY node_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+        }
+        .context(DatabaseSnafu {
+            message: "describe_nodes (nodes)",
+        })?;
+
+        if node_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let all_metrics = self.get_all_node_metrics().await?;
+
+        // Active Primary / Secondary counts per live/draining node_id.
+        let active_rows = sqlx::query(
+            "SELECT n.node_id, \
+                    CAST(SUM(CASE WHEN r.role = 0 THEN 1 ELSE 0 END) AS SIGNED) AS primary_cnt, \
+                    CAST(SUM(CASE WHEN r.role > 0 THEN 1 ELSE 0 END) AS SIGNED) AS secondary_cnt \
+             FROM extent e \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE e.state = ? \
+               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+             GROUP BY n.node_id",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_nodes (active counts)",
+        })?;
+        let mut active_counts: HashMap<String, (u32, u32)> = HashMap::new();
+        for r in active_rows {
+            let nid: String = r.get("node_id");
+            let p = r.get::<i64, _>("primary_cnt").max(0) as u32;
+            let s = r.get::<i64, _>("secondary_cnt").max(0) as u32;
+            active_counts.insert(nid, (p, s));
+        }
+
+        // Unflushed non-empty Sealed S3 extents per live/draining node_id.
+        let sealed_rows = sqlx::query(
+            "SELECT n.node_id, \
+                    COUNT(DISTINCT CONCAT(e.stream_id, ':', e.extent_id)) AS sealed_cnt \
+             FROM extent e \
+             INNER JOIN stream s ON e.stream_id = s.stream_id \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE s.storage_class = 0 \
+               AND e.state = ? \
+               AND e.start_offset < e.end_offset \
+               AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+             GROUP BY n.node_id",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_nodes (sealed counts)",
+        })?;
+        let mut sealed_counts: HashMap<String, u32> = HashMap::new();
+        for r in sealed_rows {
+            let nid: String = r.get("node_id");
+            let cnt = r.get::<i64, _>("sealed_cnt").max(0) as u32;
+            sealed_counts.insert(nid, cnt);
+        }
+
+        let mut details = Vec::with_capacity(node_rows.len());
+        for r in node_rows {
+            let node_id: String = r.get("node_id");
+            let addr: String = r.get("addr");
+            let heartbeat_interval_ms = r.get::<i32, _>("heartbeat_interval_ms").max(0) as u32;
+            let state_val = r.get::<i8, _>("state") as u8;
+            let state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+            let availability_zone: String = r.get("availability_zone");
+            let placement_group: String = r.get("placement_group");
+            let incarnation_id: u64 = r.get("incarnation_id");
+            let hb_age_us = r.get::<i64, _>("hb_age_us").max(0) as u64;
+            let last_heartbeat_age_ms = hb_age_us / 1000;
+
+            let (active_primary_count, active_secondary_count) =
+                active_counts.get(&node_id).copied().unwrap_or((0, 0));
+            let unflushed_sealed_s3_count = sealed_counts.get(&node_id).copied().unwrap_or(0);
+
+            let (at_risk_sealed_s3_count, drain_safe) = if state == NodeState::Dead {
+                (0, true)
+            } else {
+                let safety = self.get_cluster_drain_safety(Some(&node_id)).await?;
+                (
+                    safety.at_risk_sealed_s3_extents,
+                    safety.is_safe() && active_primary_count == 0 && active_secondary_count == 0,
+                )
+            };
+
+            details.push(NodeDetail {
+                metrics: all_metrics.get(&node_id).copied(),
+                node_id,
+                addr,
+                state,
+                availability_zone,
+                placement_group,
+                incarnation_id,
+                heartbeat_interval_ms,
+                last_heartbeat_age_ms,
+                active_primary_count,
+                active_secondary_count,
+                unflushed_sealed_s3_count,
+                at_risk_sealed_s3_count,
+                drain_safe,
+            });
+        }
+
+        Ok(details)
     }
 
     // ── Node metrics persistence ──
@@ -3195,6 +3749,8 @@ impl MetadataStore {
             let cnt = r.get::<i64, _>("cnt").max(0) as u64;
             if state == NodeState::Alive.as_u8() {
                 snap.nodes_alive += cnt;
+            } else if state == NodeState::Draining.as_u8() {
+                snap.nodes_draining += cnt;
             } else {
                 snap.nodes_dead += cnt;
             }
