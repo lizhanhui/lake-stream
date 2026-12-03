@@ -18,7 +18,25 @@ enum OutputFormat {
 #[command(
     name = "lsctl",
     version,
-    about = "Lake Stream cluster administration CLI"
+    about = "Lake Stream cluster administration CLI",
+    after_help = "\
+EXAMPLES:
+  # List all registered ExtentNodes
+  lsctl --sm-addr 127.0.0.1:9800 describe extent-node
+
+  # Inspect a specific ExtentNode, stream, or extent
+  lsctl describe node en-1
+  lsctl describe stream my-stream --count 10
+  lsctl describe extent my-stream 1
+
+  # Gracefully isolate an ExtentNode and wait until safe to stop/upgrade/reclaim
+  lsctl isolate extent-node en-1 --wait --timeout 120
+
+  # Return a Draining ExtentNode back to Alive without restarting
+  lsctl unisolate en-1
+
+  # Use LS_SM_ADDR (comma-separated for HA failover) with JSON output
+  LS_SM_ADDR=10.0.0.1:9800,10.0.0.2:9800 lsctl -o json describe node"
 )]
 struct Cli {
     /// StreamManager TCP address(es), comma-separated for failover.
@@ -52,14 +70,38 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Inspect cluster resources (extent-node, stream, extent).
-    #[command(visible_alias = "desc")]
+    #[command(
+        visible_alias = "desc",
+        after_help = "\
+EXAMPLES:
+  lsctl describe extent-node
+  lsctl describe node en-1
+  lsctl describe stream my-stream
+  lsctl describe stream 42 --count 5
+  lsctl describe extent my-stream 1"
+    )]
     Describe {
         #[command(subcommand)]
         resource: DescribeResource,
     },
     /// Isolate an ExtentNode (Alive -> Draining) and fail over its active streams.
+    #[command(after_help = "\
+EXAMPLES:
+  # Trigger immediate isolation and return summary
+  lsctl isolate en-1
+  lsctl isolate extent-node 10.0.0.11:9801
+
+  # Isolate and block until active extents == 0, sealed S3 extents are flushed, and drain_safe == true
+  lsctl isolate en-1 --wait --timeout 120 --poll-interval-ms 500
+
+  # Script-friendly JSON output (exits 0 only when fully drained, non-zero on timeout or node death)
+  lsctl -o json isolate en-1 --wait")]
     Isolate(IsolateArgs),
     /// Return a Draining ExtentNode back to Alive.
+    #[command(after_help = "\
+EXAMPLES:
+  lsctl unisolate en-1
+  lsctl unisolate extent-node 10.0.0.11:9801")]
     Unisolate(UnisolateArgs),
 }
 

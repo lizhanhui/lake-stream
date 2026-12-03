@@ -256,7 +256,7 @@ lsctl --sm-addr 127.0.0.1:9800 unisolate en-1
 LS_SM_ADDR=10.0.0.1:9800,10.0.0.2:9800 lsctl -o json describe extent-node
 ```
 
-`ExtentNode` also automatically calls `IsolateNode` on `SIGTERM` / `SIGINT` (`shutdown_isolate_timeout_secs`, default `10s`; Helm `extentNode.shutdownIsolateTimeoutSecs: 15`) while its TCP listener is still serving Phase 1/2 seal RPCs, then drains in-flight S3 uploads before exiting. Planned drains preserve full redundancy for `RF = 1/2` (`quorum == RF`) and allow degraded-quorum evacuation for `RF >= 3` with automatic re-expansion back to full `RF` once capacity returns. See [docs/plan/graceful-restart.md](docs/plan/graceful-restart.md) for the full decommissioning design.
+`ExtentNode` also automatically calls `IsolateNode` on `SIGTERM` / `SIGINT` (`shutdown_isolate_timeout_secs`, default `10s`; Helm `extentNode.shutdownIsolateTimeoutSecs: 15`) while its TCP listener is still serving Phase 1/2 seal RPCs, then drains in-flight S3 uploads before exiting. Planned drains preserve full redundancy for `RF = 1/2` (`quorum == RF`) and allow degraded-quorum evacuation for `RF >= 3` with automatic re-expansion back to full `RF` once capacity returns. See [docs/lsctl.md](docs/lsctl.md) for the full CLI usage guide and [docs/plan/graceful-restart.md](docs/plan/graceful-restart.md) for the decommissioning design.
 
 ### Run Tests
 
