@@ -223,9 +223,10 @@ pub async fn check_expired_and_recover_with_lease(
     // - Include healthy streams hosting a replica on a `Draining` node when enough
     //   strictly `Alive` peers exist for the stream's configured `RF/2 + 1` quorum
     //   (C2: never use degraded epoch's replica count as the quorum threshold).
-    // - When no node is currently `Draining`, gently auto-re-expand degraded epochs
-    //   (`replicas.len() < configured_rf`) back to full `RF` once `cluster_alive_nodes >= configured_rf`
-    //   (I3 Option A, capped per tick to avoid failover bursts).
+    // - Gently auto-re-expand degraded epochs (`alive_count < configured_rf`) back
+    //   to full `RF` once `cluster_alive_nodes >= configured_rf` (capped per tick
+    //   to avoid failover bursts). Placement strictly uses `NodeState::Alive` nodes,
+    //   so an unrelated `Draining` node never blocks cluster-wide re-expansion (ISO-6).
     const MAX_REEXPANSIONS_PER_TICK: usize = 4;
 
     // Batch-load `(stream_id, epoch, replication_factor)` in a single query (`R2-7`)
@@ -239,13 +240,6 @@ pub async fn check_expired_and_recover_with_lease(
                 std::collections::HashSet::new()
             }
         };
-    let has_draining_nodes = match store.has_any_draining_node().await {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("heartbeat checker: has_any_draining_node failed: {e}");
-            !draining_streams.is_empty()
-        }
-    };
     let alive_nodes = match store.get_alive_nodes().await {
         Ok(nodes) => nodes,
         Err(e) => {
@@ -254,12 +248,13 @@ pub async fn check_expired_and_recover_with_lease(
         }
     };
     let cluster_alive_nodes = alive_nodes.len();
-    // Per-tick cache of fast TCP reachability probes for extra `Alive` nodes
-    // considered for `ReexpandDegraded`. Prevents sealing a healthy degraded
-    // epoch onto a recently crashed node whose heartbeat has not yet expired
-    // (including across multi-SM setups where another SM handled the initial seal).
-    let mut reexpand_probe_cache: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
+    let alive_by_addr: std::collections::HashMap<&str, &crate::metadata::NodeRow> =
+        alive_nodes.iter().map(|n| (n.addr.as_str(), n)).collect();
+    // Per-tick cache of fast TCP reachability probes for strictly-`Alive` nodes
+    // used by both `DrainEvacuation` (Model 1 Secondary skip verification) and
+    // `ReexpandDegraded` (preventing sealing a healthy degraded epoch onto a
+    // recently crashed node whose heartbeat has not yet expired).
+    let probe_cache = tokio::sync::Mutex::new(std::collections::HashMap::<String, bool>::new());
 
     #[derive(Clone, Copy)]
     enum SweepReason {
@@ -317,18 +312,49 @@ pub async fn check_expired_and_recover_with_lease(
         }
 
         // Healthy stream on a `Draining` node: use configured RF quorum (C2).
+        // Unified Model 1 rule (ISO-5): share the same RF >= 3 Secondary skip
+        // predicate (+ suspect/TCP reachability check) with `IsolateNode`
+        // (`Planned` and `Panic`) so background ticks never degrade quorum-safe
+        // `RF >= 3` Secondaries when no spare `Alive` node exists.
         if draining_streams.contains(&(stream_id, epoch)) {
             let rf_quorum = configured_rf / 2 + 1;
             if cluster_alive_nodes >= rf_quorum {
-                work.push(SweepItem {
-                    stream_id,
-                    epoch,
-                    primary_alive,
-                    alive_count,
-                    target_rf: configured_rf,
-                    quorum: rf_quorum,
-                    reason: SweepReason::DrainEvacuation,
-                });
+                let skip_secondary = if cluster_alive_nodes < configured_rf {
+                    match store.get_replicas_with_node_state(stream_id, epoch).await {
+                        Ok(replicas_with_state) => {
+                            sm_store
+                                .should_skip_draining_secondary_evacuation_verified(
+                                    &replicas_with_state,
+                                    configured_rf,
+                                    &alive_nodes,
+                                    &alive_by_addr,
+                                    &probe_cache,
+                                    None,
+                                )
+                                .await
+                        }
+                        Err(e) => {
+                            warn!(
+                                "heartbeat checker: get_replicas_with_node_state({}, {}) failed during drain check: {e}",
+                                stream_id, epoch
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !skip_secondary {
+                    work.push(SweepItem {
+                        stream_id,
+                        epoch,
+                        primary_alive,
+                        alive_count,
+                        target_rf: configured_rf,
+                        quorum: rf_quorum,
+                        reason: SweepReason::DrainEvacuation,
+                    });
+                }
             }
             continue;
         }
@@ -336,12 +362,12 @@ pub async fn check_expired_and_recover_with_lease(
         // Healthy degraded epoch (`alive_count < configured_rf` — covering both
         // degraded replica lists `replicas.len() < configured_rf` and in-place
         // Secondary restarts whose old incarnation is dead while the node rejoined
-        // with a new incarnation, P1-6): when no node is actively draining and full
-        // RF capacity has genuinely returned, gently re-expand. Guard against
-        // sealing a healthy degraded stream onto a node that just crashed and has
-        // not yet expired its heartbeat (`is_node_suspect` + fast cached TCP probe).
-        if !has_draining_nodes
-            && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK
+        // with a new incarnation, P1-6): when full RF capacity of strictly-`Alive`
+        // nodes is genuinely available (even if an unrelated node is `Draining`,
+        // ISO-6), gently re-expand. Guard against sealing a healthy degraded stream
+        // onto a node that just crashed and has not yet expired its heartbeat
+        // (`is_node_suspect` + fast cached TCP probe).
+        if reexpansions_queued < MAX_REEXPANSIONS_PER_TICK
             && alive_count < configured_rf
             && cluster_alive_nodes >= configured_rf
         {
@@ -353,25 +379,10 @@ pub async fn check_expired_and_recover_with_lease(
                 {
                     continue;
                 }
-                if sm_store.is_node_suspect(node) {
-                    continue;
-                }
-                let reachable = if let Some(&cached) = reexpand_probe_cache.get(&node.addr) {
-                    cached
-                } else {
-                    let ok = tokio::time::timeout(
-                        Duration::from_millis(150),
-                        tokio::net::TcpStream::connect(&node.addr),
-                    )
+                if sm_store
+                    .is_alive_peer_reachable_cached(&node.addr, &alive_by_addr, &probe_cache)
                     .await
-                    .is_ok_and(|res| res.is_ok());
-                    if !ok {
-                        sm_store.mark_addrs_suspect(std::slice::from_ref(&node.addr));
-                    }
-                    reexpand_probe_cache.insert(node.addr.clone(), ok);
-                    ok
-                };
-                if reachable {
+                {
                     reachable_for_reexpand += 1;
                     if reachable_for_reexpand >= configured_rf {
                         break;

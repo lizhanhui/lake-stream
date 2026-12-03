@@ -277,6 +277,27 @@ impl Allocator {
             .build());
         }
         let alive = self.store.get_alive_nodes().await?;
+        self.select_from_candidates(alive, desired, min_count, exclude_addrs)
+            .await
+    }
+
+    /// Score and fault-domain-select up to `desired` nodes from a pre-fetched
+    /// candidate pool (`alive`), preferring non-excluded, non-suspect nodes.
+    /// Used both by [`Self::pick_nodes_excluding`] and lazily as the concurrent-
+    /// isolation fallback in `SealMode::PlannedEvacuation` (ISO-10).
+    pub async fn select_from_candidates(
+        &self,
+        alive: Vec<NodeRow>,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        if desired == 0 || min_count == 0 {
+            return Err(InternalSnafu {
+                message: "replication_factor must be >= 1",
+            }
+            .build());
+        }
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
             .filter(|n| {

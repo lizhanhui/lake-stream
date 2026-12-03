@@ -552,6 +552,12 @@ fn print_isolate_result(res: &IsolateNodeResult) {
         res.at_risk_sealed_s3_extents
     );
     println!("Drain Safe:                 {}", res.drain_safe);
+    if res.drain_safe && res.remaining_active_extents > 0 {
+        println!(
+            "Note:                       {} quorum-safe RF>=3 secondary extent(s) kept intact for 0-bump drain",
+            res.remaining_active_extents
+        );
+    }
 }
 
 async fn resolve_stream_and_describe(
@@ -568,11 +574,7 @@ async fn resolve_stream_and_describe(
 }
 
 fn is_node_fully_drained(node: &NodeDetail) -> bool {
-    node.state == NodeState::Draining
-        && node.active_primary_count == 0
-        && node.active_secondary_count == 0
-        && node.unflushed_sealed_s3_count == 0
-        && node.drain_safe
+    node.state == NodeState::Draining && node.active_primary_count == 0 && node.drain_safe
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
@@ -747,12 +749,12 @@ async fn run(cli: Cli) -> Result<(), String> {
                             node.at_risk_sealed_s3_count,
                             node.drain_safe
                         );
-                        // In `Panic` mode on a dense node (>1 SM pass of under-quorum
-                        // streams), re-issue `isolate_node_with_mode(Panic)` so SM
-                        // keeps sealing remaining active streams into `SealedOnly`
-                        // (`heartbeat_checker` only sweeps in `Planned` mode — P2-2).
-                        if mode == IsolateMode::Panic
-                            && (node.active_primary_count > 0 || node.active_secondary_count > 0)
+                        // Re-issue `isolate_node_with_mode` on dense nodes (>1 SM
+                        // pass) whenever blocking active extents remain (Primaries,
+                        // evacuable Secondaries when a spare node exists, or
+                        // under-quorum streams in `Panic` mode).
+                        if node.active_primary_count > 0
+                            || (node.active_secondary_count > 0 && !node.drain_safe)
                         {
                             let _ = active_client
                                 .isolate_node_with_mode(&isolate_res.node_id, mode)

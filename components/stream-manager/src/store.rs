@@ -2609,7 +2609,11 @@ impl StreamManagerStore {
         let storage_class = stream_row.storage_class;
         let enable_extent_pool = stream_row.enable_extent_pool;
         let quorum = replication_factor / 2 + 1;
-        let planned_candidates = if mode == SealMode::PlannedEvacuation {
+        // ISO-10: Check `get_alive_nodes()` once before Phase 1 (skipping the
+        // expensive load-scoring `allocator.pick_nodes()` DB queries on the common
+        // path). Only lazily score `planned_alive_nodes` if concurrent isolation
+        // drops fresh `Alive` nodes below quorum mid-Phase-1 (R2-5).
+        let planned_alive_nodes = if mode == SealMode::PlannedEvacuation {
             let alive_nodes = self.store.get_alive_nodes().await?;
             if alive_nodes.len() < quorum {
                 return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
@@ -2618,17 +2622,22 @@ impl StreamManagerStore {
                     available_alive: alive_nodes.len(),
                 });
             }
-            match self.allocator.pick_nodes(replication_factor, quorum).await {
-                Ok(picked) => Some(picked),
-                Err(_) => {
-                    return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
-                        configured_rf: replication_factor,
-                        required_quorum: quorum,
-                        available_alive: self.store.get_alive_nodes().await?.len(),
-                    });
+            Some(alive_nodes)
+        } else {
+            // ISO-8: When a stream is already paused `SealedOnly` (no Active extent)
+            // and fewer than `quorum` Alive nodes exist, fail fast before Phase 1 so
+            // repeated client retries never trigger wasted EN seal probes.
+            if !has_active_extent {
+                let alive_count = self.store.get_alive_nodes().await?.len();
+                if alive_count < quorum {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "need at least {quorum} alive ExtentNode nodes (desired {replication_factor}) to reopen SealedOnly stream {stream_id}, but only {alive_count} available"
+                        ),
+                    }
+                    .build());
                 }
             }
-        } else {
             None
         };
 
@@ -2720,17 +2729,25 @@ impl StreamManagerStore {
         {
             Ok(fresh) => fresh,
             Err(alloc_err) => {
-                if let Some(prepicked) = planned_candidates {
-                    let surviving: Vec<_> = prepicked
+                if let Some(prepicked_alive) = planned_alive_nodes {
+                    let surviving: Vec<_> = prepicked_alive
                         .into_iter()
                         .filter(|n| !failed_addrs.iter().any(|f| f == &n.addr))
                         .collect();
                     if surviving.len() >= quorum {
                         warn!(
-                            "seal_and_advance_epoch_planned: concurrent isolation reduced Alive peers below quorum ({quorum}) for stream {stream_id} during Phase 1; using {} pre-selected candidate(s) to keep stream writable",
+                            "seal_and_advance_epoch_planned: concurrent isolation reduced Alive peers below quorum ({quorum}) for stream {stream_id} during Phase 1; lazily selecting from {} pre-Phase-1 candidate(s) to keep stream writable",
                             surviving.len()
                         );
-                        surviving
+                        self.allocator
+                            .select_from_candidates(
+                                surviving,
+                                replication_factor,
+                                quorum,
+                                &failed_addrs,
+                            )
+                            .await
+                            .map_err(|_| alloc_err)?
                     } else {
                         return Err(alloc_err);
                     }
