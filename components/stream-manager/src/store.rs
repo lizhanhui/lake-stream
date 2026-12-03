@@ -727,6 +727,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::DescribeNode => self.handle_describe_node(frame).await,
             Opcode::IsolateNode => self.handle_isolate_node(frame).await,
             Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
+            Opcode::HealReplica => self.handle_heal_replica(frame).await,
             Opcode::UpdateExtent => self.handle_extent_update(frame).await,
             Opcode::ReportExtents
             | Opcode::RegisterExtent
@@ -2429,7 +2430,12 @@ impl StreamManagerStore {
         expected_epoch: Epoch,
     ) -> Result<(Epoch, Offset, String), StorageError> {
         match self
-            .seal_and_advance_epoch_with_mode(stream_id, expected_epoch, SealMode::FailureRecovery)
+            .seal_and_advance_epoch_with_mode(
+                stream_id,
+                expected_epoch,
+                SealMode::FailureRecovery,
+                &[],
+            )
             .await?
         {
             PlannedSealOutcome::Sealed {
@@ -2458,6 +2464,7 @@ impl StreamManagerStore {
             stream_id,
             expected_epoch,
             SealMode::PlannedEvacuation,
+            &[],
         )
         .await
     }
@@ -2467,6 +2474,7 @@ impl StreamManagerStore {
         stream_id: StreamId,
         expected_epoch: Epoch,
         mode: SealMode,
+        extra_exclude_addrs: &[String],
     ) -> Result<PlannedSealOutcome, StorageError> {
         let seal_t0 = Instant::now();
         let current_epoch = self.store.get_stream_epoch(stream_id).await?;
@@ -2721,10 +2729,18 @@ impl StreamManagerStore {
 
         // Pick new replica set BEFORE touching the DB so an allocation error
         // never mutates stream.epoch. Exclude replicas that just failed/timed out
-        // during Phase 1 so a frozen/partitioned node isn't picked before HB expiry.
+        // during Phase 1 (plus any caller-supplied `extra_exclude_addrs`, e.g.,
+        // stalled minority secondaries on `N > RF` HealReplica) so a frozen or
+        // asymmetrically partitioned node isn't picked before HB expiry.
+        let mut exclude_addrs = failed_addrs.clone();
+        for addr in extra_exclude_addrs {
+            if !exclude_addrs.iter().any(|existing| existing == addr) {
+                exclude_addrs.push(addr.clone());
+            }
+        }
         let nodes = match self
             .allocator
-            .pick_nodes_excluding(replication_factor, quorum, &failed_addrs)
+            .pick_nodes_excluding(replication_factor, quorum, &exclude_addrs)
             .await
         {
             Ok(fresh) => fresh,
@@ -2744,7 +2760,7 @@ impl StreamManagerStore {
                                 surviving,
                                 replication_factor,
                                 quorum,
-                                &failed_addrs,
+                                &exclude_addrs,
                             )
                             .await
                             .map_err(|_| alloc_err)?
@@ -2970,6 +2986,319 @@ impl StreamManagerStore {
                     stream_id,
                     ErrorCode::InternalError,
                     &format!("epoch seal: {e}"),
+                )
+            }
+        }
+    }
+
+    /// Handle Primary-initiated proactive healing (`HealReplica`, `0x1D`) for
+    /// stalled/quarantined minority Secondary replica(s) on `RF >= 3` streams:
+    /// - Case 1 (`N > RF`): when `>= configured_rf` non-stalled, strictly-`Alive`,
+    ///   non-suspect, TCP-reachable nodes exist, seal and reallocate excluding
+    ///   `stalled_addrs` (routing around asymmetric partitions / pre-HB-expiry crashes).
+    /// - Case 2 (`N == RF`): if at least one stalled Secondary is strictly `Alive`
+    ///   (matching incarnation) AND TCP-reachable (i.e., quarantined on `epoch`),
+    ///   bump `epoch -> epoch + 1` so `RegisterExtent` clears its quarantine in 1 RTT.
+    /// - Otherwise (`Dead`, `Draining`, stale incarnation, or unreachable with no
+    ///   spare node — e.g., Model 1 rolling restart): return `SkippedNoSpare`
+    ///   without sealing (preserving 0-bump rolling restarts).
+    async fn handle_heal_replica(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, epoch, stalled_addrs) = match &frame.variable_header {
+            VariableHeader::HealReplica {
+                request_id,
+                stream_id,
+                epoch,
+                stalled_addrs,
+            } => (*request_id, *stream_id, *epoch, stalled_addrs.clone()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid HealReplica frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        let current_epoch = match self.store.get_stream_epoch(stream_id).await {
+            Ok(ep) => ep,
+            Err(StorageError::UnknownStream { .. }) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::UnknownStream,
+                    &format!("stream {stream_id} not found"),
+                );
+            }
+            Err(e) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("heal_replica get_stream_epoch: {e}"),
+                );
+            }
+        };
+
+        if epoch.0 < current_epoch.0 {
+            self.metrics
+                .replica_heals_skipped_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Frame::new(
+                VariableHeader::HealReplicaResp {
+                    request_id,
+                    stream_id,
+                    new_epoch: current_epoch,
+                    action: common::types::HealReplicaAction::SkippedStaleEpoch,
+                },
+                None,
+            );
+        }
+        if epoch.0 > current_epoch.0 {
+            self.metrics
+                .replica_heals_err_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Frame::heal_replica_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::EpochStale,
+                &format!("requested epoch {epoch} exceeds current epoch {current_epoch}"),
+            );
+        }
+
+        let stream_row = match self.store.get_stream(stream_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::UnknownStream,
+                    &format!("stream {stream_id} not found"),
+                );
+            }
+            Err(e) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("heal_replica get_stream: {e}"),
+                );
+            }
+        };
+
+        let configured_rf = stream_row.replication_factor as usize;
+        if configured_rf < 3 {
+            self.metrics
+                .replica_heals_skipped_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Frame::new(
+                VariableHeader::HealReplicaResp {
+                    request_id,
+                    stream_id,
+                    new_epoch: current_epoch,
+                    action: common::types::HealReplicaAction::SkippedNoSpare,
+                },
+                None,
+            );
+        }
+
+        let replicas = match self
+            .store
+            .get_replicas_with_node_state(stream_id, epoch)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("heal_replica get_replicas_with_node_state: {e}"),
+                );
+            }
+        };
+
+        // Keep only addresses that actually belong to Secondary replicas of (stream, epoch).
+        let mut valid_stalled: Vec<String> = Vec::new();
+        for addr in &stalled_addrs {
+            if replicas
+                .iter()
+                .any(|(r, _)| r.role >= 1 && r.node_addr == *addr)
+                && !valid_stalled.iter().any(|existing| existing == addr)
+            {
+                valid_stalled.push(addr.clone());
+            }
+        }
+        if valid_stalled.is_empty() {
+            self.metrics
+                .replica_heals_skipped_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Frame::new(
+                VariableHeader::HealReplicaResp {
+                    request_id,
+                    stream_id,
+                    new_epoch: current_epoch,
+                    action: common::types::HealReplicaAction::SkippedNoSpare,
+                },
+                None,
+            );
+        }
+
+        let alive_nodes = match self.store.get_alive_nodes().await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("heal_replica get_alive_nodes: {e}"),
+                );
+            }
+        };
+        let alive_by_addr: std::collections::HashMap<&str, &crate::metadata::NodeRow> =
+            alive_nodes.iter().map(|n| (n.addr.as_str(), n)).collect();
+        let probe_cache = tokio::sync::Mutex::new(std::collections::HashMap::<String, bool>::new());
+
+        // Case 1 (`N > RF`): check whether >= `configured_rf` non-stalled, strictly-`Alive`,
+        // non-suspect, TCP-reachable nodes exist to replace the stalled Secondary cleanly.
+        let mut reachable_non_stalled = 0usize;
+        for node in &alive_nodes {
+            if valid_stalled.iter().any(|s| s == &node.addr) {
+                continue;
+            }
+            if self
+                .is_alive_peer_reachable_cached(&node.addr, &alive_by_addr, &probe_cache)
+                .await
+            {
+                reachable_non_stalled += 1;
+                if reachable_non_stalled >= configured_rf {
+                    break;
+                }
+            }
+        }
+
+        let extra_excludes: Option<&[String]> = if reachable_non_stalled >= configured_rf {
+            info!(
+                "handle_heal_replica: stream {} epoch {} has >= {configured_rf} healthy non-stalled Alive nodes; replacing stalled secondary(ies) {:?}",
+                stream_id, epoch, valid_stalled
+            );
+            Some(valid_stalled.as_slice())
+        } else {
+            // Case 2 (`N == RF` / no spare): only bump epoch if at least one stalled
+            // Secondary is strictly `Alive` (matching incarnation) AND TCP-reachable
+            // (i.e., quarantined on `epoch`). If `Dead`/`Draining`/unreachable (e.g.
+            // Model 1 rolling restart), skip without sealing.
+            let mut any_quarantined_reachable = false;
+            for addr in &valid_stalled {
+                let is_matching_alive = replicas.iter().any(|(r, st)| {
+                    r.role >= 1
+                        && r.node_addr == *addr
+                        && r.is_alive
+                        && *st == common::types::NodeState::Alive
+                });
+                if is_matching_alive
+                    && self
+                        .is_alive_peer_reachable_cached(addr, &alive_by_addr, &probe_cache)
+                        .await
+                {
+                    any_quarantined_reachable = true;
+                    break;
+                }
+            }
+            if any_quarantined_reachable {
+                info!(
+                    "handle_heal_replica: stream {} epoch {} has reachable Alive stalled secondary(ies) {:?} on N==RF; bumping epoch to clear quarantine",
+                    stream_id, epoch, valid_stalled
+                );
+                Some(&[])
+            } else {
+                None
+            }
+        };
+
+        let Some(exclude_slice) = extra_excludes else {
+            self.metrics
+                .replica_heals_skipped_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Frame::new(
+                VariableHeader::HealReplicaResp {
+                    request_id,
+                    stream_id,
+                    new_epoch: current_epoch,
+                    action: common::types::HealReplicaAction::SkippedNoSpare,
+                },
+                None,
+            );
+        };
+
+        match self
+            .seal_and_advance_epoch_with_mode(
+                stream_id,
+                epoch,
+                SealMode::PlannedEvacuation,
+                exclude_slice,
+            )
+            .await
+        {
+            Ok(PlannedSealOutcome::Sealed { new_epoch, .. }) => {
+                self.metrics
+                    .replica_heals_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Frame::new(
+                    VariableHeader::HealReplicaResp {
+                        request_id,
+                        stream_id,
+                        new_epoch,
+                        action: common::types::HealReplicaAction::Healed,
+                    },
+                    None,
+                )
+            }
+            Ok(PlannedSealOutcome::SkippedInsufficientPeers { .. }) => {
+                self.metrics
+                    .replica_heals_skipped_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Frame::new(
+                    VariableHeader::HealReplicaResp {
+                        request_id,
+                        stream_id,
+                        new_epoch: current_epoch,
+                        action: common::types::HealReplicaAction::SkippedNoSpare,
+                    },
+                    None,
+                )
+            }
+            Err(e) => {
+                self.metrics
+                    .replica_heals_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    "handle_heal_replica: seal failed for stream {} epoch {}: {e}",
+                    stream_id, epoch
+                );
+                Frame::heal_replica_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("heal_replica seal: {e}"),
                 )
             }
         }

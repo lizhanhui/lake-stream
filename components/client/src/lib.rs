@@ -1209,6 +1209,36 @@ impl StreamClient {
         }
     }
 
+    /// Report stalled/quarantined minority Secondary replica(s) on an `RF >= 3`
+    /// stream to StreamManager for proactive epoch healing (`HealReplica`, `0x1D`).
+    pub async fn heal_replica(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        stalled_addrs: Vec<String>,
+    ) -> Result<(Epoch, common::types::HealReplicaAction), StorageError> {
+        let req = Frame::new(
+            VariableHeader::HealReplica {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+                stalled_addrs,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::HealReplicaResp {
+                new_epoch, action, ..
+            } => Ok((new_epoch, action)),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected HealReplicaResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
     // ── High-level operations ──
 
     /// Describe a stream by name, returning the resolved StreamId and extent info.

@@ -785,6 +785,14 @@ Variable Header (32B):
 No Payload.
 ```
 
+##### 0x1D HEAL_REPLICA (Extent Node <-> Stream Manager)
+
+Primary ExtentNode reports stalled or quarantined minority Secondary replica(s) on an `RF >= 3` stream to Stream Manager for proactive epoch healing (`HealReplica` flag=0x00, `HealReplicaResp` flag=0x01, `HealReplicaRespError` flag=0x80).
+
+- **Request (`HealReplica`, flag=0x00): EN -> SM** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `epoch: uint32`, `stalled_addrs: [string]`. No binary payload.
+- **Response (`HealReplicaResp`, flag=0x01): SM -> EN** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `new_epoch: uint32`, `action: HealReplicaAction` (`0 = Healed`, `1 = SkippedNoSpare`, `2 = SkippedStaleEpoch`).
+- **Error (`HealReplicaRespError`, flag=0x80): SM -> EN** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `error_code: ErrorCode` + `FrameMetadata.error_message`.
+
 **Response (flag=0x01): EN -> SM**
 
 ```

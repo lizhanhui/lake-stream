@@ -271,6 +271,112 @@ impl ExtentNode {
             }
         }));
 
+        // Spawn proactive minority-Secondary healing sweeper (`HealReplica`, 0x1D).
+        // Runs on its own task so SM RPC latency never delays `ack_sweeper` or
+        // `system_tick`. Uses per-stream exponential backoff and caps heals per tick.
+        if config.secondary_heal_grace_secs > 0 && !config.stream_manager_addrs.is_empty() {
+            let heal_store = Arc::clone(&store);
+            let heal_sm_addrs = config.stream_manager_addrs.clone();
+            let heal_connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+            let heal_rpc_timeout =
+                Duration::from_millis(config.request_timeout_ms).max(Duration::from_secs(2));
+            let heal_grace = Duration::from_secs(config.secondary_heal_grace_secs);
+            let heal_poll_interval =
+                Duration::from_millis((config.secondary_heal_grace_secs * 500).clamp(200, 1000));
+            let initial_backoff = heal_grace.min(Duration::from_secs(5));
+            let mut heal_shutdown = shutdown_tx.subscribe();
+            task_handles.push(tokio::spawn(async move {
+                const MAX_HEALS_PER_TICK: usize = 4;
+                const MAX_HEAL_BACKOFF: Duration = Duration::from_secs(60);
+
+                let mut sweeper = interval(heal_poll_interval);
+                let mut backoff_map: std::collections::HashMap<
+                    common::types::StreamId,
+                    (common::types::Epoch, tokio::time::Instant, Duration),
+                > = std::collections::HashMap::new();
+
+                loop {
+                    tokio::select! {
+                        _ = sweeper.tick() => {
+                            let stalled = heal_store.detect_stalled_secondary_streams(heal_grace);
+                            if stalled.is_empty() {
+                                backoff_map.clear();
+                                continue;
+                            }
+                            let stalled_ids: std::collections::HashSet<_> =
+                                stalled.iter().map(|(sid, _, _)| *sid).collect();
+                            backoff_map.retain(|sid, _| stalled_ids.contains(sid));
+
+                            let now = tokio::time::Instant::now();
+                            let mut dispatched = 0usize;
+                            for (stream_id, epoch, stalled_addrs) in stalled {
+                                if dispatched >= MAX_HEALS_PER_TICK {
+                                    break;
+                                }
+                                if let Some(&(prev_epoch, next_allowed, _)) =
+                                    backoff_map.get(&stream_id)
+                                    && prev_epoch == epoch
+                                    && now < next_allowed
+                                {
+                                    continue;
+                                }
+                                dispatched += 1;
+                                heal_store
+                                    .metrics
+                                    .secondary_heals_triggered_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let outcome = StreamManagerClient::heal_replica_via_addrs(
+                                    &heal_sm_addrs,
+                                    heal_connect_timeout,
+                                    stream_id,
+                                    epoch,
+                                    stalled_addrs.clone(),
+                                    heal_rpc_timeout,
+                                )
+                                .await;
+                                let after = tokio::time::Instant::now();
+                                match outcome {
+                                    Some((new_epoch, common::types::HealReplicaAction::Healed)) => {
+                                        heal_store
+                                            .metrics
+                                            .secondary_heals_ok_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        info!(
+                                            "proactive secondary heal succeeded: stream={} epoch={} -> {} (stalled={:?})",
+                                            stream_id, epoch, new_epoch, stalled_addrs
+                                        );
+                                        backoff_map.remove(&stream_id);
+                                    }
+                                    Some((_, common::types::HealReplicaAction::SkippedStaleEpoch)) => {
+                                        backoff_map.remove(&stream_id);
+                                    }
+                                    Some((_, common::types::HealReplicaAction::SkippedNoSpare))
+                                    | None => {
+                                        let next_backoff = match backoff_map.get(&stream_id) {
+                                            Some(&(prev_epoch, _, prev_backoff))
+                                                if prev_epoch == epoch =>
+                                            {
+                                                (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
+                                            }
+                                            _ => initial_backoff,
+                                        };
+                                        backoff_map.insert(
+                                            stream_id,
+                                            (epoch, after + next_backoff, next_backoff),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ = heal_shutdown.recv() => {
+                            info!("secondary heal sweeper received shutdown signal");
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+
         // Spawn accept loop (plain tokio::spawn — worker pinning is handled
         // at the runtime level via on_thread_start core affinity).
         let server_shutdown = shutdown_tx.subscribe();

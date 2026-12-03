@@ -57,6 +57,11 @@ pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS: u64 = 10;
 
+/// Default grace period (seconds) before a Primary ExtentNode reports a
+/// quarantined/stalled minority Secondary (`RF >= 3`) to StreamManager for
+/// proactive healing (`HealReplica`). Set to 0 to disable proactive healing.
+pub const DEFAULT_SECONDARY_HEAL_GRACE_SECS: u64 = 5;
+
 /// Default TTL (seconds) for retaining flushed S3 extents in memory on idle streams.
 /// Flushed extents older than this are evicted during periodic ticks even when
 /// total extents <= `cache_extents`. Set to 0 to disable TTL-based memory eviction.
@@ -238,6 +243,11 @@ pub struct ExtentNodeConfig {
     /// Defaults to 10s.
     pub shutdown_isolate_timeout_secs: u64,
 
+    /// Grace period (seconds) before a Primary ExtentNode proactively reports a
+    /// stalled/quarantined minority Secondary (`RF >= 3`) to StreamManager via
+    /// `HealReplica` (`0` = disabled). Defaults to 5s.
+    pub secondary_heal_grace_secs: u64,
+
     /// TTL (seconds) for retaining flushed S3 extents in memory on idle streams
     /// (`0` = disabled; only `cache_extents` count eviction applies). Defaults to 300s.
     pub flushed_cache_ttl_secs: u64,
@@ -295,6 +305,7 @@ impl Default for ExtentNodeConfig {
             idle_shrink_threshold_secs: DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
             shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
             shutdown_isolate_timeout_secs: DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS,
+            secondary_heal_grace_secs: DEFAULT_SECONDARY_HEAL_GRACE_SECS,
             flushed_cache_ttl_secs: DEFAULT_FLUSHED_CACHE_TTL_SECS,
             otlp_endpoint: String::new(),
             metrics_port: 0,

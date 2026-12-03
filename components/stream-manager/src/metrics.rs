@@ -29,6 +29,9 @@ pub struct StreamManagerMetrics {
 
     pub proactive_failovers_ok_total: AtomicU64,
     pub proactive_failovers_err_total: AtomicU64,
+    pub replica_heals_ok_total: AtomicU64,
+    pub replica_heals_skipped_total: AtomicU64,
+    pub replica_heals_err_total: AtomicU64,
     pub client_seals_ok_total: AtomicU64,
     pub client_seals_err_total: AtomicU64,
 
@@ -61,6 +64,9 @@ impl Default for StreamManagerMetrics {
             leadership_transitions_total: AtomicU64::new(0),
             proactive_failovers_ok_total: AtomicU64::new(0),
             proactive_failovers_err_total: AtomicU64::new(0),
+            replica_heals_ok_total: AtomicU64::new(0),
+            replica_heals_skipped_total: AtomicU64::new(0),
+            replica_heals_err_total: AtomicU64::new(0),
             client_seals_ok_total: AtomicU64::new(0),
             client_seals_err_total: AtomicU64::new(0),
             seal_phase1_duration_us_sum: AtomicU64::new(0),
@@ -173,6 +179,18 @@ impl StreamManagerMetrics {
             self.proactive_failovers_err_total.load(Ordering::Relaxed),
             self.client_seals_ok_total.load(Ordering::Relaxed),
             self.client_seals_err_total.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_replica_heals_total Total Primary-initiated HealReplica requests by outcome.\n\
+             # TYPE sm_replica_heals_total counter\n\
+             sm_replica_heals_total{{{base},status=\"ok\"}} {}\n\
+             sm_replica_heals_total{{{base},status=\"skipped\"}} {}\n\
+             sm_replica_heals_total{{{base},status=\"error\"}} {}",
+            self.replica_heals_ok_total.load(Ordering::Relaxed),
+            self.replica_heals_skipped_total.load(Ordering::Relaxed),
+            self.replica_heals_err_total.load(Ordering::Relaxed),
         );
 
         let _ = writeln!(
@@ -467,6 +485,21 @@ pub fn init_otlp_metrics(
     obs_counter!("sm.failovers.client.error", "Failed client seals", |m| {
         m.client_seals_err_total.load(Ordering::Relaxed)
     });
+    obs_counter!(
+        "sm.replica_heals.ok",
+        "Successful proactive minority replica heals",
+        |m| m.replica_heals_ok_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.replica_heals.skipped",
+        "Skipped proactive minority replica heals (no spare or stale epoch)",
+        |m| m.replica_heals_skipped_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.replica_heals.error",
+        "Failed proactive minority replica heals",
+        |m| m.replica_heals_err_total.load(Ordering::Relaxed)
+    );
     obs_counter!(
         "sm.seal.phase1_duration_us_sum",
         "Cumulative Phase 1 seal duration (us)",

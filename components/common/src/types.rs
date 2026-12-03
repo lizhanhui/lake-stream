@@ -171,6 +171,10 @@ pub enum Opcode {
     /// SM commands EN to flush a sealed extent to S3 (disaster recovery).
     /// Fire-and-forget: no response.
     FlushExtent = 0x1B,
+    /// Primary EN reports stalled/quarantined minority Secondary replica(s) to SM
+    /// for proactive epoch healing (`RF >= 3`).
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    HealReplica = 0x1D,
 
     // -- Management (0x30-0x3F): Client <-> StreamManager --
     /// Describe stream extents. Flags: 0x00=request, 0x01=response, 0x80=error.
@@ -214,6 +218,7 @@ impl Opcode {
             0x18 => Some(Opcode::UpdateExtent),
             0x19 => Some(Opcode::ReportExtents),
             0x1B => Some(Opcode::FlushExtent),
+            0x1D => Some(Opcode::HealReplica),
             // Management
             0x30 => Some(Opcode::DescribeStream),
             0x32 => Some(Opcode::DescribeExtent),
@@ -427,6 +432,50 @@ impl IsolateMode {
 }
 
 impl std::fmt::Display for IsolateMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome returned by StreamManager in response to `HealReplica` (`0x1D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HealReplicaAction {
+    /// SM bumped the epoch (clearing quarantine on `N == RF` or replacing the
+    /// stalled Secondary on `N > RF`).
+    Healed = 0,
+    /// No spare `Alive` node exists and the stalled Secondary is not a reachable
+    /// `Alive` peer (e.g. `Dead`/`Draining` during a Model 1 rolling restart),
+    /// or `RF < 3` — skipped without sealing.
+    SkippedNoSpare = 1,
+    /// The stream had already advanced past the reported epoch.
+    SkippedStaleEpoch = 2,
+}
+
+impl HealReplicaAction {
+    pub fn from_u8(value: u8) -> Option<HealReplicaAction> {
+        match value {
+            0 => Some(HealReplicaAction::Healed),
+            1 => Some(HealReplicaAction::SkippedNoSpare),
+            2 => Some(HealReplicaAction::SkippedStaleEpoch),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HealReplicaAction::Healed => "Healed",
+            HealReplicaAction::SkippedNoSpare => "SkippedNoSpare",
+            HealReplicaAction::SkippedStaleEpoch => "SkippedStaleEpoch",
+        }
+    }
+}
+
+impl std::fmt::Display for HealReplicaAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }

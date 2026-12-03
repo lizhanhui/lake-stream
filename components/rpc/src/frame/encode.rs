@@ -4,8 +4,8 @@ use bytes::{BufMut, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary,
-    FRAME_LENGTH_FIELD_LEN, IsolateMode, METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics,
-    NodeState, PROTOCOL_VERSION, StorageClass,
+    FRAME_LENGTH_FIELD_LEN, HealReplicaAction, IsolateMode, METADATA_LENGTH_FIELD_LEN, NodeDetail,
+    NodeMetrics, NodeState, PROTOCOL_VERSION, StorageClass,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -52,6 +52,15 @@ fn to_fb_isolate_mode(mode: IsolateMode) -> fb::IsolateMode {
     match mode {
         IsolateMode::Planned => fb::IsolateMode::Planned,
         IsolateMode::Panic => fb::IsolateMode::Panic,
+    }
+}
+
+#[inline]
+fn to_fb_heal_replica_action(action: HealReplicaAction) -> fb::HealReplicaAction {
+    match action {
+        HealReplicaAction::Healed => fb::HealReplicaAction::Healed,
+        HealReplicaAction::SkippedNoSpare => fb::HealReplicaAction::SkippedNoSpare,
+        HealReplicaAction::SkippedStaleEpoch => fb::HealReplicaAction::SkippedStaleEpoch,
     }
 }
 
@@ -1839,6 +1848,63 @@ impl Frame {
                     fbb,
                     &fb::UnisolateNodeRespErrorArgs {
                         request_id: *request_id,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::HealReplica {
+                request_id,
+                stream_id,
+                epoch,
+                stalled_addrs,
+            } => {
+                let addr_offs: Vec<_> =
+                    stalled_addrs.iter().map(|a| fbb.create_string(a)).collect();
+                let addrs_vec = fbb.create_vector(&addr_offs);
+                (
+                    fb::Message::HealReplica,
+                    fb::HealReplica::create(
+                        fbb,
+                        &fb::HealReplicaArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            epoch: epoch.0,
+                            stalled_addrs: Some(addrs_vec),
+                        },
+                    )
+                    .as_union_value(),
+                )
+            }
+            VariableHeader::HealReplicaResp {
+                request_id,
+                stream_id,
+                new_epoch,
+                action,
+            } => (
+                fb::Message::HealReplicaResp,
+                fb::HealReplicaResp::create(
+                    fbb,
+                    &fb::HealReplicaRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        new_epoch: new_epoch.0,
+                        action: to_fb_heal_replica_action(*action),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::HealReplicaRespError {
+                request_id,
+                stream_id,
+                error_code,
+            } => (
+                fb::Message::HealReplicaRespError,
+                fb::HealReplicaRespError::create(
+                    fbb,
+                    &fb::HealReplicaRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
                         error_code: to_fb_error_code(*error_code),
                     },
                 )
