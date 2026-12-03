@@ -1988,14 +1988,18 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         .await
         .unwrap();
 
-    // Part 1 (`A6`): Stop a Secondary of `sid_sec_test` gracefully (`SIGTERM`
-    // -> `IsolateMode::Panic`). With `N=3` and 2/3 quorum intact, SM MUST skip
-    // evacuating `sid_sec_test` (zero epoch bumps, 0 ms failover pause).
+    // Part 1 (`A6` + `P1-6`): Stop a Secondary of `sid_sec_test` gracefully
+    // (`SIGTERM` -> `IsolateMode::Panic`). With `N=3` and 2/3 quorum intact, SM
+    // MUST skip evacuating `sid_sec_test` (zero epoch bumps during outage), AND
+    // once that Secondary restarts IN-PLACE on the exact same `addr` with a new
+    // incarnation, `heartbeat_checker` MUST re-expand `sid_sec_test` back to
+    // 3/3 live replicas (`alive_count == 3`).
     let sec_idx = nodes
         .iter()
         .position(|(_, a, _)| a != &pri_sec_addr)
         .expect("secondary node for sid_sec_test");
-    let (stopped_id, _, stopped_en) = nodes.remove(sec_idx);
+    let (stopped_id, stopped_addr, stopped_en) = nodes.remove(sec_idx);
+    let stopped_port: u16 = stopped_addr.rsplit_once(':').unwrap().1.parse().unwrap();
     stopped_en.stop().await;
 
     let exts_sec = sm_client.describe_stream(sid_sec_test, 1).await.unwrap();
@@ -2009,10 +2013,29 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         .await
         .unwrap();
 
-    // Bring the 3rd node back online so all 3 nodes are Alive again.
-    let rejoined_en = ExtentNode::start(make_en_cfg(&sm_addr, &stopped_id, 30_000, None)).await;
+    // Bring the 3rd node back online IN-PLACE on the exact same port/address
+    // with a new incarnation_id.
+    let mut rejoin_cfg = make_en_cfg(&sm_addr, &stopped_id, 30_000, None);
+    rejoin_cfg.port = stopped_port;
+    let rejoined_en = ExtentNode::start(rejoin_cfg).await;
+    assert_eq!(rejoined_en.addr().to_string(), stopped_addr);
     nodes.push((stopped_id, rejoined_en.addr().to_string(), rejoined_en));
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    // P1-6: `sid_sec_test` MUST re-expand from 2/3 live replicas back to 3/3 live!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = sm_client.describe_stream(sid_sec_test, 1).await.unwrap();
+        let live_cnt = cur[0].replicas.iter().filter(|r| r.is_alive).count();
+        if live_cnt == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "P1-6: sid_sec_test did not heal back to 3/3 live replicas after in-place Secondary restart: {cur:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
 
     // Wait briefly if `sid_pri_test` re-expanded back to RF=3.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2096,4 +2119,397 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         n.stop().await;
     }
     sm.stop().await;
+}
+
+/// Local `SIGTERM` durability fallbacks must upload canonical `.dat` objects to S3
+/// for both standalone `RF = 1` and quorum-bounded `N = 2, RF = 2` S3 Primaries
+/// even when Stream Manager is completely unreachable during `ExtentNode::stop()`.
+#[tokio::test]
+#[serial]
+async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    let probe_cfg = make_en_cfg(&sm_addr, "sm-down-probe", 1000, Some(&s3));
+    ensure_s3_bucket(&probe_cfg).await;
+    let s3_client = S3Client::new(&probe_cfg).await.unwrap();
+
+    let mut cfg1 = make_en_cfg(&sm_addr, "sm-down-en-1", 1000, Some(&s3));
+    cfg1.shutdown_isolate_timeout_secs = 1;
+    let mut cfg2 = make_en_cfg(&sm_addr, "sm-down-en-2", 1000, Some(&s3));
+    cfg2.shutdown_isolate_timeout_secs = 1;
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(cfg2).await;
+    let en1_addr = en1.addr().to_string();
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid_rf1, _, _, pri_rf1) = cluster
+        .create_stream("sm-down-rf1", 1, StorageClass::S3, ExtentPolicy::default())
+        .await
+        .unwrap();
+    let (sid_rf2, _, _, pri_rf2) = cluster
+        .create_stream("sm-down-rf2", 2, StorageClass::S3, ExtentPolicy::default())
+        .await
+        .unwrap();
+
+    for i in 0..8u64 {
+        cluster
+            .append(sid_rf1, Bytes::from(format!("rf1-msg-{i}")))
+            .await
+            .unwrap();
+        cluster
+            .append(sid_rf2, Bytes::from(format!("rf2-msg-{i}")))
+            .await
+            .unwrap();
+    }
+
+    // Stop Stream Manager BEFORE stopping the ExtentNodes so `isolate_self` and
+    // `UpdateExtentSealed` ACKs are completely unreachable during shutdown.
+    sm.stop().await;
+
+    // Stop whichever node(s) own Primary for rf1 / rf2.
+    let (first_en, second_en) = if pri_rf2 == en1_addr {
+        (en1, en2)
+    } else {
+        (en2, en1)
+    };
+    let _ = pri_rf1;
+    first_en.stop().await;
+    second_en.stop().await;
+
+    // Both canonical S3 objects MUST exist in Silo despite SM being down!
+    let key_rf1 = format!("{}/data/{}/0_8.dat", s3.2, sid_rf1.0);
+    let key_rf2 = format!("{}/data/{}/0_8.dat", s3.2, sid_rf2.0);
+    assert!(
+        s3_client.exists(&key_rf1).await,
+        "RF=1 S3 extent {key_rf1} was not uploaded when SM was unreachable during SIGTERM"
+    );
+    assert!(
+        s3_client.exists(&key_rf2).await,
+        "N=2/RF=2 S3 extent {key_rf2} was not uploaded when SM was unreachable during SIGTERM"
+    );
+}
+
+/// Panic isolation on `N = 2, RF = 2` with empty S3, non-empty S3, and `Memory` streams:
+/// - `lsctl isolate --mode panic --wait` exits `0` with `active == 0` and `drain_safe == true`.
+/// - While `SealedOnly`, `ClusterClient::read(sid, Offset(0), 100)` returns all 10 records
+///   (not `InvalidOffset`), and tail EOF reads return `Ok(vec![])`.
+/// - Stopping both ENs and starting two fresh ENs proactively reopens all 3 streams.
+#[tokio::test]
+#[serial]
+async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 200,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let _meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "panic-so-probe", 1000, Some(&s3))).await;
+
+    let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-1", 1000, Some(&s3))).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-2", 1000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (sid_empty, _, _, _) = cluster
+        .create_stream(
+            "panic-so-empty",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (sid_data, _, _, _) = cluster
+        .create_stream(
+            "panic-so-data",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (sid_mem, _, _, _) = cluster
+        .create_stream(
+            "panic-so-mem",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    for i in 0..10u64 {
+        cluster
+            .append(sid_data, Bytes::from(format!("data-{i}")))
+            .await
+            .unwrap();
+    }
+    for i in 0..5u64 {
+        cluster
+            .append(sid_mem, Bytes::from(format!("mem-{i}")))
+            .await
+            .unwrap();
+    }
+
+    // Run `lsctl isolate panic-so-en-2 --mode panic --wait` -> MUST succeed (exit 0).
+    let lsctl_bin = env!("CARGO_BIN_EXE_lsctl");
+    let out = tokio::process::Command::new(lsctl_bin)
+        .args([
+            "--sm-addr",
+            &sm_addr,
+            "isolate",
+            "panic-so-en-2",
+            "--mode",
+            "panic",
+            "--wait",
+            "--timeout",
+            "15",
+            "--poll-interval-ms",
+            "100",
+        ])
+        .output()
+        .await
+        .expect("spawn lsctl");
+    assert!(
+        out.status.success(),
+        "lsctl isolate --mode panic --wait failed with empty/Memory streams: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Verify ClusterClient::read on SealedOnly streams (count > end_offset and tail EOF).
+    let read_over = cluster.read(sid_data, Offset(0), 100).await.unwrap();
+    assert_eq!(
+        read_over.len(),
+        10,
+        "read(0, 100) on SealedOnly [0, 10) must return all 10 records"
+    );
+    let read_tail_eof = cluster.read(sid_data, Offset(10), 10).await.unwrap();
+    assert!(
+        read_tail_eof.is_empty(),
+        "read(10, 10) at SealedOnly tail EOF must return empty Ok(vec![])"
+    );
+    let read_empty_eof = cluster.read(sid_empty, Offset(0), 10).await.unwrap();
+    assert!(
+        read_empty_eof.is_empty(),
+        "read(0, 10) on empty SealedOnly stream must return empty Ok(vec![])"
+    );
+
+    // Stop both ENs and boot two fresh ENs -> all 3 streams must reopen cleanly!
+    en2.stop().await;
+    en1.stop().await;
+
+    let en1_new = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-1", 1000, Some(&s3))).await;
+    let en2_new = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-2", 1000, Some(&s3))).await;
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let e_empty = sm_client.describe_stream(sid_empty, 1).await.unwrap();
+        let e_data = sm_client.describe_stream(sid_data, 1).await.unwrap();
+        let e_mem = sm_client.describe_stream(sid_mem, 1).await.unwrap();
+        if e_empty[0].state == ExtentState::Active
+            && e_data[0].state == ExtentState::Active
+            && e_mem[0].state == ExtentState::Active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "streams did not reopen after full N=2/RF=2 restart: empty={e_empty:?} data={e_data:?} mem={e_mem:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let r_empty = cluster
+        .append(sid_empty, Bytes::from("after-empty"))
+        .await
+        .unwrap();
+    assert_eq!(r_empty.offset, Offset(0));
+    let r_data = cluster
+        .append(sid_data, Bytes::from("after-data"))
+        .await
+        .unwrap();
+    assert_eq!(r_data.offset, Offset(10));
+    let r_mem = cluster
+        .append(sid_mem, Bytes::from("after-mem"))
+        .await
+        .unwrap();
+    assert_eq!(r_mem.offset, Offset(5));
+
+    en1_new.stop().await;
+    en2_new.stop().await;
+    sm.stop().await;
+}
+
+/// Verifies `seal_epoch_only` pruning / `flushed_floor` invariants and drain-safety
+/// accounting on `Draining` nodes:
+/// - `seal_epoch_only` prunes superseded non-Flushed extents, preserves unflushed
+///   `Sealed` predecessors, and advances `effective_sealed_eid` when `flushed_floor > end_offset`.
+/// - `at_risk_sealed_s3_extents` (in both `describe_nodes` and `get_cluster_drain_safety`)
+///   counts strictly `NodeState::Alive` copies, so isolating `n-1` makes `n-2` and
+///   `/cluster/drain-safe` report unsafe until the sealed extent flushes to S3.
+#[tokio::test]
+#[serial]
+async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    // Register two Alive nodes directly in MetadataStore.
+    meta.register_node_with_incarnation("n-1", "127.0.0.1:49001", 5000, "az-1", "pg-1", 11)
+        .await
+        .unwrap();
+    meta.register_node_with_incarnation("n-2", "127.0.0.1:49002", 5000, "az-2", "pg-1", 22)
+        .await
+        .unwrap();
+
+    // Create RF=2 S3 stream at Epoch(1), Extent(1).
+    let ep1 = Epoch(1);
+    let (sid, eid1) = meta
+        .create_stream_with_initial_extent(
+            "seal-prune-stream",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+            0,
+            &[
+                ("127.0.0.1:49001".to_string(), 0),
+                ("127.0.0.1:49002".to_string(), 1),
+            ],
+            ep1,
+        )
+        .await
+        .unwrap();
+    meta.mark_extent_primary_ready(sid, eid1).await.unwrap();
+
+    // Simulate autonomous rollover: Extent(1) [0, 100) Sealed (unflushed),
+    // Extent(2) [100, 120) Active (progress-updated).
+    meta.record_extent_sealed(sid, ep1, eid1, 0, 100, 1000, 2000, ExtentId(2))
+        .await
+        .unwrap();
+    meta.record_extent_progress(sid, ep1, ExtentId(2), 120)
+        .await
+        .unwrap();
+
+    // Extent(1) is unflushed Sealed S3 on (n-1, n-2): marking n-1 Draining must
+    // cause n-2 to report at_risk=1 / drain_safe=false and cluster drain safety
+    // (exclude=None) to report unsafe.
+    meta.mark_node_draining("n-1").await.unwrap();
+    let cluster_safety = meta.get_cluster_drain_safety(None).await.unwrap();
+    assert_eq!(
+        cluster_safety.at_risk_sealed_s3_extents, 1,
+        "Draining node must not count as a surviving backup copy"
+    );
+    assert!(!cluster_safety.is_safe());
+
+    let n2_detail = meta
+        .describe_nodes(Some("n-2"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(n2_detail.at_risk_sealed_s3_count, 1);
+    assert!(!n2_detail.drain_safe);
+
+    // Secondary fallback resolves Extent(1) at 80: superseded Extent(2) must be pruned.
+    let res = meta
+        .seal_epoch_only(sid, ep1, eid1, 80, 1000, 1800, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res, (eid1, 80));
+    let exts = meta.get_extents(sid).await.unwrap();
+    assert_eq!(
+        exts.len(),
+        1,
+        "phantom superseded Extent(2) must be pruned by seal_epoch_only: {exts:?}"
+    );
+    assert_eq!(exts[0].extent_id, eid1);
+    assert_eq!(exts[0].state, ExtentState::Sealed);
+    assert_eq!(exts[0].end_offset, 80);
+    assert!(
+        meta.has_unflushed_sealed_extents_at_epoch(sid, ep1)
+            .await
+            .unwrap()
+    );
+
+    // Flushed floor advances effective_sealed_eid without corrupting Extent(1).
+    meta.record_extent_flushed(sid, ep1, eid1, 0, 80, Some("ns/1/0_80.dat"), 1000, 1800)
+        .await
+        .unwrap();
+    meta.record_extent_sealed(sid, ep1, ExtentId(2), 80, 200, 1801, 3000, ExtentId(0))
+        .await
+        .unwrap();
+    meta.record_extent_flushed(
+        sid,
+        ep1,
+        ExtentId(2),
+        80,
+        200,
+        Some("ns/1/80_200.dat"),
+        1801,
+        3000,
+    )
+    .await
+    .unwrap();
+
+    let (eff_eid, eff_end) = meta
+        .seal_epoch_only(sid, ep1, eid1, 80, 0, 0, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (eff_eid, eff_end),
+        (ExtentId(2), 200),
+        "flushed_floor must advance effective_sealed_eid to Extent(2)"
+    );
+    let exts_after = meta.get_extents(sid).await.unwrap();
+    let e1_row = exts_after
+        .iter()
+        .find(|e| e.extent_id == ExtentId(1))
+        .unwrap();
+    assert_eq!(
+        e1_row.end_offset, 80,
+        "Extent(1).end_offset must NOT be overwritten to 200"
+    );
+    assert_eq!(
+        meta.get_max_timestamp_at_or_before_epoch(sid, ep1)
+            .await
+            .unwrap(),
+        3000
+    );
+
+    // Once Extent(1) and Extent(2) are Flushed, cluster safety clears!
+    let cluster_safety_after = meta.get_cluster_drain_safety(None).await.unwrap();
+    assert_eq!(cluster_safety_after.at_risk_sealed_s3_extents, 0);
 }

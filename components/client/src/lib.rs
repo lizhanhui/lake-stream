@@ -1548,27 +1548,35 @@ impl ClusterClient {
     }
 
     /// Request a seal on `stream_id` at `epoch` from StreamManager and update (or
-    /// invalidate) the cached route accordingly.
+    /// invalidate) the cached route accordingly. Returns `Ok(Some(err))` when
+    /// StreamManager rejected the seal (e.g., under-quorum `SealedOnly` stream)
+    /// so callers can surface the underlying SM error if retries exhaust.
     async fn seal_and_update_route(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<StorageError>, StorageError> {
         let sm = self.get_sm_client().await?;
-        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, epoch).await
-            && !new_primary.is_empty()
-        {
-            self.routes.lock().await.insert(
-                stream_id,
-                StreamRoute {
-                    epoch: new_epoch,
-                    primary_addr: new_primary,
-                },
-            );
-        } else {
-            self.routes.lock().await.remove(&stream_id);
+        match sm.seal(stream_id, epoch).await {
+            Ok((new_epoch, new_primary)) if !new_primary.is_empty() => {
+                self.routes.lock().await.insert(
+                    stream_id,
+                    StreamRoute {
+                        epoch: new_epoch,
+                        primary_addr: new_primary,
+                    },
+                );
+                Ok(None)
+            }
+            Ok(_) => {
+                self.routes.lock().await.remove(&stream_id);
+                Ok(None)
+            }
+            Err(sm_err) => {
+                self.routes.lock().await.remove(&stream_id);
+                Ok(Some(sm_err))
+            }
         }
-        Ok(())
     }
 
     /// Refresh cached route after `NotPrimary` / `EpochStale`.
@@ -1586,7 +1594,9 @@ impl ClusterClient {
             Ok(refreshed)
                 if refreshed.epoch != route.epoch
                     || refreshed.primary_addr != route.primary_addr => {}
-            Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
+            Ok(_) => {
+                let _ = self.seal_and_update_route(stream_id, route.epoch).await?;
+            }
             Err(_) => {
                 self.routes.lock().await.remove(&stream_id);
             }
@@ -1641,27 +1651,25 @@ impl ClusterClient {
                     // from SM first; if SM confirms the stream doesn't exist, propagate
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    let mut seal_err = None;
                     match self.refresh_route(stream_id).await {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
+                        Ok(_) => {
+                            seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                        }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
                             self.routes.lock().await.remove(&stream_id);
                         }
                     }
-                    last_err = Some(e);
+                    last_err = Some(seal_err.unwrap_or(e));
                 }
-                Err(StorageError::ExtentSealed { .. }) => {
+                Err(e @ StorageError::ExtentSealed { .. }) => {
                     // Connection is healthy; seal via SM without evicting shared EN socket (#10).
-                    self.seal_and_update_route(stream_id, route.epoch).await?;
-                    last_err = Some(
-                        NetworkSnafu {
-                            message: format!("extent sealed on {}, retrying", route.primary_addr),
-                        }
-                        .build(),
-                    );
+                    let seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(StorageError::Network { .. }) => {
                     // Refresh route first: if SM already moved the stream to a new epoch/primary,
@@ -1671,15 +1679,16 @@ impl ClusterClient {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
+                    let mut seal_err = None;
                     if !route_changed {
-                        self.seal_and_update_route(stream_id, route.epoch).await?;
+                        seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
                     }
-                    last_err = Some(
+                    last_err = Some(seal_err.unwrap_or_else(|| {
                         NetworkSnafu {
                             message: format!("append to {} failed, retrying", route.primary_addr),
                         }
-                        .build(),
-                    );
+                        .build()
+                    }));
                 }
                 Err(e) => return Err(e),
             }
@@ -1741,29 +1750,24 @@ impl ClusterClient {
                     // from SM first; if SM confirms the stream doesn't exist, propagate
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    let mut seal_err = None;
                     match self.refresh_route(stream_id).await {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
+                        Ok(_) => {
+                            seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                        }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
                             self.routes.lock().await.remove(&stream_id);
                         }
                     }
-                    last_err = Some(e);
+                    last_err = Some(seal_err.unwrap_or(e));
                 }
-                Err(StorageError::ExtentSealed { .. }) => {
-                    self.seal_and_update_route(stream_id, route.epoch).await?;
-                    last_err = Some(
-                        NetworkSnafu {
-                            message: format!(
-                                "extent sealed on {} during append_batch, retrying",
-                                route.primary_addr
-                            ),
-                        }
-                        .build(),
-                    );
+                Err(e @ StorageError::ExtentSealed { .. }) => {
+                    let seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(StorageError::Network { .. }) => {
                     let refreshed = self.refresh_route(stream_id).await.ok();
@@ -1771,18 +1775,19 @@ impl ClusterClient {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
+                    let mut seal_err = None;
                     if !route_changed {
-                        self.seal_and_update_route(stream_id, route.epoch).await?;
+                        seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
                     }
-                    last_err = Some(
+                    last_err = Some(seal_err.unwrap_or_else(|| {
                         NetworkSnafu {
                             message: format!(
                                 "append_batch to {} failed, retrying",
                                 route.primary_addr
                             ),
                         }
-                        .build(),
-                    );
+                        .build()
+                    }));
                 }
                 Err(e) => return Err(e),
             }
@@ -1820,9 +1825,18 @@ impl ClusterClient {
 
         while results.len() < target {
             let remaining = (target - results.len()) as u16;
-            let (msgs, stop_after_batch) = self
+            let (msgs, stop_after_batch) = match self
                 .read_single_extent(stream_id, next_offset, remaining)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                // If we already read valid records from earlier extent(s) and
+                // crossed into a `SealedOnly` EOF or a brief `primary_ready = 0`
+                // epoch-bump window, return the records already collected rather
+                // than discarding them with `InvalidOffset` (P1-4).
+                Err(StorageError::InvalidOffset { .. }) if !results.is_empty() => break,
+                Err(e) => return Err(e),
+            };
             if msgs.is_empty() {
                 break;
             }
@@ -1910,7 +1924,7 @@ impl ClusterClient {
         // unacknowledged suffixes on an old Primary or a wider S3 object.
         let effective_count = if state != ExtentState::Active {
             if offset.0 >= extent_info.end_offset {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), true));
             }
             let max_in_extent = extent_info.end_offset - offset.0;
             max_in_extent.min(count as u64) as u16

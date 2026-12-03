@@ -56,7 +56,11 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     support::poll_leader(&meta, Duration::from_secs(5)).await;
 
     let en1 = ExtentNode::start(en_config(&sm_addr)).await;
-    let en2 = ExtentNode::start(en_config(&sm_addr)).await;
+    // Part 3 specifically tests direct `Disconnect` liveness propagation on an
+    // `Active` tail extent (without `IsolateMode::Panic` `SealedOnly` evacuation).
+    let mut en2_cfg = en_config(&sm_addr);
+    en2_cfg.shutdown_isolate_timeout_secs = 0;
+    let en2 = ExtentNode::start(en2_cfg).await;
     let en1_addr = en1.addr().to_string();
     let en2_addr = en2.addr().to_string();
 

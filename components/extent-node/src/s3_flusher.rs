@@ -40,6 +40,10 @@ pub struct FlushRequest {
     pub end_offset: u64,
     /// Creation epoch of the extent being flushed.
     pub epoch: Epoch,
+    /// When `true` (SM-directed DR / `Panic` peer offload `FlushExtent`),
+    /// perform an S3 `exists()` HEAD check even on attempt 1 so peers skip
+    /// redundant encode/PUT if the Primary already uploaded the canonical object.
+    pub check_exists_before_put: bool,
 }
 
 /// Abstract S3 uploader trait so `s3_flusher` shutdown/drain logic can be
@@ -87,13 +91,14 @@ impl S3Uploader for S3Client {
 /// Background S3 flusher task.
 ///
 /// Receives sealed extent notifications and uploads up to `concurrency` extents
-/// to S3 in parallel with retry. When `shutdown_rx` fires, finishes in-flight
-/// uploads and drains queued requests within `shutdown_timeout` before exiting.
+/// to S3 in parallel with retry. When `shutdown_rx` fires with an optional shared
+/// `Instant` deadline (or `None` to fall back to `Instant::now() + shutdown_timeout`),
+/// finishes in-flight uploads and drains queued requests within that single deadline.
 pub async fn run(
     s3_client: Arc<S3Client>,
     store: Arc<ExtentNodeStore>,
     flush_rx: mpsc::Receiver<FlushRequest>,
-    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_rx: oneshot::Receiver<Option<Instant>>,
     shutdown_timeout: Duration,
     concurrency: usize,
 ) {
@@ -146,7 +151,7 @@ async fn run_with_uploader<U: S3Uploader>(
     uploader: Arc<U>,
     store: Arc<ExtentNodeStore>,
     mut flush_rx: mpsc::Receiver<FlushRequest>,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    mut shutdown_rx: oneshot::Receiver<Option<Instant>>,
     shutdown_timeout: Duration,
     concurrency: usize,
 ) {
@@ -164,10 +169,14 @@ async fn run_with_uploader<U: S3Uploader>(
 
         let permit = tokio::select! {
             biased;
-            _ = &mut shutdown_rx => {
-                let deadline = Instant::now() + shutdown_timeout;
+            res = &mut shutdown_rx => {
+                let deadline = res
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| Instant::now() + shutdown_timeout);
                 info!(
-                    "S3 flusher received shutdown signal; draining in-flight and queued flushes (timeout={shutdown_timeout:?})"
+                    "S3 flusher received shutdown signal; draining in-flight and queued flushes (remaining={:?})",
+                    deadline.saturating_duration_since(Instant::now())
                 );
                 let _ = deadline_tx.send(Some(deadline));
                 shutdown_deadline = Some(deadline);
@@ -200,11 +209,15 @@ async fn run_with_uploader<U: S3Uploader>(
                     }
                 }
             }
-            _ = &mut shutdown_rx => {
+            res = &mut shutdown_rx => {
                 drop(permit);
-                let deadline = Instant::now() + shutdown_timeout;
+                let deadline = res
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| Instant::now() + shutdown_timeout);
                 info!(
-                    "S3 flusher received shutdown signal; draining in-flight and queued flushes (timeout={shutdown_timeout:?})"
+                    "S3 flusher received shutdown signal; draining in-flight and queued flushes (remaining={:?})",
+                    deadline.saturating_duration_since(Instant::now())
                 );
                 let _ = deadline_tx.send(Some(deadline));
                 shutdown_deadline = Some(deadline);
@@ -434,10 +447,11 @@ async fn flush<U: S3Uploader>(
         attempt += 1;
         let attempt_timeout = uploader.attempt_timeout().max(Duration::from_millis(1));
 
-        // On retries — or on partial DR uploads (`CARBON-016`) — check if another
-        // replica or earlier scan already uploaded this object (bounded by both
+        // On retries, partial DR uploads (`CARBON-016`), or SM-directed DR /
+        // `Panic` peer offloads (`check_exists_before_put` — P2-3), check if
+        // another replica already uploaded this object (bounded by both
         // per-attempt timeout and graceful shutdown deadline — `CARBON-008`).
-        if attempt > 1 || !is_canonical {
+        if attempt > 1 || !is_canonical || req.check_exists_before_put {
             let exists_attempt_deadline = Instant::now() + attempt_timeout;
             let effective_exists_deadline = match current_deadline {
                 Some(sd) => sd.min(exists_attempt_deadline),
@@ -774,6 +788,7 @@ mod tests {
                 start_offset: 0,
                 end_offset: 1,
                 epoch: Epoch(0),
+                check_exists_before_put: false,
             })
             .await
             .unwrap();
@@ -784,6 +799,7 @@ mod tests {
                 start_offset: 1,
                 end_offset: 2,
                 epoch: Epoch(0),
+                check_exists_before_put: false,
             })
             .await
             .unwrap();
@@ -799,7 +815,7 @@ mod tests {
 
         // Let the first upload start, then trigger graceful shutdown mid-upload.
         sleep(Duration::from_millis(10)).await;
-        let _ = shutdown_tx.send(());
+        let _ = shutdown_tx.send(None);
         handle.await.unwrap();
 
         let keys = uploader.uploaded_keys.lock().clone();
@@ -838,6 +854,7 @@ mod tests {
                 start_offset: 0,
                 end_offset: 1,
                 epoch: Epoch(0),
+                check_exists_before_put: false,
             })
             .await
             .unwrap();
@@ -853,7 +870,7 @@ mod tests {
 
         sleep(Duration::from_millis(10)).await;
         let start = Instant::now();
-        let _ = shutdown_tx.send(());
+        let _ = shutdown_tx.send(None);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("flusher must exit within shutdown grace timeout")
@@ -893,6 +910,7 @@ mod tests {
                     start_offset: 0,
                     end_offset: 1,
                     epoch: Epoch(0),
+                    check_exists_before_put: false,
                 })
                 .await
                 .unwrap();
@@ -922,7 +940,7 @@ mod tests {
                 .expect("update channel closed");
         }
         let elapsed = start.elapsed();
-        let _ = shutdown_tx.send(());
+        let _ = shutdown_tx.send(None);
         handle.await.unwrap();
 
         assert_eq!(uploader.uploaded_keys.lock().len(), 4);
@@ -986,6 +1004,7 @@ mod tests {
                 start_offset: 0,
                 end_offset: 1,
                 epoch: Epoch(0),
+                check_exists_before_put: false,
             })
             .await
             .unwrap();
@@ -1018,7 +1037,7 @@ mod tests {
         );
         assert_eq!(store.metrics.s3_flushes_ok_total.load(Ordering::Relaxed), 1);
 
-        let _ = shutdown_tx.send(());
+        let _ = shutdown_tx.send(None);
         handle.await.unwrap();
     }
 
@@ -1055,13 +1074,14 @@ mod tests {
                     start_offset: 0,
                     end_offset: 5,
                     epoch: Epoch(0),
+                    check_exists_before_put: false,
                 })
                 .await
                 .unwrap();
             sleep(Duration::from_millis(40)).await;
         }
 
-        let _ = shutdown_tx.send(());
+        let _ = shutdown_tx.send(None);
         handle.await.unwrap();
 
         let keys = uploader.uploaded_keys.lock().clone();

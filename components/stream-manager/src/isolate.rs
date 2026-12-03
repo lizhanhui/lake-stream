@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, IsolateMode, IsolateNodeResult, NodeState, StorageClass, StreamId,
+    Epoch, ErrorCode, ExtentId, IsolateMode, IsolateNodeResult, NodeState, StreamId,
 };
 use futures_util::future;
 use log::{error, info, warn};
@@ -17,8 +17,11 @@ use crate::store::{PlannedSealOutcome, SealResolution, StreamManagerStore};
 
 /// Maximum number of active streams evacuated concurrently per batch in `isolate_node`.
 const ISOLATE_CONCURRENT_FAILOVERS: usize = 16;
-/// Time budget for a single `IsolateNode` RPC pass so dense nodes return partial
-/// progress cleanly rather than exceeding client RPC timeouts.
+/// Batch-start cutoff for one `IsolateNode` RPC pass: checked *before* starting
+/// each new batch so in-flight seal futures are never cancelled mid-way between
+/// Phase 1 Prepare and MySQL / Phase 2 Commit (P2-2).
+const ISOLATE_BATCH_START_CUTOFF: Duration = Duration::from_secs(3);
+/// Soft budget for post-evacuation DR S3 offload scanning in a single pass.
 const ISOLATE_PASS_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -139,18 +142,6 @@ impl StreamManagerStore {
         if old_replicas.is_empty() {
             return Ok(false);
         }
-        // `SealedOnly` in `Panic` mode exists to flush in-memory S3 data before a
-        // node dies when no replacement quorum exists. Ephemeral `Memory` streams
-        // never flush to S3, so skip them without fencing.
-        let storage_class = self
-            .store
-            .get_stream(stream_id)
-            .await?
-            .map(|r| r.storage_class)
-            .unwrap_or(StorageClass::S3);
-        if storage_class != StorageClass::S3 {
-            return Ok(false);
-        }
 
         let SealResolution {
             sealed_extent_id,
@@ -160,7 +151,7 @@ impl StreamManagerStore {
             max_timestamp_ms,
             primary_lost_state,
             reconciled_extents,
-            ..
+            failed_addrs,
         } = self
             .resolve_committed_offset(
                 stream_id,
@@ -170,12 +161,7 @@ impl StreamManagerStore {
             )
             .await?;
 
-        // Do not convert an empty active extent (`end_offset <= sealed_start_offset`
-        // with no reconciled predecessors) into `SealedOnly`: there are 0 bytes to
-        // upload to S3, and keeping the empty row `Active` preserves tail `Seek`.
-        if end_offset <= sealed_start_offset && reconciled_extents.is_empty() {
-            return Ok(false);
-        }
+        self.mark_addrs_suspect(&failed_addrs);
 
         let Some((effective_sealed_eid, effective_end_offset)) = self
             .store
@@ -193,16 +179,18 @@ impl StreamManagerStore {
             return Ok(false);
         };
 
-        // Deliver Phase 2 SealExtentNodeCommit so the Primary immediately starts
-        // uploading the sealed extent (and any reconciled predecessors) to S3.
-        self.spawn_seal_phase2_commits(
-            &old_replicas,
+        // Deliver Phase 2 SealExtentNodeCommit inline (bounded 250ms) so the
+        // Primary and Secondaries settle before `offload_sealed_s3_extents_pass`
+        // dispatches DR `FlushExtent` (P2-3); spawn background retries if needed.
+        self.deliver_seal_phase2_commits_bounded(
             stream_id,
             effective_sealed_eid,
             expected_epoch,
             sealed_start_offset,
             effective_end_offset,
-        );
+            Duration::from_millis(250),
+        )
+        .await;
 
         if primary_lost_state {
             self.flush_sealed_epoch_on_primary_loss(
@@ -264,9 +252,11 @@ impl StreamManagerStore {
             node.node_id, node.addr, mode
         );
 
-        let pass_deadline = Instant::now() + ISOLATE_PASS_BUDGET;
+        let pass_start = Instant::now();
+        let batch_start_cutoff = pass_start + ISOLATE_BATCH_START_CUTOFF;
+        let pass_deadline = pass_start + ISOLATE_PASS_BUDGET;
         let counts = self
-            .evacuate_active_streams_pass(&node, mode, pass_deadline)
+            .evacuate_active_streams_pass(&node, mode, batch_start_cutoff)
             .await?;
         self.offload_sealed_s3_extents_pass(&node, mode, pass_deadline)
             .await?;
@@ -278,7 +268,7 @@ impl StreamManagerStore {
         &self,
         node: &NodeRow,
         mode: IsolateMode,
-        pass_deadline: Instant,
+        batch_start_cutoff: Instant,
     ) -> Result<EvacuationCounts, StorageError> {
         let active_streams = self.store.get_active_streams_on_node(&node.addr).await?;
         let mut counts = EvacuationCounts::default();
@@ -306,10 +296,10 @@ impl StreamManagerStore {
             .enumerate()
         {
             if batch_idx > 0 {
-                if Instant::now() >= pass_deadline {
+                if Instant::now() >= batch_start_cutoff {
                     info!(
-                        "isolate_node({}): pass budget ({:?}) reached after sealing {} stream(s); remaining streams will continue via caller/heartbeat_checker",
-                        node.node_id, ISOLATE_PASS_BUDGET, counts.sealed
+                        "isolate_node({}): batch-start cutoff ({:?}) reached after sealing {} stream(s); remaining streams will continue via caller/heartbeat_checker",
+                        node.node_id, ISOLATE_BATCH_START_CUTOFF, counts.sealed
                     );
                     break;
                 }
@@ -426,29 +416,20 @@ impl StreamManagerStore {
                 }
             });
 
-            let batch_deadline = tokio::time::Instant::from_std(pass_deadline);
-            match tokio::time::timeout_at(batch_deadline, future::join_all(futs)).await {
-                Ok(outcomes) => {
-                    for outcome in outcomes {
-                        match outcome {
-                            BatchOutcome::Sealed { degraded } => {
-                                counts.sealed += 1;
-                                if degraded {
-                                    counts.degraded += 1;
-                                }
-                            }
-                            BatchOutcome::SealedOnly => counts.sealed_only += 1,
-                            BatchOutcome::Skipped => counts.skipped += 1,
-                            BatchOutcome::Failed => counts.failed += 1,
+            // Await the entire started batch to completion rather than cancelling
+            // mid-batch via `timeout_at` (P2-2), so no future is dropped between
+            // Phase 1 `SealExtentNodePrepare` and MySQL / Phase 2 Commit.
+            for outcome in future::join_all(futs).await {
+                match outcome {
+                    BatchOutcome::Sealed { degraded } => {
+                        counts.sealed += 1;
+                        if degraded {
+                            counts.degraded += 1;
                         }
                     }
-                }
-                Err(_) => {
-                    warn!(
-                        "isolate_node({}): pass budget ({:?}) expired mid-batch (sealed={} sealed_only={} so far); remaining streams will continue via caller/heartbeat_checker",
-                        node.node_id, ISOLATE_PASS_BUDGET, counts.sealed, counts.sealed_only
-                    );
-                    break;
+                    BatchOutcome::SealedOnly => counts.sealed_only += 1,
+                    BatchOutcome::Skipped => counts.skipped += 1,
+                    BatchOutcome::Failed => counts.failed += 1,
                 }
             }
         }
@@ -521,28 +502,37 @@ impl StreamManagerStore {
                     )
                     .await;
                 }
-            } else if mode == IsolateMode::Panic
-                && primary_is_target
-                && let Some((sec, _)) = replicas.into_iter().find(|(r, st)| {
-                    r.role >= 1 && r.is_alive && *st == NodeState::Alive && r.node_addr != node.addr
-                })
-            {
-                let target_peer = [StreamReplicaRow {
-                    stream_id: ext.stream_id,
-                    epoch: ext.epoch,
-                    node_addr: sec.node_addr,
-                    role: sec.role,
-                }];
-                self.send_flush_extent_to_all_replicas(
-                    &target_peer,
-                    ext.stream_id,
-                    ext.extent_id,
-                    ext.epoch,
-                    ext.start_offset,
-                    ext.end_offset,
-                    "isolate_node(panic-offload)",
-                )
-                .await;
+            } else if mode == IsolateMode::Panic && primary_is_target {
+                // Fan out `FlushExtent` to ALL strictly-`Alive` Secondaries so a
+                // lagging `role = 1` on `RF >= 3` never strands a canonical `role = 2`
+                // peer; Secondaries run an S3 `exists` HEAD check before uploading (P2-3).
+                let target_peers: Vec<StreamReplicaRow> = replicas
+                    .into_iter()
+                    .filter(|(r, st)| {
+                        r.role >= 1
+                            && r.is_alive
+                            && *st == NodeState::Alive
+                            && r.node_addr != node.addr
+                    })
+                    .map(|(r, _)| StreamReplicaRow {
+                        stream_id: ext.stream_id,
+                        epoch: ext.epoch,
+                        node_addr: r.node_addr,
+                        role: r.role,
+                    })
+                    .collect();
+                if !target_peers.is_empty() {
+                    self.send_flush_extent_to_all_replicas(
+                        &target_peers,
+                        ext.stream_id,
+                        ext.extent_id,
+                        ext.epoch,
+                        ext.start_offset,
+                        ext.end_offset,
+                        "isolate_node(panic-offload)",
+                    )
+                    .await;
+                }
             }
         }
         Ok(())
