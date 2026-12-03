@@ -219,22 +219,56 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Step 2: Scan ALL streams with an active extent, regardless of whether any
-    // node expired on this tick. Also include any active stream hosting a replica
-    // on a `Draining` node so interrupted or transiently-failed isolations are
-    // self-healed automatically.
+    // node expired on this tick. Also:
+    // - Include healthy streams hosting a replica on a `Draining` node when enough
+    //   strictly `Alive` peers exist for the stream's configured `RF/2 + 1` quorum
+    //   (C2: never use degraded epoch's replica count as the quorum threshold).
+    // - When no node is currently `Draining`, gently auto-re-expand degraded epochs
+    //   (`replicas.len() < configured_rf`) back to full `RF` once `cluster_alive_nodes >= configured_rf`
+    //   (I3 Option A, capped per tick to avoid failover bursts).
+    const MAX_REEXPANSIONS_PER_TICK: usize = 4;
+
     let active_streams = store.get_streams_with_active_extents().await?;
-    let draining_streams: std::collections::HashSet<_> = store
-        .get_active_streams_on_draining_nodes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let cluster_alive_nodes = if draining_streams.is_empty() {
-        0
-    } else {
-        store.get_alive_nodes().await.map(|v| v.len()).unwrap_or(0)
+    let draining_streams: std::collections::HashSet<_> =
+        match store.get_active_streams_on_draining_nodes().await {
+            Ok(list) => list.into_iter().collect(),
+            Err(e) => {
+                warn!("heartbeat checker: get_active_streams_on_draining_nodes failed: {e}");
+                std::collections::HashSet::new()
+            }
+        };
+    let has_draining_nodes = match store.has_any_draining_node().await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("heartbeat checker: has_any_draining_node failed: {e}");
+            !draining_streams.is_empty()
+        }
     };
-    let mut unhealthy = Vec::new();
+    let cluster_alive_nodes = match store.get_alive_nodes().await {
+        Ok(nodes) => nodes.len(),
+        Err(e) => {
+            warn!("heartbeat checker: get_alive_nodes failed: {e}");
+            0
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    enum SweepReason {
+        Failure,
+        DrainEvacuation,
+        ReexpandDegraded,
+    }
+
+    let mut work: Vec<(
+        common::types::StreamId,
+        common::types::Epoch,
+        bool,
+        usize,
+        usize,
+        usize,
+        SweepReason,
+    )> = Vec::new();
+    let mut reexpansions_queued = 0usize;
 
     for (stream_id, epoch) in active_streams {
         let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
@@ -253,33 +287,85 @@ pub async fn check_expired_and_recover_with_lease(
 
         let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
         let alive_count = replicas.iter().filter(|r| r.is_alive).count();
-        let quorum = replicas.len() / 2 + 1;
-        let drain_evacuable =
-            draining_streams.contains(&(stream_id, epoch)) && cluster_alive_nodes >= quorum;
+        let epoch_quorum = replicas.len() / 2 + 1;
 
-        if primary_alive && alive_count >= quorum && !drain_evacuable {
+        if !primary_alive || alive_count < epoch_quorum {
+            work.push((
+                stream_id,
+                epoch,
+                primary_alive,
+                alive_count,
+                replicas.len(),
+                epoch_quorum,
+                SweepReason::Failure,
+            ));
             continue;
         }
 
-        unhealthy.push((
-            stream_id,
-            epoch,
-            primary_alive,
-            alive_count,
-            replicas.len(),
-            quorum,
-        ));
+        // Healthy stream on a `Draining` node: use configured RF quorum (C2).
+        if draining_streams.contains(&(stream_id, epoch)) {
+            let configured_rf = match store.get_stream_replication_factor(stream_id).await {
+                Ok(rf) => rf as usize,
+                Err(e) => {
+                    warn!(
+                        "heartbeat checker: get_stream_replication_factor({}) failed: {e}",
+                        stream_id
+                    );
+                    continue;
+                }
+            };
+            let rf_quorum = configured_rf / 2 + 1;
+            if cluster_alive_nodes >= rf_quorum {
+                work.push((
+                    stream_id,
+                    epoch,
+                    primary_alive,
+                    alive_count,
+                    configured_rf,
+                    rf_quorum,
+                    SweepReason::DrainEvacuation,
+                ));
+            }
+            continue;
+        }
+
+        // Healthy degraded epoch (`replicas.len() < configured_rf`): when no node
+        // is actively draining and full RF capacity has returned, gently re-expand.
+        if !has_draining_nodes && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK {
+            let configured_rf = match store.get_stream_replication_factor(stream_id).await {
+                Ok(rf) => rf as usize,
+                Err(e) => {
+                    warn!(
+                        "heartbeat checker: get_stream_replication_factor({}) failed: {e}",
+                        stream_id
+                    );
+                    continue;
+                }
+            };
+            if replicas.len() < configured_rf && cluster_alive_nodes >= configured_rf {
+                reexpansions_queued += 1;
+                work.push((
+                    stream_id,
+                    epoch,
+                    primary_alive,
+                    alive_count,
+                    configured_rf,
+                    configured_rf / 2 + 1,
+                    SweepReason::ReexpandDegraded,
+                ));
+            }
+        }
     }
 
-    // Step 3: Fail over unhealthy streams in bounded-concurrency batches while
-    // renewing the leadership lease continuously on an independent background
-    // task (ISSUE4-004). Stopping immediately if leadership is lost prevents
-    // overlapping failover passes across Stream Managers.
+    // Step 3: Fail over / evacuate / re-expand streams in bounded-concurrency
+    // batches while renewing the leadership lease continuously on an independent
+    // background task (ISSUE4-004). Stopping immediately if leadership is lost
+    // prevents overlapping failover passes across Stream Managers.
     let lease_lost = Arc::new(AtomicBool::new(false));
     let mut stop_renew_tx: Option<oneshot::Sender<()>> = None;
     let mut renew_handle: Option<tokio::task::JoinHandle<()>> = None;
 
-    if !unhealthy.is_empty()
+    if !work.is_empty()
         && let Some((leader_id, lease_secs)) = leader_lease
     {
         let (tx, mut rx) = oneshot::channel::<()>();
@@ -313,45 +399,100 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     let mut recovered_count = 0usize;
-    for batch in unhealthy.chunks(MAX_CONCURRENT_FAILOVERS) {
+    for batch in work.chunks(MAX_CONCURRENT_FAILOVERS) {
         if lease_lost.load(Ordering::Acquire) {
             break;
         }
 
         let futs = batch.iter().map(
-            |&(stream_id, epoch, primary_alive, alive_count, rf, quorum)| {
+            |&(stream_id, epoch, primary_alive, alive_count, rf, quorum, reason)| {
                 let sm = Arc::clone(sm_store);
                 let lost = Arc::clone(&lease_lost);
                 async move {
                     if lost.load(Ordering::Acquire) {
                         return false;
                     }
-                    warn!(
-                        "heartbeat checker: triggering proactive failover for stream {} epoch {} \
-                         (primary_alive={primary_alive}, alive={alive_count}/{rf}, quorum={quorum})",
-                        stream_id, epoch,
-                    );
-                    match sm.seal_and_advance_epoch(stream_id, epoch).await {
-                        Ok((new_epoch, end_offset, new_primary)) => {
-                            sm.metrics()
-                                .proactive_failovers_ok_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            info!(
-                                "heartbeat checker: failed over stream {} from epoch {} to {} \
-                                 (end_offset={}, new_primary={new_primary})",
-                                stream_id, epoch, new_epoch, end_offset.0
-                            );
-                            true
-                        }
-                        Err(e) => {
-                            sm.metrics()
-                                .proactive_failovers_err_total
-                                .fetch_add(1, Ordering::Relaxed);
+                    match reason {
+                        SweepReason::Failure => {
                             warn!(
-                                "heartbeat checker: proactive failover failed for stream {} epoch {} (will retry): {e}",
-                                stream_id, epoch
+                                "heartbeat checker: triggering proactive failover for stream {} epoch {} \
+                                 (primary_alive={primary_alive}, alive={alive_count}/{rf}, quorum={quorum})",
+                                stream_id, epoch,
                             );
-                            false
+                            match sm.seal_and_advance_epoch(stream_id, epoch).await {
+                                Ok((new_epoch, end_offset, new_primary)) => {
+                                    sm.metrics()
+                                        .proactive_failovers_ok_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    info!(
+                                        "heartbeat checker: failed over stream {} from epoch {} to {} \
+                                         (end_offset={}, new_primary={new_primary})",
+                                        stream_id, epoch, new_epoch, end_offset.0
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    sm.metrics()
+                                        .proactive_failovers_err_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        "heartbeat checker: proactive failover failed for stream {} epoch {} (will retry): {e}",
+                                        stream_id, epoch
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        SweepReason::DrainEvacuation | SweepReason::ReexpandDegraded => {
+                            let label = match reason {
+                                SweepReason::DrainEvacuation => "drain evacuation",
+                                SweepReason::ReexpandDegraded => "degraded-RF re-expansion",
+                                SweepReason::Failure => unreachable!(),
+                            };
+                            info!(
+                                "heartbeat checker: triggering {label} for stream {} epoch {} \
+                                 (alive={alive_count}, target_rf={rf}, quorum={quorum})",
+                                stream_id, epoch,
+                            );
+                            match sm.seal_and_advance_epoch_planned(stream_id, epoch).await {
+                                Ok(crate::store::PlannedSealOutcome::Sealed {
+                                    new_epoch,
+                                    end_offset,
+                                    new_primary,
+                                    degraded,
+                                }) => {
+                                    sm.metrics()
+                                        .proactive_failovers_ok_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    info!(
+                                        "heartbeat checker: {label} moved stream {} from epoch {} to {} \
+                                         (end_offset={}, new_primary={new_primary}, degraded={degraded})",
+                                        stream_id, epoch, new_epoch, end_offset.0
+                                    );
+                                    true
+                                }
+                                Ok(crate::store::PlannedSealOutcome::SkippedInsufficientPeers {
+                                    configured_rf,
+                                    required_quorum,
+                                    available_alive,
+                                }) => {
+                                    warn!(
+                                        "heartbeat checker: skipped {label} for stream {} epoch {} — need >= {required_quorum} Alive nodes (RF={configured_rf}), only {available_alive} available",
+                                        stream_id, epoch
+                                    );
+                                    false
+                                }
+                                Err(e) => {
+                                    sm.metrics()
+                                        .proactive_failovers_err_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        "heartbeat checker: {label} failed for stream {} epoch {} (will retry): {e}",
+                                        stream_id, epoch
+                                    );
+                                    false
+                                }
+                            }
                         }
                     }
                 }

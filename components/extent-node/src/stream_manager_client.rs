@@ -269,7 +269,7 @@ impl StreamManagerClient {
                             self.node_id,
                             resp.error_message()
                         );
-                        return None;
+                        continue;
                     }
                     other => {
                         warn!(

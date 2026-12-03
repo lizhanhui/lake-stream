@@ -97,6 +97,15 @@ impl ExtentNodeStore {
                 }
             };
 
+        if self.rejecting_seal_prepare.load(Ordering::Acquire) {
+            return Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                "extent node shutting down: rejecting new SealExtentNodePrepare",
+            );
+        }
+
         // Fence `epoch` immediately at the store level (even for absent streams!)
         // BEFORE draining in-flight writers so no new append, concurrent
         // `seal_and_create`, or delayed `ForwardInitExtent` can enter `epoch`.

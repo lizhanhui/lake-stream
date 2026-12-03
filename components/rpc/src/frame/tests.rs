@@ -1616,6 +1616,8 @@ fn roundtrip_node_management_frames() {
                 state: NodeState::Draining,
                 streams_sealed: 5,
                 streams_failed: 0,
+                streams_skipped: 1,
+                streams_degraded: 2,
                 remaining_active_extents: 0,
                 unflushed_sealed_s3_extents: 2,
                 at_risk_sealed_s3_extents: 1,

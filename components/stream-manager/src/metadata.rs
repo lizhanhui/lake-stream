@@ -2594,9 +2594,36 @@ impl MetadataStore {
             .collect())
     }
 
+    /// Check whether a specific node is currently in `Draining` state.
+    pub async fn is_node_draining(&self, node_id: &str) -> Result<bool, StorageError> {
+        let row = sqlx::query("SELECT 1 FROM node WHERE node_id = ? AND state = ? LIMIT 1")
+            .bind(node_id)
+            .bind(NodeState::Draining.as_u8())
+            .fetch_optional(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "is_node_draining",
+            })?;
+        Ok(row.is_some())
+    }
+
+    /// Check whether any registered node is currently in `Draining` state.
+    pub async fn has_any_draining_node(&self) -> Result<bool, StorageError> {
+        let row = sqlx::query("SELECT 1 FROM node WHERE state = ? LIMIT 1")
+            .bind(NodeState::Draining.as_u8())
+            .fetch_optional(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "has_any_draining_node",
+            })?;
+        Ok(row.is_some())
+    }
+
     /// Describe one node (matched by `node_id` or `addr`) or all registered nodes,
     /// including heartbeat age, live metrics, active Primary/Secondary counts,
     /// unflushed sealed S3 extent counts, and per-node drain safety status.
+    ///
+    /// Uses constant-count bulk grouped SQL queries (no per-node N+1 scans).
     pub async fn describe_nodes(
         &self,
         target: Option<&str>,
@@ -2696,6 +2723,91 @@ impl MetadataStore {
             sealed_counts.insert(nid, cnt);
         }
 
+        // Bulk sealed S3 at-risk counts in 1 grouped scan:
+        // An extent has 0 remaining copies when excluding `X` iff it already has
+        // 0 live copies (`owner_node = ''`) OR has exactly 1 live copy owned by `X`.
+        let at_risk_rows = sqlx::query(
+            "SELECT owner_node, COUNT(*) AS cnt FROM ( \
+               SELECT CASE WHEN alive_copies = 1 THEN COALESCE(sole_node_id, '') ELSE '' END AS owner_node \
+               FROM ( \
+                 SELECT e.stream_id, e.extent_id, \
+                        COALESCE(SUM(CASE \
+                          WHEN n.state IN (?, ?) \
+                           AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                          THEN 1 ELSE 0 END), 0) AS alive_copies, \
+                        MIN(CASE \
+                          WHEN n.state IN (?, ?) \
+                           AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                          THEN n.node_id ELSE NULL END) AS sole_node_id \
+                 FROM extent e \
+                 INNER JOIN stream s ON e.stream_id = s.stream_id \
+                 LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+                 WHERE s.storage_class = 0 \
+                   AND e.state = ? \
+                   AND e.start_offset < e.end_offset \
+                 GROUP BY e.stream_id, e.extent_id \
+                 HAVING alive_copies <= 1 \
+               ) AS single_or_zero \
+             ) AS grouped \
+             GROUP BY owner_node",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_nodes (at-risk sealed s3)",
+        })?;
+        let mut global_zero_copy_sealed: u64 = 0;
+        let mut sole_owner_sealed: HashMap<String, u64> = HashMap::new();
+        for r in at_risk_rows {
+            let owner: String = r.get("owner_node");
+            let cnt = r.get::<i64, _>("cnt").max(0) as u64;
+            if owner.is_empty() {
+                global_zero_copy_sealed += cnt;
+            } else {
+                sole_owner_sealed.insert(owner, cnt);
+            }
+        }
+
+        // Bulk count of cluster-wide already-degraded/unready Active S3 extents (1 scan).
+        // When a node has `active_primary_count == 0 && active_secondary_count == 0`,
+        // it hosts no active extents, so excluding it affects active safety iff
+        // `global_degraded_active > 0`.
+        let degraded_active_row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM ( \
+               SELECT e.stream_id, e.extent_id, e.primary_ready, s.replication_factor, \
+                      COALESCE(SUM(CASE \
+                        WHEN n.state = ? \
+                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
+                        THEN 1 ELSE 0 END), 0) AS alive_copies \
+               FROM extent e \
+               INNER JOIN stream s ON e.stream_id = s.stream_id \
+               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
+               WHERE s.storage_class = 0 \
+                 AND e.state = ? \
+               GROUP BY e.stream_id, e.extent_id, e.primary_ready, s.replication_factor \
+               HAVING e.primary_ready = 0 \
+                   OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
+             ) AS degraded",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Alive.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_nodes (degraded active s3)",
+        })?;
+        let global_degraded_active = degraded_active_row.get::<i64, _>("cnt").max(0) as u64;
+
         let mut details = Vec::with_capacity(node_rows.len());
         for r in node_rows {
             let node_id: String = r.get("node_id");
@@ -2714,13 +2826,15 @@ impl MetadataStore {
             let unflushed_sealed_s3_count = sealed_counts.get(&node_id).copied().unwrap_or(0);
 
             let (at_risk_sealed_s3_count, drain_safe) = if state == NodeState::Dead {
-                (0, true)
+                (global_zero_copy_sealed, false)
             } else {
-                let safety = self.get_cluster_drain_safety(Some(&node_id)).await?;
-                (
-                    safety.at_risk_sealed_s3_extents,
-                    safety.is_safe() && active_primary_count == 0 && active_secondary_count == 0,
-                )
+                let at_risk =
+                    global_zero_copy_sealed + sole_owner_sealed.get(&node_id).copied().unwrap_or(0);
+                let safe = at_risk == 0
+                    && global_degraded_active == 0
+                    && active_primary_count == 0
+                    && active_secondary_count == 0;
+                (at_risk, safe)
             };
 
             details.push(NodeDetail {

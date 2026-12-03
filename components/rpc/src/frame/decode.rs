@@ -1041,6 +1041,8 @@ impl Frame {
                         state: from_fb_node_state(m.state()),
                         streams_sealed: m.streams_sealed(),
                         streams_failed: m.streams_failed(),
+                        streams_skipped: m.streams_skipped(),
+                        streams_degraded: m.streams_degraded(),
                         remaining_active_extents: m.remaining_active_extents(),
                         unflushed_sealed_s3_extents: m.unflushed_sealed_s3_extents(),
                         at_risk_sealed_s3_extents: m.at_risk_sealed_s3_extents(),

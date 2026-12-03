@@ -11,7 +11,7 @@ mod tests;
 pub(crate) use types::AppendJob;
 pub use types::{ExtentUpdate, ReplicaInfo};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
@@ -99,6 +99,10 @@ pub struct ExtentNodeStore {
     pub(crate) flush_interval: Duration,
     /// Memory TTL for retaining flushed S3 extents on idle streams (`0` = disabled).
     pub(crate) flushed_cache_ttl: Duration,
+    /// Set during graceful shutdown right before draining pending Phase 2 commits
+    /// and closing TCP ingress so no late `SealExtentNodePrepare` can fence an
+    /// epoch whose Phase 2 `SealExtentNodeCommit` can no longer arrive.
+    pub(crate) rejecting_seal_prepare: AtomicBool,
 }
 
 impl ExtentNodeStore {
@@ -124,6 +128,7 @@ impl ExtentNodeStore {
             idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
             flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
+            rejecting_seal_prepare: AtomicBool::new(false),
         }
     }
 
@@ -568,6 +573,13 @@ impl ExtentNodeStore {
         total
     }
 
+    /// Stop accepting new Phase 1 `SealExtentNodePrepare` requests while still
+    /// allowing in-flight Phase 2 `SealExtentNodeCommit` RPCs to complete during
+    /// graceful shutdown.
+    pub fn reject_new_seal_prepares(&self) {
+        self.rejecting_seal_prepare.store(true, Ordering::Release);
+    }
+
     /// Return whether any stream on this node has an extent awaiting SM Phase 2
     /// `SealExtentNodeCommit` to enqueue its S3 flush.
     pub fn has_seal_flush_pending(&self) -> bool {
@@ -575,6 +587,54 @@ impl ExtentNodeStore {
         guard
             .iter()
             .any(|(_, stream)| stream.has_seal_flush_pending())
+    }
+
+    /// Post-ingress safety net for standalone (`RF = 1`) S3 Primary extents that
+    /// were fenced by Phase 1 `SealExtentNodePrepare` (`FLAG_SEAL_FLUSH_PENDING`)
+    /// but did not receive Phase 2 `SealExtentNodeCommit` before TCP ingress closed.
+    ///
+    /// Because `RF = 1` has no secondary quorum, the Primary's local Phase 1
+    /// sealed `end_offset` is authoritative. Promoting these extents directly to
+    /// `FLAG_FLUSH_AUTHORIZED` (and emitting a best-effort `UpdateExtentSealed`
+    /// in case SM crashed before DB commit) ensures `reconcile_unflushed_extents()`
+    /// uploads every ACKed record to S3 before process exit.
+    pub fn promote_standalone_pending_seal_flushes_for_shutdown(&self) -> usize {
+        if self.flush_tx.is_none() {
+            return 0;
+        }
+        let _transition = self.role_transition.read().unwrap();
+        let guard = self.streams.pin();
+        let mut promoted_count = 0usize;
+        for (stream_id, stream) in guard.iter() {
+            if stream.storage_class() != StorageClass::S3 {
+                continue;
+            }
+            let epoch = stream.epoch();
+            let Some(replica) = self.primary_replica_at(*stream_id, epoch) else {
+                continue;
+            };
+            if !replica.is_standalone() {
+                continue;
+            }
+            let promoted = stream.promote_pending_seal_flushes_for_shutdown(epoch);
+            for (eid, start_offset, end_offset, min_ts, max_ts, ext_epoch) in promoted {
+                promoted_count += 1;
+                if let Some(ref update_tx) = self.update_tx {
+                    let _ = update_tx.try_send(ExtentUpdate::Sealed {
+                        stream_id: *stream_id,
+                        sealed_extent_id: eid,
+                        start_offset,
+                        end_offset,
+                        min_timestamp_ms: min_ts,
+                        max_timestamp_ms: max_ts,
+                        new_extent_id: ExtentId(0),
+                        new_extent_capacity: 0,
+                        epoch: ext_epoch,
+                    });
+                }
+            }
+        }
+        promoted_count
     }
 
     /// Locally seal all non-empty standalone (`RF = 1`) `StorageClass::S3` Primary

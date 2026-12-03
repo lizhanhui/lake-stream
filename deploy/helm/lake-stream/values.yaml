@@ -71,12 +71,14 @@ extentNode:
   maxMemoryBytes: 4831838208
   flushIntervalSecs: 60
   idleShrinkThresholdSecs: 300
+  # Graceful SIGTERM self-isolation (`IsolateNode` RPC) timeout before closing TCP ingress.
+  shutdownIsolateTimeoutSecs: 15
   # Graceful SIGTERM S3 flush drain timeout (sized to drain 4.5 GiB at >= ~40 MiB/s — `CARBON-009`).
-  # Must be < terminationGracePeriodSeconds.
+  # Must be < terminationGracePeriodSeconds - shutdownIsolateTimeoutSecs.
   shutdownFlushTimeoutSecs: 120
   flushedCacheTtlSecs: 300
   downstreamConnsPerPeer: 4
-  # Must exceed shutdownFlushTimeoutSecs (120s) + SM update drain + Disconnect + safety headroom.
+  # Must exceed shutdownIsolateTimeoutSecs (15s) + shutdownFlushTimeoutSecs (120s) + SM update drain + Disconnect + safety headroom.
   terminationGracePeriodSeconds: 180
   # Dynamic per-pod AZ / placement-group discovery from the host Kubernetes Node labels (`CARBON-010`).
   # Static `availabilityZone` / `placementGroup` below take precedence when explicitly set.

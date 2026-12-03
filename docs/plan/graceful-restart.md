@@ -17,9 +17,9 @@ Lake Stream's **seal-and-new** (`seal_and_advance_epoch`) mechanism and asynchro
 | Decision | Choice | Rationale |
 |---|---|---|
 | **Isolation state** | Add `NodeState::Draining = 3` (`TINYINT`, no SQL migration needed) | Marking a node `Dead` immediately fails because `update_heartbeat` revives `Dead -> Alive` and `!is_alive` skips Phase 2 `SealExtentNodeCommit`, reads of unflushed `Sealed` extents, and `ForwardFlushed`. `Draining` excludes the node from `Allocator` placement while keeping it reachable for 1-RTT sealing, reads, and S3 flushing. |
-| **Restart & un-isolate semantics** | Auto-rejoin to `Alive` on new `incarnation_id` + explicit `UnisolateNode` API | Same-process reconnects (identical `incarnation_id`) preserve `Draining`, while a fresh restarted process (new `incarnation_id`, e.g., upgraded pod/VM) automatically rejoins as `Alive`. `UnisolateNode` lets operators cancel isolation without restarting. |
-| **Failover execution** | Synchronous batched `seal_and_advance_epoch` in `IsolateNode` + `heartbeat_checker` safety net | Calling `IsolateNode` evacuates active extents (both Primary and Secondary roles) immediately in batches of `16` via the fast 1-RTT live-Primary path; leader `heartbeat_checker` sweeps any remaining active extents on `Draining` nodes if a transient failure or SM crash occurs mid-drain. |
-| **`SIGTERM` integration** | `ExtentNode::stop()` calls `IsolateNode` **before** closing TCP ingress | Kubernetes rolling updates and Spot termination `SIGTERM`s automatically get fast 1-RTT seal-and-new failover for both `RF = 1` and `RF >= 2` streams, retaining the `CARBON-004` standalone `RF = 1` local-seal path as fallback if SM is unreachable. |
+| **Restart & un-isolate semantics** | Auto-rejoin to `Alive` on new `incarnation_id` + explicit `UnisolateNode` API | Same-process reconnects (identical `incarnation_id`) preserve `Draining`, while a fresh restarted process (new `incarnation_id`, e.g., upgraded pod/VM) automatically rejoins as `Alive`. `UnisolateNode` lets operators cancel isolation without restarting. Note: `Draining` is intentionally designed for rolling upgrades / Spot drains and is **not** a sticky hardware-quarantine flag across crash-loop restarts. |
+| **Failover execution & redundancy policy** | Bounded `IsolateNode` pass (`ISOLATE_CONCURRENT_FAILOVERS = 16`, 5s pass budget) + `SealMode::PlannedEvacuation` + `heartbeat_checker` sweep & auto-re-expansion | `SealMode::PlannedEvacuation` pre-checks configured `RF/2 + 1` Alive peers **before** Phase 1 `SealExtentNodePrepare` so live streams are never fenced without a viable successor. For `RF = 1/2`, `quorum == RF` preserves full redundancy over availability; for `N >= 3` (`RF >= 3`), planned drains allow degraded quorum (`streams_degraded`), and `heartbeat_checker` gently auto-re-expands degraded epochs (`MAX_REEXPANSIONS_PER_TICK = 4`) once `alive_nodes >= RF` and no node is draining. |
+| **`SIGTERM` integration** | `ExtentNode::stop()` loops `IsolateNode` while TCP ingress is open + 3-layer RF=1 Phase 2 safety net | Kubernetes rolling updates and Spot termination `SIGTERM`s automatically get fast 1-RTT seal-and-new failover for both `RF = 1` and `RF >= 2` streams. Before closing ingress, the EN rejects late `SealExtentNodePrepare`s, unconditionally awaits pending Phase 2 commits, and promotes any remaining standalone `RF = 1` `FLAG_SEAL_FLUSH_PENDING` extents directly to `FLAG_FLUSH_AUTHORIZED` so ACKed S3 data is never lost even if Phase 2 misses the window or SM is unreachable (`CARBON-004`). |
 | **Wire protocol** | Native FlatBuffers RPCs (`DescribeNode`, `IsolateNode`, `UnisolateNode`) on SM's TCP port | Reuses `StreamClient`, `protocol.fbs`, and `FrameCodec` with zero extra server ports or HTTP dependencies, works even when `health_port == 0`, and allows both `lsctl` and `ExtentNode` to invoke `IsolateNode` over the same protocol. |
 | **Admin CLI (`lsctl`)** | New binary `src/bin/lsctl.rs` using `clap` + `serde_json` | Supports `describe extent-node/stream/extent`, `isolate [--wait]`, and `unisolate` with both human-readable `table` and script-friendly `json` output; bundled into `/app/lsctl` in `deploy/Dockerfile`. |
 
@@ -100,7 +100,8 @@ Transition rules in [components/stream-manager/src/metadata.rs](components/strea
    - `get_active_streams_on_draining_nodes()` — used by `heartbeat_checker` as the background sweep.
    - `get_unflushed_sealed_s3_extents_on_node(node_addr)` — used by `IsolateNode` to report exact unflushed counts and proactively delegate DR `FlushExtent` where needed.
 7. **Observability (`components/stream-manager/src/metrics.rs`)**:
-   - Extend `ClusterInventorySnapshot` with `nodes_draining: u64` and export `sm_nodes_draining` in Prometheus `/metrics` and OTLP push.
+   - Extend `ClusterInventorySnapshot` with `nodes_draining: u64` and export `sm_nodes_count{state="draining"}` in Prometheus `/metrics` and `sm.nodes.draining` in OTLP push.
+   - `describe_nodes` computes per-node active/sealed/at-risk/drain-safety status via constant-count bulk grouped SQL queries (no per-node N+1 scans).
 
 ---
 
@@ -116,7 +117,7 @@ Transition rules in [components/stream-manager/src/metadata.rs](components/strea
 
 Add `enum NodeState : ubyte { Unspecified = 0, Alive = 1, Dead = 2, Draining = 3 }`, `table NodeDetail`, and request/response/error tables:
 - `DescribeNode { request_id: uint32; target: string; }` -> `DescribeNodeResp { request_id: uint32; nodes: [NodeDetail]; }` / `DescribeNodeRespError`
-- `IsolateNode { request_id: uint32; target: string; }` -> `IsolateNodeResp { request_id: uint32; node_id: string; addr: string; state: NodeState; streams_sealed: uint32; streams_failed: uint32; remaining_active_extents: uint32; unflushed_sealed_s3_extents: uint32; at_risk_sealed_s3_extents: uint64; drain_safe: bool; }` / `IsolateNodeRespError`
+- `IsolateNode { request_id: uint32; target: string; }` -> `IsolateNodeResp { request_id: uint32; node_id: string; addr: string; state: NodeState; streams_sealed: uint32; streams_failed: uint32; remaining_active_extents: uint32; unflushed_sealed_s3_extents: uint32; at_risk_sealed_s3_extents: uint64; drain_safe: bool; streams_skipped: uint32; streams_degraded: uint32; }` / `IsolateNodeRespError`
 - `UnisolateNode { request_id: uint32; target: string; }` -> `UnisolateNodeResp { request_id: uint32; node: NodeDetail; }` / `UnisolateNodeRespError`
 
 Wire all variants through [components/rpc/src/frame/header.rs](components/rpc/src/frame/header.rs), [components/rpc/src/frame/mod.rs](components/rpc/src/frame/mod.rs), [components/rpc/src/frame/encode.rs](components/rpc/src/frame/encode.rs), [components/rpc/src/frame/decode.rs](components/rpc/src/frame/decode.rs), and [components/rpc/src/frame/error_constructors.rs](components/rpc/src/frame/error_constructors.rs), and expose `StreamClient::describe_node`, `StreamClient::isolate_node`, and `StreamClient::unisolate_node` in [components/client/src/lib.rs](components/client/src/lib.rs).
@@ -130,16 +131,18 @@ Wire all variants through [components/rpc/src/frame/header.rs](components/rpc/sr
 1. Resolve target via `store.resolve_node(target)` (`node_id` or `addr`).
 2. Transition `Alive -> Draining` via `store.mark_node_draining(&node.node_id)` (idempotent on `Draining`, returns clear error on `Dead`).
 3. Query `store.get_active_streams_on_node(&node.addr)` (both Primary and Secondary replicas).
-4. Seal and migrate all affected streams in bounded-concurrency batches (`MAX_CONCURRENT_FAILOVERS = 16`) by calling `self.seal_and_advance_epoch(stream_id, epoch)`:
+4. Seal and migrate affected streams in bounded-concurrency batches (`ISOLATE_CONCURRENT_FAILOVERS = 16`) up to `ISOLATE_PASS_BUDGET = 5s`, re-checking `is_node_draining` between batches (stopping early if unisolated mid-evacuation) and calling `self.seal_and_advance_epoch_planned(stream_id, epoch)`:
+   - `SealMode::PlannedEvacuation` checks `available_alive >= configured_rf / 2 + 1` **before** sending Phase 1 `SealExtentNodePrepare`, so a healthy Primary is never fenced when insufficient `Alive` peers exist (counted separately in `streams_skipped`).
    - For streams where the target node is **Primary**: Phase 1 `SealExtentNodePrepare` hits the live target node in 1 RTT (<1ms, zero data loss), MySQL commits the new epoch on `Alive` peers only, and Phase 2 `SealExtentNodeCommit` instructs the target node to deactivate its `ack_queue` and upload the sealed extent to S3.
-   - For streams where the target node is **Secondary**: Phase 1 seals the healthy Primary in 1 RTT, allocates a new full replica set on `Alive` peers only, and removes the target node from the active epoch.
-   - If insufficient `Alive` peers remain to satisfy write quorum (`rf / 2 + 1`), `seal_and_advance_epoch` fails safely without mutating metadata and increments `streams_failed`, keeping the node `Draining` so no new streams land on it.
+   - For streams where the target node is **Secondary**: Phase 1 seals the healthy Primary in 1 RTT, allocates a new replica set on `Alive` peers only, and removes the target node from the active epoch.
+   - When placed at degraded redundancy (`new_replicas < configured_rf`, e.g. `RF = 3` on 2 remaining `Alive` nodes), increments `streams_degraded`.
 5. Inspect `store.get_unflushed_sealed_s3_extents_on_node(&node.addr)`: for any sealed S3 extent whose Primary is dead/missing, immediately dispatch `FlushExtent` to alive replicas so S3 durability completes without waiting for `flush_staleness_threshold_ms`.
-6. Compute and return `IsolateNodeResp` with final counts (`remaining_active_extents`, `unflushed_sealed_s3_extents`, `at_risk_sealed_s3_extents`, `drain_safe`).
+6. Compute and return `IsolateNodeResp` with final counts (`streams_sealed`, `streams_degraded`, `streams_skipped`, `streams_failed`, `remaining_active_extents`, `unflushed_sealed_s3_extents`, `at_risk_sealed_s3_extents`, `drain_safe`).
 
-### Background Safety Net ([components/stream-manager/src/heartbeat_checker.rs](components/stream-manager/src/heartbeat_checker.rs))
+### Background Safety Net & Auto-Re-expansion ([components/stream-manager/src/heartbeat_checker.rs](components/stream-manager/src/heartbeat_checker.rs))
 
-- In `check_expired_and_recover_with_lease`, union unhealthy active streams with `store.get_active_streams_on_draining_nodes()` so any stream that transiently failed during `IsolateNode` (or if SM crashed mid-isolation) is continuously retried until `active_extents == 0`.
+- In `check_expired_and_recover_with_lease`, healthy streams hosting a replica on a `Draining` node are evacuated via `seal_and_advance_epoch_planned` only when `cluster_alive_nodes >= configured_rf / 2 + 1` (never using a degraded epoch's replica count as the quorum threshold).
+- When no node is currently `Draining` (`!has_any_draining_node`), healthy degraded epochs (`replicas.len() < configured_rf`) are gently auto-re-expanded back to full `RF` once `cluster_alive_nodes >= configured_rf` (`MAX_REEXPANSIONS_PER_TICK = 4`).
 - In `StreamManagerStore::repair_unready_extents`, also reallocate an unready (`primary_ready = 0`) epoch if any replica resides on a `Draining` node.
 
 ---
@@ -148,12 +151,13 @@ Wire all variants through [components/rpc/src/frame/header.rs](components/rpc/sr
 
 ### `ExtentNode::stop()` ([components/extent-node/src/lib.rs](components/extent-node/src/lib.rs), [components/extent-node/src/stream_manager_client.rs](components/extent-node/src/stream_manager_client.rs))
 
-Add `shutdown_isolate_timeout_secs: u64` (default `10`) to `ExtentNodeConfig` in [components/common/src/config.rs](components/common/src/config.rs). Update `ExtentNode::stop()` to:
+Add `shutdown_isolate_timeout_secs: u64` (default `10`; plumbed in Helm as `extentNode.shutdownIsolateTimeoutSecs: 15`) to `ExtentNodeConfig` in [components/common/src/config.rs](components/common/src/config.rs). Update `ExtentNode::stop()` to:
 
-1. **Self-isolate while TCP ingress is still running**: Call `self.stream_manager_client.isolate_self(timeout)` (sending `IsolateNode { target: node_id }` to SM). Because the TCP listener is still serving, SM completes Phase 1 `SealExtentNodePrepare` and Phase 2 `SealExtentNodeCommit` in milliseconds, moving all active `RF = 1` and `RF >= 2` streams off this node and enqueuing all sealed S3 uploads.
-2. **Stop ingress & tick task**: Broadcast `self.shutdown_tx.send(())` and await server/tick/metrics handles.
-3. **Unreachable-SM fallback (`CARBON-004`)**: Run `seal_standalone_s3_active_extents_for_shutdown()`, `reconcile_unflushed_extents()`, and `flush_pending_updates(2s)` so standalone `RF = 1` S3 extents still flush if SM was unreachable in Step 1.
-4. **Disconnect & drain S3**: Call `disconnect_heartbeat()` (`Disconnect -> Dead`), drain `s3_flusher` within `shutdown_flush_timeout_secs`, drain `UpdateExtentFlushed` ACKs (`stop_updates()`), and shut down downstream connections.
+1. **Self-isolate while TCP ingress is still running**: Loop `self.stream_manager_client.isolate_self(remaining)` (failing over across all configured `stream_manager_addrs` including on `IsolateNodeRespError`) until `remaining_active_extents == 0`, `streams_sealed == 0`, or `shutdown_isolate_timeout_secs` expires.
+2. **Gate late Phase 1 & drain Phase 2 commits**: Call `self.store.reject_new_seal_prepares()` so no late `SealExtentNodePrepare` can fence an epoch whose Phase 2 commit can no longer arrive, then unconditionally wait for `self.store.has_seal_flush_pending()` to drain (bounded to `0.5s–2s`).
+3. **Stop ingress & tick task**: Broadcast `self.shutdown_tx.send(())` and await server/tick/metrics handles.
+4. **RF=1 & unreachable-SM safety nets (`CARBON-004` + C1)**: Run both `seal_standalone_s3_active_extents_for_shutdown()` and `promote_standalone_pending_seal_flushes_for_shutdown()` (promoting any standalone `RF = 1` S3 Primary extent still `FLAG_SEAL_FLUSH_PENDING` directly to `FLAG_FLUSH_AUTHORIZED` + emitting `UpdateExtentSealed`), followed by `reconcile_unflushed_extents()` and `flush_pending_updates(2s)`.
+5. **Disconnect & drain S3**: Call `disconnect_heartbeat()` (`Disconnect -> Dead`), drain `s3_flusher` within `shutdown_flush_timeout_secs`, drain `UpdateExtentFlushed` ACKs (`stop_updates()`), and shut down downstream connections.
 
 ### `ClusterClient` Failover Continuity ([components/client/src/lib.rs](components/client/src/lib.rs))
 
@@ -176,7 +180,7 @@ Add `shutdown_isolate_timeout_secs: u64` (default `10`) to `ExtentNodeConfig` in
   - `lsctl describe extent-node [NODE_ID_OR_ADDR]` (aliases `node`, `en`): lists all extent-nodes in a summary table or inspects a single node in detail (state, AZ/PG, incarnation, heartbeat age, memory/throughput metrics, active Primary/Secondary counts, unflushed/at-risk sealed S3 counts, `drain_safe`).
   - `lsctl describe stream <STREAM_ID_OR_NAME> [--count N]`: accepts numeric `stream_id` or `stream_name` via `DescribeStream`, displaying stream summary and extent table (extent ID, epoch, state, offset range, timestamp range, replicas with role & liveness, S3 key).
   - `lsctl describe extent <STREAM_ID_OR_NAME> <EXTENT_ID>`: queries `DescribeExtent` (resolving stream name to ID when non-numeric) and prints detailed extent & replica status.
-  - `lsctl isolate [extent-node|node] <NODE_ID_OR_ADDR> [--wait] [--timeout <SECS>] [--poll-interval-ms <MS>]`: invokes `IsolateNode`, prints failover summary, and when `--wait` is enabled, polls `DescribeNode` until `active_primary_count == 0 && active_secondary_count == 0 && unflushed_sealed_s3_count == 0 && drain_safe` (exit code `0` when safe to stop/upgrade/reclaim, non-zero on timeout).
+  - `lsctl isolate [extent-node|node] <NODE_ID_OR_ADDR> [--wait] [--timeout <SECS>] [--poll-interval-ms <MS>]`: invokes `IsolateNode`, prints failover summary (`streams_sealed`, `streams_degraded`, `streams_skipped`, `streams_failed`), and when `--wait` is enabled, polls `DescribeNode` until `state == Draining && active_primary_count == 0 && active_secondary_count == 0 && unflushed_sealed_s3_count == 0 && drain_safe` (exit code `0` when safe to stop/upgrade/reclaim; non-zero on timeout or if the node transitions to `Dead` / `Alive` before draining completes).
   - `lsctl unisolate [extent-node|node] <NODE_ID_OR_ADDR>`: invokes `UnisolateNode` to restore a `Draining` node to `Alive`.
 
 ---

@@ -27,6 +27,39 @@ use server::handler::RequestHandler;
 /// (`docs/design.md`, ISSUE3-004). Only applied when `rf >= 2` (when secondaries exist).
 const PRIMARY_SEAL_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Controls whether `seal_and_advance_epoch` is invoked for failure recovery or
+/// planned evacuation/re-expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealMode {
+    /// Failure recovery / client-driven seal: always runs Phase 1.
+    FailureRecovery,
+    /// Planned evacuation or re-expansion: pre-checks `Alive` peer capacity
+    /// against the stream's configured `RF/2 + 1` quorum **before** Phase 1
+    /// `SealExtentNodePrepare` so a healthy Primary is never fenced when no
+    /// viable replacement replica set can be allocated.
+    PlannedEvacuation,
+}
+
+/// Outcome of a planned epoch seal / migration (`SealMode::PlannedEvacuation`).
+#[derive(Debug, Clone)]
+pub enum PlannedSealOutcome {
+    Sealed {
+        new_epoch: Epoch,
+        end_offset: Offset,
+        new_primary: String,
+        /// `true` when the successor epoch was placed at degraded RF
+        /// (`replicas.len() < configured_rf`, `>= configured_rf / 2 + 1`).
+        degraded: bool,
+    },
+    /// Skipped before Phase 1 because fewer than `configured_rf / 2 + 1` Alive
+    /// nodes were available to form a replacement write quorum.
+    SkippedInsufficientPeers {
+        configured_rf: usize,
+        required_quorum: usize,
+        available_alive: usize,
+    },
+}
+
 /// Parsed reply from `SealExtentNodePrepare`.
 struct SealPrepareReply {
     extent_id: ExtentId,
@@ -1587,9 +1620,15 @@ impl StreamManagerStore {
     }
 
     /// Isolate an ExtentNode (`Alive -> Draining`) and trigger scheduled seal-and-new
-    /// failover of all active streams hosted on that node (Primary and Secondary).
+    /// failover of active streams hosted on that node (Primary and Secondary).
+    ///
+    /// Evacuates streams in bounded-concurrency batches up to `ISOLATE_PASS_BUDGET`
+    /// so dense nodes return partial progress cleanly rather than blocking a single
+    /// RPC past client timeouts; callers (`ExtentNode::stop()`, `lsctl --wait`, and
+    /// `heartbeat_checker`) continue or converge remaining streams automatically.
     pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
         const ISOLATE_CONCURRENT_FAILOVERS: usize = 16;
+        const ISOLATE_PASS_BUDGET: Duration = Duration::from_secs(5);
 
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -1612,44 +1651,77 @@ impl StreamManagerStore {
             node.node_id, node.addr
         );
 
-        // Seal and fail over every active stream having a replica on this node
-        // (both Primary and Secondary roles) in bounded-concurrency batches.
-        // Pre-check that enough `Alive` peers exist to satisfy each stream's write
-        // quorum BEFORE calling `seal_and_advance_epoch` so we never fence a live
-        // Primary when no successor epoch can be allocated.
+        let pass_deadline = Instant::now() + ISOLATE_PASS_BUDGET;
         let active_streams = self.store.get_active_streams_on_node(&node.addr).await?;
-        let alive_peer_count = self.store.get_alive_nodes().await?.len();
         let mut streams_sealed: u32 = 0;
         let mut streams_failed: u32 = 0;
-
-        let mut evacuable = Vec::with_capacity(active_streams.len());
-        for (stream_id, epoch) in active_streams {
-            let rf = self.store.get_stream_replication_factor(stream_id).await? as usize;
-            let quorum = rf / 2 + 1;
-            if alive_peer_count < quorum {
-                warn!(
-                    "isolate_node({}): skipping stream {} epoch {} — need at least {} Alive node(s) for write quorum (RF={}), only {} available",
-                    node.node_id, stream_id, epoch, quorum, rf, alive_peer_count
-                );
-                streams_failed += 1;
-                continue;
-            }
-            evacuable.push((stream_id, epoch));
-        }
+        let mut streams_skipped: u32 = 0;
+        let mut streams_degraded: u32 = 0;
 
         let node_id_ref = node.node_id.as_str();
-        for batch in evacuable.chunks(ISOLATE_CONCURRENT_FAILOVERS) {
+        for (batch_idx, batch) in active_streams
+            .chunks(ISOLATE_CONCURRENT_FAILOVERS)
+            .enumerate()
+        {
+            if batch_idx > 0 {
+                if Instant::now() >= pass_deadline {
+                    info!(
+                        "isolate_node({}): pass budget ({:?}) reached after sealing {} stream(s); remaining streams will continue via caller/heartbeat_checker",
+                        node.node_id, ISOLATE_PASS_BUDGET, streams_sealed
+                    );
+                    break;
+                }
+                match self.store.is_node_draining(&node.node_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(
+                            "isolate_node({}): node is no longer Draining (unisolated mid-evacuation); stopping remaining batches",
+                            node.node_id
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "isolate_node({}): failed to re-check Draining state between batches: {e}",
+                            node.node_id
+                        );
+                    }
+                }
+            }
+
+            enum BatchOutcome {
+                Sealed { degraded: bool },
+                Skipped,
+                Failed,
+            }
+
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
-                match self.seal_and_advance_epoch(stream_id, epoch).await {
-                    Ok((new_epoch, end_offset, new_primary)) => {
+                match self.seal_and_advance_epoch_planned(stream_id, epoch).await {
+                    Ok(PlannedSealOutcome::Sealed {
+                        new_epoch,
+                        end_offset,
+                        new_primary,
+                        degraded,
+                    }) => {
                         self.metrics
                             .proactive_failovers_ok_total
                             .fetch_add(1, Ordering::Relaxed);
                         info!(
-                            "isolate_node({}): evacuated stream {} epoch {} -> {} (end_offset={}, new_primary={})",
-                            node_id_ref, stream_id, epoch, new_epoch, end_offset.0, new_primary
+                            "isolate_node({}): evacuated stream {} epoch {} -> {} (end_offset={}, new_primary={}, degraded={})",
+                            node_id_ref, stream_id, epoch, new_epoch, end_offset.0, new_primary, degraded
                         );
-                        true
+                        BatchOutcome::Sealed { degraded }
+                    }
+                    Ok(PlannedSealOutcome::SkippedInsufficientPeers {
+                        configured_rf,
+                        required_quorum,
+                        available_alive,
+                    }) => {
+                        warn!(
+                            "isolate_node({}): skipping stream {} epoch {} — need at least {} Alive node(s) for write quorum (RF={}), only {} available",
+                            node_id_ref, stream_id, epoch, required_quorum, configured_rf, available_alive
+                        );
+                        BatchOutcome::Skipped
                     }
                     Err(e) => {
                         self.metrics
@@ -1659,15 +1731,20 @@ impl StreamManagerStore {
                             "isolate_node({}): failed to evacuate stream {} epoch {}: {e}",
                             node_id_ref, stream_id, epoch
                         );
-                        false
+                        BatchOutcome::Failed
                     }
                 }
             });
-            for ok in future::join_all(futs).await {
-                if ok {
-                    streams_sealed += 1;
-                } else {
-                    streams_failed += 1;
+            for outcome in future::join_all(futs).await {
+                match outcome {
+                    BatchOutcome::Sealed { degraded } => {
+                        streams_sealed += 1;
+                        if degraded {
+                            streams_degraded += 1;
+                        }
+                    }
+                    BatchOutcome::Skipped => streams_skipped += 1,
+                    BatchOutcome::Failed => streams_failed += 1,
                 }
             }
         }
@@ -1680,39 +1757,58 @@ impl StreamManagerStore {
             .get_unflushed_sealed_s3_extents_on_node(&node.addr)
             .await?;
         for ext in &unflushed {
-            if let Ok(replicas) = self
+            match self
                 .store
                 .get_replicas_with_liveness(ext.stream_id, ext.epoch)
                 .await
             {
-                let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
-                if !primary_alive {
-                    let alive_replicas: Vec<crate::metadata::StreamReplicaRow> = replicas
-                        .into_iter()
-                        .filter(|r| r.is_alive)
-                        .map(|r| crate::metadata::StreamReplicaRow {
-                            stream_id: ext.stream_id,
-                            epoch: ext.epoch,
-                            node_addr: r.node_addr,
-                            role: r.role,
-                        })
-                        .collect();
-                    if !alive_replicas.is_empty() {
-                        self.send_flush_extent_to_all_replicas(
-                            &alive_replicas,
-                            ext.stream_id,
-                            ext.extent_id,
-                            ext.epoch,
-                            ext.start_offset,
-                            ext.end_offset,
-                            "isolate_node",
-                        )
-                        .await;
+                Ok(replicas) => {
+                    let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
+                    if !primary_alive {
+                        let alive_replicas: Vec<crate::metadata::StreamReplicaRow> = replicas
+                            .into_iter()
+                            .filter(|r| r.is_alive)
+                            .map(|r| crate::metadata::StreamReplicaRow {
+                                stream_id: ext.stream_id,
+                                epoch: ext.epoch,
+                                node_addr: r.node_addr,
+                                role: r.role,
+                            })
+                            .collect();
+                        if !alive_replicas.is_empty() {
+                            self.send_flush_extent_to_all_replicas(
+                                &alive_replicas,
+                                ext.stream_id,
+                                ext.extent_id,
+                                ext.epoch,
+                                ext.start_offset,
+                                ext.end_offset,
+                                "isolate_node",
+                            )
+                            .await;
+                        }
                     }
+                }
+                Err(e) => {
+                    warn!(
+                        "isolate_node({}): get_replicas_with_liveness({}, {}) failed during DR flush check: {e}",
+                        node.node_id, ext.stream_id, ext.epoch
+                    );
                 }
             }
         }
 
+        let current_state = match self.store.resolve_node(&node.node_id).await {
+            Ok(Some(n)) => n.state,
+            Ok(None) => NodeState::Dead,
+            Err(e) => {
+                warn!(
+                    "isolate_node({}): failed to re-read node state: {e}",
+                    node.node_id
+                );
+                NodeState::Draining
+            }
+        };
         let remaining_active_extents = self
             .store
             .get_active_streams_on_node(&node.addr)
@@ -1731,13 +1827,17 @@ impl StreamManagerStore {
         Ok(IsolateNodeResult {
             node_id: node.node_id,
             addr: node.addr,
-            state: NodeState::Draining,
+            state: current_state,
             streams_sealed,
             streams_failed,
+            streams_skipped,
+            streams_degraded,
             remaining_active_extents,
             unflushed_sealed_s3_extents,
             at_risk_sealed_s3_extents: safety.at_risk_sealed_s3_extents,
-            drain_safe: safety.is_safe() && remaining_active_extents == 0,
+            drain_safe: current_state != NodeState::Dead
+                && safety.is_safe()
+                && remaining_active_extents == 0,
         })
     }
 
@@ -2382,11 +2482,21 @@ impl StreamManagerStore {
             // If any replica of this never-activated (`primary_ready = 0`) epoch
             // is currently `Draining`, reallocate onto `Alive` peers immediately
             // rather than activating an epoch on a node being decommissioned.
-            if self
+            let has_draining = match self
                 .store
                 .has_draining_replica(ext.stream_id, ext.epoch)
                 .await
-                .unwrap_or(false)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        "repair_unready_extents: has_draining_replica({}, {}) failed: {e}",
+                        ext.stream_id, ext.epoch
+                    );
+                    false
+                }
+            };
+            if has_draining
                 && self
                     .reallocate_unready_epoch(
                         ext.stream_id,
@@ -2612,6 +2722,46 @@ impl StreamManagerStore {
         stream_id: StreamId,
         expected_epoch: Epoch,
     ) -> Result<(Epoch, Offset, String), StorageError> {
+        match self
+            .seal_and_advance_epoch_with_mode(stream_id, expected_epoch, SealMode::FailureRecovery)
+            .await?
+        {
+            PlannedSealOutcome::Sealed {
+                new_epoch,
+                end_offset,
+                new_primary,
+                ..
+            } => Ok((new_epoch, end_offset, new_primary)),
+            PlannedSealOutcome::SkippedInsufficientPeers { .. } => {
+                unreachable!("FailureRecovery never skips before Phase 1")
+            }
+        }
+    }
+
+    /// Planned epoch migration (used by `isolate_node`, `heartbeat_checker` drain
+    /// sweeps, and degraded-epoch re-expansion): pre-checks that at least
+    /// `RF/2 + 1` strictly `Alive` peers exist **before** sending Phase 1
+    /// `SealExtentNodePrepare`, so a healthy stream is never fenced without a
+    /// viable successor replica set.
+    pub async fn seal_and_advance_epoch_planned(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<PlannedSealOutcome, StorageError> {
+        self.seal_and_advance_epoch_with_mode(
+            stream_id,
+            expected_epoch,
+            SealMode::PlannedEvacuation,
+        )
+        .await
+    }
+
+    async fn seal_and_advance_epoch_with_mode(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        mode: SealMode,
+    ) -> Result<PlannedSealOutcome, StorageError> {
         let seal_t0 = Instant::now();
         let current_epoch = self.store.get_stream_epoch(stream_id).await?;
         if expected_epoch.0 < current_epoch.0 {
@@ -2622,7 +2772,12 @@ impl StreamManagerStore {
             let (effective_epoch, primary_addr) = self
                 .ensure_epoch_primary_ready(stream_id, current_epoch)
                 .await?;
-            return Ok((effective_epoch, Offset(0), primary_addr));
+            return Ok(PlannedSealOutcome::Sealed {
+                new_epoch: effective_epoch,
+                end_offset: Offset(0),
+                new_primary: primary_addr,
+                degraded: false,
+            });
         }
         if expected_epoch.0 > current_epoch.0 {
             return Err(common::errors::EpochStaleSnafu {
@@ -2644,7 +2799,12 @@ impl StreamManagerStore {
                     let (effective_epoch, primary_addr) = self
                         .ensure_epoch_primary_ready(stream_id, latest_epoch)
                         .await?;
-                    return Ok((effective_epoch, Offset(0), primary_addr));
+                    return Ok(PlannedSealOutcome::Sealed {
+                        new_epoch: effective_epoch,
+                        end_offset: Offset(0),
+                        new_primary: primary_addr,
+                        degraded: false,
+                    });
                 }
                 match self
                     .store
@@ -2671,7 +2831,12 @@ impl StreamManagerStore {
                 let (effective_epoch, primary_addr) = self
                     .ensure_epoch_primary_ready(stream_id, latest_epoch)
                     .await?;
-                return Ok((effective_epoch, Offset(0), primary_addr));
+                return Ok(PlannedSealOutcome::Sealed {
+                    new_epoch: effective_epoch,
+                    end_offset: Offset(0),
+                    new_primary: primary_addr,
+                    degraded: false,
+                });
             }
         } else if !active.primary_ready {
             // `expected_epoch` has never been published to clients (`primary_ready == 0`).
@@ -2681,7 +2846,7 @@ impl StreamManagerStore {
             // Phase 1 fails with `UnknownStream`). If `primary_ready` flipped to `1`
             // concurrently, `try_replace_unready_epoch` returns `Ok(None)` and we fall
             // through to normal Phase 1 sealing.
-            if let Some(res) = self
+            if let Some((new_epoch, end_offset, new_primary)) = self
                 .try_replace_unready_epoch(
                     stream_id,
                     expected_epoch,
@@ -2690,7 +2855,12 @@ impl StreamManagerStore {
                 )
                 .await?
             {
-                return Ok(res);
+                return Ok(PlannedSealOutcome::Sealed {
+                    new_epoch,
+                    end_offset,
+                    new_primary,
+                    degraded: false,
+                });
             }
         }
 
@@ -2708,6 +2878,23 @@ impl StreamManagerStore {
                 ),
             }
             .build());
+        }
+
+        // For planned evacuations / re-expansions, check configured RF quorum
+        // capacity against live `Alive` nodes BEFORE sending Phase 1 Prepare
+        // so we never fence a healthy Primary when no successor can be placed.
+        let replication_factor =
+            self.store.get_stream_replication_factor(stream_id).await? as usize;
+        let quorum = replication_factor / 2 + 1;
+        if mode == SealMode::PlannedEvacuation {
+            let available_alive = self.store.get_alive_nodes().await?.len();
+            if available_alive < quorum {
+                return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
+                    configured_rf: replication_factor,
+                    required_quorum: quorum,
+                    available_alive,
+                });
+            }
         }
 
         // Phase 1 + Fallback: single bounded Primary probe (100ms for RF>=2) with
@@ -2737,8 +2924,6 @@ impl StreamManagerStore {
         // Pick new replica set BEFORE touching the DB so an allocation error
         // never mutates stream.epoch. Exclude replicas that just failed/timed out
         // during Phase 1 so a frozen/partitioned node isn't picked before HB expiry.
-        let replication_factor =
-            self.store.get_stream_replication_factor(stream_id).await? as usize;
         let cache_extents = self.store.get_stream_cache_extents(stream_id).await?;
         let (min_extent_capacity, max_extent_capacity) =
             self.store.get_stream_capacity_bounds(stream_id).await?;
@@ -2747,11 +2932,11 @@ impl StreamManagerStore {
         let (storage_class, enable_extent_pool) = stream_row
             .map(|r| (r.storage_class, r.enable_extent_pool))
             .unwrap_or((StorageClass::S3, false));
-        let quorum = replication_factor / 2 + 1;
         let nodes = self
             .allocator
             .pick_nodes_excluding(replication_factor, quorum, &failed_addrs)
             .await?;
+        let degraded = nodes.len() < replication_factor;
 
         let new_replicas: Vec<(String, u8)> = nodes
             .iter()
@@ -2785,7 +2970,12 @@ impl StreamManagerStore {
                 let (effective_epoch, primary_addr) = self
                     .ensure_epoch_primary_ready(stream_id, current_epoch)
                     .await?;
-                Ok((effective_epoch, Offset(0), primary_addr))
+                Ok(PlannedSealOutcome::Sealed {
+                    new_epoch: effective_epoch,
+                    end_offset: Offset(0),
+                    new_primary: primary_addr,
+                    degraded: false,
+                })
             }
             EpochSealResult::ExtentAlreadyReady => {
                 unreachable!("bump_epoch_and_seal_allocate never returns ExtentAlreadyReady")
@@ -2885,10 +3075,20 @@ impl StreamManagerStore {
                         RegisterRecovery::EpochAdvanced(latest) => {
                             let (confirmed_epoch, primary_addr) =
                                 self.ensure_epoch_primary_ready(stream_id, latest).await?;
-                            return Ok((confirmed_epoch, Offset(0), primary_addr));
+                            return Ok(PlannedSealOutcome::Sealed {
+                                new_epoch: confirmed_epoch,
+                                end_offset: Offset(0),
+                                new_primary: primary_addr,
+                                degraded: false,
+                            });
                         }
                         RegisterRecovery::AlreadyReady => {
-                            return Ok((new_epoch, Offset(effective_end_offset), new_primary_addr));
+                            return Ok(PlannedSealOutcome::Sealed {
+                                new_epoch,
+                                end_offset: Offset(effective_end_offset),
+                                new_primary: new_primary_addr,
+                                degraded,
+                            });
                         }
                         RegisterRecovery::StillUnready => return Err(e),
                     }
@@ -2903,12 +3103,22 @@ impl StreamManagerStore {
                     if latest.0 > new_epoch.0 {
                         let (confirmed_epoch, primary_addr) =
                             self.ensure_epoch_primary_ready(stream_id, latest).await?;
-                        return Ok((confirmed_epoch, Offset(0), primary_addr));
+                        return Ok(PlannedSealOutcome::Sealed {
+                            new_epoch: confirmed_epoch,
+                            end_offset: Offset(0),
+                            new_primary: primary_addr,
+                            degraded: false,
+                        });
                     }
                 }
 
                 self.metrics.record_seal_total(seal_t0.elapsed());
-                Ok((new_epoch, Offset(effective_end_offset), new_primary_addr))
+                Ok(PlannedSealOutcome::Sealed {
+                    new_epoch,
+                    end_offset: Offset(effective_end_offset),
+                    new_primary: new_primary_addr,
+                    degraded,
+                })
             }
         }
     }

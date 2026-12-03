@@ -397,6 +397,10 @@ pub struct IsolateNodeResult {
     pub state: NodeState,
     pub streams_sealed: u32,
     pub streams_failed: u32,
+    /// Streams skipped before Phase 1 because fewer than `RF/2 + 1` Alive peers remained.
+    pub streams_skipped: u32,
+    /// Streams evacuated onto a degraded replica count (`replicas < RF`, `>= RF/2 + 1`).
+    pub streams_degraded: u32,
     pub remaining_active_extents: u32,
     pub unflushed_sealed_s3_extents: u32,
     pub at_risk_sealed_s3_extents: u64,
