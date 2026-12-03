@@ -1547,6 +1547,30 @@ impl ClusterClient {
         Ok(stream_id)
     }
 
+    /// Request a seal on `stream_id` at `epoch` from StreamManager and update (or
+    /// invalidate) the cached route accordingly.
+    async fn seal_and_update_route(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<(), StorageError> {
+        let sm = self.get_sm_client().await?;
+        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, epoch).await
+            && !new_primary.is_empty()
+        {
+            self.routes.lock().await.insert(
+                stream_id,
+                StreamRoute {
+                    epoch: new_epoch,
+                    primary_addr: new_primary,
+                },
+            );
+        } else {
+            self.routes.lock().await.remove(&stream_id);
+        }
+        Ok(())
+    }
+
     /// Refresh cached route after `NotPrimary` / `EpochStale`.
     ///
     /// During scheduled isolation/failover, Phase 2 `SealExtentNodeCommit` can
@@ -1562,22 +1586,7 @@ impl ClusterClient {
             Ok(refreshed)
                 if refreshed.epoch != route.epoch
                     || refreshed.primary_addr != route.primary_addr => {}
-            Ok(_) => {
-                let sm = self.get_sm_client().await?;
-                if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                    && !new_primary.is_empty()
-                {
-                    self.routes.lock().await.insert(
-                        stream_id,
-                        StreamRoute {
-                            epoch: new_epoch,
-                            primary_addr: new_primary,
-                        },
-                    );
-                } else {
-                    self.routes.lock().await.remove(&stream_id);
-                }
-            }
+            Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
             Err(_) => {
                 self.routes.lock().await.remove(&stream_id);
             }
@@ -1608,20 +1617,7 @@ impl ClusterClient {
                 Ok(c) => c,
                 Err(e) => {
                     self.evict_extent_node_client(&route.primary_addr).await;
-                    let sm = self.get_sm_client().await?;
-                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                        && !new_primary.is_empty()
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: new_epoch,
-                                primary_addr: new_primary,
-                            },
-                        );
-                    } else {
-                        self.routes.lock().await.remove(&stream_id);
-                    }
+                    self.seal_and_update_route(stream_id, route.epoch).await?;
                     last_err = Some(e);
                     continue;
                 }
@@ -1649,23 +1645,7 @@ impl ClusterClient {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => {
-                            let sm = self.get_sm_client().await?;
-                            if let Ok((new_epoch, new_primary)) =
-                                sm.seal(stream_id, route.epoch).await
-                                && !new_primary.is_empty()
-                            {
-                                self.routes.lock().await.insert(
-                                    stream_id,
-                                    StreamRoute {
-                                        epoch: new_epoch,
-                                        primary_addr: new_primary,
-                                    },
-                                );
-                            } else {
-                                self.routes.lock().await.remove(&stream_id);
-                            }
-                        }
+                        Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
                             self.routes.lock().await.remove(&stream_id);
@@ -1675,20 +1655,7 @@ impl ClusterClient {
                 }
                 Err(StorageError::ExtentSealed { .. }) => {
                     // Connection is healthy; seal via SM without evicting shared EN socket (#10).
-                    let sm = self.get_sm_client().await?;
-                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                        && !new_primary.is_empty()
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: new_epoch,
-                                primary_addr: new_primary,
-                            },
-                        );
-                    } else {
-                        self.routes.lock().await.remove(&stream_id);
-                    }
+                    self.seal_and_update_route(stream_id, route.epoch).await?;
                     last_err = Some(
                         NetworkSnafu {
                             message: format!("extent sealed on {}, retrying", route.primary_addr),
@@ -1705,20 +1672,7 @@ impl ClusterClient {
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
                     if !route_changed {
-                        let sm = self.get_sm_client().await?;
-                        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                            && !new_primary.is_empty()
-                        {
-                            self.routes.lock().await.insert(
-                                stream_id,
-                                StreamRoute {
-                                    epoch: new_epoch,
-                                    primary_addr: new_primary,
-                                },
-                            );
-                        } else {
-                            self.routes.lock().await.remove(&stream_id);
-                        }
+                        self.seal_and_update_route(stream_id, route.epoch).await?;
                     }
                     last_err = Some(
                         NetworkSnafu {
@@ -1763,20 +1717,7 @@ impl ClusterClient {
                 Ok(c) => c,
                 Err(e) => {
                     self.evict_extent_node_client(&route.primary_addr).await;
-                    let sm = self.get_sm_client().await?;
-                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                        && !new_primary.is_empty()
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: new_epoch,
-                                primary_addr: new_primary,
-                            },
-                        );
-                    } else {
-                        self.routes.lock().await.remove(&stream_id);
-                    }
+                    self.seal_and_update_route(stream_id, route.epoch).await?;
                     last_err = Some(e);
                     continue;
                 }
@@ -1804,23 +1745,7 @@ impl ClusterClient {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr => {}
-                        Ok(_) => {
-                            let sm = self.get_sm_client().await?;
-                            if let Ok((new_epoch, new_primary)) =
-                                sm.seal(stream_id, route.epoch).await
-                                && !new_primary.is_empty()
-                            {
-                                self.routes.lock().await.insert(
-                                    stream_id,
-                                    StreamRoute {
-                                        epoch: new_epoch,
-                                        primary_addr: new_primary,
-                                    },
-                                );
-                            } else {
-                                self.routes.lock().await.remove(&stream_id);
-                            }
-                        }
+                        Ok(_) => self.seal_and_update_route(stream_id, route.epoch).await?,
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
                             self.routes.lock().await.remove(&stream_id);
@@ -1829,20 +1754,7 @@ impl ClusterClient {
                     last_err = Some(e);
                 }
                 Err(StorageError::ExtentSealed { .. }) => {
-                    let sm = self.get_sm_client().await?;
-                    if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                        && !new_primary.is_empty()
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: new_epoch,
-                                primary_addr: new_primary,
-                            },
-                        );
-                    } else {
-                        self.routes.lock().await.remove(&stream_id);
-                    }
+                    self.seal_and_update_route(stream_id, route.epoch).await?;
                     last_err = Some(
                         NetworkSnafu {
                             message: format!(
@@ -1860,20 +1772,7 @@ impl ClusterClient {
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
                     if !route_changed {
-                        let sm = self.get_sm_client().await?;
-                        if let Ok((new_epoch, new_primary)) = sm.seal(stream_id, route.epoch).await
-                            && !new_primary.is_empty()
-                        {
-                            self.routes.lock().await.insert(
-                                stream_id,
-                                StreamRoute {
-                                    epoch: new_epoch,
-                                    primary_addr: new_primary,
-                                },
-                            );
-                        } else {
-                            self.routes.lock().await.remove(&stream_id);
-                        }
+                        self.seal_and_update_route(stream_id, route.epoch).await?;
                     }
                     last_err = Some(
                         NetworkSnafu {

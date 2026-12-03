@@ -315,19 +315,24 @@ impl ExtentNode {
     }
 
     /// Gracefully stop the ExtentNode:
-    /// 1. Ask StreamManager to isolate this node (`Alive -> Draining`) and seal-and-new
-    ///    fail over all active streams while TCP ingress is STILL serving Phase 1/2 seal
-    ///    RPCs (fast 1-RTT live-Primary path for both `RF = 1` and `RF >= 2`). Briefly wait
-    ///    for async Phase 2 `SealExtentNodeCommit` RPCs to enqueue S3 flushes.
-    /// 2. Stop the TCP accept loop and periodic tick task.
-    /// 3. Fallback (`CARBON-004`): seal any remaining non-empty standalone (`RF = 1`)
-    ///    S3 active extents, reconcile quorum-sealed extents, and flush `UpdateExtentSealed`
-    ///    RPCs in case SM was unreachable during Step 1.
-    /// 4. Immediately send `Disconnect` on the heartbeat connection (`CARBON-004`)
-    ///    so SM marks this node `Dead` right away instead of keeping it reachable during S3 drain.
-    /// 5. Drain the S3 flusher within `shutdown_flush_timeout_secs`.
-    /// 6. Drain pending `UpdateExtentFlushed` ACKs on the update connection.
-    /// 7. Tear down downstream secondary connections and OTLP metrics.
+    /// 1. Loop `IsolateNode(Panic)` via StreamManager while TCP ingress is STILL
+    ///    serving Phase 1/2 seal RPCs (fast 1-RTT live-Primary evacuation +
+    ///    `SealedOnly` durability for under-quorum streams + peer S3 offload).
+    /// 2. Atomically reject new Phase 1 `SealExtentNodePrepare` RPCs and await any
+    ///    admitted Prepares and in-flight Phase 2 `SealExtentNodeCommit` RPCs.
+    /// 3. Stop the TCP accept loop, health server, and periodic tick task.
+    /// 4. Local durability fallback (when SM was unreachable or skipped Phase 2):
+    ///    seal remaining standalone `RF = 1` S3 active extents, seal remaining
+    ///    `RF >= 2` S3 Primaries at their quorum-committed offset while `downstream`
+    ///    is still open, promote any pending standalone `RF = 1` extents across all
+    ///    epochs, deliver all `UpdateExtentSealed` frames with backpressure, and
+    ///    await SM's ACK barrier.
+    /// 5. Immediately send `Disconnect` on the heartbeat connection (`CARBON-004`)
+    ///    so SM marks this node `Dead` right away.
+    /// 6. Enqueue all `FLAG_FLUSH_AUTHORIZED` S3 extents with awaited backpressure
+    ///    and drain `s3_flusher` within `shutdown_flush_timeout_secs`.
+    /// 7. Drain pending `UpdateExtentFlushed` ACKs on the update connection.
+    /// 8. Tear down downstream secondary connections and OTLP metrics.
     pub async fn stop(mut self) {
         info!("ExtentNode stopping...");
         // 1. Self-isolate via StreamManager while TCP server is still accepting

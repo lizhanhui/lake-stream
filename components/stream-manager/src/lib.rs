@@ -1,5 +1,6 @@
 pub mod allocator;
 pub mod heartbeat_checker;
+mod isolate;
 pub mod metadata;
 pub mod metrics;
 pub mod store;
