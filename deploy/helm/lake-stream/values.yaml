@@ -76,6 +76,9 @@ extentNode:
   # Graceful SIGTERM S3 flush drain timeout (sized to drain 4.5 GiB at >= ~40 MiB/s — `CARBON-009`).
   # Must be < terminationGracePeriodSeconds - shutdownIsolateTimeoutSecs.
   shutdownFlushTimeoutSecs: 120
+  # Grace period (seconds) before Primary reports a stalled/quarantined minority Secondary
+  # (`RF >= 3`) to StreamManager via `HealReplica` (`0` = disabled).
+  secondaryHealGraceSecs: 5
   flushedCacheTtlSecs: 300
   downstreamConnsPerPeer: 4
   # Must exceed shutdownIsolateTimeoutSecs (15s) + shutdownFlushTimeoutSecs (120s) + SM update drain + Disconnect + safety headroom.

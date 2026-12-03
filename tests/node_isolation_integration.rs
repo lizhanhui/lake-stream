@@ -3276,8 +3276,10 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         sleep(Duration::from_millis(50)).await;
     }
 
-    // Stop the *other* Secondary (whichever non-Primary != s2 on healed_ext)
-    // and confirm writes continue immediately with zero 500ms timeout stall!
+    // M3 + M4: Case 2 in-place bump MUST preserve Primary (`healed_primary == primary_addr`)
+    // and never promote quarantined `s2` to Primary. Stop the *other* Secondary
+    // explicitly (no fallback that could accidentally pick `s2`) and confirm
+    // writes continue immediately with zero 500ms timeout stall!
     let healed_primary = healed_ext
         .replicas
         .iter()
@@ -3285,15 +3287,15 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         .unwrap()
         .node_addr
         .clone();
+    assert_eq!(
+        healed_primary, primary_addr,
+        "M3: Case 2 in-place quarantine bump must preserve Primary without churn: {:?}",
+        healed_ext.replicas
+    );
     let other_sec_idx = nodes
         .iter()
         .position(|(_, a, _)| a != &healed_primary && a != &s2_addr)
-        .unwrap_or_else(|| {
-            nodes
-                .iter()
-                .position(|(_, a, _)| a != &healed_primary)
-                .unwrap()
-        });
+        .expect("other secondary besides primary and healed s2");
     let (_, _, stopped_sec) = nodes.remove(other_sec_idx);
     stopped_sec.stop().await;
 
@@ -3511,4 +3513,174 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
         en.stop().await;
     }
     sm.stop().await;
+}
+
+/// H2 regression test:
+/// When SM responds `HealReplicaAction::SkippedStaleEpoch` while the local
+/// Primary's `AckQueue` is still on the old epoch (e.g., before the new epoch's
+/// `RegisterExtent` arrives), the EN heal sweeper MUST apply exponential backoff
+/// instead of re-sending `HealReplica` on every 500ms sweep tick.
+#[tokio::test]
+#[serial]
+async fn h2_heal_sweeper_backs_off_on_skipped_stale_epoch() {
+    use tokio::net::TcpListener;
+
+    // Minimal stub SM: replies ConnectAck / HeartbeatAck / DisconnectAck, and
+    // counts every `HealReplica` while replying `SkippedStaleEpoch`.
+    let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stub_sm_addr = stub_listener.local_addr().unwrap().to_string();
+    let heal_count = Arc::new(AtomicU64::new(0));
+    let stub_heal_count = Arc::clone(&heal_count);
+    let stub_stop = Arc::new(AtomicBool::new(false));
+    let stub_stop_flag = Arc::clone(&stub_stop);
+
+    let stub_task = tokio::spawn(async move {
+        while !stub_stop_flag.load(Ordering::Relaxed) {
+            let Ok(Ok((socket, _))) =
+                tokio::time::timeout(Duration::from_millis(100), stub_listener.accept()).await
+            else {
+                continue;
+            };
+            let cnt = Arc::clone(&stub_heal_count);
+            tokio::spawn(async move {
+                let mut framed = Framed::new(socket, FrameCodec);
+                while let Some(Ok(frame)) = framed.next().await {
+                    let resp = match frame.variable_header {
+                        VariableHeader::Connect { request_id, .. } => {
+                            Frame::new(VariableHeader::ConnectAck { request_id }, None)
+                        }
+                        VariableHeader::Heartbeat { request_id, .. } => {
+                            Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
+                        }
+                        VariableHeader::Disconnect { request_id, .. } => {
+                            Frame::new(VariableHeader::DisconnectAck { request_id }, None)
+                        }
+                        VariableHeader::HealReplica {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            ..
+                        } => {
+                            cnt.fetch_add(1, Ordering::Relaxed);
+                            Frame::new(
+                                VariableHeader::HealReplicaResp {
+                                    request_id,
+                                    stream_id,
+                                    new_epoch: Epoch(epoch.0 + 1),
+                                    action: common::types::HealReplicaAction::SkippedStaleEpoch,
+                                },
+                                None,
+                            )
+                        }
+                        _ => continue,
+                    };
+                    if framed.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Start a real Secondary (`s1`) so writes reach write quorum (Primary + s1),
+    // while `s2` points at an unreachable local port so `s2` stays permanently stalled.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_s2_addr = dead_listener.local_addr().unwrap().to_string();
+    drop(dead_listener);
+
+    let mut cfg_s1 = make_en_cfg(&stub_sm_addr, "h2-s1", 30_000, None);
+    cfg_s1.secondary_heal_grace_secs = 0;
+    let en_s1 = ExtentNode::start(cfg_s1).await;
+    let s1_addr = en_s1.addr().to_string();
+
+    let mut cfg_pri = make_en_cfg(&stub_sm_addr, "h2-pri", 30_000, None);
+    cfg_pri.secondary_heal_grace_secs = 1; // poll every 500ms, initial backoff = 1s -> 2s -> 4s
+    let en_pri = ExtentNode::start(cfg_pri).await;
+    let pri_addr = en_pri.addr().to_string();
+
+    // Register an RF=3 stream on Secondary `s1` and Primary `en_pri` directly.
+    let cfg = common::types::StreamConfig {
+        stream_id: StreamId(77),
+        replication_factor: 3,
+        epoch: Epoch(1),
+        storage_class: StorageClass::Memory,
+        policy: ExtentPolicy::default(),
+    };
+    let reg_s1 = send_raw_frame(
+        &s1_addr,
+        Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 1,
+                extent_id: ExtentId(1),
+                role: 1,
+                start_offset: Offset(0),
+                config: cfg,
+                replica_addrs: vec![],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+            },
+            None,
+        ),
+    )
+    .await;
+    assert!(
+        !reg_s1.is_error_response(),
+        "s1 RegisterExtent failed: {reg_s1:?}"
+    );
+
+    let reg_pri = send_raw_frame(
+        &pri_addr,
+        Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 2,
+                extent_id: ExtentId(1),
+                role: 0,
+                start_offset: Offset(0),
+                config: cfg,
+                replica_addrs: vec![s1_addr.clone(), dead_s2_addr],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+            },
+            None,
+        ),
+    )
+    .await;
+    assert!(
+        !reg_pri.is_error_response(),
+        "pri RegisterExtent failed: {reg_pri:?}"
+    );
+    let pri_client = StreamClient::connect(&pri_addr).await.unwrap();
+
+    // Append 1 record: Primary + s1 satisfy quorum, while dead_s2 never reports.
+    pri_client
+        .append(StreamId(77), Epoch(1), Bytes::from_static(b"h2-rec"))
+        .await
+        .unwrap();
+
+    // Wait for first `HealReplica` dispatch (~1.5s), then observe 3.2s (~6 sweep ticks).
+    let wait_first = tokio::time::Instant::now() + Duration::from_secs(4);
+    while heal_count.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < wait_first,
+            "expected at least one HealReplica dispatch"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let count_at_first = heal_count.load(Ordering::Relaxed);
+    sleep(Duration::from_millis(3200)).await;
+    let total = heal_count.load(Ordering::Relaxed);
+
+    // Without H2 backoff, 3.2s / 500ms = ~6 additional RPCs; with exponential
+    // backoff (1s -> 2s -> 4s), at most 2 additional RPCs fire in 3.2s!
+    assert!(
+        total - count_at_first <= 3,
+        "H2: expected exponential backoff on SkippedStaleEpoch (<=3 retries in 3.2s), got {} additional (total={})",
+        total - count_at_first,
+        total
+    );
+
+    stub_stop.store(true, Ordering::Relaxed);
+    en_pri.stop().await;
+    en_s1.stop().await;
+    let _ = stub_task.await;
 }

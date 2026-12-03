@@ -64,6 +64,7 @@ data:
     idle_shrink_threshold_secs = {{ .Values.extentNode.idleShrinkThresholdSecs | int64 }}
     shutdown_flush_timeout_secs = {{ .Values.extentNode.shutdownFlushTimeoutSecs | int64 }}
     shutdown_isolate_timeout_secs = {{ .Values.extentNode.shutdownIsolateTimeoutSecs | int64 }}
+    secondary_heal_grace_secs = {{ .Values.extentNode.secondaryHealGraceSecs | int64 }}
     flushed_cache_ttl_secs = {{ .Values.extentNode.flushedCacheTtlSecs | int64 }}
     s3_profile = {{ .Values.extentNode.s3.profile | quote }}
     s3_bucket = {{ .Values.extentNode.s3.bucket | quote }}

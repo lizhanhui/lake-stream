@@ -326,6 +326,10 @@ impl AckQueue {
             return stalled;
         };
         let now = Instant::now();
+        debug_assert!(
+            num_secondaries <= MAX_SECONDARIES,
+            "num_secondaries {num_secondaries} exceeds MAX_SECONDARIES {MAX_SECONDARIES}"
+        );
         let limit = num_secondaries.min(MAX_SECONDARIES);
         for idx in 0..limit {
             let acked = inner.acked[idx];

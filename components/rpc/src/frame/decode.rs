@@ -37,8 +37,15 @@ fn from_fb_isolate_mode(mode: fb::IsolateMode) -> IsolateMode {
 }
 
 #[inline]
-fn from_fb_heal_replica_action(action: fb::HealReplicaAction) -> HealReplicaAction {
-    HealReplicaAction::from_u8(action.0).unwrap_or(HealReplicaAction::SkippedNoSpare)
+fn from_fb_heal_replica_action(
+    action: fb::HealReplicaAction,
+) -> Result<HealReplicaAction, StorageError> {
+    HealReplicaAction::from_u8(action.0).ok_or_else(|| {
+        InvalidFrameSnafu {
+            message: format!("unknown HealReplicaAction value: {}", action.0),
+        }
+        .build()
+    })
 }
 
 #[inline]
@@ -1115,7 +1122,7 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     new_epoch: Epoch(m.new_epoch()),
-                    action: from_fb_heal_replica_action(m.action()),
+                    action: from_fb_heal_replica_action(m.action())?,
                 }
             }
             fb::Message::HealReplicaRespError => {
