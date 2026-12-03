@@ -1487,3 +1487,167 @@ async fn g1_g2_cold_read_steers_away_from_draining_dead_node_counts_and_unisolat
     }
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concurrent_isolation() {
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let s3 = s3_test_config();
+    ensure_s3_bucket(&make_en_cfg(&sm_addr, "probe", 5000, Some(&s3))).await;
+
+    // ── Part A (R2-2): RF=1 S3 stream at Epoch(1) sealed by Phase 1 only (no Phase 2),
+    //    then Epoch(2) registered on the SAME node A; stopping node A MUST still flush E1!
+    let mut cfg1 = make_en_cfg(&sm_addr, "r2-en-1", 5000, Some(&s3));
+    cfg1.shutdown_isolate_timeout_secs = 0;
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-2", 5000, Some(&s3))).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let mut target_sid = None;
+    for i in 0..8 {
+        let (sid, _, _, p_addr) = cluster
+            .create_stream(
+                &format!("r2-2-rf1-{i}"),
+                1,
+                StorageClass::S3,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        if p_addr == en1.addr().to_string() {
+            target_sid = Some(sid);
+            break;
+        }
+    }
+    let sid = target_sid.expect("expected an RF=1 stream placed on r2-en-1");
+    for i in 0..6u64 {
+        cluster
+            .append(sid, Bytes::from(format!("r2-2-e1-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let en1_addr = en1.addr().to_string();
+    // Phase 1 Prepare on E1 (no Phase 2 Commit!).
+    let prep = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 501,
+            stream_id: sid,
+            epoch: Epoch(1),
+            extent_id_from: ExtentId(1),
+            start_offset: 0,
+        },
+        None,
+    );
+    let resp = send_raw_frame(&en1_addr, prep).await;
+    assert!(!resp.is_error_response());
+
+    // Advance metadata to Epoch(2) on the SAME node `en1_addr`, and register E2 on en1
+    // (replacing stream.epoch() and ReplicaInfo on en1 while E1 remains FLAG_SEAL_FLUSH_PENDING).
+    let seal_res = meta
+        .bump_epoch_and_seal_allocate(
+            sid,
+            Epoch(1),
+            ExtentId(1),
+            6,
+            0,
+            0,
+            &[(en1_addr.clone(), 0)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let new_eid = match seal_res {
+        stream_manager::metadata::EpochSealResult::Sealed { new_extent_id, .. } => new_extent_id,
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    let reg_e2 = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 502,
+            extent_id: new_eid,
+            role: 0,
+            start_offset: Offset(6),
+            config: common::types::StreamConfig {
+                stream_id: sid,
+                replication_factor: 1,
+                epoch: Epoch(2),
+                storage_class: StorageClass::S3,
+                policy: ExtentPolicy::default(),
+            },
+            replica_addrs: vec![],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+        },
+        None,
+    );
+    let reg_resp = send_raw_frame(&en1_addr, reg_e2).await;
+    assert!(!reg_resp.is_error_response());
+    meta.mark_extent_primary_ready_if_current(sid, new_eid, Epoch(2))
+        .await
+        .unwrap();
+
+    // Stop en1 now — E1's Phase 2 Commit NEVER arrived and E2 is now current on en1!
+    en1.stop().await;
+
+    // E1 MUST still be promoted, uploaded to S3, marked Flushed, and readable via en2!
+    wait_extent_flushed(&sm_client, sid, 1, Duration::from_secs(10)).await;
+    let recs = cluster.read(sid, Offset(0), 6).await.unwrap();
+    assert_eq!(recs.len(), 6);
+    for (i, rec) in recs.iter().enumerate() {
+        assert_eq!(rec.payload, Bytes::from(format!("r2-2-e1-{i}")));
+    }
+
+    // ── Part B (R2-5): Concurrent isolations on a 4-node cluster with degraded RF=5
+    //    (3 replicas, quorum = 3) MUST NOT wedge the stream unwritable!
+    let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-3", 5000, None)).await;
+    let en4 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-4", 5000, None)).await;
+    let en5 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-5", 5000, None)).await;
+    let en6 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-6", 5000, None)).await;
+    wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
+
+    let (sid5, _, _, _) = cluster
+        .create_stream("r2-5-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
+        .await
+        .unwrap();
+    cluster.append(sid5, Bytes::from("rf5-0")).await.unwrap();
+
+    // Stop 1 node -> 4 Alive nodes remain; isolate 2 nodes concurrently!
+    en6.stop().await;
+    let c_a = StreamClient::connect(&sm_addr).await.unwrap();
+    let c_b = StreamClient::connect(&sm_addr).await.unwrap();
+    let (res_a, res_b) = tokio::join!(c_a.isolate_node("r2-en-2"), c_b.isolate_node("r2-en-3"));
+    assert!(res_a.is_ok(), "first concurrent isolate failed: {res_a:?}");
+    assert!(res_b.is_ok(), "second concurrent isolate failed: {res_b:?}");
+
+    // Even after concurrent isolations reduced Alive nodes from 4 -> 2 (< quorum 3),
+    // the RF=5 stream MUST remain writable (not wedged by a fenced Phase 1)!
+    let r = cluster
+        .append(sid5, Bytes::from("rf5-after-race"))
+        .await
+        .unwrap();
+    assert_eq!(r.offset, Offset(1));
+
+    let _ = sm_client.unisolate_node("r2-en-2").await;
+    let _ = sm_client.unisolate_node("r2-en-3").await;
+    en2.stop().await;
+    en3.stop().await;
+    en4.stop().await;
+    en5.stop().await;
+    sm.stop().await;
+}

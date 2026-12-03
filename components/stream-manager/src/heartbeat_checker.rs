@@ -228,7 +228,9 @@ pub async fn check_expired_and_recover_with_lease(
     //   (I3 Option A, capped per tick to avoid failover bursts).
     const MAX_REEXPANSIONS_PER_TICK: usize = 4;
 
-    let active_streams = store.get_streams_with_active_extents().await?;
+    // Batch-load `(stream_id, epoch, replication_factor)` in a single query (`R2-7`)
+    // so steady-state ticks never issue per-stream `get_stream_replication_factor` lookups.
+    let active_streams = store.get_streams_with_active_extents_and_rf().await?;
     let draining_streams: std::collections::HashSet<_> =
         match store.get_active_streams_on_draining_nodes().await {
             Ok(list) => list.into_iter().collect(),
@@ -270,7 +272,8 @@ pub async fn check_expired_and_recover_with_lease(
     )> = Vec::new();
     let mut reexpansions_queued = 0usize;
 
-    for (stream_id, epoch) in active_streams {
+    for (stream_id, epoch, configured_rf_u8) in active_streams {
+        let configured_rf = configured_rf_u8 as usize;
         let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
             Ok(r) => r,
             Err(e) => {
@@ -304,16 +307,6 @@ pub async fn check_expired_and_recover_with_lease(
 
         // Healthy stream on a `Draining` node: use configured RF quorum (C2).
         if draining_streams.contains(&(stream_id, epoch)) {
-            let configured_rf = match store.get_stream_replication_factor(stream_id).await {
-                Ok(rf) => rf as usize,
-                Err(e) => {
-                    warn!(
-                        "heartbeat checker: get_stream_replication_factor({}) failed: {e}",
-                        stream_id
-                    );
-                    continue;
-                }
-            };
             let rf_quorum = configured_rf / 2 + 1;
             if cluster_alive_nodes >= rf_quorum {
                 work.push((
@@ -331,29 +324,21 @@ pub async fn check_expired_and_recover_with_lease(
 
         // Healthy degraded epoch (`replicas.len() < configured_rf`): when no node
         // is actively draining and full RF capacity has returned, gently re-expand.
-        if !has_draining_nodes && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK {
-            let configured_rf = match store.get_stream_replication_factor(stream_id).await {
-                Ok(rf) => rf as usize,
-                Err(e) => {
-                    warn!(
-                        "heartbeat checker: get_stream_replication_factor({}) failed: {e}",
-                        stream_id
-                    );
-                    continue;
-                }
-            };
-            if replicas.len() < configured_rf && cluster_alive_nodes >= configured_rf {
-                reexpansions_queued += 1;
-                work.push((
-                    stream_id,
-                    epoch,
-                    primary_alive,
-                    alive_count,
-                    configured_rf,
-                    configured_rf / 2 + 1,
-                    SweepReason::ReexpandDegraded,
-                ));
-            }
+        if !has_draining_nodes
+            && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK
+            && replicas.len() < configured_rf
+            && cluster_alive_nodes >= configured_rf
+        {
+            reexpansions_queued += 1;
+            work.push((
+                stream_id,
+                epoch,
+                primary_alive,
+                alive_count,
+                configured_rf,
+                configured_rf / 2 + 1,
+                SweepReason::ReexpandDegraded,
+            ));
         }
     }
 

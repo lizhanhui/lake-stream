@@ -306,11 +306,32 @@ impl StreamManagerClient {
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and
     /// acknowledged (up to `timeout`). Used during graceful shutdown so every
     /// `UpdateExtentSealed` completes and enqueues its S3 `FlushRequest` before
-    /// `s3_flusher` drains.
-    pub async fn flush_pending_updates(&self, timeout: Duration) {
+    /// `s3_flusher` drains (R2-3).
+    ///
+    /// Returns `true` iff the barrier completed and SM acknowledged all queued updates.
+    pub async fn flush_pending_updates(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
-        if self.barrier_tx.try_send(tx).is_ok() {
-            let _ = tokio::time::timeout(timeout, rx).await;
+        match tokio::time::timeout_at(deadline, self.barrier_tx.send(tx)).await {
+            Ok(Ok(())) => match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => {
+                    warn!("flush_pending_updates: update loop dropped barrier before completion");
+                    false
+                }
+                Err(_) => {
+                    warn!("flush_pending_updates: timed out after {timeout:?} waiting for SM ACKs");
+                    false
+                }
+            },
+            Ok(Err(_)) => {
+                warn!("flush_pending_updates: barrier channel closed");
+                false
+            }
+            Err(_) => {
+                warn!("flush_pending_updates: timed out after {timeout:?} enqueueing barrier");
+                false
+            }
         }
     }
 

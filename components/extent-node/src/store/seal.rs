@@ -97,22 +97,33 @@ impl ExtentNodeStore {
                 }
             };
 
-        if self.rejecting_seal_prepare.load(Ordering::Acquire) {
-            return Frame::seal_extent_node_resp_error(
-                request_id,
-                stream_id,
-                ErrorCode::InternalError,
-                "extent node shutting down: rejecting new SealExtentNodePrepare",
-            );
+        // Atomically check `rejecting_seal_prepare`, register this admitted Prepare
+        // in `active_seal_prepares`, and fence `epoch` under the same
+        // `role_transition.write()` lock so `ExtentNode::stop()` can never close
+        // ingress after `mark_epoch_sealed` runs but before `stream.seal()` completes
+        // (R2-1).
+        struct ActivePrepareGuard<'a>(&'a ExtentNodeStore);
+        impl Drop for ActivePrepareGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active_seal_prepares.fetch_sub(1, Ordering::AcqRel);
+            }
         }
 
-        // Fence `epoch` immediately at the store level (even for absent streams!)
-        // BEFORE draining in-flight writers so no new append, concurrent
-        // `seal_and_create`, or delayed `ForwardInitExtent` can enter `epoch`.
-        let stream_present = {
+        let (stream_present, _prepare_guard) = {
             let _transition = self.role_transition.write().unwrap();
+            if self.rejecting_seal_prepare.load(Ordering::Acquire) {
+                return Frame::seal_extent_node_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    "extent node shutting down: rejecting new SealExtentNodePrepare",
+                );
+            }
+            self.active_seal_prepares.fetch_add(1, Ordering::AcqRel);
+            let prepare_guard = ActivePrepareGuard(self);
             self.mark_epoch_sealed(stream_id, epoch);
-            self.streams.pin().get(&stream_id).is_some()
+            let present = self.streams.pin().get(&stream_id).is_some();
+            (present, prepare_guard)
         };
         if !stream_present {
             // Because SM eagerly registers Primary + all Secondaries via
@@ -149,7 +160,9 @@ impl ExtentNodeStore {
         }
 
         let _transition = self.role_transition.write().unwrap();
-        let is_primary_for_epoch = self.primary_replica_at(stream_id, epoch).is_some();
+        let primary_replica = self.primary_replica_at(stream_id, epoch);
+        let is_primary_for_epoch = primary_replica.is_some();
+        let is_standalone_for_epoch = primary_replica.is_some_and(|r| r.is_standalone());
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
@@ -177,6 +190,9 @@ impl ExtentNodeStore {
                             stream.with_extent(sealed.0, |ext| {
                                 if !ext.is_flushed() {
                                     ext.mark_seal_flush_pending();
+                                    if is_standalone_for_epoch {
+                                        ext.mark_standalone_primary();
+                                    }
                                 }
                             });
                         }
@@ -226,7 +242,12 @@ impl ExtentNodeStore {
                 // authoritative committed `end_offset` so local uncommitted records
                 // beyond quorum are never flushed to S3 under a mismatched key.
                 if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
-                    stream.with_extent(sealed_extent_id, |ext| ext.mark_seal_flush_pending());
+                    stream.with_extent(sealed_extent_id, |ext| {
+                        ext.mark_seal_flush_pending();
+                        if is_standalone_for_epoch {
+                            ext.mark_standalone_primary();
+                        }
+                    });
                 }
                 drop(guard);
                 drop(_transition);
@@ -266,6 +287,9 @@ impl ExtentNodeStore {
                     stream.with_extent(active_id, |ext| {
                         if !ext.is_flushed() {
                             ext.mark_seal_flush_pending();
+                            if is_standalone_for_epoch {
+                                ext.mark_standalone_primary();
+                            }
                         }
                     });
                 }
