@@ -1555,6 +1555,7 @@ impl ExtentNodeStore {
                 start_offset,
                 end_offset,
                 epoch,
+                check_exists_before_put: false,
             })
             .is_err()
         {

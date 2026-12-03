@@ -2921,6 +2921,7 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
             start_offset: 0,
             end_offset: 0,
             epoch: Epoch(0),
+            check_exists_before_put: false,
         })
         .unwrap();
 
@@ -5608,6 +5609,7 @@ async fn carbon_005_seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_an
             start_offset: 0,
             end_offset: 1,
             epoch: Epoch(0),
+            check_exists_before_put: false,
         })
         .unwrap();
 

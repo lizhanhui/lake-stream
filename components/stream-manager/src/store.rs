@@ -360,11 +360,6 @@ struct StaleFlushState {
     escalated: bool,
 }
 
-/// Safety TTL for `suspect_addrs` entries so decommissioned addresses cannot
-/// accumulate indefinitely in memory. Live nodes clear their entry immediately
-/// on their very next `Heartbeat` or `Connect`.
-const SUSPECT_ADDR_TTL: Duration = Duration::from_secs(60);
-
 /// The Stream Manager's request handler.
 pub struct StreamManagerStore {
     pub(crate) store: MetadataStore,
@@ -373,13 +368,10 @@ pub struct StreamManagerStore {
     /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
     /// recovery (`CARBON-016`).
     stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
-    /// ExtentNode addresses that recently failed Phase 1 seal or `RegisterExtent`
-    /// while still marked `Alive` in MySQL awaiting heartbeat expiry. Cleared
-    /// immediately when the node sends a fresh `Connect` or `Heartbeat`.
-    suspect_addrs: std::sync::Mutex<HashMap<String, Instant>>,
-    /// Cached `node_id -> advertise_addr` mapping populated on `Connect` so
-    /// `handle_heartbeat` can clear `suspect_addrs` without an extra DB lookup.
-    node_id_to_addr: std::sync::Mutex<HashMap<String, String>>,
+    /// Multi-SM-safe suspect registry shared with `Allocator` and
+    /// `heartbeat_checker` (P2-1). Clearing is driven by fresh MySQL
+    /// `NodeRow.incarnation_id` / `last_heartbeat_ms`.
+    suspects: Arc<crate::allocator::SuspectRegistry>,
     /// Lock-free control-plane metrics exposed via Prometheus `/metrics` & OTLP (`CARBON-015`).
     pub(crate) metrics: Arc<StreamManagerMetrics>,
 }
@@ -398,50 +390,34 @@ impl StreamManagerStore {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Self {
-        let allocator = Allocator::new(store.clone());
+        let suspects = Arc::new(crate::allocator::SuspectRegistry::default());
+        let allocator = Allocator::with_suspects(store.clone(), Arc::clone(&suspects));
         Self {
             store,
             allocator,
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
             stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
-            suspect_addrs: std::sync::Mutex::new(HashMap::new()),
-            node_id_to_addr: std::sync::Mutex::new(HashMap::new()),
+            suspects,
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
     }
 
     /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,
-    /// `RegisterExtent`, or pre-flight TCP probe) as suspect until they prove
-    /// liveness via `Connect` / `Heartbeat`.
+    /// `RegisterExtent`, or pre-flight TCP probe) as suspect until MySQL
+    /// observes a fresh `Connect` / `Heartbeat` (from any SM instance).
     pub fn mark_addrs_suspect(&self, addrs: &[String]) {
-        if addrs.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut map = self.suspect_addrs.lock().unwrap();
-        for addr in addrs {
-            map.insert(addr.clone(), now);
-        }
+        self.suspects.mark(addrs);
     }
 
-    /// Clear suspect status for an ExtentNode address that just proved liveness.
+    /// Clear suspect status for an ExtentNode address that just connected.
     pub fn clear_addr_suspect(&self, addr: &str) {
-        let mut map = self.suspect_addrs.lock().unwrap();
-        map.remove(addr);
+        self.suspects.clear(addr);
     }
 
-    /// Returns `true` if `addr` recently failed an RPC and has not yet sent a
-    /// fresh `Connect` or `Heartbeat` (bounded by `SUSPECT_ADDR_TTL`).
-    pub fn is_addr_suspect(&self, addr: &str) -> bool {
-        let mut map = self.suspect_addrs.lock().unwrap();
-        match map.get(addr) {
-            Some(&ts) if ts.elapsed() < SUSPECT_ADDR_TTL => true,
-            Some(_) => {
-                map.remove(addr);
-                false
-            }
-            None => false,
-        }
+    /// Returns `true` if `node` is still suspect relative to its fresh MySQL
+    /// `NodeRow` (`incarnation_id` and `last_heartbeat_ms`).
+    pub fn is_node_suspect(&self, node: &crate::metadata::NodeRow) -> bool {
+        self.suspects.is_suspect_for_node(node)
     }
 
     /// Access lock-free StreamManager metrics (`CARBON-015`).
@@ -826,10 +802,6 @@ impl StreamManagerStore {
         {
             Ok(()) => {
                 self.en_pool.note_incarnation(addr, incarnation_id).await;
-                self.node_id_to_addr
-                    .lock()
-                    .unwrap()
-                    .insert(node_id.to_string(), addr.to_string());
                 self.clear_addr_suspect(addr);
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
@@ -868,9 +840,6 @@ impl StreamManagerStore {
 
         match self.store.update_heartbeat(node_id).await {
             Ok(()) => {
-                if let Some(addr) = self.node_id_to_addr.lock().unwrap().get(node_id).cloned() {
-                    self.clear_addr_suspect(&addr);
-                }
                 // Persist metrics to DB for load-aware placement (graceful on failure).
                 if let Err(e) = self.store.persist_node_metrics(node_id, metrics).await {
                     warn!("failed to persist node metrics for {node_id}: {e}");
@@ -1919,6 +1888,46 @@ impl StreamManagerStore {
         true
     }
 
+    /// Deliver Phase 2 `SealExtentNodeCommit` inline up to `inline_budget`,
+    /// falling back to a detached background retry task if any live replica has
+    /// not yet acknowledged within `inline_budget`.
+    pub(crate) async fn deliver_seal_phase2_commits_bounded(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+        inline_budget: Duration,
+    ) {
+        let store = self.store.clone();
+        let pool = self.en_pool.clone();
+        let completed = tokio::time::timeout(
+            inline_budget,
+            Self::deliver_seal_phase2_commits(
+                store,
+                pool,
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+            ),
+        )
+        .await
+        .is_ok_and(|ok| ok);
+        if !completed {
+            self.spawn_seal_phase2_commits(
+                &[],
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+            );
+        }
+    }
+
     /// Spawn durable Phase 2 `SealExtentNodeCommit` delivery for a sealed extent.
     ///
     /// Runs inline retries and clears `extent.commit_pending = 0` once all live
@@ -2629,10 +2638,25 @@ impl StreamManagerStore {
         // `bump_epoch_and_seal_allocate` below (ISSUE3-002).
         //
         // Fast path for durable `SealedOnly` epochs: when no `Active` extent exists
-        // at `expected_epoch` AND the latest extent is already `Flushed` to S3, its
-        // `(start_offset, end_offset, min_timestamp, max_timestamp)` is immutable in
-        // MySQL. Skip probing old/restarted replicas so reopening `Epoch(E + 1)`
-        // succeeds even if all prior replicas restarted or evicted the flushed extent.
+        // at `expected_epoch`, ZERO unflushed `Sealed` extents remain in `expected_epoch`
+        // (so we never bypass Phase 1 / DR flush for an unflushed predecessor), and the
+        // tail extent is already `Flushed` to S3 (or `StorageClass::Memory`, whose
+        // volatile RAM state is ephemeral across full-cluster restarts), reopen
+        // `Epoch(E + 1)` directly from durable metadata with a preserved timestamp floor.
+        let can_reopen_from_metadata = if !has_active_extent {
+            if storage_class == StorageClass::Memory {
+                true
+            } else if active.state == common::types::ExtentState::Flushed {
+                !self
+                    .store
+                    .has_unflushed_sealed_extents_at_epoch(stream_id, expected_epoch)
+                    .await?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let phase1_t0 = Instant::now();
         let SealResolution {
             sealed_extent_id,
@@ -2643,17 +2667,29 @@ impl StreamManagerStore {
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
-        } = if !has_active_extent && active.state == common::types::ExtentState::Flushed {
+        } = if can_reopen_from_metadata {
+            let preserved_max_ts = if active.max_timestamp_ms > 0 {
+                active.max_timestamp_ms
+            } else {
+                self.store
+                    .get_max_timestamp_at_or_before_epoch(stream_id, expected_epoch)
+                    .await?
+            };
             info!(
-                "Epoch seal: stream {} epoch {} has no active extent and tail extent {} is already Flushed (end_offset={}); reopening directly from durable metadata",
-                stream_id, expected_epoch, active.extent_id, active.end_offset
+                "Epoch seal: stream {} epoch {} has no active or unflushed Sealed extents (tail extent {} state={:?}, end_offset={}, max_ts={}); reopening directly from durable metadata",
+                stream_id,
+                expected_epoch,
+                active.extent_id,
+                active.state,
+                active.end_offset,
+                preserved_max_ts,
             );
             SealResolution {
                 sealed_extent_id: active.extent_id,
                 sealed_start_offset: active.start_offset,
                 end_offset: active.end_offset,
                 min_timestamp_ms: active.min_timestamp_ms,
-                max_timestamp_ms: active.max_timestamp_ms,
+                max_timestamp_ms: preserved_max_ts,
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),

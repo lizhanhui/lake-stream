@@ -1,6 +1,102 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use crate::metadata::{MetadataStore, NodeRow};
 use common::errors::{InternalSnafu, StorageError};
 use common::types::NodeMetrics;
+
+/// Safety TTL for suspect entries so decommissioned addresses cannot accumulate
+/// indefinitely in memory. Live nodes clear their entry immediately as soon as
+/// MySQL reflects a newer `incarnation_id` or `last_heartbeat` (from ANY SM).
+const SUSPECT_ADDR_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct SuspectEntry {
+    marked_at: Instant,
+    marked_wall_ms: i64,
+    observed_db: Option<(u64, i64)>,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// Multi-SM-safe suspect address tracker shared between `StreamManagerStore`,
+/// `Allocator`, and `heartbeat_checker`.
+///
+/// Entries are recorded when an ExtentNode fails Phase 1 seal, `RegisterExtent`,
+/// or a pre-flight TCP reachability probe before its MySQL heartbeat expires.
+/// Clearing is driven directly from MySQL truth (`NodeRow.incarnation_id` /
+/// `NodeRow.last_heartbeat_ms`) so a node reconnecting or heartbeating to *any*
+/// StreamManager instance immediately clears suspect status on all instances.
+#[derive(Default)]
+pub struct SuspectRegistry {
+    entries: Mutex<HashMap<String, SuspectEntry>>,
+}
+
+impl SuspectRegistry {
+    pub fn mark(&self, addrs: &[String]) {
+        if addrs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let wall_ms = now_unix_ms();
+        let mut map = self.entries.lock().unwrap();
+        for addr in addrs {
+            map.insert(
+                addr.clone(),
+                SuspectEntry {
+                    marked_at: now,
+                    marked_wall_ms: wall_ms,
+                    observed_db: None,
+                },
+            );
+        }
+    }
+
+    pub fn clear(&self, addr: &str) {
+        self.entries.lock().unwrap().remove(addr);
+    }
+
+    /// Check whether `node` is still suspect given its fresh MySQL `NodeRow`.
+    /// Automatically clears and returns `false` if MySQL shows a newer
+    /// `incarnation_id`, a `last_heartbeat_ms` strictly after `marked_wall_ms`,
+    /// or a `last_heartbeat_ms` newer than the previously observed DB snapshot.
+    pub fn is_suspect_for_node(&self, node: &NodeRow) -> bool {
+        let mut map = self.entries.lock().unwrap();
+        let Some(entry) = map.get_mut(&node.addr) else {
+            return false;
+        };
+        if entry.marked_at.elapsed() >= SUSPECT_ADDR_TTL {
+            map.remove(&node.addr);
+            return false;
+        }
+        if node.last_heartbeat_ms > 0 {
+            if node.last_heartbeat_ms > entry.marked_wall_ms {
+                map.remove(&node.addr);
+                return false;
+            }
+            match entry.observed_db {
+                Some((obs_inc, obs_hb)) => {
+                    if (node.incarnation_id != 0 && node.incarnation_id != obs_inc)
+                        || node.last_heartbeat_ms > obs_hb
+                    {
+                        map.remove(&node.addr);
+                        return false;
+                    }
+                }
+                None => {
+                    entry.observed_db = Some((node.incarnation_id, node.last_heartbeat_ms));
+                }
+            }
+        }
+        true
+    }
+}
 
 /// Stateless load-aware allocator that picks the least-loaded ExtentNode(s) for extent placement.
 ///
@@ -10,11 +106,16 @@ use common::types::NodeMetrics;
 /// score of 0.5 so they are neither penalized nor aggressively preferred.
 pub struct Allocator {
     store: MetadataStore,
+    suspects: Arc<SuspectRegistry>,
 }
 
 impl Allocator {
     pub fn new(store: MetadataStore) -> Self {
-        Self { store }
+        Self::with_suspects(store, Arc::new(SuspectRegistry::default()))
+    }
+
+    pub fn with_suspects(store: MetadataStore, suspects: Arc<SuspectRegistry>) -> Self {
+        Self { store, suspects }
     }
 
     /// Compute a load score for a node. Lower is better (less loaded).
@@ -176,19 +277,29 @@ impl Allocator {
             .build());
         }
         let alive = self.store.get_alive_nodes().await?;
-        let candidates: Vec<NodeRow> = if exclude_addrs.is_empty() {
-            alive
-        } else {
-            let filtered: Vec<NodeRow> = alive
+        let non_excluded_non_suspect: Vec<NodeRow> = alive
+            .iter()
+            .filter(|n| {
+                !exclude_addrs.iter().any(|ex| ex == &n.addr)
+                    && !self.suspects.is_suspect_for_node(n)
+            })
+            .cloned()
+            .collect();
+        let candidates: Vec<NodeRow> = if non_excluded_non_suspect.len() >= min_count {
+            non_excluded_non_suspect
+        } else if !exclude_addrs.is_empty() {
+            let non_excluded: Vec<NodeRow> = alive
                 .iter()
                 .filter(|n| !exclude_addrs.iter().any(|ex| ex == &n.addr))
                 .cloned()
                 .collect();
-            if filtered.len() >= min_count {
-                filtered
+            if non_excluded.len() >= min_count {
+                non_excluded
             } else {
                 alive
             }
+        } else {
+            alive
         };
         if candidates.len() < min_count {
             return Err(InternalSnafu { message: format!(
@@ -303,6 +414,8 @@ mod tests {
             state: NodeState::Alive,
             availability_zone: az.into(),
             placement_group: pg.into(),
+            incarnation_id: 1,
+            last_heartbeat_ms: 0,
         }
     }
 
@@ -427,6 +540,39 @@ mod tests {
         assert!(
             Allocator::score_node_with_primaries(Some(&host_b), 0)
                 < Allocator::score_node_with_primaries(Some(&host_a), 1)
+        );
+    }
+
+    #[test]
+    fn suspect_registry_clears_from_mysql_incarnation_or_heartbeat_across_multi_sm() {
+        let reg = SuspectRegistry::default();
+        let addr = "10.0.0.2:9801".to_string();
+        reg.mark(std::slice::from_ref(&addr));
+
+        // 1. Stale DB snapshot (incarnation=10, heartbeat older than mark): stays suspect.
+        let mut stale = make_node("en-2", &addr, "az-2", "pg-1");
+        stale.incarnation_id = 10;
+        stale.last_heartbeat_ms = now_unix_ms() - 5_000;
+        assert!(reg.is_suspect_for_node(&stale));
+        // Repeated check with unchanged DB row stays suspect.
+        assert!(reg.is_suspect_for_node(&stale));
+
+        // 2. Restarted EN connects to *another* SM -> MySQL incarnation bumps to 11.
+        let mut restarted = stale.clone();
+        restarted.incarnation_id = 11;
+        assert!(
+            !reg.is_suspect_for_node(&restarted),
+            "incarnation change in MySQL must clear suspect entry immediately"
+        );
+
+        // 3. Re-mark suspect, then a fresh Heartbeat hits *another* SM -> newer heartbeat clears.
+        reg.mark(std::slice::from_ref(&addr));
+        assert!(reg.is_suspect_for_node(&stale));
+        let mut refreshed_hb = stale.clone();
+        refreshed_hb.last_heartbeat_ms = now_unix_ms() + 1_000;
+        assert!(
+            !reg.is_suspect_for_node(&refreshed_hb),
+            "newer MySQL heartbeat must clear suspect entry across SMs"
         );
     }
 }

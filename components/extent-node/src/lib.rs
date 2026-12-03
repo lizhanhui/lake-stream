@@ -50,7 +50,7 @@ pub struct ExtentNode {
     /// JoinHandles for accept loop and periodic tick task.
     task_handles: Vec<JoinHandle<()>>,
     /// Dedicated shutdown trigger for the S3 flusher drain phase.
-    flusher_shutdown_tx: Option<oneshot::Sender<()>>,
+    flusher_shutdown_tx: Option<oneshot::Sender<Option<tokio::time::Instant>>>,
     /// JoinHandle for the S3 flusher task (drained before StreamManagerClient disconnects).
     flusher_handle: Option<JoinHandle<()>>,
     /// RAII client managing the StreamManager connection lifecycle.
@@ -341,13 +341,21 @@ impl ExtentNode {
         //    active streams have moved or `shutdown_isolate_timeout` expires.
         let isolate_deadline = tokio::time::Instant::now() + self.shutdown_isolate_timeout;
         if !self.shutdown_isolate_timeout.is_zero() {
+            let mut pass = 0usize;
             loop {
                 let remaining =
                     isolate_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
-                let rpc_budget = remaining.min(Duration::from_secs(7));
+                // After Pass 1, require at least 4s remaining (> SM's 3s batch-start
+                // cutoff) before starting another pass so Pass 2 never times out
+                // client-side while SM is still mutating streams (P2-2).
+                if pass > 0 && remaining < Duration::from_secs(4) {
+                    break;
+                }
+                pass += 1;
+                let rpc_budget = remaining.min(Duration::from_secs(8));
                 match self.stream_manager_client.isolate_self(rpc_budget).await {
                     Some(res) => {
                         if res.remaining_active_extents == 0
@@ -436,14 +444,15 @@ impl ExtentNode {
         self.stream_manager_client.disconnect_heartbeat().await;
         // 6. Enqueue ALL `FLAG_FLUSH_AUTHORIZED` unflushed S3 extents with awaited
         //    backpressure (R2-4) while `s3_flusher` is still actively draining
-        //    `flush_rx`, then signal `flusher_shutdown_tx` and await completion.
+        //    `flush_rx`, then pass the SAME `flush_deadline` into `s3_flusher` so
+        //    enqueue + drain share ONE bounded `shutdown_flush_timeout` budget (P2-2).
         let flush_deadline =
             tokio::time::Instant::now() + self.shutdown_flush_timeout.max(Duration::from_secs(5));
         self.store
             .enqueue_all_authorized_flushes_for_shutdown(flush_deadline)
             .await;
         if let Some(tx) = self.flusher_shutdown_tx {
-            let _ = tx.send(());
+            let _ = tx.send(Some(flush_deadline));
         }
         if let Some(handle) = self.flusher_handle {
             let _ = handle.await;

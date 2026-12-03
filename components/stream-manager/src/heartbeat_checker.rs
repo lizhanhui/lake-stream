@@ -333,22 +333,27 @@ pub async fn check_expired_and_recover_with_lease(
             continue;
         }
 
-        // Healthy degraded epoch (`replicas.len() < configured_rf`): when no node
-        // is actively draining and full RF capacity has genuinely returned, gently
-        // re-expand. Guard against sealing a healthy degraded stream onto a node
-        // that just crashed and has not yet expired its heartbeat (`suspect_addrs`
-        // + fast cached TCP reachability probe on non-replica `Alive` candidates).
+        // Healthy degraded epoch (`alive_count < configured_rf` — covering both
+        // degraded replica lists `replicas.len() < configured_rf` and in-place
+        // Secondary restarts whose old incarnation is dead while the node rejoined
+        // with a new incarnation, P1-6): when no node is actively draining and full
+        // RF capacity has genuinely returned, gently re-expand. Guard against
+        // sealing a healthy degraded stream onto a node that just crashed and has
+        // not yet expired its heartbeat (`is_node_suspect` + fast cached TCP probe).
         if !has_draining_nodes
             && reexpansions_queued < MAX_REEXPANSIONS_PER_TICK
-            && replicas.len() < configured_rf
+            && alive_count < configured_rf
             && cluster_alive_nodes >= configured_rf
         {
             let mut reachable_for_reexpand = alive_count;
             for node in &alive_nodes {
-                if replicas.iter().any(|r| r.node_addr == node.addr) {
+                if replicas
+                    .iter()
+                    .any(|r| r.is_alive && r.node_addr == node.addr)
+                {
                     continue;
                 }
-                if sm_store.is_addr_suspect(&node.addr) {
+                if sm_store.is_node_suspect(node) {
                     continue;
                 }
                 let reachable = if let Some(&cached) = reexpand_probe_cache.get(&node.addr) {

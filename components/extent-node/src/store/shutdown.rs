@@ -162,9 +162,13 @@ impl ExtentNodeStore {
             {
                 if let Some(stream) = self.streams.pin().get(&stream_id) {
                     stream.mark_extent_quorum_sealed(sealed_extent_id);
+                    // Authorize local S3 upload unconditionally (P1-1) so Step 6
+                    // always uploads acknowledged data even if SM is unreachable or
+                    // rejects `UpdateExtentSealed`. Do NOT falsely set
+                    // `FLAG_SM_SEAL_ACKED` when `update_tx` is present.
+                    stream.mark_extent_flush_authorized(sealed_extent_id);
                     if self.update_tx.is_none() {
                         stream.mark_extent_sm_seal_acked(sealed_extent_id);
-                        stream.mark_extent_flush_authorized(sealed_extent_id);
                     }
                 }
                 updates.push(sealed_only_update(
@@ -241,7 +245,10 @@ impl ExtentNodeStore {
             }
         }
 
-        // Step 2: Discover unfenced RF >= 2 S3 Primary streams with active extents.
+        // Step 2: Discover unfenced RF >= 2 S3 Primary streams with active extents
+        // (including 0-record tail extents `[N, N)` left by `TimeBasedFlush` or fresh
+        // stream creation so full `N = 2, RF = 2` graceful restarts cleanly transition
+        // `[N, N)` to `Flushed` and reopen on restart — P1-2).
         let candidates: Vec<(StreamId, Epoch)> = {
             let _transition = self.role_transition.read().unwrap();
             let guard = self.streams.pin();
@@ -260,7 +267,6 @@ impl ExtentNodeStore {
                     }
                     stream
                         .active_extent_bounds_at_epoch(epoch)
-                        .filter(|(start, next)| next > start)
                         .map(|_| (*stream_id, epoch))
                 })
                 .collect()
@@ -281,30 +287,44 @@ impl ExtentNodeStore {
                     let committed = stream
                         .ack_queue()
                         .and_then(|aq| aq.committed_end_offset(epoch));
-                    match (bounds, committed) {
+                    let target_end = match (bounds, committed) {
                         (Some((start_offset, next_offset)), Some(committed_end))
-                            if committed_end > start_offset =>
+                            if next_offset > start_offset && committed_end > start_offset =>
                         {
-                            let target_end = committed_end.clamp(start_offset, next_offset);
-                            let (outcome, full_match) =
-                                stream.seal_active_only_at_offset(target_end);
-                            if let SealOutcome::SealedOnly {
-                                sealed_extent_id, ..
-                            } = &outcome
-                            {
-                                // Do NOT call `mark_epoch_sealed` here: TCP ingress is
-                                // already closed (no writers can enter), and leaving the
-                                // epoch unfenced locally lets SM's `UpdateExtentAck`
-                                // authorize & enqueue the S3 flush via `enqueue_acked_flush`.
-                                stream.mark_extent_quorum_sealed(*sealed_extent_id);
-                                if self.update_tx.is_none() {
-                                    stream.mark_extent_sm_seal_acked(*sealed_extent_id);
-                                    stream.mark_extent_flush_authorized(*sealed_extent_id);
-                                }
-                            }
-                            (outcome, full_match)
+                            Some(committed_end.clamp(start_offset, next_offset))
                         }
-                        _ => (SealOutcome::Skipped, false),
+                        (Some((start_offset, next_offset)), _) if next_offset == start_offset => {
+                            Some(start_offset)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target_end) = target_end {
+                        let (outcome, full_match) = stream.seal_active_only_at_offset(target_end);
+                        if let SealOutcome::SealedOnly {
+                            sealed_extent_id,
+                            start_offset,
+                            end_offset,
+                            ..
+                        } = &outcome
+                        {
+                            // Do NOT call `mark_epoch_sealed` here: TCP ingress is
+                            // already closed (no writers can enter), and leaving the
+                            // epoch unfenced locally lets SM's `UpdateExtentAck`
+                            // confirm `FLAG_SM_SEAL_ACKED` when SM is reachable.
+                            // Authorize local S3 upload unconditionally for non-empty
+                            // sealed extents (P1-1) so Step 6 still uploads even when
+                            // SM is unreachable during shutdown.
+                            stream.mark_extent_quorum_sealed(*sealed_extent_id);
+                            if end_offset > start_offset {
+                                stream.mark_extent_flush_authorized(*sealed_extent_id);
+                            }
+                            if self.update_tx.is_none() {
+                                stream.mark_extent_sm_seal_acked(*sealed_extent_id);
+                            }
+                        }
+                        (outcome, full_match)
+                    } else {
+                        (SealOutcome::Skipped, false)
                     }
                 } else {
                     (SealOutcome::Skipped, false)
@@ -397,6 +417,7 @@ impl ExtentNodeStore {
                             start_offset,
                             end_offset,
                             epoch: ext_epoch,
+                            check_exists_before_put: false,
                         });
                     }
                 }

@@ -747,6 +747,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                             node.at_risk_sealed_s3_count,
                             node.drain_safe
                         );
+                        // In `Panic` mode on a dense node (>1 SM pass of under-quorum
+                        // streams), re-issue `isolate_node_with_mode(Panic)` so SM
+                        // keeps sealing remaining active streams into `SealedOnly`
+                        // (`heartbeat_checker` only sweeps in `Planned` mode — P2-2).
+                        if mode == IsolateMode::Panic
+                            && (node.active_primary_count > 0 || node.active_secondary_count > 0)
+                        {
+                            let _ = active_client
+                                .isolate_node_with_mode(&isolate_res.node_id, mode)
+                                .await;
+                        }
                     }
                     final_node = Some(node);
                     if done {
