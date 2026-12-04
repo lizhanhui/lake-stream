@@ -1,80 +1,81 @@
 # Lake Stream Performance Profile (Latest Results)
 
-This document summarizes the **most recent benchmark results for each scenario** (latest full regression run at `b2da499`, including `CARBON-015`, 12-byte monotonic `LogAppendTime` record timestamps, and RocksDB-style v4 SST S3 extents). For historical optimization progression, earlier baselines (`ae64d4b`, `9dbc2c4`, `e1f0f2e`, `fb5e355`), and root-cause analyses, see [docs/profiling-history.md](profiling-history.md).
+This document summarizes the **most recent benchmark results for each scenario** (latest full regression run at `b4480d8` / `a04d27d`, including `CARBON-015`, 12-byte monotonic `LogAppendTime` record timestamps, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, proactive Primary `HealReplica` `0x1D` for `RF >= 2`, and failover RTO optimizations). For historical optimization progression, earlier baselines (`b2da499`, `ae64d4b`, `9dbc2c4`, `e1f0f2e`, `fb5e355`), and root-cause analyses, see [docs/profiling-history.md](profiling-history.md).
 
 ---
 
 ## 1. Hardware & Network Testbed
 
-| Node | Host Specs | OS / Kernel | Fault Domain | Local Services |
-|------|------------|-------------|--------------|----------------|
-| **Node 1 (`en-tx1`, `9.134.132.135`)** | Intel Xeon Platinum 8255C @ 2.50 GHz, 16 vCPU, 31 GiB RAM | Linux `6.6.98-40.6.tl4.x86_64` | `az-1` / `pg-1` | StreamManager (`:9800`), MySQL 8 (`:3306`), PGSTY Silo (`:9000`), GreptimeDB (`:4000`) |
-| **Node 2 (`en-tx2`, `9.134.135.80`)** | Intel Xeon Gold 6133, 8 vCPU, 15 GiB RAM | Linux `6.6.98-40.6.tl4.x86_64` | `az-2` / `pg-1` | PGSTY Silo (`:9100`), MinIO (`:9000`) |
-| **Node 3 (`en-tx3`, `21.6.29.178`)** | AMD EPYC 7K62, 8 vCPU, 15 GiB RAM | Linux `6.6.119-49.27.tl4.x86_64` | `az-3` / `pg-1` | PGSTY Silo (`:9000`) |
+| Node | Host Specs | OS / Kernel | Fault Domain | Services |
+|------|------------|-------------|--------------|----------|
+| **Node 1 (`en-tx1`, `9.134.132.135`)** | Intel Xeon Platinum 8255C @ 2.50 GHz, 16 vCPU, 31 GiB RAM | Linux `6.6.98-40.6.tl4.x86_64` | `az-1` / `pg-1` | StreamManager (`:9800`), ExtentNode (`:9801`), MySQL 8 (`:3306`), PGSTY Silo S3 (`:9000`, custom credentials), GreptimeDB (`:4000`) |
+| **Node 2 (`en-tx2`, `9.134.135.80`)** | Intel Xeon Gold 6133, 8 vCPU, 15 GiB RAM | Linux `6.6.98-40.6.tl4.x86_64` | `az-2` / `pg-1` | ExtentNode (`:9801`) *(ephemeral local custom-cred Silo `:9100` during multi-stream S3 matrix, removed on exit)* |
+| **Node 3 (`en-tx3`, `21.6.29.178`)** | AMD EPYC 7K62, 8 vCPU, 15 GiB RAM | Linux `6.6.119-49.27.tl4.x86_64` | `az-3` / `pg-1` | ExtentNode (`:9801`) *(ephemeral local custom-cred Silo `:9000` during multi-stream S3 matrix, removed on exit)* |
 
 - **Full-mesh LAN RTT:** `tx1↔tx3 = 0.18 ms`, `tx1↔tx2 = 0.29 ms`, `tx2↔tx3 = 0.32–0.35 ms`.
 - **Raw TCP bandwidth (`iperf3`, `tx1 ↔ tx2`):**
   - 1 TCP flow: **`1.15 Gbps` (`143.8 MB/s`)**
   - 4 TCP flows: **`2.05 Gbps` (`256.3 MB/s`)**
   - Bidirectional 4+4 TCP flows: **`1.53 + 2.12 = 3.65 Gbps` (`456 MB/s`)**
+- **Local Silo S3 disk ceiling on `tx1` (`/dev/vdb`):** `fio` 1 MiB sequential write `165 MiB/s`, Silo PUT @ 4 concurrent clients `160–163 MiB/s` (4–16 MiB objects).
 
 ### Hot-Path Lock-Freedom Invariants
 - **Zero global `Mutex`es on append, forward, watermark, or read hot paths:** `streams`, `replicas`, `forward_quarantine`, and `sealed_epochs` are all lock-free `papaya::HashMap<StreamId, ..., IdentityBuildHasher>` (with Fibonacci multiply `0x9E37_79B9_7F4A_7C15`).
 - `Extent::append_inner`, `append_raw_batch`, `Stream::next_timestamp_ms` (`fetch_max`), `index_lookup`, `AckQueue::enqueue`, `ArenaBudget` (allocation/drop only), and `DownstreamSender::try_send` (`4,096` frames / `32 MiB` per shard) are lock-free.
-- Cold-path quorum seal gating (`PendingSealBarrier`) adds a single predicted-false `pending_seals.is_empty()` branch on the watermark reader; eager `RegisterExtent` clears `FLAG_INIT_FORWARD` on the initial extent of every epoch.
+- Cold-path quorum seal gating (`PendingSealBarrier`) adds a single predicted-false `pending_seals.is_empty()` branch on the watermark reader; eager `RegisterExtent` clears `FLAG_INIT_FORWARD` on the initial extent of every epoch; proactive `HealReplica` detection runs strictly off the hot path.
 
 ---
 
 ## 2. In-Process Micro-Benchmarks & Loopback End-to-End (`tx1`)
 
-### Micro-Benchmarks (`store_append_single` @ `b2da499`, `hasher` @ `fb5e355`)
+### Micro-Benchmarks (`store_append_single` @ `b4480d8`, `hasher` @ `fb5e355`)
 
-| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `ae64d4b` |
+| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `b2da499` |
 |-----------|----------------|-----------------:|-----------:|---------------------|
-| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.64 µs`** | `37.19 MiB/s` | `+80 ns` (`LogAppendTime` + 8 B header) |
-| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.68 µs`** | `145.03 MiB/s` | `+70 ns` |
-| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.00 µs`** | `487.50 MiB/s` | **Parity (`-1.0%` latency)** |
-| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`3.48 µs`** | `1.10 GiB/s` | Arena rollover variance in microbench; E2E 4 KiB faster below |
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.70 µs`** | `35.84 MiB/s` | Within `+60 ns` |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.71 µs`** | `142.61 MiB/s` | **Parity (`p = 0.92`)** |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.03 µs`** | `481.98 MiB/s` | **Parity (`p = 0.69`)** |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`3.60 µs`** | `1.06 GiB/s` | **Parity (`p = 0.16`)** |
 | `hasher_lookup` (Identity vs SipHash) | `StreamId` lookup | **`12.8–12.9 ns`** | vs `23.2–23.5 ns` (SipHash) | Unchanged |
 
 ### Loopback End-to-End (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
 
 | Benchmark | Payload | Commit | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
 |-----------|---------|--------|----------|---------------------|------|-----|-----|-------|------------|
-| `pipeline_append` (`4×16`) | **1 KiB** | **`b2da499`** | 15s | **`364,408 ops/s`** (`355.9 MB/s` steady) | **`364.9k`** (`356.3 MB/s`) | `177 µs` (`161 µs` steady) | `316 µs` (`256 µs` steady) | `369 µs` | `451 µs – 1.0 ms` |
-| `pipeline_append` (`4×16`) | **4 KiB** | **`b2da499`** | 20s | **`186,566 ops/s`** (`728.8 MB/s` steady) | **`188.5k`** (`736.3 MB/s`) | `325–331 µs` steady | `449–463 µs` steady | `497–518 µs` | `860–978 µs` |
-| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | **`b2da499`** | 15s | **`186,917 ops/s`** (`182.5 MB/s`) | **`194.4k`** (`189.8 MB/s`) | `340 µs` | `581 µs` | `1.5 ms` | `0.9–3.0 ms` |
-| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | **`b2da499`** | 15s | **`284,238 ops/s`** (`277.6 MB/s`) | **`296.8k`** (`289.8 MB/s`) | `896 µs` | `2.0 ms` | `3.0 ms` | `4.1–7.6 ms` |
+| `pipeline_append` (`4×16`) | **1 KiB** | **`b4480d8`** | 15s | **`347,976 ops/s`** (`339.8 MB/s` steady) | **`354.3k`** (`346.0 MB/s`) | `184 µs` (`166–172 µs` steady) | `312 µs` (`259–262 µs` steady) | `351 µs` | `494–606 µs` |
+| `pipeline_append` (`4×16`) | **4 KiB** | **`b4480d8`** | 20s | **`187,149 ops/s`** (`731.0 MB/s` steady) | **`188.8k`** (`737.6 MB/s`) | `324–331 µs` steady | `441–466 µs` steady | `483–503 µs` | `625 µs – 1.1 ms` |
+| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | **`b4480d8`** | 15s | **`190,198 ops/s`** (`185.7 MB/s` active) | **`195.6k`** (`191.0 MB/s`) | `334 µs` | **`534 µs`** | **`1.1 ms`** | `0.89–2.9 ms` |
+| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | **`b4480d8`** | 15s | **`279,726 ops/s`** (`273.2 MB/s` active) | **`299.9k`** (`292.9 MB/s`) | `911 µs` | `2.1 ms` | `3.3 ms` | `4.3–7.8 ms` |
 
 ---
 
 ## 3. Real-Network 3-Node Cross-Machine S3 Matrix (`tx1` / `tx2` / `tx3`)
 
-Clean DB + fresh ExtentNodes per cell (`az-1` / `az-2` / `az-3`, `pg-1`, `StorageClass::S3`, v4 SST format, `s3_compression = "none"`, `downstream_conns_per_peer = 4`, `s3_flush_concurrency = 4`, dedicated local Silo S3 per host).
+Clean DB + fresh ExtentNodes per cell (`az-1` / `az-2` / `az-3`, `pg-1`, `StorageClass::S3`, v4 SST format, `s3_compression = "none"`, `downstream_conns_per_peer = 4`, `s3_flush_concurrency = 4`, custom-credential local Silo S3 per host with bucket purge between cells and full cleanup on exit).
 
 ### Multi-Stream Matrix (`concurrent_multi_stream_cluster`, 9 S3 streams balanced `3 + 3 + 3`, `2 writers/stream × 16 pipeline`, 30s)
 
 | Scenario | Commit | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | Per-Host Avg (`tx1 / tx2 / tx3`) | Per-Host p99 (`tx1 / tx2 / tx3`) | Errors | S3 Flushed (`with_s3_key`) | Peak EN RSS (`tx1 / tx2 / tx3`) |
 |----------|--------|------------------------:|-----------------------:|-------------|----------------------------------|----------------------------------|-------:|---------------------------:|---------------------------------|
 | **9-Stream RF=1 @ 1 KiB** (`64 MiB` ext) | `a1ad171` | **`512,981`** | **`500.96 MB/s`** | — | `163–269 µs` | `0.5–2.2 ms` | `0` | `233` (`78/76/79`) | — |
-| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | **`b2da499`** | **`330,143`** | **`322.40 MB/s`** | **`366.6k` (`358.0 MB/s`)** | `619 µs / 1.1 ms / 1.1 ms` | `3.8 / 4.5 / 4.2 ms` | **`0`** | `156 / 156` (`100%`) | `2.09 / 1.90 / 1.91 GiB` |
-| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | **`b2da499`** | **`283,254`** | **`276.62 MB/s`** (`829.8 MB/s` repl.) | **`309.2k` (`301.9 MB/s`)** | `908 µs / 1.2 ms / 958 µs` | `4.1 / 5.5 / 4.5 ms` | **`0`** | `137 / 137` (`100%`) | `2.85 / 2.94 / 2.85 GiB` |
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | **`b4480d8`** | **`293,252`** | **`286.39 MB/s`** | **`313.3k` (`306.0 MB/s`)** | `1.0 ms / 925 µs / 997 µs` | **`2.4 / 3.3 / 3.0 ms`** | `6` | `144 / 144` (`100%`) | `1.51 / 3.16 / 1.84 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | **`b4480d8`** | **`291,151`** | **`284.33 MB/s`** (`853.0 MB/s` repl.) | **`320.4k` (`312.9 MB/s`)** | `882 µs / 1.2 ms / 929 µs` | `4.5 / 4.6 / 3.1 ms` | **`0`** | `157 / 157` (`100%`) | `3.09 / 3.04 / 3.03 GiB` |
 | **9-Stream RF=1 @ 4 KiB** (`64 MiB` ext) | `a1ad171` | **`130,050`** | **`508.00 MB/s`** | — | `230–386 µs` | `0.5–2.9 ms` | `0` | `228` (`79/70/79`) | — |
-| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | **`b2da499`** | **`108,631`** | **`424.34 MB/s`** | **`125.5k` (`490.2 MB/s`)** | `1.3 / 2.8 / 2.9 ms` | `6.2 / 8.0 / 7.7 ms` | **`0`** | `402 / 402` (`100%`) | `1.10 / 1.04 / 0.96 GiB` |
-| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | **`b2da499`** | **`93,565`** | **`365.49 MB/s`** (`1.10 GB/s` repl.) | **`104.6k` (`408.8 MB/s`)** | `3.0 / 3.0 / 3.1 ms` | **`8.9 / 9.2 / 11.7 ms`** | `8` | `353 / 353` (`100%`) | `1.45 / 1.33 / 1.19 GiB` |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | **`b4480d8`** | **`120,746`** | **`471.67 MB/s`** | **`145.9k` (`569.9 MB/s`)** | `2.3 / 1.7 / 1.3 ms` | **`4.5 / 4.4 / 3.0 ms`** | **`0`** | `450 / 450` (`100%`) | `1.26 / 1.20 / 1.24 GiB` |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | **`b4480d8`** | **`91,914`** | **`359.04 MB/s`** (`1.08 GB/s` repl.) | **`106.2k` (`415.0 MB/s`)** | `3.2 / 2.9 / 2.9 ms` | `46.4 / 11.3 / 10.1 ms` | `12` | `391 / 391` (`100%`) | `1.59 / 1.10 / 1.48 GiB` |
 
-- **Post-v4 SST + `LogAppendTime` (`b2da499`) observations:** Steady-state local `seal_and_create` rollover remained **`12–21 µs`**; **`1,100 / 1,100` (`100%`)** sealed extents across all 7 cluster cells flushed cleanly to Silo as v4 SST files with valid `s3_key` persisted in MySQL, and RSS stayed well below `max_memory_bytes` (`12 / 8 / 8 GiB`). On the heaviest replication cell (`9-Stream RF=3 @ 4 KiB`, `1.10 GB/s` replicated), throughput improved **`+4.2%`** (`93.6k` vs `89.8k`) with **`5×` lower `tx1` p99** (`8.9 ms` vs `47.3 ms`) and fewer errors (`8` vs `18`).
+- **`b4480d8` observations:** Steady-state local `seal_and_create` rollover remained **`10–15 µs`**; **`1,198 / 1,198` (`100%`)** sealed extents across all 7 cluster cells flushed cleanly to Silo as v4 SST files with valid `s3_key` persisted in MySQL, and RSS stayed well below `max_memory_bytes` (`12 / 8 / 8 GiB`). `9-Stream RF=2 @ 4 KiB` improved **`+11.2%`** (`120.7k` / `471.7 MB/s` vs `108.6k` / `424.3 MB/s` at `b2da499`) with **`~1.8–2.5×` lower p99** (`4.5 / 4.4 / 3.0 ms`), and `9-Stream RF=3 @ 1 KiB` improved **`+2.8%`** (`291.2k` vs `283.3k`) with `0` errors.
 
 ### Single-Stream Matrix (`pipeline_append_cluster`, `4 senders × 16 pipeline`, `max_extent=256 MiB`, primary `tx1`)
 
 | Payload | RF | Commit | Replicas | Peak 5s | Active Avg | Avg | p99 | p99.9 | S3 Flushed | Bottleneck / Observation |
 |---------|---:|--------|----------|---------|------------|-----|-----|-------|------------|--------------------------|
 | **1 KiB** | **1** | `a1ad171` | `tx1` | **`282.6k` (`276.0 MB/s`)** | `180.0k` (`175.8 MB/s`) | **`124 µs`** | **`281 µs`** | **`680 µs`** | `24` (~6 GiB) | Local Silo ~180 MB/s flush ceiling |
-| **1 KiB** | **2** | **`b2da499`** | `tx1, tx2` | **`69.5k` (`67.8 MB/s`)** | **`67.4k` (`65.8 MB/s`)** | `930 µs` | `1.8 ms` | `6.0 ms` | `11 / 11` (`100%`) | `0` errors (`+2.9%` vs `a1ad171`); bounded by `tx1→tx2` RTT (`0.29 ms`) |
-| **1 KiB** | **3** | **`b2da499`** | `tx1, tx2, tx3` | **`138.2k` (`135.0 MB/s`)** | **`124.7k` (`121.8 MB/s`)** | **`499 µs`** | `3.2 ms` (`983 µs` peak) | `6.1 ms` | `18 / 18` (`100%`) | `0` errors; peak matches `ae64d4b` (`138.2k`), **~2× faster vs RF=2** via hedged quorum |
+| **1 KiB** | **2** | **`b4480d8`** | `tx1, tx2` | **`70.9k` (`69.2 MB/s`)** | **`69.1k` (`67.5 MB/s`)** | **`907 µs`** | **`1.2 ms`** | **`1.6 ms`** | `10 / 10` (`100%`) | `0` errors (`+2.5%` vs `b2da499`, p99 `-33%`, p99.9 `-73%`); bounded by `tx1→tx2` RTT (`0.29 ms`) |
+| **1 KiB** | **3** | **`b4480d8`** | `tx1, tx2, tx3` | **`140.4k` (`137.1 MB/s`)** | **`133.8k` (`130.6 MB/s`)** | **`462 µs`** | **`753 µs`** | **`1.0 ms`** | `16 / 16` (`100%`) | `0` errors (`+7.3%` vs `b2da499`, p99 `4.2×` lower); **~2× faster vs RF=2** via hedged quorum |
 | **4 KiB** | **1** | `a1ad171` | `tx1` | **`65.1k` (`254.1 MB/s`)** | `45.8k` (`178.7 MB/s`) | **`224 µs`** | **`457 µs`** | **`1.1 ms`** | `25` (~6.25 GiB) | Local Silo ~180 MB/s flush ceiling |
 | **4 KiB** | **2** | `a1ad171` | `tx1, tx2` | `35.4k` (`138.1 MB/s`) | `34.7k` (`135.5 MB/s`) | `1.8 ms` | `2.4 ms` | `6.5 ms` | `19` (~4.75 GiB) | `0` errors; saturated single `tx1→tx2` TCP flow (`1.15 Gbps`) |
-| **4 KiB** | **3** | **`b2da499`** | `tx1, tx2, tx3` | **`51.6k` (`201.7 MB/s`)** | **`41.6k` (`162.5 MB/s`)** | **`1.3 ms`** | `6.6 ms` | `56.2 ms` | `23 / 23` (`100%`) | Faster `tx1→tx3` link → hits local Silo ~180 MB/s flush ceiling (parity vs `41.4k`) |
+| **4 KiB** | **3** | **`b4480d8`** | `tx1, tx2, tx3` | **`52.7k` (`205.8 MB/s`)** | `39.1k` (`152.6 MB/s`) | **`1.2 ms`** | **`5.4 ms`** | **`12.4 ms`** | `30 / 30` (`100%`) | Peak exceeds single-flow `tx1→tx2` rate (143.8 MB/s) & local Silo ~163 MiB/s ceiling; `p99.9` down `4.5×` vs `b2da499` |
 
 ---
 
@@ -98,5 +99,5 @@ Clean DB + fresh ExtentNodes per cell (`az-1` / `az-2` / `az-3`, `pg-1`, `Storag
 
 ## 5. Live 3-Node Real-Network Failover & Chaos Verification (Shared Silo S3)
 
-1. **Full 24-Scenario SLA Failover Suite (`b2da499`, `RF={2, 3}`, v4 SST + `lz4`):** See [docs/sla.md](sla.md) (**24 / 24 PASS**, **`21–30 ms`** active Primary failover across `SIGKILL` / `SIGTERM` / fast restart, **`0 ms`** `RF=3` Secondary pause, **`0` missing ACKed records (`RPO = 0`)** across `424,178` ACKed + `1,366,592` live tail-read records, `95 / 95` v4 SST extents flushed to Silo).
-2. **Full ChaosBlade Fault-Injection Suite:** See [docs/chaos-testing.md](chaos-testing.md) (**20 / 20 PASS** across `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1`).
+1. **Full 24-Scenario SLA Failover Suite (`b4480d8`, `RF={2, 3}`, v4 SST + `lz4`):** See [docs/sla.md](sla.md) (**24 / 24 PASS**, **`18–33 ms`** active Primary failover, **`29–38 ms`** `RF=2` Secondary crash/restart failover via Primary-driven `HealReplica` `0x1D`, **`0 ms`** `RF=3` Secondary outage pause, **`0` client write errors** across every active scenario, **`0` missing ACKed records (`RPO = 0`)** across `461,702` ACKed + `1,453,312` live tail-read records, `152 / 152` v4 SST extents flushed to Silo).
+2. **Full ChaosBlade Fault-Injection Suite (`b4480d8`):** See [docs/chaos-testing.md](chaos-testing.md) (**20 / 20 PASS** across `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1`).

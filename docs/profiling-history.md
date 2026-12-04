@@ -299,3 +299,44 @@ Baseline profiled prior to `CARBON-015`, 12-byte `LogAppendTime` record timestam
 | **4 KiB** | **1** | `a1ad171` | `tx1` | **`65.1k` (`254.1 MB/s`)** | `45.8k` (`178.7 MB/s`) | **`224 µs`** | **`457 µs`** | **`1.1 ms`** | `25` (~6.25 GiB) | Local Silo ~180 MB/s flush ceiling |
 | **4 KiB** | **2** | `a1ad171` | `tx1, tx2` | `35.4k` (`138.1 MB/s`) | `34.7k` (`135.5 MB/s`) | `1.8 ms` | `2.4 ms` | `6.5 ms` | `19` (~4.75 GiB) | `0` errors; saturated single `tx1→tx2` TCP flow (`1.15 Gbps`) |
 | **4 KiB** | **3** | `a1ad171` | `tx1, tx2, tx3` | **`52.2k` (`203.8 MB/s`)** | **`41.4k` (`161.7 MB/s`)** | **`1.2 ms`** | **`5.6 ms`** | **`22.1 ms`** | `23` (~5.75 GiB) | Faster `tx1→tx3` link → hits local Silo ~180 MB/s flush ceiling |
+
+---
+
+## `v0.15.0` Baseline (`b2da499`, Superseded by `a04d27d`)
+
+Profiled at `b2da499` (including `CARBON-015`, 12-byte monotonic `LogAppendTime` record timestamps, and RocksDB-style v4 SST S3 extents; prior to graceful `IsolateNode`, `HealReplica` `0x1D`, and RTO optimizations).
+
+### Micro-Benchmarks (`store_append_single` @ `b2da499`)
+
+| Benchmark | Payload / Case | Latency (Median) | Throughput |
+|-----------|----------------|-----------------:|-----------:|
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.64 µs`** | `37.19 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.68 µs`** | `145.03 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.00 µs`** | `487.50 MiB/s` |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`3.48 µs`** | `1.10 GiB/s` |
+
+### Loopback End-to-End (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
+
+| Benchmark | Payload | Commit | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|--------|----------|---------------------|------|-----|-----|-------|------------|
+| `pipeline_append` (`4×16`) | **1 KiB** | `b2da499` | 15s | **`364,408 ops/s`** (`355.9 MB/s` steady) | **`364.9k`** (`356.3 MB/s`) | `177 µs` (`161 µs` steady) | `316 µs` (`256 µs` steady) | `369 µs` | `451 µs – 1.0 ms` |
+| `pipeline_append` (`4×16`) | **4 KiB** | `b2da499` | 20s | **`186,566 ops/s`** (`728.8 MB/s` steady) | **`188.5k`** (`736.3 MB/s`) | `325–331 µs` steady | `449–463 µs` steady | `497–518 µs` | `860–978 µs` |
+| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | `b2da499` | 15s | **`186,917 ops/s`** (`182.5 MB/s`) | **`194.4k`** (`189.8 MB/s`) | `340 µs` | `581 µs` | `1.5 ms` | `0.9–3.0 ms` |
+| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | `b2da499` | 15s | **`284,238 ops/s`** (`277.6 MB/s`) | **`296.8k`** (`289.8 MB/s`) | `896 µs` | `2.0 ms` | `3.0 ms` | `4.1–7.6 ms` |
+
+### 3-Node Multi-Stream S3 Matrix (`concurrent_multi_stream_cluster`, 9 streams `3 + 3 + 3`, `2×16`, 30s)
+
+| Scenario | Commit | Cluster Sustained ops/s | Cluster Sustained MB/s | Peak 5s Sum | Per-Host Avg (`tx1 / tx2 / tx3`) | Per-Host p99 (`tx1 / tx2 / tx3`) | Errors | S3 Flushed (`with_s3_key`) | Peak EN RSS (`tx1 / tx2 / tx3`) |
+|----------|--------|------------------------:|-----------------------:|-------------|----------------------------------|----------------------------------|-------:|---------------------------:|---------------------------------|
+| **9-Stream RF=2 @ 1 KiB** (`64 MiB` ext) | `b2da499` | **`330,143`** | **`322.40 MB/s`** | **`366.6k` (`358.0 MB/s`)** | `619 µs / 1.1 ms / 1.1 ms` | `3.8 / 4.5 / 4.2 ms` | **`0`** | `156 / 156` (`100%`) | `2.09 / 1.90 / 1.91 GiB` |
+| **9-Stream RF=3 @ 1 KiB** (`64 MiB` ext) | `b2da499` | **`283,254`** | **`276.62 MB/s`** (`829.8 MB/s` repl.) | **`309.2k` (`301.9 MB/s`)** | `908 µs / 1.2 ms / 958 µs` | `4.1 / 5.5 / 4.5 ms` | **`0`** | `137 / 137` (`100%`) | `2.85 / 2.94 / 2.85 GiB` |
+| **9-Stream RF=2 @ 4 KiB** (`32 MiB` ext) | `b2da499` | **`108,631`** | **`424.34 MB/s`** | **`125.5k` (`490.2 MB/s`)** | `1.3 / 2.8 / 2.9 ms` | `6.2 / 8.0 / 7.7 ms` | **`0`** | `402 / 402` (`100%`) | `1.10 / 1.04 / 0.96 GiB` |
+| **9-Stream RF=3 @ 4 KiB** (`32 MiB` ext) | `b2da499` | **`93,565`** | **`365.49 MB/s`** (`1.10 GB/s` repl.) | **`104.6k` (`408.8 MB/s`)** | `3.0 / 3.0 / 3.1 ms` | `8.9 / 9.2 / 11.7 ms` | `8` | `353 / 353` (`100%`) | `1.45 / 1.33 / 1.19 GiB` |
+
+### 3-Node Single-Stream S3 Matrix (`pipeline_append_cluster`, `4×16`, `max_extent=256 MiB`, primary `tx1`)
+
+| Payload | RF | Commit | Replicas | Peak 5s | Active Avg | Avg | p99 | p99.9 | S3 Flushed | Bottleneck / Observation |
+|---------|---:|--------|----------|---------|------------|-----|-----|-------|------------|--------------------------|
+| **1 KiB** | **2** | `b2da499` | `tx1, tx2` | `69.5k` (`67.8 MB/s`) | `67.4k` (`65.8 MB/s`) | `930 µs` | `1.8 ms` | `6.0 ms` | `11 / 11` (`100%`) | `0` errors; bounded by `tx1→tx2` RTT (`0.29 ms`) |
+| **1 KiB** | **3** | `b2da499` | `tx1, tx2, tx3` | **`138.2k` (`135.0 MB/s`)** | `124.7k` (`121.8 MB/s`) | `499 µs` | `3.2 ms` (`983 µs` peak) | `6.1 ms` | `18 / 18` (`100%`) | `0` errors; ~2× faster vs RF=2 via hedged quorum |
+| **4 KiB** | **3** | `b2da499` | `tx1, tx2, tx3` | **`51.6k` (`201.7 MB/s`)** | `41.6k` (`162.5 MB/s`) | `1.3 ms` | `6.6 ms` | `56.2 ms` | `23 / 23` (`100%`) | Hits local Silo ~180 MB/s flush ceiling |

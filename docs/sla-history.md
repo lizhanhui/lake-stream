@@ -4,6 +4,62 @@ This archive preserves earlier SLA failover benchmark runs and historical root-c
 
 ---
 
+## `v0.15.0` Baseline (`b2da499`, Superseded by `b4480d8`)
+
+Executed on `tx.dev` (`9.134.132.135`), `tx2.dev` (`9.134.135.80`), and `tx3.dev` (`21.6.29.178`) at `b2da499` (`lake-stream v0.14.0+`, including `CARBON-015`, 12-byte `LogAppendTime` record timestamps, and RocksDB-style v4 SST S3 extents; prior to Primary-driven `RF = 2` `HealReplica`, fixed-rate `heartbeat_checker` + parallel Phase 2 repair, `Connect` incarnation wake-up, and zero-sleep route-advance retries).
+
+### Aggregate Integrity (`24 / 24 PASS`)
+- **Verified ACKed records:** `424,178 / 424,178` (`+ 76` committed un-ACKed in-flight records)
+- **Live concurrent tail-read records verified:** `1,366,592`
+- **Missing ACKed records (RPO):** `0`
+- **Corrupted or duplicate records:** `0`
+- **Extent metadata offset gaps:** `0`
+- **Sealed extents durably flushed to Silo S3 (v4 SST):** `95 / 95` (`100%`)
+- **Healthy baseline write latency:** `p50 = 0.34–0.45 ms`, `p99 = 0.52–2.29 ms`
+
+### Profile A — Fast-Failover Config (`heartbeat_interval = 1000 ms`, `heartbeat_check = 1000 ms`, `replication_timeout = 500 ms`)
+
+#### Active Workload Scenarios
+
+| ID | RF | Outage & Restart Mode | Victim Role | Samples | Write RTO (min / med / max) | Client Write Errors | Read RTO (min / med / max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
+|---|---:|---|---|---:|---|---:|---|---:|---:|---|
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 5 | **21 / 25 / 28 ms** | 0 | 19 / 20 / 20 ms | 9 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 8 | **972 / 1,445 / 2,064 ms** | 2–4 *(500 ms repl TO)* | 20 / 20 / 25 ms | 7 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | *Unaffected* | 5 | 6 / 8 / 11 ms | 0 | 19 / 20 / 25 ms | 7 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 6 | **23 / 24 / 26 ms** | 0 | 20 / 20 / 21 ms | 8 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 12 | **6 / 7 / 18 ms** *(0 ms failover)* | 0 | 19 / 19 / 29 ms | 8 ms | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 4 | **25 / 28 / 29 ms** | 0 | 26 / 30 / 31 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 4 | **276 / 280 / 283 ms** | 0–1 | 19 / 20 / 20 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | *Unaffected* | 4 | 5 / 6 / 6 ms | 0 | 19 / 19 / 20 ms | — | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 4 | **23 / 24 / 26 ms** | 0 | 22 / 30 / 31 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 8 | **6 / 10 / 10 ms** *(0 ms failover)* | 0 | 19 / 20 / 21 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 4 | **24 / 24 / 30 ms** | 0 | 19 / 19 / 20 ms | 8 ms | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 4 | **258 / 264 / 267 ms** | 1 | 19 / 20 / 20 ms | 9 ms | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | *Unaffected* | 4 | 6 / 7 / 8 ms | 0 | 19 / 19 / 20 ms | 8 ms | 0 / 0 | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 4 | **25 / 26 / 28 ms** | 0 | 19 / 20 / 21 ms | 8 ms | 0 / 0 | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 8 | **6 / 9 / 18 ms** *(0 ms failover)* | 0 | 19 / 19 / 21 ms | 11 ms | 0 / 0 | **PASS** |
+
+#### Idle-Stream Proactive Failover
+
+| ID | RF | Fault | Victim Role | Samples | Proactive SM Failover (min / med / max) | Post-Failover Write Latency | Result |
+|---|---:|---|---|---:|---|---:|---|
+| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | **Primary / Secondary / Unaffected** | 4 / 4 / 4 | **1,290–1,403 ms** / **1,289–1,404 ms** / **0 ms** | 1–2 ms | **PASS** |
+| **A8** | 3 | `SIGKILL` *(tx1, tx2)* | **Primary / Secondary** | 4 / 8 | **1,289–1,381 ms** / **0 ms** *(quorum 2/3 intact)* | 1 ms | **PASS** |
+
+### Profile B — Default Helm / Code Config (`heartbeat_interval = 5000 ms`, `heartbeat_check = 3000 ms`, `replication_timeout = 500 ms`)
+
+| ID | RF | Outage & Restart Mode | Victim Role | Samples | Write RTO (min / med / max) | Client Write Errors | Read RTO (min / med / max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
+|---|---:|---|---|---:|---|---:|---|---:|---:|---|
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **25 / 26 / 28 ms** | 0 | 20 / 20 / 22 ms | 8 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 4 | **5,850 / 5,871 / 5,890 ms** | 10 *(500 ms repl TO)* | 21 / 22 / 26 ms | 8 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | *Unaffected* | 4 | 7 / 8 / 9 ms | 0 | 20 / 21 / 23 ms | 8 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **24 / 25 / 27 ms** | 0 | 19 / 20 / 21 ms | 9 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 8 | **10 / 10 / 16 ms** *(0 ms failover)* | 0 | 19 / 20 / 22 ms | 9 ms | 0 / 0 | **PASS** |
+| **B3** | 2 | Idle `SIGKILL` *(tx1)* | **Primary / Secondary / Unaffected** | 2 / 2 / 2 | **7,408–7,409 ms** / **7,409–7,410 ms** / **0 ms** | — | — | — | post-write 1–2 ms | **PASS** |
+| **B4** | 3 | Idle `SIGKILL` *(tx1)* | **Primary / Secondary** | 2 / 4 | **7,396 ms** / **0 ms** | — | — | — | post-write 1 ms | **PASS** |
+
+---
+
 ## `v0.14.0` Baseline (`830a524`, Superseded by `b2da499`)
 
 Executed on `tx.dev` (`9.134.132.135`), `tx2.dev` (`9.134.135.80`), and `tx3.dev` (`21.6.29.178`) on `lake-stream v0.13.0 → v0.14.0` (S3 v2 format, prior to `CARBON-015`, 12-byte `LogAppendTime` timestamps, and RocksDB-style v4 SST).
