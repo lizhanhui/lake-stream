@@ -1,8 +1,8 @@
 # Lake Stream Service Level Agreement (SLA): Failover, RTO & RPO
 
-This document defines the **Recovery Time Objective (RTO)** and **Recovery Point Objective (RPO)** targets for **Lake Stream**, and records the **latest empirical single-node ExtentNode outage and restart failover benchmarks** executed across a live 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) for both **`RF = 2`** and **`RF = 3`** at `b2da499` (`lake-stream v0.14.0+`, including `CARBON-015`, 12-byte `LogAppendTime` record timestamps, and RocksDB-style v4 SST S3 extents).
+This document defines the **Recovery Time Objective (RTO)** and **Recovery Point Objective (RPO)** targets for **Lake Stream**, and records the **latest empirical single-node ExtentNode outage and restart failover benchmarks** executed across a live 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) for both **`RF = 2`** and **`RF = 3`** at **`b4480d8`** (`lake-stream v0.15.0+`, including graceful `IsolateNode`, degraded-RF auto-re-expansion, proactive Primary self-healing `HealReplica` `0x1D` for `RF >= 2`, fixed-rate `heartbeat_checker` + parallel Phase 2 repair, `Connect` incarnation wake-up, and zero-sleep route-advance retries).
 
-For earlier baselines (`v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix before/after progression, see [docs/sla-history.md](sla-history.md).
+For earlier baselines (`b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix before/after progression, see [docs/sla-history.md](sla-history.md).
 
 ---
 
@@ -12,7 +12,7 @@ For earlier baselines (`v0.14.0` / `830a524`) and the `StreamClient` stale-socke
 
 | Failure Scope | Stream Configuration | RPO Goal | Mechanism & Verification |
 |---|---|---|---|
-| **Single ExtentNode crash / outage** (`SIGKILL`, `SIGTERM`, power loss, restart) | `RF >= 2`, `StorageClass::S3` or `Memory` | **0 records** (zero acknowledged data loss) | Broadcast quorum ACK (`Primary + RF/2 Secondaries`) before client ACK + intersecting secondary seal quorum (`RF=2: 1/1`, `RF=3: 2/2`) + immediate DR S3 flush. **Verified: `0 / 424,178` ACKed records lost across 24 cluster tests.** |
+| **Single ExtentNode crash / outage** (`SIGKILL`, `SIGTERM`, power loss, restart) | `RF >= 2`, `StorageClass::S3` or `Memory` | **0 records** (zero acknowledged data loss) | Broadcast quorum ACK (`Primary + RF/2 Secondaries`) before client ACK + intersecting secondary seal quorum (`RF=2: 1/1`, `RF=3: 2/2`) + immediate DR S3 flush. **Verified: `0 / 461,702` ACKed records lost across 24 cluster tests.** |
 | **Single AZ / rack outage** | `RF >= 2` across `>= RF` distinct AZs/racks | **0 records** | Hierarchical fault-domain replica spreading (`Allocator::select_fault_domain_diverse`: AZ -> placement group -> host). |
 | **Single StreamManager crash** | Multi-SM (`>= 2` instances) + HA MySQL | **0 records** | StreamManager is stateless (all metadata in MySQL); data plane writes continue autonomously during SM failover. |
 | **Simultaneous majority / full-cluster RAM loss** (`>= RF/2 + 1` nodes lost concurrently) | `RF >= 2`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**; tunable to **10–30 s**) | Active extents reside in replicated RAM without local WAL; time-based sealing (`flush_interval_secs`) and size-based rollovers (`min_extent_capacity`–`max_extent_capacity`) bound the unflushed S3 window. |
@@ -28,16 +28,16 @@ RTO depends on two configuration profiles:
 
 | Scenario | RF | Write RTO Goal (Fast Profile) | Write RTO Goal (Default Profile) | Read RTO Goal | Restart / Rejoin Disruption Goal | Governing Mechanism |
 |---|---:|---|---|---|---|---|
-| **Secondary crash (`SIGKILL`) or graceful stop (`SIGTERM`)** | **3** | **0 ms** *(zero failover pause)* | **0 ms** *(zero failover pause)* | **0 ms** | **0 ms** | Quorum (`2/3`: Primary + 1 Secondary) stays intact; zero epoch bump, zero write errors. |
-| **Primary crash (`SIGKILL`) or fast restart — active stream** | **2 / 3** | **<= 100 ms** *(measured 21–29 ms)* | **<= 100 ms** *(measured 24–28 ms)* | **<= 50 ms** | **0 ms** | Fail-fast TCP EOF/RST detection + client-driven `sm.seal()` -> immediate `Connection refused` / `UnknownStream` fallback -> secondary quorum seal -> MySQL bump + parallel `RegisterExtent`. *(Note: silent process freeze / blackhole network partition without RST adds `100 ms` `PRIMARY_SEAL_PROBE_TIMEOUT`.)* |
-| **Primary graceful stop (`SIGTERM`) — active stream** | **2 / 3** | **<= 100 ms** *(measured 24–30 ms)* | **<= 100 ms** | **<= 50 ms** | **0 ms** | Immediate `Disconnect` marks node `Dead` + fail-fast client socket eviction & `sm.seal()` / route refresh. |
-| **Secondary crash (`SIGKILL`, sustained) — active stream** | **2** | **<= 3.0 s** | **<= 11.0 s** | **<= 50 ms** | **0 ms** | Write quorum (`2/2`) halts; bounded by `1.5 * heartbeat_interval_ms + heartbeat_check_interval_ms` (`2.5 s` fast / `10.5 s` default) + ~15 ms seal. |
-| **Secondary graceful stop (`SIGTERM`) — active stream** | **2** | **<= 1.5 s** | **<= 3.5 s** | **<= 50 ms** | **0 ms** | Immediate `Disconnect` skips `1.5 * heartbeat_interval_ms`; bounded by `heartbeat_check_interval_ms` + ~15 ms seal. |
-| **Secondary fast in-place restart (`< HB expiry`)** | **2** | **<= 1.5 s** | **<= 3.5 s** | **<= 50 ms** | **0 ms** | New `incarnation_id` on `Connect` invalidates old replica immediately on next `heartbeat_checker` tick (`<= heartbeat_check_interval_ms`). |
-| **Idle stream proactive failover (no active writer)** | **2 / 3** *(Primary; + Secondary for RF=2)* | **<= 3.0 s** | **<= 11.0 s** | **<= 50 ms** | **0 ms** | SM leader `heartbeat_checker` marks expired node `Dead` and seals in parallel batches of 16 (`1.5 * hb + check + seal`). |
+| **Secondary crash (`SIGKILL`) or graceful stop (`SIGTERM`)** | **3** | **0 ms** *(zero failover pause)* | **0 ms** *(zero failover pause)* | **0 ms** | **<= 50 ms** *(auto-re-expansion to RF=3)* | Quorum (`2/3`: Primary + 1 Secondary) stays intact during outage (`0` epoch bumps, `0` write errors); on rejoin, `Connect` wakes `heartbeat_checker` to restore full `RF = 3` via `ReexpandDegraded` with `0` write errors. |
+| **Primary crash (`SIGKILL`) or fast restart — active stream** | **2 / 3** | **<= 100 ms** *(measured 23–33 ms)* | **<= 100 ms** *(measured 24–29 ms)* | **<= 50 ms** | **0 ms** (`RF=2`) / **<= 50 ms** (`RF=3` re-expand) | Fail-fast TCP EOF/RST detection + client-driven `sm.seal()` -> immediate `Connection refused` / `UnknownStream` fallback -> secondary quorum seal -> MySQL bump + parallel `RegisterExtent` + 0 ms retry on route advance. *(Silent process freeze / blackhole without RST adds `100 ms` `PRIMARY_SEAL_PROBE_TIMEOUT`.)* |
+| **Primary or Secondary graceful stop (`SIGTERM`) — active stream** | **2 / 3** | **<= 100 ms** *(measured 18–39 ms)* | **<= 100 ms** | **<= 50 ms** | **0 ms** (`RF=2`) / **<= 50 ms** (`RF=3` re-expand) | `ExtentNode::stop()` runs synchronous `IsolateNode(Panic)` before closing sockets — proactively evacuating `RF = 2` Primaries/Secondaries and `RF = 3` Primaries with `0` client write errors (`RF = 3` Secondaries skip evacuation when `N = 3`). |
+| **Secondary crash (`SIGKILL`, sustained) — active stream** | **2** | **<= 100 ms** *(measured 31–36 ms)* | **<= 100 ms** *(measured 29–36 ms)* | **<= 50 ms** | **0 ms** | Primary `downstream` detects TCP EOF + `Connection refused` in `< 1 ms` and fires `UrgentHealEvent::PeerConnectFailed` -> `HealReplica` (`0x1D`) -> fast-path Primary seal + spare allocation (`0` client write errors). *(Silent process freeze / blackhole falls back to `QuorumTimeout` at `replication_timeout_ms = 500 ms` -> `~530 ms`.)* |
+| **Secondary fast in-place restart (`< HB expiry`)** | **2** | **<= 100 ms** *(measured 29–38 ms)* | **<= 100 ms** | **<= 50 ms** | **0 ms** | Both `PeerConnectFailed` -> `HealReplica` and `handle_connect` incarnation-change wake-up on `heartbeat_checker` recover immediately (`0` client write errors). |
+| **Idle stream proactive failover (no active writer)** | **2 / 3** *(Primary)* | **<= 2.5 s** *(measured 1.20–1.24 s)* | **<= 10.5 s** *(measured 6.22 s)* | **<= 50 ms** | **0 ms** | Fixed-rate SM leader `heartbeat_checker` marks expired node `Dead` and seals in parallel batches of 16 (`1.5 * hb + check + seal`). |
+| **Idle stream proactive failover (no active writer)** | **2** *(Secondary)* | **<= 300 ms** *(measured 60–237 ms)* | **<= 300 ms** *(measured 55–57 ms)* | **<= 50 ms** | **0 ms** | Primary's persistent downstream TCP reader detects Secondary EOF + `Connection refused` even on idle streams and triggers `HealReplica` (`0x1D`). |
 | **StreamManager leader crash (control plane)** | **2 / 3** | **0 ms** *(data plane unaffected)* | **0 ms** *(data plane unaffected)* | **0 ms** | **0 ms** | Control-plane lease handover bounded by `leadership_lease_duration_secs + heartbeat_check_interval_ms` (default **13 s**); existing active streams keep appending autonomously. |
 
-**Recommendation for strict sub-100 ms write availability:** Use **`RF = 3`** for latency-sensitive production streams (eliminating all Secondary-outage write stalls completely and achieving `21–30 ms` Primary failover) together with the **Fast-Failover Profile** (`heartbeat_interval_ms = 1000`, `heartbeat_check_interval_ms = 1000`). Where cost dictates **`RF = 2`**, use the **Fast-Failover Profile** (`<= 3 s` worst-case Secondary crash RTO; `<= 1.5 s` on graceful rolling restart).
+**Recommendation for strict sub-50 ms write availability:** Both **`RF = 2` (with `N >= 3` nodes)** and **`RF = 3`** now achieve **sub-50 ms Write RTO with `0` client write errors** across all active Primary and Secondary crash/restart/SIGTERM scenarios, independent of heartbeat interval. Choose **`RF = 3`** when you also want **0 ms outage pause** on Secondary loss (`2/3` quorum stays intact with zero epoch bump during the outage) and tolerance for a Secondary outage without an extra spare node.
 
 ---
 
@@ -45,23 +45,23 @@ RTO depends on two configuration profiles:
 
 ### 2.1 Cluster Topology
 
-Tested on 3 physical/virtual Linux hosts (TencentOS 4, kernel `6.6.98`) at commit **`b2da499`** (`lake-stream v0.14.0+`, release binaries, v4 SST S3 format + 12-byte `LogAppendTime` record headers):
+Tested on 3 physical/virtual Linux hosts (TencentOS 4, kernel `6.6.98`) at commit **`b4480d8`** (`lake-stream v0.15.0+`, release binaries, v4 SST S3 format + 12-byte `LogAppendTime` record headers):
 
 | Host | Node ID | IP (`eth1`) | Fault Domain | Hardware | Services | Inter-Host Ping RTT |
 |---|---|---|---|---|---|---|
-| `root@tx.dev` | `en-tx1` | `9.134.132.135` | `az-1` / `pg-1` | 16 vCPU, 31 GiB RAM | `StreamManager` (`:9800`, health/metrics `:9810`), `ExtentNode` (`:9801`, metrics `:9811`), MySQL 8 container (`:3306`), PGSTY Silo S3 container (`:9000`) | — |
-| `root@tx2.dev` | `en-tx2` | `9.134.135.80` | `az-2` / `pg-1` | 8 vCPU, 15 GiB RAM | `ExtentNode` (`:9801`, metrics `:9811`) | `0.30 ms` to `tx.dev`, `0.32 ms` to `tx3.dev` |
-| `root@tx3.dev` | `en-tx3` | `21.6.29.178` | `az-3` / `pg-1` | 8 vCPU, 15 GiB RAM | `ExtentNode` (`:9801`, metrics `:9811`) | `0.18 ms` to `tx.dev` |
+| `root@tx.dev` | `en-tx1` | `9.134.132.135` | `az-1` / `pg-1` | 16 vCPU, 31 GiB RAM | `StreamManager` (`:9800`), `ExtentNode` (`:9801`), MySQL 8 container (`:3306`), PGSTY Silo S3 container (`:9000`, custom credentials) | — |
+| `root@tx2.dev` | `en-tx2` | `9.134.135.80` | `az-2` / `pg-1` | 8 vCPU, 15 GiB RAM | `ExtentNode` (`:9801`) | `0.29 ms` to `tx.dev`, `0.32 ms` to `tx3.dev` |
+| `root@tx3.dev` | `en-tx3` | `21.6.29.178` | `az-3` / `pg-1` | 8 vCPU, 15 GiB RAM | `ExtentNode` (`:9801`) | `0.18 ms` to `tx.dev` |
 
-- **S3 persistence:** All 3 ExtentNodes write v4 SST compressed extents (`s3_compression = "lz4"`, `s3_flush_concurrency = 4`) to the shared PGSTY Silo container at `http://9.134.132.135:9000` (`bucket = "lake-stream-test"`, `s3_namespace = "sla-bench"`, path-style).
+- **S3 persistence:** All 3 ExtentNodes write v4 SST compressed extents (`s3_compression = "lz4"`, `s3_flush_concurrency = 4`) to the shared PGSTY Silo container on `tx.dev` at `http://9.134.132.135:9000` (`bucket = "lake-stream-test"`, `s3_namespace = "sla-bench"`, path-style, custom non-default credentials).
 - **Extent policy:** `StorageClass::S3`, `min_capacity = 4 MiB`, `max_capacity = 16 MiB`, `cache = 4`, `scale_factor = 2`, `enable_extent_pool = true`.
-- **Cluster reset:** Each trial starts on a clean MySQL database (`lake_stream_sla`) and fresh 3-node cluster.
+- **Cluster reset:** Each trial starts on a clean MySQL database (`lake_stream_sla`), clean `sla-bench` S3 prefix, and fresh 3-node cluster.
 
 ### 2.2 Measurement Harness (`examples/failover_bench.rs`)
 
 Each scenario creates **6 S3-backed streams** so killing a single ExtentNode simultaneously exercises all roles under realistic mixed placement:
 - **`RF = 2` (6 streams):** Victim as **Primary**, victim as **Secondary**, and **Unaffected** control streams (validating zero blast radius).
-- **`RF = 3` (6 streams):** 2 streams with victim as **Primary** and 4 streams with victim as **Secondary**.
+- **`RF = 3` (6 streams):** Streams with victim as **Primary** and streams with victim as **Secondary**.
 
 Two modes are measured:
 1. **`active` mode (client-perceived Write RTO, Read RTO, and Restart Disruption):**
@@ -69,7 +69,7 @@ Two modes are measured:
    - **Write RTO** is measured as the maximum inter-ACK gap (`t_first_ok_after_fault - t_last_ok_before_fault`) overlapping the outage window (`~2 ms` resolution, immune to SSH RTT or cross-host clock skew).
    - **Read RTO** is measured as the maximum inter-read-success gap overlapping the outage window.
    - **Restart Disruption** is measured identically over the post-restart window (`RESTART_START .. STOP`) when the killed node boots back up with a new `incarnation_id` and rejoins SM.
-2. **`idle` mode (pure control-plane proactive failover):**
+2. **`idle` mode (pure control-plane / idle-stream proactive failover):**
    - Writes 64 warmup records to each stream, stops all writers completely, kills the victim node, and polls `DescribeStream` every `20 ms` until every affected stream advances epoch and succeeds a post-failover verification write.
 3. **Post-run RPO & S3 durability verification (every single run):**
    - Audits `DescribeStream` extent continuity (`prev.end_offset == next.start_offset`, `gaps == 0`) and S3 flush state (`Flushed` with canonical `s3_key`).
@@ -85,16 +85,16 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 ---
 
-## 3. Empirical Failover Results (`b2da499`, **24 / 24 PASS**)
+## 3. Empirical Failover Results (`b4480d8`, **24 / 24 PASS**)
 
 **Aggregate Integrity Across All 24 Runs:**
-- **Verified ACKed records:** `424,178 / 424,178` (`+ 76` committed un-ACKed in-flight records)
-- **Live concurrent tail-read records verified:** `1,366,592`
+- **Verified ACKed records:** `461,702 / 461,702` (`+ 15` committed un-ACKed in-flight records)
+- **Live concurrent tail-read records verified:** `1,453,312` (`0` corrupt)
 - **Missing ACKed records (RPO):** **`0`**
 - **Corrupted or duplicate records:** **`0`**
 - **Extent metadata offset gaps:** **`0`**
-- **Sealed extents durably flushed to Silo S3 (v4 SST):** **`95 / 95` (100%)**
-- **Healthy baseline write latency:** `p50 = 0.34–0.45 ms`, `p99 = 0.52–2.29 ms`
+- **Sealed extents durably flushed to Silo S3 (v4 SST):** **`152 / 152` (100%)**
+- **Healthy baseline write latency:** `p50 = 0.26–0.50 ms`, `p99 = 0.36–1.67 ms`
 
 ### 3.1 Profile A — Fast-Failover Config (`heartbeat_interval = 1000 ms`, `heartbeat_check = 1000 ms`, `replication_timeout = 500 ms`)
 
@@ -102,30 +102,30 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 | ID | RF | Outage & Restart Mode | Victim Role | Samples | Write RTO (min / med / max) | Client Write Errors | Read RTO (min / med / max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
 |---|---:|---|---|---:|---|---:|---|---:|---:|---|
-| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 5 | **21 / 25 / 28 ms** | 0 | 19 / 20 / 20 ms | 9 ms | 0 / 0 | **PASS** |
-| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 8 | **972 / 1,445 / 2,064 ms** | 2–4 *(500 ms repl TO)* | 20 / 20 / 25 ms | 7 ms | 0 / 0 | **PASS** |
-| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | *Unaffected* | 5 | 6 / 8 / 11 ms | 0 | 19 / 20 / 25 ms | 7 ms | 0 / 0 | **PASS** |
-| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 6 | **23 / 24 / 26 ms** | 0 | 20 / 20 / 21 ms | 8 ms | 0 / 0 | **PASS** |
-| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 12 | **6 / 7 / 18 ms** *(0 ms failover)* | 0 | 19 / 19 / 29 ms | 8 ms | 0 / 0 | **PASS** |
-| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 4 | **25 / 28 / 29 ms** | 0 | 26 / 30 / 31 ms | — *(inline)* | 0 / 0 | **PASS** |
-| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 4 | **276 / 280 / 283 ms** | 0–1 | 19 / 20 / 20 ms | — *(inline)* | 0 / 0 | **PASS** |
-| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | *Unaffected* | 4 | 5 / 6 / 6 ms | 0 | 19 / 19 / 20 ms | — | 0 / 0 | **PASS** |
-| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 4 | **23 / 24 / 26 ms** | 0 | 22 / 30 / 31 ms | — *(inline)* | 0 / 0 | **PASS** |
-| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 8 | **6 / 10 / 10 ms** *(0 ms failover)* | 0 | 19 / 20 / 21 ms | — *(inline)* | 0 / 0 | **PASS** |
-| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 4 | **24 / 24 / 30 ms** | 0 | 19 / 19 / 20 ms | 8 ms | 0 / 0 | **PASS** |
-| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 4 | **258 / 264 / 267 ms** | 1 | 19 / 20 / 20 ms | 9 ms | 0 / 0 | **PASS** |
-| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | *Unaffected* | 4 | 6 / 7 / 8 ms | 0 | 19 / 19 / 20 ms | 8 ms | 0 / 0 | **PASS** |
-| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 4 | **25 / 26 / 28 ms** | 0 | 19 / 20 / 21 ms | 8 ms | 0 / 0 | **PASS** |
-| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 8 | **6 / 9 / 18 ms** *(0 ms failover)* | 0 | 19 / 19 / 21 ms | 11 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 6 | **26 / 27 / 30 ms** | 0 | 19 / 20 / 22 ms | 5 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 6 | **31 / 34 / 36 ms** *(Primary `HealReplica`)* | **0** | 19 / 20 / 20 ms | 8 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | *Unaffected* | 6 | 5 / 5 / 7 ms | 0 | 18 / 19 / 19 ms | 8 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart *(3 trials: tx2, tx3, tx1)* | **Primary** | 6 | **23 / 24 / 27 ms** | 0 | 19 / 20 / 20 ms | 34 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | 12 | **4 / 6 / 6 ms** *(0 ms failover)* | 0 | 19 / 19 / 19 ms | 40 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 3 | **27 / 29 / 33 ms** | 0 | 28 / 29 / 29 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 5 | **29 / 36 / 38 ms** | **0** | 19 / 20 / 21 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | *Unaffected* | 4 | 5 / 5 / 5 ms | 0 | 19 / 19 / 21 ms | — | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) *(2 trials)* | **Primary** | 3 | **24 / 30 / 38 ms** *(1 failover + 1 re-expand)* | 0 | 29 / 29 / 29 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 100 ms`) | **Secondary** | 9 | **17 / 27 / 46 ms** *(rejoin re-expand)* | 0 | 19 / 20 / 20 ms | — *(inline)* | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 2 | **20 / 20 / 21 ms** | 0 | 19 / 19 / 19 ms | 5 ms | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 7 | **24 / 28 / 39 ms** *(self-isolation)* | **0** | 19 / 20 / 21 ms | 5 ms | 0 / 0 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | *Unaffected* | 3 | 5 / 6 / 6 ms | 0 | 19 / 19 / 19 ms | 5 ms | 0 / 0 | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart *(2 trials)* | **Primary** | 2 | **18 / 18 / 18 ms** | 0 | 19 / 20 / 20 ms | 33 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | 10 | **4 / 4 / 5 ms** *(0 ms failover)* | 0 | 19 / 19 / 20 ms | 37 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
 
 #### Idle-Stream Proactive Failover (No Active Client)
 
-| ID | RF | Fault | Victim Role | Samples | Proactive SM Failover (min / med / max) | Post-Failover Write Latency | Result |
+| ID | RF | Fault | Victim Role | Samples | Proactive Failover (min / med / max) | Post-Failover Write Latency | Result |
 |---|---:|---|---|---:|---|---:|---|
-| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | **Primary** | 4 | **1,290 / 1,346 / 1,403 ms** | 1 ms | **PASS** |
-| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | **Secondary** | 4 | **1,289 / 1,346 / 1,404 ms** | 1–2 ms | **PASS** |
-| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | *Unaffected* | 4 | **0 ms** *(no failover)* | 1 ms | **PASS** |
-| **A8** | 3 | `SIGKILL` *(tx1, tx2)* | **Primary** | 4 | **1,289 / 1,335 / 1,381 ms** | 1 ms | **PASS** |
+| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | **Primary** | 4 | **1,200 / 1,214 / 1,225 ms** | 1 ms | **PASS** |
+| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | **Secondary** | 5 | **60 / 234 / 237 ms** *(Primary `HealReplica`)* | 1 ms | **PASS** |
+| **A7** | 2 | `SIGKILL` *(tx1, tx2)* | *Unaffected* | 3 | **0 ms** *(no failover)* | 1 ms | **PASS** |
+| **A8** | 3 | `SIGKILL` *(tx1, tx2)* | **Primary** | 4 | **1,209 / 1,223 / 1,237 ms** | 1 ms | **PASS** |
 | **A8** | 3 | `SIGKILL` *(tx1, tx2)* | **Secondary** | 8 | **0 ms** *(quorum 2/3 intact)* | 1 ms | **PASS** |
 
 ---
@@ -136,51 +136,54 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 | ID | RF | Outage & Restart Mode | Victim Role | Samples | Write RTO (min / med / max) | Client Write Errors | Read RTO (min / med / max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
 |---|---:|---|---|---:|---|---:|---|---:|---:|---|
-| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **25 / 26 / 28 ms** | 0 | 20 / 20 / 22 ms | 8 ms | 0 / 0 | **PASS** |
-| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 4 | **5,850 / 5,871 / 5,890 ms** | 10 *(500 ms repl TO)* | 21 / 22 / 26 ms | 8 ms | 0 / 0 | **PASS** |
-| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | *Unaffected* | 4 | 7 / 8 / 9 ms | 0 | 20 / 21 / 23 ms | 8 ms | 0 / 0 | **PASS** |
-| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **24 / 25 / 27 ms** | 0 | 19 / 20 / 21 ms | 9 ms | 0 / 0 | **PASS** |
-| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 8 | **10 / 10 / 16 ms** *(0 ms failover)* | 0 | 19 / 20 / 22 ms | 9 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **26 / 27 / 29 ms** | 0 | 19 / 20 / 20 ms | 7 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 4 | **29 / 30 / 36 ms** *(Primary `HealReplica`)* | **0** | 19 / 20 / 21 ms | 7 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (14 s outage) -> Restart | *Unaffected* | 4 | 5 / 6 / 7 ms | 0 | 19 / 19 / 20 ms | 7 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart *(2 trials: tx2, tx3)* | **Primary** | 4 | **24 / 27 / 28 ms** | 0 | 19 / 20 / 20 ms | 32 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **B2** | 3 | `SIGKILL` (14 s outage) -> Restart | **Secondary** | 8 | **4 / 4 / 6 ms** *(0 ms failover)* | 0 | 19 / 20 / 20 ms | 39 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
 
 #### Idle-Stream Proactive Failover (No Active Client)
 
-| ID | RF | Fault | Victim Role | Samples | Proactive SM Failover (min / med / max) | Post-Failover Write Latency | Result |
+| ID | RF | Fault | Victim Role | Samples | Proactive Failover (min / med / max) | Post-Failover Write Latency | Result |
 |---|---:|---|---|---:|---|---:|---|
-| **B3** | 2 | `SIGKILL` *(tx1)* | **Primary** | 2 | **7,408 / 7,408 / 7,409 ms** | 1–2 ms | **PASS** |
-| **B3** | 2 | `SIGKILL` *(tx1)* | **Secondary** | 2 | **7,409 / 7,410 / 7,410 ms** | 1 ms | **PASS** |
+| **B3** | 2 | `SIGKILL` *(tx1)* | **Primary** | 2 | **6,222 / 6,222 / 6,223 ms** | 1 ms | **PASS** |
+| **B3** | 2 | `SIGKILL` *(tx1)* | **Secondary** | 2 | **55 / 56 / 57 ms** *(Primary `HealReplica`)* | 1 ms | **PASS** |
 | **B3** | 2 | `SIGKILL` *(tx1)* | *Unaffected* | 2 | **0 ms** | 1 ms | **PASS** |
-| **B4** | 3 | `SIGKILL` *(tx1)* | **Primary** | 2 | **7,396 / 7,396 / 7,396 ms** | 1 ms | **PASS** |
+| **B4** | 3 | `SIGKILL` *(tx1)* | **Primary** | 2 | **6,217 / 6,218 / 6,218 ms** | 1 ms | **PASS** |
 | **B4** | 3 | `SIGKILL` *(tx1)* | **Secondary** | 4 | **0 ms** *(quorum 2/3 intact)* | 1 ms | **PASS** |
 
 ---
 
 ## 4. Millisecond Anatomy of Failover Paths
 
-### 4.1 Primary Crash (`RF = 2` and `RF = 3`, Measured: `21–30 ms`)
+### 4.1 Primary Crash (`RF = 2` and `RF = 3`, Measured: `18–33 ms`)
 1. **`+0.4 ms` — Client fail-fast detection:** `StreamClient` detects TCP EOF/RST, atomically marks the socket closed, and `ClusterClient::append` immediately evicts the dead socket and sends `Seal(stream_id, epoch)` to StreamManager.
 2. **`+2.5 ms` — SM Phase 1 Primary probe:** `EnClientPool::get` evicts the closed pooled socket to the dead Primary and dials fresh, receiving an immediate `Connection refused` (or `UnknownStream` on a fast in-place restart) without waiting for the `100 ms` `PRIMARY_SEAL_PROBE_TIMEOUT`. SM records `primary_lost_state = true` and adds the dead Primary to `SealResolution::failed_addrs`.
 3. **`+2.8 ms` — Secondary quorum seal (`0.3 ms`):** SM seals surviving Secondaries in parallel (`1/1` for `RF=2`, `2/2` for `RF=3`) and derives the authoritative committed offset.
-4. **`+16.0 ms` — Atomic MySQL epoch bump + Eager `RegisterExtent` (`~13 ms`):** SM commits `bump_epoch_and_seal_allocate` (excluding `failed_addrs`), dispatches Phase 2 `SealExtentNodeCommit` + immediate DR `FlushExtent`, and receives parallel `RegisterExtent` ACKs from the new Primary and Secondary in `< 1 ms` before flipping `primary_ready = 1`.
-5. **`+21–30 ms` — Client resume + DR S3 Flush complete:** `ClusterClient::append` connects to the new Primary and commits the retried append with **`0` caller-visible errors**; concurrently, surviving Secondaries finish uploading the v4 SST sealed extent to Silo S3 and transition MySQL `Sealed -> Flushed`.
+4. **`+15 ms` — Atomic MySQL epoch bump + Eager `RegisterExtent`:** SM commits `bump_epoch_and_seal_allocate` (excluding `failed_addrs`), dispatches Phase 2 `SealExtentNodeCommit` + immediate DR `FlushExtent`, and receives parallel `RegisterExtent` ACKs from the new Primary and Secondary in `< 1 ms` before flipping `primary_ready = 1`.
+5. **`+18–33 ms` — Zero-sleep client resume + DR S3 Flush:** Because SM returned an advanced `(new_epoch, new_primary)`, `ClusterClient::append` skips the retry backoff sleep and commits the retried append immediately with **`0` caller-visible errors**; concurrently, surviving Secondaries upload the v4 SST sealed extent to Silo S3 (`Sealed -> Flushed`).
 
 ### 4.2 Secondary Outage: `RF = 3` vs `RF = 2`
-- **`RF = 3` (Zero-Pause Continuity):** Write quorum requires `Primary + 1 of 2 Secondaries`. When 1 Secondary dies or restarts, the surviving Secondary continues returning watermarks uninterrupted. `heartbeat_checker` evaluates `primary_alive && alive_count (2) >= quorum (2)` and performs **no epoch bump**. Measured max write gap is `6–18 ms` (baseline jitter; `0` write errors, `0` epoch bumps).
-- **`RF = 2` (Heartbeat / Incarnation / Disconnect-Bounded):** Write quorum requires `Primary + 1 Secondary (2/2)`. When the Secondary stops, the Primary expires pending ACKs after `replication_timeout_ms` (`500 ms`) with `ErrorCode::Internal`:
-  - **Sustained `SIGKILL`:** Failover occurs once SM expires the dead node (`last_heartbeat < NOW(3) - 1.5 * heartbeat_interval_ms`), taking **`[0.5 * hb, 1.5 * hb + check]`** depending on heartbeat phase alignment (`0.97–2.06 s` under `1s/1s`; `5.85–5.89 s` under `5s/3s`). Once marked `Dead`, SM seals the live Primary on the fast path (`~2 ms`) and allocates the surviving 3rd node in `~12 ms`.
-  - **Fast in-place restart (`< 100 ms`):** The restarted Secondary registers a new `incarnation_id` via `Connect`. On the next `heartbeat_checker` tick (`<= heartbeat_check_interval_ms`), `get_replicas_with_liveness` flags `node_incarnation != current_incarnation`, failing over in **`276–283 ms`** without waiting for heartbeat expiry.
-  - **Graceful `SIGTERM`:** `ExtentNode::stop()` immediately sends `Disconnect` to SM (`mark_node_dead`), bypassing `1.5 * heartbeat_interval_ms` so SM fails over on the next tick in **`258–267 ms`**.
+- **`RF = 3` (Zero-Pause Outage + Automatic Re-Expansion on Rejoin):** Write quorum requires `Primary + 1 of 2 Secondaries`. When 1 Secondary dies or stops gracefully, the surviving Secondary continues returning watermarks uninterrupted (`4–6 ms` max write gap, `0` write errors, `0` epoch bumps during the outage). When the restarted node reconnects with a new `incarnation_id`, `handle_connect` wakes `heartbeat_checker` immediately, which runs `ReexpandDegraded` to restore full `RF = 3` redundancy in `32–40 ms` (`0` client write errors).
+- **`RF = 2` (Sub-40 ms Primary-Driven `HealReplica` `0x1D` + Self-Isolation):**
+  - **Sustained `SIGKILL` (`29–36 ms`, `0` errors under both `1s/1s` and `5s/3s`!):** The Primary's downstream writer task detects TCP EOF + immediate `Connection refused` (`+0.4 ms`) and emits `UrgentHealEvent::PeerConnectFailed` to the heal sweeper, which dispatches concurrent `HealReplica` (`0x1D`) RPCs to SM. SM seals the live Primary on the fast path (`~1 ms`), allocates the surviving 3rd node, and deactivates the old epoch's `AckQueue` via `SealExtentNodeCommit` (waking any in-flight append with `NotPrimary` for immediate 0-sleep client retry). Under `N = 2` (no spare), SM returns `SkippedNoSpare` without thrashing.
+  - **Silent freeze / blackhole (`~530 ms`):** If the Secondary freezes without closing TCP, `expire_pending_acks` emits `UrgentHealEvent::QuorumTimeout` on the first `replication_timeout_ms` (`500 ms`) expiry, triggering `HealReplica` immediately without waiting for heartbeat expiry.
+  - **Fast in-place restart (`29–38 ms`, `0` errors):** Handled both by `PeerConnectFailed` -> `HealReplica` and by `handle_connect` waking `heartbeat_checker` immediately on `incarnation_id` change (even if the Secondary restarted before `connect_tcp` failed).
+  - **Graceful `SIGTERM` (`24–39 ms`, `0` errors):** `ExtentNode::stop()` runs synchronous `IsolateNode(Panic)` before closing sockets, proactively evacuating all `RF = 2` streams onto healthy peers before exit.
 
-### 4.3 Node Restart & Rejoin (`0 ms` Disruption)
-Across all sustained-outage trials (`A1`, `A2`, `A5`, `A6`, `B1`, `B2`), restarting the previously killed ExtentNode produced **`0` write errors**, **`0` read errors**, and **`0` spurious epoch bumps**, with write gaps (`5–11 ms`) indistinguishable from normal pacing.
+### 4.3 Node Restart & Rejoin
+- **`RF = 2` (`A1`, `A5`, `B1`):** Restarting the killed node produces **`0` write errors**, **`0` read errors**, and **`0` epoch bumps** (`5–8 ms` max write gap).
+- **`RF = 3` (`A2`, `A6`, `B2`):** Restarting the killed node immediately restores full `3/3` redundancy via `ReexpandDegraded` (`1` planned epoch bump, `32–40 ms` write gap, **`0` write errors**).
 
 ---
 
 ## 5. Operational Checklist for Meeting SLA Targets
 
-1. **Choose `RF = 3` for zero-pause Secondary outage tolerance** (and place `>= 3` ExtentNodes across distinct AZs/racks via `availability_zone` / `placement_group`).
-2. **Tune heartbeat timers to match your `RF = 2` Secondary RTO budget:**
-   - Strict (`<= 3 s` RTO): `heartbeat_interval_ms = 1000`, `heartbeat_check_interval_ms = 1000`.
-   - Balanced (`<= 11 s` RTO, Helm default): `heartbeat_interval_ms = 5000`, `heartbeat_check_interval_ms = 3000`.
-3. **Prefer graceful `SIGTERM` for planned maintenance / rolling upgrades:** Triggers immediate `Disconnect` and S3 drain (`shutdown_flush_timeout_secs`), cutting `RF = 2` Secondary failover from `~1.4–2.0 s` (`SIGKILL`) to **`~264 ms`** and keeping Primary failover at **`24–30 ms`**.
-4. **Gate rolling restarts on `/readyz` (`/cluster/drain-safe`):** Ensures no S3 extent is left with a single in-memory copy before terminating the next ExtentNode (`CARBON-009`).
-5. **Size `flush_interval_secs` and `metadata_retention_secs` together:** Default `flush_interval_secs = 60 s` bounds catastrophic RAM RPO; set `metadata_retention_secs` (Helm default `259200 s` / 3 days) slightly shorter than your S3 bucket lifecycle TTL so StreamManager stops routing to expired objects before S3 deletes them (`CARBON-015`).
+1. **Deploy `>= 3` ExtentNodes across distinct AZs/racks (`availability_zone` / `placement_group`):** Unlocks sub-40 ms `RF = 2` Secondary failover via `HealReplica` (`0x1D`) and zero-pause `RF = 3` Secondary outage tolerance.
+2. **Choose `RF = 3` for zero-pause Secondary outage tolerance** (0 ms outage pause with no spare required) or **`RF = 2` with `N >= 3` nodes** for cost-efficient sub-40 ms failover across both Primary and Secondary crashes.
+3. **Keep `secondary_heal_grace_secs > 0` (default `5`):** Enables both periodic `RF >= 3` minority-Secondary quarantine healing and immediate `RF = 2` quorum-loss `HealReplica` (`0x1D`).
+4. **Tune heartbeat timers for idle-stream Primary RTO:**
+   - Strict (`<= 2.5 s` idle Primary RTO): `heartbeat_interval_ms = 1000`, `heartbeat_check_interval_ms = 1000`.
+   - Balanced (`<= 10.5 s` idle Primary RTO, Helm default): `heartbeat_interval_ms = 5000`, `heartbeat_check_interval_ms = 3000`.
+5. **Prefer graceful `SIGTERM` / `lsctl isolate` for planned maintenance / rolling upgrades:** Triggers synchronous `IsolateNode` evacuation and S3 drain (`shutdown_flush_timeout_secs`), achieving **`18–39 ms`** failover with **`0` write errors**; gate rolling restarts on `/readyz` (`/cluster/drain-safe`) (`CARBON-009`).
+6. **Size `flush_interval_secs` and `metadata_retention_secs` together:** Default `flush_interval_secs = 60 s` bounds catastrophic RAM RPO; set `metadata_retention_secs` (Helm default `259200 s` / 3 days) slightly shorter than your S3 bucket lifecycle TTL so StreamManager stops routing to expired objects before S3 deletes them (`CARBON-015`).
