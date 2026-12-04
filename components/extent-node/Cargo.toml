@@ -42,8 +42,5 @@ aws-sdk-s3 = { workspace = true }
 zstd = { workspace = true }
 lz4 = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

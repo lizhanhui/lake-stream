@@ -8,7 +8,7 @@ Replace cloud block-based disk storage with object storage (S3-compatible) to re
 
 ### Stream
 
-An ordered, append-only sequence of messages/records. Each extent maintains an internal index (compressed `AtomicU32` pointers) mapping sequence numbers to byte positions.
+An ordered, append-only sequence of variable-stride entries (`offset_span >= 1`: `1` for single MQTT/native records, `lastOffsetDelta + 1` for Kafka `RecordBatch`es). Each extent maintains a heap-allocated 4 KiB byte-sparse dual index (`SparseExtentIndex`: `offset_index` + prefix-max `time_index`) mapping logical offsets and timestamps to arena byte positions.
 
 ### Extent
 
@@ -368,9 +368,9 @@ Each stream on an Extent Node uses a **pipelined group commit** pattern to maxim
 
 #### Arena Layout
 
-Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Records are stored sequentially in the arena in wire format: `[payload_len: u32 BE][timestamp_ms: u64 BE][payload: bytes]` (12-byte inline header, `LogAppendTime` stamped monotonically on the Primary as `max(unix_now_ms(), stream.last_timestamp_ms)`). This is the exact same format as `ReadResp` bulk payloads and S3 chunk bodies, enabling zero-copy `ReadResp` slicing, zero-copy `ForwardBatch` replication, and zero-copy upload of sealed extents.
+Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Entries are stored sequentially in the arena in the universal 16-byte entry wire format: `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload: bytes]` (`ENTRY_HEADER_SIZE = 16`). Timestamps support both server-assigned monotonic `LogAppendTime` (`timestamp_ms == 0` on ingest -> `max(unix_now_ms(), stream.last_timestamp_ms)`) and client-supplied `CreateTime` (`timestamp_ms > 0` preserved verbatim). This exact 16-byte entry layout is shared identically by `AppendBatch`, `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks — enabling single-`memcpy` batch ingest, zero-copy `ReadResp` slicing, zero-copy `ForwardBatch` replication, and O(1) zero-copy S3 flush snapshots.
 
-The arena has no separate time index structure. Records are self-contained: a reader can walk forward from any byte position by reading the 12-byte header and advancing by `12 + len` bytes. Random offset access and \(O(\log N)\) timestamp-to-offset binary search are both served directly by the **internal index** (`seq -> byte_pos`) over inline record timestamps.
+Entries are self-contained: a reader can walk forward from any byte position by reading the 16-byte header and advancing by `16 + payload_len` bytes and `offset_span` logical offsets. Floor-aligned offset lookups and lock-free timestamp-to-offset searches (both `LogAppendTime` and out-of-order `CreateTime`) are served by the **4 KiB byte-sparse dual index** (`SparseExtentIndex`).
 
 ```
 Extent Arena (pre-allocated contiguous buffer, configurable size):
@@ -446,34 +446,24 @@ Detailed steps:
 
 Why not AcqRel everywhere? The `fetch_sub` doesn't need Acquire — the draining leader already has full visibility. The `fetch_add` doesn't need Release — the follower publishes via channel, not via atomic. Minimal orderings reduce overhead on ARM.
 
-#### Internal Extent Index (Compressed u32 Pointers)
+#### Byte-Sparse Dual Extent Index (`SparseExtentIndex`, 4 KiB Interval)
 
-Each extent maintains an **internal index** — a lock-free array mapping sequence numbers to byte positions within the arena. The index is populated atomically inside `append_inner()` after the commit stores succeed, and used during reads to resolve logical offsets to physical byte positions. There is no separate `IndexExtent` struct; the index is absorbed directly into `Extent`.
+Each extent maintains a compact, heap-allocated, lock-free **4 KiB byte-sparse dual index** mirroring Apache Kafka's `.index` / `.timeindex` and Lake Stream's S3 SST dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`).
 
-**Index structure:**
-- `ExtentIndex` (dereferencing to `[AtomicU32]`) — one entry per possible record in the extent, using compressed 32-bit pointers (sufficient for 256 MiB arenas, max `byte_pos < 2^32`).
-- Entry `i` stores `(byte_pos + 1) as u32` for the `i`-th record (where `i = offset - extent.start_offset`).
-- Capacity = `extent_capacity / 12` (minimum record = 12-byte header `[len: 4B][timestamp_ms: 8B]` + 0-byte empty payload).
-- Sentinel value `0` (`INDEX_UNSET`) distinguishes unwritten entries from `byte_pos = 0`. On Unix, `ExtentIndex` allocates directly via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` (`munmap` on `Drop`, `alloc_zeroed` fallback on non-Unix) so the kernel provides demand-paged zero pages in ~20 µs with physical RSS proportional only to written records (avoiding synchronous 256 MiB `memset` stalls under jemalloc).
-- Memory savings: 4 bytes per entry vs 8 bytes with `AtomicU64` — halves index memory overhead.
+**Index structure (`INDEX_INTERVAL_BYTES = 4096`, `slots = capacity.div_ceil(4096) + 1`):**
+- `offset_index: Box<[AtomicU64]>` — slot `k` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for the first entry starting sparse span `k`.
+- `time_index: Box<[AtomicU64]>` — slot `k` stores the monotonic **prefix-max `running_max_ts`** through span `k` (supporting both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups with one lock-free algorithm).
+- `len: AtomicU32` — count of committed sparse anchors (`0` on `Extent::reset()`, 1 ns reset, zero `memset`).
+- **Memory & OS footprint**: 32 KiB total for an 8 MiB extent, 1 MiB max for a 256 MiB extent (0.4% of arena), eliminating per-extent `mmap`/`munmap` syscalls, kernel VMAs, and TLB shootdowns.
 
-**Write path:** Inside `append_inner()` / `append_raw_batch()`, after `committed_bytes.store(Release)`, the writer records `index[seq].store((byte_pos + 1) as u32, Release)`. Single-writer guarantee means no contention.
+**Write path:** Inside `append_entry()` / `append_entries_batch()`, after `committed_bytes.store(Release)`, the single writer appends a sparse anchor only when `len == 0 || byte_pos - last_byte_pos >= 4096` (otherwise updating `time_index[len - 1]` if `timestamp_ms` advances `running_max_ts`), then publishes `committed_offset` with `Release`.
 
-**Ordering analysis:** The reader's Acquire load on `index[seq]` synchronizes-with the writer's Release store. Since the index store happens after `committed_bytes.store(Release)`, which happens after the payload memcpy, the reader is guaranteed to see the fully written payload. On x86-64, `AtomicU32` with Release/Acquire compiles to plain `mov` instructions (TSO provides the ordering for free) — zero runtime cost.
+**Read path (`lookup_entry_floor`):** When a client sends `READ(stream_id, offset, max_entries, max_offset, max_bytes)`:
+1. Binary-search `offset_index[0..len]` (`<= 16` steps) to locate the last anchor with `rel_offset <= offset - start_offset`.
+2. Walk at most **4 KiB** of contiguous arena headers (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) to find the floor-aligned containing entry `(base_offset, byte_pos)` where `base_offset <= offset < base_offset + offset_span`.
+3. Slice up to `max_entries` entries strictly below `max_offset` and `max_bytes`, returning zero-copy `Bytes` slices with `ReadResp.base_offset = base_offset`.
 
-**Read path:** When a client sends `READ(stream_id, offset, count)`:
-1. The server locates the extent containing the requested offset.
-2. Computes `seq = offset - extent.start_offset`.
-3. Looks up `byte_pos = extent.index_lookup(seq)` with a single atomic load (Acquire ordering).
-4. Reads `count` records forward from `byte_pos` in the data arena.
-5. Returns zero-copy `Bytes` slices referencing the arena buffer.
-
-**Key benefits:**
-- **Clients only need logical offsets.** The `byte_pos` concept is invisible to the external API (wire protocol, client library, AppendResult).
-- **O(1) random reads** — no sequential walk from byte 0. Index lookup is a direct array access.
-- **No additional I/O** — the index lives in-memory alongside the data extent.
-- **Lock-free reads** — readers use atomic loads on `committed_bytes` and index entries, never blocking the writer.
-- **Single-struct ownership** — one `Extent` owns both data and index, simplifying lifecycle management.
+**Timestamp lookup (`lookup_timestamp_in_range`):** Binary-search `time_index[first_span..=last_span]` (`<= 16` steps) to isolate a single 4 KiB span, then linearly scan entries inside that span bounded by `[min_offset, readable_end)` — exact for both `LogAppendTime` and out-of-order `CreateTime`.
 
 #### Adaptive Extent Capacity
 
@@ -574,7 +564,7 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │  ...                                                                     │
 │  Each Data Block targets ~128 KiB raw and is independently compressed    │
 │  (auto-bypassing to Compression::None when compressed >= raw).           │
-│  Uncompressed: [len: u32 BE][timestamp_ms: u64 BE][payload]...           │
+│  Uncompressed: [len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...│
 ├─ Sparse Index & Meta Section [footer.data_size .. file_size - 128) ──────┤
 │  Offset Index Block (Kafka sparse .index):                               │
 │    uncompressed: B × [rel_offset: u32 BE][block_offset: u64 BE]          │
@@ -585,10 +575,10 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
 ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes, v4) ────────────┤
 │  stream_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms,│
-│  file_size, data_size, record_count, block_count, target_block_size,     │
-│  offset_index_handle, time_index_handle, meta_block_handle,              │
-│  default_compression, checksum_type(1), flags, reserved,                 │
-│  version(4), footer_crc32, magic(0x4C4B5354_53455854 "LKSTSEXT")         │
+│  file_size, data_size, offset_span, entry_count, block_count,            │
+│  target_block_size, offset_index_handle, time_index_handle,              │
+│  meta_block_handle, default_compression, checksum_type(1), flags,        │
+│  reserved, version(4), footer_crc32, magic("LKSTSEXT")                   │
 └──────────────────────────────────────────────────────────────────────────┘
 <end_of_file> (byte footer.file_size)
 ```

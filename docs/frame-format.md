@@ -107,44 +107,44 @@ Append a message to a data stream. The client targets a stream by `(stream_id, e
 **Request (flag=0x00): Client -> Primary**
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates request/response
-  [stream_id    : u32]    -- target stream
-  [epoch        : u32]    -- target epoch (0 = accept any epoch)
-Payload:
-  [payload_len  : u32]    -- length of message bytes
-  [payload      : bytes]  -- message body (application data)
+FlatBuffers Message::Append (flags=0x00):
+  request_id   : uint32    -- correlates request/response
+  stream_id    : uint32    -- target stream
+  epoch        : uint32    -- target epoch (0 = accept any epoch)
+  offset_span  : uint32    -- 1-based logical offset span (>= 1; default 1)
+  timestamp_ms : uint64    -- 0 = server LogAppendTime; > 0 = client CreateTime
+Bulk Payload:
+  raw entry payload bytes (application data or opaque Kafka RecordBatch)
 ```
 
 **Ack (flag=0x01): Primary -> Client**
 
-Confirms a successful append after quorum ACK is achieved. The response includes the epoch and extent_id the record landed on for diagnostics — the client can verify the epoch matches and log which extent was used.
+Confirms a successful append after quorum ACK is achieved. The response includes the epoch and extent_id the entry landed on for diagnostics — the client can verify the epoch matches and log which extent was used.
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates with original APPEND request
-  [stream_id    : u32]    -- stream that was appended to
-  [epoch        : u32]    -- epoch at append time (diagnostics)
-  [extent_id    : u32]    -- extent that was appended to (diagnostics)
-  [offset       : u64]    -- assigned logical sequence number
-  [timestamp_ms : u64]    -- server-assigned monotonic LogAppendTime (Unix ms)
-No Payload.
+FlatBuffers Message::AppendAck (flags=0x01):
+  request_id   : uint32    -- correlates with original APPEND request
+  stream_id    : uint32    -- stream that was appended to
+  epoch        : uint32    -- epoch at append time (diagnostics)
+  extent_id    : uint32    -- extent that was appended to (diagnostics)
+  offset       : uint64    -- assigned base logical offset
+  offset_span  : uint32    -- logical offset span of the entry (>= 1)
+  timestamp_ms : uint64    -- stored timestamp (LogAppendTime or CreateTime, Unix ms)
+No Bulk Payload.
 ```
 
 **Batch Request (`AppendBatch`, flag=0x00): Client -> Primary**
 
-Contiguous batch append carrying `record_count` client-formatted records (`[len: u32 BE][payload]...`) in the bulk payload section (used by `StreamClient::append_batch()` and zero-linger auto-coalescing).
+Contiguous batch append carrying `entry_count` universally framed 16-byte-header entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`) in the bulk payload section (used by `StreamClient::append_batch()`, `append_entries()`, and zero-linger auto-coalescing).
 
 ```
 FlatBuffers Message::AppendBatch:
   request_id   : uint32    -- correlates request/response
   stream_id    : uint32    -- target stream
   epoch        : uint32    -- target epoch (0 = accept any epoch)
-  record_count : uint32    -- number of [len: u32 BE][payload] records in bulk payload
+  entry_count  : uint32    -- number of 16-byte-header entries in bulk payload
 Bulk Payload:
-  [len_0: u32 BE][payload_0]...[len_{N-1}: u32 BE][payload_{N-1}]
+  [len_0: u32 BE][ts_0: u64 BE][span_0: u32 BE][payload_0]...
 ```
 
 **Batch Ack (`AppendBatchAck`, flag=0x01): Primary -> Client**
@@ -155,9 +155,10 @@ FlatBuffers Message::AppendBatchAck:
   stream_id    : uint32    -- stream that was appended to
   epoch        : uint32    -- epoch at append time
   extent_id    : uint32    -- extent that was appended to
-  base_offset  : uint64    -- assigned logical offset of first record in batch
-  record_count : uint32    -- number of committed records
-  timestamp_ms : uint64    -- server-assigned monotonic LogAppendTime (Unix ms) for the batch
+  base_offset  : uint64    -- assigned base logical offset of first entry in batch
+  entry_count  : uint32    -- number of committed entries
+  offset_span  : uint32    -- sum of offset_span across all entries in the batch
+  timestamp_ms : uint64    -- max stored timestamp (Unix ms) across the batch
 No Bulk Payload.
 ```
 
@@ -183,28 +184,29 @@ Dedicated opcode for replication and eviction notifications. Uses FlatBuffers me
 **flag=0x00 Forward** — Per-record replication. Carries the primary-assigned `byte_pos` so the secondary writes each record at the exact same arena position, enabling bit-for-bit identical replicas. A receiver accepts it only with an explicit Secondary assignment for the same epoch and an existing target extent at that epoch. Any role/epoch/extent mismatch is rejected without mutation or `Watermark`. Fire-and-forget: no `request_id`; secondary responds with cumulative `Watermark`.
 
 ```
-Fixed Header (8B)    -- flags=0x00
-Variable Header (28B):
-  [stream_id    : u32]    -- target stream
-  [extent_id    : u32]    -- target extent
-  [epoch        : u32]    -- stream epoch
-  [offset       : u64]    -- primary-assigned logical offset for this record
-  [byte_pos     : u64]    -- primary-assigned byte position in arena
-Payload:
-  [payload_len  : u32]    -- length of message bytes
-  [payload      : bytes]  -- message body
+FlatBuffers Message::Forward (flags=0x00):
+  stream_id    : uint32    -- target stream
+  extent_id    : uint32    -- target extent
+  epoch        : uint32    -- stream epoch
+  offset       : uint64    -- primary-assigned base logical offset for this entry
+  byte_pos     : uint64    -- primary-assigned byte position in arena
+  offset_span  : uint32    -- logical offset span of this entry (>= 1)
+  timestamp_ms : uint64    -- primary-resolved entry timestamp (Unix ms)
+Bulk Payload:
+  raw entry payload bytes
 ```
 
-**flag=0x00 ForwardBatch** — Contiguous zero-copy arena slice replication from Primary to Secondary. Secondary validates all record lengths, performs a single `memcpy` + single SIMD CRC32 update under `replication_lock`, and emits a single cumulative `Watermark`.
+**flag=0x00 ForwardBatch** — Contiguous zero-copy arena slice replication from Primary to Secondary. Secondary validates all 16-byte entry headers, performs a single `memcpy` + single SIMD CRC32 update under `replication_lock`, and emits a single cumulative `Watermark`.
 
 ```
 FlatBuffers Message::ForwardBatch (flags=0x00):
   stream_id      : uint32    -- target stream
   extent_id      : uint32    -- target extent
   epoch          : uint32    -- stream epoch
-  start_offset   : uint64    -- primary-assigned logical offset of first record
-  start_byte_pos : uint64    -- primary-assigned arena byte offset of first record
-  record_count   : uint32    -- number of [len: u32 BE][payload] records in bulk payload
+  start_offset   : uint64    -- primary-assigned logical offset of first entry
+  start_byte_pos : uint64    -- primary-assigned arena byte offset of first entry
+  entry_count    : uint32    -- number of 16-byte-header entries in bulk payload
+  offset_span    : uint32    -- sum of offset_span across all entries in bulk payload
 Bulk Payload:
   contiguous zero-copy slice of Primary's Arc<ArenaBuffer>
 ```
@@ -424,26 +426,26 @@ FlatBuffers Message::Read (flags=0x00):
   request_id   : uint32    -- correlates request/response
   stream_id    : uint32    -- target stream
   extent_id    : uint32    -- target extent
-  offset       : uint64    -- start logical offset
-  count        : uint32    -- number of messages to read
+  offset       : uint64    -- start logical offset (floor-aligned to containing entry)
+  max_entries  : uint32    -- maximum number of entries to return
+  max_offset   : uint64    -- exclusive logical offset upper bound (0 = unbounded)
+  max_bytes    : uint32    -- bulk payload byte cap (0 = server default 32 MiB)
   s3_key       : string    -- optional canonical S3 object key for stateless S3 cold reads
 No Bulk Payload.
 ```
 
 **Response (flag=0x01): EN -> Client**
 
-Read response carrying message data.
+Read response carrying universally framed 16-byte-header entries.
 
 ```
-Fixed Header (8B)
-Variable Header:
-  [request_id   : u32]    -- correlates with original READ request
-  [stream_id    : u32]    -- stream that was read from
-  [offset       : u64]    -- starting offset of the returned batch
-  [count        : u32]    -- actual number of messages returned
-Payload:
-  [payload_len  : u32]    -- total length of all encoded records
-  [payload      : bytes]  -- repeated [msg_len:u32 BE][timestamp_ms:u64 BE][msg_bytes] per record
+FlatBuffers Message::ReadResp (flags=0x01):
+  request_id   : uint32    -- correlates with original READ request
+  stream_id    : uint32    -- stream that was read from
+  base_offset  : uint64    -- floor-aligned base offset of the first returned entry
+  entry_count  : uint32    -- actual number of entries returned
+Bulk Payload:
+  repeated [payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload] per entry
 ```
 
 **Error (flag=0x80): EN -> Client**

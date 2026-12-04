@@ -313,6 +313,8 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
+                    offset_span: m.offset_span(),
+                    timestamp_ms: m.timestamp_ms(),
                 }
             }
             fb::Message::AppendAck => {
@@ -323,6 +325,7 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     offset: Offset(m.offset()),
+                    offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
                 }
             }
@@ -342,7 +345,7 @@ impl Frame {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
-                    record_count: m.record_count(),
+                    entry_count: m.entry_count(),
                 }
             }
             fb::Message::AppendBatchAck => {
@@ -353,7 +356,8 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     base_offset: Offset(m.base_offset()),
-                    record_count: m.record_count(),
+                    entry_count: m.entry_count(),
+                    offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
                 }
             }
@@ -365,7 +369,9 @@ impl Frame {
                     stream_id: StreamId(m.stream_id()),
                     extent_id: ExtentId(m.extent_id()),
                     offset: Offset(m.offset()),
-                    count: m.count(),
+                    max_entries: m.max_entries(),
+                    max_offset: m.max_offset(),
+                    max_bytes: m.max_bytes(),
                     s3_key,
                 }
             }
@@ -374,8 +380,8 @@ impl Frame {
                 VariableHeader::ReadResp {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
-                    offset: Offset(m.offset()),
-                    count: m.count(),
+                    base_offset: Offset(m.base_offset()),
+                    entry_count: m.entry_count(),
                 }
             }
             fb::Message::ReadRespError => {
@@ -811,6 +817,7 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     offset: Offset(m.offset()),
                     byte_pos: m.byte_pos(),
+                    offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
                 }
             }
@@ -822,7 +829,8 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     start_offset: Offset(m.start_offset()),
                     start_byte_pos: m.start_byte_pos(),
-                    record_count: m.record_count(),
+                    entry_count: m.entry_count(),
+                    offset_span: m.offset_span(),
                 }
             }
             fb::Message::ForwardInitExtent => {

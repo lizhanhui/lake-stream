@@ -345,7 +345,7 @@ impl ExtentNodeStore {
             if let Some((start_offset, end_offset, state, min_timestamp_ms, max_timestamp_ms)) =
                 stream.with_extent(eid, |ext| {
                     let start = ext.start_offset.0;
-                    let end = start + ext.readable_count();
+                    let end = ext.readable_end_offset().0;
                     let (min_ts, max_ts) = ext.timestamp_bounds().unwrap_or((0, 0));
                     (start, end, ext.state(), min_ts, max_ts)
                 })
@@ -463,7 +463,7 @@ impl ExtentNodeStore {
                         ext.seal(Some(end_offset));
                     } else {
                         // Defense-in-depth: verify local seal matches SM's offset.
-                        let local_end = ext.start_offset.0 + ext.message_count();
+                        let local_end = ext.committed_offset();
                         if local_end != end_offset {
                             warn!(
                                 "FlushExtent: local seal offset {} differs from SM offset {}, correcting: stream={} extent={}",

@@ -11,9 +11,9 @@ use common::errors::{
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode,
-    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
-    StreamRecord, TimestampLookupResult,
+    ENTRY_HEADER_SIZE, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState,
+    IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass,
+    StreamId, StreamRecord, TimestampLookupResult,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -31,26 +31,39 @@ const MAX_COALESCED_RECORDS: usize = 64;
 /// Maximum raw byte size of one auto-coalesced `AppendBatch` payload (256 KiB).
 const MAX_COALESCED_BYTES: usize = 256 * 1024;
 
-/// Result of a successful append: the logical offset and `LogAppendTime` assigned
-/// to this record, plus the extent and epoch the record landed on (for diagnostics).
+/// Result of a successful single-entry append: base logical offset, offset span,
+/// stored timestamp (`LogAppendTime` or `CreateTime`), plus extent/epoch diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
-    /// Logical offset assigned to this record.
+    /// Base logical offset assigned to this entry.
     pub offset: Offset,
-    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    /// Number of logical offsets spanned by this entry (always 1-based `>= 1`).
+    pub offset_span: u32,
+    /// Entry timestamp (Unix epoch milliseconds).
     pub timestamp_ms: u64,
-    /// The extent the record was written to (server-assigned, for diagnostics).
+    /// The extent the entry was written to (server-assigned, for diagnostics).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
 }
 
-/// Result of a successful batch append: the first assigned logical offset (`base_offset`),
-/// total number of appended records (`record_count`), assigned `timestamp_ms`, and
+/// Input item for [`StreamClient::append_entries`] and [`ClusterClient::append_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendEntryInput {
+    pub payload: Bytes,
+    /// Number of logical offsets spanned by this entry (`>= 1`).
+    pub offset_span: u32,
+    /// `0` = server-assigned `LogAppendTime`; `> 0` = client-supplied `CreateTime`.
+    pub timestamp_ms: u64,
+}
+
+/// Result of a successful batch append: first assigned logical offset (`base_offset`),
+/// `entry_count`, total logical `offset_span`, assigned/max `timestamp_ms`, and
 /// extent/epoch diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendBatchResult {
     pub base_offset: Offset,
-    pub record_count: u32,
+    pub entry_count: u32,
+    pub offset_span: u32,
     pub timestamp_ms: u64,
     pub extent_id: ExtentId,
     pub epoch: Epoch,
@@ -75,7 +88,9 @@ pub enum LookupTimestampOutcome {
 }
 
 type ResponseTx = oneshot::Sender<Result<Frame, StorageError>>;
-type CoalescedWaiters = Vec<(u32, ResponseTx)>;
+/// Per-waiter metadata for auto-coalesced `Append` -> `AppendBatch` requests:
+/// `(original_request_id, offset_span, requested_timestamp_ms, response_tx)`.
+type CoalescedWaiters = Vec<(u32, u32, u64, ResponseTx)>;
 
 enum PendingWaiter {
     Single(ResponseTx),
@@ -233,27 +248,39 @@ impl StreamClient {
                 // Check if `drained[idx]` starts a run of >= 2 plain Append frames
                 // targeting the same `(stream_id, epoch)`.
                 if let VariableHeader::Append {
-                    stream_id, epoch, ..
+                    stream_id,
+                    epoch,
+                    offset_span,
+                    ..
                 } = drained[idx].variable_header
                     && drained[idx].flags() == 0
+                    && offset_span >= 1
                 {
                     let mut end = idx + 1;
-                    let mut total_bytes = 4 + drained[idx].payload.as_ref().map_or(0, Bytes::len);
+                    let mut total_bytes =
+                        ENTRY_HEADER_SIZE + drained[idx].payload.as_ref().map_or(0, Bytes::len);
+                    let mut total_span = offset_span as u64;
                     while end < drained.len() && (end - idx) < MAX_COALESCED_RECORDS {
                         if let VariableHeader::Append {
                             stream_id: s2,
                             epoch: e2,
+                            offset_span: sp2,
                             ..
                         } = drained[end].variable_header
                             && drained[end].flags() == 0
                             && s2 == stream_id
                             && e2 == epoch
+                            && sp2 >= 1
                         {
-                            let rec_bytes = 4 + drained[end].payload.as_ref().map_or(0, Bytes::len);
-                            if total_bytes + rec_bytes > MAX_COALESCED_BYTES {
+                            let entry_bytes = ENTRY_HEADER_SIZE
+                                + drained[end].payload.as_ref().map_or(0, Bytes::len);
+                            if total_bytes + entry_bytes > MAX_COALESCED_BYTES
+                                || total_span + sp2 as u64 > u32::MAX as u64
+                            {
                                 break;
                             }
-                            total_bytes += rec_bytes;
+                            total_bytes += entry_bytes;
+                            total_span += sp2 as u64;
                             end += 1;
                         } else {
                             break;
@@ -273,12 +300,22 @@ impl StreamClient {
                             }
                             for frame in &drained[idx..end] {
                                 let orig_id = frame.request_id();
+                                let (span, req_ts) = match frame.variable_header {
+                                    VariableHeader::Append {
+                                        offset_span,
+                                        timestamp_ms,
+                                        ..
+                                    } => (offset_span, timestamp_ms),
+                                    _ => (1, 0),
+                                };
                                 if let Some(PendingWaiter::Single(tx)) = state.map.remove(&orig_id)
                                 {
                                     let bytes = frame.payload.as_deref().unwrap_or(&[]);
                                     packed.put_u32(bytes.len() as u32);
+                                    packed.put_u64(req_ts);
+                                    packed.put_u32(span);
                                     packed.extend_from_slice(bytes);
-                                    waiters.push((orig_id, tx));
+                                    waiters.push((orig_id, span, req_ts, tx));
                                     count += 1;
                                 }
                             }
@@ -295,7 +332,7 @@ impl StreamClient {
                                     request_id: batch_req_id,
                                     stream_id,
                                     epoch,
-                                    record_count: count,
+                                    entry_count: count,
                                 },
                                 Some(packed.freeze()),
                             ));
@@ -336,7 +373,7 @@ impl StreamClient {
                     .build()));
                 }
                 PendingWaiter::Coalesced(waiters) => {
-                    for (_, tx) in waiters {
+                    for (_, _, _, tx) in waiters {
                         let _ = tx.send(Err(NetworkSnafu {
                             message: msg.to_string(),
                         }
@@ -371,25 +408,28 @@ impl StreamClient {
                                 timestamp_ms,
                                 ..
                             } => {
-                                let (sid, ep, eid, base, ts) =
+                                let (sid, ep, eid, mut cur_offset, batch_ts) =
                                     (*stream_id, *epoch, *extent_id, base_offset.0, *timestamp_ms);
-                                for (i, (orig_req_id, tx)) in waiters.into_iter().enumerate() {
+                                for (orig_req_id, span, req_ts, tx) in waiters {
+                                    let effective_ts = if req_ts > 0 { req_ts } else { batch_ts };
                                     let ack = Frame::new(
                                         VariableHeader::AppendAck {
                                             request_id: orig_req_id,
                                             stream_id: sid,
                                             epoch: ep,
                                             extent_id: eid,
-                                            offset: Offset(base + i as u64),
-                                            timestamp_ms: ts,
+                                            offset: Offset(cur_offset),
+                                            offset_span: span,
+                                            timestamp_ms: effective_ts,
                                         },
                                         None,
                                     );
+                                    cur_offset = cur_offset.saturating_add(span as u64);
                                     let _ = tx.send(Ok(ack));
                                 }
                             }
                             _ => {
-                                for (orig_req_id, tx) in waiters {
+                                for (orig_req_id, _, _, tx) in waiters {
                                     let mut cloned = frame.clone();
                                     if let VariableHeader::AppendAckError {
                                         ref mut request_id,
@@ -470,7 +510,7 @@ impl StreamClient {
                     state.map.retain(|_, waiter| match waiter {
                         PendingWaiter::Single(tx) => !tx.is_closed(),
                         PendingWaiter::Coalesced(waiters) => {
-                            waiters.iter().any(|(_, tx)| !tx.is_closed())
+                            waiters.iter().any(|(_, _, _, tx)| !tx.is_closed())
                         }
                     });
                 }
@@ -598,11 +638,34 @@ impl StreamClient {
         epoch: Epoch,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
+        self.append_entry(stream_id, epoch, payload, 1, 0).await
+    }
+
+    /// Append a single entry spanning `offset_span` (`>= 1`) logical offsets.
+    ///
+    /// - `timestamp_ms == 0`: server stamps monotonic `LogAppendTime`.
+    /// - `timestamp_ms > 0`: server preserves client-supplied `CreateTime` verbatim.
+    pub async fn append_entry(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        payload: Bytes,
+        offset_span: u32,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entry requires offset_span >= 1",
+            }
+            .build());
+        }
         let req = Frame::new(
             VariableHeader::Append {
                 request_id: self.alloc_request_id(),
                 stream_id,
                 epoch,
+                offset_span,
+                timestamp_ms,
             },
             Some(payload),
         );
@@ -614,10 +677,12 @@ impl StreamClient {
                 extent_id,
                 epoch,
                 offset,
+                offset_span,
                 timestamp_ms,
                 ..
             } => Ok(AppendResult {
                 offset: *offset,
+                offset_span: *offset_span,
                 timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
@@ -629,11 +694,8 @@ impl StreamClient {
         }
     }
 
-    /// Append a batch of records in a single `AppendBatch` frame (`[len: u32 BE][payload]...`).
-    ///
-    /// Returns [`AppendBatchResult`] with the first assigned offset (`base_offset`),
-    /// `record_count`, and Primary-assigned `timestamp_ms`; record `i` received logical
-    /// offset `base_offset + i`.
+    /// Append a batch of stride-1 records (`offset_span = 1`, `LogAppendTime`) in a single
+    /// universally framed `AppendBatch` RPC.
     pub async fn append_batch(
         &self,
         stream_id: StreamId,
@@ -646,21 +708,68 @@ impl StreamClient {
             }
             .build());
         }
-        let total_bytes: usize = payloads.iter().map(|p| 4 + p.len()).sum();
+        let total_bytes: usize = payloads.iter().map(|p| ENTRY_HEADER_SIZE + p.len()).sum();
         let mut packed = BytesMut::with_capacity(total_bytes);
         for p in payloads {
             packed.put_u32(p.len() as u32);
+            packed.put_u64(0); // LogAppendTime
+            packed.put_u32(1); // offset_span = 1
             packed.extend_from_slice(p);
         }
+        self.send_packed_append_batch(stream_id, epoch, payloads.len() as u32, packed.freeze())
+            .await
+    }
 
+    /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps)
+    /// in a single universally framed `AppendBatch` RPC.
+    pub async fn append_entries(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entries: &[AppendEntryInput],
+    ) -> Result<AppendBatchResult, StorageError> {
+        if entries.is_empty() {
+            return Err(InvalidFrameSnafu {
+                message: "append_entries requires at least one entry",
+            }
+            .build());
+        }
+        let mut total_bytes = 0usize;
+        for e in entries {
+            if e.offset_span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: "append_entries requires offset_span >= 1 for every entry",
+                }
+                .build());
+            }
+            total_bytes += ENTRY_HEADER_SIZE + e.payload.len();
+        }
+        let mut packed = BytesMut::with_capacity(total_bytes);
+        for e in entries {
+            packed.put_u32(e.payload.len() as u32);
+            packed.put_u64(e.timestamp_ms);
+            packed.put_u32(e.offset_span);
+            packed.extend_from_slice(&e.payload);
+        }
+        self.send_packed_append_batch(stream_id, epoch, entries.len() as u32, packed.freeze())
+            .await
+    }
+
+    async fn send_packed_append_batch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entry_count: u32,
+        packed_payload: Bytes,
+    ) -> Result<AppendBatchResult, StorageError> {
         let req = Frame::new(
             VariableHeader::AppendBatch {
                 request_id: self.alloc_request_id(),
                 stream_id,
                 epoch,
-                record_count: payloads.len() as u32,
+                entry_count,
             },
-            Some(packed.freeze()),
+            Some(packed_payload),
         );
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
@@ -670,12 +779,14 @@ impl StreamClient {
                 extent_id,
                 epoch,
                 base_offset,
-                record_count,
+                entry_count,
+                offset_span,
                 timestamp_ms,
                 ..
             } => Ok(AppendBatchResult {
                 base_offset: *base_offset,
-                record_count: *record_count,
+                entry_count: *entry_count,
+                offset_span: *offset_span,
                 timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
@@ -687,30 +798,52 @@ impl StreamClient {
         }
     }
 
-    /// Read `count` records (with offset, server-assigned `timestamp_ms`, and payload)
-    /// from a stream starting at `offset`.
-    ///
-    /// The server resolves byte positions internally via the extent's internal index,
-    /// so only the logical offset is needed.
+    /// Read up to `max_entries` entries (floor-aligned to the entry containing `offset`)
+    /// from a stream extent.
     pub async fn read(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
         offset: Offset,
-        count: u16,
+        max_entries: u16,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        self.read_with_s3_key(stream_id, extent_id, offset, count, None)
+        self.read_bounded(stream_id, extent_id, offset, max_entries as u32, 0, 0, None)
             .await
     }
 
-    /// Read `count` records from a stream starting at `offset`, optionally supplying
+    /// Read up to `max_entries` entries from a stream extent, optionally supplying
     /// an authoritative `s3_key` for stateless cold S3 reads on any live ExtentNode.
     pub async fn read_with_s3_key(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
         offset: Offset,
-        count: u16,
+        max_entries: u16,
+        s3_key: Option<&str>,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        self.read_bounded(
+            stream_id,
+            extent_id,
+            offset,
+            max_entries as u32,
+            0,
+            0,
+            s3_key,
+        )
+        .await
+    }
+
+    /// Read up to `max_entries` entries bounded by optional `max_offset` (exclusive; `0` = unbounded)
+    /// and `max_bytes` (`0` = server default 32 MiB cap), floor-aligned to the containing entry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_bounded(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: u32,
         s3_key: Option<&str>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
         let req = Frame::new(
@@ -719,7 +852,9 @@ impl StreamClient {
                 stream_id,
                 extent_id,
                 offset,
-                count: count as u32,
+                max_entries,
+                max_offset,
+                max_bytes,
                 s3_key: s3_key.map(str::to_string),
             },
             None,
@@ -727,8 +862,12 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        let (base_offset, msg_count) = match &resp.variable_header {
-            VariableHeader::ReadResp { offset, count, .. } => (*offset, *count as usize),
+        let (base_offset, entry_count) = match &resp.variable_header {
+            VariableHeader::ReadResp {
+                base_offset,
+                entry_count,
+                ..
+            } => (*base_offset, *entry_count as usize),
             other => {
                 return Err(InvalidFrameSnafu {
                     message: format!("expected ReadResp, got {:?}", other.opcode()),
@@ -737,17 +876,19 @@ impl StreamClient {
             }
         };
 
-        // Decode payload: [u32 BE len][u64 BE timestamp_ms][payload] repeated.
-        let mut records = Vec::with_capacity(msg_count);
+        // Decode universal 16-byte entry framing:
+        // `[u32 BE payload_len][u64 BE timestamp_ms][u32 BE offset_span][payload]` repeated.
+        let mut records = Vec::with_capacity(entry_count);
         let raw_payload = resp.payload.unwrap_or_default();
         let mut pos = 0usize;
+        let mut cur_offset = base_offset.0;
         let total_len = raw_payload.len();
 
-        for idx in 0..msg_count {
-            if pos + 12 > total_len {
+        for idx in 0..entry_count {
+            if pos + ENTRY_HEADER_SIZE > total_len {
                 return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated ReadResp payload: expected {msg_count} records, truncated at record {idx} header"
+                        "truncated ReadResp payload: expected {entry_count} entries, truncated at entry {idx} header"
                     ),
                 }
                 .build());
@@ -755,28 +896,38 @@ impl StreamClient {
             let len = u32::from_be_bytes(raw_payload[pos..pos + 4].try_into().unwrap()) as usize;
             let timestamp_ms =
                 u64::from_be_bytes(raw_payload[pos + 4..pos + 12].try_into().unwrap());
-            pos += 12;
+            let offset_span =
+                u32::from_be_bytes(raw_payload[pos + 12..pos + 16].try_into().unwrap());
+            if offset_span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: format!("invalid ReadResp entry {idx}: offset_span=0"),
+                }
+                .build());
+            }
+            pos += ENTRY_HEADER_SIZE;
             if pos + len > total_len {
                 return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated ReadResp payload: record {idx} declares {len} bytes, only {} remaining",
+                        "truncated ReadResp payload: entry {idx} declares {len} bytes, only {} remaining",
                         total_len - pos
                     ),
                 }
                 .build());
             }
             records.push(StreamRecord {
-                offset: Offset(base_offset.0 + idx as u64),
+                offset: Offset(cur_offset),
+                offset_span,
                 timestamp_ms,
                 payload: raw_payload.slice(pos..pos + len),
             });
+            cur_offset = cur_offset.saturating_add(offset_span as u64);
             pos += len;
         }
 
         if pos != total_len {
             return Err(InvalidFrameSnafu {
                 message: format!(
-                    "malformed ReadResp payload: {} unexpected trailing byte(s) after {msg_count} record(s)",
+                    "malformed ReadResp payload: {} unexpected trailing byte(s) after {entry_count} entry(s)",
                     total_len - pos
                 ),
             }
@@ -1461,19 +1612,30 @@ impl ClusterClient {
 
     /// Read from an ExtentNode via the connection pool, transparently reconnecting
     /// once if a previously pooled TCP connection went stale (e.g. same-address EN restart).
+    #[allow(clippy::too_many_arguments)]
     async fn read_from_en_with_reconnect(
         &self,
         addr: &str,
         stream_id: StreamId,
         extent_id: ExtentId,
         offset: Offset,
-        count: u16,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: u32,
         s3_key: Option<&str>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
         let had_pooled = self.en_pool.lock().await.contains_key(addr);
         let en = self.get_extent_node_client(addr).await?;
         match en
-            .read_with_s3_key(stream_id, extent_id, offset, count, s3_key)
+            .read_bounded(
+                stream_id,
+                extent_id,
+                offset,
+                max_entries,
+                max_offset,
+                max_bytes,
+                s3_key,
+            )
             .await
         {
             Ok(msgs) => Ok(msgs),
@@ -1481,7 +1643,15 @@ impl ClusterClient {
                 self.evict_extent_node_client(addr).await;
                 let fresh = self.get_extent_node_client(addr).await?;
                 match fresh
-                    .read_with_s3_key(stream_id, extent_id, offset, count, s3_key)
+                    .read_bounded(
+                        stream_id,
+                        extent_id,
+                        offset,
+                        max_entries,
+                        max_offset,
+                        max_bytes,
+                        s3_key,
+                    )
                     .await
                 {
                     Ok(msgs) => Ok(msgs),
@@ -1494,9 +1664,6 @@ impl ClusterClient {
                 }
             }
             Err(e) => {
-                // Only evict the shared pooled TCP connection on transport errors;
-                // domain errors (UnknownStream, InvalidOffset, InternalError) leave
-                // the healthy socket intact for concurrent streams (#10).
                 if matches!(e, StorageError::Network { .. }) {
                     self.evict_extent_node_client(addr).await;
                 }
@@ -1643,13 +1810,31 @@ impl ClusterClient {
         }
     }
 
-    /// Append a record to `stream_id`, automatically routing to the cached
-    /// Primary ExtentNode and refreshing/retrying on epoch or topology changes.
+    /// Append a stride-1 record (`offset_span = 1`, `LogAppendTime`) to `stream_id`.
     pub async fn append(
         &self,
         stream_id: StreamId,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
+        self.append_entry(stream_id, payload, 1, 0).await
+    }
+
+    /// Append a variable-stride entry (`offset_span >= 1`, optional client `CreateTime`)
+    /// to `stream_id`, automatically routing to the cached Primary ExtentNode and
+    /// refreshing/retrying on epoch or topology changes.
+    pub async fn append_entry(
+        &self,
+        stream_id: StreamId,
+        payload: Bytes,
+        offset_span: u32,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entry requires offset_span >= 1",
+            }
+            .build());
+        }
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         let mut skip_next_backoff = false;
@@ -1675,7 +1860,16 @@ impl ClusterClient {
                 }
             };
 
-            match en.append(stream_id, route.epoch, payload.clone()).await {
+            match en
+                .append_entry(
+                    stream_id,
+                    route.epoch,
+                    payload.clone(),
+                    offset_span,
+                    timestamp_ms,
+                )
+                .await
+            {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
                     skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
@@ -1870,46 +2064,174 @@ impl ClusterClient {
         }))
     }
 
-    /// Read up to `count` records starting at logical `offset`, seamlessly spanning
-    /// across extent boundaries until `count` records have been collected or the
-    /// active tail is reached.
-    ///
-    /// When multiple live replicas exist and `hedge_delay > 0`, implements
-    /// hedged reads (*The Tail at Scale*): fires a backup read to the second
-    /// live replica if the first has not responded within `hedge_delay`, taking
-    /// whichever valid response completes first.
+    /// Append a batch of variable-stride entries to `stream_id` in a single `AppendBatch` RPC.
+    pub async fn append_entries(
+        &self,
+        stream_id: StreamId,
+        entries: &[AppendEntryInput],
+    ) -> Result<AppendBatchResult, StorageError> {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last_err = None;
+        let mut skip_next_backoff = false;
+
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 && !skip_next_backoff {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            skip_next_backoff = false;
+            let cached_route = self.routes.lock().await.get(&stream_id).cloned();
+            let route = match cached_route {
+                Some(r) => r,
+                None => self.refresh_route(stream_id).await?,
+            };
+            let en = match self.get_extent_node_client(&route.primary_addr).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            match en.append_entries(stream_id, route.epoch, entries).await {
+                Ok(res) => return Ok(res),
+                Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
+                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
+                    last_err = Some(
+                        EpochStaleSnafu {
+                            stream_id,
+                            epoch: route.epoch,
+                        }
+                        .build(),
+                    );
+                }
+                Err(e @ StorageError::UnknownStream { .. }) => {
+                    let mut seal_err = None;
+                    match self.refresh_route(stream_id).await {
+                        Ok(refreshed)
+                            if refreshed.epoch != route.epoch
+                                || refreshed.primary_addr != route.primary_addr =>
+                        {
+                            skip_next_backoff = true;
+                        }
+                        Ok(_) => {
+                            let (advanced, err) =
+                                self.seal_and_update_route(stream_id, &route).await?;
+                            skip_next_backoff = advanced;
+                            seal_err = err;
+                        }
+                        Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
+                        Err(_) => {
+                            self.routes.lock().await.remove(&stream_id);
+                        }
+                    }
+                    last_err = Some(seal_err.unwrap_or(e));
+                }
+                Err(e @ StorageError::ExtentSealed { .. }) => {
+                    let (advanced, seal_err) =
+                        self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
+                    last_err = Some(seal_err.unwrap_or(e));
+                }
+                Err(StorageError::Network { .. }) => {
+                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let route_changed = refreshed.as_ref().is_some_and(|r| {
+                        r.epoch != route.epoch || r.primary_addr != route.primary_addr
+                    });
+                    self.evict_extent_node_client(&route.primary_addr).await;
+                    let mut seal_err = None;
+                    if route_changed {
+                        skip_next_backoff = true;
+                    } else {
+                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                        skip_next_backoff = advanced;
+                        seal_err = err;
+                    }
+                    last_err = Some(seal_err.unwrap_or_else(|| {
+                        NetworkSnafu {
+                            message: format!(
+                                "append_entries to {} failed, retrying",
+                                route.primary_addr
+                            ),
+                        }
+                        .build()
+                    }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("append_entries failed after {MAX_ATTEMPTS} attempts"),
+            }
+            .build()
+        }))
+    }
+
+    /// Read up to `max_entries` entries starting at logical `offset` (floor-aligned),
+    /// seamlessly spanning across extent boundaries until `max_entries` entries have
+    /// been collected or the active tail is reached.
     pub async fn read(
         &self,
         stream_id: StreamId,
         offset: Offset,
-        count: u16,
+        max_entries: u16,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        if count == 0 {
+        self.read_bytes(stream_id, offset, max_entries as u32, 0)
+            .await
+    }
+
+    /// Byte-bounded variant of [`Self::read`] (ideal for Kafka `Fetch`), returning up
+    /// to `max_entries` entries and at most `max_bytes` payload+header bytes (`0` = server default,
+    /// always returning at least 1 entry if available).
+    pub async fn read_bytes(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        max_entries: u32,
+        max_bytes: u32,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        if max_entries == 0 {
             return Ok(Vec::new());
         }
 
-        let target = count as usize;
+        let target = max_entries as usize;
         let mut results = Vec::with_capacity(target.min(1024));
+        let mut collected_wire_bytes = 0usize;
         let mut next_offset = offset;
 
         while results.len() < target {
-            let remaining = (target - results.len()) as u16;
+            let remaining_entries = (target - results.len()) as u32;
+            let remaining_bytes = if max_bytes > 0 {
+                let cap = max_bytes as usize;
+                if !results.is_empty() && collected_wire_bytes >= cap {
+                    break;
+                }
+                cap.saturating_sub(collected_wire_bytes).max(1) as u32
+            } else {
+                0
+            };
+
             let (msgs, stop_after_batch) = match self
-                .read_single_extent(stream_id, next_offset, remaining)
+                .read_single_extent(stream_id, next_offset, remaining_entries, remaining_bytes)
                 .await
             {
                 Ok(res) => res,
-                // If we already read valid records from earlier extent(s) and
-                // crossed into a `SealedOnly` EOF or a brief `primary_ready = 0`
-                // epoch-bump window, return the records already collected rather
-                // than discarding them with `InvalidOffset` (P1-4).
                 Err(StorageError::InvalidOffset { .. }) if !results.is_empty() => break,
                 Err(e) => return Err(e),
             };
             if msgs.is_empty() {
                 break;
             }
-            next_offset = Offset(next_offset.0 + msgs.len() as u64);
+            if let Some(last) = msgs.last() {
+                next_offset = last.next_offset();
+            }
+            for m in &msgs {
+                collected_wire_bytes += ENTRY_HEADER_SIZE + m.payload.len();
+            }
             results.extend(msgs);
             if stop_after_batch {
                 break;
@@ -1919,22 +2241,12 @@ impl ClusterClient {
         Ok(results)
     }
 
-    /// Read records from the single extent owning `offset` via `seek` + pooled/hedged EN read.
-    ///
-    /// Retries `seek` once if SM disconnects or if all `live_replicas` fail on a
-    /// non-`Flushed` extent (e.g. a draining node flushed `Sealed -> Flushed` and
-    /// stopped right after `sm.seek`, so a fresh `seek` returns the S3 key and
-    /// stateless cold-read replicas).
-    ///
-    /// Returns `(records, stop_after_batch)` where `stop_after_batch` is `true` only
-    /// when the authoritative Primary of an `Active` extent returned fewer records
-    /// than requested (without hitting the 32 MiB frame ceiling), proving `next_offset`
-    /// has reached the live tail (`CARBON-002`).
     async fn read_single_extent(
         &self,
         stream_id: StreamId,
         offset: Offset,
-        count: u16,
+        max_entries: u32,
+        max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let mut last_err = None;
         for attempt in 0..2 {
@@ -1948,14 +2260,16 @@ impl ClusterClient {
                 Err(e) => return Err(e),
             };
             match self
-                .read_single_extent_from_info(stream_id, offset, count, extent_info)
+                .read_single_extent_from_info(
+                    stream_id,
+                    offset,
+                    max_entries,
+                    max_bytes,
+                    extent_info,
+                )
                 .await
             {
                 Ok(res) => return Ok(res),
-                // Re-seek once on transient replica transport/availability errors (e.g.
-                // a draining node flushed `Sealed -> Flushed` and disconnected right after
-                // `sm.seek`, or a `Flushed` cold-read replica exited mid-read); genuine
-                // protocol errors like `InvalidOffset` / `UnknownStream` fail immediately.
                 Err(e)
                     if attempt == 0
                         && matches!(
@@ -1983,24 +2297,25 @@ impl ClusterClient {
         &self,
         stream_id: StreamId,
         offset: Offset,
-        count: u16,
+        max_entries: u32,
+        max_bytes: u32,
         extent_info: ExtentInfo,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
-        // ISSUE5-001: Clamp per-extent reads for non-Active extents to the
-        // authoritative metadata end_offset so reads never spill into discarded
-        // unacknowledged suffixes on an old Primary or a wider S3 object.
-        let effective_count = if state != ExtentState::Active {
+        // ISSUE5-001: Clamp per-extent reads for non-Active extents by authoritative
+        // logical `max_offset = extent_info.end_offset` (not entry count) so variable-stride
+        // entries can never spill into discarded unacknowledged suffixes on an old Primary
+        // or a wider S3 object.
+        let max_offset = if state != ExtentState::Active {
             if offset.0 >= extent_info.end_offset {
                 return Ok((Vec::new(), true));
             }
-            let max_in_extent = extent_info.end_offset - offset.0;
-            max_in_extent.min(count as u64) as u16
+            extent_info.end_offset
         } else {
-            count
+            0
         };
-        if effective_count == 0 {
+        if max_entries == 0 {
             return Ok((Vec::new(), state == ExtentState::Active));
         }
         let cold_s3_key = if state == ExtentState::Flushed {
@@ -2025,18 +2340,15 @@ impl ClusterClient {
             .build());
         }
 
-        let limit = effective_count as usize;
+        let limit = max_entries as usize;
+        let effective_byte_cap = if max_bytes > 0 {
+            (max_bytes as usize).min(16 * 1024 * 1024)
+        } else {
+            16 * 1024 * 1024
+        };
         let mut saw_empty_active_secondary = false;
         let mut last_err: Option<StorageError> = None;
 
-        // Classify a replica's response (`CARBON-002`):
-        // - Non-empty messages are usable; if served by a Secondary on an Active
-        //   extent with `msgs.len() < limit`, `stop_after_batch = false` so the
-        //   outer loop continues in case the Secondary held only a partial prefix.
-        // - For Sealed/Flushed extents (`offset < end_offset`), an empty response
-        //   means the replica is incomplete and must fail over to peers.
-        // - For Active extents, Primary (`role == 0`) empty means true tail EOF,
-        //   whereas Secondary (`role != 0`) empty defers until peers are checked.
         let classify = |addr: &str,
                         role: u8,
                         res: Result<Vec<StreamRecord>, StorageError>|
@@ -2045,11 +2357,14 @@ impl ClusterClient {
                 Ok(mut msgs) => {
                     msgs.truncate(limit);
                     if !msgs.is_empty() {
-                        let wire_bytes: usize = msgs.iter().map(|m| 12 + m.payload.len()).sum();
+                        let wire_bytes: usize = msgs
+                            .iter()
+                            .map(|m| ENTRY_HEADER_SIZE + m.payload.len())
+                            .sum();
                         let reached_active_tail = state == ExtentState::Active
                             && role == common::types::ROLE_PRIMARY
                             && msgs.len() < limit
-                            && wire_bytes < 16 * 1024 * 1024;
+                            && wire_bytes < effective_byte_cap;
                         Ok(Some((msgs, reached_active_tail)))
                     } else if state != ExtentState::Active {
                         Err(InternalSnafu {
@@ -2078,7 +2393,9 @@ impl ClusterClient {
                 stream_id,
                 extent_id,
                 offset,
-                effective_count,
+                max_entries,
+                max_offset,
+                max_bytes,
                 cold_s3_key,
             );
             tokio::pin!(f0);
@@ -2093,13 +2410,14 @@ impl ClusterClient {
                     1usize
                 }
                 _ = tokio::time::sleep(self.hedge_delay) => {
-                    // First replica exceeded hedge_delay — issue hedged read to second replica.
                     let f1 = self.read_from_en_with_reconnect(
                         &addr1,
                         stream_id,
                         extent_id,
                         offset,
-                        effective_count,
+                        max_entries,
+                        max_offset,
+                        max_bytes,
                         cold_s3_key,
                     );
                     tokio::pin!(f1);
@@ -2133,7 +2451,6 @@ impl ClusterClient {
                 }
             };
 
-            // Fall through to any remaining unqueried replicas.
             for (addr, role) in &live_replicas[fallback_start..] {
                 let res = self
                     .read_from_en_with_reconnect(
@@ -2141,7 +2458,9 @@ impl ClusterClient {
                         stream_id,
                         extent_id,
                         offset,
-                        effective_count,
+                        max_entries,
+                        max_offset,
+                        max_bytes,
                         cold_s3_key,
                     )
                     .await;
@@ -2173,7 +2492,9 @@ impl ClusterClient {
                     stream_id,
                     extent_id,
                     offset,
-                    effective_count,
+                    max_entries,
+                    max_offset,
+                    max_bytes,
                     cold_s3_key,
                 )
                 .await;

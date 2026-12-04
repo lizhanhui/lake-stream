@@ -10,7 +10,7 @@ Protocols built on top of an ordered record stream require both **per-record tim
    - `ListOffsetsRequest` (`offsetsForTimes`, KIP-33) resolves a target millisecond timestamp to the earliest retained `(offset, timestamp)` with `record.timestamp >= target_timestamp` (or `-1` if `target_timestamp` exceeds the stream's maximum timestamp).
    - `FetchResponse` returns each record's `(offset, timestamp, payload)`.
 
-Because Lake Stream is in active development, this design introduces clean breaking updates to the arena/S3 record layout, wire protocol, `Read` client return type, and `V1__initial_schema.sql` directly in place without legacy format shims or incremental SQL migrations.
+Because Lake Stream is in active development, this design introduces clean breaking updates to the arena/S3 record layout, wire protocol, `Read` client return type, and `V1__initial_schema.sql` directly in place without legacy format shims or incremental SQL migrations. (Note: subsequently generalized in-place to universal 16-byte variable-stride entry headers, 4 KiB `SparseExtentIndex`, and lock-free dual `LogAppendTime` + out-of-order `CreateTime` support — see [`record-batch.md`](record-batch.md).)
 
 ---
 

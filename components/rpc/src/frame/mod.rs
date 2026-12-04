@@ -115,6 +115,8 @@ impl Frame {
                 request_id: 0,
                 stream_id,
                 epoch,
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             payload: None,
             error_message: None,
@@ -286,7 +288,10 @@ impl Frame {
                 base_offset: offset,
                 ..
             }
-            | VariableHeader::ReadResp { offset, .. }
+            | VariableHeader::ReadResp {
+                base_offset: offset,
+                ..
+            }
             | VariableHeader::ReadRespError { offset, .. }
             | VariableHeader::SealStreamManagerResp { offset, .. }
             | VariableHeader::QueryOffsetResp { offset, .. }
@@ -377,21 +382,34 @@ impl Frame {
     /// Get the count for this frame (0 for opcodes without count).
     pub fn count(&self) -> u32 {
         match &self.variable_header {
-            VariableHeader::Read { count, .. }
-            | VariableHeader::ReadResp { count, .. }
+            VariableHeader::Read {
+                max_entries: count, ..
+            }
+            | VariableHeader::ReadResp {
+                entry_count: count, ..
+            }
             | VariableHeader::DescribeStream { count, .. }
             | VariableHeader::AppendBatch {
-                record_count: count,
-                ..
+                entry_count: count, ..
             }
             | VariableHeader::AppendBatchAck {
-                record_count: count,
-                ..
+                entry_count: count, ..
             }
             | VariableHeader::ForwardBatch {
-                record_count: count,
-                ..
+                entry_count: count, ..
             } => *count,
+            _ => 0,
+        }
+    }
+
+    /// Get the logical offset span for this frame (0 for opcodes without offset_span).
+    pub fn offset_span(&self) -> u32 {
+        match &self.variable_header {
+            VariableHeader::Append { offset_span, .. }
+            | VariableHeader::AppendAck { offset_span, .. }
+            | VariableHeader::AppendBatchAck { offset_span, .. }
+            | VariableHeader::Forward { offset_span, .. }
+            | VariableHeader::ForwardBatch { offset_span, .. } => *offset_span,
             _ => 0,
         }
     }

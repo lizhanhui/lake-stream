@@ -39,11 +39,13 @@ pub struct PendingAck {
     pub stream_id: StreamId,
     /// Channel back to the client connection's write task.
     pub response_tx: Sender<Frame>,
-    /// The highest offset assigned to this append (for batch: `base_offset + record_count - 1`).
+    /// The highest logical offset assigned to this append (`base_offset + offset_span - 1`).
     pub assigned_offset: u64,
-    /// `0` for single-record `AppendAck`; `>= 1` for `AppendBatchAck`.
-    pub record_count: u32,
-    /// Server-assigned monotonic `LogAppendTime` (Unix ms) for this record or batch.
+    /// `0` for single-entry `AppendAck`; `>= 1` for `AppendBatchAck`.
+    pub entry_count: u32,
+    /// Total logical offset span covered by this append (`>= 1`).
+    pub offset_span: u32,
+    /// Entry/batch timestamp (Unix ms).
     pub timestamp_ms: u64,
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
@@ -476,10 +478,10 @@ impl AckQueueInner {
                 break;
             }
             let ack = self.pending.pop_front().unwrap();
-            let frame = if ack.record_count > 0 {
-                let base_offset = ack
-                    .assigned_offset
-                    .saturating_sub((ack.record_count - 1) as u64);
+            let base_offset = ack
+                .assigned_offset
+                .saturating_sub(ack.offset_span.saturating_sub(1) as u64);
+            let frame = if ack.entry_count > 0 {
                 Frame::new(
                     VariableHeader::AppendBatchAck {
                         request_id: ack.request_id,
@@ -487,7 +489,8 @@ impl AckQueueInner {
                         epoch: ack.epoch,
                         extent_id: ack.extent_id,
                         base_offset: Offset(base_offset),
-                        record_count: ack.record_count,
+                        entry_count: ack.entry_count,
+                        offset_span: ack.offset_span,
                         timestamp_ms: ack.timestamp_ms,
                     },
                     None,
@@ -499,7 +502,8 @@ impl AckQueueInner {
                         stream_id: ack.stream_id,
                         epoch: ack.epoch,
                         extent_id: ack.extent_id,
-                        offset: Offset(ack.assigned_offset),
+                        offset: Offset(base_offset),
+                        offset_span: ack.offset_span,
                         timestamp_ms: ack.timestamp_ms,
                     },
                     None,

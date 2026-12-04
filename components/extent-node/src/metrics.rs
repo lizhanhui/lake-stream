@@ -1200,6 +1200,8 @@ mod tests {
                             request_id: req_id,
                             stream_id: StreamId(10),
                             epoch: Epoch(0),
+                            offset_span: 1,
+                            timestamp_ms: 0,
                         },
                         Some(Bytes::from_static(b"hello-metrics")),
                     ),

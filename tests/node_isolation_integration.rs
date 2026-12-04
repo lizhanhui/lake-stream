@@ -3135,6 +3135,7 @@ async fn quarantine_secondary_via_gap(
             epoch,
             offset: Offset(999),
             byte_pos: 99_999,
+            offset_span: 1,
             timestamp_ms: 1_000,
         },
         Some(Bytes::from_static(b"quarantine-gap")),

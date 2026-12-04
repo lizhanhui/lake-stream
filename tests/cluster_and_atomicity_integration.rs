@@ -386,7 +386,7 @@ async fn cluster_client_cold_route_append_does_not_deadlock() {
     .expect("cold-route append_batch must not self-deadlock")
     .expect("cold-route append_batch should succeed");
     assert_eq!(batch_res.base_offset, Offset(1));
-    assert_eq!(batch_res.record_count, 2);
+    assert_eq!(batch_res.entry_count, 2);
 
     en.stop().await;
     sm.stop().await;

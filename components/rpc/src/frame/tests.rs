@@ -32,6 +32,8 @@ fn sample_append_frame() -> Frame {
             request_id: 42,
             stream_id: StreamId(100),
             epoch: Epoch(0),
+            offset_span: 1,
+            timestamp_ms: 0,
         },
         Some(Bytes::from_static(b"hello world")),
     )
@@ -248,6 +250,7 @@ fn append_ack_round_trip() {
             epoch: Epoch(3),
             extent_id: ExtentId(2),
             offset: Offset(42),
+            offset_span: 500,
             timestamp_ms: 1_764_580_000_123,
         },
         None,
@@ -258,12 +261,14 @@ fn append_ack_round_trip() {
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.offset(), Offset(42));
+    assert_eq!(decoded.offset_span(), 500);
     assert_eq!(decoded.stream_id(), StreamId(1));
     assert_eq!(decoded.epoch(), Epoch(3));
     assert_eq!(decoded.extent_id(), ExtentId(2));
     assert!(matches!(
         decoded.variable_header,
         VariableHeader::AppendAck {
+            offset_span: 500,
             timestamp_ms: 1_764_580_000_123,
             ..
         }
@@ -278,7 +283,9 @@ fn read_with_count() {
             stream_id: StreamId(10),
             extent_id: ExtentId(2),
             offset: Offset(50),
-            count: 20,
+            max_entries: 20,
+            max_offset: 1000,
+            max_bytes: 65536,
             s3_key: None,
         },
         None,
@@ -291,6 +298,15 @@ fn read_with_count() {
     assert_eq!(decoded.count(), 20);
     assert_eq!(decoded.offset(), Offset(50));
     assert_eq!(decoded.s3_key(), None);
+    assert!(matches!(
+        decoded.variable_header,
+        VariableHeader::Read {
+            max_entries: 20,
+            max_offset: 1000,
+            max_bytes: 65536,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -301,7 +317,9 @@ fn read_with_s3_key_round_trip() {
             stream_id: StreamId(12),
             extent_id: ExtentId(3),
             offset: Offset(100),
-            count: 15,
+            max_entries: 15,
+            max_offset: 0,
+            max_bytes: 0,
             s3_key: Some("prod/data/12/100_200.dat".to_string()),
         },
         None,
@@ -323,7 +341,7 @@ fn append_batch_and_forward_batch_round_trip() {
             request_id: 77,
             stream_id: StreamId(5),
             epoch: Epoch(2),
-            record_count: 3,
+            entry_count: 3,
         },
         Some(Bytes::from_static(
             b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
@@ -349,7 +367,8 @@ fn append_batch_and_forward_batch_round_trip() {
             epoch: Epoch(2),
             extent_id: ExtentId(9),
             base_offset: Offset(100),
-            record_count: 3,
+            entry_count: 3,
+            offset_span: 511,
             timestamp_ms: 1_764_580_000_456,
         },
         None,
@@ -362,9 +381,12 @@ fn append_batch_and_forward_batch_round_trip() {
     assert_eq!(decoded.extent_id(), ExtentId(9));
     assert_eq!(decoded.offset(), Offset(100));
     assert_eq!(decoded.count(), 3);
+    assert_eq!(decoded.offset_span(), 511);
     assert!(matches!(
         decoded.variable_header,
         VariableHeader::AppendBatchAck {
+            entry_count: 3,
+            offset_span: 511,
             timestamp_ms: 1_764_580_000_456,
             ..
         }
@@ -377,7 +399,8 @@ fn append_batch_and_forward_batch_round_trip() {
             epoch: Epoch(2),
             start_offset: Offset(100),
             start_byte_pos: 512,
-            record_count: 3,
+            entry_count: 3,
+            offset_span: 511,
         },
         Some(Bytes::from_static(
             b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
@@ -392,6 +415,7 @@ fn append_batch_and_forward_batch_round_trip() {
     assert_eq!(decoded.epoch(), Epoch(2));
     assert_eq!(decoded.offset(), Offset(100));
     assert_eq!(decoded.count(), 3);
+    assert_eq!(decoded.offset_span(), 511);
 }
 
 #[test]
@@ -629,8 +653,8 @@ fn read_resp_with_count() {
         VariableHeader::ReadResp {
             request_id: 3,
             stream_id: StreamId(1),
-            offset: Offset(0),
-            count: 5,
+            base_offset: Offset(0),
+            entry_count: 5,
         },
         Some(Bytes::from_static(b"messages")),
     );
@@ -1212,6 +1236,8 @@ fn length_field_framing_preserves_raw_binary_bulk_payload_and_system_tick() {
             request_id: 7,
             stream_id: StreamId(11),
             epoch: Epoch(2),
+            offset_span: 10,
+            timestamp_ms: 1_764_580_000_789,
         },
         Some(raw_binary.clone()),
     );

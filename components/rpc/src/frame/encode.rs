@@ -370,6 +370,8 @@ impl Frame {
                 request_id,
                 stream_id,
                 epoch,
+                offset_span,
+                timestamp_ms,
             } => (
                 fb::Message::Append,
                 fb::Append::create(
@@ -378,6 +380,8 @@ impl Frame {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         epoch: epoch.0,
+                        offset_span: *offset_span,
+                        timestamp_ms: *timestamp_ms,
                     },
                 )
                 .as_union_value(),
@@ -388,6 +392,7 @@ impl Frame {
                 epoch,
                 extent_id,
                 offset,
+                offset_span,
                 timestamp_ms,
             } => (
                 fb::Message::AppendAck,
@@ -399,6 +404,7 @@ impl Frame {
                         epoch: epoch.0,
                         extent_id: extent_id.0,
                         offset: offset.0,
+                        offset_span: *offset_span,
                         timestamp_ms: *timestamp_ms,
                     },
                 )
@@ -428,7 +434,7 @@ impl Frame {
                 request_id,
                 stream_id,
                 epoch,
-                record_count,
+                entry_count,
             } => (
                 fb::Message::AppendBatch,
                 fb::AppendBatch::create(
@@ -437,7 +443,7 @@ impl Frame {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         epoch: epoch.0,
-                        record_count: *record_count,
+                        entry_count: *entry_count,
                     },
                 )
                 .as_union_value(),
@@ -448,7 +454,8 @@ impl Frame {
                 epoch,
                 extent_id,
                 base_offset,
-                record_count,
+                entry_count,
+                offset_span,
                 timestamp_ms,
             } => (
                 fb::Message::AppendBatchAck,
@@ -460,7 +467,8 @@ impl Frame {
                         epoch: epoch.0,
                         extent_id: extent_id.0,
                         base_offset: base_offset.0,
-                        record_count: *record_count,
+                        entry_count: *entry_count,
+                        offset_span: *offset_span,
                         timestamp_ms: *timestamp_ms,
                     },
                 )
@@ -471,7 +479,9 @@ impl Frame {
                 stream_id,
                 extent_id,
                 offset,
-                count,
+                max_entries,
+                max_offset,
+                max_bytes,
                 s3_key,
             } => {
                 let key = s3_key.as_deref().map(|k| fbb.create_string(k));
@@ -484,7 +494,9 @@ impl Frame {
                             stream_id: stream_id.0,
                             extent_id: extent_id.0,
                             offset: offset.0,
-                            count: *count,
+                            max_entries: *max_entries,
+                            max_offset: *max_offset,
+                            max_bytes: *max_bytes,
                             s3_key: key,
                         },
                     )
@@ -494,8 +506,8 @@ impl Frame {
             VariableHeader::ReadResp {
                 request_id,
                 stream_id,
-                offset,
-                count,
+                base_offset,
+                entry_count,
             } => (
                 fb::Message::ReadResp,
                 fb::ReadResp::create(
@@ -503,8 +515,8 @@ impl Frame {
                     &fb::ReadRespArgs {
                         request_id: *request_id,
                         stream_id: stream_id.0,
-                        offset: offset.0,
-                        count: *count,
+                        base_offset: base_offset.0,
+                        entry_count: *entry_count,
                     },
                 )
                 .as_union_value(),
@@ -1295,6 +1307,7 @@ impl Frame {
                 epoch,
                 offset,
                 byte_pos,
+                offset_span,
                 timestamp_ms,
             } => (
                 fb::Message::Forward,
@@ -1306,6 +1319,7 @@ impl Frame {
                         epoch: epoch.0,
                         offset: offset.0,
                         byte_pos: *byte_pos,
+                        offset_span: *offset_span,
                         timestamp_ms: *timestamp_ms,
                     },
                 )
@@ -1317,7 +1331,8 @@ impl Frame {
                 epoch,
                 start_offset,
                 start_byte_pos,
-                record_count,
+                entry_count,
+                offset_span,
             } => (
                 fb::Message::ForwardBatch,
                 fb::ForwardBatch::create(
@@ -1328,7 +1343,8 @@ impl Frame {
                         epoch: epoch.0,
                         start_offset: start_offset.0,
                         start_byte_pos: *start_byte_pos,
-                        record_count: *record_count,
+                        entry_count: *entry_count,
+                        offset_span: *offset_span,
                     },
                 )
                 .as_union_value(),
