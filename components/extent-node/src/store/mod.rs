@@ -294,6 +294,23 @@ impl ExtentNodeStore {
             .is_some_and(|s| s.is_epoch_sealed(epoch))
     }
 
+    /// Locally fence an epoch that StreamManager authoritatively reported as
+    /// superseded (e.g., `HealReplicaAction::SkippedStaleEpoch` after a
+    /// partitioned Primary missed Phase 1/2 seal RPCs while marked `Dead`).
+    ///
+    /// Marks `epoch` sealed and deactivates `ack_queue` only if the stream is
+    /// still at `epoch` (race-safe if `RegisterExtent(epoch + 1)` already landed).
+    /// Does not mutate extent bounds or authorize S3 flush uploads from this node.
+    pub fn fence_stale_epoch(&self, stream_id: StreamId, epoch: Epoch) {
+        let _transition = self.role_transition.write().unwrap();
+        self.mark_epoch_sealed(stream_id, epoch);
+        if let Some(stream) = self.streams.pin().get(&stream_id)
+            && stream.epoch() == epoch
+        {
+            stream.deactivate_ack_queue();
+        }
+    }
+
     /// Get a reference to the S3 client, if configured.
     pub fn s3_client(&self) -> Option<&Arc<S3Client>> {
         self.s3_client.get()
@@ -359,6 +376,9 @@ impl ExtentNodeStore {
             let (epoch, replica_addrs) = {
                 let _transition = self.role_transition.read().unwrap();
                 let epoch = stream.epoch();
+                if self.is_epoch_sealed(*stream_id, epoch) {
+                    continue;
+                }
                 let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
                     continue;
                 };

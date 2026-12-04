@@ -300,12 +300,14 @@ impl ExtentNode {
                 loop {
                     tokio::select! {
                         _ = sweeper.tick() => {
-                            // Prune backoff entries ONLY when the stream is no longer a
-                            // local Primary at `prev_epoch` (epoch advanced or demoted).
+                            // Prune backoff entries ONLY when `prev_epoch` is fenced
+                            // (`SealExtentNodePrepare`/`Commit` or `SkippedStaleEpoch`)
+                            // or the stream is no longer a local Primary at `prev_epoch`.
                             // Do NOT clear on an empty stall tick so flapping stalls on
                             // the same epoch still escalate toward `MAX_HEAL_BACKOFF` (H2).
                             backoff_map.retain(|sid, (ep, _, _)| {
-                                heal_store.primary_replica_at(*sid, *ep).is_some()
+                                !heal_store.is_epoch_sealed(*sid, *ep)
+                                    && heal_store.primary_replica_at(*sid, *ep).is_some()
                             });
 
                             let stalled = heal_store.detect_stalled_secondary_streams(heal_grace);
@@ -359,12 +361,40 @@ impl ExtentNode {
                                             (epoch, after + initial_backoff, initial_backoff),
                                         );
                                     }
-                                    Some((_, common::types::HealReplicaAction::SkippedStaleEpoch))
-                                    | Some((_, common::types::HealReplicaAction::SkippedNoSpare))
+                                    Some((
+                                        new_epoch,
+                                        common::types::HealReplicaAction::SkippedStaleEpoch,
+                                    )) => {
+                                        if new_epoch.0 > epoch.0 {
+                                            // SM authoritatively confirmed `epoch` is superseded
+                                            // (e.g., after a network partition where this EN
+                                            // missed Phase 1/2 seal RPCs while marked Dead).
+                                            // Fence `epoch` and deactivate its `ack_queue` now
+                                            // so zombie writes fail fast and `heal_sweeper`
+                                            // stops polling permanently without leaking state.
+                                            info!(
+                                                "proactive secondary heal: SM confirmed stale epoch {} (current={}) for stream {}; fencing stale epoch locally",
+                                                epoch, new_epoch, stream_id
+                                            );
+                                            heal_store.fence_stale_epoch(stream_id, epoch);
+                                            backoff_map.remove(&stream_id);
+                                        } else {
+                                            let next_backoff = match backoff_map.get(&stream_id) {
+                                                Some(&(prev_epoch, _, prev_backoff))
+                                                    if prev_epoch == epoch =>
+                                                {
+                                                    (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
+                                                }
+                                                _ => initial_backoff,
+                                            };
+                                            backoff_map.insert(
+                                                stream_id,
+                                                (epoch, after + next_backoff, next_backoff),
+                                            );
+                                        }
+                                    }
+                                    Some((_, common::types::HealReplicaAction::SkippedNoSpare))
                                     | None => {
-                                        // Escalate backoff on `SkippedStaleEpoch` too (H2) so
-                                        // the EN never busy-loops RPCs while waiting for a
-                                        // concurrent epoch bump's `RegisterExtent` to arrive.
                                         let next_backoff = match backoff_map.get(&stream_id) {
                                             Some(&(prev_epoch, _, prev_backoff))
                                                 if prev_epoch == epoch =>
