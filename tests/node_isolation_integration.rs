@@ -3515,22 +3515,25 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
     sm.stop().await;
 }
 
-/// H2 regression test:
-/// When SM responds `HealReplicaAction::SkippedStaleEpoch` while the local
-/// Primary's `AckQueue` is still on the old epoch (e.g., before the new epoch's
-/// `RegisterExtent` arrives), the EN heal sweeper MUST apply exponential backoff
-/// instead of re-sending `HealReplica` on every 500ms sweep tick.
+/// H2 & partitioned-zombie fencing regression test:
+/// - Stream 77 (`SkippedStaleEpoch`): when SM confirms `epoch` is superseded
+///   (e.g., after a partitioned Primary missed Phase 1/2 seal RPCs while Dead),
+///   the EN immediately fences `epoch` and deactivates its `ack_queue`, so only
+///   1 `HealReplica` RPC is ever sent and subsequent zombie appends fail fast
+///   with `ExtentSealed` (no 500ms timeout).
+/// - Stream 78 (`SkippedNoSpare`): the EN sweeper applies exponential backoff
+///   (`1s -> 2s -> 4s`) instead of firing on every 500ms tick.
 #[tokio::test]
 #[serial]
-async fn h2_heal_sweeper_backs_off_on_skipped_stale_epoch() {
+async fn h2_heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
     use tokio::net::TcpListener;
 
-    // Minimal stub SM: replies ConnectAck / HeartbeatAck / DisconnectAck, and
-    // counts every `HealReplica` while replying `SkippedStaleEpoch`.
     let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stub_sm_addr = stub_listener.local_addr().unwrap().to_string();
-    let heal_count = Arc::new(AtomicU64::new(0));
-    let stub_heal_count = Arc::clone(&heal_count);
+    let stale_heal_count = Arc::new(AtomicU64::new(0));
+    let nospare_heal_count = Arc::new(AtomicU64::new(0));
+    let stub_stale_cnt = Arc::clone(&stale_heal_count);
+    let stub_nospare_cnt = Arc::clone(&nospare_heal_count);
     let stub_stop = Arc::new(AtomicBool::new(false));
     let stub_stop_flag = Arc::clone(&stub_stop);
 
@@ -3541,7 +3544,8 @@ async fn h2_heal_sweeper_backs_off_on_skipped_stale_epoch() {
             else {
                 continue;
             };
-            let cnt = Arc::clone(&stub_heal_count);
+            let s_cnt = Arc::clone(&stub_stale_cnt);
+            let n_cnt = Arc::clone(&stub_nospare_cnt);
             tokio::spawn(async move {
                 let mut framed = Framed::new(socket, FrameCodec);
                 while let Some(Ok(frame)) = framed.next().await {
@@ -3561,13 +3565,22 @@ async fn h2_heal_sweeper_backs_off_on_skipped_stale_epoch() {
                             epoch,
                             ..
                         } => {
-                            cnt.fetch_add(1, Ordering::Relaxed);
+                            let (new_epoch, action) = if stream_id == StreamId(77) {
+                                s_cnt.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    Epoch(epoch.0 + 1),
+                                    common::types::HealReplicaAction::SkippedStaleEpoch,
+                                )
+                            } else {
+                                n_cnt.fetch_add(1, Ordering::Relaxed);
+                                (epoch, common::types::HealReplicaAction::SkippedNoSpare)
+                            };
                             Frame::new(
                                 VariableHeader::HealReplicaResp {
                                     request_id,
                                     stream_id,
-                                    new_epoch: Epoch(epoch.0 + 1),
-                                    action: common::types::HealReplicaAction::SkippedStaleEpoch,
+                                    new_epoch,
+                                    action,
                                 },
                                 None,
                             )
@@ -3598,85 +3611,110 @@ async fn h2_heal_sweeper_backs_off_on_skipped_stale_epoch() {
     let en_pri = ExtentNode::start(cfg_pri).await;
     let pri_addr = en_pri.addr().to_string();
 
-    // Register an RF=3 stream on Secondary `s1` and Primary `en_pri` directly.
-    let cfg = common::types::StreamConfig {
-        stream_id: StreamId(77),
-        replication_factor: 3,
-        epoch: Epoch(1),
-        storage_class: StorageClass::Memory,
-        policy: ExtentPolicy::default(),
-    };
-    let reg_s1 = send_raw_frame(
-        &s1_addr,
-        Frame::new(
-            VariableHeader::RegisterExtent {
-                request_id: 1,
-                extent_id: ExtentId(1),
-                role: 1,
-                start_offset: Offset(0),
-                config: cfg,
-                replica_addrs: vec![],
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-            },
-            None,
-        ),
-    )
-    .await;
-    assert!(
-        !reg_s1.is_error_response(),
-        "s1 RegisterExtent failed: {reg_s1:?}"
-    );
+    for sid in [StreamId(77), StreamId(78)] {
+        let cfg = common::types::StreamConfig {
+            stream_id: sid,
+            replication_factor: 3,
+            epoch: Epoch(1),
+            storage_class: StorageClass::Memory,
+            policy: ExtentPolicy::default(),
+        };
+        let reg_s1 = send_raw_frame(
+            &s1_addr,
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: sid.0,
+                    extent_id: ExtentId(1),
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: vec![],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                },
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            !reg_s1.is_error_response(),
+            "s1 RegisterExtent failed: {reg_s1:?}"
+        );
+        let reg_pri = send_raw_frame(
+            &pri_addr,
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: sid.0 + 100,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: vec![s1_addr.clone(), dead_s2_addr.clone()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                },
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            !reg_pri.is_error_response(),
+            "pri RegisterExtent failed: {reg_pri:?}"
+        );
+    }
 
-    let reg_pri = send_raw_frame(
-        &pri_addr,
-        Frame::new(
-            VariableHeader::RegisterExtent {
-                request_id: 2,
-                extent_id: ExtentId(1),
-                role: 0,
-                start_offset: Offset(0),
-                config: cfg,
-                replica_addrs: vec![s1_addr.clone(), dead_s2_addr],
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-            },
-            None,
-        ),
-    )
-    .await;
-    assert!(
-        !reg_pri.is_error_response(),
-        "pri RegisterExtent failed: {reg_pri:?}"
-    );
     let pri_client = StreamClient::connect(&pri_addr).await.unwrap();
-
-    // Append 1 record: Primary + s1 satisfy quorum, while dead_s2 never reports.
     pri_client
-        .append(StreamId(77), Epoch(1), Bytes::from_static(b"h2-rec"))
+        .append(StreamId(77), Epoch(1), Bytes::from_static(b"h2-stale"))
+        .await
+        .unwrap();
+    pri_client
+        .append(StreamId(78), Epoch(1), Bytes::from_static(b"h2-nospare"))
         .await
         .unwrap();
 
-    // Wait for first `HealReplica` dispatch (~1.5s), then observe 3.2s (~6 sweep ticks).
+    // Wait for first `HealReplica` dispatches (~1.5s), then observe 3.2s (~6 sweep ticks).
     let wait_first = tokio::time::Instant::now() + Duration::from_secs(4);
-    while heal_count.load(Ordering::Relaxed) == 0 {
+    while stale_heal_count.load(Ordering::Relaxed) == 0
+        || nospare_heal_count.load(Ordering::Relaxed) == 0
+    {
         assert!(
             tokio::time::Instant::now() < wait_first,
-            "expected at least one HealReplica dispatch"
+            "expected HealReplica dispatches for both streams"
         );
         sleep(Duration::from_millis(50)).await;
     }
-    let count_at_first = heal_count.load(Ordering::Relaxed);
+    let nospare_at_first = nospare_heal_count.load(Ordering::Relaxed);
     sleep(Duration::from_millis(3200)).await;
-    let total = heal_count.load(Ordering::Relaxed);
 
-    // Without H2 backoff, 3.2s / 500ms = ~6 additional RPCs; with exponential
-    // backoff (1s -> 2s -> 4s), at most 2 additional RPCs fire in 3.2s!
+    // Stream 77 (`SkippedStaleEpoch`): fenced immediately on first response ->
+    // MUST stay at exactly 1 RPC (zero further retries), and zombie appends fail
+    // fast with `ExtentSealed`.
+    assert_eq!(
+        stale_heal_count.load(Ordering::Relaxed),
+        1,
+        "SkippedStaleEpoch must fence epoch locally so no further HealReplica RPCs fire"
+    );
+    let zombie_err = pri_client
+        .append(StreamId(77), Epoch(1), Bytes::from_static(b"zombie"))
+        .await
+        .expect_err("zombie append on fenced stale epoch must fail immediately");
     assert!(
-        total - count_at_first <= 3,
-        "H2: expected exponential backoff on SkippedStaleEpoch (<=3 retries in 3.2s), got {} additional (total={})",
-        total - count_at_first,
-        total
+        matches!(
+            zombie_err,
+            common::errors::StorageError::ExtentSealed { .. }
+        ),
+        "expected ExtentSealed on fenced stale epoch, got {zombie_err:?}"
+    );
+
+    // Stream 78 (`SkippedNoSpare`): exponential backoff (1s -> 2s -> 4s) bounds
+    // retries to <= 3 over 3.2s instead of ~6 at 1 per 500ms tick.
+    let nospare_total = nospare_heal_count.load(Ordering::Relaxed);
+    assert!(
+        nospare_total - nospare_at_first <= 3,
+        "H2: expected exponential backoff on SkippedNoSpare (<=3 retries in 3.2s), got {} additional (total={})",
+        nospare_total - nospare_at_first,
+        nospare_total
     );
 
     stub_stop.store(true, Ordering::Relaxed);
