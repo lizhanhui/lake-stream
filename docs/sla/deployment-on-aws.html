@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LakeStream on AWS — RTO, RPO, and data reliability</title>
+  <style>
+    :root {
+      --ink: #1c1c1c;
+      --muted: #5c5c5c;
+      --line: #d9d9d4;
+      --bg: #f7f6f3;
+      --paper: #fff;
+      --head: #eeeae3;
+      --warn: #f4efe4;
+      --ok: #eef2ea;
+      --bad: #f6ece8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 16px/1.55 "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+    }
+    main {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 40px 24px 80px;
+      background: var(--paper);
+    }
+    header.doc {
+      border-bottom: 1px solid var(--ink);
+      padding-bottom: 16px;
+      margin-bottom: 28px;
+    }
+    .kicker {
+      margin: 0 0 8px;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 32px;
+      line-height: 1.2;
+      font-weight: 600;
+    }
+    h2 {
+      margin: 36px 0 10px;
+      font-size: 22px;
+      line-height: 1.25;
+      font-weight: 600;
+    }
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    p { margin: 0 0 12px; }
+    a { color: #1a3d6e; }
+    .meta {
+      margin: 0;
+      color: var(--muted);
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 13px;
+    }
+    nav.toc {
+      margin: 0 0 28px;
+      padding: 12px 16px;
+      background: var(--bg);
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 14px;
+    }
+    nav.toc ol { margin: 8px 0 0; padding-left: 20px; }
+    nav.toc li { margin: 2px 0; }
+    .lead { font-size: 18px; line-height: 1.45; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 8px;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.4;
+    }
+    caption {
+      caption-side: bottom;
+      padding-top: 6px;
+      text-align: left;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 7px 8px;
+      vertical-align: top;
+      text-align: left;
+    }
+    th { background: var(--head); font-weight: 600; }
+    tr.warn td { background: var(--warn); }
+    tr.ok td { background: var(--ok); }
+    tr.bad td { background: var(--bad); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    code, pre {
+      font-family: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    pre {
+      background: var(--bg);
+      padding: 12px 14px;
+      overflow-x: auto;
+      line-height: 1.45;
+      font-size: 13px;
+    }
+    ul, ol { margin: 0 0 12px; padding-left: 22px; }
+    li { margin: 4px 0; }
+    .note {
+      margin: 14px 0;
+      padding: 10px 14px;
+      border-left: 3px solid var(--ink);
+      background: var(--bg);
+      font-size: 15px;
+    }
+    footer {
+      margin-top: 40px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 13px;
+    }
+    @media print {
+      body { background: #fff; }
+      main { max-width: none; padding: 0; }
+      a { color: inherit; text-decoration: none; }
+      h2 { break-before: auto; }
+      table, pre, .note { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header class="doc">
+    <p class="kicker">LakeStream service report</p>
+    <h1>Deployment on AWS: RTO, RPO, and data reliability</h1>
+    <p class="meta">4 December 2026 · Stream replication factor 1, 2, and 3 · Single region, S3 Standard</p>
+  </header>
+
+  <nav class="toc" aria-label="Contents">
+    <strong>Contents</strong>
+    <ol>
+      <li><a href="#result">Result</a></li>
+      <li><a href="#deployment">Deployment this calculation assumes</a></li>
+      <li><a href="#model">What is being measured</a></li>
+      <li><a href="#rto">Recovery time</a></li>
+      <li><a href="#rpo">Recovery point</a></li>
+      <li><a href="#reliability">Data reliability</a></li>
+      <li><a href="#availability">Write uptime</a></li>
+      <li><a href="#publish">Figures reasonable to publish</a></li>
+      <li><a href="#sources">Sources</a></li>
+    </ol>
+  </nav>
+
+  <p class="lead" id="result">On one AWS region, RF&nbsp;=&nbsp;2 is the zero-RPO configuration with a 100&nbsp;ms active-write failover, and RF&nbsp;=&nbsp;3 is the configuration whose annual durability sits on S3. RF&nbsp;=&nbsp;1 loses the open extent on any node crash and does not fail the stream over by itself.</p>
+
+  <table>
+    <caption>Planning case: one unplanned RAM loss per ExtentNode every 30 days, <code>flush_interval_secs&nbsp;=&nbsp;60</code>, 30&nbsp;s to flush a surviving replica, 5&nbsp;min to replace a node, three warm ExtentNodes across three AZs. Durability nines are −log<sub>10</sub> of the annual fraction of acknowledged time lost, including S3’s 10<sup>−11</sup> design loss after flush.</caption>
+    <thead>
+      <tr>
+        <th></th>
+        <th>RF = 1</th>
+        <th>RF = 2, with a spare AZ</th>
+        <th>RF = 3</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="warn">
+        <th>Write RTO, active stream, TCP close</th>
+        <td>No automatic failover</td>
+        <td>≤ 100 ms (lab 26–36 ms)</td>
+        <td>Secondary 0 ms. Primary ≤ 100 ms (lab 23–33 ms)</td>
+      </tr>
+      <tr>
+        <th>Write RTO, idle primary</th>
+        <td>Stuck until that node returns</td>
+        <td>≤ 2.5 s fast profile, ≤ 10.5 s default</td>
+        <td>Same as RF = 2</td>
+      </tr>
+      <tr class="ok">
+        <th>RPO, one node or one AZ</th>
+        <td>≤ 60 s acknowledged</td>
+        <td>0 records</td>
+        <td>0 records</td>
+      </tr>
+      <tr>
+        <th>Acknowledged data lost per stream-year</th>
+        <td class="num">6.1 min</td>
+        <td class="num">8.5 ms</td>
+        <td class="num">0.15 µs on the RAM layer</td>
+      </tr>
+      <tr class="ok">
+        <th>End-to-end durability</th>
+        <td class="num">4.9 nines</td>
+        <td class="num">9.6 nines</td>
+        <td class="num">11 nines (S3)</td>
+      </tr>
+      <tr>
+        <th>Write downtime from node loss</th>
+        <td>About 1.0 h/year if the same epoch resumes. A RAM wipe stays failed closed.</td>
+        <td class="num">2.5 s/year (7.1 nines)</td>
+        <td class="num">3.1 s/year (7.0 nines)</td>
+      </tr>
+      <tr>
+        <th>Availability figure to cite</th>
+        <td>99.5% monthly (EC2 instance SLA)</td>
+        <td>99.99% monthly</td>
+        <td>99.99% monthly. A secondary AZ adds no write pause.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="deployment">Deployment this calculation assumes</h2>
+  <ul>
+    <li>One AWS region. ExtentNodes are EC2 instances, or pods on EC2, with at least one node already running in each of three Availability Zones.</li>
+    <li><code>availability_zone</code> is set per node, so <code>Allocator::select_fault_domain_diverse</code> places the replicas of a stream in different zones.</li>
+    <li>The hot extent is replicated RAM. There is no local disk WAL. A process restart, instance stop, or host loss discards that replica.</li>
+    <li>Sealed extents are uploaded to Amazon S3 Standard in the same region (design durability 99.999999999% of objects over a year, design availability 99.99%, data kept across at least three AZs).</li>
+    <li>Stream metadata (epoch, extent catalog, replica set) is in Amazon Aurora MySQL, deployed across at least two AZs. Aurora’s Multi-AZ SLA is 99.99% monthly. Failover is typically on the order of 30 seconds and blocks new seals and stream creates. Appends to an extent that is already registered keep going.</li>
+    <li>At least two stateless StreamManager processes. Only the leader runs heartbeat expiry and proactive failover. The leadership lease is 10&nbsp;s.</li>
+    <li>Storage class is S3. <code>flush_interval_secs</code> defaults to 60. <code>replication_timeout_ms</code> is 500. The primary seal probe is 100&nbsp;ms for RF&nbsp;≥&nbsp;2 and the full SM request timeout (2&nbsp;s) for RF&nbsp;=&nbsp;1. Shutdown flush budget is 30&nbsp;s.</li>
+  </ul>
+  <div class="note">
+    Two clocks are kept apart below. Failover times come from the protocol and from the three-node lab in <a href="../sla.md">docs/sla.md</a> (commit <code>b4480d8</code>), with about 15&nbsp;ms added for same-region cross-AZ RPC and an Aurora commit. Durability and the engineering uptime estimate use a planning crash rate. AWS does not publish an EC2 restart rate. The EC2 instance SLA (99.5% monthly) and the multi-AZ EC2 SLA (99.99% monthly) are credit floors, not that crash rate.
+  </div>
+
+  <h2 id="model">What is being measured</h2>
+  <p><strong>Write RTO</strong> is the gap between the last successful append ACK before a fault and the next successful ACK. <strong>Read RTO</strong> is the same gap for a successful read. <strong>RPO</strong> is acknowledged data that cannot be recovered. Bytes still in flight, not yet ACKed, are the client’s retry window and are not counted as loss.</p>
+  <p>A client ACK is returned only after a write quorum of <code>RF/2 + 1</code> replicas holds the record: the primary, plus <code>RF/2</code> secondaries.</p>
+  <table>
+    <caption>Copies of an acknowledged byte before it is flushed. Seal quorum is the number of secondaries StreamManager must hear from when the primary is unreachable: <code>fallback_seal_quorum(rf) = rf − (rf/2 + 1) + 1</code>.</caption>
+    <thead>
+      <tr>
+        <th>RF</th>
+        <th class="num">Write quorum</th>
+        <th>Where the ACK’d byte lives</th>
+        <th class="num">Seal quorum if the primary is gone</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td class="num">1</td>
+        <td>The primary only</td>
+        <td class="num">1, and there is no secondary to answer</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td class="num">2</td>
+        <td>Primary and the only secondary</td>
+        <td class="num">1 secondary</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td class="num">2</td>
+        <td>Primary and at least one secondary. The other secondary usually applies the same batch within a replication round-trip.</td>
+        <td class="num">2 secondaries</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>If fewer secondaries answer than the seal quorum, StreamManager does not advance the epoch. That is fail-closed: the log is not silently shortened. For RF&nbsp;=&nbsp;3, sealing only one secondary would leave the dead primary and the other secondary able to form a write quorum, so a single secondary response is rejected.</p>
+  <p>Time-based seal limits how long an acknowledged byte stays only in RAM. On a stream that seals because of the flush interval, the open extent’s age at a random crash is treated as uniform on <code>[0, T]</code>, so the average loss is <code>T/2</code>. Streams that roll extents on size lose less than this bound. The figures below are the slow-stream bound.</p>
+
+  <h2 id="rto">Recovery time</h2>
+  <p>Lab write gaps below are the min/median/max inter-ACK gaps from <a href="../sla.md">docs/sla.md</a> at <code>b4480d8</code>, across 24 failover runs. Those runs lost 0 of 461,702 acknowledged records. The AWS column is the lab result plus about 15&nbsp;ms on paths that wait for cross-AZ RPC and an Aurora commit. Paths driven by a timer (the 100&nbsp;ms primary probe, the 500&nbsp;ms replication timeout, and the heartbeat) do not grow with round-trip time.</p>
+  <p>Heartbeat profiles: fast is <code>heartbeat_interval_ms = 1000</code> and <code>heartbeat_check_interval_ms = 1000</code>. Default is 5000 and 3000. Idle-primary detection is about <code>1.5 × heartbeat + check</code>, which is why the goals are 2.5&nbsp;s and 10.5&nbsp;s. The lab came in faster (about 1.2&nbsp;s and 6.2&nbsp;s).</p>
+
+  <table>
+    <caption>Client-visible recovery. “Spare” means a warm ExtentNode in a third AZ that is not already a replica of that stream.</caption>
+    <thead>
+      <tr>
+        <th>Failure</th>
+        <th>RF = 1</th>
+        <th>RF = 2 with a spare</th>
+        <th>RF = 3</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="warn">
+        <td>Active write, TCP close or <code>SIGKILL</code></td>
+        <td>No automatic failover. The 2&nbsp;s primary probe fails, seal quorum has nobody to ask, and the epoch stays put.</td>
+        <td>≤ 100 ms. Lab, fast profile: primary 26/27/30&nbsp;ms, secondary 31/34/36&nbsp;ms. Default profile: 26/27/29&nbsp;ms and 29/30/36&nbsp;ms.</td>
+        <td>Secondary: 0&nbsp;ms failover (lab write gap 4–6&nbsp;ms, inside normal latency). Primary: ≤ 100&nbsp;ms. Lab 23/24/27&nbsp;ms fast, 24/27/28&nbsp;ms default.</td>
+      </tr>
+      <tr class="warn">
+        <td>Active write, host disappears with no TCP reset</td>
+        <td>Same stuck state after the 2&nbsp;s probe.</td>
+        <td>Secondary about 530&nbsp;ms, when the first <code>replication_timeout_ms</code> fires <code>HealReplica</code>. Primary about 150–200&nbsp;ms (100&nbsp;ms probe, then secondary seal, MySQL, <code>RegisterExtent</code>).</td>
+        <td>Secondary: 0&nbsp;ms. The other secondary still completes quorum. Primary: about 150–200&nbsp;ms.</td>
+      </tr>
+      <tr>
+        <td>Idle stream, primary dead</td>
+        <td>Stuck until that ExtentNode returns with the epoch still intact.</td>
+        <td>≤ 2.5&nbsp;s fast (lab 1.20–1.24&nbsp;s). ≤ 10.5&nbsp;s default (lab 6.22&nbsp;s).</td>
+        <td>Same as RF = 2.</td>
+      </tr>
+      <tr>
+        <td>Idle stream, secondary dead</td>
+        <td>—</td>
+        <td>≤ 300&nbsp;ms. The primary’s downstream reader sees EOF and calls <code>HealReplica</code>. Lab 60–237&nbsp;ms fast, 55–57&nbsp;ms default.</td>
+        <td>0&nbsp;ms. Quorum stays intact, so the idle secondary is not evacuated.</td>
+      </tr>
+      <tr class="warn">
+        <td>One AZ unreachable, warm ExtentNodes in the other AZs</td>
+        <td>If the only replica was in that AZ, writes stay down and the open extent is unrecoverable.</td>
+        <td>Same as one replica crash, because the spare is already up.</td>
+        <td>Secondary AZ: 0&nbsp;ms. Primary AZ: same as a primary crash. Restoring the third copy on rejoin is about 40&nbsp;ms (lab restart gap 32–40&nbsp;ms) with 0 client write errors.</td>
+      </tr>
+      <tr>
+        <td>RF = 2 with only the two replica nodes</td>
+        <td>—</td>
+        <td><code>HealReplica</code> returns <code>SkippedNoSpare</code>. Writes pause until a node comes back. Quorum equals RF, so a single loss is a full pause.</td>
+        <td>—</td>
+      </tr>
+      <tr>
+        <td>Tail read</td>
+        <td>Follows the single node.</td>
+        <td>≤ 50&nbsp;ms (lab about 20&nbsp;ms).</td>
+        <td>≤ 50&nbsp;ms, and 0&nbsp;ms while any replica of the tail is still up.</td>
+      </tr>
+      <tr>
+        <td>Read of a flushed extent</td>
+        <td colspan="3">Any live ExtentNode can read the object from S3. Cold-read availability follows S3 Standard’s 99.99% design availability plus one healthy ExtentNode.</td>
+      </tr>
+      <tr>
+        <td>StreamManager leader crash</td>
+        <td colspan="3">Appends on an already-registered extent continue (0&nbsp;ms data-plane RTO). Create, seal, and idle-stream failover wait for a new leader: ≤ 13&nbsp;s default (10&nbsp;s lease + 3&nbsp;s check), ≤ 11&nbsp;s on the fast profile.</td>
+      </tr>
+      <tr>
+        <td>Aurora failover</td>
+        <td colspan="3">Open-extent appends continue. New seals and creates stall for the Aurora failover, typically on the order of 30&nbsp;s. A node failure that happens during that window cannot seal until Aurora accepts writes again.</td>
+      </tr>
+      <tr class="ok">
+        <td>Graceful <code>SIGTERM</code></td>
+        <td>The live primary can still be sealed and flushed. RPO is 0 if the shutdown flush finishes within 30&nbsp;s. A later restart with empty RAM does not, by itself, open a new epoch.</td>
+        <td>RPO 0. Lab write gap, fast profile: primary 20/20/21&nbsp;ms, secondary 24/28/39&nbsp;ms.</td>
+        <td>RPO 0. Lab: primary 18&nbsp;ms, secondary 4–5&nbsp;ms (0&nbsp;ms failover).</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>The active primary path in the lab is roughly: TCP EOF at +0.4&nbsp;ms, StreamManager gets <code>Connection refused</code> or <code>UnknownStream</code> by +2.5&nbsp;ms, secondary seal by +2.8&nbsp;ms, Aurora/MySQL epoch bump and parallel <code>RegisterExtent</code> by about +15&nbsp;ms, and the client retries with no sleep because the seal response already carries the new epoch and primary. On AWS the MySQL step is an Aurora commit across AZs, which is the main reason for the 15&nbsp;ms allowance. The ≤&nbsp;100&nbsp;ms goal still covers that.</p>
+
+  <h2 id="rpo">Recovery point</h2>
+  <table>
+    <caption>Acknowledged data. Unacked in-flight appends are retried by the client and can be duplicated; they are outside this table.</caption>
+    <thead>
+      <tr>
+        <th>Failure</th>
+        <th>RF = 1</th>
+        <th>RF = 2</th>
+        <th>RF = 3</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="warn">
+        <td>One ExtentNode crash, or one AZ, replicas in different AZs</td>
+        <td>≤ <code>flush_interval_secs</code> (default 60&nbsp;s). The open extent existed on that node alone.</td>
+        <td>0. The surviving replica seals and StreamManager issues an immediate flush of the sealed extent.</td>
+        <td>0. One AZ removes one replica. Write quorum was two copies, and both remaining nodes are still up when the lost AZ was a secondary. When the lost AZ was the primary, both secondaries answer the seal and the higher watermark is kept.</td>
+      </tr>
+      <tr class="bad">
+        <td>Every RAM copy of the open extent is destroyed before the survivor flush completes</td>
+        <td>Same as the row above. The first copy was the only copy.</td>
+        <td>≤ one flush interval. Both replicas have to die inside the flush window (planning value 30&nbsp;s).</td>
+        <td>≤ one flush interval, and only when every replica that had stored the ACK is gone. If one holder still has RAM, the data is still there. If seal quorum cannot be formed, the epoch does not advance and the log is not truncated over the hole.</td>
+      </tr>
+      <tr>
+        <td>After <code>UpdateExtentFlushed</code></td>
+        <td colspan="3">S3 Standard. Design durability 11 nines per year. RF no longer changes this term. A region-level loss of S3 takes the object with it unless the bucket is replicated cross-region.</td>
+      </tr>
+      <tr>
+        <td>Whole region restarts and wipes RAM</td>
+        <td colspan="3">Hot RPO is one flush interval at every RF. Replication factor does not protect a failure that hits every replica at once. Flushed bytes survive if S3 in that region survives.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="reliability">Data reliability</h2>
+  <p>Once a byte is flushed, its annual loss probability is S3’s design figure, 10<sup>−11</sup>, at every RF. Before that, loss is the chance that every RAM replica holding the byte is destroyed during its exposure. The planning rate is one unplanned RAM loss per ExtentNode every 30 days (λ&nbsp;=&nbsp;12.2 events per node per year). That stands in for crashes, OOMs, and host retirements. It is not an AWS statistic. A 7-day and a 90-day interval are shown so the result can be scaled.</p>
+  <p>After the first replica of an RF&nbsp;≥&nbsp;2 stream dies, a survivor must upload the sealed extent. The planning window for that upload is W&nbsp;=&nbsp;30&nbsp;s, which covers detection, the epoch bump, and a same-region S3 PUT of a modest extent with a retry. Independent AZ-wide RAM wipes are modeled separately at 0.1 per AZ per year (about once in 10 years).</p>
+
+  <h3>Formulas</h3>
+  <p>Y&nbsp;=&nbsp;31,557,600&nbsp;s (365.25 days). T is <code>flush_interval_secs</code>. Expected acknowledged seconds lost per stream-year:</p>
+  <pre>RF = 1:              λ · (T / 2)
+RF = 2:              2 · λ² · (W / Y) · (T / 2)
+RF = 3, caught up:   3 · λ · (λ · W / Y)² · (T / 2)
+
+end-to-end annual loss fraction = (lost seconds) / Y + 10⁻¹¹
+nines = −log10(fraction)</pre>
+  <p>RF&nbsp;=&nbsp;2 loses data only when the second replica dies inside W after the first. At the planning rate and T&nbsp;=&nbsp;60 that is 2.8×10<sup>−4</sup> events per year, about once in 3,500 years, and each event takes half a flush interval (30&nbsp;s) on average: 8.5&nbsp;ms per year. RF&nbsp;=&nbsp;3, once the third replica has applied the append, needs both survivors to die inside that same window. The RAM layer alone is then 14.3 nines (1.5×10<sup>−7</sup>&nbsp;s/year), which is stronger than S3, so the published number is 11 nines. For the last round-trip, before the slower secondary applies the batch, that byte is on two copies and matches the RF&nbsp;=&nbsp;2 line. A secondary that stays stalled is healed after <code>secondary_heal_grace_secs</code> (default 5&nbsp;s); during the stall, durability matches RF&nbsp;=&nbsp;2.</p>
+  <p>An independent AZ failure adds about 3&nbsp;s/year of loss at RF&nbsp;=&nbsp;1 (0.1&nbsp;×&nbsp;30&nbsp;s) and well under a millisecond per year at RF&nbsp;=&nbsp;2 or RF&nbsp;=&nbsp;3, because one AZ does not hold every copy when replicas are spread across zones. Node crashes dominate the RF&nbsp;=&nbsp;1 and RF&nbsp;=&nbsp;2 totals. A correlated regional restart is the separate row in the RPO table, not this Poisson model.</p>
+
+  <h3>Planning case</h3>
+  <table>
+    <caption>T&nbsp;=&nbsp;60&nbsp;s, W&nbsp;=&nbsp;30&nbsp;s, λ&nbsp;=&nbsp;12.175 / node / year (MTTF 30 days). “RAM nines” ignore S3. “End to end” adds 10<sup>−11</sup>.</caption>
+    <thead>
+      <tr>
+        <th>RF</th>
+        <th class="num">Expected loss / stream-year</th>
+        <th class="num">RAM-only nines</th>
+        <th class="num">End-to-end nines</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="warn">
+        <td>1</td>
+        <td class="num">6.1 min (365 s)</td>
+        <td class="num">4.94</td>
+        <td class="num">4.94</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td class="num">8.5 ms</td>
+        <td class="num">9.57</td>
+        <td class="num">9.56</td>
+      </tr>
+      <tr class="ok">
+        <td>3, third replica caught up</td>
+        <td class="num">0.15 µs</td>
+        <td class="num">14.33</td>
+        <td class="num">11.00</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Sensitivity</h3>
+  <table>
+    <caption>End-to-end nines, and expected acknowledged loss, if the crash interval or the flush interval changes. Repair window stays 30&nbsp;s. Shorter flushes cut RF&nbsp;=&nbsp;1 loss in proportion to T. They also cut RF&nbsp;=&nbsp;2 loss, because each double failure destroys a shorter extent. RF&nbsp;=&nbsp;3 stays on the S3 ceiling except on the crashiest row, where it dips to 10.98.</caption>
+    <thead>
+      <tr>
+        <th>Node RAM-loss interval</th>
+        <th class="num">Flush</th>
+        <th>RF = 1</th>
+        <th>RF = 2</th>
+        <th>RF = 3 caught up</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>7 days (λ = 52.2 / year)</td>
+        <td class="num">60 s</td>
+        <td>4.3 nines · 26 min</td>
+        <td>8.3 nines · 155 ms</td>
+        <td>11.0 nines · 12 µs</td>
+      </tr>
+      <tr>
+        <td>7 days</td>
+        <td class="num">10 s</td>
+        <td>5.1 nines · 4.3 min</td>
+        <td>9.1 nines · 26 ms</td>
+        <td>11.0 nines</td>
+      </tr>
+      <tr>
+        <td>30 days (planning)</td>
+        <td class="num">60 s</td>
+        <td>4.9 nines · 6.1 min</td>
+        <td>9.6 nines · 8.5 ms</td>
+        <td>11.0 nines · 0.15 µs</td>
+      </tr>
+      <tr>
+        <td>30 days</td>
+        <td class="num">10 s</td>
+        <td>5.7 nines · 61 s</td>
+        <td>10.3 nines · 1.4 ms</td>
+        <td>11.0 nines</td>
+      </tr>
+      <tr>
+        <td>90 days (λ = 4.06 / year)</td>
+        <td class="num">60 s</td>
+        <td>5.4 nines · 2.0 min</td>
+        <td>10.4 nines · 0.94 ms</td>
+        <td>11.0 nines</td>
+      </tr>
+      <tr>
+        <td>90 days</td>
+        <td class="num">10 s</td>
+        <td>6.2 nines · 20 s</td>
+        <td>10.8 nines · 0.16 ms</td>
+        <td>11.0 nines</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="availability">Write uptime</h2>
+  <p>With one warm ExtentNode already running in each of three AZs, an RF&nbsp;=&nbsp;2 or RF&nbsp;=&nbsp;3 stream is unable to accept writes when fewer than two of those three nodes are up. Single-node failures are a short failover gap, not the whole replacement. The model uses a 5&nbsp;minute replacement (R&nbsp;=&nbsp;300&nbsp;s) and a 50&nbsp;ms gap per replica failure (g&nbsp;=&nbsp;0.05&nbsp;s). The 50&nbsp;ms is a planning average: lab secondary loss at RF&nbsp;=&nbsp;3 is 0&nbsp;ms while the node is gone and about 40&nbsp;ms when it rejoins and the stream re-expands.</p>
+  <pre>u = λ · R / Y
+time with fewer than 2 of 3 nodes up = (3 · (1 − u) · u² + u³) · Y
+
+RF = 1 downtime = λ · R
+RF = 2 downtime = overlap + 2 · λ · g
+RF = 3 downtime = overlap + 3 · λ · g</pre>
+  <p>RF&nbsp;=&nbsp;1’s formula counts time until the node is back. It describes a restart that finds the epoch still writable. A hard crash discards RAM, the seal cannot be completed, and the stream stays down until someone intervenes. Treat the RF&nbsp;=&nbsp;1 hours as a lower bound on the outage, and cite the EC2 instance SLA (99.5% monthly) as the contractual number.</p>
+
+  <table>
+    <caption>Expected write downtime per year from ExtentNode RAM loss, at T-independent availability. Flush interval does not appear. Overlap at the planning rate is 1.3&nbsp;s/year; the rest is failover gaps.</caption>
+    <thead>
+      <tr>
+        <th>Node RAM-loss interval</th>
+        <th class="num">RF = 1</th>
+        <th class="num">RF = 2 with spare</th>
+        <th class="num">RF = 3</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="warn">
+        <td>7 days</td>
+        <td class="num">4.3 h · 3.3 nines</td>
+        <td class="num">29 s · 6.0 nines</td>
+        <td class="num">31 s · 6.0 nines</td>
+      </tr>
+      <tr>
+        <td>30 days (planning)</td>
+        <td class="num">1.0 h · 3.9 nines</td>
+        <td class="num">2.5 s · 7.1 nines</td>
+        <td class="num">3.1 s · 7.0 nines</td>
+      </tr>
+      <tr class="ok">
+        <td>90 days</td>
+        <td class="num">20 min · 4.4 nines</td>
+        <td class="num">0.55 s · 7.8 nines</td>
+        <td class="num">0.75 s · 7.6 nines</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Those 7-nine figures are an engineering estimate against independent node loss with warm spares. They are not an AWS contractual SLA. A customer availability number of 99.99% monthly (about 4.4 minutes of credit budget) sits well above this model for RF&nbsp;=&nbsp;2 and RF&nbsp;=&nbsp;3, and it lines up with the multi-AZ EC2 SLA and the Aurora Multi-AZ SLA. Cold reads remain capped by S3’s 99.99% design availability.</p>
+  <p>Without a spare, RF&nbsp;=&nbsp;2 is down whenever either replica is down. At the planning rate and a 5&nbsp;minute replacement that is on the order of two hours per year, near 99.98%, which misses a 99.99% target. RF&nbsp;=&nbsp;3 on exactly three nodes does not need a fourth node for this math: one node down still leaves a quorum of two.</p>
+
+  <h2 id="publish">Figures reasonable to publish</h2>
+  <table>
+    <caption>Customer-facing statement for the deployment in this report. The durability column is the planning case (30-day RAM-loss interval, 60&nbsp;s flush).</caption>
+    <thead>
+      <tr>
+        <th></th>
+        <th>RF = 1</th>
+        <th>RF = 2</th>
+        <th>RF = 3</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th>Write RTO, one EN or one AZ, active stream</th>
+        <td>Best effort. Operator recovery after a hard crash.</td>
+        <td>≤ 100 ms, provided a spare node is up in another AZ</td>
+        <td>0 ms for a secondary. ≤ 100 ms for the primary.</td>
+      </tr>
+      <tr>
+        <th>Idle primary RTO</th>
+        <td>Best effort</td>
+        <td>≤ 10.5 s default, ≤ 2.5 s fast</td>
+        <td>≤ 10.5 s default, ≤ 2.5 s fast</td>
+      </tr>
+      <tr>
+        <th>RPO, one EN or one AZ</th>
+        <td>60 s</td>
+        <td>0</td>
+        <td>0</td>
+      </tr>
+      <tr>
+        <th>Durability of acknowledged bytes</th>
+        <td>4.9 nines at the planning crash rate</td>
+        <td>9.6 nines at the planning crash rate</td>
+        <td>11 nines (S3), once the third replica has applied the append</td>
+      </tr>
+      <tr>
+        <th>Write availability to offer</th>
+        <td>99.5% monthly</td>
+        <td>99.99% monthly, with at least three ExtentNodes across three AZs</td>
+        <td>99.99% monthly. Losing a secondary AZ does not pause writes.</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="note">
+    Placement is part of the result. These RF&nbsp;=&nbsp;2 and RF&nbsp;=&nbsp;3 numbers hold when each node registers its own Availability Zone and RF&nbsp;=&nbsp;2 has a third live ExtentNode. Replicas placed in one zone share that zone’s fate, and the single-AZ RPO goes back to one flush interval. Two nodes at RF&nbsp;=&nbsp;2 pause the stream for the whole replacement.
+  </div>
+
+  <h2 id="sources">Sources</h2>
+  <ul>
+    <li>LakeStream failover measurements, quorum, and flush defaults: <a href="../sla.md">docs/sla.md</a> and <a href="../design.md">docs/design.md</a>. Lab cluster at <code>b4480d8</code>. Write quorum and <code>fallback_seal_quorum</code> are implemented in <code>components/stream-manager/src/store.rs</code>. Default <code>flush_interval_secs</code> is 60 and <code>replication_timeout_ms</code> is 500 in <code>components/common/src/config.rs</code>. The primary seal probe is 100&nbsp;ms for RF&nbsp;≥&nbsp;2 (<code>PRIMARY_SEAL_PROBE_TIMEOUT</code>).</li>
+    <li>Amazon EC2 Service Level Agreement, last updated 25 May 2022: 99.5% monthly for a single instance, 99.99% monthly for instances deployed across two or more AZs in a region. <a href="https://aws.amazon.com/compute/sla/">aws.amazon.com/compute/sla</a>.</li>
+    <li>Amazon S3 data protection: S3 Standard is designed for 99.999999999% durability and 99.99% availability of objects over a given year, stored across a minimum of three AZs. <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/DataDurability.html">Data protection in Amazon S3</a>.</li>
+    <li>Amazon Aurora Service Level Agreement, last updated 12 March 2025: 99.99% monthly for a cluster deployed across two or more AZs. <a href="https://aws.amazon.com/rds/aurora/sla/">aws.amazon.com/rds/aurora/sla</a>.</li>
+  </ul>
+
+  <footer>
+    <p>Planning crash rate, 30&nbsp;s survivor-flush window, 5&nbsp;minute node replacement, and the 15&nbsp;ms AWS latency allowance are model inputs. They are not measurements from an AWS region and they are not EC2 failure statistics. Recompute the durability table by changing λ and T in the formulas above.</p>
+  </footer>
+</main>
+</body>
+</html>
