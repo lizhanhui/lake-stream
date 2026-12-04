@@ -553,6 +553,8 @@ mod tests {
                 request_id: 1,
                 stream_id: StreamId(7),
                 epoch: Epoch(3),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             None,
         );
@@ -561,6 +563,8 @@ mod tests {
                 request_id: 2,
                 stream_id: StreamId(7),
                 epoch: Epoch(4),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             None,
         );

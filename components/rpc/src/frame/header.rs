@@ -29,6 +29,10 @@ pub enum VariableHeader {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
+        /// Number of logical offsets spanned by this entry (1-based `>= 1`).
+        offset_span: u32,
+        /// `0` = server-assigned monotonic `LogAppendTime`; `> 0` = client `CreateTime`.
+        timestamp_ms: u64,
     },
     AppendAck {
         request_id: u32,
@@ -36,6 +40,7 @@ pub enum VariableHeader {
         epoch: Epoch,
         extent_id: ExtentId,
         offset: Offset,
+        offset_span: u32,
         timestamp_ms: u64,
     },
     AppendAckError {
@@ -45,23 +50,24 @@ pub enum VariableHeader {
         extent_id: ExtentId,
         error_code: ErrorCode,
     },
-    /// Batched append frame whose bulk payload contains `record_count` contiguous
-    /// client-formatted records (`[len: u32 BE][payload]...`).
+    /// Batched append frame whose bulk payload contains `entry_count` contiguous
+    /// universally framed entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`).
     AppendBatch {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
-        record_count: u32,
+        entry_count: u32,
     },
     /// Batch append acknowledgement returning the first assigned offset (`base_offset`),
-    /// total `record_count`, and the Primary-assigned `timestamp_ms`; record `i` received `base_offset + i`.
+    /// total `entry_count`, total logical `offset_span`, and the Primary-assigned `timestamp_ms`.
     AppendBatchAck {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
         base_offset: Offset,
-        record_count: u32,
+        entry_count: u32,
+        offset_span: u32,
         timestamp_ms: u64,
     },
     Read {
@@ -69,7 +75,11 @@ pub enum VariableHeader {
         stream_id: StreamId,
         extent_id: ExtentId,
         offset: Offset,
-        count: u32,
+        max_entries: u32,
+        /// Exclusive logical offset upper bound (`0` = unbounded).
+        max_offset: u64,
+        /// Byte ceiling for bulk payload (`0` = server default 32 MiB cap).
+        max_bytes: u32,
         /// Optional S3 object key supplied by callers (e.g. `ClusterClient::read`)
         /// for `Flushed` extents so any live ExtentNode can serve cold reads statelessly.
         s3_key: Option<String>,
@@ -77,8 +87,9 @@ pub enum VariableHeader {
     ReadResp {
         request_id: u32,
         stream_id: StreamId,
-        offset: Offset,
-        count: u32,
+        /// Actual floor-aligned base offset of the first emitted entry.
+        base_offset: Offset,
+        entry_count: u32,
     },
     ReadRespError {
         request_id: u32,
@@ -365,18 +376,21 @@ pub enum VariableHeader {
         epoch: Epoch,
         offset: Offset,
         byte_pos: u64,
+        offset_span: u32,
         timestamp_ms: u64,
     },
     /// Batched primary→secondary replication frame whose bulk payload is a single
-    /// contiguous zero-copy arena slice (`[len: u32 BE][timestamp_ms: u64 BE][payload]...`)
-    /// of `record_count` records.
+    /// contiguous zero-copy arena slice
+    /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
+    /// containing `entry_count` entries spanning `offset_span` logical offsets.
     ForwardBatch {
         stream_id: StreamId,
         extent_id: ExtentId,
         epoch: Epoch,
         start_offset: Offset,
         start_byte_pos: u64,
-        record_count: u32,
+        entry_count: u32,
+        offset_span: u32,
     },
     /// Init-extent notification (Forward, flag=0x01). No payload, no response.
     /// Sent once by primary when it starts using a new extent,

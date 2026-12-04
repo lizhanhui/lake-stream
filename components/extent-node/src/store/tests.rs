@@ -132,6 +132,8 @@ async fn create_and_append() {
                     request_id: 2,
                     stream_id: sid,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"hello")),
             ),
@@ -154,6 +156,8 @@ async fn append_to_unknown_stream() {
                     request_id: 1,
                     stream_id: StreamId(999),
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"fail")),
             ),
@@ -183,6 +187,8 @@ async fn append_to_sealed_stream_reports_extent_id() {
                     request_id: 2,
                     stream_id: sid,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"sealed")),
             ),
@@ -210,6 +216,8 @@ async fn append_read_query_offset() {
                         request_id: 10 + i,
                         stream_id: sid,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
                 ),
@@ -246,7 +254,9 @@ async fn append_read_query_offset() {
                     stream_id: sid,
                     extent_id: ExtentId(1),
                     offset: Offset(0),
-                    count: 3,
+                    max_entries: 3,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -263,8 +273,10 @@ async fn append_read_query_offset() {
     for i in 0..3 {
         let len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
         let ts = u64::from_be_bytes(payload[4..12].try_into().unwrap());
+        let span = u32::from_be_bytes(payload[12..16].try_into().unwrap());
         assert!(ts > 0);
-        payload = &payload[12..];
+        assert_eq!(span, 1);
+        payload = &payload[16..];
         let msg = &payload[..len];
         assert_eq!(msg, format!("msg{i}").as_bytes());
         payload = &payload[len..];
@@ -280,7 +292,9 @@ async fn append_read_query_offset() {
                     stream_id: sid,
                     extent_id: ExtentId(1),
                     offset: Offset(1),
-                    count: 1,
+                    max_entries: 1,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -298,7 +312,7 @@ async fn append_read_query_offset() {
         resp_payload[2],
         resp_payload[3],
     ]) as usize;
-    assert_eq!(&resp_payload[12..12 + len], b"msg1");
+    assert_eq!(&resp_payload[16..16 + len], b"msg1");
 }
 
 #[tokio::test]
@@ -453,6 +467,8 @@ async fn register_extent_uses_wire_start_offset_on_fresh_node() {
                     request_id: 2,
                     stream_id: StreamId(42),
                     epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"hello")),
             ),
@@ -478,6 +494,8 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
                     request_id: 2,
                     stream_id: sid,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"old")),
             ),
@@ -518,6 +536,8 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
                     request_id: 4,
                     stream_id: sid,
                     epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"new")),
             ),
@@ -668,6 +688,8 @@ async fn secondary_rejects_client_append_without_mutation() {
                     request_id: 2,
                     stream_id,
                     epoch: Epoch(7),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"must not be written")),
             ),
@@ -733,6 +755,8 @@ async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
                     request_id: 2,
                     stream_id,
                     epoch: Epoch(4),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"must not be written")),
             ),
@@ -769,6 +793,7 @@ async fn forward_rejects_primary_role_without_mutation() {
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"must not replicate into primary")),
@@ -904,6 +929,8 @@ async fn batch_append_secondary_returns_not_primary_without_mutation() {
                 request_id: 1,
                 stream_id,
                 epoch: Epoch(7),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             Some(Bytes::from_static(b"a")),
         ),
@@ -912,6 +939,8 @@ async fn batch_append_secondary_returns_not_primary_without_mutation() {
                 request_id: 2,
                 stream_id,
                 epoch: Epoch(7),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             Some(Bytes::from_static(b"b")),
         ),
@@ -939,6 +968,8 @@ async fn mixed_epoch_batch_validates_each_frame() {
                 request_id: 1,
                 stream_id,
                 epoch: Epoch(3),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             Some(Bytes::from_static(b"accepted")),
         ),
@@ -947,6 +978,8 @@ async fn mixed_epoch_batch_validates_each_frame() {
                 request_id: 2,
                 stream_id,
                 epoch: Epoch(4),
+                offset_span: 1,
+                timestamp_ms: 0,
             },
             Some(Bytes::from_static(b"rejected")),
         ),
@@ -983,6 +1016,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
                     epoch: Epoch(7),
                     offset: Offset(2),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"gap")),
@@ -1060,6 +1094,7 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
                     epoch: Epoch(7),
                     offset: Offset(0),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"only-prefix")),
@@ -1146,6 +1181,8 @@ async fn register_extent_then_append_rf1() {
                     request_id: 2,
                     stream_id: StreamId(10),
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"hello standalone")),
             ),
@@ -1205,6 +1242,8 @@ async fn primary_append_defers_and_broadcasts() {
                     request_id: 2,
                     stream_id: StreamId(10),
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"broadcast msg")),
             ),
@@ -1298,6 +1337,7 @@ async fn secondary_returns_watermark() {
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"forwarded msg")),
@@ -1337,6 +1377,7 @@ async fn secondary_withholds_watermark_after_forward_gap() {
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"msg0")),
@@ -1356,6 +1397,7 @@ async fn secondary_withholds_watermark_after_forward_gap() {
                     epoch: Epoch(0),
                     offset: Offset(2),
                     byte_pos: 16,
+                    offset_span: 1,
                     timestamp_ms: 1002,
                 },
                 Some(Bytes::from_static(b"msg2")),
@@ -1388,7 +1430,8 @@ async fn cumulative_ack_drains_multiple_pending() {
             epoch: Epoch(0),
             response_tx: resp_tx.clone(),
             assigned_offset: i,
-            record_count: 0,
+            entry_count: 0,
+            offset_span: 1,
             timestamp_ms: 1000 + i,
             created_at: fastant::Instant::now(),
         });
@@ -1446,7 +1489,8 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 0,
-        record_count: 0,
+        entry_count: 0,
+        offset_span: 1,
         timestamp_ms: 1000,
         created_at: fastant::Instant::now(),
     });
@@ -1460,7 +1504,8 @@ async fn pending_ack_timeout() {
         epoch: Epoch(0),
         response_tx: resp_tx.clone(),
         assigned_offset: 1,
-        record_count: 0,
+        entry_count: 0,
+        offset_span: 1,
         timestamp_ms: 1001,
         created_at: fastant::Instant::now(),
     });
@@ -1516,6 +1561,8 @@ async fn concurrent_multi_stream_appends() {
                                 request_id: seq as u32,
                                 stream_id: sid,
                                 epoch: Epoch(0),
+                                offset_span: 1,
+                                timestamp_ms: 0,
                             },
                             Some(Bytes::from(payload_data.clone())),
                         ),
@@ -1591,7 +1638,9 @@ async fn concurrent_multi_stream_appends() {
                         stream_id: sid,
                         extent_id: ExtentId(1),
                         offset: Offset(0),
-                        count: 100,
+                        max_entries: 100,
+                        max_offset: 0,
+                        max_bytes: 0,
                         s3_key: None,
                     },
                     None,
@@ -1613,7 +1662,7 @@ async fn concurrent_multi_stream_appends() {
         ]) as usize;
         assert_eq!(len, PAYLOAD_SIZE, "task {task_idx}: payload size mismatch");
         assert_eq!(
-            resp_payload[12], expected_byte,
+            resp_payload[16], expected_byte,
             "task {task_idx}: payload content mismatch"
         );
     }
@@ -1672,6 +1721,8 @@ async fn concurrent_readers_and_writers_different_streams() {
                             request_id: j,
                             stream_id: sid,
                             epoch: Epoch(0),
+                            offset_span: 1,
+                            timestamp_ms: 0,
                         },
                         Some(Bytes::from(format!("pre-{j}"))),
                     ),
@@ -1698,6 +1749,8 @@ async fn concurrent_readers_and_writers_different_streams() {
                                 request_id: seq as u32,
                                 stream_id: sid,
                                 epoch: Epoch(0),
+                                offset_span: 1,
+                                timestamp_ms: 0,
                             },
                             Some(Bytes::from_static(b"write-payload")),
                         ),
@@ -1723,7 +1776,9 @@ async fn concurrent_readers_and_writers_different_streams() {
                                 stream_id: sid,
                                 extent_id: ExtentId(1),
                                 offset: Offset(0),
-                                count: 10,
+                                max_entries: 10,
+                                max_offset: 0,
+                                max_bytes: 0,
                                 s3_key: None,
                             },
                             None,
@@ -1803,6 +1858,8 @@ async fn concurrent_appends_same_stream() {
                                 request_id: seq as u32,
                                 stream_id: sid,
                                 epoch: Epoch(0),
+                                offset_span: 1,
+                                timestamp_ms: 0,
                             },
                             Some(Bytes::from(format!("t{task_idx}-m{seq}"))),
                         ),
@@ -1885,7 +1942,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
     assert!(!reg.is_error_response());
 
     for i in 0u32..2 {
-        let byte_pos = i as u64 * 16;
+        let byte_pos = i as u64 * 20;
         let resp = store
             .handle_frame(
                 Frame::new(
@@ -1895,6 +1952,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                         epoch: Epoch(0),
                         offset: Offset(i as u64),
                         byte_pos,
+                        offset_span: 1,
                         timestamp_ms: 1000 + i as u64,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
@@ -1931,7 +1989,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
     }
 
     for i in 2u32..4 {
-        let byte_pos = i as u64 * 16;
+        let byte_pos = i as u64 * 20;
         let resp = store
             .handle_frame(
                 Frame::new(
@@ -1941,6 +1999,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                         epoch: Epoch(0),
                         offset: Offset(i as u64),
                         byte_pos,
+                        offset_span: 1,
                         timestamp_ms: 1000 + i as u64,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
@@ -1962,7 +2021,8 @@ async fn secondary_accepts_forwarded_append_after_seal() {
                     extent_id: ExtentId(50),
                     epoch: Epoch(0),
                     offset: Offset(4),
-                    byte_pos: 64,
+                    byte_pos: 80,
+                    offset_span: 1,
                     timestamp_ms: 1004,
                 },
                 Some(Bytes::from_static(b"should-fail")),
@@ -1989,6 +2049,8 @@ async fn handle_seal_is_idempotent() {
                         request_id: 10 + i,
                         stream_id: sid,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("msg{i}"))),
                 ),
@@ -2073,6 +2135,8 @@ async fn append_with_stale_epoch_returns_epoch_stale() {
                     request_id: 10,
                     stream_id: sid,
                     epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"stale")),
             ),
@@ -2097,6 +2161,8 @@ async fn append_with_epoch_zero_bypasses_epoch_check() {
                     request_id: 10,
                     stream_id: sid,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"wildcard")),
             ),
@@ -2120,6 +2186,8 @@ async fn append_with_matching_epoch_succeeds() {
                     request_id: 10,
                     stream_id: sid,
                     epoch: Epoch(3),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"correct")),
             ),
@@ -2144,6 +2212,8 @@ async fn append_n(store: &ExtentNodeStore, sid: StreamId, n: u32) -> Offset {
                         request_id: 100 + i,
                         stream_id: sid,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("rec{i}"))),
                 ),
@@ -2522,7 +2592,7 @@ async fn seal_commit_corrects_higher_offset() {
         assert!(sealed, "extent should still be sealed after SealCommit");
         // committed_offset is unchanged (5 records were written).
         let count = stream
-            .with_extent(ExtentId(1), |ext| ext.message_count())
+            .with_extent(ExtentId(1), |ext| ext.offset_span())
             .unwrap();
         assert_eq!(
             count, 5,
@@ -2567,7 +2637,7 @@ async fn seal_commit_seals_active_extent() {
             .unwrap();
         assert!(sealed, "extent should be sealed after SealExtentNodeCommit");
         let count = stream
-            .with_extent(ExtentId(1), |ext| ext.message_count())
+            .with_extent(ExtentId(1), |ext| ext.offset_span())
             .unwrap();
         assert_eq!(count, 3);
     }
@@ -2609,7 +2679,7 @@ async fn seal_commit_noop_lower_offset() {
         let guard = store.streams.pin();
         let stream = guard.get(&sid).unwrap();
         let count = stream
-            .with_extent(ExtentId(1), |ext| ext.message_count())
+            .with_extent(ExtentId(1), |ext| ext.offset_span())
             .unwrap();
         assert_eq!(
             count, 3,
@@ -2693,6 +2763,7 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
             epoch: Epoch(1),
             offset: Offset(1_000),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"msg0")),
@@ -2867,6 +2938,8 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
             request_id: 2,
             stream_id,
             epoch: Epoch(0),
+            offset_span: 1,
+            timestamp_ms: 0,
         },
         Some(Bytes::from(vec![b'x'; 200])),
     );
@@ -2936,6 +3009,8 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
                         request_id: 2 + i,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 ),
@@ -2979,6 +3054,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"hello")),
@@ -3125,6 +3201,8 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
             request_id: 2,
             stream_id,
             epoch: Epoch(0),
+            offset_span: 1,
+            timestamp_ms: 0,
         },
         Some(Bytes::from_static(b"needs-s3-flush")),
     );
@@ -3203,6 +3281,8 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                         request_id: req_id,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 ),
@@ -3226,6 +3306,8 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                     request_id: 4,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload.clone()),
             ),
@@ -3310,6 +3392,8 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                     request_id: 2,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload.clone()),
             ),
@@ -3351,6 +3435,8 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                     request_id: 3,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload),
             ),
@@ -3417,7 +3503,7 @@ async fn phase1_seal_defers_s3_flush_until_phase2_commit_with_authoritative_offs
         .streams
         .pin()
         .get(&sid)
-        .and_then(|s| s.with_extent(ExtentId(1), |e| e.readable_count()))
+        .and_then(|s| s.with_extent(ExtentId(1), |e| e.readable_offset_span()))
         .unwrap();
     assert_eq!(readable, 3);
 }
@@ -3466,6 +3552,8 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                     request_id: 2,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload.clone()),
             ),
@@ -3480,6 +3568,8 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                     request_id: 3,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload),
             ),
@@ -3542,6 +3632,8 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                     request_id: 99,
                     stream_id: sid,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"blocked")),
             ),
@@ -3588,6 +3680,8 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                     request_id: 101,
                     stream_id: sid,
                     epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from_static(b"allowed-e1")),
             ),
@@ -3616,6 +3710,7 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"hello")),
@@ -3655,7 +3750,9 @@ async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_
                     stream_id: sid,
                     extent_id: ExtentId(1),
                     offset: Offset(0),
-                    count: 10,
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -3773,7 +3870,8 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
                 extent_id: ExtentId(1),
                 epoch: Epoch(0),
                 offset: Offset(i),
-                byte_pos: i * 16,
+                byte_pos: i * 20,
+                offset_span: 1,
                 timestamp_ms: 1000 + i,
             },
             Some(Bytes::from_static(b"1234")),
@@ -3911,6 +4009,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
             epoch: Epoch(0),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"stale-write")),
@@ -3931,6 +4030,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
             epoch: Epoch(1),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"epoch1-write")),
@@ -3959,6 +4059,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             epoch: Epoch(3),
             offset: Offset(0),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"ok")),
@@ -4019,6 +4120,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             epoch: Epoch(3),
             offset: Offset(1),
             byte_pos: 14,
+            offset_span: 1,
             timestamp_ms: 1001,
         },
         Some(Bytes::from_static(b"late")),
@@ -4036,6 +4138,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             epoch: Epoch(4),
             offset: Offset(1),
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"new-epoch")),
@@ -4190,6 +4293,8 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
                         request_id: 10 + i as u32,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 ),
@@ -4543,6 +4648,8 @@ async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flus
                         request_id: 10 + i,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("rec-{i}"))),
                 ),
@@ -4650,7 +4757,7 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
     // Write 3 x 2048B records: records 0 & 1 fill E1 (4096B), record 2 triggers
     // autonomous rollover to E2 immediately without waiting for Secondary watermark.
     let (resp_tx, _resp_rx) = mpsc::channel(16);
-    let payload = Bytes::from(vec![b'x'; 2036]); // 12B hdr + 2036B = 2048B
+    let payload = Bytes::from(vec![b'x'; 2032]); // 16B hdr + 2032B = 2048B
     for i in 0..3u32 {
         let _ = store
             .handle_frame(
@@ -4659,6 +4766,8 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
                         request_id: 10 + i,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 ),
@@ -4802,6 +4911,7 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"sec-only")),
@@ -4860,6 +4970,8 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                         request_id: req_id,
                         stream_id,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 ),
@@ -4891,6 +5003,8 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                     request_id: 12,
                     stream_id,
                     epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(payload.clone()),
             ),
@@ -4982,7 +5096,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("rec-{i}"));
-        let len = crate::extent::RECORD_HEADER_SIZE as u64 + p.len() as u64;
+        let len = crate::extent::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         let wm = store
             .handle_frame(
                 Frame::new(
@@ -4992,6 +5106,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                         epoch: Epoch(0),
                         offset: Offset(i),
                         byte_pos: bp,
+                        offset_span: 1,
                         timestamp_ms: 1000,
                     },
                     Some(p),
@@ -5013,6 +5128,7 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     epoch: Epoch(0),
                     offset: Offset(4),
                     byte_pos: bp,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"gap")),
@@ -5033,7 +5149,9 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     stream_id,
                     extent_id,
                     offset: Offset(0),
-                    count: 10,
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -5053,7 +5171,9 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     stream_id,
                     extent_id,
                     offset: Offset(3),
-                    count: 5,
+                    max_entries: 5,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -5097,7 +5217,9 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     stream_id,
                     extent_id,
                     offset: Offset(1),
-                    count: 10,
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -5118,7 +5240,9 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                         stream_id,
                         extent_id,
                         offset: Offset(missing_off),
-                        count: 4,
+                        max_entries: 4,
+                        max_offset: 0,
+                        max_bytes: 0,
                         s3_key: None,
                     },
                     None,
@@ -5141,7 +5265,9 @@ async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_err
                     stream_id,
                     extent_id,
                     offset: Offset(6),
-                    count: 4,
+                    max_entries: 4,
+                    max_offset: 0,
+                    max_bytes: 0,
                     s3_key: None,
                 },
                 None,
@@ -5199,6 +5325,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                         epoch: Epoch(0),
                         offset: Offset(off),
                         byte_pos: 0,
+                        offset_span: 1,
                         timestamp_ms: 1000,
                     },
                     Some(Bytes::from_static(b"x")),
@@ -5275,6 +5402,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                     epoch: Epoch(0),
                     offset: Offset(0),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"idle-0")),
@@ -5324,6 +5452,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                     epoch: Epoch(0),
                     offset: Offset(1),
                     byte_pos: 0,
+                    offset_span: 1,
                     timestamp_ms: 1000,
                 },
                 Some(Bytes::from_static(b"resumed-1")),
@@ -5463,6 +5592,8 @@ async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents()
                         request_id: 100 + i,
                         stream_id: s_rf1_s3,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("s3-rf1-{i}"))),
                 ),
@@ -5478,6 +5609,8 @@ async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents()
                         request_id: 200 + sid.0,
                         stream_id: sid,
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from_static(b"other")),
                 ),
@@ -5573,6 +5706,8 @@ async fn carbon_005_seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_an
                             request_id: 100 + i,
                             stream_id: sid,
                             epoch: Epoch(0),
+                            offset_span: 1,
+                            timestamp_ms: 0,
                         },
                         Some(Bytes::from(format!("rec-{i}"))),
                     ),
@@ -5742,6 +5877,7 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                         epoch: Epoch(0),
                         offset: Offset(0),
                         byte_pos: 0,
+                        offset_span: 1,
                         timestamp_ms: 1000,
                     },
                     Some(Bytes::from_static(b"sec")),
@@ -5760,6 +5896,8 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                         request_id: sid,
                         stream_id: StreamId(sid),
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from_static(b"hot")),
                 ),
@@ -5931,6 +6069,8 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                         request_id: 10_000 + sid,
                         stream_id: StreamId(sid),
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from_static(b"wave2")),
                 ),
@@ -6034,6 +6174,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
             offset: Offset(0),
             epoch,
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"rec-0")),
@@ -6105,6 +6246,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
             offset: Offset(1),
             epoch,
             byte_pos: 0,
+            offset_span: 1,
             timestamp_ms: 1000,
         },
         Some(Bytes::from_static(b"rec-1")),
@@ -6181,6 +6323,8 @@ async fn carbon_012_rollover_emits_forward_checksum_before_successor_init() {
                     request_id: 2,
                     stream_id,
                     epoch,
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from(vec![b'a'; 80])),
             ),
@@ -6194,6 +6338,8 @@ async fn carbon_012_rollover_emits_forward_checksum_before_successor_init() {
                     request_id: 3,
                     stream_id,
                     epoch,
+                    offset_span: 1,
+                    timestamp_ms: 0,
                 },
                 Some(Bytes::from(vec![b'b'; 80])),
             ),
@@ -6280,6 +6426,8 @@ async fn r2_1_shutdown_seals_fenced_but_still_active_rf1_extent_and_rejects_late
                         request_id: 10 + i,
                         stream_id: sid,
                         epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("r2-1-{i}"))),
                 ),
@@ -6378,6 +6526,8 @@ async fn r2_2_shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_e
                         request_id: 10 + i,
                         stream_id: sid,
                         epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("e1-{i}"))),
                 ),
@@ -6513,6 +6663,8 @@ async fn r2_3_and_r2_4_shutdown_delivers_updates_and_flushes_with_backpressure_o
                         request_id: s * 10 + 1,
                         stream_id: sid,
                         epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(Bytes::from(format!("payload-{s}"))),
                 ),

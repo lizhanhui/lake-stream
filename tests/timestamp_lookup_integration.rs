@@ -188,7 +188,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
         .await
         .unwrap();
     assert_eq!(batch_res.base_offset, Offset(3));
-    assert_eq!(batch_res.record_count, 4);
+    assert_eq!(batch_res.entry_count, 4);
     assert!(batch_res.timestamp_ms >= t_before_batch);
     for _ in 0..4 {
         rec_timestamps.push(batch_res.timestamp_ms);

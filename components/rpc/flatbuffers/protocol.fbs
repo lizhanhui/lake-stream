@@ -116,6 +116,8 @@ table Append {
     request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
+    offset_span: uint32 = 1;
+    timestamp_ms: uint64 = 0;
 }
 
 table AppendAck {
@@ -124,6 +126,7 @@ table AppendAck {
     epoch: uint32;
     extent_id: uint32;
     offset: uint64;
+    offset_span: uint32 = 1;
     timestamp_ms: uint64 = 0;
 }
 
@@ -139,7 +142,7 @@ table AppendBatch {
     request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
-    record_count: uint32;
+    entry_count: uint32;
 }
 
 table AppendBatchAck {
@@ -148,7 +151,8 @@ table AppendBatchAck {
     epoch: uint32;
     extent_id: uint32;
     base_offset: uint64;
-    record_count: uint32;
+    entry_count: uint32;
+    offset_span: uint32;
     timestamp_ms: uint64 = 0;
 }
 
@@ -157,15 +161,17 @@ table Read {
     stream_id: uint32;
     extent_id: uint32;
     offset: uint64;
-    count: uint32;
+    max_entries: uint32;
+    max_offset: uint64 = 0;
+    max_bytes: uint32 = 0;
     s3_key: string;
 }
 
 table ReadResp {
     request_id: uint32;
     stream_id: uint32;
-    offset: uint64;
-    count: uint32;
+    base_offset: uint64;
+    entry_count: uint32;
 }
 
 table ReadRespError {
@@ -227,6 +233,7 @@ table Forward {
     epoch: uint32;
     offset: uint64;
     byte_pos: uint64;
+    offset_span: uint32 = 1;
     timestamp_ms: uint64 = 0;
 }
 
@@ -236,7 +243,8 @@ table ForwardBatch {
     epoch: uint32;
     start_offset: uint64;
     start_byte_pos: uint64;
-    record_count: uint32;
+    entry_count: uint32;
+    offset_span: uint32;
 }
 
 table ForwardInitExtent {

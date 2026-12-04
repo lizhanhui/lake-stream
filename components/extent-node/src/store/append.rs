@@ -38,10 +38,16 @@ impl ExtentNodeStore {
         let stream_id = frame.stream_id();
         let client_epoch = frame.epoch();
 
-        let batch_record_count = match frame.variable_header {
-            VariableHeader::AppendBatch { record_count, .. } => record_count,
-            _ => 0,
-        };
+        let (batch_entry_count, single_offset_span, single_timestamp_ms) =
+            match frame.variable_header {
+                VariableHeader::AppendBatch { entry_count, .. } => (entry_count, 0, 0),
+                VariableHeader::Append {
+                    offset_span,
+                    timestamp_ms,
+                    ..
+                } => (0, offset_span, timestamp_ms),
+                _ => (0, 1, 0),
+            };
 
         // ── Validation + leader election + own append (scoped pin guard) ──
         let (
@@ -108,7 +114,7 @@ impl ExtentNodeStore {
                 ));
             }
 
-            let is_tick = batch_record_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
+            let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
             let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
 
             if prev > 0 {
@@ -120,7 +126,9 @@ impl ExtentNodeStore {
                     request_id: frame.request_id(),
                     stream_id,
                     epoch,
-                    record_count: batch_record_count,
+                    entry_count: batch_entry_count,
+                    offset_span: single_offset_span,
+                    timestamp_ms: single_timestamp_ms,
                     payload: frame.payload.clone().unwrap_or_default(),
                     response_tx: response_tx.cloned(),
                 };
@@ -154,13 +162,13 @@ impl ExtentNodeStore {
             } else {
                 let payload = frame.payload.clone().unwrap_or_default();
                 let request_id = frame.request_id();
-                let (own_result, extent_full) = if batch_record_count > 0 {
+                let (own_result, extent_full) = if batch_entry_count > 0 {
                     self.do_append_raw_batch_and_respond(
                         stream,
                         request_id,
                         stream_id,
                         epoch,
-                        batch_record_count,
+                        batch_entry_count,
                         payload.clone(),
                         response_tx.cloned(),
                     )
@@ -170,6 +178,8 @@ impl ExtentNodeStore {
                         request_id,
                         stream_id,
                         epoch,
+                        single_offset_span,
+                        single_timestamp_ms,
                         payload.clone(),
                         response_tx.cloned(),
                     )
@@ -263,13 +273,13 @@ impl ExtentNodeStore {
                 let guard = self.streams.pin();
                 match guard.get(&stream_id) {
                     Some(stream) => {
-                        if batch_record_count > 0 {
+                        if batch_entry_count > 0 {
                             self.do_append_raw_batch_and_respond(
                                 stream,
                                 request_id,
                                 stream_id,
                                 epoch,
-                                batch_record_count,
+                                batch_entry_count,
                                 payload.clone(),
                                 response_tx.cloned(),
                             )
@@ -279,6 +289,8 @@ impl ExtentNodeStore {
                                 request_id,
                                 stream_id,
                                 epoch,
+                                single_offset_span,
+                                single_timestamp_ms,
                                 payload.clone(),
                                 response_tx.cloned(),
                             )
@@ -289,15 +301,15 @@ impl ExtentNodeStore {
             };
 
             if retry_full {
-                if batch_record_count > 1 {
+                if batch_entry_count > 1 {
                     // Batch exceeds a single fresh extent's capacity (e.g. small test extents):
-                    // split and append records sequentially across extent rollovers while still
+                    // split and append entries sequentially across extent rollovers while still
                     // replying with a single AppendBatchAck.
                     retry_result = self.append_split_raw_batch(
                         request_id,
                         stream_id,
                         epoch,
-                        batch_record_count,
+                        batch_entry_count,
                         &payload,
                         response_tx,
                         &mut extra_seals,
@@ -365,19 +377,35 @@ impl ExtentNodeStore {
     /// When response_tx is Some, success ACKs are sent via the channel and the
     /// Frame return is None. When response_tx is None, success ACKs are returned
     /// as Some(Frame).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn do_append_and_respond(
         &self,
         stream: &Stream,
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
+        offset_span: u32,
+        req_timestamp_ms: u64,
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
+        if offset_span == 0 {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::InternalError,
+                "Append requires offset_span >= 1",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
+
         let _transition = self.role_transition.read().unwrap();
-        // Defend the mutation boundary even though handle_append performs the
-        // same check before leader election. Future callers must not be able to
-        // bypass Primary-only append ownership.
         let replica = self.primary_replica_at(stream_id, epoch);
         let replica = match replica {
             Some(ri) => ri,
@@ -402,7 +430,7 @@ impl ExtentNodeStore {
         let payload_len = payload.len();
         let (_, max_cap, _) = stream.capacity_bounds();
         if max_cap > 0
-            && crate::extent::RECORD_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
+            && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
         {
             let err = Frame::append_ack_error(
                 request_id,
@@ -419,29 +447,54 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
         let payload_for_forward = payload.clone();
-        let timestamp_ms = stream.next_timestamp_ms();
+        let timestamp_ms = if req_timestamp_ms > 0 {
+            stream.raise_timestamp_floor(req_timestamp_ms);
+            req_timestamp_ms
+        } else {
+            stream.next_timestamp_ms()
+        };
 
         // Write locally via single-writer append on the active extent.
-        let (append_result, extent_id) = match stream.try_append_active(payload, timestamp_ms) {
-            Ok(r) => r,
-            Err(StorageError::ExtentSealed { extent_id, .. }) => {
-                // If this stream previously sealed due to temporary S3/memory
-                // backpressure and backpressure has now cleared, resume
-                // autonomously and retry once.
-                if stream.has_deferred_successor()
-                    && self.try_resume_deferred_successor_on_stream(stream_id, stream)
-                    && let Ok(r) =
-                        stream.try_append_active(payload_for_forward.clone(), timestamp_ms)
-                {
-                    r
-                } else {
+        let (append_result, extent_id) =
+            match stream.try_append_active(payload, offset_span, timestamp_ms) {
+                Ok(r) => r,
+                Err(StorageError::ExtentSealed { extent_id, .. }) => {
+                    if stream.has_deferred_successor()
+                        && self.try_resume_deferred_successor_on_stream(stream_id, stream)
+                        && let Ok(r) = stream.try_append_active(
+                            payload_for_forward.clone(),
+                            offset_span,
+                            timestamp_ms,
+                        )
+                    {
+                        r
+                    } else {
+                        let err = Frame::append_ack_error(
+                            request_id,
+                            stream_id,
+                            epoch,
+                            extent_id,
+                            ErrorCode::ExtentSealed,
+                            "extent is sealed",
+                        );
+                        if let Some(tx) = response_tx {
+                            let _ = tx.try_send(err);
+                            return (None, false);
+                        }
+                        return (Some(err), false);
+                    }
+                }
+                Err(StorageError::ExtentFull { .. }) => {
+                    return (None, true);
+                }
+                Err(e) => {
                     let err = Frame::append_ack_error(
                         request_id,
                         stream_id,
                         epoch,
-                        extent_id,
-                        ErrorCode::ExtentSealed,
-                        "extent is sealed",
+                        ExtentId(0),
+                        ErrorCode::InternalError,
+                        &e.to_string(),
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
@@ -449,33 +502,10 @@ impl ExtentNodeStore {
                     }
                     return (Some(err), false);
                 }
-            }
-            Err(StorageError::ExtentFull { .. }) => {
-                // Don't send error to client — the caller will seal, create a new extent,
-                // and retry the append transparently. Return extent_full=true.
-                return (None, true);
-            }
-            Err(e) => {
-                let err = Frame::append_ack_error(
-                    request_id,
-                    stream_id,
-                    epoch,
-                    ExtentId(0),
-                    ErrorCode::InternalError,
-                    &e.to_string(),
-                );
-                if let Some(tx) = response_tx {
-                    let _ = tx.try_send(err);
-                    return (None, false);
-                }
-                return (Some(err), false);
-            }
-        };
+            };
 
         let offset = append_result.offset;
-        let _extent_start_offset = stream
-            .with_extent(extent_id, |e| e.start_offset.0)
-            .unwrap_or(0);
+        let last_offset = offset.0 + (append_result.offset_span - 1) as u64;
 
         // Update metrics counters.
         self.append_count.fetch_add(1, Ordering::Relaxed);
@@ -489,7 +519,6 @@ impl ExtentNodeStore {
             .fetch_add(payload_len as u64, Ordering::Relaxed);
 
         if replica.is_standalone() {
-            // RF=1: no secondaries, ACK immediately.
             let ack = Frame::new(
                 VariableHeader::AppendAck {
                     request_id,
@@ -497,6 +526,7 @@ impl ExtentNodeStore {
                     epoch,
                     extent_id,
                     offset,
+                    offset_span: append_result.offset_span,
                     timestamp_ms: append_result.timestamp_ms,
                 },
                 None,
@@ -520,8 +550,9 @@ impl ExtentNodeStore {
                     request_id,
                     stream_id,
                     response_tx: resp_tx.clone(),
-                    assigned_offset: offset.0,
-                    record_count: 0,
+                    assigned_offset: last_offset,
+                    entry_count: 0,
+                    offset_span: append_result.offset_span,
                     timestamp_ms: append_result.timestamp_ms,
                     extent_id,
                     epoch,
@@ -529,7 +560,6 @@ impl ExtentNodeStore {
                 });
             }
 
-            // RF≥2: push Forward frames inline into per-stream channels.
             if stream.has_secondaries() {
                 let forward_frame = Frame::new(
                     VariableHeader::Forward {
@@ -538,6 +568,7 @@ impl ExtentNodeStore {
                         epoch,
                         offset,
                         byte_pos: append_result.byte_pos,
+                        offset_span: append_result.offset_span,
                         timestamp_ms: append_result.timestamp_ms,
                     },
                     Some(payload_for_forward),
@@ -549,9 +580,9 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Perform a contiguous `AppendBatch` write into the active extent, forward a
-    /// single zero-copy `ForwardBatch` to secondaries, and enqueue a single batch
-    /// `PendingAck` (or send a single `AppendBatchAck` immediately for RF=1).
+    /// Perform a contiguous `AppendBatch` write (universal 16-byte entry framing) into
+    /// the active extent, forward a single zero-copy `ForwardBatch` to secondaries, and
+    /// enqueue a single batch `PendingAck` (or send `AppendBatchAck` immediately for RF=1).
     #[allow(clippy::too_many_arguments)]
     fn do_append_raw_batch_and_respond(
         &self,
@@ -559,18 +590,18 @@ impl ExtentNodeStore {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
-        record_count: u32,
+        entry_count: u32,
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
-        if record_count == 0 {
+        if entry_count == 0 {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
                 epoch,
                 ExtentId(0),
                 ErrorCode::InternalError,
-                "AppendBatch requires record_count > 0",
+                "AppendBatch requires entry_count > 0",
             );
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(err);
@@ -596,16 +627,16 @@ impl ExtentNodeStore {
             return (Some(err), false);
         };
 
-        let batch_ts = stream.next_timestamp_ms();
+        let default_ts = stream.next_timestamp_ms();
         let is_standalone = replica.is_standalone();
         let append_res = stream.with_active_extent(|ext| {
             let eid = ext.id;
-            match ext.append_raw_batch(&raw_payload, record_count, batch_ts) {
-                Ok((res, end_byte_pos)) => {
+            match ext.append_entries_batch(&raw_payload, entry_count, default_ts) {
+                Ok(res) => {
                     let arena_slice = if is_standalone {
                         None
                     } else {
-                        Some(ext.committed_slice(res.byte_pos, end_byte_pos))
+                        Some(ext.committed_slice(res.byte_pos, res.end_byte_pos))
                     };
                     (eid, Ok((res, arena_slice)))
                 }
@@ -613,7 +644,7 @@ impl ExtentNodeStore {
             }
         });
 
-        let (extent_id, append_result, arena_slice) = match append_res {
+        let (extent_id, batch_result, arena_slice) = match append_res {
             Ok((eid, Ok((res, slice)))) => (eid, res, slice),
             Ok((_, Err(StorageError::ExtentFull { .. }))) => return (None, true),
             Ok((_, Err(StorageError::ExtentSealed { extent_id, .. }))) => {
@@ -621,12 +652,12 @@ impl ExtentNodeStore {
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream)
                     && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
                         let eid = ext.id;
-                        match ext.append_raw_batch(&raw_payload, record_count, batch_ts) {
-                            Ok((res, end_byte_pos)) => {
+                        match ext.append_entries_batch(&raw_payload, entry_count, default_ts) {
+                            Ok(res) => {
                                 let arena_slice = if is_standalone {
                                     None
                                 } else {
-                                    Some(ext.committed_slice(res.byte_pos, end_byte_pos))
+                                    Some(ext.committed_slice(res.byte_pos, res.end_byte_pos))
                                 };
                                 (eid, Ok((res, arena_slice)))
                             }
@@ -668,20 +699,25 @@ impl ExtentNodeStore {
             }
         };
 
-        let payload_bytes = raw_payload.len().saturating_sub(4 * record_count as usize) as u64;
+        stream.raise_timestamp_floor(batch_result.max_timestamp_ms);
+
+        let payload_bytes = raw_payload
+            .len()
+            .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * entry_count as usize)
+            as u64;
         self.append_count
-            .fetch_add(record_count as u64, Ordering::Relaxed);
+            .fetch_add(entry_count as u64, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(payload_bytes, Ordering::Relaxed);
         self.metrics
             .primary_appends_total
-            .fetch_add(record_count as u64, Ordering::Relaxed);
+            .fetch_add(entry_count as u64, Ordering::Relaxed);
         self.metrics
             .primary_append_bytes_total
             .fetch_add(payload_bytes, Ordering::Relaxed);
 
-        let base_offset = append_result.offset;
-        let last_offset = base_offset.0 + (record_count - 1) as u64;
+        let base_offset = batch_result.base_offset;
+        let last_offset = base_offset.0 + (batch_result.offset_span - 1) as u64;
 
         if is_standalone {
             let ack = Frame::new(
@@ -691,8 +727,9 @@ impl ExtentNodeStore {
                     epoch,
                     extent_id,
                     base_offset,
-                    record_count,
-                    timestamp_ms: append_result.timestamp_ms,
+                    entry_count: batch_result.entry_count,
+                    offset_span: batch_result.offset_span,
+                    timestamp_ms: batch_result.max_timestamp_ms,
                 },
                 None,
             );
@@ -703,8 +740,6 @@ impl ExtentNodeStore {
                 (Some(ack), false)
             }
         } else {
-            // Enqueue PendingAck BEFORE pushing ForwardBatch so Secondary's Watermark
-            // can never race ahead of `aq.enqueue()` and leave PendingAck stranded.
             if let Some(ref resp_tx) = response_tx {
                 let aq = stream.init_ack_queue(
                     epoch,
@@ -716,8 +751,9 @@ impl ExtentNodeStore {
                     stream_id,
                     response_tx: resp_tx.clone(),
                     assigned_offset: last_offset,
-                    record_count,
-                    timestamp_ms: append_result.timestamp_ms,
+                    entry_count: batch_result.entry_count,
+                    offset_span: batch_result.offset_span,
+                    timestamp_ms: batch_result.max_timestamp_ms,
                     extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -730,8 +766,9 @@ impl ExtentNodeStore {
                     extent_id,
                     epoch,
                     start_offset: base_offset,
-                    start_byte_pos: append_result.byte_pos,
-                    record_count,
+                    start_byte_pos: batch_result.byte_pos,
+                    entry_count: batch_result.entry_count,
+                    offset_span: batch_result.offset_span,
                 },
                 arena_slice,
             );
@@ -742,7 +779,7 @@ impl ExtentNodeStore {
     }
 
     /// Fallback when an `AppendBatch` payload exceeds a single fresh extent's capacity
-    /// (e.g. small test extents): unpack `[len: u32 BE][payload]` records and append
+    /// (e.g. small test extents): unpack universal 16-byte-framed entries and append
     /// them across extent rollovers while returning a single `AppendBatchAck`.
     #[allow(clippy::too_many_arguments)]
     fn append_split_raw_batch(
@@ -750,15 +787,17 @@ impl ExtentNodeStore {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
-        record_count: u32,
+        entry_count: u32,
         raw_payload: &Bytes,
         response_tx: Option<&Sender<Frame>>,
         extra_seals: &mut SmallVec<[SealOutcome; 2]>,
     ) -> Option<Frame> {
-        let mut records: SmallVec<[Bytes; 32]> = SmallVec::with_capacity(record_count as usize);
+        let mut entries: SmallVec<[(Bytes, u64, u32); 32]> =
+            SmallVec::with_capacity(entry_count as usize);
         let mut pos = 0usize;
-        for _ in 0..record_count {
-            if pos + 4 > raw_payload.len() {
+        let mut total_offset_span = 0u32;
+        for _ in 0..entry_count {
+            if pos + crate::extent::ENTRY_HEADER_SIZE > raw_payload.len() {
                 let err = Frame::append_ack_error(
                     request_id,
                     stream_id,
@@ -773,13 +812,41 @@ impl ExtentNodeStore {
                 }
                 return Some(err);
             }
-            let len = u32::from_be_bytes([
-                raw_payload[pos],
-                raw_payload[pos + 1],
-                raw_payload[pos + 2],
-                raw_payload[pos + 3],
-            ]) as usize;
-            pos += 4;
+            let (len, ts, span) = crate::extent::decode_entry_header(&raw_payload[pos..]);
+            if span == 0 {
+                let err = Frame::append_ack_error(
+                    request_id,
+                    stream_id,
+                    epoch,
+                    ExtentId(0),
+                    ErrorCode::InternalError,
+                    "invalid offset_span=0 in AppendBatch payload",
+                );
+                if let Some(tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return None;
+                }
+                return Some(err);
+            }
+            total_offset_span = match total_offset_span.checked_add(span) {
+                Some(v) => v,
+                None => {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::InternalError,
+                        "AppendBatch offset_span overflow",
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return None;
+                    }
+                    return Some(err);
+                }
+            };
+            pos += crate::extent::ENTRY_HEADER_SIZE;
             if pos + len > raw_payload.len() {
                 let err = Frame::append_ack_error(
                     request_id,
@@ -795,22 +862,23 @@ impl ExtentNodeStore {
                 }
                 return Some(err);
             }
-            records.push(raw_payload.slice(pos..pos + len));
+            entries.push((raw_payload.slice(pos..pos + len), ts, span));
             pos += len;
         }
 
         let mut base_offset: Option<Offset> = None;
         let mut last_offset = Offset(0);
         let mut last_extent_id = ExtentId(0);
-        let batch_ts = {
+        let default_ts = {
             let guard = self.streams.pin();
             guard
                 .get(&stream_id)
                 .map(|s| s.next_timestamp_ms())
                 .unwrap_or(0)
         };
+        let mut max_ts = 0u64;
 
-        for rec in records {
+        for (rec, req_ts, span) in entries {
             let mut retried_after_seal = false;
             loop {
                 let step = {
@@ -831,9 +899,16 @@ impl ExtentNodeStore {
                         }
                         return Some(err);
                     };
+                    let effective_ts = if req_ts > 0 {
+                        stream.raise_timestamp_floor(req_ts);
+                        req_ts
+                    } else {
+                        default_ts
+                    };
                     let rec_for_fwd = rec.clone();
-                    match stream.try_append_active(rec.clone(), batch_ts) {
+                    match stream.try_append_active(rec.clone(), span, effective_ts) {
                         Ok((res, eid)) => {
+                            max_ts = max_ts.max(res.timestamp_ms);
                             self.append_count.fetch_add(1, Ordering::Relaxed);
                             self.bytes_written
                                 .fetch_add(rec_for_fwd.len() as u64, Ordering::Relaxed);
@@ -851,24 +926,25 @@ impl ExtentNodeStore {
                                         epoch,
                                         offset: res.offset,
                                         byte_pos: res.byte_pos,
+                                        offset_span: res.offset_span,
                                         timestamp_ms: res.timestamp_ms,
                                     },
                                     Some(rec_for_fwd),
                                 );
                                 self.send_forward_with_init(stream, fwd);
                             }
-                            Ok((res.offset, eid))
+                            Ok((res.offset, res.offset_span, eid))
                         }
                         Err(e) => Err(e),
                     }
                 };
 
                 match step {
-                    Ok((off, eid)) => {
+                    Ok((off, sp, eid)) => {
                         if base_offset.is_none() {
                             base_offset = Some(off);
                         }
-                        last_offset = off;
+                        last_offset = Offset(off.0 + (sp - 1) as u64);
                         last_extent_id = eid;
                         break;
                     }
@@ -973,8 +1049,9 @@ impl ExtentNodeStore {
                     epoch,
                     extent_id: last_extent_id,
                     base_offset,
-                    record_count,
-                    timestamp_ms: batch_ts,
+                    entry_count,
+                    offset_span: total_offset_span,
+                    timestamp_ms: max_ts,
                 },
                 None,
             );
@@ -996,15 +1073,13 @@ impl ExtentNodeStore {
                     stream_id,
                     response_tx: resp_tx.clone(),
                     assigned_offset: last_offset.0,
-                    record_count,
-                    timestamp_ms: batch_ts,
+                    entry_count,
+                    offset_span: total_offset_span,
+                    timestamp_ms: max_ts,
                     extent_id: last_extent_id,
                     epoch,
                     created_at: Instant::now(),
                 });
-                // Individual Forward frames were already dispatched inside the
-                // split loop above, so drain immediately in case the Secondary's
-                // Watermark already arrived.
                 let mut inner = aq.lock_inner();
                 inner.receive_pending();
                 inner.drain_quorum();
@@ -1077,13 +1152,13 @@ impl ExtentNodeStore {
                         None => break,
                     };
                     for (offset, job) in batch[cursor..].iter().enumerate() {
-                        let (_, extent_full) = if job.record_count > 0 {
+                        let (_, extent_full) = if job.entry_count > 0 {
                             self.do_append_raw_batch_and_respond(
                                 stream,
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
-                                job.record_count,
+                                job.entry_count,
                                 job.payload.clone(),
                                 job.response_tx.clone(),
                             )
@@ -1093,13 +1168,15 @@ impl ExtentNodeStore {
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
+                                job.offset_span,
+                                job.timestamp_ms,
                                 job.payload.clone(),
                                 job.response_tx.clone(),
                             )
                         };
                         if extent_full {
                             if just_sealed && offset == 0 {
-                                if job.record_count > 1 {
+                                if job.entry_count > 1 {
                                     // Will handle via split fallback outside pin guard.
                                     extent_full_at = Some(cursor + offset);
                                     break;
@@ -1131,14 +1208,14 @@ impl ExtentNodeStore {
                 // Pin guard dropped.
 
                 if let Some(index) = extent_full_at {
-                    if just_sealed && index == cursor && batch[index].record_count > 1 {
+                    if just_sealed && index == cursor && batch[index].entry_count > 1 {
                         let job = &batch[index];
                         let mut extra: SmallVec<[SealOutcome; 2]> = SmallVec::new();
                         let _ = self.append_split_raw_batch(
                             job.request_id,
                             job.stream_id,
                             job.epoch,
-                            job.record_count,
+                            job.entry_count,
                             &job.payload,
                             job.response_tx.as_ref(),
                             &mut extra,
@@ -1634,6 +1711,7 @@ impl ExtentNodeStore {
         struct BatchEntry {
             request_id: u32,
             offset: Offset,
+            offset_span: u32,
             byte_pos: u64,
             timestamp_ms: u64,
             payload_len: usize,
@@ -1641,6 +1719,8 @@ impl ExtentNodeStore {
         }
         struct FailedFrame {
             request_id: u32,
+            offset_span: u32,
+            timestamp_ms: u64,
             payload: Bytes,
         }
 
@@ -1720,11 +1800,21 @@ impl ExtentNodeStore {
             if prev > 0 {
                 // SLOW PATH: active writer exists. Push all as AppendJobs.
                 for frame in frames {
+                    let (offset_span, timestamp_ms) = match frame.variable_header {
+                        VariableHeader::Append {
+                            offset_span,
+                            timestamp_ms,
+                            ..
+                        } => (offset_span, timestamp_ms),
+                        _ => (1, 0),
+                    };
                     let job = AppendJob {
                         request_id: frame.request_id(),
                         stream_id,
                         epoch,
-                        record_count: 0,
+                        entry_count: 0,
+                        offset_span,
+                        timestamp_ms,
                         payload: frame.payload.clone().unwrap_or_default(),
                         response_tx: response_tx.cloned(),
                     };
@@ -1734,33 +1824,40 @@ impl ExtentNodeStore {
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
-            // If this stream previously parked a deferred successor under temporary
-            // backpressure that has now cleared, resume autonomously before batching (#19).
             if stream.has_deferred_successor() {
                 let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
             }
-            // Acquire `stream.inner.read()` ONCE for the entire batch append loop
-            // and capture a single zero-copy arena slice for ForwardBatch replication.
             let (_, max_cap, _) = stream.capacity_bounds();
-            let batch_ts = stream.next_timestamp_ms();
+            let default_ts = stream.next_timestamp_ms();
             let mut batch_arena_slice: Option<Bytes> = None;
+            let mut batch_total_span = 0u32;
             let active_res = stream.with_active_extent(|extent| {
                 let eid = extent.id;
                 for frame in frames {
                     let request_id = frame.request_id();
+                    let (offset_span, req_ts) = match frame.variable_header {
+                        VariableHeader::Append {
+                            offset_span,
+                            timestamp_ms,
+                            ..
+                        } => (offset_span, timestamp_ms),
+                        _ => (1, 0),
+                    };
                     let payload = frame.payload.clone().unwrap_or_default();
                     let payload_len = payload.len();
 
                     if extent_full {
                         failed_frames.push(FailedFrame {
                             request_id,
+                            offset_span,
+                            timestamp_ms: req_ts,
                             payload,
                         });
                         continue;
                     }
 
                     if max_cap > 0
-                        && crate::extent::RECORD_HEADER_SIZE.saturating_add(payload_len)
+                        && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len)
                             > max_cap as usize
                     {
                         let err = Frame::append_ack_error(
@@ -1779,11 +1876,20 @@ impl ExtentNodeStore {
                         continue;
                     }
 
-                    match extent.append_inner(payload.clone(), batch_ts) {
+                    let effective_ts = if req_ts > 0 {
+                        stream.raise_timestamp_floor(req_ts);
+                        req_ts
+                    } else {
+                        default_ts
+                    };
+
+                    match extent.append_entry(payload.clone(), offset_span, effective_ts) {
                         Ok(result) => {
+                            batch_total_span = batch_total_span.saturating_add(result.offset_span);
                             entries.push(BatchEntry {
                                 request_id,
                                 offset: result.offset,
+                                offset_span: result.offset_span,
                                 byte_pos: result.byte_pos,
                                 timestamp_ms: result.timestamp_ms,
                                 payload_len,
@@ -1809,6 +1915,8 @@ impl ExtentNodeStore {
                             extent_full = true;
                             failed_frames.push(FailedFrame {
                                 request_id,
+                                offset_span,
+                                timestamp_ms: req_ts,
                                 payload,
                             });
                         }
@@ -1833,7 +1941,7 @@ impl ExtentNodeStore {
                     let first_byte_pos = entries[0].byte_pos;
                     let last = entries.last().unwrap();
                     let end_byte_pos = last.byte_pos
-                        + crate::extent::RECORD_HEADER_SIZE as u64
+                        + crate::extent::ENTRY_HEADER_SIZE as u64
                         + last.payload_len as u64;
                     batch_arena_slice = Some(extent.committed_slice(first_byte_pos, end_byte_pos));
                 }
@@ -1899,6 +2007,7 @@ impl ExtentNodeStore {
                                         epoch,
                                         extent_id: entry.extent_id,
                                         offset: entry.offset,
+                                        offset_span: entry.offset_span,
                                         timestamp_ms: entry.timestamp_ms,
                                     },
                                     None,
@@ -1910,8 +2019,6 @@ impl ExtentNodeStore {
                                 }
                             }
                         } else {
-                            // Enqueue PendingAcks BEFORE pushing ForwardBatch so Secondary's
-                            // Watermark can never beat `aq.enqueue()` into the queue.
                             if let Some(resp_tx) = response_tx {
                                 let aq = stream.init_ack_queue(
                                     epoch,
@@ -1924,8 +2031,10 @@ impl ExtentNodeStore {
                                         request_id: entry.request_id,
                                         stream_id,
                                         response_tx: resp_tx.clone(),
-                                        assigned_offset: entry.offset.0,
-                                        record_count: 0,
+                                        assigned_offset: entry.offset.0
+                                            + (entry.offset_span - 1) as u64,
+                                        entry_count: 0,
+                                        offset_span: entry.offset_span,
                                         timestamp_ms: entry.timestamp_ms,
                                         extent_id: entry.extent_id,
                                         epoch,
@@ -1933,8 +2042,6 @@ impl ExtentNodeStore {
                                     });
                                 }
                             }
-                            // Forward the entire batch as a single zero-copy ForwardBatch frame
-                            // sliced directly from the Primary's arena buffer.
                             let batch_extent_id = entries[0].extent_id;
                             let forward_batch = Frame::new(
                                 VariableHeader::ForwardBatch {
@@ -1943,7 +2050,8 @@ impl ExtentNodeStore {
                                     epoch,
                                     start_offset: entries[0].offset,
                                     start_byte_pos: entries[0].byte_pos,
-                                    record_count: entries.len() as u32,
+                                    entry_count: entries.len() as u32,
+                                    offset_span: batch_total_span,
                                 },
                                 batch_arena_slice,
                             );
@@ -2043,6 +2151,8 @@ impl ExtentNodeStore {
                             ff.request_id,
                             stream_id,
                             epoch,
+                            ff.offset_span,
+                            ff.timestamp_ms,
                             ff.payload.clone(),
                             response_tx.cloned(),
                         );

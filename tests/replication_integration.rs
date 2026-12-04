@@ -363,7 +363,7 @@ async fn append_batch_and_auto_coalescing_rf2() {
         .await
         .unwrap();
     assert_eq!(batch_res.base_offset, Offset(0));
-    assert_eq!(batch_res.record_count, 16);
+    assert_eq!(batch_res.entry_count, 16);
 
     // 2. 32 concurrent single `append()` calls (exercising writer_task auto-coalescing).
     let mut handles = Vec::with_capacity(32);
@@ -403,4 +403,206 @@ async fn append_batch_and_auto_coalescing_rf2() {
             assert_eq!(msg.payload, Bytes::from(format!("batch-msg-{i}")));
         }
     }
+}
+
+#[tokio::test]
+async fn variable_stride_record_batch_and_create_time_rf2() {
+    support::init_logging("warn");
+    let (primary_addr, _) = start_extent_node().await;
+    let (secondary_addr, _) = start_extent_node().await;
+
+    let stream_id = 600;
+    let extent_id = 1u32;
+
+    register_extent(&secondary_addr, stream_id, extent_id, 1, 2, &[]).await;
+    register_extent(
+        &primary_addr,
+        stream_id,
+        extent_id,
+        0,
+        2,
+        &[&secondary_addr],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+
+    // 1. Single variable-stride RecordBatch appends with out-of-order CreateTime
+    //    (including span > u16::MAX).
+    let r0 = client
+        .append_entry(
+            StreamId(stream_id),
+            Epoch(0),
+            Bytes::from_static(b"kafka-batch-0"),
+            500,
+            5000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r0.offset, r0.offset_span, r0.timestamp_ms),
+        (Offset(0), 500, 5000)
+    );
+
+    let r1 = client
+        .append_entry(
+            StreamId(stream_id),
+            Epoch(0),
+            Bytes::from_static(b"kafka-batch-1-ooo"),
+            10,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r1.offset, r1.offset_span, r1.timestamp_ms),
+        (Offset(500), 10, 1000)
+    );
+
+    let r2 = client
+        .append_entry(
+            StreamId(stream_id),
+            Epoch(0),
+            Bytes::from_static(b"kafka-batch-2-huge"),
+            100_000,
+            3000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r2.offset, r2.offset_span, r2.timestamp_ms),
+        (Offset(510), 100_000, 3000)
+    );
+
+    // 2. Explicit `append_entries` batch mixing CreateTime and server LogAppendTime (ts = 0).
+    let batch_res = client
+        .append_entries(
+            StreamId(stream_id),
+            Epoch(0),
+            &[
+                client::AppendEntryInput {
+                    payload: Bytes::from_static(b"batch-ct"),
+                    offset_span: 25,
+                    timestamp_ms: 4000,
+                },
+                client::AppendEntryInput {
+                    payload: Bytes::from_static(b"batch-lat"),
+                    offset_span: 5,
+                    timestamp_ms: 0,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_res.base_offset, Offset(100_510));
+    assert_eq!(batch_res.entry_count, 2);
+    assert_eq!(batch_res.offset_span, 30);
+    assert!(batch_res.timestamp_ms >= 5000);
+
+    // 3. Concurrent variable-stride `append_entry` calls exercising client auto-coalescing.
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move {
+            c.append_entry(
+                StreamId(stream_id),
+                Epoch(0),
+                Bytes::from(format!("coal-{i}")),
+                (i + 1) * 3,
+                6000 + i as u64,
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut coal_results = Vec::new();
+    for h in handles {
+        coal_results.push(h.await.unwrap());
+    }
+    coal_results.sort_by_key(|r| r.offset);
+    let mut expected_off = 100_540u64;
+    for r in &coal_results {
+        assert_eq!(r.offset, Offset(expected_off));
+        expected_off += r.offset_span as u64;
+    }
+
+    // 4. Verify floor-aligned mid-batch reads, max_offset clamp (ISSUE5-001), and max_bytes
+    //    match identically on BOTH Primary and Secondary.
+    for (label, addr) in [("primary", &primary_addr), ("secondary", &secondary_addr)] {
+        let c = client::StreamClient::connect(addr).await.unwrap();
+        assert_eq!(
+            c.query_offset(StreamId(stream_id)).await.unwrap(),
+            Offset(expected_off),
+            "{label} end offset mismatch"
+        );
+
+        // Mid-batch offset 250 falls inside [0..500); max_offset=510 clamps strictly after [500..510).
+        let recs = c
+            .read_bounded(
+                StreamId(stream_id),
+                ExtentId(1),
+                Offset(250),
+                10,
+                510,
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 2, "{label} max_offset clamp failed");
+        assert_eq!(
+            (recs[0].offset, recs[0].offset_span, recs[0].timestamp_ms),
+            (Offset(0), 500, 5000)
+        );
+        assert_eq!(
+            (recs[1].offset, recs[1].offset_span, recs[1].timestamp_ms),
+            (Offset(500), 10, 1000)
+        );
+
+        // Mid-batch offset 50_000 falls inside [510..100_510); max_bytes=1 forces single entry emission.
+        let one = c
+            .read_bounded(
+                StreamId(stream_id),
+                ExtentId(1),
+                Offset(50_000),
+                10,
+                0,
+                1,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1, "{label} max_bytes cap failed");
+        assert_eq!(one[0].offset, Offset(510));
+        assert_eq!(one[0].offset_span, 100_000);
+        assert_eq!(one[0].next_offset(), Offset(100_510));
+    }
+
+    // 5. Out-of-order CreateTime lookup on Primary:
+    //    - From start: target_ts=2000 hits [0..500) (ts=5000 >= 2000).
+    //    - Skipping [0..500) via min_offset=500: target_ts=2000 skips [500..510) (ts=1000)
+    //      and lands on [510..100_510) (ts=3000)!
+    let hit_start = client
+        .lookup_timestamp(StreamId(stream_id), 2000, None, 0, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit_start,
+        client::LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+            offset: Offset(0),
+            matched_timestamp_ms: Some(5000),
+        })
+    );
+    let hit_after = client
+        .lookup_timestamp(StreamId(stream_id), 2000, None, 500, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit_after,
+        client::LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+            offset: Offset(510),
+            matched_timestamp_ms: Some(3000),
+        })
+    );
 }

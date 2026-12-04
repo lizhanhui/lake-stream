@@ -303,10 +303,10 @@ async fn primary_flushes_sealed_extent_to_s3() {
     // Download and verify header.
     let data = s3.get_object(&key).await.expect("get_object");
     let header = S3ExtentFooter::decode(&data).expect("decode header");
-    assert_eq!(header.record_count, 100);
+    assert_eq!(header.entry_count, 100);
     assert_eq!(header.start_offset, flushed_extent.start_offset);
     assert_eq!(header.end_offset, flushed_extent.end_offset);
-    info!("[test] S3 object verified: {} records", header.record_count);
+    info!("[test] S3 object verified: {} records", header.entry_count);
 
     // Cleanup S3 object.
     let _ = s3.delete_object(&key).await;
@@ -385,11 +385,11 @@ async fn dr_flush_after_primary_killed() {
     let data = s3.get_object(&key).await.expect("get_object");
     let header = S3ExtentFooter::decode(&data).expect("decode header");
     assert!(
-        header.record_count >= 50,
+        header.entry_count >= 50,
         "should have at least 50 records, got {}",
-        header.record_count,
+        header.entry_count,
     );
-    info!("[test] DR flush verified: {} records", header.record_count);
+    info!("[test] DR flush verified: {} records", header.entry_count);
 
     let _ = s3.delete_object(&key).await;
     for (_, en) in en_map {
@@ -794,7 +794,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         assert!(s3.exists(key).await, "S3 object {key} must exist");
         let data = s3.get_object(key).await.expect("get_object");
         let header = S3ExtentFooter::decode(&data).expect("decode header");
-        total_records += header.record_count;
+        total_records += header.entry_count;
         let _ = s3.delete_object(key).await;
     }
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
     );
     let raw_obj = s3.get_object(s3_key_rf1).await.unwrap();
     let hdr = S3ExtentFooter::decode(&raw_obj).unwrap();
-    assert_eq!(hdr.record_count, 15);
+    assert_eq!(hdr.entry_count, 15);
 
     // Cold read all 15 RF=1 records via surviving en2/en3!
     let cold_recs = cluster

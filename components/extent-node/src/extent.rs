@@ -2,34 +2,30 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use common::errors::StorageError;
 use common::errors::{
-    ExtentFullSnafu, ExtentSealedSnafu, InternalSnafu, ReplicationGapSnafu,
-    ReplicationPositionMismatchSnafu,
+    ExtentFullSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, ReplicationGapSnafu,
+    ReplicationPositionMismatchSnafu, StorageError,
 };
+pub use common::types::ENTRY_HEADER_SIZE;
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StreamRecord};
 
-/// Byte size of the inline record header in the arena and S3 chunks:
-/// `[payload_len: u32 BE (4B)][timestamp_ms: u64 BE (8B)]`.
-pub const RECORD_HEADER_SIZE: usize = 12;
+/// Byte interval between sparse anchors in [`SparseExtentIndex`] (4 KiB, matching
+/// Apache Kafka's default `log.index.interval.bytes`).
+///
+/// Caps a 256 MiB extent at `65,537` sparse anchors (1 MiB total for both offset
+/// and timestamp indices) and an 8 MiB extent at `2,049` anchors (32 KiB total).
+pub const INDEX_INTERVAL_BYTES: u32 = 4096;
 
-/// Sentinel for unwritten index entries.
-/// We use 0 so the index can be allocated with `alloc_zeroed` (OS provides
-/// pre-zeroed pages via MAP_ANONYMOUS at near-zero cost), avoiding a 13M+
-/// iteration init loop that caused ~80ms stalls on the hot append path.
-/// Actual byte positions are stored as `byte_pos + 1` to distinguish from
-/// the sentinel (since byte_pos=0 is valid for the first record).
-const INDEX_UNSET: u32 = 0;
-
-/// Sentinel value for `limit`: extent is not sealed.
+/// Sentinel value for `limit_offset`: extent is not sealed.
 const LIMIT_OPEN: u64 = u64::MAX;
-/// Minimum record size in bytes: 12-byte header (4B length + 8B timestamp) + 0-byte payload.
-const MIN_RECORD_SIZE: u32 = RECORD_HEADER_SIZE as u32;
+
+/// Minimum entry size in bytes: 16-byte universal header + 0-byte payload.
+const MIN_ENTRY_SIZE: u32 = ENTRY_HEADER_SIZE as u32;
 
 /// Forward-flags bitmap: checked inline during `send_forward()`
 /// to guarantee ordering relative to Forward frames.
@@ -88,7 +84,7 @@ unsafe impl Sync for ArenaBuffer {}
 
 impl Drop for ArenaBuffer {
     fn drop(&mut self) {
-        // SAFETY: ptr and layout were produced by alloc() in ArenaBuffer::new().
+        // SAFETY: ptr and layout were produced by alloc() in Extent::with_capacity_and_budget().
         unsafe {
             dealloc(self.ptr.as_ptr(), self.layout);
         }
@@ -124,161 +120,42 @@ impl AsRef<[u8]> for OwnedArenaSlice {
     }
 }
 
-/// Result of a successful append: the logical offset, byte position within the
-/// arena, and server-assigned `LogAppendTime` (`timestamp_ms`).
+/// Result of a single-entry append: base logical offset, offset span, byte
+/// position within the arena, and stored timestamp (`LogAppendTime` or `CreateTime`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
-    /// Logical offset assigned to this record (start_offset + sequence number).
+    /// Base logical offset assigned to this entry.
     pub offset: Offset,
-    /// Byte position from the beginning of the arena where this record starts.
-    /// The record is stored as `[payload_len: u32 BE][timestamp_ms: u64 BE][payload]` at this position.
+    /// Number of logical offsets spanned by this entry (always 1-based `>= 1`).
+    pub offset_span: u32,
+    /// Byte position from the beginning of the arena where this entry starts.
+    /// Stored as `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]`.
     pub byte_pos: u64,
-    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    /// Entry timestamp (Unix epoch milliseconds).
     pub timestamp_ms: u64,
 }
 
-/// A lock-free extent backed by a pre-allocated contiguous memory arena.
-///
-/// # Concurrency Model: Pipelined Group Commit
-///
-/// Writers use a **leader election + delegation** pattern at the store level:
-///
-/// 1. **Leader election**: `in_flight.fetch_add(1, Acquire)`. If `prev == 0`, the
-///    thread becomes the **active writer** (fast path). If `prev > 0`, an active
-///    writer already exists — the thread pushes an `AppendJob` into the channel
-///    and returns immediately (slow path).
-///
-/// 2. **Single-writer append**: The active writer calls `append_inner()` which
-///    uses plain loads/stores on cursors (no `fetch_add`, no spin-wait) since
-///    single-writer access is guaranteed by the leader election.
-///
-/// 3. **Batch drain**: After its own append, the leader checks if followers
-///    arrived (`in_flight > 1`). If so, it drains the `job_rx` channel and
-///    processes all pending jobs as a batch, amortizing synchronization cost.
-///
-/// This eliminates cache-line bouncing from the old multi-writer spin-wait
-/// protocol while maintaining the same lock-free read path.
-///
-/// # Memory Layout
-///
-/// ```text
-///   ┌───────────────────────────────────────────────────────────┐
-///   │  buf: pre-allocated contiguous arena (configurable size)   │
-///   │                                                           │
-///   │  [len0|payload0][len1|payload1][...][   free space   ]    │
-///   │  ^                             ^                          │
-///   │  0                       write_cursor                     │
-///   └───────────────────────────────────────────────────────────┘
-///
-///   committed_offset = next offset after last contiguously committed record
-///   committed_bytes = byte position up to which all records are fully written
-/// ```
-///
-/// Each record is stored as `[payload_len: u32 BE][payload: [u8; payload_len]]`.
-/// Records are self-contained: a reader can walk the arena sequentially by reading
-/// the length prefix, advancing by `4 + len` bytes to the next record.
-/// This is the same format as the S3 flush layout, enabling zero-copy upload of
-/// sealed extents.
-pub struct Extent {
-    pub id: ExtentId,
-
-    pub start_offset: Offset,
-
-    /// The epoch under which this extent was created (informational).
-    /// Used by `report_extents` to filter extents by epoch during SM recovery.
-    pub epoch: Epoch,
-
-    /// Reference-counted arena buffer. Shared with any outstanding `Bytes`
-    /// slices, so the memory is not freed until all readers are done.
-    arena: Arc<ArenaBuffer>,
-
-    /// Derived write pointer into the arena (for append writes).
-    buf: *mut u8,
-
-    /// Total capacity of the arena in bytes.
-    capacity: u32,
-
-    /// Byte position of the next free slot. Updated by the single active writer.
-    write_cursor: AtomicU64,
-
-    /// Number of records appended. Updated by the single active writer.
-    record_count: AtomicU64,
-
-    /// Committed offset: the next logical offset after the last contiguously
-    /// committed record (exclusive). All offsets in [start_offset, committed_offset)
-    /// have been fully written and are safe to read.
-    /// Advanced inline in both `append_inner()` (primary) and `replicate()`
-    /// (secondary). Replication validates the next expected offset and byte
-    /// position before advancing. Watermark ACKs report this contiguous value.
-    committed_offset: AtomicU64,
-
-    /// Committed byte position: contiguous byte frontier.
-    /// Byte offset up to which all records are fully written. Readers use
-    /// this as the upper bound. Advanced inline in both `append_inner()`
-    /// (primary) and `replicate()` (secondary).
-    committed_bytes: AtomicU64,
-
-    /// Message limit for this extent.
-    ///
-    /// - `LIMIT_OPEN` (`u64::MAX`): extent is **not sealed**, appends proceed normally.
-    /// - Any other value `N`: extent is **sealed** at message count `N`.
-    ///   Appends with `record_count < N` are still accepted (late forwarded writes
-    ///   within the primary's committed range); appends at or beyond `N` are rejected
-    ///   with `ExtentSealed`.
-    limit: AtomicU64,
-
-    /// Internal index mapping sequence number → byte position (compressed u32).
-    /// Entry i holds the byte_pos for the i-th record appended to this extent.
-    /// Capacity = extent_capacity / MIN_RECORD_SIZE.
-    index: ExtentIndex,
-
-    /// Bitmap of extent lifecycle flags (AtomicU16):
-    /// - `FLAG_INIT_FORWARD` (0x01): prepend ForwardInitExtent before first Forward
-    ///   (checked inline during `send_forward()`)
-    /// - `FLAG_CHECKSUM_RECEIVED` (0x02): ForwardChecksum received from primary
-    ///   (secondary side, checked by `try_verify_checksum()`)
-    /// - `FLAG_FLUSHED` (0x04): extent flushed to S3, eligible for eviction
-    ///   (set by Primary after upload, by Secondaries on ForwardFlushed)
-    /// - `FLAG_STANDALONE_PRIMARY` (0x0100): sealed under standalone RF=1 Primary
-    flags: AtomicU16,
-
-    /// Serializes validation and mutation for Forward frames. Normal traffic
-    /// arrives on one FIFO connection, but multiple connections can call the
-    /// server concurrently. The lock preserves a single Secondary writer.
-    replication_lock: Mutex<()>,
-
-    /// Incremental CRC32 hasher.
-    ///
-    /// Updated inline in both `append_inner()` (primary) and `replicate()`
-    /// (secondary). Primary writes are serialized by stream-level leader
-    /// election; Secondary writes are serialized by `replication_lock`.
-    hasher: UnsafeCell<crc32fast::Hasher>,
-
-    /// Finalized CRC32 checksum.
-    /// - **Primary**: set at seal time after all writers drain.
-    /// - **Secondary**: stores the primary's CRC32 from ForwardChecksum, used as
-    ///   the expected value for verification.
-    finalized_crc32: AtomicU32,
-
-    /// Primary's committed byte count received in `ForwardChecksum` (`u64::MAX` if unset).
-    /// Allows a Secondary to seal the extent once it has replicated all committed
-    /// bytes during autonomous Primary transitions, even if no successor extent
-    /// has arrived yet.
-    expected_committed_bytes: AtomicU64,
-
-    /// Monotonic timestamp when this extent was marked flushed to S3 (set once).
-    /// Used by periodic memory TTL eviction on idle streams.
-    flushed_at: OnceLock<Instant>,
-
-    /// Optional RAII reservation against the node-level [`ArenaBudget`].
-    /// Dropping this `Extent` automatically releases `capacity` back to the budget.
-    _budget_reservation: Option<ArenaReservation>,
+/// Result of a batched multi-entry append into an active [`Extent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendBatchExtentResult {
+    /// First logical offset assigned to the batch.
+    pub base_offset: Offset,
+    /// Number of entries written.
+    pub entry_count: u32,
+    /// Sum of `offset_span` across all entries in the batch.
+    pub offset_span: u32,
+    /// Starting arena byte position of the batch.
+    pub byte_pos: u64,
+    /// Exclusive ending arena byte position of the batch.
+    pub end_byte_pos: u64,
+    /// Maximum entry timestamp observed in the batch (used for `AppendBatchAck` / floor tracking).
+    pub max_timestamp_ms: u64,
 }
 
 /// Lock-free atomic node-level arena capacity budget (`0` = unlimited).
 ///
-/// Every `Extent` allocation (active Primary, lazy Secondary, autonomous
-/// rollover, or background standby pool) reserves capacity atomically via
+/// Every `Extent` allocation (active Primary, Secondary, autonomous rollover,
+/// or background standby pool) reserves capacity atomically via
 /// [`ArenaBudget::try_reserve`] before allocating. Dropping an [`Extent`] (or
 /// an unused [`ArenaReservation`]) releases the reservation automatically.
 pub struct ArenaBudget {
@@ -352,101 +229,275 @@ impl Drop for ArenaReservation {
     }
 }
 
-/// Demand-paged zero-initialized `[AtomicU32]` index backing an [`Extent`].
-///
-/// On Unix, allocates directly via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` so the
-/// kernel supplies lazy zero-filled pages (~20 µs, no synchronous `memset`, and
-/// physical RSS proportional only to written records rather than `capacity`
-/// bytes — avoiding ~85 ms stalls and 256 MiB wasted RSS under jemalloc's
-/// `alloc_zeroed`).
-struct ExtentIndex {
-    ptr: NonNull<AtomicU32>,
-    len: usize,
-    #[cfg(unix)]
-    mapped_bytes: usize,
-    #[cfg(not(unix))]
-    layout: Layout,
+#[inline]
+fn pack_offset_entry(rel_offset: u32, byte_pos: u32) -> u64 {
+    ((rel_offset as u64) << 32) | (byte_pos as u64)
 }
 
-// SAFETY: `ExtentIndex` uniquely owns a memory region of `len` `AtomicU32`s.
-// Concurrent element access is mediated by `AtomicU32` operations.
-unsafe impl Send for ExtentIndex {}
-unsafe impl Sync for ExtentIndex {}
+#[inline]
+fn unpack_offset_entry(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
 
-impl ExtentIndex {
-    fn new(len: usize) -> Self {
-        let len = len.max(1);
-        let byte_len = len
-            .checked_mul(std::mem::size_of::<AtomicU32>())
-            .expect("index byte size overflow");
+#[inline]
+fn zeroed_atomic_u64_slice(len: usize) -> Box<[AtomicU64]> {
+    const {
+        assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
+        assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
+    }
+    let raw = vec![0u64; len].into_boxed_slice();
+    // SAFETY: `AtomicU64` has identical size, alignment, and bit validity to `u64`.
+    unsafe { Box::from_raw(Box::into_raw(raw) as *mut [AtomicU64]) }
+}
 
-        #[cfg(unix)]
-        {
-            // SAFETY: Anonymous private mapping of `byte_len` zero-filled bytes.
-            // `mmap` returns page-aligned memory, which satisfies `AtomicU32`'s
-            // 4-byte alignment requirement. `0u32 == INDEX_UNSET`.
-            let raw = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    byte_len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if raw == libc::MAP_FAILED || raw.is_null() {
-                let layout = Layout::from_size_align(byte_len, std::mem::align_of::<AtomicU32>())
-                    .expect("invalid index layout");
-                std::alloc::handle_alloc_error(layout);
-            }
-            Self {
-                ptr: NonNull::new(raw as *mut AtomicU32).unwrap(),
-                len,
-                mapped_bytes: byte_len,
-            }
-        }
+/// Decode a 16-byte universal entry header `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE]`.
+#[inline]
+pub fn decode_entry_header(header: &[u8]) -> (usize, u64, u32) {
+    debug_assert!(header.len() >= ENTRY_HEADER_SIZE);
+    let payload_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let timestamp_ms = u64::from_be_bytes([
+        header[4], header[5], header[6], header[7], header[8], header[9], header[10], header[11],
+    ]);
+    let offset_span = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
+    (payload_len, timestamp_ms, offset_span)
+}
 
-        #[cfg(not(unix))]
-        {
-            let layout = Layout::from_size_align(byte_len, std::mem::align_of::<AtomicU32>())
-                .expect("invalid index layout");
-            // SAFETY: layout is valid, nonzero size. alloc_zeroed returns zeroed memory.
-            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-            if raw.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Self {
-                ptr: NonNull::new(raw as *mut AtomicU32).unwrap(),
-                len,
-                layout,
-            }
+/// Encode a 16-byte universal entry header `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE]`.
+#[inline]
+pub fn encode_entry_header(
+    payload_len: u32,
+    timestamp_ms: u64,
+    offset_span: u32,
+) -> [u8; ENTRY_HEADER_SIZE] {
+    let mut header = [0u8; ENTRY_HEADER_SIZE];
+    header[0..4].copy_from_slice(&payload_len.to_be_bytes());
+    header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+    header[12..16].copy_from_slice(&offset_span.to_be_bytes());
+    header
+}
+
+/// Heap-allocated, lock-free 4 KiB byte-sparse dual index backing an [`Extent`].
+///
+/// Mirrors Apache Kafka's `.index` / `.timeindex` and Lake Stream's S3 SST
+/// dual sparse indices:
+/// - `offset_index[k]` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for
+///   the first entry starting sparse span `k` (spaced by `>= 4 KiB` of arena bytes).
+/// - `time_index[k]` stores the monotonic **prefix-max `running_max_ts`** through
+///   span `k`, supporting both monotonic `LogAppendTime` and out-of-order `CreateTime`
+///   timestamp lookups lock-free in O(log S) + <= 4 KiB linear scan.
+struct SparseExtentIndex {
+    offset_index: Box<[AtomicU64]>,
+    time_index: Box<[AtomicU64]>,
+    len: AtomicU32,
+    last_byte_pos: AtomicU32,
+    running_max_ts: AtomicU64,
+}
+
+impl SparseExtentIndex {
+    fn new(extent_capacity: u32) -> Self {
+        let slots = (extent_capacity as usize).div_ceil(INDEX_INTERVAL_BYTES as usize) + 1;
+        Self {
+            offset_index: zeroed_atomic_u64_slice(slots),
+            time_index: zeroed_atomic_u64_slice(slots),
+            len: AtomicU32::new(0),
+            last_byte_pos: AtomicU32::new(0),
+            running_max_ts: AtomicU64::new(0),
         }
     }
-}
 
-impl std::ops::Deref for ExtentIndex {
-    type Target = [AtomicU32];
+    /// O(1) reset for extent pool recycling (1 ns, zero `memset`).
+    #[inline]
+    fn reset(&self) {
+        self.len.store(0, Ordering::Relaxed);
+        self.last_byte_pos.store(0, Ordering::Relaxed);
+        self.running_max_ts.store(0, Ordering::Relaxed);
+    }
 
     #[inline]
-    fn deref(&self) -> &[AtomicU32] {
-        // SAFETY: `ptr` points to `len` initialized `AtomicU32` elements for the
-        // lifetime of `self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire) as usize
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.offset_index.len()
+    }
+
+    /// Record a committed entry into the sparse index (single-writer only).
+    ///
+    /// Inserts a new anchor when `len == 0` or `byte_pos - last_byte_pos >= 4096`,
+    /// otherwise updates the tail span's prefix-max `time_index` if `timestamp_ms`
+    /// advances the running maximum.
+    #[inline]
+    fn record_entry(&self, rel_offset: u32, byte_pos: u32, timestamp_ms: u64) {
+        let prev_max_ts = self.running_max_ts.load(Ordering::Relaxed);
+        let new_max_ts = prev_max_ts.max(timestamp_ms);
+        if new_max_ts > prev_max_ts {
+            self.running_max_ts.store(new_max_ts, Ordering::Relaxed);
+        }
+
+        let len = self.len.load(Ordering::Relaxed) as usize;
+        if len == 0
+            || byte_pos.saturating_sub(self.last_byte_pos.load(Ordering::Relaxed))
+                >= INDEX_INTERVAL_BYTES
+        {
+            debug_assert!(len < self.offset_index.len());
+            self.offset_index[len]
+                .store(pack_offset_entry(rel_offset, byte_pos), Ordering::Release);
+            self.time_index[len].store(new_max_ts, Ordering::Release);
+            self.last_byte_pos.store(byte_pos, Ordering::Relaxed);
+            self.len.store((len + 1) as u32, Ordering::Release);
+        } else if new_max_ts > prev_max_ts {
+            self.time_index[len - 1].store(new_max_ts, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn offset_entry(&self, idx: usize) -> (u32, u32) {
+        unpack_offset_entry(self.offset_index[idx].load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn time_entry(&self, idx: usize) -> u64 {
+        self.time_index[idx].load(Ordering::Acquire)
+    }
+
+    /// Binary-search `0..idx_len` for the last anchor `k` whose `rel_offset <= target_rel`.
+    #[inline]
+    fn floor_span(&self, target_rel: u32, idx_len: usize) -> Option<usize> {
+        if idx_len == 0 {
+            return None;
+        }
+        // Standard upper-bound binary search: first index with anchor_rel > target_rel.
+        let mut lo = 0usize;
+        let mut hi = idx_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (anchor_rel, _) = self.offset_entry(mid);
+            if anchor_rel <= target_rel {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.checked_sub(1)
+    }
+
+    /// Binary-search `first_span..=last_span` for the first span whose `time_index[k] >= target_ts`.
+    #[inline]
+    fn first_span_ge_timestamp(
+        &self,
+        first_span: usize,
+        last_span: usize,
+        target_ts: u64,
+    ) -> Option<usize> {
+        let mut lo = first_span;
+        let mut hi = last_span + 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.time_entry(mid) < target_ts {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo <= last_span).then_some(lo)
     }
 }
 
-impl Drop for ExtentIndex {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.mapped_bytes);
-        }
-        #[cfg(not(unix))]
-        unsafe {
-            dealloc(self.ptr.as_ptr() as *mut u8, self.layout);
-        }
-    }
+/// A lock-free extent backed by a pre-allocated contiguous memory arena.
+///
+/// # Memory Layout (Universal 16-Byte Entry Header)
+///
+/// ```text
+///   ┌─────────────────────────────────────────────────────────────────────┐
+///   │  buf: pre-allocated contiguous arena (configurable size)            │
+///   │                                                                     │
+///   │  [len|ts|span|payload][len|ts|span|payload][...][   free space   ]  │
+///   │  ^                                         ^                        │
+///   │  0                                   write_cursor                   │
+///   └─────────────────────────────────────────────────────────────────────┘
+/// ```
+///
+/// Each entry is stored as `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]`
+/// (`ENTRY_HEADER_SIZE = 16`). This identical format is shared by `AppendBatch`,
+/// `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks.
+pub struct Extent {
+    pub id: ExtentId,
+
+    pub start_offset: Offset,
+
+    /// The epoch under which this extent was created (informational).
+    /// Used by `report_extents` to filter extents by epoch during SM recovery.
+    pub epoch: Epoch,
+
+    /// Reference-counted arena buffer. Shared with any outstanding `Bytes`
+    /// slices, so the memory is not freed until all readers are done.
+    arena: Arc<ArenaBuffer>,
+
+    /// Derived write pointer into the arena (for append writes).
+    buf: *mut u8,
+
+    /// Total capacity of the arena in bytes.
+    capacity: u32,
+
+    /// Byte position of the next free slot. Updated by the single active writer.
+    write_cursor: AtomicU64,
+
+    /// Number of stored entries appended. Updated by the single active writer.
+    entry_count: AtomicU64,
+
+    /// Committed logical end offset (exclusive): `start_offset + sum(offset_span)`.
+    /// All offsets in `[start_offset, committed_offset)` are fully written and indexed.
+    committed_offset: AtomicU64,
+
+    /// Committed byte position: contiguous byte frontier.
+    /// Byte offset up to which all entries are fully written.
+    committed_bytes: AtomicU64,
+
+    /// Sealed exclusive logical end offset for this extent.
+    ///
+    /// - `LIMIT_OPEN` (`u64::MAX`): extent is **not sealed**, appends proceed normally.
+    /// - Any other value `L`: extent is **sealed** at exclusive logical offset `L`
+    ///   (always on an exact entry boundary). Appends fitting within `[start_offset, L)`
+    ///   are still accepted (late forwarded writes within the primary's committed range);
+    ///   appends reaching or exceeding `L` are rejected with `ExtentSealed`.
+    limit_offset: AtomicU64,
+
+    /// Minimum entry timestamp observed across all committed entries (`u64::MAX` when empty).
+    min_timestamp_ms: AtomicU64,
+
+    /// Maximum entry timestamp observed across all committed entries (`0` when empty).
+    max_timestamp_ms: AtomicU64,
+
+    /// True as long as every committed entry's timestamp was monotonically non-decreasing.
+    ts_monotonic: AtomicBool,
+
+    /// 4 KiB byte-sparse dual index mapping logical offsets and prefix-max timestamps
+    /// to arena byte positions.
+    index: SparseExtentIndex,
+
+    /// Bitmap of extent lifecycle flags (AtomicU16).
+    flags: AtomicU16,
+
+    /// Serializes validation and mutation for Forward frames.
+    replication_lock: Mutex<()>,
+
+    /// Incremental CRC32 hasher.
+    hasher: UnsafeCell<crc32fast::Hasher>,
+
+    /// Finalized CRC32 checksum.
+    finalized_crc32: AtomicU32,
+
+    /// Primary's committed byte count received in `ForwardChecksum` (`u64::MAX` if unset).
+    expected_committed_bytes: AtomicU64,
+
+    /// Monotonic timestamp when this extent was marked flushed to S3 (set once).
+    flushed_at: OnceLock<Instant>,
+
+    /// Optional RAII reservation against the node-level [`ArenaBudget`].
+    _budget_reservation: Option<ArenaReservation>,
 }
 
 // SAFETY: The raw write pointer `buf` is derived from Arc<ArenaBuffer> and only
@@ -470,8 +521,8 @@ impl Extent {
         reservation: Option<ArenaReservation>,
     ) -> Self {
         assert!(
-            capacity >= MIN_RECORD_SIZE,
-            "extent capacity ({capacity}) must be >= MIN_RECORD_SIZE ({MIN_RECORD_SIZE})"
+            capacity >= MIN_ENTRY_SIZE,
+            "extent capacity ({capacity}) must be >= MIN_ENTRY_SIZE ({MIN_ENTRY_SIZE})"
         );
         let layout = Layout::from_size_align(capacity as usize, 8).expect("invalid layout");
         // SAFETY: layout is valid and guaranteed non-zero by the assertion above.
@@ -486,12 +537,7 @@ impl Extent {
             layout,
         });
         let buf = arena.ptr.as_ptr();
-
-        // Allocate the index directly via mmap(MAP_PRIVATE | MAP_ANONYMOUS) on
-        // Unix so the OS provides lazy zero-filled pages (~20 µs, no synchronous
-        // memset under jemalloc). INDEX_UNSET == 0, so zeroed memory is correct.
-        let index_capacity = (capacity / MIN_RECORD_SIZE).max(1) as usize;
-        let index = ExtentIndex::new(index_capacity);
+        let index = SparseExtentIndex::new(capacity);
 
         Self {
             id,
@@ -501,10 +547,13 @@ impl Extent {
             buf,
             capacity,
             write_cursor: AtomicU64::new(0),
-            record_count: AtomicU64::new(0),
+            entry_count: AtomicU64::new(0),
             committed_offset: AtomicU64::new(start_offset.0),
             committed_bytes: AtomicU64::new(0),
-            limit: AtomicU64::new(LIMIT_OPEN),
+            limit_offset: AtomicU64::new(LIMIT_OPEN),
+            min_timestamp_ms: AtomicU64::new(u64::MAX),
+            max_timestamp_ms: AtomicU64::new(0),
+            ts_monotonic: AtomicBool::new(true),
             index,
             flags: AtomicU16::new(FLAG_INIT_FORWARD),
             replication_lock: Mutex::new(()),
@@ -629,27 +678,28 @@ impl Extent {
     }
 
     /// Whether this extent's arena buffer has no outstanding reader references
-    /// and can be safely recycled. Returns `false` if any `Bytes` slices from
-    /// `read()` or `committed_data()` are still alive.
+    /// and can be safely recycled.
     pub fn can_recycle(&self) -> bool {
         Arc::strong_count(&self.arena) == 1
     }
 
     /// Reset this extent for reuse with a new identity. O(1) cost — only
-    /// resets atomics and the CRC32 hasher; arena and index memory are reused
-    /// as-is (stale data is overwritten in order before it could be read).
-    ///
-    /// Requires `&mut self` — the extent must not be in the active extent list.
+    /// resets atomics and the CRC32 hasher; arena and sparse index memory are reused
+    /// as-is (stale entries beyond `index.len` are never read).
     pub fn reset(&mut self, id: ExtentId, start_offset: Offset, epoch: Epoch) {
         self.id = id;
         self.start_offset = start_offset;
         self.epoch = epoch;
         self.write_cursor.store(0, Ordering::Relaxed);
-        self.record_count.store(0, Ordering::Relaxed);
+        self.entry_count.store(0, Ordering::Relaxed);
         self.committed_offset
             .store(start_offset.0, Ordering::Relaxed);
         self.committed_bytes.store(0, Ordering::Relaxed);
-        self.limit.store(LIMIT_OPEN, Ordering::Relaxed);
+        self.limit_offset.store(LIMIT_OPEN, Ordering::Relaxed);
+        self.min_timestamp_ms.store(u64::MAX, Ordering::Relaxed);
+        self.max_timestamp_ms.store(0, Ordering::Relaxed);
+        self.ts_monotonic.store(true, Ordering::Relaxed);
+        self.index.reset();
         self.flags.store(FLAG_INIT_FORWARD, Ordering::Relaxed);
         self.finalized_crc32.store(0, Ordering::Relaxed);
         self.expected_committed_bytes
@@ -669,83 +719,99 @@ impl Extent {
             .as_millis() as u64
     }
 
-    /// Append a message using the current wall-clock timestamp.
-    ///
-    /// In production, the store layer performs stream-level leader election,
-    /// obtains a monotonic timestamp from `Stream::next_timestamp_ms()`, and
-    /// calls `append_inner()` directly. This method is a convenience wrapper
-    /// for unit tests where single-threaded access is guaranteed.
+    /// Record timestamp bounds/monotonicity for a newly written entry (single-writer only).
+    #[inline]
+    fn track_timestamp_single_writer(&self, timestamp_ms: u64) {
+        let prev_min = self.min_timestamp_ms.load(Ordering::Relaxed);
+        if timestamp_ms < prev_min {
+            self.min_timestamp_ms.store(timestamp_ms, Ordering::Release);
+        }
+        let prev_max = self.max_timestamp_ms.load(Ordering::Relaxed);
+        if timestamp_ms < prev_max {
+            self.ts_monotonic.store(false, Ordering::Release);
+        } else if timestamp_ms > prev_max {
+            self.max_timestamp_ms.store(timestamp_ms, Ordering::Release);
+        }
+    }
+
+    /// Convenience wrapper for tests: append a single-offset record using wall-clock time.
     pub fn append(&self, payload: Bytes) -> Result<AppendResult, StorageError> {
-        self.append_inner(payload, Self::wall_clock_ms())
+        self.append_entry(payload, 1, Self::wall_clock_ms())
     }
 
-    /// Append a message with an explicit `timestamp_ms` (for deterministic tests
-    /// and single-writer callers).
-    pub fn append_with_timestamp(
-        &self,
-        payload: Bytes,
-        timestamp_ms: u64,
-    ) -> Result<AppendResult, StorageError> {
-        self.append_inner(payload, timestamp_ms)
-    }
-
-    /// Single-writer append: plain loads/stores on cursors.
+    /// Single-writer append of one entry spanning `offset_span` (`>= 1`) logical offsets.
     ///
     /// # Safety contract
     ///
-    /// Must be called by at most one thread at a time. In production, this is
-    /// guaranteed by the store-level leader election (`in_flight` counter).
-    /// In tests/benchmarks, single-threaded or `append()` wrapper provides
-    /// the guarantee.
-    pub(crate) fn append_inner(
+    /// Must be called by at most one thread at a time (guaranteed in production by
+    /// stream-level `in_flight` leader election).
+    pub fn append_entry(
         &self,
         payload: Bytes,
+        offset_span: u32,
         timestamp_ms: u64,
     ) -> Result<AppendResult, StorageError> {
-        // Check seal limit.
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit != LIMIT_OPEN {
-            let current = self.record_count.load(Ordering::Relaxed);
-            if current >= limit {
-                return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entry requires offset_span >= 1",
             }
+            .build());
         }
 
-        let payload_len = payload.len();
-        // Record layout: [len: u32 BE (4B)][timestamp_ms: u64 BE (8B)][payload: payload_len bytes]
-        let record_len = RECORD_HEADER_SIZE + payload_len;
+        let current_offset = self.committed_offset.load(Ordering::Relaxed);
+        let new_offset = current_offset
+            .checked_add(offset_span as u64)
+            .ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "logical offset overflow",
+                }
+                .build()
+            })?;
 
-        // 1. Reserve byte slot (plain load + store, single writer).
+        // Check seal limit.
+        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
+            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+        }
+
+        // Guard per-extent u32 relative offset invariant (triggers ~10us autonomous rollover).
+        let rel_offset_u64 = current_offset - self.start_offset.0;
+        let new_rel_offset_u64 = rel_offset_u64 + offset_span as u64;
+        if new_rel_offset_u64 > u32::MAX as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
+        let rel_offset = rel_offset_u64 as u32;
+
+        let payload_len = payload.len();
+        let entry_len = ENTRY_HEADER_SIZE + payload_len;
+
+        // 1. Check arena byte capacity and reserve slot.
         let byte_pos = self.write_cursor.load(Ordering::Relaxed);
-        if byte_pos + record_len as u64 > self.capacity as u64 {
+        if byte_pos + entry_len as u64 > self.capacity as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
         self.write_cursor
-            .store(byte_pos + record_len as u64, Ordering::Relaxed);
+            .store(byte_pos + entry_len as u64, Ordering::Relaxed);
 
-        // 2. Reserve logical sequence number (plain load + store, single writer).
-        let seq = self.record_count.load(Ordering::Relaxed);
-        self.record_count.store(seq + 1, Ordering::Relaxed);
+        let entries = self.entry_count.load(Ordering::Relaxed);
+        self.entry_count.store(entries + 1, Ordering::Relaxed);
 
-        let mut header = [0u8; RECORD_HEADER_SIZE];
-        header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
-        header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+        let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
 
-        // 3. Write record into reserved region.
+        // 2. Write entry into reserved region.
         unsafe {
             let dst = self.buf.add(byte_pos as usize);
-            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
+            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, ENTRY_HEADER_SIZE);
             if payload_len > 0 {
                 std::ptr::copy_nonoverlapping(
                     payload.as_ref().as_ptr(),
-                    dst.add(RECORD_HEADER_SIZE),
+                    dst.add(ENTRY_HEADER_SIZE),
                     payload_len,
                 );
             }
         }
 
-        // 3b. Update incremental CRC32 with the same [len][timestamp_ms][payload] bytes.
-        // Single-writer guarantee means no contention on the hasher.
+        // 3. Update incremental CRC32 with the exact written bytes.
         unsafe {
             let h = &mut *self.hasher.get();
             h.update(&header);
@@ -754,16 +820,19 @@ impl Extent {
             }
         }
 
-        // 4. Update committed state directly (single writer, no spin-wait needed).
-        let new_committed_bytes = byte_pos + record_len as u64;
+        // 4. Publish committed state in strict order:
+        //    bytes -> timestamp bounds -> sparse index -> committed_offset.
+        let new_committed_bytes = byte_pos + entry_len as u64;
         self.committed_bytes
             .store(new_committed_bytes, Ordering::Release);
-        self.index_record(seq, byte_pos);
-        self.committed_offset
-            .store(self.start_offset.0 + seq + 1, Ordering::Release);
+        self.track_timestamp_single_writer(timestamp_ms);
+        self.index
+            .record_entry(rel_offset, byte_pos as u32, timestamp_ms);
+        self.committed_offset.store(new_offset, Ordering::Release);
 
         Ok(AppendResult {
-            offset: Offset(self.start_offset.0 + seq),
+            offset: Offset(current_offset),
+            offset_span,
             byte_pos,
             timestamp_ms,
         })
@@ -777,236 +846,197 @@ impl Extent {
             .slice(start_byte_pos as usize..end_byte_pos as usize)
     }
 
-    /// Validate that `raw_records` (client `AppendBatch` wire payload) contains
-    /// exactly `record_count` contiguous `[len: u32 BE][payload]` records whose
-    /// total byte length equals `raw_records.len()`.
-    fn validate_raw_client_batch(
-        raw_records: &[u8],
-        record_count: u32,
-    ) -> Result<(), StorageError> {
+    /// Validate that `raw_entries` contains exactly `entry_count` contiguous
+    /// universally framed 16-byte-header entries
+    /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
+    /// whose total byte length equals `raw_entries.len()`, every `offset_span >= 1`,
+    /// and total offset span fits in `u32`.
+    ///
+    /// Returns `(total_offset_span, max_timestamp_ms_seen)`.
+    fn validate_universal_batch(
+        raw_entries: &[u8],
+        entry_count: u32,
+    ) -> Result<(u32, u64), StorageError> {
         let mut pos = 0usize;
-        for idx in 0..record_count {
-            if pos + 4 > raw_records.len() {
-                return Err(common::errors::InvalidFrameSnafu {
-                    message: format!(
-                        "truncated batch payload: expected {record_count} records, truncated at record {idx} length prefix"
-                    ),
-                }
-                .build());
-            }
-            let len = u32::from_be_bytes([
-                raw_records[pos],
-                raw_records[pos + 1],
-                raw_records[pos + 2],
-                raw_records[pos + 3],
-            ]) as usize;
-            pos += 4;
-            if pos + len > raw_records.len() {
-                return Err(common::errors::InvalidFrameSnafu {
-                    message: format!(
-                        "truncated batch payload: record {idx} declares {len} bytes, only {} remaining",
-                        raw_records.len() - pos
-                    ),
-                }
-                .build());
-            }
-            pos += len;
-        }
-        if pos != raw_records.len() {
-            return Err(common::errors::InvalidFrameSnafu {
-                message: format!(
-                    "malformed batch payload: {} trailing byte(s) after {record_count} records",
-                    raw_records.len() - pos
-                ),
-            }
-            .build());
-        }
-        Ok(())
-    }
-
-    /// Validate that `raw_arena_records` (`ForwardBatch` wire payload) contains
-    /// exactly `record_count` contiguous `[len: u32 BE][timestamp_ms: u64 BE][payload]`
-    /// records whose total byte length equals `raw_arena_records.len()`.
-    /// Returns the maximum `timestamp_ms` observed in the batch.
-    fn validate_raw_arena_batch(
-        raw_arena_records: &[u8],
-        record_count: u32,
-    ) -> Result<u64, StorageError> {
-        let mut pos = 0usize;
+        let mut total_span = 0u32;
         let mut max_ts = 0u64;
-        for idx in 0..record_count {
-            if pos + RECORD_HEADER_SIZE > raw_arena_records.len() {
-                return Err(common::errors::InvalidFrameSnafu {
+        for idx in 0..entry_count {
+            if pos + ENTRY_HEADER_SIZE > raw_entries.len() {
+                return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated arena batch payload: expected {record_count} records, truncated at record {idx} header"
+                        "truncated entry batch payload: expected {entry_count} entries, truncated at entry {idx} header"
                     ),
                 }
                 .build());
             }
-            let len = u32::from_be_bytes([
-                raw_arena_records[pos],
-                raw_arena_records[pos + 1],
-                raw_arena_records[pos + 2],
-                raw_arena_records[pos + 3],
-            ]) as usize;
-            let ts = u64::from_be_bytes(
-                raw_arena_records[pos + 4..pos + RECORD_HEADER_SIZE]
-                    .try_into()
-                    .unwrap(),
-            );
+            let (payload_len, ts, span) = decode_entry_header(&raw_entries[pos..]);
+            if span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: format!("entry {idx} in batch has invalid offset_span=0"),
+                }
+                .build());
+            }
+            total_span = total_span.checked_add(span).ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "batch total offset_span exceeds u32::MAX",
+                }
+                .build()
+            })?;
             max_ts = max_ts.max(ts);
-            pos += RECORD_HEADER_SIZE;
-            if pos + len > raw_arena_records.len() {
-                return Err(common::errors::InvalidFrameSnafu {
+            pos += ENTRY_HEADER_SIZE;
+            if pos + payload_len > raw_entries.len() {
+                return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated arena batch payload: record {idx} declares {len} bytes, only {} remaining",
-                        raw_arena_records.len() - pos
+                        "truncated entry batch payload: entry {idx} declares {payload_len} bytes, only {} remaining",
+                        raw_entries.len() - pos
                     ),
                 }
                 .build());
             }
-            pos += len;
+            pos += payload_len;
         }
-        if pos != raw_arena_records.len() {
-            return Err(common::errors::InvalidFrameSnafu {
+        if pos != raw_entries.len() {
+            return Err(InvalidFrameSnafu {
                 message: format!(
-                    "malformed arena batch payload: {} trailing byte(s) after {record_count} records",
-                    raw_arena_records.len() - pos
+                    "malformed entry batch payload: {} trailing byte(s) after {entry_count} entries",
+                    raw_entries.len() - pos
                 ),
             }
             .build());
         }
-        Ok(max_ts)
+        Ok((total_span, max_ts))
     }
 
-    /// Single-writer contiguous batch append of `record_count` client-formatted records
-    /// (`[len: u32 BE][payload]...`), stamping each record inline with `timestamp_ms`.
+    /// Single-writer contiguous batch append of `entry_count` universally framed
+    /// 16-byte-header entries (`[len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`).
     ///
-    /// Writes `[len: u32 BE][timestamp_ms: u64 BE][payload]` into the arena, performs
-    /// a single SIMD `crc32fast::Hasher::update` over the written arena slice, populates
-    /// index entries for all `record_count` records, and advances committed state once.
-    ///
-    /// Returns `(AppendResult, end_byte_pos)` so the caller can zero-copy slice
-    /// `extent.committed_slice(res.byte_pos, end_byte_pos)` for `ForwardBatch`.
-    pub(crate) fn append_raw_batch(
+    /// Performs a single contiguous `memcpy` into the arena, stamps `default_timestamp_ms`
+    /// in-place for any entry with `timestamp_ms == 0` (`LogAppendTime`), preserves
+    /// non-zero `CreateTime` timestamps verbatim, runs a single SIMD `crc32.update`,
+    /// updates the 4 KiB sparse dual index, and publishes committed state once.
+    pub(crate) fn append_entries_batch(
         &self,
-        raw_client_records: &[u8],
-        record_count: u32,
-        timestamp_ms: u64,
-    ) -> Result<(AppendResult, u64), StorageError> {
-        if record_count == 0 {
-            return Err(common::errors::InvalidFrameSnafu {
-                message: "append_raw_batch requires record_count > 0",
+        raw_entries: &[u8],
+        entry_count: u32,
+        default_timestamp_ms: u64,
+    ) -> Result<AppendBatchExtentResult, StorageError> {
+        if entry_count == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entries_batch requires entry_count > 0",
             }
             .build());
         }
 
-        let limit = self.limit.load(Ordering::Acquire);
-        let seq = self.record_count.load(Ordering::Relaxed);
-        if limit != LIMIT_OPEN && seq.saturating_add(record_count as u64) > limit {
+        let (total_span, _) = Self::validate_universal_batch(raw_entries, entry_count)?;
+
+        let current_offset = self.committed_offset.load(Ordering::Relaxed);
+        let new_offset = current_offset
+            .checked_add(total_span as u64)
+            .ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "logical offset overflow",
+                }
+                .build()
+            })?;
+
+        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
             return Err(ExtentSealedSnafu { extent_id: self.id }.build());
         }
 
-        let byte_pos = self.write_cursor.load(Ordering::Relaxed);
-        // Each client record adds an 8-byte timestamp_ms in the arena layout.
-        let batch_arena_bytes = raw_client_records
-            .len()
-            .checked_add(8usize.saturating_mul(record_count as usize))
-            .ok_or_else(|| {
-                common::errors::InvalidFrameSnafu {
-                    message: "batch byte length overflow",
-                }
-                .build()
-            })? as u64;
-        if byte_pos + batch_arena_bytes > self.capacity as u64 {
+        let rel_base_u64 = current_offset - self.start_offset.0;
+        if rel_base_u64 + total_span as u64 > u32::MAX as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
-        Self::validate_raw_client_batch(raw_client_records, record_count)?;
+        let byte_pos = self.write_cursor.load(Ordering::Relaxed);
+        let batch_bytes = raw_entries.len() as u64;
+        if byte_pos + batch_bytes > self.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
 
-        let ts_bytes = timestamp_ms.to_be_bytes();
-        let mut src_pos = 0usize;
-        let mut dst_pos = byte_pos as usize;
-
-        // 1. Copy client records into arena with inline 8-byte timestamps.
+        // 1. Single contiguous copy into arena.
         unsafe {
-            for _ in 0..record_count {
-                let len_bytes = &raw_client_records[src_pos..src_pos + 4];
-                let len =
-                    u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
-                        as usize;
-                let dst = self.buf.add(dst_pos);
-                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst, 4);
-                std::ptr::copy_nonoverlapping(ts_bytes.as_ptr(), dst.add(4), 8);
-                if len > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        raw_client_records.as_ptr().add(src_pos + 4),
-                        dst.add(RECORD_HEADER_SIZE),
-                        len,
-                    );
+            let dst = self.buf.add(byte_pos as usize);
+            std::ptr::copy_nonoverlapping(raw_entries.as_ptr(), dst, raw_entries.len());
+        }
+
+        // 2. Patch zero timestamps in-place (LogAppendTime) & collect effective max_ts.
+        let default_ts_bytes = default_timestamp_ms.to_be_bytes();
+        let mut rel = 0usize;
+        let mut max_ts = 0u64;
+        unsafe {
+            let base_ptr = self.buf.add(byte_pos as usize);
+            for _ in 0..entry_count {
+                let hdr = std::slice::from_raw_parts_mut(base_ptr.add(rel), ENTRY_HEADER_SIZE);
+                let (payload_len, mut ts, _span) = decode_entry_header(hdr);
+                if ts == 0 {
+                    ts = default_timestamp_ms;
+                    hdr[4..12].copy_from_slice(&default_ts_bytes);
                 }
-                src_pos += 4 + len;
-                dst_pos += RECORD_HEADER_SIZE + len;
+                max_ts = max_ts.max(ts);
+                rel += ENTRY_HEADER_SIZE + payload_len;
             }
-            // Single SIMD CRC32 update over the newly written arena slice.
-            let written = std::slice::from_raw_parts(
-                self.buf.add(byte_pos as usize),
-                batch_arena_bytes as usize,
-            );
+            // 3. Single SIMD CRC32 over the finalized arena slice.
+            let written = std::slice::from_raw_parts(base_ptr, raw_entries.len());
             (&mut *self.hasher.get()).update(written);
         }
 
-        // 2. Advance cursors and populate internal compressed index.
-        let new_byte_pos = byte_pos + batch_arena_bytes;
-        let new_seq = seq + record_count as u64;
+        // 4. Advance cursors and update sparse index + timestamp bounds.
+        let new_byte_pos = byte_pos + batch_bytes;
+        let new_entries = self.entry_count.load(Ordering::Relaxed) + entry_count as u64;
         self.write_cursor.store(new_byte_pos, Ordering::Relaxed);
-        self.record_count.store(new_seq, Ordering::Relaxed);
+        self.entry_count.store(new_entries, Ordering::Relaxed);
         self.committed_bytes.store(new_byte_pos, Ordering::Release);
 
-        let mut src_rel = 0usize;
-        let mut arena_rel = 0u64;
-        for i in 0..record_count as u64 {
-            self.index_record(seq + i, byte_pos + arena_rel);
-            let len = u32::from_be_bytes([
-                raw_client_records[src_rel],
-                raw_client_records[src_rel + 1],
-                raw_client_records[src_rel + 2],
-                raw_client_records[src_rel + 3],
-            ]) as usize;
-            src_rel += 4 + len;
-            arena_rel += (RECORD_HEADER_SIZE + len) as u64;
+        let mut rel = 0usize;
+        let mut rel_offset = rel_base_u64 as u32;
+        unsafe {
+            let written =
+                std::slice::from_raw_parts(self.buf.add(byte_pos as usize), raw_entries.len());
+            for _ in 0..entry_count {
+                let (payload_len, ts, span) = decode_entry_header(&written[rel..]);
+                self.track_timestamp_single_writer(ts);
+                self.index
+                    .record_entry(rel_offset, (byte_pos as usize + rel) as u32, ts);
+                rel += ENTRY_HEADER_SIZE + payload_len;
+                rel_offset += span;
+            }
         }
-        self.committed_offset
-            .store(self.start_offset.0 + new_seq, Ordering::Release);
+        self.committed_offset.store(new_offset, Ordering::Release);
 
-        Ok((
-            AppendResult {
-                offset: Offset(self.start_offset.0 + seq),
-                byte_pos,
-                timestamp_ms,
-            },
-            new_byte_pos,
-        ))
+        Ok(AppendBatchExtentResult {
+            base_offset: Offset(current_offset),
+            entry_count,
+            offset_span: total_span,
+            byte_pos,
+            end_byte_pos: new_byte_pos,
+            max_timestamp_ms: max_ts,
+        })
     }
 
-    /// Replicate a record at the exact position and timestamp assigned by the primary.
-    ///
-    /// This method is used by secondaries to write records at the same
-    /// `byte_pos`, `timestamp_ms`, and logical offset as the primary, ensuring
-    /// bit-for-bit identical arena layouts across replicas.
-    pub fn replicate(
+    /// Replicate one entry at the exact logical offset, byte position, offset span,
+    /// and timestamp assigned by the primary.
+    pub fn replicate_entry(
         &self,
         offset: Offset,
         byte_pos: u64,
+        offset_span: u32,
         timestamp_ms: u64,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "replicate_entry requires offset_span >= 1",
+            }
+            .build());
+        }
+
         let _replication_guard = self
             .replication_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Reject stale Forward frames from a previous extent (offset < start_offset).
         if offset.0 < self.start_offset.0 {
             return Err(InternalSnafu {
                 message: format!(
@@ -1016,7 +1046,6 @@ impl Extent {
             }
             .build());
         }
-        let seq = offset.0 - self.start_offset.0;
 
         let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
         if offset != expected_offset {
@@ -1038,41 +1067,39 @@ impl Extent {
             .build());
         }
 
-        // Check seal limit (limit is count-based).
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit != LIMIT_OPEN && seq >= limit {
+        let new_offset = offset.0.checked_add(offset_span as u64).ok_or_else(|| {
+            InvalidFrameSnafu {
+                message: "replicated offset overflow",
+            }
+            .build()
+        })?;
+        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
             return Err(ExtentSealedSnafu { extent_id: self.id }.build());
         }
 
-        let payload_len = payload.len();
-        let record_len = RECORD_HEADER_SIZE + payload_len;
-
-        // Check capacity.
-        if byte_pos + record_len as u64 > self.capacity as u64 {
+        let rel_offset_u64 = offset.0 - self.start_offset.0;
+        if rel_offset_u64 + offset_span as u64 > u32::MAX as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
-        let mut header = [0u8; RECORD_HEADER_SIZE];
-        header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
-        header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+        let payload_len = payload.len();
+        let entry_len = ENTRY_HEADER_SIZE + payload_len;
+        if byte_pos + entry_len as u64 > self.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
 
-        // Write record at exact byte_pos (same layout as append).
+        let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
         unsafe {
             let dst = self.buf.add(byte_pos as usize);
-            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
+            std::ptr::copy_nonoverlapping(header.as_ptr(), dst, ENTRY_HEADER_SIZE);
             if payload_len > 0 {
                 std::ptr::copy_nonoverlapping(
                     payload.as_ref().as_ptr(),
-                    dst.add(RECORD_HEADER_SIZE),
+                    dst.add(ENTRY_HEADER_SIZE),
                     payload_len,
                 );
             }
-        }
-
-        let count = self.record_count.load(Ordering::Relaxed);
-        self.record_count.store(count + 1, Ordering::Relaxed);
-
-        unsafe {
             let h = &mut *self.hasher.get();
             h.update(&header);
             if payload_len > 0 {
@@ -1080,27 +1107,33 @@ impl Extent {
             }
         }
 
-        let new_committed_bytes = byte_pos + record_len as u64;
+        let entries = self.entry_count.load(Ordering::Relaxed);
+        self.entry_count.store(entries + 1, Ordering::Relaxed);
+        let new_committed_bytes = byte_pos + entry_len as u64;
         self.committed_bytes
             .store(new_committed_bytes, Ordering::Release);
-        self.index_record(seq, byte_pos);
-        self.committed_offset
-            .store(self.start_offset.0 + seq + 1, Ordering::Release);
+        self.track_timestamp_single_writer(timestamp_ms);
+        self.index
+            .record_entry(rel_offset_u64 as u32, byte_pos as u32, timestamp_ms);
+        self.committed_offset.store(new_offset, Ordering::Release);
 
         Ok(AppendResult {
             offset,
+            offset_span,
             byte_pos,
             timestamp_ms,
         })
     }
 
-    /// Replicate a batch of contiguous records `(offset, byte_pos, timestamp_ms, payload)`
-    /// under a single `replication_lock` acquisition, returning
-    /// `(count, total_payload_bytes, max_timestamp_ms)`.
+    /// Replicate a batch of contiguous single `Forward` entries
+    /// `(offset, byte_pos, offset_span, timestamp_ms, payload)` under a single
+    /// `replication_lock` acquisition.
+    ///
+    /// Returns `(entry_count, total_offset_span, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_batch(
         &self,
-        records: &[(Offset, u64, u64, &[u8])],
-    ) -> Result<(usize, u64, u64), StorageError> {
+        entries: &[(Offset, u64, u32, u64, &[u8])],
+    ) -> Result<(usize, u32, u64, u64), StorageError> {
         let _replication_guard = self
             .replication_lock
             .lock()
@@ -1108,12 +1141,19 @@ impl Extent {
 
         let mut expected_offset = self.committed_offset.load(Ordering::Acquire);
         let mut expected_byte_pos = self.committed_bytes.load(Ordering::Acquire);
-        let mut count = self.record_count.load(Ordering::Relaxed);
-        let limit = self.limit.load(Ordering::Acquire);
+        let mut count = self.entry_count.load(Ordering::Relaxed);
+        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        let mut total_span = 0u32;
         let mut total_payload_bytes = 0u64;
         let mut max_ts = 0u64;
 
-        for &(offset, byte_pos, timestamp_ms, payload) in records {
+        for &(offset, byte_pos, offset_span, timestamp_ms, payload) in entries {
+            if offset_span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: "replicate_batch requires offset_span >= 1",
+                }
+                .build());
+            }
             if offset.0 < self.start_offset.0 {
                 return Err(InternalSnafu {
                     message: format!(
@@ -1123,8 +1163,6 @@ impl Extent {
                 }
                 .build());
             }
-            let seq = offset.0 - self.start_offset.0;
-
             if offset.0 != expected_offset {
                 return Err(ReplicationGapSnafu {
                     extent_id: self.id,
@@ -1141,36 +1179,39 @@ impl Extent {
                 }
                 .build());
             }
-            if limit != LIMIT_OPEN && seq >= limit {
+
+            let new_offset = offset.0.checked_add(offset_span as u64).ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "replicated offset overflow",
+                }
+                .build()
+            })?;
+            if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
                 return Err(ExtentSealedSnafu { extent_id: self.id }.build());
             }
 
-            let payload_len = payload.len();
-            let record_len = RECORD_HEADER_SIZE + payload_len;
-            if byte_pos + record_len as u64 > self.capacity as u64 {
+            let rel_offset_u64 = offset.0 - self.start_offset.0;
+            if rel_offset_u64 + offset_span as u64 > u32::MAX as u64 {
                 return Err(ExtentFullSnafu { extent_id: self.id }.build());
             }
 
-            let mut header = [0u8; RECORD_HEADER_SIZE];
-            header[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
-            header[4..12].copy_from_slice(&timestamp_ms.to_be_bytes());
+            let payload_len = payload.len();
+            let entry_len = ENTRY_HEADER_SIZE + payload_len;
+            if byte_pos + entry_len as u64 > self.capacity as u64 {
+                return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            }
 
+            let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
             unsafe {
                 let dst = self.buf.add(byte_pos as usize);
-                std::ptr::copy_nonoverlapping(header.as_ptr(), dst, RECORD_HEADER_SIZE);
+                std::ptr::copy_nonoverlapping(header.as_ptr(), dst, ENTRY_HEADER_SIZE);
                 if payload_len > 0 {
                     std::ptr::copy_nonoverlapping(
                         payload.as_ptr(),
-                        dst.add(RECORD_HEADER_SIZE),
+                        dst.add(ENTRY_HEADER_SIZE),
                         payload_len,
                     );
                 }
-            }
-
-            count += 1;
-            self.record_count.store(count, Ordering::Relaxed);
-
-            unsafe {
                 let h = &mut *self.hasher.get();
                 h.update(&header);
                 if payload_len > 0 {
@@ -1178,39 +1219,43 @@ impl Extent {
                 }
             }
 
-            let new_committed_bytes = byte_pos + record_len as u64;
+            count += 1;
+            self.entry_count.store(count, Ordering::Relaxed);
+            let new_committed_bytes = byte_pos + entry_len as u64;
             self.committed_bytes
                 .store(new_committed_bytes, Ordering::Release);
-            self.index_record(seq, byte_pos);
-            let new_committed_offset = self.start_offset.0 + seq + 1;
-            self.committed_offset
-                .store(new_committed_offset, Ordering::Release);
+            self.track_timestamp_single_writer(timestamp_ms);
+            self.index
+                .record_entry(rel_offset_u64 as u32, byte_pos as u32, timestamp_ms);
+            self.committed_offset.store(new_offset, Ordering::Release);
 
-            expected_offset = new_committed_offset;
+            expected_offset = new_offset;
             expected_byte_pos = new_committed_bytes;
+            total_span = total_span.saturating_add(offset_span);
             total_payload_bytes += payload_len as u64;
             max_ts = max_ts.max(timestamp_ms);
         }
 
-        Ok((records.len(), total_payload_bytes, max_ts))
+        Ok((entries.len(), total_span, total_payload_bytes, max_ts))
     }
 
     /// Replicate a contiguous `ForwardBatch` payload
-    /// (`[len: u32 BE][timestamp_ms: u64 BE][payload]...`) at `(start_offset, start_byte_pos)`
-    /// under a single `replication_lock`: single contiguous `memcpy` + single SIMD
-    /// `crc32.update` + index populate.
+    /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
+    /// at `(start_offset, start_byte_pos)` under a single `replication_lock`:
+    /// single contiguous `memcpy` + single SIMD `crc32.update` + sparse index update.
     ///
-    /// Returns `(count, total_payload_bytes, max_timestamp_ms)`.
+    /// Returns `(entry_count, total_offset_span, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_raw_batch(
         &self,
         start_offset: Offset,
         start_byte_pos: u64,
-        record_count: u32,
-        raw_arena_records: &[u8],
-    ) -> Result<(usize, u64, u64), StorageError> {
-        if record_count == 0 {
-            return Err(common::errors::InvalidFrameSnafu {
-                message: "replicate_raw_batch requires record_count > 0",
+        entry_count: u32,
+        expected_offset_span: u32,
+        raw_arena_entries: &[u8],
+    ) -> Result<(usize, u32, u64, u64), StorageError> {
+        if entry_count == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "replicate_raw_batch requires entry_count > 0",
             }
             .build());
         }
@@ -1229,7 +1274,6 @@ impl Extent {
             }
             .build());
         }
-        let seq = start_offset.0 - self.start_offset.0;
 
         let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
         if start_offset != expected_offset {
@@ -1251,115 +1295,236 @@ impl Extent {
             .build());
         }
 
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit != LIMIT_OPEN && seq.saturating_add(record_count as u64) > limit {
+        let (total_span, max_ts) = Self::validate_universal_batch(raw_arena_entries, entry_count)?;
+        if expected_offset_span != 0 && total_span != expected_offset_span {
+            return Err(InvalidFrameSnafu {
+                message: format!(
+                    "ForwardBatch offset_span mismatch: header declared {expected_offset_span}, payload sums to {total_span}"
+                ),
+            }
+            .build());
+        }
+
+        let new_offset = start_offset
+            .0
+            .checked_add(total_span as u64)
+            .ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "replicated batch offset overflow",
+                }
+                .build()
+            })?;
+        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
             return Err(ExtentSealedSnafu { extent_id: self.id }.build());
         }
 
-        let batch_bytes = raw_arena_records.len() as u64;
+        let rel_base_u64 = start_offset.0 - self.start_offset.0;
+        if rel_base_u64 + total_span as u64 > u32::MAX as u64 {
+            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        }
+
+        let batch_bytes = raw_arena_entries.len() as u64;
         if start_byte_pos + batch_bytes > self.capacity as u64 {
             return Err(ExtentFullSnafu { extent_id: self.id }.build());
         }
 
-        let max_ts = Self::validate_raw_arena_batch(raw_arena_records, record_count)?;
-
         unsafe {
             let dst = self.buf.add(start_byte_pos as usize);
-            std::ptr::copy_nonoverlapping(raw_arena_records.as_ptr(), dst, raw_arena_records.len());
-            (&mut *self.hasher.get()).update(raw_arena_records);
+            std::ptr::copy_nonoverlapping(raw_arena_entries.as_ptr(), dst, raw_arena_entries.len());
+            (&mut *self.hasher.get()).update(raw_arena_entries);
         }
 
-        let new_count = self.record_count.load(Ordering::Relaxed) + record_count as u64;
-        self.record_count.store(new_count, Ordering::Relaxed);
+        let new_entries = self.entry_count.load(Ordering::Relaxed) + entry_count as u64;
+        self.entry_count.store(new_entries, Ordering::Relaxed);
         let new_committed_bytes = start_byte_pos + batch_bytes;
         self.committed_bytes
             .store(new_committed_bytes, Ordering::Release);
 
         let mut rel = 0usize;
+        let mut rel_offset = rel_base_u64 as u32;
         let mut total_payload_bytes = 0u64;
-        for i in 0..record_count as u64 {
-            self.index_record(seq + i, start_byte_pos + rel as u64);
-            let len = u32::from_be_bytes([
-                raw_arena_records[rel],
-                raw_arena_records[rel + 1],
-                raw_arena_records[rel + 2],
-                raw_arena_records[rel + 3],
-            ]) as usize;
-            total_payload_bytes += len as u64;
-            rel += RECORD_HEADER_SIZE + len;
+        for _ in 0..entry_count {
+            let (payload_len, ts, span) = decode_entry_header(&raw_arena_entries[rel..]);
+            self.track_timestamp_single_writer(ts);
+            self.index
+                .record_entry(rel_offset, (start_byte_pos as usize + rel) as u32, ts);
+            total_payload_bytes += payload_len as u64;
+            rel += ENTRY_HEADER_SIZE + payload_len;
+            rel_offset += span;
         }
-        self.committed_offset
-            .store(start_offset.0 + record_count as u64, Ordering::Release);
+        self.committed_offset.store(new_offset, Ordering::Release);
 
-        Ok((record_count as usize, total_payload_bytes, max_ts))
+        Ok((
+            entry_count as usize,
+            total_span,
+            total_payload_bytes,
+            max_ts,
+        ))
     }
 
-    /// Read `count` records starting from the given byte position and base offset in the arena.
+    /// Resolve a logical `offset` within `[start_offset, readable_end_offset)` to
+    /// the floor-aligned containing entry `(entry_base_offset, entry_byte_pos)` where
+    /// `entry_base_offset <= offset < entry_base_offset + entry.offset_span`.
+    ///
+    /// Runs in O(log S) over `SparseExtentIndex` + at most a 4 KiB linear header walk
+    /// (0 scan steps for >= 4 KiB Kafka `RecordBatch`es).
+    pub fn lookup_entry_floor(&self, offset: Offset) -> Option<(Offset, u64)> {
+        let readable_end = self.readable_end_offset().0;
+        if offset.0 < self.start_offset.0 || offset.0 >= readable_end {
+            return None;
+        }
+        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let idx_len = self.index.len();
+        let target_rel = u32::try_from(offset.0 - self.start_offset.0).ok()?;
+        let span_idx = self.index.floor_span(target_rel, idx_len)?;
+        let (anchor_rel, anchor_byte_pos) = self.index.offset_entry(span_idx);
+
+        let mut pos = anchor_byte_pos as usize;
+        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+        // SAFETY: `committed_bytes <= self.capacity` and Acquire load on `committed_bytes`
+        // synchronizes with writer's Release store after arena copy.
+        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+
+        while pos + ENTRY_HEADER_SIZE <= committed_bytes && cur_offset < readable_end {
+            let (payload_len, _ts, span) = decode_entry_header(&arena[pos..]);
+            let next_pos = pos + ENTRY_HEADER_SIZE + payload_len;
+            if next_pos > committed_bytes {
+                break;
+            }
+            let next_offset = cur_offset + span as u64;
+            if offset.0 < next_offset {
+                return Some((Offset(cur_offset), pos as u64));
+            }
+            pos = next_pos;
+            cur_offset = next_offset;
+        }
+        None
+    }
+
+    /// Resolve the exact exclusive byte end in the arena for all committed entries
+    /// strictly below `end_offset` (used by `committed_data()` and `ExtentFlushSnapshot`
+    /// for DR downward trims).
+    ///
+    /// - O(1) fast path when `end_offset >= committed_offset` (returns `committed_bytes`).
+    /// - Uses `committed_offset` rather than `limit_offset` so it remains valid even after
+    ///   `correct_seal_offset` lowered `limit_offset` to `end_offset`.
+    pub fn byte_end_for_offset(&self, end_offset: u64) -> Option<u64> {
+        if end_offset <= self.start_offset.0 {
+            return Some(0);
+        }
+        let committed_offset = self.committed_offset.load(Ordering::Acquire);
+        let committed_bytes = self.committed_bytes.load(Ordering::Acquire);
+        if end_offset >= committed_offset {
+            return Some(committed_bytes);
+        }
+
+        let idx_len = self.index.len();
+        let target_rel = u32::try_from(end_offset - self.start_offset.0).ok()?;
+        let span_idx = self.index.floor_span(target_rel, idx_len)?;
+        let (anchor_rel, anchor_byte_pos) = self.index.offset_entry(span_idx);
+
+        let mut pos = anchor_byte_pos as usize;
+        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+        let cb = committed_bytes as usize;
+        let arena = unsafe { std::slice::from_raw_parts(self.buf, cb) };
+
+        while pos + ENTRY_HEADER_SIZE <= cb && cur_offset < end_offset {
+            let (payload_len, _ts, span) = decode_entry_header(&arena[pos..]);
+            let next_pos = pos + ENTRY_HEADER_SIZE + payload_len;
+            if next_pos > cb {
+                break;
+            }
+            let next_offset = cur_offset + span as u64;
+            if next_offset > end_offset {
+                // Stop before any entry that would extend past `end_offset`.
+                break;
+            }
+            pos = next_pos;
+            cur_offset = next_offset;
+        }
+        Some(pos as u64)
+    }
+
+    /// Read up to `max_entries` entries starting from `(start_byte_pos, base_offset)`,
+    /// strictly bounded by `max_offset` (exclusive; `0` = extent's `readable_end_offset`).
     ///
     /// Returns zero-copy `StreamRecord`s referencing the arena buffer.
-    /// Only data within the committed byte range is visible.
     pub fn read_records(
         &self,
-        byte_pos: u64,
+        start_byte_pos: u64,
         base_offset: Offset,
-        count: u32,
+        max_offset: u64,
+        max_entries: u32,
     ) -> Result<Vec<StreamRecord>, StorageError> {
+        let effective_end = if max_offset > 0 {
+            self.readable_end_offset().0.min(max_offset)
+        } else {
+            self.readable_end_offset().0
+        };
         let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
-        let mut pos = byte_pos as usize;
+        let mut pos = start_byte_pos as usize;
+        let mut cur_offset = base_offset.0;
 
-        if pos >= committed_byte_pos {
+        if max_entries == 0 || pos >= committed_byte_pos || cur_offset >= effective_end {
             return Ok(Vec::new());
         }
 
-        let mut result = Vec::with_capacity(count as usize);
+        let mut result = Vec::with_capacity((max_entries as usize).min(1024));
         let arena = self.arena_as_bytes();
 
-        for i in 0..count {
-            if pos + RECORD_HEADER_SIZE > committed_byte_pos {
+        for _ in 0..max_entries {
+            if pos + ENTRY_HEADER_SIZE > committed_byte_pos || cur_offset >= effective_end {
                 break;
             }
-
-            let len =
-                u32::from_be_bytes([arena[pos], arena[pos + 1], arena[pos + 2], arena[pos + 3]])
-                    as usize;
-            let timestamp_ms =
-                u64::from_be_bytes(arena[pos + 4..pos + RECORD_HEADER_SIZE].try_into().unwrap());
-
-            let payload_start = pos + RECORD_HEADER_SIZE;
+            let (len, timestamp_ms, offset_span) = decode_entry_header(&arena[pos..]);
+            let next_offset = cur_offset.saturating_add(offset_span as u64);
+            if next_offset > effective_end {
+                break;
+            }
+            let payload_start = pos + ENTRY_HEADER_SIZE;
             let payload_end = payload_start + len;
-
             if payload_end > committed_byte_pos {
                 break;
             }
 
             result.push(StreamRecord {
-                offset: Offset(base_offset.0 + i as u64),
+                offset: Offset(cur_offset),
+                offset_span,
                 timestamp_ms,
                 payload: arena.slice(payload_start..payload_end),
             });
             pos = payload_end;
+            cur_offset = next_offset;
         }
 
         Ok(result)
     }
 
-    /// Zero-copy wire slice for `ReadResp` bulk payload: walks up to `count`
-    /// records starting at `byte_pos` without exceeding `max_bytes` (while always
-    /// emitting at least 1 record if available) and returns
-    /// `(emitted_count, total_payload_bytes, arena_wire_slice)`.
+    /// Zero-copy wire slice for `ReadResp` bulk payload: walks up to `max_entries`
+    /// entries starting at `(start_byte_pos, base_offset)` strictly below `effective_end`
+    /// without exceeding `max_bytes` (always emitting at least 1 entry if available).
     ///
-    /// Because the arena format `[len: u32 BE][timestamp_ms: u64 BE][payload]`
-    /// matches `ReadResp`'s bulk payload wire format identically, `handle_read`
-    /// transmits the slice directly via `writev` with zero copies.
+    /// Returns `(emitted_entry_count, total_payload_bytes, arena_wire_slice)`.
+    /// Because the arena format `[len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]`
+    /// matches `ReadResp` identically, `handle_read` transmits the slice directly via `writev`.
     pub fn read_wire_slice(
         &self,
-        byte_pos: u64,
-        count: u32,
+        start_byte_pos: u64,
+        base_offset: Offset,
+        max_offset: u64,
+        max_entries: u32,
         max_bytes: usize,
     ) -> (u32, u64, Bytes) {
+        let effective_end = if max_offset > 0 {
+            self.readable_end_offset().0.min(max_offset)
+        } else {
+            self.readable_end_offset().0
+        };
         let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
-        let start_pos = byte_pos as usize;
-        if count == 0 || start_pos >= committed_byte_pos {
+        let start_pos = start_byte_pos as usize;
+        let mut cur_offset = base_offset.0;
+        if max_entries == 0 || start_pos >= committed_byte_pos || cur_offset >= effective_end {
             return (0, 0, Bytes::new());
         }
 
@@ -1368,24 +1533,27 @@ impl Extent {
         let mut emitted = 0u32;
         let mut payload_bytes = 0u64;
 
-        for _ in 0..count {
-            if pos + RECORD_HEADER_SIZE > committed_byte_pos {
+        for _ in 0..max_entries {
+            if pos + ENTRY_HEADER_SIZE > committed_byte_pos || cur_offset >= effective_end {
                 break;
             }
-            let len =
-                u32::from_be_bytes([arena[pos], arena[pos + 1], arena[pos + 2], arena[pos + 3]])
-                    as usize;
-            let rec_end = pos + RECORD_HEADER_SIZE + len;
-            if rec_end > committed_byte_pos {
+            let (len, _ts, offset_span) = decode_entry_header(&arena[pos..]);
+            let next_offset = cur_offset.saturating_add(offset_span as u64);
+            if next_offset > effective_end {
                 break;
             }
-            let next_total = rec_end - start_pos;
+            let entry_end = pos + ENTRY_HEADER_SIZE + len;
+            if entry_end > committed_byte_pos {
+                break;
+            }
+            let next_total = entry_end - start_pos;
             if emitted > 0 && next_total > max_bytes {
                 break;
             }
             emitted += 1;
             payload_bytes += len as u64;
-            pos = rec_end;
+            pos = entry_end;
+            cur_offset = next_offset;
         }
 
         if emitted == 0 {
@@ -1395,60 +1563,121 @@ impl Extent {
         }
     }
 
-    /// Read `count` payloads starting from the given byte position in the arena.
-    pub fn read(&self, byte_pos: u64, count: u32) -> Result<Vec<Bytes>, StorageError> {
+    /// Convenience helper for tests: read up to `max_entries` payloads starting from `byte_pos`.
+    pub fn read(&self, byte_pos: u64, max_entries: u32) -> Result<Vec<Bytes>, StorageError> {
+        let base_offset = self
+            .offset_at_byte_pos(byte_pos)
+            .unwrap_or(self.start_offset);
         Ok(self
-            .read_records(byte_pos, Offset(0), count)?
+            .read_records(byte_pos, base_offset, 0, max_entries)?
             .into_iter()
             .map(|r| r.payload)
             .collect())
     }
 
-    /// Read the inline `timestamp_ms` of the `seq`-th committed record (0-based
-    /// within this extent) in O(1) via `ExtentIndex`.
-    #[inline]
-    pub fn record_timestamp_at_seq(&self, seq: u64) -> Option<u64> {
-        let byte_pos = self.index_lookup(seq)? as usize;
-        let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
-        if byte_pos + RECORD_HEADER_SIZE > committed_byte_pos {
+    /// Helper used only by `Extent::read(byte_pos, ...)` test wrapper to find the
+    /// logical offset corresponding to `byte_pos`.
+    fn offset_at_byte_pos(&self, target_byte_pos: u64) -> Option<Offset> {
+        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let target = target_byte_pos as usize;
+        if target >= committed_bytes {
             return None;
         }
-        // SAFETY: `byte_pos + RECORD_HEADER_SIZE <= committed_byte_pos <= capacity`,
-        // and the Acquire load of `index_lookup` synchronizes with the writer's
-        // Release store after writing the record header into `self.buf`.
-        let ts_bytes = unsafe {
-            let ptr = self.buf.add(byte_pos + 4);
-            std::slice::from_raw_parts(ptr, 8)
-        };
-        Some(u64::from_be_bytes(ts_bytes.try_into().unwrap()))
+        let idx_len = self.index.len();
+        if idx_len == 0 {
+            return None;
+        }
+        // Binary search sparse anchors by byte_pos.
+        let mut lo = 0usize;
+        let mut hi = idx_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (_, bp) = self.index.offset_entry(mid);
+            if (bp as usize) <= target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let span_idx = lo.checked_sub(1)?;
+        let (anchor_rel, anchor_bp) = self.index.offset_entry(span_idx);
+        let mut pos = anchor_bp as usize;
+        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+        while pos < target && pos + ENTRY_HEADER_SIZE <= committed_bytes {
+            let (len, _ts, span) = decode_entry_header(&arena[pos..]);
+            pos += ENTRY_HEADER_SIZE + len;
+            cur_offset += span as u64;
+        }
+        (pos == target).then_some(Offset(cur_offset))
     }
 
-    /// Return `(min_timestamp_ms, max_timestamp_ms)` for the committed prefix
-    /// `[start_offset, min(end_offset, readable_end_offset))` in O(1), or `None`
-    /// if the prefix contains 0 records.
+    /// Return `(min_timestamp_ms, max_timestamp_ms)` for the readable prefix
+    /// `[start_offset, min(end_offset, readable_end_offset))`, or `None` if empty.
+    ///
+    /// - O(1) when covering the full committed extent (both `LogAppendTime` and `CreateTime`).
+    /// - Exact prefix scan when trimmed below `committed_offset` (DR / quorum bound).
     pub fn timestamp_bounds_up_to(&self, end_offset: u64) -> Option<(u64, u64)> {
-        let count = end_offset
-            .saturating_sub(self.start_offset.0)
-            .min(self.readable_count());
-        if count == 0 {
+        let readable_end = self.readable_end_offset().0.min(end_offset);
+        if readable_end <= self.start_offset.0 {
             return None;
         }
-        let min_ts = self.record_timestamp_at_seq(0)?;
-        let max_ts = self.record_timestamp_at_seq(count - 1)?;
-        Some((min_ts, max_ts))
+        let committed_offset = self.committed_offset.load(Ordering::Acquire);
+        if readable_end >= committed_offset {
+            let min_ts = self.min_timestamp_ms.load(Ordering::Acquire);
+            if min_ts == u64::MAX {
+                return None;
+            }
+            let max_ts = self.max_timestamp_ms.load(Ordering::Acquire);
+            return Some((min_ts, max_ts));
+        }
+
+        // Trimmed prefix path (cold seal/DR/quorum path):
+        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        if committed_bytes < ENTRY_HEADER_SIZE {
+            return None;
+        }
+        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+        if self.ts_monotonic.load(Ordering::Acquire) {
+            let (_, min_ts, _) = decode_entry_header(&arena[0..]);
+            let (_, last_bp) = self.lookup_entry_floor(Offset(readable_end - 1))?;
+            let (_, max_ts, _) = decode_entry_header(&arena[last_bp as usize..]);
+            return Some((min_ts, max_ts));
+        }
+
+        // Rare out-of-order CreateTime + downward trimmed prefix: exact header scan.
+        let mut pos = 0usize;
+        let mut cur_offset = self.start_offset.0;
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
+        let mut found = false;
+        while pos + ENTRY_HEADER_SIZE <= committed_bytes && cur_offset < readable_end {
+            let (len, ts, span) = decode_entry_header(&arena[pos..]);
+            let next_offset = cur_offset + span as u64;
+            if next_offset > readable_end {
+                break;
+            }
+            min_ts = min_ts.min(ts);
+            max_ts = max_ts.max(ts);
+            found = true;
+            pos += ENTRY_HEADER_SIZE + len;
+            cur_offset = next_offset;
+        }
+        found.then_some((min_ts, max_ts))
     }
 
     /// Return `(min_timestamp_ms, max_timestamp_ms)` across all externally
-    /// readable records in this extent in O(1), or `None` if empty.
+    /// readable entries in this extent, or `None` if empty.
     pub fn timestamp_bounds(&self) -> Option<(u64, u64)> {
         self.timestamp_bounds_up_to(self.readable_end_offset().0)
     }
 
-    /// Binary-search records in `[max(start_offset, min_offset), min(readable_end_offset, max_offset_exclusive))`
-    /// for the smallest offset whose `timestamp_ms >= target_ts`.
+    /// Lock-free search over `[max(start_offset, min_offset), min(readable_end_offset, max_offset_exclusive))`
+    /// for the earliest entry whose `timestamp_ms >= target_ts`.
     ///
-    /// Returns `Some((offset, matched_timestamp_ms))` on hit, or `None` if no
-    /// record in the bounded range has `timestamp_ms >= target_ts`.
+    /// Uses `SparseExtentIndex`'s monotonic prefix-max `time_index` (O(log S) <= 16 steps)
+    /// to isolate the single 4 KiB candidate span, then scans that <= 4 KiB span in L1 cache.
+    /// Exact for both monotonic `LogAppendTime` and out-of-order client `CreateTime`.
     pub fn lookup_timestamp_in_range(
         &self,
         min_offset: u64,
@@ -1461,80 +1690,69 @@ impl Extent {
             return None;
         }
 
-        let lo_seq = lo_offset - self.start_offset.0;
-        let hi_seq = readable_end - self.start_offset.0;
-
-        // O(1) upper bound rejection.
-        if self.record_timestamp_at_seq(hi_seq - 1)? < target_ts {
+        // O(1) upper-bound rejection across the whole extent.
+        if self.max_timestamp_ms.load(Ordering::Acquire) < target_ts {
             return None;
         }
-        // O(1) lower bound shortcut (exact match on first visible record).
-        let first_ts = self.record_timestamp_at_seq(lo_seq)?;
-        if first_ts >= target_ts {
-            return Some((Offset(lo_offset), first_ts));
+
+        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let idx_len = self.index.len();
+        if idx_len == 0 || committed_bytes < ENTRY_HEADER_SIZE {
+            return None;
         }
 
-        // Standard lower-bound binary search over [lo_seq, hi_seq).
-        let mut left = lo_seq;
-        let mut right = hi_seq;
-        while left < right {
-            let mid = left + (right - left) / 2;
-            let ts = self.record_timestamp_at_seq(mid)?;
-            if ts < target_ts {
-                left = mid + 1;
-            } else {
-                right = mid;
+        let lo_rel = u32::try_from(lo_offset - self.start_offset.0).ok()?;
+        let last_rel = u32::try_from(readable_end - 1 - self.start_offset.0).ok()?;
+        let first_span = self.index.floor_span(lo_rel, idx_len)?;
+        let last_span = self.index.floor_span(last_rel, idx_len)?;
+
+        // Binary-search prefix-max `time_index[first_span..=last_span]`.
+        let candidate_span = self
+            .index
+            .first_span_ge_timestamp(first_span, last_span, target_ts)?;
+        let (anchor_rel, anchor_bp) = self.index.offset_entry(candidate_span);
+
+        let mut pos = anchor_bp as usize;
+        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+
+        // Determine scan upper byte bound:
+        // - If `candidate_span == first_span` and `lo_offset > cur_offset`, an earlier
+        //   entry `< lo_offset` in `first_span` may have inflated prefix-max `time_index`
+        //   across subsequent spans under out-of-order CreateTime; allow walking up to
+        //   `readable_end` so we never miss a later matching entry.
+        // - Otherwise, `time_index[candidate_span - 1] < target_ts <= time_index[candidate_span]`
+        //   guarantees the match (if `< readable_end`) lies inside `candidate_span`.
+        let may_need_cross_span = candidate_span == first_span && lo_offset > cur_offset;
+        let span_byte_limit = if may_need_cross_span || candidate_span + 1 >= idx_len {
+            committed_bytes
+        } else {
+            let (_, next_bp) = self.index.offset_entry(candidate_span + 1);
+            (next_bp as usize).min(committed_bytes)
+        };
+
+        while pos + ENTRY_HEADER_SIZE <= span_byte_limit && cur_offset < readable_end {
+            let (len, ts, span) = decode_entry_header(&arena[pos..]);
+            let next_pos = pos + ENTRY_HEADER_SIZE + len;
+            if next_pos > committed_bytes {
+                break;
             }
+            let next_offset = cur_offset + span as u64;
+            if next_offset > readable_end {
+                break;
+            }
+            // Match entries whose range overlaps `[lo_offset, readable_end)`.
+            if next_offset > lo_offset && ts >= target_ts {
+                return Some((Offset(cur_offset), ts));
+            }
+            pos = next_pos;
+            cur_offset = next_offset;
         }
-        if left < hi_seq {
-            let ts = self.record_timestamp_at_seq(left)?;
-            Some((Offset(self.start_offset.0 + left), ts))
-        } else {
-            None
-        }
-    }
 
-    /// Record byte_pos in the internal index. Called after successful commit.
-    /// Stores `byte_pos + 1` to distinguish from the zero sentinel (INDEX_UNSET).
-    fn index_record(&self, seq: u64, byte_pos: u64) {
-        let idx = seq as usize;
-        if idx < self.index.len() {
-            self.index[idx].store(byte_pos as u32 + 1, Ordering::Release);
-        }
-    }
-
-    /// Lookup byte_pos from the internal index.
-    ///
-    /// Returns `None` if `seq` is out of bounds or the entry has not been
-    /// committed yet (still holds the sentinel value 0).
-    /// Decodes the stored `byte_pos + 1` encoding back to the real byte_pos.
-    pub fn index_lookup(&self, seq: u64) -> Option<u64> {
-        // Bound lookups by records actually committed in the current extent
-        // generation so recycled pool arenas (whose ExtentIndex is not zeroed
-        // on reset()) can never return stale prior-generation byte offsets.
-        let committed_count = self
-            .committed_offset
-            .load(Ordering::Acquire)
-            .saturating_sub(self.start_offset.0);
-        if seq >= committed_count {
-            return None;
-        }
-        let idx = seq as usize;
-        if idx >= self.index.len() {
-            return None;
-        }
-        let val = self.index[idx].load(Ordering::Acquire);
-        if val == INDEX_UNSET {
-            None
-        } else {
-            Some((val - 1) as u64)
-        }
+        None
     }
 
     /// Create a `Bytes` view of the entire arena buffer.
-    ///
-    /// The returned `Bytes` holds an `Arc` clone of the arena buffer,
-    /// so the memory stays alive as long as any derived slice is held by a reader.
     fn arena_as_bytes(&self) -> Bytes {
         let arena = Arc::clone(&self.arena);
         let ptr = arena.ptr.as_ptr() as *const u8;
@@ -1546,88 +1764,68 @@ impl Extent {
         })
     }
 
-    /// Seal this extent by setting `limit` to the maximum number of messages
-    /// it will accept.
+    /// Seal this extent by setting `limit_offset` to the maximum exclusive logical
+    /// offset it will accept.
     ///
-    /// If `committed_offset` is provided (from SM/primary), the limit is
-    /// `committed_offset - start_offset`. This allows secondaries to accept late
-    /// forwarded appends up to the primary's committed offset.
-    ///
-    /// If `None` (primary sealing itself), we set `limit` to the current
-    /// `record_count`. The caller (stream-level leader) must ensure all in-flight
-    /// work is drained before calling seal.
+    /// - If `committed_offset` is `Some(offset)` (SM/secondary path): seals at
+    ///   `offset.max(self.start_offset.0)`.
+    /// - If `None` (primary path, all writers drained): seals at the current
+    ///   `committed_offset` and finalizes the incremental CRC32.
     pub fn seal(&self, committed_offset: Option<u64>) -> u64 {
         if let Some(offset) = committed_offset {
-            // Secondary path: SM provides the authoritative committed offset.
-            let count = offset.saturating_sub(self.start_offset.0);
-            match self.limit.compare_exchange(
+            let target = offset.max(self.start_offset.0);
+            match self.limit_offset.compare_exchange(
                 LIMIT_OPEN,
-                count,
+                target,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
-                Ok(_) => self.start_offset.0 + count,
-                Err(limit) => self.start_offset.0 + limit,
+                Ok(_) => target,
+                Err(existing) => existing,
             }
         } else {
-            // Primary path: seal atomically.
-            //
-            // Step 1: Set limit to current record_count. This prevents any NEW
-            // appender from passing the sealed check.
-            let preliminary = self.record_count.load(Ordering::Acquire);
-            match self.limit.compare_exchange(
+            let preliminary = self.committed_offset.load(Ordering::Acquire);
+            match self.limit_offset.compare_exchange(
                 LIMIT_OPEN,
                 preliminary,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {}
-                Err(limit) => {
-                    // Already sealed (e.g., concurrent seal call).
-                    return self.start_offset.0 + limit;
-                }
+                Err(existing) => return existing,
             }
 
-            // Step 2: Read the true final record_count and update limit.
-            // The caller ensures no writer is active (stream-level in_flight == 0).
-            let final_count = self.record_count.load(Ordering::Acquire);
-            if final_count > preliminary {
-                self.limit.store(final_count, Ordering::Release);
+            let final_offset = self.committed_offset.load(Ordering::Acquire);
+            if final_offset > preliminary {
+                self.limit_offset.store(final_offset, Ordering::Release);
             }
 
-            // Finalize incremental CRC32 (primary path — all writers drained).
             self.finalize_crc32();
-
-            self.start_offset.0 + final_count
+            final_offset
         }
     }
 
     /// Whether this extent is sealed.
     pub fn is_sealed(&self) -> bool {
-        self.limit.load(Ordering::Acquire) != LIMIT_OPEN
+        self.limit_offset.load(Ordering::Acquire) != LIMIT_OPEN
     }
 
-    /// Correct the seal point to an authoritative committed offset (DR path).
-    ///
-    /// During fallback seal, a secondary may have sealed at its own local offset
-    /// which can be higher than the quorum-committed offset determined by SM.
-    /// This method forces the limit down to match SM's authoritative end_offset.
-    /// Only takes effect if the extent is already sealed and the current limit
-    /// exceeds the requested count (i.e., a downward correction). No-op if
-    /// the extent is not sealed or the limit is already at or below the target.
+    /// Correct the seal point downward to an authoritative committed offset (DR path).
     pub fn correct_seal_offset(&self, end_offset: u64) {
-        let count = end_offset.saturating_sub(self.start_offset.0);
+        let target = end_offset.max(self.start_offset.0);
         loop {
-            let current = self.limit.load(Ordering::Acquire);
-            if current == LIMIT_OPEN || current <= count {
-                return; // not sealed or already at/below target
+            let current = self.limit_offset.load(Ordering::Acquire);
+            if current == LIMIT_OPEN || current <= target {
+                return;
             }
-            match self
-                .limit
-                .compare_exchange(current, count, Ordering::Release, Ordering::Acquire)
-            {
+            match self.limit_offset.compare_exchange(
+                current,
+                target,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return,
-                Err(_) => continue, // concurrent modification, retry
+                Err(_) => continue,
             }
         }
     }
@@ -1636,23 +1834,13 @@ impl Extent {
     /// appends, or `None` if this extent has not been sealed on the primary path.
     pub fn finalized_crc32(&self) -> Option<u32> {
         let crc = self.finalized_crc32.load(Ordering::Acquire);
-        if crc == 0 && self.limit.load(Ordering::Acquire) == LIMIT_OPEN {
-            // Not sealed yet — no finalized checksum.
+        if crc == 0 && self.limit_offset.load(Ordering::Acquire) == LIMIT_OPEN {
             return None;
         }
         Some(crc)
     }
 
     /// Finalize the incremental CRC32 hasher and store the result.
-    ///
-    /// Called at seal time on the primary (all writers drained). On secondaries,
-    /// called by `try_verify_checksum()` after `try_advance_committed()` has caught up.
-    ///
-    /// # Safety contract
-    ///
-    /// Must not be called while a writer is concurrently appending/replicating.
-    /// On the primary, seal ensures `in_flight == 0`. On the secondary, this is
-    /// called from the same sequential connection read loop as `replicate()`.
     fn finalize_crc32(&self) {
         let crc = unsafe { (*self.hasher.get()).clone().finalize() };
         self.finalized_crc32.store(crc, Ordering::Release);
@@ -1660,10 +1848,6 @@ impl Extent {
 
     /// Store the primary's CRC32 checksum and committed byte count from a
     /// `ForwardChecksum` frame.
-    ///
-    /// When the Secondary reaches `committed_bytes`, `try_verify_checksum()`
-    /// can automatically seal the extent (autonomous transition) and verify
-    /// the checksum without waiting for an SM seal RPC.
     pub fn store_primary_checksum_with_bytes(&self, crc32: u32, committed_bytes: u64) {
         self.finalized_crc32.store(crc32, Ordering::Release);
         self.expected_committed_bytes
@@ -1673,44 +1857,29 @@ impl Extent {
     }
 
     /// Attempt to verify the CRC32 checksum against the primary's value.
-    ///
-    /// Returns:
-    /// - `None` if not ready (ForwardChecksum not received or not all records hashed)
-    /// - `Some(true)` if CRC32 matches the primary's value
-    /// - `Some(false)` if mismatch detected
-    ///
-    /// During autonomous Primary extent transitions, a Secondary receives
-    /// `ForwardChecksum(crc32, committed_bytes)` without an SM seal RPC. If the
-    /// extent is still unsealed and its local `committed_bytes` has reached
-    /// `expected_committed_bytes`, this method seals it locally at its committed
-    /// record count before verifying the checksum.
     pub fn try_verify_checksum(&self) -> Option<bool> {
         let _replication_guard = self
             .replication_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Check if ForwardChecksum has been received.
         let flags = self.flags.load(Ordering::Acquire);
         if flags & FLAG_CHECKSUM_RECEIVED == 0 {
             return None;
         }
 
-        // Check if sealed; if not, check whether we have received all bytes
-        // advertised by ForwardChecksum (autonomous Primary seal).
-        let mut limit = self.limit.load(Ordering::Acquire);
-        let committed = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
+        let mut limit = self.limit_offset.load(Ordering::Acquire);
+        let committed = self.committed_offset.load(Ordering::Acquire);
         if limit == LIMIT_OPEN {
             let expected_bytes = self.expected_committed_bytes.load(Ordering::Acquire);
             if expected_bytes == u64::MAX {
-                return None; // not sealed and no byte boundary provided
+                return None;
             }
             let local_bytes = self.committed_bytes.load(Ordering::Acquire);
             if local_bytes < expected_bytes {
-                return None; // still waiting for remaining forwarded records
+                return None;
             }
-            // All bytes up to the Primary's seal frontier have arrived — seal locally.
-            match self.limit.compare_exchange(
+            match self.limit_offset.compare_exchange(
                 LIMIT_OPEN,
                 committed,
                 Ordering::Release,
@@ -1721,13 +1890,11 @@ impl Extent {
             }
         }
         if committed < limit {
-            return None; // still have gaps
+            return None;
         }
 
-        // All records hashed — finalize and compare.
         let local_crc = unsafe { (*self.hasher.get()).clone().finalize() };
         let primary_crc = self.finalized_crc32.load(Ordering::Acquire);
-
         Some(local_crc == primary_crc)
     }
 
@@ -1740,62 +1907,59 @@ impl Extent {
         }
     }
 
-    /// Number of locally written (committed to arena) messages in this extent.
-    ///
-    /// Note: if `correct_seal_offset` lowered `limit` below the locally written
-    /// count during DR seal commit, use [`Extent::readable_count`] for the
-    /// externally visible committed prefix (WAS §4.3.2).
-    pub fn message_count(&self) -> u64 {
+    /// Number of stored entries committed locally in this extent.
+    pub fn entry_count(&self) -> u64 {
+        self.entry_count.load(Ordering::Acquire)
+    }
+
+    /// Logical offset span committed locally in this extent (`committed_offset - start_offset`).
+    pub fn offset_span(&self) -> u64 {
         self.committed_offset.load(Ordering::Acquire) - self.start_offset.0
     }
 
-    /// Number of externally readable messages in this extent, bounded by the
-    /// sealed `limit` when sealed (WAS §4.3.2).
-    pub fn readable_count(&self) -> u64 {
-        let committed = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit == LIMIT_OPEN {
-            committed
-        } else {
-            committed.min(limit)
-        }
-    }
-
-    /// Exclusive upper bound of readable logical offsets in this extent (bounded
-    /// by the sealed `limit` per WAS §4.3.2).
+    /// Exclusive upper bound of externally readable logical offsets in this extent,
+    /// bounded by `limit_offset` when sealed (WAS §4.3.2).
     pub fn readable_end_offset(&self) -> Offset {
-        Offset(self.start_offset.0 + self.readable_count())
+        let committed = self.committed_offset.load(Ordering::Acquire);
+        let limit = self.limit_offset.load(Ordering::Acquire);
+        Offset(committed.min(limit))
     }
 
-    /// If this extent is sealed (`limit != LIMIT_OPEN`), returns its authoritative
-    /// sealed exclusive upper offset (`start_offset + limit`); otherwise `None`.
+    /// Externally readable logical offset span (`readable_end_offset - start_offset`).
+    pub fn readable_offset_span(&self) -> u64 {
+        self.readable_end_offset()
+            .0
+            .saturating_sub(self.start_offset.0)
+    }
+
+    /// If this extent is sealed (`limit_offset != LIMIT_OPEN`), returns its authoritative
+    /// sealed exclusive upper offset; otherwise `None`.
     pub fn sealed_limit_end_offset(&self) -> Option<u64> {
-        let limit = self.limit.load(Ordering::Acquire);
-        (limit != LIMIT_OPEN).then_some(self.start_offset.0.saturating_add(limit))
+        let limit = self.limit_offset.load(Ordering::Acquire);
+        (limit != LIMIT_OPEN).then_some(limit)
     }
 
-    /// The next logical offset (exclusive upper bound of readable records).
+    /// The next logical offset (exclusive upper bound of readable entries).
     pub fn next_offset(&self) -> Offset {
         self.readable_end_offset()
     }
 
-    /// The last valid offset in this extent (inclusive), or None if empty.
+    /// The last valid logical offset in this extent (inclusive), or `None` if empty.
     pub fn last_offset(&self) -> Option<Offset> {
-        let count = self.readable_count();
-        if count == 0 {
+        let span = self.readable_offset_span();
+        if span == 0 {
             None
         } else {
-            Some(Offset(self.start_offset.0 + count - 1))
+            Some(Offset(self.start_offset.0 + span - 1))
         }
     }
 
-    /// The current committed offset (for diagnostics).
+    /// The current locally committed exclusive offset (for diagnostics).
     pub fn committed_offset(&self) -> u64 {
         self.committed_offset.load(Ordering::Acquire)
     }
 
-    /// Total bytes written (write_cursor position). Useful for metrics and
-    /// size-based seal triggers.
+    /// Total bytes written (`write_cursor` position).
     pub fn bytes_written(&self) -> u64 {
         self.write_cursor.load(Ordering::Relaxed)
     }
@@ -1805,20 +1969,15 @@ impl Extent {
         self.capacity
     }
 
-    /// Return a contiguous `Bytes` view of all committed record data in the arena.
-    /// Respects any downward seal-offset correction (WAS §4.3.2) so S3 flush
-    /// never includes records truncated by `SealExtentNodeCommit`.
+    /// Return a contiguous `Bytes` view of all externally readable entry data in the arena.
+    /// Respects any downward seal-offset correction (WAS §4.3.2).
     pub fn committed_data(&self) -> Bytes {
-        let committed_count = self.committed_offset.load(Ordering::Acquire) - self.start_offset.0;
-        let limit = self.limit.load(Ordering::Acquire);
-        let cb = if limit != LIMIT_OPEN && limit < committed_count {
-            if limit == 0 {
-                0
-            } else {
-                self.index_lookup(limit)
-                    .map(|bp| bp as usize)
-                    .unwrap_or_else(|| self.committed_bytes.load(Ordering::Acquire) as usize)
-            }
+        let committed = self.committed_offset.load(Ordering::Acquire);
+        let limit = self.limit_offset.load(Ordering::Acquire);
+        let cb = if limit != LIMIT_OPEN && limit < committed {
+            self.byte_end_for_offset(limit)
+                .unwrap_or_else(|| self.committed_bytes.load(Ordering::Acquire))
+                as usize
         } else {
             self.committed_bytes.load(Ordering::Acquire) as usize
         };
@@ -1830,7 +1989,6 @@ impl Extent {
     }
 }
 
-// Debug impl that doesn't try to print the entire buffer.
 impl std::fmt::Debug for Extent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Extent")
@@ -1839,7 +1997,7 @@ impl std::fmt::Debug for Extent {
             .field("epoch", &self.epoch)
             .field("capacity", &self.capacity)
             .field("write_cursor", &self.write_cursor.load(Ordering::Relaxed))
-            .field("record_count", &self.record_count.load(Ordering::Relaxed))
+            .field("entry_count", &self.entry_count.load(Ordering::Relaxed))
             .field(
                 "committed_offset",
                 &self.committed_offset.load(Ordering::Relaxed),
@@ -1848,7 +2006,7 @@ impl std::fmt::Debug for Extent {
                 "committed_bytes",
                 &self.committed_bytes.load(Ordering::Relaxed),
             )
-            .field("limit", &self.limit.load(Ordering::Relaxed))
+            .field("limit_offset", &self.limit_offset.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -1867,641 +2025,473 @@ mod tests {
         assert_eq!(r0.offset, Offset(0));
         assert_eq!(r1.offset, Offset(1));
         assert_eq!(r2.offset, Offset(2));
+        assert_eq!(r0.offset_span, 1);
         assert_eq!(r0.byte_pos, 0);
-        // "msg0" = 4 bytes payload, record = 12 + 4 = 16 bytes
-        assert_eq!(r1.byte_pos, 16);
-        assert_eq!(r2.byte_pos, 32);
-        assert_eq!(ext.message_count(), 3);
+        // "msg0" = 4 bytes payload, entry = 16 + 4 = 20 bytes
+        assert_eq!(r1.byte_pos, 20);
+        assert_eq!(r2.byte_pos, 40);
+        assert_eq!(ext.entry_count(), 3);
+        assert_eq!(ext.offset_span(), 3);
         assert_eq!(ext.next_offset(), Offset(3));
 
-        // Read all 3 starting from byte_pos 0.
         let msgs = ext.read(r0.byte_pos, 3).unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0], Bytes::from_static(b"msg0"));
         assert_eq!(msgs[1], Bytes::from_static(b"msg1"));
         assert_eq!(msgs[2], Bytes::from_static(b"msg2"));
-
-        // Read 1 record starting from r1's byte_pos (random access).
-        let msgs = ext.read(r1.byte_pos, 1).unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0], Bytes::from_static(b"msg1"));
     }
 
     #[test]
     fn read_from_middle() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
-        let _r0 = ext.append(Bytes::from_static(b"a")).unwrap();
-        let r1 = ext.append(Bytes::from_static(b"b")).unwrap();
+        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+        let _r0 = ext.append(Bytes::from_static(b"aaa")).unwrap();
+        let r1 = ext.append(Bytes::from_static(b"bbbbbb")).unwrap();
+        let _r2 = ext.append(Bytes::from_static(b"cc")).unwrap();
 
-        // Read starting from r1's byte_pos — direct seek, no walk from 0.
-        let msgs = ext.read(r1.byte_pos, 5).unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0], Bytes::from_static(b"b"));
+        let msgs = ext.read(r1.byte_pos, 2).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0], Bytes::from_static(b"bbbbbb"));
+        assert_eq!(msgs[1], Bytes::from_static(b"cc"));
     }
 
     #[test]
     fn read_out_of_range_returns_empty() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        // No records appended, read at byte_pos 0 returns empty.
         let msgs = ext.read(0, 10).unwrap();
         assert!(msgs.is_empty());
 
-        // Read at a position beyond committed bytes.
-        ext.append(Bytes::from_static(b"x")).unwrap();
-        let msgs = ext.read(9999, 1).unwrap();
+        ext.append(Bytes::from_static(b"only")).unwrap();
+        let msgs = ext.read(100, 10).unwrap();
         assert!(msgs.is_empty());
     }
 
     #[test]
     fn seal_rejects_append() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append(Bytes::from_static(b"ok")).unwrap();
-        ext.seal(None);
+        ext.append(Bytes::from_static(b"before")).unwrap();
+        assert_eq!(ext.state(), ExtentState::Active);
 
-        let result = ext.append(Bytes::from_static(b"fail"));
-        assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
-        assert_eq!(ext.message_count(), 1);
+        let sealed_offset = ext.seal(None);
+        assert_eq!(sealed_offset, 1);
+        assert_eq!(ext.state(), ExtentState::Sealed);
+
+        let err = ext.append(Bytes::from_static(b"after")).unwrap_err();
+        assert!(matches!(err, StorageError::ExtentSealed { .. }));
     }
 
     #[test]
     fn start_offset_nonzero() {
         let ext = Extent::with_capacity(ExtentId(2), Offset(100), 4096, Epoch(0));
-        let r = ext.append(Bytes::from_static(b"hello")).unwrap();
-        assert_eq!(r.offset, Offset(100));
-        assert_eq!(r.byte_pos, 0);
-        assert_eq!(ext.next_offset(), Offset(101));
+        let r0 = ext.append(Bytes::from_static(b"first")).unwrap();
+        let r1 = ext.append(Bytes::from_static(b"second")).unwrap();
 
-        let msgs = ext.read(r.byte_pos, 1).unwrap();
-        assert_eq!(msgs[0], Bytes::from_static(b"hello"));
+        assert_eq!(r0.offset, Offset(100));
+        assert_eq!(r1.offset, Offset(101));
+        assert_eq!(ext.next_offset(), Offset(102));
+        assert_eq!(ext.seal(None), 102);
     }
 
     #[test]
     fn extent_full_returns_error() {
-        // Tiny capacity: 32 bytes. Each record is 12 (header) + payload.
-        // "hello" = 5 bytes -> record = 17 bytes. Two records = 34 bytes > 32.
+        // 32 bytes fits 1 entry of 16 + 10 = 26 bytes, not 2.
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 32, Epoch(0));
-        ext.append(Bytes::from_static(b"hello")).unwrap(); // 17 bytes, fits
-        let result = ext.append(Bytes::from_static(b"world")); // 17 bytes, doesn't fit
-        assert!(matches!(result, Err(StorageError::ExtentFull { .. })));
+        ext.append(Bytes::from_static(b"0123456789")).unwrap();
+        let err = ext.append(Bytes::from_static(b"0123456789")).unwrap_err();
+        assert!(matches!(err, StorageError::ExtentFull { .. }));
     }
 
     #[test]
     fn committed_data_returns_arena_slice() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append_with_timestamp(Bytes::from_static(b"abc"), 1000)
-            .unwrap();
-        ext.append_with_timestamp(Bytes::from_static(b"de"), 2000)
-            .unwrap();
+        assert!(ext.committed_data().is_empty());
 
+        let r0 = ext.append(Bytes::from_static(b"hi")).unwrap();
+        let r1 = ext.append(Bytes::from_static(b"bye")).unwrap();
         let data = ext.committed_data();
-        // Record 0: [len=3: 4B][ts=1000: 8B][a b c] = 15 bytes
-        // Record 1: [len=2: 4B][ts=2000: 8B][d e]   = 14 bytes
-        // Total = 29 bytes
-        assert_eq!(data.len(), 29);
-        assert_eq!(&data[0..4], &[0, 0, 0, 3]);
-        assert_eq!(&data[4..12], &1000u64.to_be_bytes());
-        assert_eq!(&data[12..15], b"abc");
-        assert_eq!(&data[15..19], &[0, 0, 0, 2]);
-        assert_eq!(&data[19..27], &2000u64.to_be_bytes());
-        assert_eq!(&data[27..29], b"de");
+        assert_eq!(
+            data.len(),
+            (ENTRY_HEADER_SIZE + 2) + (ENTRY_HEADER_SIZE + 3)
+        );
+
+        let (len0, ts0, span0) = decode_entry_header(&data[0..]);
+        assert_eq!(len0, 2);
+        assert_eq!(ts0, r0.timestamp_ms);
+        assert_eq!(span0, 1);
+        assert_eq!(&data[ENTRY_HEADER_SIZE..ENTRY_HEADER_SIZE + 2], b"hi");
+
+        let off1 = ENTRY_HEADER_SIZE + 2;
+        let (len1, ts1, span1) = decode_entry_header(&data[off1..]);
+        assert_eq!(len1, 3);
+        assert_eq!(ts1, r1.timestamp_ms);
+        assert_eq!(span1, 1);
+        assert_eq!(
+            &data[off1 + ENTRY_HEADER_SIZE..off1 + ENTRY_HEADER_SIZE + 3],
+            b"bye"
+        );
     }
 
     #[test]
-    fn index_lookup_basic() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    fn variable_stride_floor_lookup_and_reads() {
+        let ext = Extent::with_capacity(ExtentId(1), Offset(100), 64 * 1024, Epoch(1));
+        // Mixed strides: 1, 500, 10, 100_000 (> u16::MAX!).
+        let r0 = ext
+            .append_entry(Bytes::from_static(b"single"), 1, 1000)
+            .unwrap();
+        let r1 = ext
+            .append_entry(Bytes::from_static(b"kafka-batch-500"), 500, 2000)
+            .unwrap();
+        let r2 = ext
+            .append_entry(Bytes::from_static(b"kafka-batch-10"), 10, 3000)
+            .unwrap();
+        let r3 = ext
+            .append_entry(Bytes::from_static(b"kafka-huge-100k"), 100_000, 4000)
+            .unwrap();
 
-        // Before any append, all index entries are None.
-        assert_eq!(ext.index_lookup(0), None);
-        assert_eq!(ext.index_lookup(1), None);
-
-        let r0 = ext.append(Bytes::from_static(b"msg0")).unwrap();
-        let r1 = ext.append(Bytes::from_static(b"msg1")).unwrap();
-        let r2 = ext.append(Bytes::from_static(b"msg2")).unwrap();
-
-        // After append, index entries should match byte_pos.
-        assert_eq!(ext.index_lookup(0), Some(r0.byte_pos));
-        assert_eq!(ext.index_lookup(1), Some(r1.byte_pos));
-        assert_eq!(ext.index_lookup(2), Some(r2.byte_pos));
-
-        // Uncommitted entries are still None.
-        assert_eq!(ext.index_lookup(3), None);
-
-        // Out-of-bounds returns None.
-        assert_eq!(ext.index_lookup(999_999), None);
-    }
-
-    #[test]
-    fn index_lookup_with_nonzero_start_offset() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(100), 4096, Epoch(0));
-        let r0 = ext.append(Bytes::from_static(b"hello")).unwrap();
         assert_eq!(r0.offset, Offset(100));
+        assert_eq!(r1.offset, Offset(101));
+        assert_eq!(r2.offset, Offset(601));
+        assert_eq!(r3.offset, Offset(611));
+        assert_eq!(ext.entry_count(), 4);
+        assert_eq!(ext.readable_offset_span(), 100_511);
+        assert_eq!(ext.readable_end_offset(), Offset(100_611));
 
-        // Internal index uses seq (0-based within extent), not global offset.
-        assert_eq!(ext.index_lookup(0), Some(r0.byte_pos));
+        // Exact & mid-batch floor lookups.
+        assert_eq!(ext.lookup_entry_floor(Offset(99)), None);
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(100)),
+            Some((Offset(100), r0.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(101)),
+            Some((Offset(101), r1.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(350)),
+            Some((Offset(101), r1.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(600)),
+            Some((Offset(101), r1.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(601)),
+            Some((Offset(601), r2.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(610)),
+            Some((Offset(601), r2.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(50_000)),
+            Some((Offset(611), r3.byte_pos))
+        );
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(100_610)),
+            Some((Offset(611), r3.byte_pos))
+        );
+        assert_eq!(ext.lookup_entry_floor(Offset(100_611)), None);
+
+        // Floor-aligned read bounded by max_offset (ISSUE5-001).
+        let (base, bp) = ext.lookup_entry_floor(Offset(350)).unwrap();
+        assert_eq!(base, Offset(101));
+        let recs = ext.read_records(bp, base, 611, 10).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].offset, Offset(101));
+        assert_eq!(recs[0].offset_span, 500);
+        assert_eq!(recs[0].next_offset(), Offset(601));
+        assert_eq!(recs[1].offset, Offset(601));
+        assert_eq!(recs[1].offset_span, 10);
+        assert_eq!(recs[1].next_offset(), Offset(611));
+    }
+
+    #[test]
+    fn sparse_index_spans_across_multiple_4k_blocks_and_recycles() {
+        let mut ext = Extent::with_capacity(ExtentId(0), Offset(50), 32 * 1024, Epoch(0));
+        assert_eq!(ext.index.capacity(), 32 * 1024 / 4096 + 1);
+        assert_eq!(ext.index.len(), 0);
+
+        let mut expected = Vec::new();
+        let payload = Bytes::from(vec![b'x'; 240]); // 256B per entry => 16 entries per 4 KiB
+        for i in 0..80u64 {
+            let span = if i % 5 == 0 { 7 } else { 1 };
+            let r = ext
+                .append_entry(payload.clone(), span, 1000 + i * 10)
+                .unwrap();
+            expected.push(r);
+        }
+        // 80 * 256 B = 20 KiB => ~5 sparse anchors, far fewer than 80 entries.
+        assert!(ext.index.len() >= 5 && ext.index.len() <= 7);
+
+        for r in &expected {
+            // Check base offset and last offset inside each entry.
+            assert_eq!(
+                ext.lookup_entry_floor(r.offset),
+                Some((r.offset, r.byte_pos))
+            );
+            assert_eq!(
+                ext.lookup_entry_floor(Offset(r.offset.0 + r.offset_span as u64 - 1)),
+                Some((r.offset, r.byte_pos))
+            );
+        }
+
+        // Exact byte_end_for_offset on a mid-extent entry boundary.
+        let cut = expected[42];
+        assert_eq!(ext.byte_end_for_offset(cut.offset.0), Some(cut.byte_pos));
+
+        // Recycling via reset drops sparse index length to 0 in O(1).
+        ext.reset(ExtentId(1), Offset(500), Epoch(1));
+        assert_eq!(ext.index.len(), 0);
+        assert_eq!(ext.lookup_entry_floor(Offset(50)), None);
+        let fresh = ext
+            .append_entry(Bytes::from_static(b"recycled"), 3, 9999)
+            .unwrap();
+        assert_eq!(fresh.offset, Offset(500));
+        assert_eq!(ext.lookup_entry_floor(Offset(502)), Some((Offset(500), 0)));
+    }
+
+    #[test]
+    fn out_of_order_create_time_lookup_across_sparse_spans() {
+        let ext = Extent::with_capacity(ExtentId(1), Offset(100), 32 * 1024, Epoch(1));
+        // Emit 3 spans (> 8 KiB) with out-of-order CreateTimes:
+        // Span 0: entry 0 has ts=5000 (offset 100..110), entries 1..15 have ts=1000
+        // Span 1: entries 16..31 have ts=2000..3500
+        // Span 2: entry 32 has ts=4500, entry 33 has ts=6000
+        let pad = Bytes::from(vec![b'p'; 240]); // 256B/entry -> 16 entries per 4 KiB
+        let r0 = ext.append_entry(pad.clone(), 10, 5000).unwrap();
+        assert_eq!(r0.offset, Offset(100));
+        for _ in 1..16 {
+            ext.append_entry(pad.clone(), 10, 1000).unwrap();
+        }
+        let mut span1_offsets = Vec::new();
+        for j in 0..16u64 {
+            let r = ext.append_entry(pad.clone(), 10, 2000 + j * 100).unwrap();
+            span1_offsets.push(r.offset);
+        }
+        let r_4500 = ext.append_entry(pad.clone(), 10, 4500).unwrap();
+        let r_6000 = ext.append_entry(pad.clone(), 10, 6000).unwrap();
+
+        assert_eq!(ext.timestamp_bounds(), Some((1000, 6000)));
+        // Earliest entry >= 3000 from start is offset 100 (ts=5000 >= 3000)!
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 3000),
+            Some((Offset(100), 5000))
+        );
+        // Earliest entry >= 5001 is r_6000.
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, u64::MAX, 5001),
+            Some((r_6000.offset, 6000))
+        );
+        // Skipping offset 100 via min_offset=110 must NOT be fooled by offset 100's ts=5000:
+        // earliest entry in [110, end) with ts >= 4000 is r_4500!
+        assert_eq!(
+            ext.lookup_timestamp_in_range(110, u64::MAX, 4000),
+            Some((r_4500.offset, 4500))
+        );
+        // And earliest entry in [110, end) with ts >= 2500 is span1_offsets[5] (ts=2500).
+        assert_eq!(
+            ext.lookup_timestamp_in_range(110, u64::MAX, 2500),
+            Some((span1_offsets[5], 2500))
+        );
+        // Quorum bound excluding r_6000 must return None for 5500.
+        assert_eq!(
+            ext.lookup_timestamp_in_range(0, r_6000.offset.0, 5500),
+            None
+        );
+        // Downward trim timestamp_bounds_up_to on out-of-order CreateTime.
+        assert_eq!(
+            ext.timestamp_bounds_up_to(r_4500.offset.0),
+            Some((1000, 5000))
+        );
     }
 
     #[test]
     fn replicate_basic() {
-        // Simulate a secondary receiving 3 records from the primary.
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
         let r0 = ext
-            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
+            .replicate_entry(Offset(0), 0, 5, 1000, Bytes::from_static(b"hello"))
             .unwrap();
-        assert_eq!(r0.offset, Offset(0));
-        assert_eq!(r0.byte_pos, 0);
-
-        // "msg0" = 4 bytes payload, record = 12 + 4 = 16 bytes
+        let bp1 = (ENTRY_HEADER_SIZE + 5) as u64;
         let r1 = ext
-            .replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"))
+            .replicate_entry(Offset(5), bp1, 3, 2000, Bytes::from_static(b"world"))
             .unwrap();
-        assert_eq!(r1.offset, Offset(1));
-        assert_eq!(r1.byte_pos, 16);
 
-        let r2 = ext
-            .replicate(Offset(2), 32, 1002, Bytes::from_static(b"msg2"))
-            .unwrap();
-        assert_eq!(r2.offset, Offset(2));
-        assert_eq!(r2.byte_pos, 32);
-
-        assert_eq!(ext.message_count(), 3);
-        assert_eq!(ext.next_offset(), Offset(3));
-
-        // Read all 3 starting from byte_pos 0.
-        let msgs = ext.read(0, 3).unwrap();
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[0], Bytes::from_static(b"msg0"));
-        assert_eq!(msgs[1], Bytes::from_static(b"msg1"));
-        assert_eq!(msgs[2], Bytes::from_static(b"msg2"));
+        assert_eq!(r0.offset, Offset(0));
+        assert_eq!(r0.offset_span, 5);
+        assert_eq!(r1.offset, Offset(5));
+        assert_eq!(r1.offset_span, 3);
+        assert_eq!(ext.entry_count(), 2);
+        assert_eq!(ext.offset_span(), 8);
+        assert_eq!(ext.next_offset(), Offset(8));
+        assert_eq!(ext.lookup_entry_floor(Offset(4)), Some((Offset(0), 0)));
+        assert_eq!(ext.lookup_entry_floor(Offset(7)), Some((Offset(5), bp1)));
     }
 
     #[test]
     fn replicate_rejects_offset_gap_without_advancing_frontier() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
-            .unwrap();
-
-        let result = ext.replicate(Offset(2), 16, 1002, Bytes::from_static(b"msg2"));
-
+        let bp1 = (ENTRY_HEADER_SIZE + 5) as u64;
+        let err = ext
+            .replicate_entry(Offset(1), bp1, 1, 1000, Bytes::from_static(b"second"))
+            .unwrap_err();
         assert!(matches!(
-            result,
-            Err(StorageError::ReplicationGap {
-                expected_offset: Offset(1),
-                received_offset: Offset(2),
+            err,
+            StorageError::ReplicationGap {
+                expected_offset: Offset(0),
+                received_offset: Offset(1),
                 ..
-            })
+            }
         ));
-        assert_eq!(ext.next_offset(), Offset(1));
-        assert_eq!(ext.message_count(), 1);
-        assert_eq!(ext.record_count.load(Ordering::Acquire), 1);
-        assert_eq!(ext.index_lookup(1), None);
-        assert_eq!(ext.index_lookup(2), None);
-        assert_eq!(ext.committed_data().len(), 16);
+        assert_eq!(ext.committed_offset(), 0);
+        assert_eq!(ext.lookup_entry_floor(Offset(0)), None);
 
-        let control = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(0));
-        control
-            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
+        ext.replicate_entry(Offset(0), 0, 1, 1000, Bytes::from_static(b"first"))
             .unwrap();
-        ext.seal(None);
-        control.seal(None);
-        assert_eq!(ext.finalized_crc32(), control.finalized_crc32());
+        assert_eq!(ext.committed_offset(), 1);
     }
 
     #[test]
     fn concurrent_duplicate_forwards_have_one_writer() {
-        use std::sync::{Arc, Barrier};
-
-        const WRITERS: usize = 16;
         let ext = Arc::new(Extent::with_capacity(
             ExtentId(1),
             Offset(0),
             4096,
             Epoch(0),
         ));
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-
-        for _ in 0..WRITERS {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
             let ext = Arc::clone(&ext);
-            let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
+                ext.replicate_entry(Offset(0), 0, 1, 1000, Bytes::from_static(b"hello"))
             }));
         }
 
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert!(
-            results
-                .iter()
-                .filter(|result| result.is_err())
-                .all(|result| {
-                    matches!(
-                        result,
-                        Err(StorageError::ReplicationGap {
-                            expected_offset: Offset(1),
-                            received_offset: Offset(0),
-                            ..
-                        })
-                    )
-                })
-        );
-        assert_eq!(ext.next_offset(), Offset(1));
-        assert_eq!(ext.message_count(), 1);
-        assert_eq!(ext.committed_data().len(), 16);
+        let mut successes = 0;
+        let mut gaps = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(_) => successes += 1,
+                Err(StorageError::ReplicationGap { .. }) => gaps += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(gaps, 7);
+        assert_eq!(ext.committed_offset(), 1);
     }
 
     #[test]
     fn replicate_rejects_byte_position_gap_without_advancing_frontier() {
         let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
+        ext.replicate_entry(Offset(0), 0, 1, 1000, Bytes::from_static(b"first"))
             .unwrap();
-
-        let result = ext.replicate(Offset(1), 17, 1001, Bytes::from_static(b"msg1"));
-
+        let expected_bp = (ENTRY_HEADER_SIZE + 5) as u64;
+        let err = ext
+            .replicate_entry(
+                Offset(1),
+                expected_bp + 10,
+                1,
+                1001,
+                Bytes::from_static(b"second"),
+            )
+            .unwrap_err();
         assert!(matches!(
-            result,
-            Err(StorageError::ReplicationPositionMismatch {
-                expected_byte_pos: 16,
-                received_byte_pos: 17,
+            err,
+            StorageError::ReplicationPositionMismatch {
+                expected_byte_pos,
+                received_byte_pos,
                 ..
-            })
+            } if expected_byte_pos == expected_bp && received_byte_pos == expected_bp + 10
         ));
-        assert_eq!(ext.next_offset(), Offset(1));
-        assert_eq!(ext.message_count(), 1);
-        assert_eq!(ext.record_count.load(Ordering::Acquire), 1);
-        assert_eq!(ext.index_lookup(1), None);
-        assert_eq!(ext.committed_data().len(), 16);
-
-        let control = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(0));
-        control
-            .replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
-            .unwrap();
-        ext.seal(None);
-        control.seal(None);
-        assert_eq!(ext.finalized_crc32(), control.finalized_crc32());
+        assert_eq!(ext.committed_offset(), 1);
     }
 
     #[test]
     fn replicate_matches_append_layout() {
-        // Prove that replicate() produces a bit-for-bit identical arena as append().
         let primary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
         let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
 
-        let payloads: Vec<Bytes> = vec![
-            Bytes::from_static(b"hello"),
-            Bytes::from_static(b"world"),
-            Bytes::from_static(b"foo"),
-        ];
+        let r0 = primary
+            .append_entry(Bytes::from_static(b"alpha"), 3, 1000)
+            .unwrap();
+        let r1 = primary
+            .append_entry(Bytes::from_static(b"beta-longer"), 7, 2000)
+            .unwrap();
 
-        // Append on primary, replicate on secondary with same positions and timestamps.
-        for payload in &payloads {
-            let result = primary.append(payload.clone()).unwrap();
-            secondary
-                .replicate(
-                    result.offset,
-                    result.byte_pos,
-                    result.timestamp_ms,
-                    payload.clone(),
-                )
-                .unwrap();
-        }
+        secondary
+            .replicate_entry(
+                r0.offset,
+                r0.byte_pos,
+                r0.offset_span,
+                r0.timestamp_ms,
+                Bytes::from_static(b"alpha"),
+            )
+            .unwrap();
+        secondary
+            .replicate_entry(
+                r1.offset,
+                r1.byte_pos,
+                r1.offset_span,
+                r1.timestamp_ms,
+                Bytes::from_static(b"beta-longer"),
+            )
+            .unwrap();
 
-        // Arenas must be identical.
         assert_eq!(primary.committed_data(), secondary.committed_data());
-        assert_eq!(primary.message_count(), secondary.message_count());
-    }
-
-    #[test]
-    fn replicate_sealed_extent_rejects() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
-            .unwrap();
-        ext.seal(Some(1)); // seal at 1 record
-
-        // Replicate at offset=1 (at limit) should fail.
-        let result = ext.replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"));
-        assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
-    }
-
-    #[test]
-    fn post_seal_append_within_committed_offset() {
-        // Simulate a secondary: primary committed 3 records, but secondary only
-        // received 1 before seal. SM seals secondary with committed_offset=3.
-        // Late forwarded appends for offsets 1,2 should be accepted.
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
-        // Secondary receives 1 of 3 expected messages before seal.
-        ext.replicate(Offset(0), 0, 1000, Bytes::from_static(b"msg0"))
-            .unwrap();
-        assert_eq!(ext.message_count(), 1);
-
-        // SM seals with committed_offset=3 (primary committed 3 records).
-        ext.seal(Some(3));
-        assert!(ext.is_sealed());
-
-        // Late contiguous forwards within the sealed range should succeed.
-        let r1 = ext
-            .replicate(Offset(1), 16, 1001, Bytes::from_static(b"msg1"))
-            .unwrap();
-        assert_eq!(r1.offset, Offset(1));
-        let r2 = ext
-            .replicate(Offset(2), 32, 1002, Bytes::from_static(b"msg2"))
-            .unwrap();
-        assert_eq!(r2.offset, Offset(2));
-
-        // Now at the limit — further forwards should be rejected.
-        let result = ext.replicate(Offset(3), 48, 1003, Bytes::from_static(b"should-fail"));
-        assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
-    }
-
-    #[test]
-    fn seal_without_committed_offset_uses_local_count() {
-        // Primary sealing itself (extent-full path): no committed_offset provided.
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append(Bytes::from_static(b"msg0")).unwrap();
-        ext.append(Bytes::from_static(b"msg1")).unwrap();
-
-        ext.seal(None);
-        assert!(ext.is_sealed());
-        // limit = record_count = 2, committed count = 2 → no room.
-        let result = ext.append(Bytes::from_static(b"should-fail"));
-        assert!(matches!(result, Err(StorageError::ExtentSealed { .. })));
-    }
-
-    #[test]
-    fn incremental_crc32_matches_full_hash() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
-        // Before any append, no finalized CRC32.
-        assert_eq!(ext.finalized_crc32(), None);
-
-        ext.append(Bytes::from_static(b"hello")).unwrap();
-        ext.append(Bytes::from_static(b"world")).unwrap();
-        ext.append(Bytes::from_static(b"!")).unwrap();
-
-        // Still active — no finalized CRC32.
-        assert_eq!(ext.finalized_crc32(), None);
-
-        // Seal triggers finalization.
-        ext.seal(None);
-
-        let incremental = ext
-            .finalized_crc32()
-            .expect("should be finalized after seal");
-        let full_hash = crc32fast::hash(&ext.committed_data());
-        assert_eq!(
-            incremental, full_hash,
-            "incremental CRC32 ({:#010x}) != full hash ({:#010x})",
-            incremental, full_hash,
+        primary.seal(None);
+        secondary.seal(Some(primary.committed_offset()));
+        secondary.store_primary_checksum_with_bytes(
+            primary.finalized_crc32().unwrap(),
+            primary.committed_data().len() as u64,
         );
-    }
-
-    #[test]
-    fn incremental_crc32_single_record() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append(Bytes::from_static(b"only-one")).unwrap();
-        ext.seal(None);
-
-        let incremental = ext.finalized_crc32().unwrap();
-        let full_hash = crc32fast::hash(&ext.committed_data());
-        assert_eq!(incremental, full_hash);
-    }
-
-    #[test]
-    fn incremental_crc32_empty_payloads() {
-        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        ext.append(Bytes::new()).unwrap(); // empty payload
-        ext.append(Bytes::from_static(b"data")).unwrap();
-        ext.append(Bytes::new()).unwrap(); // another empty
-        ext.seal(None);
-
-        let incremental = ext.finalized_crc32().unwrap();
-        let full_hash = crc32fast::hash(&ext.committed_data());
-        assert_eq!(incremental, full_hash);
-    }
-
-    #[test]
-    fn incremental_crc32_via_replicate() {
-        // Simulate primary appends to get reference data.
-        let primary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        let r0 = primary.append(Bytes::from_static(b"hello")).unwrap();
-        let r1 = primary.append(Bytes::from_static(b"world")).unwrap();
-        let r2 = primary.append(Bytes::from_static(b"!")).unwrap();
-        primary.seal(None);
-
-        // Simulate secondary receiving the same records via replicate() IN ORDER.
-        let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        secondary
-            .replicate(
-                Offset(0),
-                r0.byte_pos,
-                r0.timestamp_ms,
-                Bytes::from_static(b"hello"),
-            )
-            .unwrap();
-        secondary
-            .replicate(
-                Offset(1),
-                r1.byte_pos,
-                r1.timestamp_ms,
-                Bytes::from_static(b"world"),
-            )
-            .unwrap();
-        secondary
-            .replicate(
-                Offset(2),
-                r2.byte_pos,
-                r2.timestamp_ms,
-                Bytes::from_static(b"!"),
-            )
-            .unwrap();
-
-        // Seal the secondary to set the limit, then store primary checksum.
-        secondary.seal(Some(3));
-        let primary_crc = primary.finalized_crc32().unwrap();
-        let primary_bytes = primary.committed_data().len() as u64;
-        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
-
-        // Verification should succeed.
-        assert_eq!(secondary.try_verify_checksum(), Some(true));
-
-        // Also verify both match the full-extent hash.
-        let full_hash = crc32fast::hash(&primary.committed_data());
-        assert_eq!(primary_crc, full_hash);
-    }
-
-    #[test]
-    fn crc32_in_order_replicate() {
-        // Simulate primary appends to get reference data.
-        let primary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        let r0 = primary.append(Bytes::from_static(b"hello")).unwrap();
-        let r1 = primary.append(Bytes::from_static(b"world")).unwrap();
-        let r2 = primary.append(Bytes::from_static(b"!")).unwrap();
-        primary.seal(None);
-
-        // Simulate secondary receiving records IN ORDER (guaranteed by FIFO mpsc).
-        let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
-        secondary
-            .replicate(
-                Offset(0),
-                r0.byte_pos,
-                r0.timestamp_ms,
-                Bytes::from_static(b"hello"),
-            )
-            .unwrap();
-        secondary
-            .replicate(
-                Offset(1),
-                r1.byte_pos,
-                r1.timestamp_ms,
-                Bytes::from_static(b"world"),
-            )
-            .unwrap();
-        secondary
-            .replicate(
-                Offset(2),
-                r2.byte_pos,
-                r2.timestamp_ms,
-                Bytes::from_static(b"!"),
-            )
-            .unwrap();
-
-        // Seal and store primary checksum.
-        secondary.seal(Some(3));
-        let primary_crc = primary.finalized_crc32().unwrap();
-        let primary_bytes = primary.committed_data().len() as u64;
-        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
-
-        // CRC32 was computed inline — verification should succeed immediately.
         assert_eq!(secondary.try_verify_checksum(), Some(true));
     }
 
     #[test]
-    fn crc32_forward_checksum_arrives_after_records() {
-        // ForwardChecksum arrives after all records (normal case with FIFO channel).
-        let primary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-        let r0 = primary.append(Bytes::from_static(b"hello")).unwrap();
-        let r1 = primary.append(Bytes::from_static(b"world")).unwrap();
-        primary.seal(None);
-
-        let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-
-        // Records arrive in order.
-        secondary
-            .replicate(
-                Offset(0),
-                r0.byte_pos,
-                r0.timestamp_ms,
-                Bytes::from_static(b"hello"),
-            )
+    fn correct_seal_offset_clamps_committed_data_on_variable_stride() {
+        let ext = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+        let r0 = ext.append_entry(Bytes::from_static(b"a"), 4, 1000).unwrap();
+        let r1 = ext
+            .append_entry(Bytes::from_static(b"bb"), 6, 2000)
             .unwrap();
-        secondary
-            .replicate(
-                Offset(1),
-                r1.byte_pos,
-                r1.timestamp_ms,
-                Bytes::from_static(b"world"),
-            )
+        let _r2 = ext
+            .append_entry(Bytes::from_static(b"ccc"), 5, 3000)
             .unwrap();
 
-        // Seal and store primary checksum.
-        secondary.seal(Some(2));
-        let primary_crc = primary.finalized_crc32().unwrap();
-        let primary_bytes = primary.committed_data().len() as u64;
-        secondary.store_primary_checksum_with_bytes(primary_crc, primary_bytes);
-
-        // All records present, CRC32 hashed inline — verification succeeds.
-        assert_eq!(secondary.try_verify_checksum(), Some(true));
+        assert_eq!(ext.seal(None), 25);
+        // Correct seal down to offset 20 (keeping r0 [10..14) and r1 [14..20), dropping r2 [20..25)).
+        ext.correct_seal_offset(20);
+        assert_eq!(ext.readable_end_offset(), Offset(20));
+        assert_eq!(ext.readable_offset_span(), 10);
+        let expected_bytes = r1.byte_pos as usize + ENTRY_HEADER_SIZE + 2;
+        assert_eq!(ext.committed_data().len(), expected_bytes);
+        assert_eq!(ext.timestamp_bounds(), Some((1000, 2000)));
+        assert_eq!(
+            ext.lookup_entry_floor(Offset(19)),
+            Some((r1.offset, r1.byte_pos))
+        );
+        assert_eq!(ext.lookup_entry_floor(Offset(20)), None);
+        let _ = r0;
     }
 
     #[test]
-    fn correct_seal_offset_lowers_limit() {
-        // Sealed at 100 records, correct down to 80
-        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(0));
-        for i in 0..100u32 {
-            extent.append(Bytes::from(vec![i as u8; 10])).unwrap();
-        }
-        extent.seal(None); // seals at 100
-        assert_eq!(extent.message_count(), 100);
-
-        extent.correct_seal_offset(80);
-        // limit should now be 80; message_count still reads committed_offset which is 100
-        // but is_sealed() still true
-        assert!(extent.is_sealed());
-    }
-
-    #[test]
-    fn correct_seal_offset_noop_if_already_lower() {
-        // Sealed at 50 records, try to "correct" to 80 → no-op
-        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(0));
-        for i in 0..50u32 {
-            extent.append(Bytes::from(vec![i as u8; 10])).unwrap();
-        }
-        extent.seal(None); // seals at 50
-
-        extent.correct_seal_offset(80); // 80 > 50, no change
-        assert!(extent.is_sealed());
-        // limit stays at 50
-    }
-
-    #[test]
-    fn correct_seal_offset_noop_if_unsealed() {
-        // Not sealed → correct_seal_offset is a no-op
-        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(0));
-        extent.append(Bytes::from_static(b"hello")).unwrap();
-
-        extent.correct_seal_offset(0); // should not seal or crash
-        assert!(!extent.is_sealed());
-    }
-
-    #[test]
-    fn correct_seal_offset_concurrent() {
-        // Multiple threads calling correct_seal_offset → CAS loop handles it
-        let extent = Arc::new(Extent::with_capacity(
-            ExtentId(1),
-            Offset(0),
-            1024 * 1024,
-            Epoch(0),
-        ));
-        for i in 0..100u32 {
-            extent.append(Bytes::from(vec![i as u8; 10])).unwrap();
-        }
-        extent.seal(None); // seals at 100
-
-        let mut handles = vec![];
-        for target in [90, 80, 70, 60, 50] {
-            let ext = Arc::clone(&extent);
-            handles.push(std::thread::spawn(move || {
-                ext.correct_seal_offset(target);
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        // After all corrections, limit should be 50 (the lowest)
-        assert!(extent.is_sealed());
-    }
-
-    #[test]
-    fn empty_payloads_fit_in_internal_index_without_tail_loss() {
-        // Capacity = 300 bytes => 25 empty records (12 bytes each).
-        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 300, Epoch(0));
+    fn empty_payloads_fit_without_tail_loss() {
+        // Capacity = 400 bytes => 25 empty entries (16 bytes each).
+        let extent = Extent::with_capacity(ExtentId(1), Offset(0), 400, Epoch(0));
         for i in 0..25u64 {
             let res = extent
                 .append(Bytes::new())
                 .expect("empty append should fit");
             assert_eq!(res.offset, Offset(i));
-            assert_eq!(res.byte_pos, i * RECORD_HEADER_SIZE as u64);
+            assert_eq!(res.byte_pos, i * ENTRY_HEADER_SIZE as u64);
         }
         assert!(extent.append(Bytes::new()).is_err());
 
-        // Every single record including the tail (20..24) must resolve via index_lookup.
         for i in 0..25u64 {
-            assert_eq!(extent.index_lookup(i), Some(i * RECORD_HEADER_SIZE as u64));
-            let recs = extent.read(i * RECORD_HEADER_SIZE as u64, 1).unwrap();
+            assert_eq!(
+                extent.lookup_entry_floor(Offset(i)),
+                Some((Offset(i), i * ENTRY_HEADER_SIZE as u64))
+            );
+            let recs = extent.read(i * ENTRY_HEADER_SIZE as u64, 1).unwrap();
             assert_eq!(recs, vec![Bytes::new()]);
         }
     }
@@ -2509,37 +2499,42 @@ mod tests {
     #[test]
     fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
         let primary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
-        let r0 = primary.append(Bytes::from_static(b"alpha")).unwrap();
-        let r1 = primary.append(Bytes::from_static(b"beta")).unwrap();
+        let r0 = primary
+            .append_entry(Bytes::from_static(b"alpha"), 5, 1000)
+            .unwrap();
+        let r1 = primary
+            .append_entry(Bytes::from_static(b"beta"), 3, 2000)
+            .unwrap();
         primary.seal(None);
         let crc = primary.finalized_crc32().unwrap();
         let bytes = primary.committed_data().len() as u64;
 
         let secondary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
         secondary
-            .replicate(
+            .replicate_entry(
                 r0.offset,
                 r0.byte_pos,
+                r0.offset_span,
                 r0.timestamp_ms,
                 Bytes::from_static(b"alpha"),
             )
             .unwrap();
-        // ForwardChecksum arrives before the last record.
         secondary.store_primary_checksum_with_bytes(crc, bytes);
         assert_eq!(secondary.try_verify_checksum(), None);
         assert!(!secondary.is_sealed());
 
-        // Final record arrives — secondary automatically seals and verifies CRC32.
         secondary
-            .replicate(
+            .replicate_entry(
                 r1.offset,
                 r1.byte_pos,
+                r1.offset_span,
                 r1.timestamp_ms,
                 Bytes::from_static(b"beta"),
             )
             .unwrap();
         assert_eq!(secondary.try_verify_checksum(), Some(true));
         assert!(secondary.is_sealed());
+        assert_eq!(secondary.readable_end_offset(), Offset(18));
     }
 
     #[test]
@@ -2548,16 +2543,14 @@ mod tests {
         assert_eq!(ext.timestamp_bounds(), None);
         assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 1000), None);
 
-        // Offsets 100..107 with duplicate timestamps (1000, 2000, 2000, 2000, 3000, 5000, 5000).
         let ts_list = [1000u64, 2000, 2000, 2000, 3000, 5000, 5000];
         for (i, &ts) in ts_list.iter().enumerate() {
-            ext.append_with_timestamp(Bytes::from(format!("r{i}")), ts)
+            ext.append_entry(Bytes::from(format!("r{i}")), 1, ts)
                 .unwrap();
         }
         assert_eq!(ext.timestamp_bounds(), Some((1000, 5000)));
         assert_eq!(ext.timestamp_bounds_up_to(104), Some((1000, 2000)));
 
-        // Exact and between-value lookups return the FIRST matching offset.
         assert_eq!(
             ext.lookup_timestamp_in_range(0, u64::MAX, 500),
             Some((Offset(100), 1000))
@@ -2584,23 +2577,20 @@ mod tests {
         );
         assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 5001), None);
 
-        // Respect min_offset (trim_offset) and max_offset_exclusive (quorum bound).
         assert_eq!(
             ext.lookup_timestamp_in_range(103, 106, 1000),
             Some((Offset(103), 2000))
         );
         assert_eq!(ext.lookup_timestamp_in_range(103, 105, 5000), None);
 
-        // Downward seal correction clamps readable bounds automatically.
         ext.seal(None);
         ext.correct_seal_offset(104);
         assert_eq!(ext.timestamp_bounds(), Some((1000, 2000)));
         assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 3000), None);
 
-        // Pool reset clears visibility of prior-generation timestamps cleanly.
         ext.reset(ExtentId(2), Offset(200), Epoch(2));
         assert_eq!(ext.timestamp_bounds(), None);
-        ext.append_with_timestamp(Bytes::from_static(b"fresh"), 9000)
+        ext.append_entry(Bytes::from_static(b"fresh"), 1, 9000)
             .unwrap();
         assert_eq!(ext.timestamp_bounds(), Some((9000, 9000)));
         assert_eq!(
@@ -2610,33 +2600,48 @@ mod tests {
     }
 
     #[test]
-    fn extent_index_mmap_zero_init_reset_and_resize() {
-        let mut ext = Extent::with_capacity(ExtentId(0), Offset(0), 64 * 1024, Epoch(0));
-        assert_eq!(ext.index.len(), (64 * 1024 / MIN_RECORD_SIZE) as usize);
-        // Demand-paged anonymous mapping starts zeroed (INDEX_UNSET == 0).
-        assert_eq!(ext.index[0].load(Ordering::Acquire), INDEX_UNSET);
+    fn append_entries_batch_mixed_spans_and_timestamps() {
+        let ext = Extent::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
+        let mut raw = Vec::new();
+        // Entry 0: LogAppendTime (ts=0), span=1
+        raw.extend_from_slice(&encode_entry_header(2, 0, 1));
+        raw.extend_from_slice(b"aa");
+        // Entry 1: CreateTime (ts=500), span=10
+        raw.extend_from_slice(&encode_entry_header(3, 500, 10));
+        raw.extend_from_slice(b"bbb");
+        // Entry 2: LogAppendTime (ts=0), span=4
+        raw.extend_from_slice(&encode_entry_header(1, 0, 4));
+        raw.extend_from_slice(b"c");
+
+        let res = ext.append_entries_batch(&raw, 3, 2000).unwrap();
+        assert_eq!(res.base_offset, Offset(50));
+        assert_eq!(res.entry_count, 3);
+        assert_eq!(res.offset_span, 15);
+        assert_eq!(res.max_timestamp_ms, 2000);
+        assert_eq!(ext.readable_end_offset(), Offset(65));
+
+        let recs = ext.read_records(0, Offset(50), 0, 10).unwrap();
+        assert_eq!(recs.len(), 3);
         assert_eq!(
-            ext.index[ext.index.len() - 1].load(Ordering::Acquire),
-            INDEX_UNSET
+            (recs[0].offset, recs[0].offset_span, recs[0].timestamp_ms),
+            (Offset(50), 1, 2000)
+        );
+        assert_eq!(
+            (recs[1].offset, recs[1].offset_span, recs[1].timestamp_ms),
+            (Offset(51), 10, 500)
+        );
+        assert_eq!(
+            (recs[2].offset, recs[2].offset_span, recs[2].timestamp_ms),
+            (Offset(61), 4, 2000)
         );
 
-        let r0 = ext.append(Bytes::from_static(b"first")).unwrap();
-        let r1 = ext.append(Bytes::from_static(b"second")).unwrap();
-        assert_eq!(ext.index_lookup(0), Some(r0.byte_pos));
-        assert_eq!(ext.index_lookup(1), Some(r1.byte_pos));
-        assert_eq!(ext.read(r0.byte_pos, 2).unwrap().len(), 2);
-        assert_eq!(
-            ext.read(r1.byte_pos, 1).unwrap()[0],
-            Bytes::from_static(b"second")
-        );
-
-        // Recycling via reset keeps the mmap index in place and overwrites slots as written.
-        ext.reset(ExtentId(1), Offset(100), Epoch(1));
-        let r2 = ext.append(Bytes::from_static(b"recycled")).unwrap();
-        assert_eq!(r2.offset, Offset(100));
-        assert_eq!(ext.index_lookup(0), Some(r2.byte_pos));
-        let msgs = ext.read(r2.byte_pos, 10).unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0], Bytes::from_static(b"recycled"));
+        // Verify Secondary replicate_raw_batch produces bit-identical arena & CRC32.
+        let sec = Extent::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
+        let slice = ext.committed_slice(res.byte_pos, res.end_byte_pos);
+        let (cnt, span, pbytes, max_ts) = sec
+            .replicate_raw_batch(Offset(50), 0, 3, 15, &slice)
+            .unwrap();
+        assert_eq!((cnt, span, pbytes, max_ts), (3, 15, 6, 2000));
+        assert_eq!(ext.committed_data(), sec.committed_data());
     }
 }

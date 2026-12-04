@@ -502,15 +502,32 @@ pub struct IsolateNodeResult {
     pub drain_safe: bool,
 }
 
-/// A single stream record returned by Read operations.
+/// Byte size of the universal inline entry header across `AppendBatch`, `Extent`
+/// arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks:
+/// `[payload_len: u32 BE (4B)][timestamp_ms: u64 BE (8B)][offset_span: u32 BE (4B)]`.
+pub const ENTRY_HEADER_SIZE: usize = 16;
+
+/// A single stream entry returned by Read operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRecord {
-    /// Logical offset of this record within the stream.
+    /// Base logical offset of this entry within the stream.
     pub offset: Offset,
-    /// Server-assigned monotonic `LogAppendTime` (Unix epoch milliseconds).
+    /// Number of logical offsets spanned by this entry (always 1-based `>= 1`;
+    /// `1` for single records, `lastOffsetDelta + 1` for Kafka `RecordBatch`es).
+    pub offset_span: u32,
+    /// Timestamp (Unix epoch milliseconds): server-assigned `LogAppendTime` or
+    /// client-supplied `CreateTime`.
     pub timestamp_ms: u64,
     /// Application payload bytes.
     pub payload: Bytes,
+}
+
+impl StreamRecord {
+    /// Exclusive logical end offset of this entry (`offset + offset_span`).
+    #[inline]
+    pub fn next_offset(&self) -> Offset {
+        Offset(self.offset.0.saturating_add(self.offset_span as u64))
+    }
 }
 
 /// Result of resolving a target millisecond timestamp to a stream offset.

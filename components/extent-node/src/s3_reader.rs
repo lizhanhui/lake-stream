@@ -26,13 +26,13 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 
-use crate::extent::RECORD_HEADER_SIZE;
+use crate::extent::ENTRY_HEADER_SIZE;
 use crate::s3::S3Client;
 use crate::s3_codec::{
-    CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, OFFSET_INDEX_ENTRY_SIZE, OffsetIndexEntry,
-    S3_EXTENT_FOOTER_SIZE, S3ExtentFooter, TIME_INDEX_ENTRY_SIZE, data_block_byte_range,
-    data_block_record_count, decode_data_block_records_exact, decode_offset_index,
-    decode_time_index, s3_key,
+    CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, FOOTER_FLAG_TS_MONOTONIC,
+    OFFSET_INDEX_ENTRY_SIZE, OffsetIndexEntry, S3_EXTENT_FOOTER_SIZE, S3ExtentFooter,
+    TIME_INDEX_ENTRY_SIZE, data_block_byte_range, data_block_offset_span,
+    decode_data_block_records_exact, decode_offset_index, decode_time_index, s3_key,
 };
 use crate::stream::EvictedExtentMeta;
 
@@ -312,8 +312,8 @@ impl S3ReadCache {
         self
     }
 
-    /// Read up to `count` records starting at logical `offset` from an evicted
-    /// S3 extent using suffix/range requests and the local LRU cache.
+    /// Read up to `max_entries` entries starting at logical `offset` (floor-aligned)
+    /// from an evicted S3 extent using suffix/range requests and the local LRU cache.
     pub async fn read_extent<F: RangeFetcher>(
         &self,
         fetcher: &F,
@@ -321,25 +321,65 @@ impl S3ReadCache {
         stream_id: StreamId,
         meta: EvictedExtentMeta,
         offset: u64,
-        count: u32,
+        max_entries: u32,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        if count == 0 || offset < meta.start_offset || offset >= meta.end_offset {
+        self.read_extent_bounded(
+            fetcher,
+            namespace,
+            stream_id,
+            meta,
+            offset,
+            max_entries,
+            meta.end_offset,
+            self.max_read_wire_bytes,
+        )
+        .await
+    }
+
+    /// Bounded variant of [`Self::read_extent`] respecting explicit `max_offset` and `max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_extent_bounded<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        namespace: &str,
+        stream_id: StreamId,
+        meta: EvictedExtentMeta,
+        offset: u64,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        let eff_max = if max_offset > 0 {
+            max_offset.min(meta.end_offset)
+        } else {
+            meta.end_offset
+        };
+        if max_entries == 0 || offset < meta.start_offset || offset >= eff_max {
             return Ok(Vec::new());
         }
 
         let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
-        self.read_extent_by_key(fetcher, &key, stream_id, meta.extent_id, offset, count)
-            .await
+        self.read_extent_by_key_bounded(
+            fetcher,
+            &key,
+            stream_id,
+            meta.extent_id,
+            offset,
+            max_entries,
+            eff_max,
+            max_bytes,
+        )
+        .await
     }
 
-    /// Decode a single stored Data Block and verify its record count against `OffsetIndexBlock`.
+    /// Decode a single stored Data Block and verify its offset span against `OffsetIndexBlock`.
     fn decode_block_checked(
         key: &str,
         cached_footer: &CachedFooterIndex,
         block_idx: u32,
         stored: &[u8],
     ) -> Result<(Arc<Vec<CachedRecord>>, usize), StorageError> {
-        let expected_records = data_block_record_count(
+        let (block_start_rel, expected_span) = data_block_offset_span(
             &cached_footer.footer,
             &cached_footer.offset_index,
             block_idx,
@@ -353,7 +393,8 @@ impl S3ReadCache {
         let decoded = decode_data_block_records_exact(
             stored,
             DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES,
-            expected_records,
+            block_start_rel,
+            expected_span,
         )
         .map_err(|e| {
             InternalSnafu {
@@ -363,7 +404,7 @@ impl S3ReadCache {
         })?;
         let entry_bytes: usize = decoded
             .iter()
-            .map(|r| RECORD_HEADER_SIZE + r.payload.len())
+            .map(|r| ENTRY_HEADER_SIZE + r.payload.len())
             .sum();
         Ok((Arc::new(decoded), entry_bytes))
     }
@@ -822,9 +863,8 @@ impl S3ReadCache {
         }
     }
 
-    /// Statelessly read up to `count` records starting at logical `offset` from an
-    /// S3 object identified by its explicit `s3_key`, using suffix footer prefetch,
-    /// tail block hydration, single-flight coalesced range reads, and the local LRU cache.
+    /// Statelessly read up to `max_entries` entries starting at logical `offset`
+    /// (floor-aligned to the containing entry) from an S3 object identified by `s3_key`.
     pub async fn read_extent_by_key<F: RangeFetcher>(
         &self,
         fetcher: &F,
@@ -832,9 +872,36 @@ impl S3ReadCache {
         stream_id: StreamId,
         extent_id: ExtentId,
         offset: u64,
-        count: u32,
+        max_entries: u32,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        if count == 0 {
+        self.read_extent_by_key_bounded(
+            fetcher,
+            key,
+            stream_id,
+            extent_id,
+            offset,
+            max_entries,
+            0,
+            self.max_read_wire_bytes,
+        )
+        .await
+    }
+
+    /// Bounded variant of [`Self::read_extent_by_key`] enforcing explicit `max_offset`
+    /// (exclusive logical offset ceiling; `0` = unbounded) and `max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_extent_by_key_bounded<F: RangeFetcher>(
+        &self,
+        fetcher: &F,
+        key: &str,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: u64,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        if max_entries == 0 {
             return Ok(Vec::new());
         }
 
@@ -844,65 +911,91 @@ impl S3ReadCache {
             .await?;
 
         let footer = &cached_footer.footer;
-        if footer.record_count == 0
+        let effective_end = if max_offset > 0 {
+            footer.end_offset.min(max_offset)
+        } else {
+            footer.end_offset
+        };
+        if footer.offset_span == 0
             || cached_footer.offset_index.is_empty()
             || offset < footer.start_offset
-            || offset >= footer.end_offset
+            || offset >= effective_end
         {
             return Ok(Vec::new());
         }
 
-        let start_seq = (offset - footer.start_offset) as u32;
-        if start_seq >= footer.record_count {
+        let start_rel = (offset - footer.start_offset) as u32;
+        let end_rel_exclusive =
+            ((effective_end - footer.start_offset) as u32).min(footer.offset_span);
+        if start_rel >= end_rel_exclusive {
             return Ok(Vec::new());
         }
-        let end_seq_exclusive = start_seq.saturating_add(count).min(footer.record_count);
 
         let first_block = cached_footer
             .offset_index
-            .partition_point(|e| e.rel_offset <= start_seq)
+            .partition_point(|e| e.rel_offset <= start_rel)
             .saturating_sub(1) as u32;
-        let last_block = cached_footer
+        // Bound `last_block` tightly so coalesced range GETs never over-fetch blocks
+        // beyond `max_entries`: for stride-1 extents (`entry_count == offset_span`),
+        // `max_entries` entries span at most `max_entries` offsets; for variable-stride
+        // extents, `max_entries` entries can span at most `max_entries` blocks.
+        let count_bounded_rel = if footer.entry_count == footer.offset_span {
+            start_rel.saturating_add(max_entries).min(end_rel_exclusive)
+        } else {
+            end_rel_exclusive
+        };
+        let last_block_by_offset = cached_footer
             .offset_index
-            .partition_point(|e| e.rel_offset < end_seq_exclusive)
+            .partition_point(|e| e.rel_offset < count_bounded_rel)
             .saturating_sub(1) as u32;
+        let last_block =
+            last_block_by_offset.min(first_block.saturating_add(max_entries.saturating_sub(1)));
 
-        let mut results = Vec::with_capacity((end_seq_exclusive - start_seq) as usize);
+        let target_entries = max_entries as usize;
+        let mut results = Vec::with_capacity(target_entries.min(1024));
         let mut emitted_wire_bytes = 0usize;
         let mut block_idx = first_block;
-        let max_wire_bytes = self.max_read_wire_bytes;
+        let max_wire_bytes = max_bytes.min(self.max_read_wire_bytes).max(1);
 
         let emit_block = |b_idx: u32,
                           recs: &[CachedRecord],
                           results: &mut Vec<StreamRecord>,
                           emitted_wire_bytes: &mut usize|
          -> bool {
-            let block_base_seq = cached_footer.offset_index[b_idx as usize].rel_offset as usize;
-            let slice_start = (start_seq as usize).saturating_sub(block_base_seq);
-            let slice_end = (end_seq_exclusive as usize)
-                .saturating_sub(block_base_seq)
-                .min(recs.len());
-            if slice_start < slice_end {
-                for (i, rec) in recs[slice_start..slice_end].iter().enumerate() {
-                    let rec_wire = RECORD_HEADER_SIZE + rec.payload.len();
-                    if !results.is_empty() && *emitted_wire_bytes + rec_wire > max_wire_bytes {
-                        return true;
-                    }
-                    *emitted_wire_bytes += rec_wire;
-                    results.push(StreamRecord {
-                        offset: Offset(
-                            footer.start_offset + (block_base_seq + slice_start + i) as u64,
-                        ),
-                        timestamp_ms: rec.timestamp_ms,
-                        payload: rec.payload.clone(),
-                    });
+            let start_idx = if b_idx == first_block {
+                // Floor-align to the containing entry: largest entry with rel_offset <= start_rel.
+                recs.partition_point(|r| r.rel_offset <= start_rel)
+                    .saturating_sub(1)
+            } else {
+                0
+            };
+            for rec in &recs[start_idx..] {
+                if results.len() >= target_entries {
+                    return true;
                 }
+                let entry_end_rel = rec.rel_offset.saturating_add(rec.offset_span);
+                if entry_end_rel > end_rel_exclusive {
+                    return true;
+                }
+                let rec_wire = ENTRY_HEADER_SIZE + rec.payload.len();
+                if !results.is_empty() && *emitted_wire_bytes + rec_wire > max_wire_bytes {
+                    return true;
+                }
+                *emitted_wire_bytes += rec_wire;
+                results.push(StreamRecord {
+                    offset: Offset(footer.start_offset + rec.rel_offset as u64),
+                    offset_span: rec.offset_span,
+                    timestamp_ms: rec.timestamp_ms,
+                    payload: rec.payload.clone(),
+                });
             }
-            false
+            results.len() >= target_entries
         };
 
         while block_idx <= last_block {
-            if !results.is_empty() && emitted_wire_bytes >= max_wire_bytes {
+            if results.len() >= target_entries
+                || (!results.is_empty() && emitted_wire_bytes >= max_wire_bytes)
+            {
                 break;
             }
 
@@ -1003,7 +1096,7 @@ impl S3ReadCache {
             end_offset: Offset(effective_end),
         };
         let lo_offset = footer.start_offset.max(min_offset);
-        if footer.record_count == 0
+        if footer.offset_span == 0
             || cached_footer.offset_index.is_empty()
             || lo_offset >= effective_end
         {
@@ -1015,27 +1108,30 @@ impl S3ReadCache {
             return Ok(not_found);
         }
 
-        // O(1) zero-Data-Block shortcut when the very first record satisfies `target_ts`.
-        if lo_offset == footer.start_offset && target_ts <= footer.min_timestamp_ms {
+        // O(1) zero-Data-Block shortcut when timestamps are monotonic and entry 0 satisfies `target_ts`.
+        if lo_offset == footer.start_offset
+            && (footer.flags & FOOTER_FLAG_TS_MONOTONIC != 0)
+            && target_ts <= footer.min_timestamp_ms
+        {
             return Ok(S3TimestampLookup::Found {
                 offset: Offset(footer.start_offset),
                 timestamp_ms: footer.min_timestamp_ms,
             });
         }
 
-        let lo_seq = (lo_offset - footer.start_offset) as u32;
-        let hi_seq = ((effective_end - footer.start_offset) as u32).min(footer.record_count);
-        if lo_seq >= hi_seq {
+        let lo_rel = (lo_offset - footer.start_offset) as u32;
+        let hi_rel = ((effective_end - footer.start_offset) as u32).min(footer.offset_span);
+        if lo_rel >= hi_rel {
             return Ok(not_found);
         }
 
         let first_block = cached_footer
             .offset_index
-            .partition_point(|e| e.rel_offset <= lo_seq)
+            .partition_point(|e| e.rel_offset <= lo_rel)
             .saturating_sub(1);
         let last_block = cached_footer
             .offset_index
-            .partition_point(|e| e.rel_offset < hi_seq)
+            .partition_point(|e| e.rel_offset < hi_rel)
             .saturating_sub(1);
         if last_block >= cached_footer.time_index.len() {
             return Ok(not_found);
@@ -1047,42 +1143,46 @@ impl S3ReadCache {
         if rel_block >= ts_slice.len() {
             return Ok(not_found);
         }
-        let target_block = (first_block + rel_block) as u32;
+        let candidate_block = first_block + rel_block;
+        // If `lo_rel` skipped earlier entries in `first_block` that may have inflated
+        // prefix-max `time_index` under out-of-order CreateTime, allow advancing across
+        // subsequent blocks up to `last_block`.
+        let may_need_cross_block = candidate_block == first_block
+            && lo_rel > cached_footer.offset_index[first_block].rel_offset;
+        let end_scan_block = if may_need_cross_block {
+            last_block
+        } else {
+            candidate_block
+        };
 
-        // Fetch or hit cache for the single target Data Block (0 extra S3 IOPS if
-        // hydrated from the suffix buffer, else 1 single-flight range GET).
-        let loaded = self
-            .load_blocks_coalesced(
-                fetcher,
-                &key_arc,
-                stream_id,
-                extent_id,
-                &cached_footer,
-                target_block,
-                target_block,
-                maybe_tail.as_ref(),
-            )
-            .await?;
-        let block_records = &loaded[0];
+        for b in candidate_block..=end_scan_block {
+            let loaded = self
+                .load_blocks_coalesced(
+                    fetcher,
+                    &key_arc,
+                    stream_id,
+                    extent_id,
+                    &cached_footer,
+                    b as u32,
+                    b as u32,
+                    maybe_tail.as_ref(),
+                )
+                .await?;
+            let block_records = &loaded[0];
+            // Linear scan over this single ~128 KiB Data Block handles both monotonic
+            // LogAppendTime and out-of-order CreateTime with 100% precision.
+            if let Some(rec) = block_records.iter().find(|r| {
+                let entry_end = r.rel_offset.saturating_add(r.offset_span);
+                entry_end > lo_rel && entry_end <= hi_rel && r.timestamp_ms >= target_ts
+            }) {
+                return Ok(S3TimestampLookup::Found {
+                    offset: Offset(footer.start_offset + rec.rel_offset as u64),
+                    timestamp_ms: rec.timestamp_ms,
+                });
+            }
+        }
 
-        let block_base_seq = cached_footer.offset_index[target_block as usize].rel_offset as usize;
-        let slice_start = (lo_seq as usize).saturating_sub(block_base_seq);
-        let slice_end = (hi_seq as usize)
-            .saturating_sub(block_base_seq)
-            .min(block_records.len());
-        if slice_start >= slice_end {
-            return Ok(not_found);
-        }
-        let visible = &block_records[slice_start..slice_end];
-        let pos = visible.partition_point(|r| r.timestamp_ms < target_ts);
-        if pos >= visible.len() {
-            return Ok(not_found);
-        }
-        let matched_seq = block_base_seq + slice_start + pos;
-        Ok(S3TimestampLookup::Found {
-            offset: Offset(footer.start_offset + matched_seq as u64),
-            timestamp_ms: visible[pos].timestamp_ms,
-        })
+        Ok(not_found)
     }
 }
 
@@ -1231,7 +1331,7 @@ mod tests {
     async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
         let ext = Extent::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
         for i in 0..80u64 {
-            ext.append_with_timestamp(Bytes::from(format!("small-ts-{i:03}")), 50_000 + i * 10)
+            ext.append_entry(Bytes::from(format!("small-ts-{i:03}")), 1, 50_000 + i * 10)
                 .unwrap();
         }
         ext.seal(None);
@@ -1323,8 +1423,12 @@ mod tests {
     async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
         let ext = Extent::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
         for i in 0..200u64 {
-            ext.append_with_timestamp(Bytes::from(format!("idx-overflow-{i:04}")), 5_000 + i * 5)
-                .unwrap();
+            ext.append_entry(
+                Bytes::from(format!("idx-overflow-{i:04}")),
+                1,
+                5_000 + i * 5,
+            )
+            .unwrap();
         }
         ext.seal(None);
         let encoded = ExtentFlushSnapshot::from_extent(StreamId(12), &ext, 250)
@@ -1464,8 +1568,9 @@ mod tests {
         // for BOTH `read_extent_by_key` AND `lookup_timestamp_by_key`.
         let ext = Extent::with_capacity(ExtentId(2), Offset(100), 64 * 1024, Epoch(1));
         for i in 0..150u64 {
-            ext.append_with_timestamp(
+            ext.append_entry(
                 Bytes::from(format!("small-concurrent-msg-{i:04}")),
+                1,
                 100_000 + i * 10,
             )
             .unwrap();
@@ -1665,12 +1770,14 @@ mod tests {
             let p = format!("b0-{i}");
             raw_b0.extend_from_slice(&(p.len() as u32).to_be_bytes());
             raw_b0.extend_from_slice(&(1000 + i).to_be_bytes());
+            raw_b0.extend_from_slice(&1u32.to_be_bytes());
             raw_b0.extend_from_slice(p.as_bytes());
         }
         let mut raw_b1 = Vec::new();
         let p = b"b1-0";
         raw_b1.extend_from_slice(&(p.len() as u32).to_be_bytes());
         raw_b1.extend_from_slice(&2000u64.to_be_bytes());
+        raw_b1.extend_from_slice(&1u32.to_be_bytes());
         raw_b1.extend_from_slice(p);
 
         let mut obj = Vec::new();
@@ -1683,7 +1790,7 @@ mod tests {
         let mut raw_off_idx = Vec::new();
         raw_off_idx.extend_from_slice(&0u32.to_be_bytes());
         raw_off_idx.extend_from_slice(&b0_off.to_be_bytes());
-        raw_off_idx.extend_from_slice(&3u32.to_be_bytes()); // lies: claims 3 records in block 0!
+        raw_off_idx.extend_from_slice(&3u32.to_be_bytes()); // lies: claims offset_span=3 in block 0!
         raw_off_idx.extend_from_slice(&b1_off.to_be_bytes());
         let off_idx_off = obj.len() as u64;
         let off_idx_sz = encode_block_into(&mut obj, &raw_off_idx, Compression::None);
@@ -1702,7 +1809,8 @@ mod tests {
             max_timestamp_ms: 2000,
             file_size: (obj.len() + S3_EXTENT_FOOTER_SIZE) as u64,
             data_size,
-            record_count: 4,
+            offset_span: 4,
+            entry_count: 3,
             block_count: 2,
             target_block_size: 1024,
             offset_index_handle: BlockHandle::new(off_idx_off, off_idx_sz),
@@ -1729,8 +1837,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("record count mismatch"),
-            "expected record count mismatch error, got: {err}"
+            err.to_string().contains("offset_span mismatch"),
+            "expected offset_span mismatch error, got: {err}"
         );
     }
 
@@ -2113,13 +2221,13 @@ mod tests {
             };
             let mut payload = vec![b'M'; 1000];
             payload[..8].copy_from_slice(&i.to_be_bytes());
-            ext.append_with_timestamp(Bytes::from(payload), ts).unwrap();
+            ext.append_entry(Bytes::from(payload), 1, ts).unwrap();
         }
         ext.seal(None);
 
-        // Each record is 1,012 B -> 30,360 B per 30 records -> 4 exact blocks of 30 records!
+        // Each record is 1,016 B -> 30,480 B per 30 records -> 4 exact blocks of 30 records!
         let encoded = ExtentFlushSnapshot::from_extent(StreamId(21), &ext, 220)
-            .encode_with_block_size(Compression::None, 30_400);
+            .encode_with_block_size(Compression::None, 30_500);
         let footer = S3ExtentFooter::decode(&encoded).unwrap();
         assert_eq!(footer.block_count, 4);
         assert!(footer.file_size > TAIL_FOOTER_PREFETCH_BYTES as u64);
@@ -2238,5 +2346,92 @@ mod tests {
             }
         );
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), calls_before);
+    }
+
+    #[tokio::test]
+    async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
+        // Multi-block S3 extent with variable-stride Kafka-like RecordBatches and
+        // out-of-order CreateTime timestamps across blocks.
+        let ext = Extent::with_capacity(ExtentId(11), Offset(1000), 128 * 1024, Epoch(1));
+        let pad = |tag: &str| Bytes::from(format!("{tag}-{}", "x".repeat(400)));
+        // Block 0: [1000..1100) ts=5000 (out-of-order high!), [1100..1150) ts=1000
+        ext.append_entry(pad("b0-e0"), 100, 5000).unwrap();
+        ext.append_entry(pad("b0-e1"), 50, 1000).unwrap();
+        // Block 1: [1150..1650) ts=2500, [1650..1660) ts=3000
+        ext.append_entry(pad("b1-e0"), 500, 2500).unwrap();
+        ext.append_entry(pad("b1-e1"), 10, 3000).unwrap();
+        // Block 2: [1660..101660) ts=4500 (> u16::MAX span!), [101660..101670) ts=6000
+        ext.append_entry(pad("b2-e0"), 100_000, 4500).unwrap();
+        ext.append_entry(pad("b2-e1"), 10, 6000).unwrap();
+        ext.seal(None);
+
+        let end_off = ext.readable_end_offset().0;
+        assert_eq!(end_off, 101_670);
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(88), &ext, end_off)
+            .encode_with_block_size(Compression::Zstd, 900);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer.offset_span, 100_670);
+        assert_eq!(footer.entry_count, 6);
+        assert_eq!(footer.flags & FOOTER_FLAG_TS_MONOTONIC, 0);
+        assert!(footer.block_count >= 3);
+
+        let key = s3_key("ns", StreamId(88), 1000, end_off);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), encoded);
+        let fetcher = MockFetcher::new(objects);
+        let cache = S3ReadCache::default().with_tail_prefetch_bytes(256);
+
+        // 1. Mid-batch floor-aligned cold read at offset 1400 -> returns [1150..1650) + [1650..1660),
+        //    clamped by max_offset=1660 (ISSUE5-001 must not emit [1660..101660)).
+        let recs = cache
+            .read_extent_by_key_bounded(
+                &fetcher,
+                &key,
+                StreamId(88),
+                ExtentId(11),
+                1400,
+                10,
+                1660,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            (recs[0].offset, recs[0].offset_span, recs[0].timestamp_ms),
+            (Offset(1150), 500, 2500)
+        );
+        assert_eq!(
+            (recs[1].offset, recs[1].offset_span, recs[1].timestamp_ms),
+            (Offset(1650), 10, 3000)
+        );
+
+        // 2. Out-of-order CreateTime lookup from start: target_ts=500 must return entry 0's ACTUAL ts=5000
+        //    (NOT footer.min_timestamp_ms=1000!).
+        let r_start = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 0, 0, 500)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_start,
+            S3TimestampLookup::Found {
+                offset: Offset(1000),
+                timestamp_ms: 5000,
+            }
+        );
+
+        // 3. Skipping entry 0 via min_offset=1100: target_ts=4000 must scan past block 0 & 1 and hit
+        //    entry [1660..101660) with ts=4500!
+        let r_skip = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 1100, 0, 4000)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_skip,
+            S3TimestampLookup::Found {
+                offset: Offset(1660),
+                timestamp_ms: 4500,
+            }
+        );
     }
 }

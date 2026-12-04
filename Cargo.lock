@@ -1321,7 +1321,6 @@ dependencies = [
  "fastant",
  "fastrace",
  "futures-util",
- "libc",
  "log",
  "lru 0.19.2",
  "lz4",

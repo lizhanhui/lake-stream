@@ -3,22 +3,51 @@ use common::types::{ErrorCode, ExtentId, Offset};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::ExtentNodeStore;
-use crate::extent::RECORD_HEADER_SIZE;
+use crate::extent::ENTRY_HEADER_SIZE;
 use crate::stream::PrimaryTimestampLookup;
 
 /// Cap `ReadResp` bulk payload to 32 MiB (safely below `MAX_FRAME_BODY_LEN = 64 MiB`)
-/// while always emitting at least 1 record so large multi-record reads never
+/// while always emitting at least 1 entry so large multi-entry reads never
 /// exceed the wire limit and drop the client TCP connection (#9).
 const MAX_READ_RESP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 impl ExtentNodeStore {
     #[fastrace::trace(name = "en.read")]
     pub(crate) async fn handle_read(&self, frame: Frame) -> Frame {
-        let stream_id = frame.stream_id();
-        let extent_id = frame.extent_id();
-        let offset = frame.offset();
-        let count = frame.count();
-        let explicit_s3_key = frame.s3_key().map(str::to_string);
+        let (stream_id, extent_id, offset, max_entries, max_offset, req_max_bytes, explicit_s3_key) =
+            match &frame.variable_header {
+                VariableHeader::Read {
+                    stream_id,
+                    extent_id,
+                    offset,
+                    max_entries,
+                    max_offset,
+                    max_bytes,
+                    s3_key,
+                    ..
+                } => (
+                    *stream_id,
+                    *extent_id,
+                    *offset,
+                    *max_entries,
+                    *max_offset,
+                    *max_bytes,
+                    s3_key.clone(),
+                ),
+                _ => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        "invalid Read frame",
+                        ExtentId(0),
+                    );
+                }
+            };
+        let effective_max_bytes = if req_max_bytes > 0 {
+            (req_max_bytes as usize).min(MAX_READ_RESP_PAYLOAD_BYTES)
+        } else {
+            MAX_READ_RESP_PAYLOAD_BYTES
+        };
 
         // Fast path: zero-copy arena wire slice (drop papaya pin guard before any .await).
         let (stream_found, in_memory_result, evicted_meta) = {
@@ -28,18 +57,20 @@ impl ExtentNodeStore {
                     let mut res = stream.read_wire_slice(
                         extent_id,
                         offset,
-                        count,
-                        MAX_READ_RESP_PAYLOAD_BYTES,
+                        max_entries,
+                        max_offset,
+                        effective_max_bytes,
                     );
                     // CARBON-002: On an Active extent whose Secondary is quarantined at
                     // that epoch, reading at/beyond the frozen local frontier must error
                     // instead of returning a false empty EOF `Ok(vec![])`.
-                    if count > 0
-                        && matches!(res, Ok((0, _, _)))
+                    if max_entries > 0
+                        && matches!(res, Ok((_, 0, _, _)))
                         && let Some((ext_epoch, start_off, is_sealed)) = stream
                             .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()))
                         && !is_sealed
                         && offset.0 >= start_off
+                        && (max_offset == 0 || offset.0 < max_offset)
                         && self.forwarding_quarantined(stream_id, ext_epoch)
                     {
                         res = Err(common::errors::InternalSnafu {
@@ -61,7 +92,8 @@ impl ExtentNodeStore {
         };
 
         // Hot zero-copy memory hit: transmit arena slice directly via `writev`.
-        if let Some(Ok((emitted_count, payload_bytes, wire_slice))) = in_memory_result {
+        if let Some(Ok((base_offset, emitted_count, payload_bytes, wire_slice))) = in_memory_result
+        {
             self.metrics
                 .reads_memory_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -72,8 +104,8 @@ impl ExtentNodeStore {
                 VariableHeader::ReadResp {
                     request_id: frame.request_id(),
                     stream_id,
-                    offset,
-                    count: emitted_count,
+                    base_offset,
+                    entry_count: emitted_count,
                 },
                 if wire_slice.is_empty() {
                     None
@@ -100,26 +132,30 @@ impl ExtentNodeStore {
                 );
             }
             self.s3_read_cache
-                .read_extent_by_key(
+                .read_extent_by_key_bounded(
                     s3_client.as_ref(),
                     key,
                     stream_id,
                     extent_id,
                     offset.0,
-                    count,
+                    max_entries,
+                    max_offset,
+                    effective_max_bytes,
                 )
                 .await
         } else if let Some(meta) = evicted_meta
             && let Some(s3_client) = self.s3_client.get()
         {
             self.s3_read_cache
-                .read_extent(
+                .read_extent_bounded(
                     s3_client.as_ref(),
                     s3_client.namespace(),
                     stream_id,
                     meta,
                     offset.0,
-                    count,
+                    max_entries,
+                    max_offset,
+                    effective_max_bytes,
                 )
                 .await
         } else if !stream_found {
@@ -141,8 +177,8 @@ impl ExtentNodeStore {
                 let mut emit_count = 0usize;
                 let mut total_size = 0usize;
                 for rec in &records {
-                    let rec_bytes = RECORD_HEADER_SIZE + rec.payload.len();
-                    if emit_count > 0 && total_size + rec_bytes > MAX_READ_RESP_PAYLOAD_BYTES {
+                    let rec_bytes = ENTRY_HEADER_SIZE + rec.payload.len();
+                    if emit_count > 0 && total_size + rec_bytes > effective_max_bytes {
                         break;
                     }
                     total_size += rec_bytes;
@@ -157,18 +193,20 @@ impl ExtentNodeStore {
                     .read_bytes_total
                     .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
 
+                let resp_base_offset = emitted.first().map_or(offset, |r| r.offset);
                 let mut payload = BytesMut::with_capacity(total_size);
                 for rec in emitted {
                     payload.put_u32(rec.payload.len() as u32);
                     payload.put_u64(rec.timestamp_ms);
+                    payload.put_u32(rec.offset_span);
                     payload.extend_from_slice(&rec.payload);
                 }
                 Frame::new(
                     VariableHeader::ReadResp {
                         request_id: frame.request_id(),
                         stream_id,
-                        offset,
-                        count: emitted.len() as u32,
+                        base_offset: resp_base_offset,
+                        entry_count: emitted.len() as u32,
                     },
                     if payload.is_empty() {
                         None

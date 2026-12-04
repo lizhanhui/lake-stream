@@ -282,7 +282,7 @@ impl ExtentNodeStore {
     /// Returns a cumulative Watermark with the contiguous committed offset,
     /// or None if the forward cannot be processed (bad frame, unknown stream, etc.).
     pub(crate) fn handle_forward(&self, frame: Frame) -> Option<Frame> {
-        let (stream_id, extent_id, epoch, offset, byte_pos, timestamp_ms) =
+        let (stream_id, extent_id, epoch, offset, byte_pos, offset_span, timestamp_ms) =
             match &frame.variable_header {
                 VariableHeader::Forward {
                     stream_id,
@@ -290,6 +290,7 @@ impl ExtentNodeStore {
                     epoch,
                     offset,
                     byte_pos,
+                    offset_span,
                     timestamp_ms,
                 } => (
                     *stream_id,
@@ -297,6 +298,7 @@ impl ExtentNodeStore {
                     *epoch,
                     *offset,
                     *byte_pos,
+                    *offset_span,
                     *timestamp_ms,
                 ),
                 _ => return None,
@@ -352,6 +354,7 @@ impl ExtentNodeStore {
             extent_id,
             offset,
             byte_pos,
+            offset_span,
             timestamp_ms,
             frame.payload.clone().unwrap_or_default(),
         );
@@ -502,8 +505,8 @@ impl ExtentNodeStore {
             return None;
         }
 
-        type ForwardRecord<'a> = (Offset, u64, u64, &'a [u8]);
-        let mut records: smallvec::SmallVec<[ForwardRecord<'_>; 32]> =
+        type ForwardEntry<'a> = (Offset, u64, u32, u64, &'a [u8]);
+        let mut records: smallvec::SmallVec<[ForwardEntry<'_>; 32]> =
             smallvec::SmallVec::with_capacity(frames.len());
         for frame in frames {
             match &frame.variable_header {
@@ -513,10 +516,11 @@ impl ExtentNodeStore {
                     epoch: ep,
                     offset,
                     byte_pos,
+                    offset_span,
                     timestamp_ms,
                 } if *s == stream_id && *e == extent_id && *ep == epoch => {
                     let payload = frame.payload.as_deref().unwrap_or(&[]);
-                    records.push((*offset, *byte_pos, *timestamp_ms, payload));
+                    records.push((*offset, *byte_pos, *offset_span, *timestamp_ms, payload));
                 }
                 _ => {
                     self.quarantine_forwarding(stream_id, epoch);
@@ -528,12 +532,12 @@ impl ExtentNodeStore {
         match stream.replicate_batch(extent_id, epoch, &records) {
             Ok(Some(res)) => {
                 self.append_count
-                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.bytes_written
                     .fetch_add(res.total_bytes, Ordering::Relaxed);
                 self.metrics
                     .secondary_appends_total
-                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.metrics
                     .secondary_append_bytes_total
                     .fetch_add(res.total_bytes, Ordering::Relaxed);
@@ -592,25 +596,34 @@ impl ExtentNodeStore {
     /// Performs a single `memcpy` + single SIMD CRC32 update under one `stream.inner.read()`
     /// and one `extent.replication_lock`, returning a single cumulative `Watermark`.
     pub(crate) fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
-        let (stream_id, extent_id, epoch, start_offset, start_byte_pos, record_count) =
-            match &frame.variable_header {
-                VariableHeader::ForwardBatch {
-                    stream_id,
-                    extent_id,
-                    epoch,
-                    start_offset,
-                    start_byte_pos,
-                    record_count,
-                } => (
-                    *stream_id,
-                    *extent_id,
-                    *epoch,
-                    *start_offset,
-                    *start_byte_pos,
-                    *record_count,
-                ),
-                _ => return None,
-            };
+        let (
+            stream_id,
+            extent_id,
+            epoch,
+            start_offset,
+            start_byte_pos,
+            entry_count,
+            expected_offset_span,
+        ) = match &frame.variable_header {
+            VariableHeader::ForwardBatch {
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                start_byte_pos,
+                entry_count,
+                offset_span,
+            } => (
+                *stream_id,
+                *extent_id,
+                *epoch,
+                *start_offset,
+                *start_byte_pos,
+                *entry_count,
+                *offset_span,
+            ),
+            _ => return None,
+        };
 
         let _transition = self.role_transition.read().unwrap();
 
@@ -653,23 +666,24 @@ impl ExtentNodeStore {
             return None;
         }
 
-        let raw_records = frame.payload.as_deref().unwrap_or(&[]);
+        let raw_entries = frame.payload.as_deref().unwrap_or(&[]);
         match stream.replicate_raw_batch(
             extent_id,
             epoch,
             start_offset,
             start_byte_pos,
-            record_count,
-            raw_records,
+            entry_count,
+            expected_offset_span,
+            raw_entries,
         ) {
             Ok(Some(res)) => {
                 self.append_count
-                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.bytes_written
                     .fetch_add(res.total_bytes, Ordering::Relaxed);
                 self.metrics
                     .secondary_appends_total
-                    .fetch_add(res.count as u64, Ordering::Relaxed);
+                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.metrics
                     .secondary_append_bytes_total
                     .fetch_add(res.total_bytes, Ordering::Relaxed);

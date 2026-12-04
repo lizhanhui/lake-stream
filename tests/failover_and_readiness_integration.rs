@@ -1004,7 +1004,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let mut byte_pos = 0u64;
     for i in 0..4u64 {
         let p = Bytes::from(format!("sec-rec-{i}"));
-        let rec_len = 12 + p.len() as u64;
+        let rec_len = common::types::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         sec_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1013,6 +1013,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos,
+                    offset_span: 1,
                     timestamp_ms: 1000 + i,
                 },
                 Some(p),
@@ -1112,7 +1113,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let mut bp = 0u64;
     for i in 0..2u64 {
         let p = Bytes::from(format!("rs-rec-{i}"));
-        let len = 12 + p.len() as u64;
+        let len = common::types::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         sec_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1121,6 +1122,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    offset_span: 1,
                     timestamp_ms: 1000 + i,
                 },
                 Some(p),
@@ -1703,7 +1705,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("s-ep0-{i}"));
-        let len = 12 + p.len() as u64;
+        let len = common::types::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         sec_c
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1712,6 +1714,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    offset_span: 1,
                     timestamp_ms: 1000 + i,
                 },
                 Some(p),
@@ -1838,26 +1841,27 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                             request_id,
                             stream_id,
                             offset,
-                            count,
+                            max_entries,
                             ..
                         } => {
                             sleep(Duration::from_millis(40)).await;
                             let total = 8u64;
                             let start = offset.0.min(total);
-                            let end = (start + count as u64).min(total);
+                            let end = (start + max_entries as u64).min(total);
                             let mut buf = BytesMut::new();
                             for i in start..end {
                                 let rec = format!("p-rec-{i}");
                                 buf.put_u32(rec.len() as u32);
                                 buf.put_u64(1000 + i);
+                                buf.put_u32(1);
                                 buf.extend_from_slice(rec.as_bytes());
                             }
                             let resp = rpc::frame::Frame::new(
                                 rpc::frame::VariableHeader::ReadResp {
                                     request_id,
                                     stream_id,
-                                    offset,
-                                    count: (end - start) as u32,
+                                    base_offset: offset,
+                                    entry_count: (end - start) as u32,
                                 },
                                 Some(buf.freeze()),
                             );
@@ -1966,7 +1970,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let mut bp = 0u64;
     for i in 0..3u64 {
         let p = Bytes::from(format!("p-rec-{i}"));
-        let len = 12 + p.len() as u64;
+        let len = common::types::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         s1_client
             .send_frame_no_response(rpc::frame::Frame::new(
                 rpc::frame::VariableHeader::Forward {
@@ -1975,6 +1979,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp,
+                    offset_span: 1,
                     timestamp_ms: 1000 + i,
                 },
                 Some(p),
@@ -2007,6 +2012,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                 epoch: Epoch(0),
                 offset: Offset(5),
                 byte_pos: bp,
+                offset_span: 1,
                 timestamp_ms: 1005,
             },
             Some(Bytes::from_static(b"gap")),
@@ -2084,7 +2090,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
     let mut bp_rf3 = 0u64;
     for i in 0..8u64 {
         let p = Bytes::from(format!("rf3-rec-{i}"));
-        let len = 12 + p.len() as u64;
+        let len = common::types::ENTRY_HEADER_SIZE as u64 + p.len() as u64;
         if i < 3 {
             s1_client
                 .send_frame_no_response(rpc::frame::Frame::new(
@@ -2094,6 +2100,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         epoch: Epoch(0),
                         offset: Offset(i),
                         byte_pos: bp_rf3,
+                        offset_span: 1,
                         timestamp_ms: 1000 + i,
                     },
                     Some(p.clone()),
@@ -2110,6 +2117,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         epoch: Epoch(0),
                         offset: Offset(4),
                         byte_pos: bp_rf3,
+                        offset_span: 1,
                         timestamp_ms: 1004,
                     },
                     Some(p.clone()),
@@ -2125,6 +2133,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     epoch: Epoch(0),
                     offset: Offset(i),
                     byte_pos: bp_rf3,
+                    offset_span: 1,
                     timestamp_ms: 1000 + i,
                 },
                 Some(p),

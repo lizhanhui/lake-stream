@@ -89,6 +89,8 @@ fn bench_store_append_single(c: &mut Criterion) {
                         request_id: seq,
                         stream_id: StreamId(1),
                         epoch: Epoch(0),
+                        offset_span: 1,
+                        timestamp_ms: 0,
                     },
                     Some(payload.clone()),
                 );
@@ -156,6 +158,8 @@ fn bench_store_append_concurrent(c: &mut Criterion) {
                                                         as u32,
                                                     stream_id: StreamId(1),
                                                     epoch: Epoch(0),
+                                                    offset_span: 1,
+                                                    timestamp_ms: 0,
                                                 },
                                                 Some(p.clone()),
                                             );

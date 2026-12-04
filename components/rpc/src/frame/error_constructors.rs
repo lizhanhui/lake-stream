@@ -361,6 +361,7 @@ impl Frame {
                 request_id,
                 stream_id,
                 epoch,
+                ..
             }
             | VariableHeader::AppendBatch {
                 request_id,
