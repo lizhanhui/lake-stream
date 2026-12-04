@@ -507,7 +507,7 @@ RF = 3 downtime = overlap + 4 · λ · g</pre>
   <p>RF&nbsp;=&nbsp;1’s formula counts time until the node is back. It describes a restart that finds the epoch still writable (or a graceful <code>SIGTERM</code> that flushed and reopened). A hard crash discards RAM, the seal cannot be completed, and the stream stays down until someone intervenes. Treat the RF&nbsp;=&nbsp;1 hours as a lower bound on the outage, and cite the EC2 instance SLA (99.5% monthly) as the contractual number.</p>
 
   <table>
-    <caption>Expected write downtime per year from ExtentNode RAM loss (TCP-close crashes at g&nbsp;=&nbsp;50&nbsp;ms; if all crashes were silent EC2 blackholes without TCP RST, RF&nbsp;=&nbsp;2 at 30-day MTTF would be ~9.9&nbsp;s/year, 6.5 nines). Flush interval does not appear. Overlap at the planning rate is 1.3&nbsp;s/year; the rest is failover and re-expansion gaps.</caption>
+    <caption>Expected write downtime per year from ExtentNode RAM loss (TCP-close crashes at g&nbsp;=&nbsp;50&nbsp;ms; if all crashes were silent EC2 blackholes without TCP RST, RF&nbsp;=&nbsp;2 at 30-day MTTF would be ~9.9&nbsp;s/year, 6.5 nines, versus ~5.2&nbsp;s/year, 6.8 nines for RF&nbsp;=&nbsp;3). Flush interval does not appear. Overlap at the planning rate is 1.3&nbsp;s/year; the rest is failover and re-expansion gaps.</caption>
     <thead>
       <tr>
         <th>Node RAM-loss interval</th>
@@ -537,6 +537,7 @@ RF = 3 downtime = overlap + 4 · λ · g</pre>
       </tr>
     </tbody>
   </table>
+  <p>Why RF&nbsp;=&nbsp;3 shows slightly more annual gap time than RF&nbsp;=&nbsp;2 with a spare (3.7&nbsp;s vs 2.5&nbsp;s) in this table: both share the same 2-of-3 multi-node overlap (1.3&nbsp;s/year), and on clean TCP-RST crashes RF&nbsp;=&nbsp;2 moves onto its warm spare in one ~35&nbsp;ms step (2λg) with no rejoin seal, whereas RF&nbsp;=&nbsp;3 spans all three nodes and takes a ~40&nbsp;ms <code>ReexpandDegraded</code> seal when a crashed node returns to restore three copies (4λg). That inversion disappears under non-ideal faults: on silent EC2 blackholes without TCP RST, RF&nbsp;=&nbsp;3 has roughly half the downtime of RF&nbsp;=&nbsp;2 (~5.2&nbsp;s/year vs ~9.9&nbsp;s/year) because a secondary outage is 0&nbsp;ms instead of waiting 500&nbsp;ms for <code>replication_timeout_ms</code>; and if a secondary fails during an Aurora failover (~30&nbsp;s) or suffers packet loss/delay, RF&nbsp;=&nbsp;3 keeps writing uninterrupted on its surviving 2/3 quorum while RF&nbsp;=&nbsp;2 stalls.</p>
   <p>Those 7-nine figures are an engineering estimate against independent node loss with warm spares. They are not an AWS contractual SLA. A customer availability number of 99.99% monthly (about 4.4 minutes of credit budget) sits well above this model for RF&nbsp;=&nbsp;2 and RF&nbsp;=&nbsp;3, and it lines up with the multi-AZ EC2 SLA and the Aurora Multi-AZ SLA. Cold reads remain capped by S3’s 99.99% design availability.</p>
   <p>Without a spare, RF&nbsp;=&nbsp;2 is down whenever either replica is down. At the planning rate and a 5&nbsp;minute replacement that is on the order of two hours per year, near 99.98%, which misses a 99.99% target. RF&nbsp;=&nbsp;3 on exactly three nodes does not need a fourth node for this math: one node down still leaves a quorum of two.</p>
 
