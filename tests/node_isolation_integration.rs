@@ -4040,3 +4040,279 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
     }
     sm.stop().await;
 }
+
+/// Primary-driven `HealReplica` (`0x1D`) on `RF = 2` quorum loss:
+/// 1. On `N = 3, RF = 2` with long heartbeat timers (`30s`), abruptly killing
+///    the Secondary triggers immediate downstream connect-failure detection on
+///    the Primary -> `HealReplica` -> `Epoch(2)` on the 2 surviving nodes in
+///    well under 2s (instead of waiting 45s for heartbeat expiry), with zero
+///    data loss.
+/// 2. On `N = 2, RF = 2` (no spare node), `HealReplica` for a dead/unreachable
+///    Secondary returns `SkippedNoSpare` without thrashing or bumping the epoch.
+#[tokio::test]
+#[serial]
+async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
+    let _ = env_logger::try_init();
+    let s3 = s3_test_config();
+
+    // Deliberately long heartbeat check (30s) so heartbeat_checker CANNOT mask
+    // Primary-driven RF=2 HealReplica.
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 30_000,
+        ..Default::default()
+    };
+    let _meta = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    let mut cfg1 = make_en_cfg(&sm_addr, "rf2-heal-1", 30_000, Some(&s3));
+    let mut cfg2 = make_en_cfg(&sm_addr, "rf2-heal-2", 30_000, Some(&s3));
+    let mut cfg3 = make_en_cfg(&sm_addr, "rf2-heal-3", 30_000, Some(&s3));
+    cfg1.secondary_heal_grace_secs = 5;
+    cfg2.secondary_heal_grace_secs = 5;
+    cfg3.secondary_heal_grace_secs = 5;
+    ensure_s3_bucket(&cfg1).await;
+
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(cfg2).await;
+    let en3 = ExtentNode::start(cfg3).await;
+    let mut ens: Vec<(String, ExtentNode)> = vec![
+        (en1.addr().to_string(), en1),
+        (en2.addr().to_string(), en2),
+        (en3.addr().to_string(), en3),
+    ];
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+    let (sid, _eid1, ep1, _primary_addr) = cluster
+        .create_stream(
+            "rf2-fast-heal",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+
+    for i in 0..10u64 {
+        let res = cluster
+            .append(sid, Bytes::from(format!("pre-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(res.offset, Offset(i));
+    }
+
+    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let sec_addr = exts_before[0]
+        .replicas
+        .iter()
+        .find(|r| r.role >= 1)
+        .expect("RF=2 stream must have a Secondary")
+        .node_addr
+        .clone();
+
+    // Part 1: Abruptly kill the Secondary (no SIGTERM/Disconnect; HB won't expire for 45s).
+    let pos = ens.iter().position(|(a, _)| a == &sec_addr).unwrap();
+    let (_, victim) = ens.remove(pos);
+    let t0 = tokio::time::Instant::now();
+    victim.kill();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let healed_epoch = loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.epoch.0 >= 2
+            && ext.state == ExtentState::Active
+        {
+            assert_eq!(ext.replicas.len(), 2);
+            assert!(
+                !ext.replicas.iter().any(|r| r.node_addr == sec_addr),
+                "healed RF=2 epoch must exclude crashed Secondary {sec_addr}: {:?}",
+                ext.replicas
+            );
+            break ext.epoch;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Primary did not fast-heal RF=2 stream within 3s after Secondary kill: {exts:?}"
+        );
+        sleep(Duration::from_millis(25)).await;
+    };
+    let heal_elapsed = t0.elapsed();
+    assert!(
+        heal_elapsed < Duration::from_secs(2),
+        "RF=2 Primary-driven HealReplica took too long: {heal_elapsed:?}"
+    );
+
+    // Post-heal appends & full sequential readback must verify 100% of records.
+    for i in 10..20u64 {
+        let res = cluster
+            .append(sid, Bytes::from(format!("post-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(res.epoch, healed_epoch);
+        assert_eq!(res.offset, Offset(i));
+    }
+    let all = cluster.read(sid, Offset(0), 20).await.unwrap();
+    assert_eq!(all.len(), 20);
+    for (i, rec) in all.iter().enumerate() {
+        let expected = if i < 10 {
+            format!("pre-{i}")
+        } else {
+            format!("post-{i}")
+        };
+        assert_eq!(rec.payload.as_ref(), expected.as_bytes());
+    }
+
+    // Part 2: Kill the new Secondary when no 3rd spare node exists (N=2 alive -> 1 alive).
+    // Explicit HealReplica must return SkippedNoSpare without bumping healed_epoch.
+    let exts_after = sm_client.describe_stream(sid, 1).await.unwrap();
+    let sec2_addr = exts_after[0]
+        .replicas
+        .iter()
+        .find(|r| r.role >= 1)
+        .unwrap()
+        .node_addr
+        .clone();
+    let pos2 = ens.iter().position(|(a, _)| a == &sec2_addr).unwrap();
+    let (_, victim2) = ens.remove(pos2);
+    victim2.kill();
+
+    let (resp_epoch, action) = sm_client
+        .heal_replica(sid, healed_epoch, vec![sec2_addr])
+        .await
+        .unwrap();
+    assert_eq!(resp_epoch, healed_epoch);
+    assert_eq!(action, common::types::HealReplicaAction::SkippedNoSpare);
+
+    for (_, en) in ens {
+        en.stop().await;
+    }
+    sm.stop().await;
+}
+
+/// Waking `heartbeat_checker` immediately when `handle_connect` observes a new
+/// `incarnation_id` recovers fast in-place Secondary restarts (`A3`) without
+/// waiting for `heartbeat_check_interval_ms`.
+#[tokio::test]
+#[serial]
+async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
+    let _ = env_logger::try_init();
+    let s3 = s3_test_config();
+
+    // 30s heartbeat check interval: without the Connect wake-up, failover would
+    // take up to 30s.
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 30_000,
+        ..Default::default()
+    };
+    let _meta = support::clean_database(&sm_cfg.mysql_url()).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+
+    // Disable Primary-driven HealReplica (`secondary_heal_grace_secs = 0`) so
+    // this test strictly verifies the `handle_connect` -> `heartbeat_checker` wake-up.
+    let mut cfg1 = make_en_cfg(&sm_addr, "wake-en-1", 30_000, Some(&s3));
+    let mut cfg2 = make_en_cfg(&sm_addr, "wake-en-2", 30_000, Some(&s3));
+    let mut cfg3 = make_en_cfg(&sm_addr, "wake-en-3", 30_000, Some(&s3));
+    cfg1.secondary_heal_grace_secs = 0;
+    cfg2.secondary_heal_grace_secs = 0;
+    cfg3.secondary_heal_grace_secs = 0;
+    ensure_s3_bucket(&cfg1).await;
+
+    let en1 = ExtentNode::start(cfg1).await;
+    let en2 = ExtentNode::start(cfg2).await;
+    let en3 = ExtentNode::start(cfg3).await;
+    let mut ens: Vec<(String, String, ExtentNode)> = vec![
+        ("wake-en-1".into(), en1.addr().to_string(), en1),
+        ("wake-en-2".into(), en2.addr().to_string(), en2),
+        ("wake-en-3".into(), en3.addr().to_string(), en3),
+    ];
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
+
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+    let (sid, _eid1, ep1, _primary_addr) = cluster
+        .create_stream(
+            "wake-incarnation-rf2",
+            2,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep1, Epoch(1));
+
+    for i in 0..8u64 {
+        let res = cluster
+            .append(sid, Bytes::from(format!("wake-pre-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(res.offset, Offset(i));
+    }
+
+    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let sec_addr = exts_before[0]
+        .replicas
+        .iter()
+        .find(|r| r.role >= 1)
+        .unwrap()
+        .node_addr
+        .clone();
+    let pos = ens.iter().position(|(_, a, _)| a == &sec_addr).unwrap();
+    let (sec_node_id, _, victim) = ens.remove(pos);
+    let sec_port = victim.addr().port();
+
+    // Abruptly kill Secondary and immediately restart in-place on the same port
+    // (new incarnation_id). Wait briefly for the aborted listener task to drop.
+    victim.kill();
+    sleep(Duration::from_millis(50)).await;
+    let mut restart_cfg = make_en_cfg(&sm_addr, &sec_node_id, 30_000, Some(&s3));
+    restart_cfg.port = sec_port;
+    restart_cfg.secondary_heal_grace_secs = 0;
+    let t0 = tokio::time::Instant::now();
+    let restarted = ExtentNode::start(restart_cfg).await;
+    ens.push((sec_node_id, restarted.addr().to_string(), restarted));
+
+    // Must fail over within 2s (vs 30s heartbeat_check_interval_ms).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let new_epoch = loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if let Some(ext) = exts.first()
+            && ext.epoch.0 >= 2
+            && ext.state == ExtentState::Active
+        {
+            break ext.epoch;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Connect incarnation change did not wake heartbeat_checker promptly: {exts:?}"
+        );
+        sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "incarnation-triggered failover took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let post = cluster.append(sid, Bytes::from("wake-post")).await.unwrap();
+    assert_eq!(post.epoch, new_epoch);
+    assert_eq!(post.offset, Offset(8));
+    let recs = cluster.read(sid, Offset(0), 9).await.unwrap();
+    assert_eq!(recs.len(), 9);
+    assert_eq!(recs[8].payload, "wake-post");
+
+    for (_, _, en) in ens {
+        en.stop().await;
+    }
+    sm.stop().await;
+}

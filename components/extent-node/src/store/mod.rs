@@ -36,6 +36,26 @@ use crate::s3_flusher::FlushRequest;
 use crate::s3_reader::S3ReadCache;
 use crate::stream::Stream;
 
+/// Urgent Primary-side trigger for quorum-blocking `RF = 2` Secondary failures.
+///
+/// Delivered off the hot path via a bounded non-blocking channel to the
+/// ExtentNode heal sweeper task so `RF = 2` Secondary crashes (`Connection refused`)
+/// and silent freezes (`replication_timeout`) invoke `HealReplica` (`0x1D`)
+/// immediately instead of waiting `1.5 * heartbeat_interval_ms + check_interval`.
+#[derive(Debug, Clone)]
+pub(crate) enum UrgentHealEvent {
+    /// Downstream TCP session to `secondary_addr` broke and the immediate
+    /// reconnect attempt failed (e.g., peer crashed with `Connection refused`).
+    PeerConnectFailed { secondary_addr: String },
+    /// A quorum-blocking Primary stream (`replica_addrs.len() == required_acks`,
+    /// e.g., `RF = 2`) expired at least one `PendingAck` after `replication_timeout`.
+    QuorumTimeout {
+        stream_id: StreamId,
+        epoch: Epoch,
+        secondary_addrs: Vec<String>,
+    },
+}
+
 // ── ExtentNodeStore ──────────────────────────────────────────────────────────
 
 /// The ExtentNode's in-memory store: holds all streams and their extents.
@@ -69,6 +89,9 @@ pub struct ExtentNodeStore {
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
     /// Initialized via `set_downstream()` after construction (OnceLock breaks circular dep).
     pub(crate) downstream: OnceLock<Arc<DownstreamPool>>,
+    /// Non-blocking channel notifying the heal sweeper of urgent quorum-blocking
+    /// `RF = 2` Secondary failures (downstream disconnect + connect error or ACK timeout).
+    pub(crate) urgent_heal_tx: OnceLock<Sender<UrgentHealEvent>>,
     /// S3 client for flushed extent storage (None when s3_bucket is empty).
     /// Initialized via `set_s3_client()` after construction (OnceLock for async init).
     pub(crate) s3_client: OnceLock<Arc<S3Client>>,
@@ -120,6 +143,7 @@ impl ExtentNodeStore {
             sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),
             role_transition: RwLock::new(()),
             downstream: OnceLock::new(),
+            urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
@@ -334,27 +358,93 @@ impl ExtentNodeStore {
             .map(|arc| (**arc).clone())
     }
 
+    /// Set the urgent heal event channel (called during ExtentNode bootstrap).
+    pub(crate) fn set_urgent_heal_tx(&self, tx: Sender<UrgentHealEvent>) {
+        self.urgent_heal_tx.set(tx).ok();
+    }
+
+    /// Notify the heal sweeper (non-blocking) that an established downstream
+    /// session to `secondary_addr` broke and immediate reconnect failed.
+    pub(crate) fn notify_downstream_peer_failed(&self, secondary_addr: &str) {
+        if let Some(tx) = self.urgent_heal_tx.get() {
+            let _ = tx.try_send(UrgentHealEvent::PeerConnectFailed {
+                secondary_addr: secondary_addr.to_string(),
+            });
+        }
+    }
+
+    /// Collect all active, unsealed quorum-blocking Primary streams
+    /// (`replica_addrs.len() == required_secondary_acks`, i.e., `RF = 2`) that
+    /// replicate to `secondary_addr`.
+    pub(crate) fn rf2_primary_streams_for_secondary(
+        &self,
+        secondary_addr: &str,
+    ) -> Vec<(StreamId, Epoch, Vec<String>)> {
+        let guard = self.streams.pin();
+        let mut results = Vec::new();
+        for (stream_id, stream) in guard.iter() {
+            let _transition = self.role_transition.read().unwrap();
+            let epoch = stream.epoch();
+            if self.is_epoch_sealed(*stream_id, epoch) {
+                continue;
+            }
+            let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                continue;
+            };
+            let req = ri.required_secondary_acks() as usize;
+            if req == 0 || ri.replica_addrs.len() != req {
+                continue;
+            }
+            if ri.replica_addrs.iter().any(|a| a == secondary_addr) {
+                results.push((*stream_id, epoch, vec![secondary_addr.to_string()]));
+            }
+        }
+        results
+    }
+
     /// Expire stale PendingAcks across all streams by running the timeout sweep.
     ///
     /// Called periodically and when a downstream reader exits, so replication
     /// timeout progresses even when a lost init/gap yields no Watermark.
     pub fn expire_pending_acks(&self) {
-        let _transition = self.role_transition.read().unwrap();
-        let guard = self.streams.pin();
-        for (stream_id, stream) in guard.iter() {
-            let epoch = stream.epoch();
-            if self.primary_replica_at(*stream_id, epoch).is_none() {
-                continue;
-            }
-            if let Some(aq) = stream.ack_queue() {
-                let mut inner = aq.lock_inner();
-                inner.receive_pending();
-                let expired = inner.drain_quorum();
-                if expired > 0 {
-                    self.metrics
-                        .ack_timeouts_total
-                        .fetch_add(expired as u64, Ordering::Relaxed);
+        let mut urgent_timeouts: Vec<UrgentHealEvent> = Vec::new();
+        {
+            let _transition = self.role_transition.read().unwrap();
+            let guard = self.streams.pin();
+            for (stream_id, stream) in guard.iter() {
+                let epoch = stream.epoch();
+                let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                    continue;
+                };
+                if let Some(aq) = stream.ack_queue() {
+                    let expired = {
+                        let mut inner = aq.lock_inner();
+                        inner.receive_pending();
+                        inner.drain_quorum()
+                    };
+                    if expired > 0 {
+                        self.metrics
+                            .ack_timeouts_total
+                            .fetch_add(expired as u64, Ordering::Relaxed);
+                        let req = ri.required_secondary_acks() as usize;
+                        if req > 0
+                            && ri.replica_addrs.len() == req
+                            && !self.is_epoch_sealed(*stream_id, epoch)
+                            && self.urgent_heal_tx.get().is_some()
+                        {
+                            urgent_timeouts.push(UrgentHealEvent::QuorumTimeout {
+                                stream_id: *stream_id,
+                                epoch,
+                                secondary_addrs: ri.replica_addrs.clone(),
+                            });
+                        }
+                    }
                 }
+            }
+        }
+        if let Some(tx) = self.urgent_heal_tx.get() {
+            for ev in urgent_timeouts {
+                let _ = tx.try_send(ev);
             }
         }
     }

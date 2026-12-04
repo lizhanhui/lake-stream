@@ -375,6 +375,8 @@ async fn downstream_writer_task(
     store: Arc<ExtentNodeStore>,
 ) {
     let mut backoff = INITIAL_BACKOFF;
+    let mut had_connected_session = false;
+    let mut notified_failure_this_outage = false;
 
     'outer: loop {
         // ── Connect phase ──────────────────────────────────────────────
@@ -391,11 +393,20 @@ async fn downstream_writer_task(
                     match result {
                         Ok(s) => {
                             backoff = INITIAL_BACKOFF; // reset on success
+                            had_connected_session = true;
+                            notified_failure_this_outage = false;
                             info!("connected to secondary ExtentNode at {addr}");
                             break s;
                         }
                         Err(e) => {
                             warn!("failed to connect to secondary {addr}: {e}; retrying in {backoff:?}");
+                            if had_connected_session
+                                && !notified_failure_this_outage
+                                && !rx.is_closed()
+                            {
+                                notified_failure_this_outage = true;
+                                store.notify_downstream_peer_failed(&addr);
+                            }
                             tokio::select! {
                                 _ = tokio::time::sleep(backoff) => {}
                                 _ = shutdown_rx.recv() => break 'outer,

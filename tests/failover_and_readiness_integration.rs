@@ -1546,14 +1546,17 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
         .await
         .unwrap();
 
-    // Restart Primary in-place on the exact same port & node_id.
+    // Abruptly kill and restart Primary in-place on the exact same port & node_id
+    // (avoiding graceful `stop()` self-isolation so SM actually exercises the
+    // restarted-Primary `UnknownStream` -> 2-Secondary fallback path).
     let r_idx = nodes
         .iter()
         .position(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == pri_r)
         .unwrap();
     let r_port = nodes[r_idx].0;
     let r_name = nodes[r_idx].1.clone();
-    nodes[r_idx].2.take().unwrap().stop().await;
+    nodes[r_idx].2.take().unwrap().kill();
+    sleep(Duration::from_millis(50)).await;
     nodes[r_idx].2 = Some(start_en(r_port, &r_name).await);
     sleep(Duration::from_millis(500)).await;
 

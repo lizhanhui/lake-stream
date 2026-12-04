@@ -48,6 +48,12 @@ pub async fn run_heartbeat_checker(
     info!("heartbeat checker started, interval={check_interval:?}");
     let mut is_leader = false;
     let mut last_gc_at: Option<Instant> = None;
+    let wake = sm_store.heartbeat_wake();
+    let mut ticker = tokio::time::interval(check_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate first tick so iteration 1 runs right away and
+    // subsequent ticks maintain a fixed cadence even if a pass takes work.
+    ticker.tick().await;
 
     loop {
         // Acquire or renew leadership lease (runs immediately on first iteration
@@ -165,9 +171,11 @@ pub async fn run_heartbeat_checker(
             }
         }
 
-        // Wait for next check interval or shutdown signal.
+        // Wait for next check interval, an urgent node incarnation/disconnect
+        // wake-up, or shutdown signal.
         tokio::select! {
-            _ = tokio::time::sleep(check_interval) => {}
+            _ = ticker.tick() => {}
+            _ = wake.notified() => {}
             _ = shutdown_rx.recv() => {
                 info!("heartbeat checker received shutdown signal");
                 if is_leader {

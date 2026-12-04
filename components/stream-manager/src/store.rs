@@ -140,10 +140,11 @@ impl EnClientPool {
     }
 
     /// Record a node's latest process `incarnation_id`. If the incarnation changed
-    /// (in-place restart on the same `addr`), evict any cached TCP socket to `addr`.
-    async fn note_incarnation(&self, addr: &str, incarnation_id: u64) {
+    /// (in-place restart on the same `addr`), evict any cached TCP socket to `addr`
+    /// and return `true` so callers can wake the heartbeat checker immediately.
+    async fn note_incarnation(&self, addr: &str, incarnation_id: u64) -> bool {
         if incarnation_id == 0 {
-            return;
+            return false;
         }
         let changed = {
             let mut inc = self.incarnations.lock().await;
@@ -155,6 +156,7 @@ impl EnClientPool {
         if changed {
             self.clients.lock().await.remove(addr);
         }
+        changed
     }
 
     fn alloc_request_id(&self) -> u32 {
@@ -376,6 +378,9 @@ pub struct StreamManagerStore {
     /// `heartbeat_checker` (P2-1). Clearing is driven by fresh MySQL
     /// `NodeRow.incarnation_id` / `last_heartbeat_ms`.
     suspects: Arc<crate::allocator::SuspectRegistry>,
+    /// Immediate wake-up signal for `run_heartbeat_checker` (fired when an
+    /// ExtentNode reconnects with a new `incarnation_id` or sends `Disconnect`).
+    heartbeat_wake: Arc<tokio::sync::Notify>,
     /// Lock-free control-plane metrics exposed via Prometheus `/metrics` & OTLP (`CARBON-015`).
     pub(crate) metrics: Arc<StreamManagerMetrics>,
 }
@@ -402,8 +407,14 @@ impl StreamManagerStore {
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
             stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
             suspects,
+            heartbeat_wake: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
+    }
+
+    /// Access the wake-up notifier for `run_heartbeat_checker`.
+    pub fn heartbeat_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.heartbeat_wake)
     }
 
     /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,
@@ -806,8 +817,11 @@ impl StreamManagerStore {
             .await
         {
             Ok(()) => {
-                self.en_pool.note_incarnation(addr, incarnation_id).await;
+                let incarnation_changed = self.en_pool.note_incarnation(addr, incarnation_id).await;
                 self.clear_addr_suspect(addr);
+                if incarnation_changed {
+                    self.heartbeat_wake.notify_one();
+                }
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -882,6 +896,7 @@ impl StreamManagerStore {
 
         match self.store.mark_node_dead(node_id).await {
             Ok(()) => {
+                self.heartbeat_wake.notify_one();
                 info!("ExtentNode disconnected: node_id={node_id}");
                 Frame::new(VariableHeader::DisconnectAck { request_id }, None)
             }
@@ -1708,8 +1723,9 @@ impl StreamManagerStore {
     }
 
     /// Deliver Phase 2 `SealExtentNodeCommit` to every live replica of a sealed
-    /// extent with inline retries, clearing `extent.commit_pending = 0` only once
-    /// every still-live replica has acknowledged (ISSUE5-001).
+    /// extent with up to `max_attempts` inline retries, clearing
+    /// `extent.commit_pending = 0` only once every still-live replica has
+    /// acknowledged (ISSUE5-001).
     ///
     /// Returns `true` if commit delivery is complete (and `commit_pending` cleared).
     async fn deliver_seal_phase2_commits(
@@ -1721,6 +1737,31 @@ impl StreamManagerStore {
         start_offset: u64,
         end_offset: u64,
     ) -> bool {
+        Self::deliver_seal_phase2_commits_with_attempts(
+            store,
+            pool,
+            stream_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+            3,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_seal_phase2_commits_with_attempts(
+        store: MetadataStore,
+        pool: EnClientPool,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+        max_attempts: usize,
+    ) -> bool {
+        let max_attempts = max_attempts.max(1);
         let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
             Ok(r) => r,
             Err(e) => {
@@ -1750,8 +1791,7 @@ impl StreamManagerStore {
         let futs = alive_addrs.into_iter().map(|addr| {
             let pool = pool.clone();
             async move {
-                const MAX_ATTEMPTS: usize = 3;
-                for attempt in 0..MAX_ATTEMPTS {
+                for attempt in 0..max_attempts {
                     let frame = rpc::frame::Frame::new(
                         rpc::frame::VariableHeader::SealExtentNodeCommit {
                             request_id: pool.alloc_request_id(),
@@ -1777,7 +1817,7 @@ impl StreamManagerStore {
                             log::warn!(
                                 "seal phase 2 commit to {addr} returned error (attempt {}/{}): {}",
                                 attempt + 1,
-                                MAX_ATTEMPTS,
+                                max_attempts,
                                 resp.error_message()
                             );
                         }
@@ -1785,11 +1825,11 @@ impl StreamManagerStore {
                             log::warn!(
                                 "seal phase 2 commit to {addr} failed (attempt {}/{}): {e}",
                                 attempt + 1,
-                                MAX_ATTEMPTS
+                                max_attempts
                             );
                         }
                     }
-                    if attempt + 1 < MAX_ATTEMPTS {
+                    if attempt + 1 < max_attempts {
                         tokio::time::sleep(Duration::from_millis(100 * (1u64 << attempt))).await;
                     }
                 }
@@ -1965,8 +2005,13 @@ impl StreamManagerStore {
 
     /// Re-drive Phase 2 `SealExtentNodeCommit` for every extent with
     /// `commit_pending = 1` until all live replicas acknowledge (ISSUE5-001).
+    ///
+    /// Runs in bounded concurrent batches with a single attempt per tick (the
+    /// heartbeat checker itself provides the retry cadence) so unreachable nodes
+    /// never block or drift the heartbeat checker loop.
     /// Returns the number of extents whose pending commit completed.
     pub async fn repair_pending_seal_commits(&self) -> usize {
+        const MAX_CONCURRENT_PHASE2_REPAIRS: usize = 16;
         let pending = match self.store.get_commit_pending_extents().await {
             Ok(list) => list,
             Err(e) => {
@@ -1978,20 +2023,21 @@ impl StreamManagerStore {
             return 0;
         }
         let mut completed = 0usize;
-        for ext in pending {
-            if Self::deliver_seal_phase2_commits(
-                self.store.clone(),
-                self.en_pool.clone(),
-                ext.stream_id,
-                ext.extent_id,
-                ext.epoch,
-                ext.start_offset,
-                ext.end_offset,
-            )
-            .await
-            {
-                completed += 1;
-            }
+        for chunk in pending.chunks(MAX_CONCURRENT_PHASE2_REPAIRS) {
+            let futs = chunk.iter().map(|ext| {
+                Self::deliver_seal_phase2_commits_with_attempts(
+                    self.store.clone(),
+                    self.en_pool.clone(),
+                    ext.stream_id,
+                    ext.extent_id,
+                    ext.epoch,
+                    ext.start_offset,
+                    ext.end_offset,
+                    1,
+                )
+            });
+            let results = future::join_all(futs).await;
+            completed += results.into_iter().filter(|ok| *ok).count();
         }
         completed
     }
@@ -3144,7 +3190,7 @@ impl StreamManagerStore {
         };
 
         let configured_rf = stream_row.replication_factor as usize;
-        if configured_rf < 3 {
+        if configured_rf < 2 {
             self.metrics
                 .replica_heals_skipped_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -3250,9 +3296,37 @@ impl StreamManagerStore {
 
         let quorum = configured_rf / 2 + 1;
         let plan = if reachable_non_stalled >= configured_rf {
+            // Fire-and-forget reachability check on strictly-`Alive` stalled
+            // secondaries so a crashed peer is marked suspect immediately for
+            // subsequent allocations without delaying this heal path.
+            let suspects = Arc::clone(&self.suspects);
+            let probe_targets: Vec<String> = valid_stalled
+                .iter()
+                .filter(|addr| alive_by_addr.contains_key(addr.as_str()))
+                .cloned()
+                .collect();
+            if !probe_targets.is_empty() {
+                tokio::spawn(async move {
+                    let futs = probe_targets.into_iter().map(|addr| {
+                        let suspects = Arc::clone(&suspects);
+                        async move {
+                            let reachable = tokio::time::timeout(
+                                Duration::from_millis(150),
+                                tokio::net::TcpStream::connect(&addr),
+                            )
+                            .await
+                            .is_ok_and(|res| res.is_ok());
+                            if !reachable {
+                                suspects.mark(&[addr]);
+                            }
+                        }
+                    });
+                    future::join_all(futs).await;
+                });
+            }
             info!(
-                "handle_heal_replica: stream {} epoch {} has >= {configured_rf} healthy non-stalled Alive nodes; replacing stalled secondary(ies) {:?}",
-                stream_id, epoch, valid_stalled
+                "handle_heal_replica: stream {} epoch {} (RF={}) has >= {configured_rf} healthy non-stalled Alive nodes; replacing stalled secondary(ies) {:?}",
+                stream_id, epoch, configured_rf, valid_stalled
             );
             HealPlan::Replace {
                 exclude: valid_stalled.as_slice(),
