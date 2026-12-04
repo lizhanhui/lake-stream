@@ -198,7 +198,7 @@
         <th>Acknowledged data lost per stream-year</th>
         <td class="num">6.1 min</td>
         <td class="num">8.5 ms</td>
-        <td class="num">0.15 µs on the RAM layer</td>
+        <td class="num">10.8 µs on the RAM layer</td>
       </tr>
       <tr class="ok">
         <th>End-to-end durability</th>
@@ -210,7 +210,7 @@
         <th>Write downtime from node loss</th>
         <td>About 1.0 h/year if the same epoch resumes. A RAM wipe stays failed closed.</td>
         <td class="num">2.5 s/year (7.1 nines)</td>
-        <td class="num">3.1 s/year (7.0 nines)</td>
+        <td class="num">3.7 s/year (6.9 nines)</td>
       </tr>
       <tr>
         <th>Availability figure to cite</th>
@@ -227,7 +227,7 @@
     <li><code>availability_zone</code> is set per node, so <code>Allocator::select_fault_domain_diverse</code> places the replicas of a stream in different zones.</li>
     <li>The hot extent is replicated RAM. There is no local disk WAL. A process restart, instance stop, or host loss discards that replica.</li>
     <li>Sealed extents are uploaded to Amazon S3 Standard in the same region (design durability 99.999999999% of objects over a year, design availability 99.99%, data kept across at least three AZs).</li>
-    <li>Stream metadata (epoch, extent catalog, replica set) is in Amazon Aurora MySQL, deployed across at least two AZs. Aurora’s Multi-AZ SLA is 99.99% monthly. Failover is typically on the order of 30 seconds and blocks new seals and stream creates. Appends to an extent that is already registered keep going.</li>
+    <li>Stream metadata (epoch, extent catalog, replica set) is in Amazon Aurora MySQL, deployed across at least two AZs. Aurora’s Multi-AZ SLA is 99.99% monthly. Failover is typically on the order of 30 seconds and blocks new seals, stream creates, and <code>UpdateExtentFlushed</code> ACKs. Appends to an already-registered extent keep going until the stream fills its <code>cache</code> (default 4) unflushed extents and hits S3 backpressure.</li>
     <li>At least two stateless StreamManager processes. Only the leader runs heartbeat expiry and proactive failover. The leadership lease is 10&nbsp;s.</li>
     <li>Storage class is S3. <code>flush_interval_secs</code> defaults to 60. <code>replication_timeout_ms</code> is 500. The primary seal probe is 100&nbsp;ms for RF&nbsp;≥&nbsp;2 and the full SM request timeout (2&nbsp;s) for RF&nbsp;=&nbsp;1. Shutdown flush budget is 30&nbsp;s.</li>
   </ul>
@@ -339,11 +339,11 @@
       </tr>
       <tr>
         <td>Aurora failover</td>
-        <td colspan="3">Open-extent appends continue. New seals and creates stall for the Aurora failover, typically on the order of 30&nbsp;s. A node failure that happens during that window cannot seal until Aurora accepts writes again.</td>
+        <td colspan="3">Open-extent appends continue on slow streams (rolling every 60&nbsp;s gives 4&nbsp;×&nbsp;60&nbsp;s&nbsp;=&nbsp;240&nbsp;s of <code>cache</code> headroom). High-throughput streams that roll <code>cache</code> (default 4) extents inside the ~30&nbsp;s failover hit S3 backpressure (<code>SealedOnly</code>) because <code>UpdateExtentFlushed</code> cannot commit until Aurora accepts writes again. New seals and creates also stall for the failover window.</td>
       </tr>
       <tr class="ok">
         <td>Graceful <code>SIGTERM</code></td>
-        <td>The live primary can still be sealed and flushed. RPO is 0 if the shutdown flush finishes within 30&nbsp;s. A later restart with empty RAM does not, by itself, open a new epoch.</td>
+        <td>The live primary runs <code>isolate_self</code>, seals, and flushes to S3 (RPO&nbsp;0 if the flush finishes within 30&nbsp;s). On a 3-AZ cluster it migrates to another live node; even after a single-node drain to <code>SealedOnly</code>/<code>Flushed</code>, <code>heartbeat_checker</code> automatically reopens a new epoch from durable metadata (<code>ReopenSealedOnly</code>) once an ExtentNode is up. Only an unplanned hard crash stays failed closed.</td>
         <td>RPO 0. Lab write gap, fast profile: primary 20/20/21&nbsp;ms, secondary 24/28/39&nbsp;ms.</td>
         <td>RPO 0. Lab: primary 18&nbsp;ms, secondary 4–5&nbsp;ms (0&nbsp;ms failover).</td>
       </tr>
@@ -392,19 +392,22 @@
   <p>After the first replica of an RF&nbsp;≥&nbsp;2 stream dies, a survivor must upload the sealed extent. The planning window for that upload is W&nbsp;=&nbsp;30&nbsp;s, which covers detection, the epoch bump, and a same-region S3 PUT of a modest extent with a retry. Independent AZ-wide RAM wipes are modeled separately at 0.1 per AZ per year (about once in 10 years).</p>
 
   <h3>Formulas</h3>
-  <p>Y&nbsp;=&nbsp;31,557,600&nbsp;s (365.25 days). T is <code>flush_interval_secs</code>. Expected acknowledged seconds lost per stream-year:</p>
+  <p>Y&nbsp;=&nbsp;31,557,600&nbsp;s (365.25 days). T is <code>flush_interval_secs</code>, W&nbsp;=&nbsp;30&nbsp;s is the survivor flush window, and R&nbsp;=&nbsp;300&nbsp;s is the node replacement window. Expected acknowledged seconds lost per stream-year:</p>
   <pre>RF = 1:              λ · (T / 2)
 RF = 2:              2 · λ² · (W / Y) · (T / 2)
-RF = 3, caught up:   3 · λ · (λ · W / Y)² · (T / 2)
+RF = 3, caught up:   [ λ · (λ · W / Y)²
+                     + 2 · λ · (λ · R / Y) · (λ · W / Y)
+                     + 2 · λ · (λ · R / Y)² ] · (T / 2)
 
 end-to-end annual loss fraction = (lost seconds) / Y + 10⁻¹¹
 nines = −log10(fraction)</pre>
-  <p>RF&nbsp;=&nbsp;2 loses data only when the second replica dies inside W after the first. At the planning rate and T&nbsp;=&nbsp;60 that is 2.8×10<sup>−4</sup> events per year, about once in 3,500 years, and each event takes half a flush interval (30&nbsp;s) on average: 8.5&nbsp;ms per year. RF&nbsp;=&nbsp;3, once the third replica has applied the append, needs both survivors to die inside that same window. The RAM layer alone is then 14.3 nines (1.5×10<sup>−7</sup>&nbsp;s/year), which is stronger than S3, so the published number is 11 nines. For the last round-trip, before the slower secondary applies the batch, that byte is on two copies and matches the RF&nbsp;=&nbsp;2 line. A secondary that stays stalled is healed after <code>secondary_heal_grace_secs</code> (default 5&nbsp;s); during the stall, durability matches RF&nbsp;=&nbsp;2.</p>
+  <p>RF&nbsp;=&nbsp;2 loses data only when the second replica dies inside W after the first. At the planning rate and T&nbsp;=&nbsp;60 that is 2.8×10<sup>−4</sup> events per year, about once in 3,500 years, and each event takes half a flush interval (30&nbsp;s) on average: 8.5&nbsp;ms per year. (With a warm spare in a third AZ, the replacement epoch immediately opens on two copies again after ~35&nbsp;ms, so exposure stays bounded by W rather than R.)</p>
+  <p>RF&nbsp;=&nbsp;3 has three triple-loss paths. If the <em>primary</em> dies first (rate λ), StreamManager seals immediately and both secondaries flush within W. If a <em>secondary</em> dies first (rate 2λ), LakeStream keeps writing degraded on two replicas with zero seal for the full replacement window R&nbsp;=&nbsp;300&nbsp;s until a third node rejoins and <code>ReexpandDegraded</code> restores RF&nbsp;=&nbsp;3. If the remaining secondary dies second during R, the live primary still flushes within W; if the <em>primary</em> dies second during R, fail-closed <code>fallback_seal_quorum(3)&nbsp;=&nbsp;2</code> prevents StreamManager from sealing or DR-flushing the sole surviving secondary, leaving that copy in RAM for up to R. Even with that conservative fail-closed bound, the RAM layer alone is 12.5 nines (10.8&nbsp;µs/year) at the planning rate, which is stronger than S3, so the published number stays at 11 nines. (Per-byte replication lag before the third replica applies a batch is only ~1&nbsp;ms of data per event, ~0.3&nbsp;ns/year, negligible beside the 300&nbsp;s degraded-secondary window; a quarantined secondary is healed after <code>secondary_heal_grace_secs</code>, default 5&nbsp;s.)</p>
   <p>An independent AZ failure adds about 3&nbsp;s/year of loss at RF&nbsp;=&nbsp;1 (0.1&nbsp;×&nbsp;30&nbsp;s) and well under a millisecond per year at RF&nbsp;=&nbsp;2 or RF&nbsp;=&nbsp;3, because one AZ does not hold every copy when replicas are spread across zones. Node crashes dominate the RF&nbsp;=&nbsp;1 and RF&nbsp;=&nbsp;2 totals. A correlated regional restart is the separate row in the RPO table, not this Poisson model.</p>
 
   <h3>Planning case</h3>
   <table>
-    <caption>T&nbsp;=&nbsp;60&nbsp;s, W&nbsp;=&nbsp;30&nbsp;s, λ&nbsp;=&nbsp;12.175 / node / year (MTTF 30 days). “RAM nines” ignore S3. “End to end” adds 10<sup>−11</sup>.</caption>
+    <caption>T&nbsp;=&nbsp;60&nbsp;s, W&nbsp;=&nbsp;30&nbsp;s, R&nbsp;=&nbsp;300&nbsp;s, λ&nbsp;=&nbsp;12.175 / node / year (MTTF 30 days). “RAM nines” ignore S3. “End to end” adds 10<sup>−11</sup>.</caption>
     <thead>
       <tr>
         <th>RF</th>
@@ -428,16 +431,16 @@ nines = −log10(fraction)</pre>
       </tr>
       <tr class="ok">
         <td>3, third replica caught up</td>
-        <td class="num">0.15 µs</td>
-        <td class="num">14.33</td>
-        <td class="num">11.00</td>
+        <td class="num">10.8 µs</td>
+        <td class="num">12.47</td>
+        <td class="num">10.99 (11)</td>
       </tr>
     </tbody>
   </table>
 
   <h3>Sensitivity</h3>
   <table>
-    <caption>End-to-end nines, and expected acknowledged loss, if the crash interval or the flush interval changes. Repair window stays 30&nbsp;s. Shorter flushes cut RF&nbsp;=&nbsp;1 loss in proportion to T. They also cut RF&nbsp;=&nbsp;2 loss, because each double failure destroys a shorter extent. RF&nbsp;=&nbsp;3 stays on the S3 ceiling except on the crashiest row, where it dips to 10.98.</caption>
+    <caption>End-to-end nines, and expected acknowledged loss, if the crash interval or the flush interval changes. Survivor flush window stays 30&nbsp;s (conservative for T&nbsp;=&nbsp;10&nbsp;s) and replacement window stays 300&nbsp;s. Shorter flushes cut loss in proportion to T. RF&nbsp;=&nbsp;3 stays on the S3 11-nine ceiling except on the 7-day rows, where the 300&nbsp;s degraded-secondary window brings it to 10.4–10.8 nines.</caption>
     <thead>
       <tr>
         <th>Node RAM-loss interval</th>
@@ -453,58 +456,58 @@ nines = −log10(fraction)</pre>
         <td class="num">60 s</td>
         <td>4.3 nines · 26 min</td>
         <td>8.3 nines · 155 ms</td>
-        <td>11.0 nines · 12 µs</td>
+        <td>10.4 nines · 851 µs</td>
       </tr>
       <tr>
         <td>7 days</td>
         <td class="num">10 s</td>
         <td>5.1 nines · 4.3 min</td>
         <td>9.1 nines · 26 ms</td>
-        <td>11.0 nines</td>
+        <td>10.8 nines · 142 µs</td>
       </tr>
       <tr>
         <td>30 days (planning)</td>
         <td class="num">60 s</td>
         <td>4.9 nines · 6.1 min</td>
         <td>9.6 nines · 8.5 ms</td>
-        <td>11.0 nines · 0.15 µs</td>
+        <td>11.0 nines · 10.8 µs</td>
       </tr>
       <tr>
         <td>30 days</td>
         <td class="num">10 s</td>
         <td>5.7 nines · 61 s</td>
         <td>10.3 nines · 1.4 ms</td>
-        <td>11.0 nines</td>
+        <td>11.0 nines · 1.8 µs</td>
       </tr>
       <tr>
         <td>90 days (λ = 4.06 / year)</td>
         <td class="num">60 s</td>
         <td>5.4 nines · 2.0 min</td>
         <td>10.4 nines · 0.94 ms</td>
-        <td>11.0 nines</td>
+        <td>11.0 nines · 0.40 µs</td>
       </tr>
       <tr>
         <td>90 days</td>
         <td class="num">10 s</td>
         <td>6.2 nines · 20 s</td>
         <td>10.8 nines · 0.16 ms</td>
-        <td>11.0 nines</td>
+        <td>11.0 nines · 0.07 µs</td>
       </tr>
     </tbody>
   </table>
 
   <h2 id="availability">Write uptime</h2>
-  <p>With one warm ExtentNode already running in each of three AZs, an RF&nbsp;=&nbsp;2 or RF&nbsp;=&nbsp;3 stream is unable to accept writes when fewer than two of those three nodes are up. Single-node failures are a short failover gap, not the whole replacement. The model uses a 5&nbsp;minute replacement (R&nbsp;=&nbsp;300&nbsp;s) and a 50&nbsp;ms gap per replica failure (g&nbsp;=&nbsp;0.05&nbsp;s). The 50&nbsp;ms is a planning average: lab secondary loss at RF&nbsp;=&nbsp;3 is 0&nbsp;ms while the node is gone and about 40&nbsp;ms when it rejoins and the stream re-expands.</p>
+  <p>With one warm ExtentNode already running in each of three AZs, an RF&nbsp;=&nbsp;2 or RF&nbsp;=&nbsp;3 stream is unable to accept writes when fewer than two of those three nodes are up. Single-node failures are a short failover gap, not the whole replacement. The model uses a 5&nbsp;minute replacement (R&nbsp;=&nbsp;300&nbsp;s) and a 50&nbsp;ms gap per transition (g&nbsp;=&nbsp;0.05&nbsp;s). For RF&nbsp;=&nbsp;2, each of the 2 replica crashes incurs 1 failover gap (<code>2 · λ · g</code>). For RF&nbsp;=&nbsp;3, a primary crash incurs 2 gaps (failover plus <code>ReexpandDegraded</code> on rejoin) and each of the 2 secondary crashes incurs 1 gap (0&nbsp;ms while down, ~40&nbsp;ms on rejoin), giving <code>4 · λ · g</code>.</p>
   <pre>u = λ · R / Y
 time with fewer than 2 of 3 nodes up = (3 · (1 − u) · u² + u³) · Y
 
 RF = 1 downtime = λ · R
 RF = 2 downtime = overlap + 2 · λ · g
-RF = 3 downtime = overlap + 3 · λ · g</pre>
-  <p>RF&nbsp;=&nbsp;1’s formula counts time until the node is back. It describes a restart that finds the epoch still writable. A hard crash discards RAM, the seal cannot be completed, and the stream stays down until someone intervenes. Treat the RF&nbsp;=&nbsp;1 hours as a lower bound on the outage, and cite the EC2 instance SLA (99.5% monthly) as the contractual number.</p>
+RF = 3 downtime = overlap + 4 · λ · g</pre>
+  <p>RF&nbsp;=&nbsp;1’s formula counts time until the node is back. It describes a restart that finds the epoch still writable (or a graceful <code>SIGTERM</code> that flushed and reopened). A hard crash discards RAM, the seal cannot be completed, and the stream stays down until someone intervenes. Treat the RF&nbsp;=&nbsp;1 hours as a lower bound on the outage, and cite the EC2 instance SLA (99.5% monthly) as the contractual number.</p>
 
   <table>
-    <caption>Expected write downtime per year from ExtentNode RAM loss, at T-independent availability. Flush interval does not appear. Overlap at the planning rate is 1.3&nbsp;s/year; the rest is failover gaps.</caption>
+    <caption>Expected write downtime per year from ExtentNode RAM loss (TCP-close crashes at g&nbsp;=&nbsp;50&nbsp;ms; if all crashes were silent EC2 blackholes without TCP RST, RF&nbsp;=&nbsp;2 at 30-day MTTF would be ~9.9&nbsp;s/year, 6.5 nines). Flush interval does not appear. Overlap at the planning rate is 1.3&nbsp;s/year; the rest is failover and re-expansion gaps.</caption>
     <thead>
       <tr>
         <th>Node RAM-loss interval</th>
@@ -518,19 +521,19 @@ RF = 3 downtime = overlap + 3 · λ · g</pre>
         <td>7 days</td>
         <td class="num">4.3 h · 3.3 nines</td>
         <td class="num">29 s · 6.0 nines</td>
-        <td class="num">31 s · 6.0 nines</td>
+        <td class="num">34 s · 6.0 nines</td>
       </tr>
       <tr>
         <td>30 days (planning)</td>
         <td class="num">1.0 h · 3.9 nines</td>
         <td class="num">2.5 s · 7.1 nines</td>
-        <td class="num">3.1 s · 7.0 nines</td>
+        <td class="num">3.7 s · 6.9 nines</td>
       </tr>
       <tr class="ok">
         <td>90 days</td>
         <td class="num">20 min · 4.4 nines</td>
         <td class="num">0.55 s · 7.8 nines</td>
-        <td class="num">0.75 s · 7.6 nines</td>
+        <td class="num">0.95 s · 7.5 nines</td>
       </tr>
     </tbody>
   </table>
