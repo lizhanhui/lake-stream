@@ -271,10 +271,18 @@ impl ExtentNode {
             }
         }));
 
-        // Spawn proactive minority-Secondary healing sweeper (`HealReplica`, 0x1D).
+        // Spawn proactive Secondary healing sweeper (`HealReplica`, 0x1D).
+        // Handles both:
+        // - Periodic minority-Secondary stall sweeps on `RF >= 3` (`secondary_heal_grace_secs`).
+        // - Immediate urgent quorum-loss heals on `RF = 2` (when downstream reconnect
+        //   fails after a peer crash or when `replication_timeout` expires a PendingAck).
         // Runs on its own task so SM RPC latency never delays `ack_sweeper` or
-        // `system_tick`. Uses per-stream exponential backoff and caps heals per tick.
+        // `system_tick`. Uses per-stream exponential backoff and bounded concurrency.
         if config.secondary_heal_grace_secs > 0 && !config.stream_manager_addrs.is_empty() {
+            let (urgent_heal_tx, mut urgent_heal_rx) =
+                tokio::sync::mpsc::channel::<store::UrgentHealEvent>(256);
+            store.set_urgent_heal_tx(urgent_heal_tx);
+
             let heal_store = Arc::clone(&store);
             let heal_sm_addrs = config.stream_manager_addrs.clone();
             let heal_connect_timeout = Duration::from_millis(config.connect_timeout_ms);
@@ -289,6 +297,7 @@ impl ExtentNode {
             let mut heal_shutdown = shutdown_tx.subscribe();
             task_handles.push(tokio::spawn(async move {
                 const MAX_HEALS_PER_TICK: usize = 4;
+                const MAX_URGENT_HEALS_PER_BATCH: usize = 16;
                 const MAX_HEAL_BACKOFF: Duration = Duration::from_secs(60);
 
                 let mut sweeper = interval(heal_poll_interval);
@@ -298,7 +307,43 @@ impl ExtentNode {
                 > = std::collections::HashMap::new();
 
                 loop {
-                    tokio::select! {
+                    let (candidates, max_batch) = tokio::select! {
+                        biased;
+                        _ = heal_shutdown.recv() => {
+                            info!("secondary heal sweeper received shutdown signal");
+                            break;
+                        }
+                        Some(first) = urgent_heal_rx.recv() => {
+                            let mut events = vec![first];
+                            while let Ok(ev) = urgent_heal_rx.try_recv() {
+                                events.push(ev);
+                            }
+                            let mut seen = std::collections::HashSet::new();
+                            let mut expanded = Vec::new();
+                            for ev in events {
+                                match ev {
+                                    store::UrgentHealEvent::PeerConnectFailed { secondary_addr } => {
+                                        for (sid, ep, addrs) in
+                                            heal_store.rf2_primary_streams_for_secondary(&secondary_addr)
+                                        {
+                                            if seen.insert((sid, ep)) {
+                                                expanded.push((sid, ep, addrs));
+                                            }
+                                        }
+                                    }
+                                    store::UrgentHealEvent::QuorumTimeout {
+                                        stream_id,
+                                        epoch,
+                                        secondary_addrs,
+                                    } => {
+                                        if seen.insert((stream_id, epoch)) {
+                                            expanded.push((stream_id, epoch, secondary_addrs));
+                                        }
+                                    }
+                                }
+                            }
+                            (expanded, MAX_URGENT_HEALS_PER_BATCH)
+                        }
                         _ = sweeper.tick() => {
                             // Prune backoff entries ONLY when `prev_epoch` is fenced
                             // (`SealExtentNodePrepare`/`Commit` or `SkippedStaleEpoch`)
@@ -310,110 +355,133 @@ impl ExtentNode {
                                     && heal_store.primary_replica_at(*sid, *ep).is_some()
                             });
 
-                            let stalled = heal_store.detect_stalled_secondary_streams(heal_grace);
-                            if stalled.is_empty() {
-                                continue;
-                            }
+                            (
+                                heal_store.detect_stalled_secondary_streams(heal_grace),
+                                MAX_HEALS_PER_TICK,
+                            )
+                        }
+                    };
 
-                            let now = tokio::time::Instant::now();
-                            let mut dispatched = 0usize;
-                            for (stream_id, epoch, stalled_addrs) in stalled {
-                                if dispatched >= MAX_HEALS_PER_TICK {
-                                    break;
-                                }
-                                if let Some(&(prev_epoch, next_allowed, _)) =
-                                    backoff_map.get(&stream_id)
-                                    && prev_epoch == epoch
-                                    && now < next_allowed
-                                {
-                                    continue;
-                                }
-                                dispatched += 1;
+                    if candidates.is_empty() {
+                        continue;
+                    }
+
+                    // Always prune fenced/superseded backoff entries before dispatching.
+                    backoff_map.retain(|sid, (ep, _, _)| {
+                        !heal_store.is_epoch_sealed(*sid, *ep)
+                            && heal_store.primary_replica_at(*sid, *ep).is_some()
+                    });
+
+                    let now = tokio::time::Instant::now();
+                    let mut to_dispatch = Vec::new();
+                    for (stream_id, epoch, stalled_addrs) in candidates {
+                        if to_dispatch.len() >= max_batch {
+                            break;
+                        }
+                        if heal_store.is_epoch_sealed(stream_id, epoch)
+                            || heal_store.primary_replica_at(stream_id, epoch).is_none()
+                        {
+                            continue;
+                        }
+                        if let Some(&(prev_epoch, next_allowed, _)) = backoff_map.get(&stream_id)
+                            && prev_epoch == epoch
+                            && now < next_allowed
+                        {
+                            continue;
+                        }
+                        to_dispatch.push((stream_id, epoch, stalled_addrs));
+                    }
+
+                    if to_dispatch.is_empty() {
+                        continue;
+                    }
+
+                    let futs = to_dispatch.into_iter().map(|(stream_id, epoch, stalled_addrs)| {
+                        let heal_store = Arc::clone(&heal_store);
+                        let heal_sm_addrs = heal_sm_addrs.clone();
+                        async move {
+                            heal_store
+                                .metrics
+                                .secondary_heals_triggered_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            let outcome = StreamManagerClient::heal_replica_via_addrs(
+                                &heal_sm_addrs,
+                                heal_connect_timeout,
+                                stream_id,
+                                epoch,
+                                stalled_addrs.clone(),
+                                heal_rpc_timeout,
+                            )
+                            .await;
+                            (stream_id, epoch, stalled_addrs, outcome)
+                        }
+                    });
+                    let outcomes = futures_util::future::join_all(futs).await;
+                    let after = tokio::time::Instant::now();
+
+                    for (stream_id, epoch, stalled_addrs, outcome) in outcomes {
+                        match outcome {
+                            Some((new_epoch, common::types::HealReplicaAction::Healed)) => {
                                 heal_store
                                     .metrics
-                                    .secondary_heals_triggered_total
+                                    .secondary_heals_ok_total
                                     .fetch_add(1, Ordering::Relaxed);
-                                let outcome = StreamManagerClient::heal_replica_via_addrs(
-                                    &heal_sm_addrs,
-                                    heal_connect_timeout,
+                                info!(
+                                    "proactive secondary heal succeeded: stream={} epoch={} -> {} (stalled={:?})",
+                                    stream_id, epoch, new_epoch, stalled_addrs
+                                );
+                                // Hold a short backoff on the old epoch until the
+                                // new epoch's `RegisterExtent` lands locally (which
+                                // changes `epoch` and invalidates this entry).
+                                backoff_map.insert(
                                     stream_id,
-                                    epoch,
-                                    stalled_addrs.clone(),
-                                    heal_rpc_timeout,
-                                )
-                                .await;
-                                let after = tokio::time::Instant::now();
-                                match outcome {
-                                    Some((new_epoch, common::types::HealReplicaAction::Healed)) => {
-                                        heal_store
-                                            .metrics
-                                            .secondary_heals_ok_total
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        info!(
-                                            "proactive secondary heal succeeded: stream={} epoch={} -> {} (stalled={:?})",
-                                            stream_id, epoch, new_epoch, stalled_addrs
-                                        );
-                                        // Hold a short backoff on the old epoch until the
-                                        // new epoch's `RegisterExtent` lands locally (which
-                                        // changes `epoch` and invalidates this entry).
-                                        backoff_map.insert(
-                                            stream_id,
-                                            (epoch, after + initial_backoff, initial_backoff),
-                                        );
-                                    }
-                                    Some((
-                                        new_epoch,
-                                        common::types::HealReplicaAction::SkippedStaleEpoch,
-                                    )) => {
-                                        if new_epoch.0 > epoch.0 {
-                                            // SM authoritatively confirmed `epoch` is superseded
-                                            // (e.g., after a network partition where this EN
-                                            // missed Phase 1/2 seal RPCs while marked Dead).
-                                            // Fence `epoch` and deactivate its `ack_queue` now
-                                            // so zombie writes fail fast and `heal_sweeper`
-                                            // stops polling permanently without leaking state.
-                                            info!(
-                                                "proactive secondary heal: SM confirmed stale epoch {} (current={}) for stream {}; fencing stale epoch locally",
-                                                epoch, new_epoch, stream_id
-                                            );
-                                            heal_store.fence_stale_epoch(stream_id, epoch);
-                                            backoff_map.remove(&stream_id);
-                                        } else {
-                                            let next_backoff = match backoff_map.get(&stream_id) {
-                                                Some(&(prev_epoch, _, prev_backoff))
-                                                    if prev_epoch == epoch =>
-                                                {
-                                                    (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
-                                                }
-                                                _ => initial_backoff,
-                                            };
-                                            backoff_map.insert(
-                                                stream_id,
-                                                (epoch, after + next_backoff, next_backoff),
-                                            );
+                                    (epoch, after + initial_backoff, initial_backoff),
+                                );
+                            }
+                            Some((
+                                new_epoch,
+                                common::types::HealReplicaAction::SkippedStaleEpoch,
+                            )) => {
+                                if new_epoch.0 > epoch.0 {
+                                    // SM authoritatively confirmed `epoch` is superseded
+                                    // (e.g., after a network partition where this EN
+                                    // missed Phase 1/2 seal RPCs while marked Dead).
+                                    // Fence `epoch` and deactivate its `ack_queue` now
+                                    // so zombie writes fail fast and `heal_sweeper`
+                                    // stops polling permanently without leaking state.
+                                    info!(
+                                        "proactive secondary heal: SM confirmed stale epoch {} (current={}) for stream {}; fencing stale epoch locally",
+                                        epoch, new_epoch, stream_id
+                                    );
+                                    heal_store.fence_stale_epoch(stream_id, epoch);
+                                    backoff_map.remove(&stream_id);
+                                } else {
+                                    let next_backoff = match backoff_map.get(&stream_id) {
+                                        Some(&(prev_epoch, _, prev_backoff))
+                                            if prev_epoch == epoch =>
+                                        {
+                                            (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
                                         }
-                                    }
-                                    Some((_, common::types::HealReplicaAction::SkippedNoSpare))
-                                    | None => {
-                                        let next_backoff = match backoff_map.get(&stream_id) {
-                                            Some(&(prev_epoch, _, prev_backoff))
-                                                if prev_epoch == epoch =>
-                                            {
-                                                (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
-                                            }
-                                            _ => initial_backoff,
-                                        };
-                                        backoff_map.insert(
-                                            stream_id,
-                                            (epoch, after + next_backoff, next_backoff),
-                                        );
-                                    }
+                                        _ => initial_backoff,
+                                    };
+                                    backoff_map.insert(
+                                        stream_id,
+                                        (epoch, after + next_backoff, next_backoff),
+                                    );
                                 }
                             }
-                        }
-                        _ = heal_shutdown.recv() => {
-                            info!("secondary heal sweeper received shutdown signal");
-                            break;
+                            Some((_, common::types::HealReplicaAction::SkippedNoSpare)) | None => {
+                                let next_backoff = match backoff_map.get(&stream_id) {
+                                    Some(&(prev_epoch, _, prev_backoff)) if prev_epoch == epoch => {
+                                        (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
+                                    }
+                                    _ => initial_backoff,
+                                };
+                                backoff_map.insert(
+                                    stream_id,
+                                    (epoch, after + next_backoff, next_backoff),
+                                );
+                            }
                         }
                     }
                 }

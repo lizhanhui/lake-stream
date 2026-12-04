@@ -1578,17 +1578,21 @@ impl ClusterClient {
     }
 
     /// Request a seal on `stream_id` at `epoch` from StreamManager and update (or
-    /// invalidate) the cached route accordingly. Returns `Ok(Some(err))` when
-    /// StreamManager rejected the seal (e.g., under-quorum `SealedOnly` stream)
-    /// so callers can surface the underlying SM error if retries exhaust.
+    /// invalidate) the cached route accordingly. Returns `Ok((route_advanced, err))`
+    /// where `route_advanced` is `true` iff SM returned a non-empty successor route
+    /// whose `(epoch, primary_addr)` changed from `prev_route`, and `err` carries any
+    /// SM rejection (e.g., under-quorum `SealedOnly` stream) so callers can surface
+    /// the underlying SM error if retries exhaust.
     async fn seal_and_update_route(
         &self,
         stream_id: StreamId,
-        epoch: Epoch,
-    ) -> Result<Option<StorageError>, StorageError> {
+        prev_route: &StreamRoute,
+    ) -> Result<(bool, Option<StorageError>), StorageError> {
         let sm = self.get_sm_client().await?;
-        match sm.seal(stream_id, epoch).await {
+        match sm.seal(stream_id, prev_route.epoch).await {
             Ok((new_epoch, new_primary)) if !new_primary.is_empty() => {
+                let advanced =
+                    new_epoch != prev_route.epoch || new_primary != prev_route.primary_addr;
                 self.routes.lock().await.insert(
                     stream_id,
                     StreamRoute {
@@ -1596,15 +1600,15 @@ impl ClusterClient {
                         primary_addr: new_primary,
                     },
                 );
-                Ok(None)
+                Ok((advanced, None))
             }
             Ok(_) => {
                 self.routes.lock().await.remove(&stream_id);
-                Ok(None)
+                Ok((false, None))
             }
             Err(sm_err) => {
                 self.routes.lock().await.remove(&stream_id);
-                Ok(Some(sm_err))
+                Ok((false, Some(sm_err)))
             }
         }
     }
@@ -1615,23 +1619,28 @@ impl ClusterClient {
     /// deactivate the old Primary's `ack_queue` ~1ms before `RegisterExtent` flips
     /// `primary_ready = 1` on the new Primary. If `DescribeStream` still returns
     /// the old `(epoch, primary_addr)`, call `sm.seal` to drive/await readiness.
+    /// Returns `Ok(true)` iff the cached route advanced to a new `(epoch, primary_addr)`.
     async fn handle_stale_route(
         &self,
         stream_id: StreamId,
         route: &StreamRoute,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         match self.refresh_route(stream_id).await {
             Ok(refreshed)
                 if refreshed.epoch != route.epoch
-                    || refreshed.primary_addr != route.primary_addr => {}
+                    || refreshed.primary_addr != route.primary_addr =>
+            {
+                Ok(true)
+            }
             Ok(_) => {
-                let _ = self.seal_and_update_route(stream_id, route.epoch).await?;
+                let (advanced, _) = self.seal_and_update_route(stream_id, route).await?;
+                Ok(advanced)
             }
             Err(_) => {
                 self.routes.lock().await.remove(&stream_id);
+                Ok(false)
             }
         }
-        Ok(())
     }
 
     /// Append a record to `stream_id`, automatically routing to the cached
@@ -1643,11 +1652,13 @@ impl ClusterClient {
     ) -> Result<AppendResult, StorageError> {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
+        let mut skip_next_backoff = false;
 
         for attempt in 0..MAX_ATTEMPTS {
-            if attempt > 0 {
+            if attempt > 0 && !skip_next_backoff {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            skip_next_backoff = false;
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
@@ -1657,7 +1668,8 @@ impl ClusterClient {
                 Ok(c) => c,
                 Err(e) => {
                     self.evict_extent_node_client(&route.primary_addr).await;
-                    self.seal_and_update_route(stream_id, route.epoch).await?;
+                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
                     last_err = Some(e);
                     continue;
                 }
@@ -1666,7 +1678,7 @@ impl ClusterClient {
             match en.append(stream_id, route.epoch, payload.clone()).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    self.handle_stale_route(stream_id, &route).await?;
+                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1685,9 +1697,15 @@ impl ClusterClient {
                     match self.refresh_route(stream_id).await {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
-                                || refreshed.primary_addr != route.primary_addr => {}
+                                || refreshed.primary_addr != route.primary_addr =>
+                        {
+                            skip_next_backoff = true;
+                        }
                         Ok(_) => {
-                            seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                            let (advanced, err) =
+                                self.seal_and_update_route(stream_id, &route).await?;
+                            skip_next_backoff = advanced;
+                            seal_err = err;
                         }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
@@ -1698,7 +1716,9 @@ impl ClusterClient {
                 }
                 Err(e @ StorageError::ExtentSealed { .. }) => {
                     // Connection is healthy; seal via SM without evicting shared EN socket (#10).
-                    let seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    let (advanced, seal_err) =
+                        self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(StorageError::Network { .. }) => {
@@ -1710,8 +1730,12 @@ impl ClusterClient {
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
                     let mut seal_err = None;
-                    if !route_changed {
-                        seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    if route_changed {
+                        skip_next_backoff = true;
+                    } else {
+                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                        skip_next_backoff = advanced;
+                        seal_err = err;
                     }
                     last_err = Some(seal_err.unwrap_or_else(|| {
                         NetworkSnafu {
@@ -1742,11 +1766,13 @@ impl ClusterClient {
     ) -> Result<AppendBatchResult, StorageError> {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
+        let mut skip_next_backoff = false;
 
         for attempt in 0..MAX_ATTEMPTS {
-            if attempt > 0 {
+            if attempt > 0 && !skip_next_backoff {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            skip_next_backoff = false;
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
@@ -1756,7 +1782,8 @@ impl ClusterClient {
                 Ok(c) => c,
                 Err(e) => {
                     self.evict_extent_node_client(&route.primary_addr).await;
-                    self.seal_and_update_route(stream_id, route.epoch).await?;
+                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
                     last_err = Some(e);
                     continue;
                 }
@@ -1765,7 +1792,7 @@ impl ClusterClient {
             match en.append_batch(stream_id, route.epoch, payloads).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    self.handle_stale_route(stream_id, &route).await?;
+                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
                     last_err = Some(
                         EpochStaleSnafu {
                             stream_id,
@@ -1784,9 +1811,15 @@ impl ClusterClient {
                     match self.refresh_route(stream_id).await {
                         Ok(refreshed)
                             if refreshed.epoch != route.epoch
-                                || refreshed.primary_addr != route.primary_addr => {}
+                                || refreshed.primary_addr != route.primary_addr =>
+                        {
+                            skip_next_backoff = true;
+                        }
                         Ok(_) => {
-                            seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                            let (advanced, err) =
+                                self.seal_and_update_route(stream_id, &route).await?;
+                            skip_next_backoff = advanced;
+                            seal_err = err;
                         }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
                         Err(_) => {
@@ -1796,7 +1829,9 @@ impl ClusterClient {
                     last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(e @ StorageError::ExtentSealed { .. }) => {
-                    let seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    let (advanced, seal_err) =
+                        self.seal_and_update_route(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(StorageError::Network { .. }) => {
@@ -1806,8 +1841,12 @@ impl ClusterClient {
                     });
                     self.evict_extent_node_client(&route.primary_addr).await;
                     let mut seal_err = None;
-                    if !route_changed {
-                        seal_err = self.seal_and_update_route(stream_id, route.epoch).await?;
+                    if route_changed {
+                        skip_next_backoff = true;
+                    } else {
+                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                        skip_next_backoff = advanced;
+                        seal_err = err;
                     }
                     last_err = Some(seal_err.unwrap_or_else(|| {
                         NetworkSnafu {
