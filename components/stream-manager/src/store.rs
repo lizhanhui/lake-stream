@@ -50,6 +50,10 @@ pub enum PlannedSealOutcome {
         /// `true` when the successor epoch was placed at degraded RF
         /// (`replicas.len() < configured_rf`, `>= configured_rf / 2 + 1`).
         degraded: bool,
+        /// `true` when a concurrent seal had already advanced `stream.epoch`
+        /// past `expected_epoch`, so this call only confirmed readiness of the
+        /// already-advanced epoch without performing a new seal (I2).
+        already_advanced: bool,
     },
     /// Skipped before Phase 1 because fewer than `configured_rf / 2 + 1` Alive
     /// nodes were available to form a replacement write quorum.
@@ -2494,6 +2498,7 @@ impl StreamManagerStore {
                 end_offset: Offset(0),
                 new_primary: primary_addr,
                 degraded: false,
+                already_advanced: true,
             });
         }
         if expected_epoch.0 > current_epoch.0 {
@@ -2521,6 +2526,7 @@ impl StreamManagerStore {
                         end_offset: Offset(0),
                         new_primary: primary_addr,
                         degraded: false,
+                        already_advanced: true,
                     });
                 }
                 match self
@@ -2553,6 +2559,7 @@ impl StreamManagerStore {
                     end_offset: Offset(0),
                     new_primary: primary_addr,
                     degraded: false,
+                    already_advanced: true,
                 });
             }
         } else if !active.primary_ready {
@@ -2577,6 +2584,7 @@ impl StreamManagerStore {
                     end_offset,
                     new_primary,
                     degraded: false,
+                    already_advanced: false,
                 });
             }
         }
@@ -2737,11 +2745,23 @@ impl StreamManagerStore {
         // asymmetrically partitioned node isn't picked before HB expiry.
         //
         // When `preserve_replicas` is provided (e.g. `HealReplica` Case 2 in-place
-        // quarantine bump on `N == RF`) and none of those replicas failed Phase 1,
-        // keep the exact current `(Primary, Secondaries)` placement so the healthy
-        // Primary does not churn and the quarantined Secondary is not promoted (M3).
+        // quarantine bump on `N == RF`) with contiguous roles `0..len` (Primary at
+        // role 0 — M4) and none of those replicas failed Phase 1, keep the exact
+        // preserved `(Primary, Secondaries)` placement so the healthy Primary does
+        // not churn and the quarantined Secondary is not promoted (M3 / I1).
+        let preserve_roles_valid = preserve_replicas.is_some_and(|preserved| {
+            !preserved.is_empty()
+                && preserved
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, (_, role))| *role == idx as u8)
+        });
+        debug_assert!(
+            preserve_replicas.is_none() || preserve_roles_valid,
+            "preserve_replicas must have contiguous roles 0..len with Primary at role 0"
+        );
         let (new_replicas, degraded) = if let Some(preserved) = preserve_replicas
-            && !preserved.is_empty()
+            && preserve_roles_valid
             && !preserved
                 .iter()
                 .any(|(addr, _)| failed_addrs.iter().any(|f| f == addr))
@@ -2831,6 +2851,7 @@ impl StreamManagerStore {
                     end_offset: Offset(0),
                     new_primary: primary_addr,
                     degraded: false,
+                    already_advanced: true,
                 })
             }
             EpochSealResult::ExtentAlreadyReady => {
@@ -2917,6 +2938,7 @@ impl StreamManagerStore {
                                 end_offset: Offset(0),
                                 new_primary: primary_addr,
                                 degraded: false,
+                                already_advanced: false,
                             });
                         }
                         RegisterRecovery::AlreadyReady => {
@@ -2925,6 +2947,7 @@ impl StreamManagerStore {
                                 end_offset: Offset(effective_end_offset),
                                 new_primary: new_primary_addr,
                                 degraded,
+                                already_advanced: false,
                             });
                         }
                         RegisterRecovery::StillUnready => return Err(e),
@@ -2945,6 +2968,7 @@ impl StreamManagerStore {
                             end_offset: Offset(0),
                             new_primary: primary_addr,
                             degraded: false,
+                            already_advanced: false,
                         });
                     }
                 }
@@ -2955,6 +2979,7 @@ impl StreamManagerStore {
                     end_offset: Offset(effective_end_offset),
                     new_primary: new_primary_addr,
                     degraded,
+                    already_advanced: false,
                 })
             }
         }
@@ -3220,10 +3245,10 @@ impl StreamManagerStore {
         enum HealPlan<'a> {
             Replace { exclude: &'a [String] },
             BumpInPlace { preserved: Vec<(String, u8)> },
-            ReallocateSameCluster,
             Skip,
         }
 
+        let quorum = configured_rf / 2 + 1;
         let plan = if reachable_non_stalled >= configured_rf {
             info!(
                 "handle_heal_replica: stream {} epoch {} has >= {configured_rf} healthy non-stalled Alive nodes; replacing stalled secondary(ies) {:?}",
@@ -3256,44 +3281,71 @@ impl StreamManagerStore {
             let any_quarantined_reachable = stalled_reachable.into_iter().any(|ok| ok);
 
             if any_quarantined_reachable {
-                // M3: When all `configured_rf` current replicas are strictly `Alive`
-                // (matching incarnation) and TCP-reachable, preserve the exact
-                // `(Primary, Secondaries)` placement on `Epoch(E + 1)` so Primary
-                // does not churn and the quarantined Secondary is not promoted.
-                let all_current_alive = replicas.len() == configured_rf
-                    && replicas
-                        .iter()
-                        .all(|(r, st)| r.is_alive && *st == common::types::NodeState::Alive);
-                let all_current_reachable = if all_current_alive {
-                    future::join_all(replicas.iter().map(|(r, _)| {
-                        self.is_alive_peer_reachable_cached(
-                            &r.node_addr,
-                            &alive_by_addr,
-                            &probe_cache,
-                        )
-                    }))
-                    .await
-                    .into_iter()
-                    .all(|ok| ok)
-                } else {
-                    false
-                };
-                if all_current_reachable {
-                    let preserved: Vec<(String, u8)> = replicas
-                        .iter()
-                        .map(|(r, _)| (r.node_addr.clone(), r.role))
+                // M2 + I1: All strictly-`Alive` current replicas (both non-stalled
+                // and stalled) were already probed into `probe_cache` above. Build
+                // a single-pass preserved replica list from reachable strictly-`Alive`
+                // current replicas with the healthy Primary pinned at role 0,
+                // non-stalled Secondaries next, and stalled Secondaries last — so
+                // Primary never churns, dead/unreachable peers are excluded, and a
+                // stalled Secondary is NEVER promoted to Primary.
+                let cache = probe_cache.lock().await;
+                let is_current_reachable =
+                    |r: &common::types::ReplicaDetail, st: common::types::NodeState| {
+                        r.is_alive
+                            && st == common::types::NodeState::Alive
+                            && cache.get(&r.node_addr).copied().unwrap_or(false)
+                    };
+                let primary_addr = replicas
+                    .iter()
+                    .find(|(r, st)| r.role == 0 && is_current_reachable(r, *st))
+                    .map(|(r, _)| r.node_addr.clone());
+                let mut ordered_addrs: Vec<String> = Vec::with_capacity(replicas.len());
+                if let Some(pri) = primary_addr {
+                    ordered_addrs.push(pri);
+                    // Non-stalled reachable Secondaries first, then stalled reachable Secondaries.
+                    for (r, st) in &replicas {
+                        if r.role >= 1
+                            && is_current_reachable(r, *st)
+                            && !valid_stalled.iter().any(|s| s == &r.node_addr)
+                        {
+                            ordered_addrs.push(r.node_addr.clone());
+                        }
+                    }
+                    for (r, st) in &replicas {
+                        if r.role >= 1
+                            && is_current_reachable(r, *st)
+                            && valid_stalled.iter().any(|s| s == &r.node_addr)
+                        {
+                            ordered_addrs.push(r.node_addr.clone());
+                        }
+                    }
+                }
+                drop(cache);
+
+                if ordered_addrs.len() >= quorum {
+                    let preserved: Vec<(String, u8)> = ordered_addrs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, addr)| (addr, idx as u8))
                         .collect();
                     info!(
-                        "handle_heal_replica: stream {} epoch {} has reachable Alive stalled secondary(ies) {:?}; bumping epoch in-place preserving placement",
-                        stream_id, epoch, valid_stalled
+                        "handle_heal_replica: stream {} epoch {} has reachable Alive stalled secondary(ies) {:?}; bumping epoch in-place preserving Primary (replicas={})",
+                        stream_id,
+                        epoch,
+                        valid_stalled,
+                        preserved.len()
                     );
                     HealPlan::BumpInPlace { preserved }
-                } else {
+                } else if reachable_non_stalled >= quorum {
                     info!(
-                        "handle_heal_replica: stream {} epoch {} has reachable Alive stalled secondary(ies) {:?}; bumping epoch to clear quarantine",
+                        "handle_heal_replica: stream {} epoch {} primary unreachable; reallocating excluding stalled secondary(ies) {:?}",
                         stream_id, epoch, valid_stalled
                     );
-                    HealPlan::ReallocateSameCluster
+                    HealPlan::Replace {
+                        exclude: valid_stalled.as_slice(),
+                    }
+                } else {
+                    HealPlan::Skip
                 }
             } else {
                 HealPlan::Skip
@@ -3321,16 +3373,6 @@ impl StreamManagerStore {
                 )
                 .await
             }
-            HealPlan::ReallocateSameCluster => {
-                self.seal_and_advance_epoch_with_mode(
-                    stream_id,
-                    epoch,
-                    SealMode::PlannedEvacuation,
-                    &[],
-                    None,
-                )
-                .await
-            }
             HealPlan::Skip => {
                 self.metrics
                     .replica_heals_skipped_total
@@ -3348,7 +3390,32 @@ impl StreamManagerStore {
         };
 
         match seal_res {
-            Ok(PlannedSealOutcome::Sealed { new_epoch, .. }) => {
+            Ok(PlannedSealOutcome::Sealed {
+                new_epoch,
+                already_advanced: true,
+                ..
+            }) => {
+                // I2: Another seal already advanced `epoch` concurrently; report
+                // `SkippedStaleEpoch` instead of falsely counting `ok`, so callers
+                // (including partitioned Primaries) immediately fence the stale epoch.
+                self.metrics
+                    .replica_heals_skipped_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Frame::new(
+                    VariableHeader::HealReplicaResp {
+                        request_id,
+                        stream_id,
+                        new_epoch,
+                        action: common::types::HealReplicaAction::SkippedStaleEpoch,
+                    },
+                    None,
+                )
+            }
+            Ok(PlannedSealOutcome::Sealed {
+                new_epoch,
+                already_advanced: false,
+                ..
+            }) => {
                 self.metrics
                     .replica_heals_ok_total
                     .fetch_add(1, Ordering::Relaxed);

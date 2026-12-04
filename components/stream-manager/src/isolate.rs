@@ -481,6 +481,7 @@ impl StreamManagerStore {
                         end_offset,
                         new_primary,
                         degraded,
+                        ..
                     }) => {
                         self.metrics
                             .proactive_failovers_ok_total

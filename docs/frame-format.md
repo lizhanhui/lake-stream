@@ -785,14 +785,6 @@ Variable Header (32B):
 No Payload.
 ```
 
-##### 0x1D HEAL_REPLICA (Extent Node <-> Stream Manager)
-
-Primary ExtentNode reports stalled or quarantined minority Secondary replica(s) on an `RF >= 3` stream to Stream Manager for proactive epoch healing (`HealReplica` flag=0x00, `HealReplicaResp` flag=0x01, `HealReplicaRespError` flag=0x80).
-
-- **Request (`HealReplica`, flag=0x00): EN -> SM** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `epoch: uint32`, `stalled_addrs: [string]`. No binary payload.
-- **Response (`HealReplicaResp`, flag=0x01): SM -> EN** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `new_epoch: uint32`, `action: HealReplicaAction` (`0 = Healed`, `1 = SkippedNoSpare`, `2 = SkippedStaleEpoch`).
-- **Error (`HealReplicaRespError`, flag=0x80): SM -> EN** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `error_code: ErrorCode` + `FrameMetadata.error_message`.
-
 **Response (flag=0x01): EN -> SM**
 
 ```
@@ -817,6 +809,15 @@ Payload:
   [payload_len   : u32]
   [payload       : bytes]  -- human-readable error message
 ```
+
+##### 0x1D HEAL_REPLICA (Extent Node / Admin Client <-> Stream Manager)
+
+Lifecycle RPC allowing the Primary ExtentNode's background heal sweeper or an administrative caller (e.g., `lsctl`) to report stalled or quarantined minority Secondary replica(s) on an `RF >= 3` stream to Stream Manager for proactive epoch healing (`HealReplica` flag=0x00, `HealReplicaResp` flag=0x01, `HealReplicaRespError` flag=0x80).
+
+- **Validation & idempotency:** StreamManager requires `configured_rf >= 3` and filters `stalled_addrs` strictly to addresses matching Secondary replicas (`role >= 1`) of `(stream_id, epoch)`; non-matching addresses are silently ignored and an empty filtered set returns `SkippedNoSpare`. Stale epochs (`epoch < current_epoch`) or concurrent seals that already advanced `epoch` return `SkippedStaleEpoch` with the current `new_epoch`; future epochs (`epoch > current_epoch`) return `EpochStale`.
+- **Request (`HealReplica`, flag=0x00): Caller -> SM** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `epoch: uint32`, `stalled_addrs: [string]`. No binary payload.
+- **Response (`HealReplicaResp`, flag=0x01): SM -> Caller** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `new_epoch: uint32`, `action: HealReplicaAction` (`0 = Healed`, `1 = SkippedNoSpare`, `2 = SkippedStaleEpoch`).
+- **Error (`HealReplicaRespError`, flag=0x80): SM -> Caller** — FlatBuffers fields: `request_id: uint32`, `stream_id: uint32`, `error_code: ErrorCode` + `FrameMetadata.error_message`.
 
 **Management (0x30-0x3F) -- Client <-> Stream Manager**
 

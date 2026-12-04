@@ -572,6 +572,7 @@ pub async fn check_expired_and_recover_with_lease(
                                     end_offset,
                                     new_primary,
                                     degraded,
+                                    ..
                                 }) => {
                                     sm.metrics()
                                         .proactive_failovers_ok_total
