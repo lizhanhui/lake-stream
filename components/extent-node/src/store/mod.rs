@@ -372,8 +372,9 @@ impl ExtentNodeStore {
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
             // Narrow `role_transition.read()` to one stream's role/epoch snapshot
-            // rather than holding it across the entire scan (L2).
-            let (epoch, replica_addrs) = {
+            // rather than holding it across the entire scan (L2), and avoid cloning
+            // `replica_addrs` unless a Secondary is actually stalled (M1).
+            let (epoch, num_secondaries) = {
                 let _transition = self.role_transition.read().unwrap();
                 let epoch = stream.epoch();
                 if self.is_epoch_sealed(*stream_id, epoch) {
@@ -385,17 +386,26 @@ impl ExtentNodeStore {
                 if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
                     continue;
                 }
-                (epoch, ri.replica_addrs.clone())
+                (epoch, ri.replica_addrs.len())
             };
             let Some(aq) = stream.ack_queue() else {
                 continue;
             };
-            let stalled_indices = aq.detect_stalled_secondaries(epoch, replica_addrs.len(), grace);
+            let stalled_indices = aq.detect_stalled_secondaries(epoch, num_secondaries, grace);
             if !stalled_indices.is_empty() {
-                let stalled_addrs: Vec<String> = stalled_indices
-                    .into_iter()
-                    .filter_map(|idx| replica_addrs.get(idx as usize).cloned())
-                    .collect();
+                let stalled_addrs: Vec<String> = {
+                    let _transition = self.role_transition.read().unwrap();
+                    if self.is_epoch_sealed(*stream_id, epoch) {
+                        continue;
+                    }
+                    let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                        continue;
+                    };
+                    stalled_indices
+                        .into_iter()
+                        .filter_map(|idx| ri.replica_addrs.get(idx as usize).cloned())
+                        .collect()
+                };
                 if !stalled_addrs.is_empty() {
                     results.push((*stream_id, epoch, stalled_addrs));
                 }

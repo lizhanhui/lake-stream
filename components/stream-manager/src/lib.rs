@@ -37,6 +37,8 @@ pub struct StreamManager {
     task_handles: Vec<JoinHandle<()>>,
     /// Optional OTLP/HTTP metrics provider flushed on graceful shutdown.
     otlp_metrics: Option<OtlpMetricsHandle>,
+    /// Lock-free StreamManager metrics handle.
+    metrics: Arc<metrics::StreamManagerMetrics>,
 }
 
 impl StreamManager {
@@ -173,12 +175,14 @@ impl StreamManager {
             .await;
         }));
 
+        let metrics = Arc::clone(stream_manager_store.metrics());
         StreamManager {
             addr: local_addr,
             health_addr,
             shutdown_tx,
             task_handles,
             otlp_metrics,
+            metrics,
         }
     }
 
@@ -190,6 +194,11 @@ impl StreamManager {
     /// The HTTP health / metrics / drain-safety server address, if enabled (`health_port > 0`).
     pub fn health_addr(&self) -> Option<SocketAddr> {
         self.health_addr
+    }
+
+    /// Lock-free StreamManager metrics handle.
+    pub fn metrics(&self) -> &Arc<metrics::StreamManagerMetrics> {
+        &self.metrics
     }
 
     /// Gracefully stop the StreamManager: signal all tasks and await their completion.
