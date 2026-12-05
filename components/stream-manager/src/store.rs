@@ -1355,9 +1355,6 @@ impl StreamManagerStore {
                                     *eo = p.end_offset;
                                     *min_ts = p.first_timestamp_ms;
                                     *max_ts = p.max_timestamp_ms;
-                                } else if p.end_offset == *eo && *max_ts == 0 {
-                                    *min_ts = p.first_timestamp_ms;
-                                    *max_ts = p.max_timestamp_ms;
                                 }
                             })
                             .or_insert((
@@ -2749,28 +2746,27 @@ impl StreamManagerStore {
             reconciled_extents,
             failed_addrs,
         } = if can_reopen_from_metadata {
-            let preserved_max_ts = if active.max_timestamp_ms > 0 {
-                active.max_timestamp_ms
-            } else {
-                self.store
-                    .get_max_timestamp_at_or_before_epoch(stream_id, expected_epoch)
-                    .await?
-            };
             info!(
-                "Epoch seal: stream {} epoch {} has no active or unflushed Sealed extents (tail extent {} state={:?}, end_offset={}, max_ts={}); reopening directly from durable metadata",
+                "Epoch seal: stream {} epoch {} has no active or unflushed Sealed extents (tail extent {} state={:?}, end_offset={}, first_ts={}, max_ts={}); reopening directly from durable metadata",
                 stream_id,
                 expected_epoch,
                 active.extent_id,
                 active.state,
                 active.end_offset,
-                preserved_max_ts,
+                active.first_timestamp_ms,
+                active.max_timestamp_ms,
             );
+            // Pass the tail extent's exact timestamps verbatim (never substituting an
+            // earlier extent's timestamp when `active.max_timestamp_ms == 0`, which is
+            // a legitimate `CreateTime == 0` extent). Cross-epoch `timestamp_floor_ms`
+            // seeding is computed independently by `register_epoch_replicas` via
+            // `get_stream_timestamp_floor_and_trim`.
             SealResolution {
                 sealed_extent_id: active.extent_id,
                 sealed_start_offset: active.start_offset,
                 end_offset: active.end_offset,
                 first_timestamp_ms: active.first_timestamp_ms,
-                max_timestamp_ms: preserved_max_ts,
+                max_timestamp_ms: active.max_timestamp_ms,
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),

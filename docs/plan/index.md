@@ -20,7 +20,7 @@ While S3 `.dat` v3 (`components/extent-node/src/s3_codec.rs`, `components/extent
 5. **Header-at-Offset-0 Blocks Single-Pass Streaming & Multipart Compaction**:
    - Writing `S3ExtentHeader` and chunk offsets at byte `0` requires compressing the entire extent in memory before byte `0` is finalized, preventing streaming S3 multipart compaction of small extents.
 
-Because Lake Stream is in active development, this design replaces v3 directly with **v4 (`S3_EXTENT_VERSION = 4`)** inspired by [RocksDB's BlockBasedTable SST format](https://github.com/meta/rocksdb/wiki/Rocksdb-BlockBasedTable-Format) and Apache Kafka's sparse `.index` / `.timeindex`, with **no legacy v3 compatibility shims** and **zero RPC or MySQL schema changes**. (Note: subsequently extended in-place with universal 16-byte variable-stride entry framing, explicit `offset_span` + `entry_count` footer fields, and `FOOTER_FLAG_TS_MONOTONIC` — see [`record-batch.md`](record-batch.md).)
+Because Lake Stream is in active development, this design replaces v3 directly with **v4 (`S3_EXTENT_VERSION = 4`)** inspired by [RocksDB's BlockBasedTable SST format](https://github.com/meta/rocksdb/wiki/Rocksdb-BlockBasedTable-Format) and Apache Kafka's sparse `.index` / `.timeindex`, with **no legacy v3 compatibility shims** and **zero RPC or MySQL schema changes**. (Note: subsequently extended in-place with universal 16-byte variable-stride entry framing, explicit `offset_span` + `entry_count` + `first_timestamp_ms` footer fields, and per-block max `TimeIndexBlock` — see [`record-batch.md`](record-batch.md) and [`timestamp-type.md`](timestamp-type.md).)
 
 ---
 

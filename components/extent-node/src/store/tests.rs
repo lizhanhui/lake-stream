@@ -6774,3 +6774,80 @@ async fn r2_3_and_r2_4_shutdown_delivers_updates_and_flushes_with_backpressure_o
     assert_eq!(enqueued, 4);
     assert_eq!(flush_consumer.await.unwrap(), 4);
 }
+
+#[tokio::test]
+async fn crb_003_append_batch_rejects_oversized_entry_without_partial_commit_or_rollover() {
+    use crate::extent::encode_entry_header;
+
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(303);
+    let epoch = Epoch(1);
+    let max_cap = 64u32;
+
+    // Register stream with tight max_extent_capacity = 64 bytes.
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: common::types::ROLE_PRIMARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::CreateTime,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: max_cap,
+                    max_capacity: max_cap,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec![],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+        },
+        None,
+    );
+    let reg_resp = store.handle_frame(reg, None).await.unwrap();
+    assert!(!reg_resp.is_error_response());
+
+    // Build a 2-entry AppendBatch: entry 0 fits (16 + 4 = 20B <= 64B), entry 1 exceeds 64B (16 + 60 = 76B > 64B).
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_entry_header(4, 1000, 1));
+    raw.extend_from_slice(b"good");
+    raw.extend_from_slice(&encode_entry_header(60, 2000, 1));
+    raw.extend_from_slice(&[b'x'; 60]);
+
+    let batch_req = Frame::new(
+        VariableHeader::AppendBatch {
+            request_id: 2,
+            stream_id,
+            epoch,
+            entry_count: 2,
+        },
+        Some(Bytes::from(raw)),
+    );
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel(4);
+    let immediate = store.handle_frame(batch_req, Some(&resp_tx)).await;
+    let resp = match immediate {
+        Some(f) => f,
+        None => tokio::time::timeout(Duration::from_secs(2), resp_rx.recv())
+            .await
+            .expect("oversized AppendBatch must return promptly")
+            .unwrap(),
+    };
+    assert!(
+        resp.is_error_response(),
+        "oversized AppendBatch must return AppendAckError, got {:?}",
+        resp.variable_header
+    );
+
+    // Verify atomic rejection: entry 0 was NOT partially committed and ExtentId(1) did NOT roll over!
+    let streams = store.streams.pin();
+    let stream = streams.get(&stream_id).unwrap();
+    assert_eq!(stream.active_extent_id(), Some(ExtentId(1)));
+    assert_eq!(stream.max_offset(), Offset(0));
+}

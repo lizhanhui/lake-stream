@@ -774,15 +774,42 @@ impl StreamClient {
             }
             .build());
         }
+        let entry_count = u32::try_from(entries.len()).map_err(|_| {
+            InvalidFrameSnafu {
+                message: "append_entries entry_count exceeds u32::MAX",
+            }
+            .build()
+        })?;
         let mut total_bytes = 0usize;
-        for e in entries {
+        let mut total_span = 0u32;
+        for (idx, e) in entries.iter().enumerate() {
             if e.offset_span == 0 {
                 return Err(InvalidFrameSnafu {
                     message: "append_entries requires offset_span >= 1 for every entry",
                 }
                 .build());
             }
-            total_bytes += ENTRY_HEADER_SIZE + e.payload.len();
+            if u32::try_from(e.payload.len()).is_err() {
+                return Err(InvalidFrameSnafu {
+                    message: format!("append_entries entry {idx} payload length exceeds u32::MAX"),
+                }
+                .build());
+            }
+            total_span = total_span.checked_add(e.offset_span).ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "append_entries total offset_span exceeds u32::MAX",
+                }
+                .build()
+            })?;
+            total_bytes = total_bytes
+                .checked_add(ENTRY_HEADER_SIZE)
+                .and_then(|n| n.checked_add(e.payload.len()))
+                .ok_or_else(|| {
+                    InvalidFrameSnafu {
+                        message: "append_entries total payload size overflow",
+                    }
+                    .build()
+                })?;
         }
         let mut packed = BytesMut::with_capacity(total_bytes);
         for e in entries {
@@ -791,7 +818,7 @@ impl StreamClient {
             packed.put_u32(e.offset_span);
             packed.extend_from_slice(&e.payload);
         }
-        self.send_packed_append_batch(stream_id, epoch, entries.len() as u32, packed.freeze())
+        self.send_packed_append_batch(stream_id, epoch, entry_count, packed.freeze())
             .await
     }
 
@@ -2304,13 +2331,18 @@ impl ClusterClient {
             if msgs.is_empty() {
                 break;
             }
-            if let Some(last) = msgs.last() {
-                next_offset = last.next_offset();
+            for m in msgs {
+                let entry_wire = ENTRY_HEADER_SIZE + m.payload.len();
+                if max_bytes > 0
+                    && !results.is_empty()
+                    && collected_wire_bytes + entry_wire > max_bytes as usize
+                {
+                    return Ok(results);
+                }
+                next_offset = m.next_offset();
+                collected_wire_bytes += entry_wire;
+                results.push(m);
             }
-            for m in &msgs {
-                collected_wire_bytes += ENTRY_HEADER_SIZE + m.payload.len();
-            }
-            results.extend(msgs);
             if stop_after_batch {
                 break;
             }

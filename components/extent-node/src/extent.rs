@@ -847,12 +847,14 @@ impl Extent {
     /// universally framed 16-byte-header entries
     /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
     /// whose total byte length equals `raw_entries.len()`, every `offset_span >= 1`,
-    /// and total offset span fits in `u32`.
+    /// total offset span fits in `u32`, and (when `max_entry_bytes` is `Some(cap)`)
+    /// every entry's header+payload fits in `cap`.
     ///
     /// Returns `(total_offset_span, max_timestamp_ms_seen)`.
-    fn validate_universal_batch(
+    fn validate_universal_batch_inner(
         raw_entries: &[u8],
         entry_count: u32,
+        max_entry_bytes: Option<usize>,
     ) -> Result<(u32, u64), StorageError> {
         let mut pos = 0usize;
         let mut total_span = 0u32;
@@ -870,6 +872,16 @@ impl Extent {
             if span == 0 {
                 return Err(InvalidFrameSnafu {
                     message: format!("entry {idx} in batch has invalid offset_span=0"),
+                }
+                .build());
+            }
+            if let Some(max_cap) = max_entry_bytes
+                && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap
+            {
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "batch entry {idx} size ({payload_len} + {ENTRY_HEADER_SIZE}B header) exceeds max_extent_capacity ({max_cap})"
+                    ),
                 }
                 .build());
             }
@@ -902,6 +914,25 @@ impl Extent {
             .build());
         }
         Ok((total_span, max_ts))
+    }
+
+    fn validate_universal_batch(
+        raw_entries: &[u8],
+        entry_count: u32,
+    ) -> Result<(u32, u64), StorageError> {
+        Self::validate_universal_batch_inner(raw_entries, entry_count, None)
+    }
+
+    /// Pre-validate a universally framed `AppendBatch` payload against the stream's
+    /// maximum extent capacity before touching the active extent (preventing
+    /// unnecessary rollovers and non-atomic partial batch commits on oversized entries).
+    pub(crate) fn validate_batch_entry_sizes(
+        raw_entries: &[u8],
+        entry_count: u32,
+        max_entry_bytes: usize,
+    ) -> Result<(), StorageError> {
+        Self::validate_universal_batch_inner(raw_entries, entry_count, Some(max_entry_bytes))
+            .map(|_| ())
     }
 
     /// Single-writer contiguous batch append of `entry_count` universally framed
@@ -1402,21 +1433,23 @@ impl Extent {
         None
     }
 
-    /// Resolve the exact exclusive byte end in the arena for all committed entries
-    /// strictly below `end_offset` (used by `committed_data()` and `ExtentFlushSnapshot`
-    /// for DR downward trims).
+    /// Resolve the exact exclusive logical end offset and arena byte end for all
+    /// complete committed entries strictly below `end_offset` (used by `committed_data()`
+    /// and `ExtentFlushSnapshot` for DR downward trims).
     ///
-    /// - O(1) fast path when `end_offset >= committed_offset` (returns `committed_bytes`).
+    /// - O(1) fast path when `end_offset >= committed_offset` (returns `(committed_offset, committed_bytes)`).
     /// - Uses `committed_offset` rather than `limit_offset` so it remains valid even after
     ///   `correct_seal_offset` lowered `limit_offset` to `end_offset`.
-    pub fn byte_end_for_offset(&self, end_offset: u64) -> Option<u64> {
+    /// - If `end_offset` straddles a multi-offset entry, stops before that entry so
+    ///   the returned `(complete_end_offset, byte_end)` always lies on an exact entry boundary.
+    pub fn complete_prefix_end_for_offset(&self, end_offset: u64) -> Option<(u64, u64)> {
         if end_offset <= self.start_offset.0 {
-            return Some(0);
+            return Some((self.start_offset.0, 0));
         }
         let committed_offset = self.committed_offset.load(Ordering::Acquire);
         let committed_bytes = self.committed_bytes.load(Ordering::Acquire);
         if end_offset >= committed_offset {
-            return Some(committed_bytes);
+            return Some((committed_offset, committed_bytes));
         }
 
         let idx_len = self.index.len();
@@ -1443,7 +1476,14 @@ impl Extent {
             pos = next_pos;
             cur_offset = next_offset;
         }
-        Some(pos as u64)
+        Some((cur_offset, pos as u64))
+    }
+
+    /// Resolve the exact exclusive byte end in the arena for all complete committed
+    /// entries strictly below `end_offset`.
+    pub fn byte_end_for_offset(&self, end_offset: u64) -> Option<u64> {
+        self.complete_prefix_end_for_offset(end_offset)
+            .map(|(_, bp)| bp)
     }
 
     /// Read up to `max_entries` entries starting from `(start_byte_pos, base_offset)`,
@@ -1628,7 +1668,12 @@ impl Extent {
             return None;
         }
         let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
-        let (_, first_ts, _) = decode_entry_header(&arena[0..]);
+        let (_, first_ts, first_span) = decode_entry_header(&arena[0..]);
+        // If even entry 0 extends past `readable_end`, there are zero complete
+        // entries in `[start_offset, readable_end)`.
+        if self.start_offset.0.saturating_add(first_span as u64) > readable_end {
+            return None;
+        }
 
         let committed_offset = self.committed_offset.load(Ordering::Acquire);
         if readable_end >= committed_offset {
@@ -1638,8 +1683,15 @@ impl Extent {
 
         // Trimmed prefix path (cold seal/DR/quorum path):
         if self.ts_monotonic.load(Ordering::Acquire) {
-            let (_, last_bp) = self.lookup_entry_floor(Offset(readable_end - 1))?;
-            let (_, max_ts, _) = decode_entry_header(&arena[last_bp as usize..]);
+            let (entry_base, last_bp) = self.lookup_entry_floor(Offset(readable_end - 1))?;
+            let (_, mut max_ts, last_span) = decode_entry_header(&arena[last_bp as usize..]);
+            if entry_base.0.saturating_add(last_span as u64) > readable_end {
+                // Exclude straddling entry; step back to the preceding complete entry
+                // (guaranteed to exist since entry 0 fits within `readable_end`).
+                let (_, prev_bp) = self.lookup_entry_floor(Offset(entry_base.0 - 1))?;
+                let (_, prev_ts, _) = decode_entry_header(&arena[prev_bp as usize..]);
+                max_ts = prev_ts;
+            }
             return Some((first_ts, max_ts));
         }
 
@@ -2724,5 +2776,36 @@ mod tests {
             ext_batch.lookup_timestamp_in_range(50, u64::MAX, 4000),
             Some((Offset(50), 5000))
         );
+    }
+
+    #[test]
+    fn crb_004_timestamp_bounds_up_to_straddling_multi_offset_entry() {
+        // Non-monotonic extent: Entry 0 [0..10) ts=5000, Entry 1 [10..20) ts=1000.
+        let ext_ooo = Extent::with_capacity(ExtentId(11), Offset(0), 4096, Epoch(1));
+        ext_ooo
+            .append_entry(Bytes::from_static(b"e0"), 10, 5000)
+            .unwrap();
+        ext_ooo
+            .append_entry(Bytes::from_static(b"e1"), 10, 1000)
+            .unwrap();
+        // Straddling entry 0 -> zero complete entries -> must return None (never inverted Some((5000, 0))).
+        assert_eq!(ext_ooo.timestamp_bounds_up_to(5), None);
+        assert_eq!(ext_ooo.complete_prefix_end_for_offset(5), Some((0, 0)));
+        // Straddling entry 1 -> only entry 0 is complete -> Some((5000, 5000)).
+        assert_eq!(ext_ooo.timestamp_bounds_up_to(15), Some((5000, 5000)));
+        assert_eq!(ext_ooo.complete_prefix_end_for_offset(15).unwrap().0, 10);
+
+        // Monotonic extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
+        let ext_mono = Extent::with_capacity(ExtentId(12), Offset(0), 4096, Epoch(1));
+        ext_mono
+            .append_entry(Bytes::from_static(b"e0"), 10, 1000)
+            .unwrap();
+        ext_mono
+            .append_entry(Bytes::from_static(b"e1"), 10, 5000)
+            .unwrap();
+        // Must agree identically with non-monotonic branch: exclude straddling entries.
+        assert_eq!(ext_mono.timestamp_bounds_up_to(5), None);
+        assert_eq!(ext_mono.timestamp_bounds_up_to(15), Some((1000, 1000)));
+        assert_eq!(ext_mono.timestamp_bounds_up_to(20), Some((1000, 5000)));
     }
 }

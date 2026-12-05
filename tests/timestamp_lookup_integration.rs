@@ -1094,3 +1094,233 @@ async fn rb_002_seek_timestamp_consistent_snapshot_across_concurrent_rollover() 
     en.stop().await;
     sm.stop().await;
 }
+
+/// CRB-001 regression: `ClusterClient::read_bytes` must strictly enforce `max_bytes`
+/// when crossing extent boundaries once at least 1 entry has been collected, while
+/// still guaranteeing progress (`emitted == 0`) when the first entry alone exceeds `max_bytes`.
+#[tokio::test]
+#[serial]
+async fn crb_001_read_bytes_respects_max_bytes_across_extents() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".to_string(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 1000,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(300)).await;
+
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+    let policy = ExtentPolicy {
+        cache: 4,
+        min_capacity: 128 * 1024,
+        max_capacity: 128 * 1024,
+        scale_factor: 1,
+        enable_extent_pool: false,
+    };
+    let (stream_id, _, ep1, _) = cluster
+        .create_stream_with_timestamp_type(
+            "crb-001-read-bytes",
+            1,
+            StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
+            policy,
+        )
+        .await
+        .unwrap();
+
+    // Extent 1: 4 entries of 1,000 wire bytes each (16B header + 984B payload = 4,000B total).
+    let small_payload = Bytes::from(vec![b'a'; 984]);
+    for _ in 0..4 {
+        cluster
+            .append_entry(stream_id, small_payload.clone(), 1, 0)
+            .await
+            .unwrap();
+    }
+
+    // Seal Epoch 1 -> Epoch 2 so Extent 1 is Sealed [0..4) and Extent 2 is Active [4..?).
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let _ = sm_client.seal(stream_id, ep1).await.unwrap();
+
+    // Extent 2: 1 large 64 KiB RecordBatch entry (65,536B payload + 16B header = 65,552B).
+    let big_payload = Bytes::from(vec![b'B'; 64 * 1024]);
+    let big_ack = cluster
+        .append_entry(stream_id, big_payload.clone(), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(big_ack.offset, Offset(4));
+
+    // Reading from Offset(0) with max_bytes = 4,500 must return ONLY the 4 entries from
+    // Extent 1 (4,000 wire bytes <= 4,500), never overshooting into Extent 2's 64 KiB batch!
+    let page1 = cluster
+        .read_bytes(stream_id, Offset(0), 100, 4500)
+        .await
+        .unwrap();
+    assert_eq!(page1.len(), 4);
+    let page1_wire: usize = page1.iter().map(|r| 16 + r.payload.len()).sum();
+    assert_eq!(page1_wire, 4000);
+    assert_eq!(page1.last().unwrap().next_offset(), Offset(4));
+
+    // Reading from Offset(4) with the same max_bytes = 4,500 must still make progress
+    // (`emitted == 0` guarantee) and return the single 64 KiB entry.
+    let page2 = cluster
+        .read_bytes(stream_id, Offset(4), 100, 4500)
+        .await
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].offset, Offset(4));
+    assert_eq!(page2[0].offset_span, 10);
+    assert_eq!(page2[0].payload.len(), 64 * 1024);
+
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// CRB-002 regression: reopening a `StorageClass::Memory` + `TimestampType::CreateTime`
+/// stream via `can_reopen_from_metadata` when the `SealedOnly` tail extent has legitimate
+/// `CreateTime == 0` (`first_timestamp = 0, max_timestamp = 0`) must preserve `max_timestamp = 0`
+/// rather than overwriting it with an earlier extent's timestamp (`5000`).
+#[tokio::test]
+#[serial]
+async fn crb_002_memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".to_string(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 1000,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(300)).await;
+
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+    let (stream_id, _, ep1, _) = cluster
+        .create_stream_with_timestamp_type(
+            "crb-002-mem-ct0",
+            1,
+            StorageClass::Memory,
+            common::types::TimestampType::CreateTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    // Record Extent 1 [0..10) Sealed with CreateTime=5000 -> Extent 2 [10..?) Active,
+    // then seal Extent 2 [10..20) as SealedOnly (new_extent_id=0) with CreateTime=0!
+    assert!(
+        meta.record_extent_sealed(
+            stream_id,
+            ep1,
+            common::types::ExtentId(1),
+            0,
+            10,
+            5000,
+            5000,
+            common::types::ExtentId(2),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        meta.record_extent_sealed(
+            stream_id,
+            ep1,
+            common::types::ExtentId(2),
+            10,
+            20,
+            0,
+            0,
+            common::types::ExtentId(0),
+        )
+        .await
+        .unwrap()
+    );
+
+    // Seal Epoch 1 -> Epoch 2: hits `can_reopen_from_metadata` because Memory stream has
+    // no Active extent (Extent 2 is SealedOnly). Extent 2's max_timestamp MUST stay 0!
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let _ = sm_client.seal(stream_id, ep1).await.unwrap();
+
+    let ext2 = meta
+        .get_extents(stream_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.extent_id == common::types::ExtentId(2))
+        .expect("extent 2 must exist");
+    assert_eq!(ext2.state, ExtentState::Sealed);
+    assert_eq!((ext2.start_offset, ext2.end_offset), (10, 20));
+    assert_eq!(
+        (ext2.first_timestamp_ms, ext2.max_timestamp_ms),
+        (0, 0),
+        "can_reopen_from_metadata must not overwrite CreateTime==0 max_timestamp with Extent 1's 5000"
+    );
+
+    // Write Extent 3 [20..30) ts=4000, trim Extent 1 (trim_offset=10), and confirm
+    // lookup_timestamp(3000) skips Extent 2 (max_ts=0) and resolves Extent 3 at Offset(20)!
+    let c3 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e3"), 10, 4000)
+        .await
+        .unwrap();
+    assert_eq!((c3.offset, c3.timestamp_ms), (Offset(20), 4000));
+
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE extent SET sealed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 1",
+    )
+    .bind(stream_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gc = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(gc.extents_pruned, 1);
+
+    let lookup = cluster.lookup_timestamp(stream_id, 3000).await.unwrap();
+    assert_eq!(
+        lookup,
+        TimestampLookupResult {
+            offset: Offset(20),
+            matched_timestamp_ms: Some(4000),
+        }
+    );
+
+    pool.close().await;
+    en.stop().await;
+    sm.stop().await;
+}
