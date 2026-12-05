@@ -933,6 +933,32 @@ impl StreamClient {
         max_bytes: u32,
         s3_key: Option<&str>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
+        let (records, _) = self
+            .read_bounded_with_hwm(
+                stream_id,
+                extent_id,
+                offset,
+                max_entries,
+                max_offset,
+                max_bytes,
+                s3_key,
+            )
+            .await?;
+        Ok(records)
+    }
+
+    /// Read up to `max_entries` entries and return `(records, high_watermark)` from `ReadResp`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_bounded_with_hwm(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: u32,
+        s3_key: Option<&str>,
+    ) -> Result<(Vec<StreamRecord>, Offset), StorageError> {
         let req = Frame::new(
             VariableHeader::Read {
                 request_id: self.alloc_request_id(),
@@ -949,12 +975,13 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        let (base_offset, entry_count) = match &resp.variable_header {
+        let (base_offset, entry_count, high_watermark) = match &resp.variable_header {
             VariableHeader::ReadResp {
                 base_offset,
                 entry_count,
+                high_watermark,
                 ..
-            } => (*base_offset, *entry_count as usize),
+            } => (*base_offset, *entry_count as usize, *high_watermark),
             other => {
                 return Err(InvalidFrameSnafu {
                     message: format!("expected ReadResp, got {:?}", other.opcode()),
@@ -1021,7 +1048,7 @@ impl StreamClient {
             .build());
         }
 
-        Ok(records)
+        Ok((records, high_watermark))
     }
 
     /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
@@ -1266,6 +1293,29 @@ impl StreamClient {
         };
         self.cache_primary_from_extents(stream_id, &extents).await;
         Ok(extents)
+    }
+
+    /// Delete a stream and its metadata from StreamManager.
+    pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        let req = Frame::new(
+            VariableHeader::DeleteStream {
+                request_id: self.alloc_request_id(),
+                stream_id,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::DeleteStreamResp { .. } => {
+                self.primary_cache.lock().await.remove(&stream_id);
+                Ok(())
+            }
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DeleteStreamResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
     }
 
     /// Describe a single extent with replica info and node liveness.
@@ -1710,11 +1760,11 @@ impl ClusterClient {
         max_offset: u64,
         max_bytes: u32,
         s3_key: Option<&str>,
-    ) -> Result<Vec<StreamRecord>, StorageError> {
+    ) -> Result<(Vec<StreamRecord>, Offset), StorageError> {
         let had_pooled = self.en_pool.lock().await.contains_key(addr);
         let en = self.get_extent_node_client(addr).await?;
         match en
-            .read_bounded(
+            .read_bounded_with_hwm(
                 stream_id,
                 extent_id,
                 offset,
@@ -1725,12 +1775,12 @@ impl ClusterClient {
             )
             .await
         {
-            Ok(msgs) => Ok(msgs),
+            Ok(res) => Ok(res),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
                 self.evict_extent_node_client(addr).await;
                 let fresh = self.get_extent_node_client(addr).await?;
                 match fresh
-                    .read_bounded(
+                    .read_bounded_with_hwm(
                         stream_id,
                         extent_id,
                         offset,
@@ -1741,7 +1791,7 @@ impl ClusterClient {
                     )
                     .await
                 {
-                    Ok(msgs) => Ok(msgs),
+                    Ok(res) => Ok(res),
                     Err(retry_err) => {
                         if matches!(retry_err, StorageError::Network { .. }) {
                             self.evict_extent_node_client(addr).await;
@@ -2395,11 +2445,11 @@ impl ClusterClient {
                     offset,
                     max_entries,
                     max_bytes,
-                    extent_info,
+                    &extent_info,
                 )
                 .await
             {
-                Ok(res) => return Ok(res),
+                Ok((msgs, _hwm, stop)) => return Ok((msgs, stop)),
                 Err(e)
                     if attempt == 0
                         && matches!(
@@ -2423,14 +2473,176 @@ impl ClusterClient {
         }))
     }
 
+    /// Delete a stream via StreamManager and remove its cached route.
+    pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            match sm.delete_stream(stream_id).await {
+                Ok(()) => {
+                    self.routes.lock().await.remove(&stream_id);
+                    return Ok(());
+                }
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("delete_stream failed for stream {stream_id}"),
+        }
+        .build())
+    }
+
+    /// Describe stream extents via StreamManager (`count = 0` returns all ready extents; `count = 1` returns latest).
+    pub async fn describe_stream(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            match sm.describe_stream(stream_id, count).await {
+                Ok(extents) => {
+                    if let Some(latest) = extents.first()
+                        && latest.state == ExtentState::Active
+                        && let Some(primary) = latest
+                            .replicas
+                            .iter()
+                            .find(|r| r.role == common::types::ROLE_PRIMARY)
+                    {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: latest.epoch,
+                                primary_addr: primary.node_addr.clone(),
+                            },
+                        );
+                    }
+                    return Ok(extents);
+                }
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("describe_stream failed for stream {stream_id}"),
+        }
+        .build())
+    }
+
+    /// Resolve a logical offset to its covering `ExtentInfo` via StreamManager.
+    pub async fn seek_extent(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+    ) -> Result<ExtentInfo, StorageError> {
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            match sm.seek(stream_id, offset).await {
+                Ok(info) => return Ok(info),
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("seek_extent failed for stream {stream_id} offset {offset}"),
+        }
+        .build())
+    }
+
+    /// Query the stream's earliest retained logical offset (`trim_offset`) via StreamManager.
+    pub async fn stream_trim_offset(&self, stream_id: StreamId) -> Result<u64, StorageError> {
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            match sm.seek_timestamp(stream_id, 0).await {
+                Ok(res) => return Ok(res.trim_offset),
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("stream_trim_offset failed for stream {stream_id}"),
+        }
+        .build())
+    }
+
+    /// Query the stream's quorum-committed High Watermark (exclusive tail offset) directly
+    /// from its cached Primary ExtentNode (0 MySQL queries on cache hit), refreshing the
+    /// route on stale/network errors and falling back to StreamManager if no Active Primary exists.
+    pub async fn query_primary_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        for attempt in 0..2 {
+            let route = { self.routes.lock().await.get(&stream_id).cloned() };
+            let primary_addr = match route {
+                Some(r) => r.primary_addr,
+                None => match self.refresh_route(stream_id).await {
+                    Ok(r) => r.primary_addr,
+                    Err(_) => {
+                        let sm = self.get_sm_client().await?;
+                        return sm.query_offset(stream_id).await;
+                    }
+                },
+            };
+
+            let had_pooled = self.en_pool.lock().await.contains_key(&primary_addr);
+            if let Ok(en) = self.get_extent_node_client(&primary_addr).await {
+                match en.query_offset(stream_id).await {
+                    Ok(off) => return Ok(off),
+                    Err(e)
+                        if attempt == 0
+                            && matches!(
+                                e,
+                                StorageError::Network { .. }
+                                    | StorageError::UnknownStream { .. }
+                                    | StorageError::NotPrimary { .. }
+                            ) =>
+                    {
+                        if had_pooled && matches!(e, StorageError::Network { .. }) {
+                            self.evict_extent_node_client(&primary_addr).await;
+                        }
+                        self.routes.lock().await.remove(&stream_id);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else if attempt == 0 {
+                self.evict_extent_node_client(&primary_addr).await;
+                self.routes.lock().await.remove(&stream_id);
+            }
+        }
+        let sm = self.get_sm_client().await?;
+        sm.query_offset(stream_id).await
+    }
+
+    /// Read directly from a cached `ExtentInfo` without contacting StreamManager/MySQL.
+    ///
+    /// Returns `(records, high_watermark, reached_active_tail)`.
+    pub async fn read_extent_bounded(
+        &self,
+        stream_id: StreamId,
+        extent_info: &ExtentInfo,
+        offset: Offset,
+        max_entries: u32,
+        max_bytes: u32,
+    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
+        self.read_single_extent_from_info(stream_id, offset, max_entries, max_bytes, extent_info)
+            .await
+    }
+
     async fn read_single_extent_from_info(
         &self,
         stream_id: StreamId,
         offset: Offset,
         max_entries: u32,
         max_bytes: u32,
-        extent_info: ExtentInfo,
-    ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
+        extent_info: &ExtentInfo,
+    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
         // ISSUE5-001: Clamp per-extent reads for non-Active extents by authoritative
@@ -2439,14 +2651,18 @@ impl ClusterClient {
         // or a wider S3 object.
         let max_offset = if state != ExtentState::Active {
             if offset.0 >= extent_info.end_offset {
-                return Ok((Vec::new(), true));
+                return Ok((Vec::new(), Offset(extent_info.end_offset), true));
             }
             extent_info.end_offset
         } else {
             0
         };
         if max_entries == 0 {
-            return Ok((Vec::new(), state == ExtentState::Active));
+            return Ok((
+                Vec::new(),
+                Offset(extent_info.end_offset),
+                state == ExtentState::Active,
+            ));
         }
         let cold_s3_key = if state == ExtentState::Flushed {
             extent_info.s3_key.as_deref()
@@ -2476,15 +2692,15 @@ impl ClusterClient {
         } else {
             16 * 1024 * 1024
         };
-        let mut saw_empty_active_secondary = false;
+        let mut saw_empty_active_secondary: Option<Offset> = None;
         let mut last_err: Option<StorageError> = None;
 
         let classify = |addr: &str,
                         role: u8,
-                        res: Result<Vec<StreamRecord>, StorageError>|
-         -> Result<Option<(Vec<StreamRecord>, bool)>, StorageError> {
+                        res: Result<(Vec<StreamRecord>, Offset), StorageError>|
+         -> Result<Option<(Vec<StreamRecord>, Offset, bool)>, StorageError> {
             match res {
-                Ok(mut msgs) => {
+                Ok((mut msgs, hwm)) => {
                     msgs.truncate(limit);
                     if !msgs.is_empty() {
                         let wire_bytes: usize = msgs
@@ -2495,7 +2711,7 @@ impl ClusterClient {
                             && role == common::types::ROLE_PRIMARY
                             && msgs.len() < limit
                             && wire_bytes < effective_byte_cap;
-                        Ok(Some((msgs, reached_active_tail)))
+                        Ok(Some((msgs, hwm, reached_active_tail)))
                     } else if state != ExtentState::Active {
                         Err(InternalSnafu {
                             message: format!(
@@ -2505,7 +2721,7 @@ impl ClusterClient {
                         }
                         .build())
                     } else if role == common::types::ROLE_PRIMARY {
-                        Ok(Some((msgs, true)))
+                        Ok(Some((msgs, hwm, true)))
                     } else {
                         Ok(None)
                     }
@@ -2532,9 +2748,10 @@ impl ClusterClient {
 
             let fallback_start = tokio::select! {
                 res0 = &mut f0 => {
+                    let hwm_hint = res0.as_ref().ok().map(|(_, h)| *h);
                     match classify(&addr0, role0, res0) {
                         Ok(Some(out)) => return Ok(out),
-                        Ok(None) => saw_empty_active_secondary = true,
+                        Ok(None) => saw_empty_active_secondary = hwm_hint,
                         Err(e) => last_err = Some(e),
                     }
                     1usize
@@ -2553,26 +2770,32 @@ impl ClusterClient {
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
+                            let hwm0 = res0.as_ref().ok().map(|(_, h)| *h);
                             match classify(&addr0, role0, res0) {
                                 Ok(Some(out)) => return Ok(out),
-                                Ok(None) => saw_empty_active_secondary = true,
+                                Ok(None) => saw_empty_active_secondary = hwm0,
                                 Err(e) => last_err = Some(e),
                             }
-                            match classify(&addr1, role1, f1.await) {
+                            let res1 = f1.await;
+                            let hwm1 = res1.as_ref().ok().map(|(_, h)| *h);
+                            match classify(&addr1, role1, res1) {
                                 Ok(Some(out)) => return Ok(out),
-                                Ok(None) => saw_empty_active_secondary = true,
+                                Ok(None) => saw_empty_active_secondary = hwm1.or(saw_empty_active_secondary),
                                 Err(e) => last_err = Some(e),
                             }
                         }
                         res1 = &mut f1 => {
+                            let hwm1 = res1.as_ref().ok().map(|(_, h)| *h);
                             match classify(&addr1, role1, res1) {
                                 Ok(Some(out)) => return Ok(out),
-                                Ok(None) => saw_empty_active_secondary = true,
+                                Ok(None) => saw_empty_active_secondary = hwm1,
                                 Err(e) => last_err = Some(e),
                             }
-                            match classify(&addr0, role0, f0.await) {
+                            let res0 = f0.await;
+                            let hwm0 = res0.as_ref().ok().map(|(_, h)| *h);
+                            match classify(&addr0, role0, res0) {
                                 Ok(Some(out)) => return Ok(out),
-                                Ok(None) => saw_empty_active_secondary = true,
+                                Ok(None) => saw_empty_active_secondary = hwm0.or(saw_empty_active_secondary),
                                 Err(e) => last_err = Some(e),
                             }
                         }
@@ -2594,14 +2817,15 @@ impl ClusterClient {
                         cold_s3_key,
                     )
                     .await;
+                let hwm_hint = res.as_ref().ok().map(|(_, h)| *h);
                 match classify(addr, *role, res) {
                     Ok(Some(out)) => return Ok(out),
-                    Ok(None) => saw_empty_active_secondary = true,
+                    Ok(None) => saw_empty_active_secondary = hwm_hint.or(saw_empty_active_secondary),
                     Err(e) => last_err = Some(e),
                 }
             }
-            if saw_empty_active_secondary {
-                return Ok((Vec::new(), true));
+            if let Some(hwm) = saw_empty_active_secondary {
+                return Ok((Vec::new(), hwm, true));
             }
             return Err(last_err.unwrap_or_else(|| {
                 InternalSnafu {
@@ -2628,14 +2852,15 @@ impl ClusterClient {
                     cold_s3_key,
                 )
                 .await;
+            let hwm_hint = res.as_ref().ok().map(|(_, h)| *h);
             match classify(addr, *role, res) {
                 Ok(Some(out)) => return Ok(out),
-                Ok(None) => saw_empty_active_secondary = true,
+                Ok(None) => saw_empty_active_secondary = hwm_hint.or(saw_empty_active_secondary),
                 Err(e) => last_err = Some(e),
             }
         }
-        if saw_empty_active_secondary {
-            return Ok((Vec::new(), true));
+        if let Some(hwm) = saw_empty_active_secondary {
+            return Ok((Vec::new(), hwm, true));
         }
         Err(last_err.unwrap_or_else(|| {
             InternalSnafu {

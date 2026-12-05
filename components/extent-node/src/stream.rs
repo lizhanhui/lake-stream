@@ -1463,6 +1463,34 @@ impl Stream {
         self.inner.read().max_end_offset()
     }
 
+    /// Quorum-committed exclusive tail offset (High Watermark) for `epoch` on a Primary.
+    ///
+    /// For standalone (`RF = 1`) streams, equals `max_offset()`. For `RF >= 2`, bounds the
+    /// local frontier by `AckQueue::committed_end_offset(epoch)` (falling back to the epoch's
+    /// authoritative `start_offset` before any append in `epoch` reaches quorum), ensuring
+    /// readers and `QueryOffset` never expose un-quorumed local appends (`CARBON-001`).
+    pub fn quorum_committed_offset(&self, epoch: Epoch, standalone: bool) -> Offset {
+        let inner = self.inner.read();
+        let local_max = inner.max_end_offset().0;
+        if standalone {
+            return Offset(local_max);
+        }
+        let epoch_start = inner
+            .extents
+            .iter()
+            .find(|e| e.epoch == epoch)
+            .map(|e| e.start_offset.0)
+            .unwrap_or(inner.latest_evicted_end_offset);
+
+        let quorum_end = self
+            .ack_queue
+            .get()
+            .and_then(|aq| aq.committed_end_offset(epoch))
+            .map(|q| q.min(local_max))
+            .unwrap_or_else(|| epoch_start.min(local_max));
+        Offset(quorum_end)
+    }
+
     /// Closure-based access to an extent by ID. Returns `None` if the extent
     /// does not exist; otherwise applies `f` to the extent and returns `Some(R)`.
     ///

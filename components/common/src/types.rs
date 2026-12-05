@@ -195,6 +195,9 @@ pub enum Opcode {
     /// Return a `Draining` ExtentNode back to `Alive`.
     /// Flags: 0x00=request, 0x01=response, 0x80=error.
     UnisolateNode = 0x3C,
+    /// Delete a stream and its metadata from StreamManager.
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    DeleteStream = 0x3E,
 }
 
 impl Opcode {
@@ -227,6 +230,7 @@ impl Opcode {
             0x38 => Some(Opcode::DescribeNode),
             0x3A => Some(Opcode::IsolateNode),
             0x3C => Some(Opcode::UnisolateNode),
+            0x3E => Some(Opcode::DeleteStream),
             _ => None,
         }
     }

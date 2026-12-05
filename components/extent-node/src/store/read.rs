@@ -50,24 +50,64 @@ impl ExtentNodeStore {
         };
 
         // Fast path: zero-copy arena wire slice (drop papaya pin guard before any .await).
-        let (stream_found, in_memory_result, evicted_meta) = {
+        let (stream_found, high_watermark, in_memory_result, evicted_meta) = {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
-                    let mut res = stream.read_wire_slice(
-                        extent_id,
-                        offset,
-                        max_entries,
-                        max_offset,
-                        effective_max_bytes,
-                    );
+                    let cur_epoch = stream.epoch();
+                    let hwm = match self.primary_replica_at(stream_id, cur_epoch) {
+                        Some(replica) => {
+                            stream.quorum_committed_offset(cur_epoch, replica.is_standalone())
+                        }
+                        None => stream.max_offset(),
+                    };
+                    let extent_meta = stream
+                        .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()));
+
+                    // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
+                    // so readers never observe un-quorumed local appends.
+                    let active_primary_quorum_end =
+                        if let Some((ext_epoch, _, false)) = extent_meta
+                            && let Some(replica) = self.primary_replica_at(stream_id, ext_epoch)
+                            && !replica.is_standalone()
+                        {
+                            Some(stream.quorum_committed_offset(ext_epoch, false).0)
+                        } else {
+                            None
+                        };
+
+                    let mut res = if let Some(quorum_end) = active_primary_quorum_end {
+                        if offset.0 >= quorum_end {
+                            Ok((offset, 0, 0, bytes::Bytes::new()))
+                        } else {
+                            let clamped_max = if max_offset == 0 {
+                                quorum_end
+                            } else {
+                                max_offset.min(quorum_end)
+                            };
+                            stream.read_wire_slice(
+                                extent_id,
+                                offset,
+                                max_entries,
+                                clamped_max,
+                                effective_max_bytes,
+                            )
+                        }
+                    } else {
+                        stream.read_wire_slice(
+                            extent_id,
+                            offset,
+                            max_entries,
+                            max_offset,
+                            effective_max_bytes,
+                        )
+                    };
                     // CARBON-002: On an Active extent whose Secondary is quarantined at
                     // that epoch, reading at/beyond the frozen local frontier must error
                     // instead of returning a false empty EOF `Ok(vec![])`.
                     if max_entries > 0
                         && matches!(res, Ok((_, 0, _, _)))
-                        && let Some((ext_epoch, start_off, is_sealed)) = stream
-                            .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()))
+                        && let Some((ext_epoch, start_off, is_sealed)) = extent_meta
                         && !is_sealed
                         && offset.0 >= start_off
                         && (max_offset == 0 || offset.0 < max_offset)
@@ -85,9 +125,9 @@ impl ExtentNodeStore {
                     } else {
                         None
                     };
-                    (true, Some(res), evicted)
+                    (true, hwm, Some(res), evicted)
                 }
-                None => (false, None, None),
+                None => (false, Offset(max_offset), None, None),
             }
         };
 
@@ -106,6 +146,7 @@ impl ExtentNodeStore {
                     stream_id,
                     base_offset,
                     entry_count: emitted_count,
+                    high_watermark,
                 },
                 if wire_slice.is_empty() {
                     None
@@ -207,6 +248,7 @@ impl ExtentNodeStore {
                         stream_id,
                         base_offset: resp_base_offset,
                         entry_count: emitted.len() as u32,
+                        high_watermark,
                     },
                     if payload.is_empty() {
                         None
@@ -239,11 +281,17 @@ impl ExtentNodeStore {
             }
         };
 
+        let cur_epoch = stream.epoch();
+        let offset = match self.primary_replica_at(stream_id, cur_epoch) {
+            Some(replica) => stream.quorum_committed_offset(cur_epoch, replica.is_standalone()),
+            None => stream.max_offset(),
+        };
+
         Frame::new(
             VariableHeader::QueryOffsetResp {
                 request_id: frame.request_id(),
                 stream_id,
-                offset: stream.max_offset(),
+                offset,
             },
             None,
         )

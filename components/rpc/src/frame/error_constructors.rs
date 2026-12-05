@@ -311,6 +311,22 @@ impl Frame {
         )
     }
 
+    pub fn delete_stream_resp_error(
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::DeleteStreamRespError {
+                request_id,
+                stream_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn flush_extent_resp_error(
         request_id: u32,
         stream_id: StreamId,
@@ -502,6 +518,10 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::heal_replica_resp_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::DeleteStream {
+                request_id,
+                stream_id,
+            } => Self::delete_stream_resp_error(*request_id, *stream_id, error_code, message),
             VariableHeader::FlushExtent {
                 request_id,
                 stream_id,

@@ -393,6 +393,7 @@ impl Frame {
                     stream_id: StreamId(m.stream_id()),
                     base_offset: Offset(m.base_offset()),
                     entry_count: m.entry_count(),
+                    high_watermark: Offset(m.high_watermark()),
                 }
             }
             fb::Message::ReadRespError => {
@@ -1152,6 +1153,30 @@ impl Frame {
                     .message_as_heal_replica_resp_error()
                     .ok_or_else(missing)?;
                 VariableHeader::HealReplicaRespError {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                    error_code: from_fb_error_code(m.error_code())?,
+                }
+            }
+            fb::Message::DeleteStream => {
+                let m = meta.message_as_delete_stream().ok_or_else(missing)?;
+                VariableHeader::DeleteStream {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                }
+            }
+            fb::Message::DeleteStreamResp => {
+                let m = meta.message_as_delete_stream_resp().ok_or_else(missing)?;
+                VariableHeader::DeleteStreamResp {
+                    request_id: m.request_id(),
+                    stream_id: StreamId(m.stream_id()),
+                }
+            }
+            fb::Message::DeleteStreamRespError => {
+                let m = meta
+                    .message_as_delete_stream_resp_error()
+                    .ok_or_else(missing)?;
+                VariableHeader::DeleteStreamRespError {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
                     error_code: from_fb_error_code(m.error_code())?,

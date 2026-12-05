@@ -1,0 +1,16 @@
+[package]
+name = "protocol-kafka"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+anyhow = "1"
+tokio = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+futures-util = { workspace = true }
+uuid = { workspace = true }
+kafka-protocol = { workspace = true }
+common = { path = "../common" }
+broker-core = { path = "../broker-core" }

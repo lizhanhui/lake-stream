@@ -179,3 +179,33 @@ benchmark:
     limits:
       cpu: "2"
       memory: 4Gi
+
+broker:
+  # Stateless unified multi-protocol broker (Kafka MVP).
+  enabled: false
+  replicas: 2
+  kafkaPort: 9092
+  healthPort: 9812
+  clusterId: "lake-stream-cluster"
+  autoCreateTopicsEnable: true
+  defaultNumPartitions: 1
+  defaultReplicationFactor: 2
+  defaultStorageClass: 0
+  defaultTimestampType: 1
+  defaultRetentionMs: 604800000
+  maxMessageBytes: 1048588
+  heartbeatIntervalMs: 3000
+  brokerTtlMs: 10000
+  terminationGracePeriodSeconds: 30
+  prometheusScrapeAnnotations: true
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: "2"
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  affinity: {}
+  nodeSelector: {}
+  tolerations: []

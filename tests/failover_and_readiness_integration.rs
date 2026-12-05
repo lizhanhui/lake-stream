@@ -1872,6 +1872,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                                     stream_id,
                                     base_offset: offset,
                                     entry_count: (end - start) as u32,
+                                    high_watermark: Offset(total),
                                 },
                                 Some(buf.freeze()),
                             );

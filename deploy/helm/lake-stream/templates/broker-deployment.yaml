@@ -1,0 +1,125 @@
+{{- if .Values.broker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-broker
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: lake-broker
+spec:
+  replicas: {{ .Values.broker.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: lake-broker
+  template:
+    metadata:
+      labels:
+        {{- include "lake-stream.labels" . | nindent 8 }}
+        app.kubernetes.io/component: lake-broker
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-broker.yaml") . | sha256sum }}
+        {{- if and .Values.broker.prometheusScrapeAnnotations (gt (int .Values.broker.healthPort) 0) }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.broker.healthPort | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.broker.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.broker.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      {{- with .Values.broker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.broker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.broker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: lake-broker
+          image: {{ include "lake-stream.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "/etc/lake-broker/entrypoint.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: kafka
+              containerPort: {{ .Values.broker.kafkaPort }}
+            {{- if gt (int .Values.broker.healthPort) 0 }}
+            - name: health
+              containerPort: {{ .Values.broker.healthPort }}
+            {{- end }}
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "lake-stream.mysqlSecretName" . }}
+                  key: {{ .Values.mysql.existingSecretPasswordKey }}
+          volumeMounts:
+            - name: entrypoint
+              mountPath: /etc/lake-broker
+              readOnly: true
+          {{- if gt (int .Values.broker.healthPort) 0 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- end }}
+          {{- with .Values.broker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: entrypoint
+          configMap:
+            name: {{ .Release.Name }}-broker-entrypoint
+            defaultMode: 0755
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-broker
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: lake-broker
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: lake-broker
+  ports:
+    - name: kafka
+      port: {{ .Values.broker.kafkaPort }}
+      targetPort: kafka
+    {{- if gt (int .Values.broker.healthPort) 0 }}
+    - name: health
+      port: {{ .Values.broker.healthPort }}
+      targetPort: health
+    {{- end }}
+{{- end }}

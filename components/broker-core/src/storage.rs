@@ -1,0 +1,587 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use client::{AppendEntryInput, ClusterClient};
+use common::errors::StorageError;
+use common::hasher::IdentityBuildHasher;
+use common::types::{ExtentInfo, ExtentState, Offset, StreamId, TimestampType};
+use parking_lot::RwLock;
+use tokio::sync::watch;
+
+use crate::errors::{BrokerError, OffsetOutOfRangeSnafu};
+use crate::metrics::BrokerMetrics;
+use crate::record_batch::{ValidatedRecordBatch, patch_record_batch_for_fetch};
+
+/// Max entries requested per single LakeStream `Read` RPC when fulfilling a Kafka `Fetch`.
+const MAX_FETCH_ENTRIES_PER_READ: u32 = 4096;
+/// TTL before refreshing `trim_offset` from StreamManager on cache hit.
+const TRIM_REFRESH_TTL: Duration = Duration::from_secs(30);
+/// Maximum cached historical (Sealed/Flushed) extents per partition.
+const MAX_CACHED_SEALED_EXTENTS: usize = 32;
+
+/// Cached extent topology for a single LakeStream partition stream.
+#[derive(Debug, Default)]
+struct CachedPartitionState {
+    active_extent: Option<ExtentInfo>,
+    sealed_extents: Vec<ExtentInfo>,
+    trim_offset: u64,
+    high_watermark: u64,
+    trim_refreshed_at: Option<Instant>,
+}
+
+impl CachedPartitionState {
+    fn find_covering_extent(&self, offset: u64) -> Option<ExtentInfo> {
+        if let Some(ref active) = self.active_extent
+            && offset >= active.start_offset
+        {
+            return Some(active.clone());
+        }
+        self.sealed_extents
+            .iter()
+            .find(|e| offset >= e.start_offset && offset < e.end_offset)
+            .cloned()
+    }
+
+    fn record_extent(&mut self, info: ExtentInfo) {
+        if info.state == ExtentState::Active {
+            self.active_extent = Some(info);
+            return;
+        }
+        // Replace existing entry for the same extent_id or insert sorted.
+        if let Some(slot) = self
+            .sealed_extents
+            .iter_mut()
+            .find(|e| e.extent_id == info.extent_id)
+        {
+            *slot = info;
+        } else {
+            self.sealed_extents.push(info);
+            self.sealed_extents.sort_by_key(|e| e.start_offset);
+            if self.sealed_extents.len() > MAX_CACHED_SEALED_EXTENTS {
+                let excess = self.sealed_extents.len() - MAX_CACHED_SEALED_EXTENTS;
+                self.sealed_extents.drain(0..excess);
+            }
+        }
+    }
+
+    fn invalidate_extent(&mut self, extent_id: u32) {
+        if let Some(ref active) = self.active_extent
+            && active.extent_id == extent_id
+        {
+            self.active_extent = None;
+        }
+        self.sealed_extents.retain(|e| e.extent_id != extent_id);
+    }
+}
+
+/// Result of appending one or more validated `RecordBatch v2` frames to a partition.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendPartitionResult {
+    pub base_offset: i64,
+    pub next_offset: i64,
+    pub log_append_time_ms: Option<i64>,
+    pub log_start_offset: i64,
+}
+
+/// Result of fetching patched Kafka `RecordBatch v2` bytes from a partition.
+#[derive(Debug, Clone)]
+pub struct FetchPartitionResult {
+    pub records: Bytes,
+    pub high_watermark: i64,
+    pub log_start_offset: i64,
+}
+
+/// Manages partition-level data plane operations against LakeStream:
+/// - Lock-free `PartitionExtentCache` (`papaya::HashMap`) eliminating per-Fetch SM/MySQL `Seek`s
+/// - In-memory `PartitionNotifier` (`tokio::sync::watch`) for sub-millisecond Fetch long-poll wakeups
+/// - Zero-decompression `RecordBatch v2` append & header-patched Fetch
+pub struct PartitionLogManager {
+    cluster_client: Arc<ClusterClient>,
+    metrics: Arc<BrokerMetrics>,
+    extent_cache: papaya::HashMap<StreamId, Arc<RwLock<CachedPartitionState>>, IdentityBuildHasher>,
+    notifiers: papaya::HashMap<StreamId, Arc<watch::Sender<u64>>, IdentityBuildHasher>,
+}
+
+impl PartitionLogManager {
+    pub fn new(cluster_client: Arc<ClusterClient>, metrics: Arc<BrokerMetrics>) -> Self {
+        Self {
+            cluster_client,
+            metrics,
+            extent_cache: papaya::HashMap::with_hasher(IdentityBuildHasher),
+            notifiers: papaya::HashMap::with_hasher(IdentityBuildHasher),
+        }
+    }
+
+    pub fn cluster_client(&self) -> &Arc<ClusterClient> {
+        &self.cluster_client
+    }
+
+    fn get_or_init_cache(&self, stream_id: StreamId) -> Arc<RwLock<CachedPartitionState>> {
+        let guard = self.extent_cache.pin();
+        if let Some(entry) = guard.get(&stream_id) {
+            return entry.clone();
+        }
+        let fresh = Arc::new(RwLock::new(CachedPartitionState::default()));
+        match guard.try_insert(stream_id, fresh.clone()) {
+            Ok(_) => fresh,
+            Err(existing) => existing.current.clone(),
+        }
+    }
+
+    fn get_or_init_notifier(&self, stream_id: StreamId) -> Arc<watch::Sender<u64>> {
+        let guard = self.notifiers.pin();
+        if let Some(tx) = guard.get(&stream_id) {
+            return tx.clone();
+        }
+        let (tx, _) = watch::channel(0u64);
+        let tx = Arc::new(tx);
+        match guard.try_insert(stream_id, tx.clone()) {
+            Ok(_) => tx,
+            Err(existing) => existing.current.clone(),
+        }
+    }
+
+    /// Subscribe to local append notifications for long-polling Kafka `Fetch`.
+    pub fn subscribe(&self, stream_id: StreamId) -> watch::Receiver<u64> {
+        self.get_or_init_notifier(stream_id).subscribe()
+    }
+
+    /// Notify local long-polling `Fetch` waiters that `new_hwm` is now quorum-committed.
+    pub fn notify_offset(&self, stream_id: StreamId, new_hwm: u64) {
+        let tx = self.get_or_init_notifier(stream_id);
+        tx.send_if_modified(|cur| {
+            if new_hwm > *cur {
+                *cur = new_hwm;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Drop cached state for a deleted partition stream.
+    pub fn evict_stream(&self, stream_id: StreamId) {
+        self.extent_cache.pin().remove(&stream_id);
+        self.notifiers.pin().remove(&stream_id);
+    }
+
+    /// Append one or more validated `RecordBatch v2` frames to `stream_id` (quorum-durable).
+    pub async fn append_record_batches(
+        &self,
+        stream_id: StreamId,
+        timestamp_type: TimestampType,
+        batches: Vec<ValidatedRecordBatch>,
+    ) -> Result<AppendPartitionResult, BrokerError> {
+        let batch_count = batches.len() as u64;
+        let total_bytes: u64 = batches.iter().map(|b| b.raw.len() as u64).sum();
+
+        let entries: Vec<AppendEntryInput> = batches
+            .into_iter()
+            .map(|b| AppendEntryInput {
+                payload: b.raw,
+                offset_span: b.offset_span,
+                timestamp_ms: b.timestamp_ms,
+            })
+            .collect();
+
+        let res = self.cluster_client.append_entries(stream_id, &entries).await?;
+        let base_offset = res.base_offset.0;
+        let next_offset = base_offset.saturating_add(res.offset_span as u64);
+
+        let cache = self.get_or_init_cache(stream_id);
+        let log_start_offset = {
+            let mut state = cache.write();
+            if next_offset > state.high_watermark {
+                state.high_watermark = next_offset;
+            }
+            state.trim_offset
+        };
+
+        self.notify_offset(stream_id, next_offset);
+        self.metrics
+            .produce_batches_total
+            .fetch_add(batch_count, Ordering::Relaxed);
+        self.metrics
+            .produce_bytes_total
+            .fetch_add(total_bytes, Ordering::Relaxed);
+
+        let log_append_time_ms = if timestamp_type == TimestampType::LogAppendTime {
+            Some(res.timestamp_ms as i64)
+        } else {
+            None
+        };
+
+        Ok(AppendPartitionResult {
+            base_offset: base_offset as i64,
+            next_offset: next_offset as i64,
+            log_append_time_ms,
+            log_start_offset: log_start_offset as i64,
+        })
+    }
+
+    /// Fetch up to `max_bytes` of patched `RecordBatch v2` bytes starting at `fetch_offset`.
+    ///
+    /// Hot-tail and cached historical/S3 reads execute with **0 StreamManager / MySQL calls**,
+    /// refreshing from `StreamManager::Seek` only on cache miss, autonomous extent rollover,
+    /// or replica failure.
+    pub async fn fetch_partition(
+        &self,
+        stream_id: StreamId,
+        timestamp_type: TimestampType,
+        leader_epoch: i32,
+        fetch_offset: i64,
+        max_bytes: usize,
+    ) -> Result<FetchPartitionResult, BrokerError> {
+        if fetch_offset < 0 {
+            let trim = self.get_or_refresh_trim_offset(stream_id).await.unwrap_or(0);
+            let hwm = self
+                .cluster_client
+                .query_primary_offset(stream_id)
+                .await
+                .map(|o| o.0)
+                .unwrap_or(trim);
+            return OffsetOutOfRangeSnafu {
+                offset: fetch_offset,
+                low: trim as i64,
+                high: hwm as i64,
+            }
+            .fail();
+        }
+
+        let cache = self.get_or_init_cache(stream_id);
+        let mut cursor = fetch_offset as u64;
+        let effective_max_bytes = max_bytes.max(1);
+        let mut out = BytesMut::new();
+        let mut observed_hwm: u64 = 0;
+        let mut log_start_offset = { cache.read().trim_offset };
+
+        if cursor < log_start_offset {
+            let hwm = self.resolve_hwm_and_trim(stream_id, &cache).await?.0;
+            let trim = cache.read().trim_offset;
+            return OffsetOutOfRangeSnafu {
+                offset: fetch_offset,
+                low: trim as i64,
+                high: hwm as i64,
+            }
+            .fail();
+        }
+
+        // Loop across extent boundaries until `max_bytes` is filled or we reach the active tail.
+        for _hop in 0..8 {
+            if !out.is_empty() && out.len() >= effective_max_bytes {
+                break;
+            }
+            let remaining_bytes = effective_max_bytes.saturating_sub(out.len()).max(1);
+            let req_max_bytes = remaining_bytes.min(u32::MAX as usize) as u32;
+
+            let cached_ext = { cache.read().find_covering_extent(cursor) };
+            let (records, hwm, reached_tail) = match cached_ext {
+                Some(ext) => {
+                    self.metrics
+                        .extent_cache_hits_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    match self
+                        .cluster_client
+                        .read_extent_bounded(
+                            stream_id,
+                            &ext,
+                            Offset(cursor),
+                            MAX_FETCH_ENTRIES_PER_READ,
+                            req_max_bytes,
+                        )
+                        .await
+                    {
+                        Ok((recs, hwm, tail)) => {
+                            // Detect autonomous within-epoch rollover on cached Active extent:
+                            // Primary sealed `ext` and advanced onto `ext + 1`, so `ext` returned
+                            // empty while Primary's stream HWM is strictly above `cursor`.
+                            let rollover_detected = ext.state == ExtentState::Active
+                                && recs.is_empty()
+                                && hwm.0 > cursor;
+                            if rollover_detected {
+                                cache.write().invalidate_extent(ext.extent_id);
+                                self.seek_and_read(
+                                    stream_id,
+                                    &cache,
+                                    cursor,
+                                    req_max_bytes,
+                                    out.is_empty(),
+                                )
+                                .await?
+                            } else if ext.state == ExtentState::Active
+                                && recs.is_empty()
+                                && cursor > hwm.0
+                            {
+                                // Double-check before returning OffsetOutOfRange in case of epoch failover.
+                                cache.write().invalidate_extent(ext.extent_id);
+                                self.seek_and_read(
+                                    stream_id,
+                                    &cache,
+                                    cursor,
+                                    req_max_bytes,
+                                    out.is_empty(),
+                                )
+                                .await?
+                            } else {
+                                (recs, hwm, tail)
+                            }
+                        }
+                        Err(_) => {
+                            // Replica died, extent flushed/evicted, or stale metadata: refresh via Seek.
+                            cache.write().invalidate_extent(ext.extent_id);
+                            self.seek_and_read(
+                                stream_id,
+                                &cache,
+                                cursor,
+                                req_max_bytes,
+                                out.is_empty(),
+                            )
+                            .await?
+                        }
+                    }
+                }
+                None => {
+                    self.seek_and_read(stream_id, &cache, cursor, req_max_bytes, out.is_empty())
+                        .await?
+                }
+            };
+
+            observed_hwm = observed_hwm.max(hwm.0);
+            if records.is_empty() {
+                break;
+            }
+
+            let mut hit_byte_cap = false;
+            for rec in records {
+                // KIP-74: always emit at least one complete RecordBatch even if it exceeds max_bytes.
+                if !out.is_empty() && out.len() + rec.payload.len() > effective_max_bytes {
+                    hit_byte_cap = true;
+                    break;
+                }
+                patch_record_batch_for_fetch(
+                    &rec.payload,
+                    rec.offset.0 as i64,
+                    leader_epoch,
+                    timestamp_type,
+                    rec.timestamp_ms as i64,
+                    &mut out,
+                )?;
+                cursor = rec.next_offset().0;
+                observed_hwm = observed_hwm.max(cursor);
+            }
+
+            if reached_tail || hit_byte_cap {
+                break;
+            }
+        }
+
+        // Refresh cached HWM & trim offset metadata.
+        {
+            let mut state = cache.write();
+            if observed_hwm > state.high_watermark {
+                state.high_watermark = observed_hwm;
+            } else {
+                observed_hwm = state.high_watermark;
+            }
+            log_start_offset = state.trim_offset;
+        }
+
+        // If the first fetch returned empty and cursor > hwm, enforce Kafka OFFSET_OUT_OF_RANGE.
+        if out.is_empty() && (fetch_offset as u64) > observed_hwm {
+            let (hwm, trim) = self.resolve_hwm_and_trim(stream_id, &cache).await?;
+            if (fetch_offset as u64) > hwm || (fetch_offset as u64) < trim {
+                return OffsetOutOfRangeSnafu {
+                    offset: fetch_offset,
+                    low: trim as i64,
+                    high: hwm as i64,
+                }
+                .fail();
+            }
+            observed_hwm = hwm;
+            log_start_offset = trim;
+        }
+
+        let bytes = out.freeze();
+        self.metrics
+            .fetch_bytes_total
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+
+        Ok(FetchPartitionResult {
+            records: bytes,
+            high_watermark: observed_hwm as i64,
+            log_start_offset: log_start_offset as i64,
+        })
+    }
+
+    /// Cache-miss path: resolve covering extent via `StreamManager::Seek`, populate cache, and read.
+    async fn seek_and_read(
+        &self,
+        stream_id: StreamId,
+        cache: &Arc<RwLock<CachedPartitionState>>,
+        cursor: u64,
+        req_max_bytes: u32,
+        is_first_hop: bool,
+    ) -> Result<(Vec<common::types::StreamRecord>, Offset, bool), BrokerError> {
+        self.metrics
+            .extent_cache_misses_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        match self.cluster_client.seek_extent(stream_id, Offset(cursor)).await {
+            Ok(ext_info) => {
+                cache.write().record_extent(ext_info.clone());
+                let (recs, hwm, tail) = self
+                    .cluster_client
+                    .read_extent_bounded(
+                        stream_id,
+                        &ext_info,
+                        Offset(cursor),
+                        MAX_FETCH_ENTRIES_PER_READ,
+                        req_max_bytes,
+                    )
+                    .await?;
+                Ok((recs, hwm, tail))
+            }
+            Err(StorageError::InvalidOffset { .. }) => {
+                let (hwm, trim) = self.resolve_hwm_and_trim(stream_id, cache).await?;
+                if cursor == hwm && cursor >= trim {
+                    return Ok((Vec::new(), Offset(hwm), true));
+                }
+                if !is_first_hop {
+                    return Ok((Vec::new(), Offset(hwm), true));
+                }
+                OffsetOutOfRangeSnafu {
+                    offset: cursor as i64,
+                    low: trim as i64,
+                    high: hwm as i64,
+                }
+                .fail()
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn resolve_hwm_and_trim(
+        &self,
+        stream_id: StreamId,
+        cache: &Arc<RwLock<CachedPartitionState>>,
+    ) -> Result<(u64, u64), BrokerError> {
+        let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
+        let trim = self.get_or_refresh_trim_offset(stream_id).await?;
+        {
+            let mut state = cache.write();
+            state.high_watermark = state.high_watermark.max(hwm);
+            state.trim_offset = trim;
+        }
+        Ok((hwm, trim))
+    }
+
+    async fn get_or_refresh_trim_offset(&self, stream_id: StreamId) -> Result<u64, BrokerError> {
+        let cache = self.get_or_init_cache(stream_id);
+        {
+            let state = cache.read();
+            if let Some(at) = state.trim_refreshed_at
+                && at.elapsed() < TRIM_REFRESH_TTL
+            {
+                return Ok(state.trim_offset);
+            }
+        }
+        let trim = self.cluster_client.stream_trim_offset(stream_id).await?;
+        {
+            let mut state = cache.write();
+            state.trim_offset = trim;
+            state.trim_refreshed_at = Some(Instant::now());
+        }
+        Ok(trim)
+    }
+
+    /// Kafka `ListOffsets` resolution:
+    /// - `-2` (`EARLIEST`): returns `(trim_offset, -1)`
+    /// - `-1` (`LATEST`): returns `(quorum_high_watermark, -1)`
+    /// - `>= 0` (by timestamp): delegates to `ClusterClient::lookup_timestamp`
+    pub async fn lookup_offset(
+        &self,
+        stream_id: StreamId,
+        timestamp_req: i64,
+    ) -> Result<(i64 /* offset */, i64 /* timestamp */), BrokerError> {
+        match timestamp_req {
+            -2 => {
+                // Force fresh trim_offset read for ListOffsets(EARLIEST).
+                let trim = self.cluster_client.stream_trim_offset(stream_id).await?;
+                let cache = self.get_or_init_cache(stream_id);
+                {
+                    let mut state = cache.write();
+                    state.trim_offset = trim;
+                    state.trim_refreshed_at = Some(Instant::now());
+                }
+                Ok((trim as i64, -1))
+            }
+            -1 => {
+                let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
+                let cache = self.get_or_init_cache(stream_id);
+                {
+                    let mut state = cache.write();
+                    state.high_watermark = state.high_watermark.max(hwm);
+                }
+                Ok((hwm as i64, -1))
+            }
+            ts if ts >= 0 => {
+                let res = self
+                    .cluster_client
+                    .lookup_timestamp(stream_id, ts as u64)
+                    .await?;
+                match res.matched_timestamp_ms {
+                    Some(matched_ts) => Ok((res.offset.0 as i64, matched_ts as i64)),
+                    None => Ok((-1, -1)),
+                }
+            }
+            other => crate::errors::InvalidConfigSnafu {
+                message: format!("unsupported ListOffsets timestamp {other}"),
+            }
+            .fail(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::types::{Epoch, ReplicaDetail};
+
+    fn make_extent(id: u32, start: u64, end: u64, state: ExtentState) -> ExtentInfo {
+        ExtentInfo {
+            extent_id: id,
+            start_offset: start,
+            end_offset: end,
+            state,
+            epoch: Epoch(1),
+            replicas: vec![ReplicaDetail {
+                node_addr: "127.0.0.1:9801".to_string(),
+                role: 0,
+                is_alive: true,
+            }],
+            s3_key: None,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+        }
+    }
+
+    #[test]
+    fn cached_partition_state_extent_lookup_and_invalidation() {
+        let mut st = CachedPartitionState::default();
+        st.record_extent(make_extent(1, 0, 100, ExtentState::Flushed));
+        st.record_extent(make_extent(2, 100, 200, ExtentState::Sealed));
+        st.record_extent(make_extent(3, 200, 200, ExtentState::Active));
+
+        assert_eq!(st.find_covering_extent(0).unwrap().extent_id, 1);
+        assert_eq!(st.find_covering_extent(99).unwrap().extent_id, 1);
+        assert_eq!(st.find_covering_extent(150).unwrap().extent_id, 2);
+        assert_eq!(st.find_covering_extent(200).unwrap().extent_id, 3);
+        assert_eq!(st.find_covering_extent(500).unwrap().extent_id, 3);
+
+        st.invalidate_extent(3);
+        assert!(st.find_covering_extent(200).is_none());
+        assert_eq!(st.find_covering_extent(150).unwrap().extent_id, 2);
+    }
+}

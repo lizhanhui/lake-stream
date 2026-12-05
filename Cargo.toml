@@ -9,6 +9,8 @@ members = [
     "components/server",
     "components/extent-node",
     "components/stream-manager",
+    "components/broker-core",
+    "components/protocol-kafka",
 ]
 
 [workspace.dependencies]
@@ -48,6 +50,9 @@ env_logger = { version = "0.11" }
 zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
 flatbuffers = "25.2.10"
+kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "gzip", "snappy", "lz4", "zstd"] }
+crc32c = "0.6"
+uuid = { version = "1", features = ["v4"] }
 
 [workspace.package]
 version = "0.17.0"
@@ -79,6 +84,8 @@ stream-manager = { path = "components/stream-manager" }
 server = { path = "components/server" }
 client = { path = "components/client" }
 rpc = { path = "components/rpc" }
+broker-core = { path = "components/broker-core" }
+protocol-kafka = { path = "components/protocol-kafka" }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }
@@ -97,6 +104,9 @@ snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 env_logger = { workspace = true }
 crc32fast = { workspace = true }
+kafka-protocol = { workspace = true }
+uuid = { workspace = true }
+confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }
 
 [[bench]]
 name = "concurrent_multi_stream"
