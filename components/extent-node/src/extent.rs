@@ -1714,8 +1714,11 @@ impl Extent {
                     break;
                 }
                 // Match entries whose range overlaps `[lo_offset, readable_end)`.
+                // Clamp the returned offset to `lo_offset` so a mid-batch `min_offset`
+                // never returns an offset below the requested lower bound (follow-up
+                // floor-aligned `read` still resolves the full containing batch).
                 if next_offset > lo_offset && ts >= target_ts {
-                    return Some((Offset(cur_offset), ts));
+                    return Some((Offset(cur_offset.max(lo_offset)), ts));
                 }
                 pos = next_pos;
                 cur_offset = next_offset;
@@ -2688,5 +2691,16 @@ mod tests {
         assert_eq!(ext.timestamp_bounds_up_to(16), Some((5000, 5000)));
         assert_eq!(ext.timestamp_bounds_up_to(32), Some((5000, 5000)));
         assert_eq!(ext.timestamp_bounds_up_to(33), Some((5000, 5000)));
+
+        // Mid-batch min_offset inside a multi-offset batch must clamp the returned offset
+        // to min_offset rather than returning the batch base (< min_offset).
+        let ext_batch = Extent::with_capacity(ExtentId(10), Offset(0), 4096, Epoch(1));
+        ext_batch
+            .append_entry(Bytes::from_static(b"batch-0"), 100, 5000)
+            .unwrap();
+        assert_eq!(
+            ext_batch.lookup_timestamp_in_range(50, u64::MAX, 4000),
+            Some((Offset(50), 5000))
+        );
     }
 }

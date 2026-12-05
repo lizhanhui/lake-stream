@@ -1167,12 +1167,15 @@ impl S3ReadCache {
             let block_records = &loaded[0];
             // Linear scan over this single ~128 KiB Data Block handles both monotonic
             // LogAppendTime and out-of-order CreateTime with 100% precision.
+            // Clamp to `lo_offset` so a mid-batch `min_offset` never returns an offset
+            // below the requested lower bound (floor-aligned cold reads resolve the batch).
             if let Some(rec) = block_records.iter().find(|r| {
                 let entry_end = r.rel_offset.saturating_add(r.offset_span);
                 entry_end > lo_rel && entry_end <= hi_rel && r.timestamp_ms >= target_ts
             }) {
+                let matched_offset = (footer.start_offset + rec.rel_offset as u64).max(lo_offset);
                 return Ok(S3TimestampLookup::Found {
-                    offset: Offset(footer.start_offset + rec.rel_offset as u64),
+                    offset: Offset(matched_offset),
                     timestamp_ms: rec.timestamp_ms,
                 });
             }
@@ -2433,6 +2436,20 @@ mod tests {
             S3TimestampLookup::Found {
                 offset: Offset(1660),
                 timestamp_ms: 4500,
+            }
+        );
+
+        // 4. Mid-batch min_offset=1050 inside entry [1000..1100) (ts=5000) must clamp the
+        //    returned offset to 1050 rather than returning batch base 1000 (< min_offset).
+        let r_mid_batch = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 1050, 0, 4000)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_mid_batch,
+            S3TimestampLookup::Found {
+                offset: Offset(1050),
+                timestamp_ms: 5000,
             }
         );
     }
