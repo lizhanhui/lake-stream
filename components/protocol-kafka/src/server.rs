@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
-use crate::codec::{read_kafka_frame, write_kafka_frame};
+use crate::codec::{FirstRead, read_first_kafka_frame, read_kafka_frame, write_kafka_frame};
 use crate::dispatch::dispatch_request;
 
 /// Maximum concurrent pipelined requests in flight per Kafka TCP connection.
@@ -173,6 +173,8 @@ async fn serve_connection(
     let (mut reader, mut writer) = stream.into_split();
     let mut in_flight: FuturesOrdered<InFlightFuture> = FuturesOrdered::new();
     let mut read_eof = *shutdown_rx.borrow();
+    let mut first_read = true;
+    let mut allow_forward = true;
 
     loop {
         if read_eof && in_flight.is_empty() {
@@ -181,19 +183,35 @@ async fn serve_connection(
 
         tokio::select! {
             // Read next request frame when not draining and pipeline has capacity.
-            frame_res = read_kafka_frame(&mut reader, max_request_bytes),
-                if !read_eof && in_flight.len() < MAX_IN_FLIGHT_PER_CONN =>
+            // On the very first read of a connection, detect `INTERNAL_FORWARD_MAGIC` to cap
+            // broker-to-broker coordinator forwarding to strictly 1 hop (`KB2-002`).
+            frame_res = async {
+                if first_read {
+                    read_first_kafka_frame(&mut reader, max_request_bytes).await
+                } else {
+                    match read_kafka_frame(&mut reader, max_request_bytes).await {
+                        Ok(Some(raw)) => Ok(FirstRead::Frame(raw)),
+                        Ok(None) => Ok(FirstRead::Eof),
+                        Err(e) => Err(e),
+                    }
+                }
+            }, if !read_eof && in_flight.len() < MAX_IN_FLIGHT_PER_CONN =>
             {
+                first_read = false;
                 match frame_res {
-                    Ok(Some(raw)) => {
+                    Ok(FirstRead::ForwardedHop) => {
+                        allow_forward = false;
+                    }
+                    Ok(FirstRead::Frame(raw)) => {
                         let req_ctx = ctx.clone();
                         let host = client_host.clone();
+                        let can_fwd = allow_forward;
                         let fut: InFlightFuture = Box::pin(async move {
-                            dispatch_request(&req_ctx, raw, &host).await
+                            dispatch_request(&req_ctx, raw, &host, can_fwd).await
                         });
                         in_flight.push_back(fut);
                     }
-                    Ok(None) => {
+                    Ok(FirstRead::Eof) => {
                         read_eof = true;
                     }
                     Err(e) => {

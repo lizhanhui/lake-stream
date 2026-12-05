@@ -6856,7 +6856,7 @@ async fn crb_003_append_batch_rejects_oversized_entry_without_partial_commit_or_
 /// `Read` and `QueryOffset` (returning `high_watermark = 0` and 0 entries) until a Secondary
 /// `Watermark` advances the quorum-committed frontier in `AckQueue`.
 #[tokio::test]
-async fn kb001_rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_watermark() {
+async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_watermark() {
     let store = Arc::new(ExtentNodeStore::new());
     let stream_id = StreamId(777);
     let epoch = Epoch(1);
@@ -7024,12 +7024,33 @@ async fn kb001_rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_w
         other => panic!("expected ReadResp, got {other:?}"),
     }
 
-    // DeleteStream evicts in-memory stream and replica state immediately (`KB-004`).
-    let del_resp = store
+    // DeleteStream fails closed if S3 keys are requested on an EN without S3 configured (`KB2-003`).
+    let del_s3_fail = store
         .handle_frame(
             Frame::new(
                 VariableHeader::DeleteStream {
                     request_id: 7,
+                    stream_id,
+                    s3_keys: vec![format!("default/data/{}/0_3.dat", stream_id.0)],
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        del_s3_fail.is_error_response(),
+        "DeleteStream must fail closed when S3 keys cannot be deleted"
+    );
+    assert!(store.streams.pin().get(&stream_id).is_some());
+
+    // DeleteStream with empty S3 keys evicts in-memory stream and replica state immediately (`KB-004`).
+    let del_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::DeleteStream {
+                    request_id: 8,
                     stream_id,
                     s3_keys: Vec::new(),
                 },

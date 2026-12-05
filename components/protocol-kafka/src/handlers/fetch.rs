@@ -183,17 +183,39 @@ async fn execute_fetch_pass(
             }
             Ok((topic, stream_id)) => {
                 // If total response budget is already exhausted after returning >= 1 batch,
-                // return empty records for remaining partitions without reading them.
+                // return empty records while still publishing real `high_watermark` and
+                // `log_start_offset` so the client knows unread data remains (`KB2-001`).
                 if total_bytes >= max_bytes && total_bytes > 0 {
-                    let mut pd = PartitionData::default()
-                        .with_partition_index(item.partition_index)
-                        .with_error_code(error_codes::NONE)
-                        .with_high_watermark(item.fetch_offset)
-                        .with_last_stable_offset(item.fetch_offset)
-                        .with_records(Some(Bytes::new()));
-                    if api_version >= 5 {
-                        pd = pd.with_log_start_offset(0);
-                    }
+                    let pd = match ctx.log_manager.partition_bounds(*stream_id).await {
+                        Ok((log_start_offset, high_watermark)) => {
+                            let mut pd = PartitionData::default()
+                                .with_partition_index(item.partition_index)
+                                .with_error_code(error_codes::NONE)
+                                .with_high_watermark(high_watermark)
+                                .with_last_stable_offset(high_watermark)
+                                .with_records(Some(Bytes::new()));
+                            if api_version >= 5 {
+                                pd = pd.with_log_start_offset(log_start_offset);
+                            }
+                            if api_version >= 4 {
+                                pd = pd.with_aborted_transactions(Some(Vec::new()));
+                            }
+                            pd
+                        }
+                        Err(e) => {
+                            has_error = true;
+                            let mut pd = PartitionData::default()
+                                .with_partition_index(item.partition_index)
+                                .with_error_code(error_codes::broker_error_to_kafka_code(&e))
+                                .with_high_watermark(-1)
+                                .with_last_stable_offset(-1)
+                                .with_records(None);
+                            if api_version >= 5 {
+                                pd = pd.with_log_start_offset(-1);
+                            }
+                            pd
+                        }
+                    };
                     per_topic[item.topic_idx].push(pd);
                     continue;
                 }

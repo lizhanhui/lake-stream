@@ -167,6 +167,16 @@ impl PartitionLogManager {
         });
     }
 
+    /// Return the authoritative `(log_start_offset, high_watermark)` for `stream_id`
+    /// without reading records (used for byte-capped Fetch partitions, `KB2-001`).
+    pub async fn partition_bounds(&self, stream_id: StreamId) -> Result<(i64, i64), BrokerError> {
+        let trim = self.get_or_refresh_trim_offset(stream_id).await?;
+        let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
+        let cache = self.get_or_init_cache(stream_id);
+        cache.write().high_watermark = hwm;
+        Ok((trim as i64, hwm as i64))
+    }
+
     /// Return the latest observed LakeStream epoch for `stream_id` (defaults to 1 before first observation).
     pub fn cached_leader_epoch(&self, stream_id: StreamId) -> i32 {
         let guard = self.extent_cache.pin();
@@ -292,9 +302,8 @@ impl PartitionLogManager {
         let mut out = BytesMut::new();
         // Only populated from an Active Primary read (never from a Sealed/Flushed extent bound).
         let mut authoritative_hwm: Option<u64> = None;
-        let mut observed_epoch: i32 = cache.read().leader_epoch.max(1);
-
         // Loop across extent boundaries until `max_bytes` is filled or we reach the active tail.
+        let mut max_observed_epoch: i32 = cache.read().leader_epoch.max(1);
         for _hop in 0..8 {
             if !out.is_empty() && out.len() >= effective_max_bytes {
                 break;
@@ -364,9 +373,13 @@ impl PartitionLogManager {
                 }
             };
 
-            if ext_epoch > 0 {
-                observed_epoch = ext_epoch;
-            }
+            // KB2-004: Keep cached leader_epoch monotonic so historical extent reads never lower it.
+            let batch_epoch = if ext_epoch > 0 {
+                max_observed_epoch = max_observed_epoch.max(ext_epoch);
+                ext_epoch
+            } else {
+                max_observed_epoch
+            };
             if ext_state == ExtentState::Active {
                 authoritative_hwm = Some(resp_hwm.0);
             }
@@ -385,7 +398,7 @@ impl PartitionLogManager {
                 patch_record_batch_for_fetch(
                     &rec.payload,
                     rec.offset.0 as i64,
-                    observed_epoch,
+                    batch_epoch,
                     timestamp_type,
                     rec.timestamp_ms as i64,
                     &mut out,
@@ -405,12 +418,13 @@ impl PartitionLogManager {
             None => self.cluster_client.query_primary_offset(stream_id).await?.0,
         };
 
-        // Replace cached HWM with authoritative Primary truth (never latch upward past a real lower HWM).
+        // Replace cached HWM with authoritative Primary truth (never latch upward past a real lower HWM),
+        // while keeping `leader_epoch` strictly monotonic (`KB2-004`).
         {
             let mut state = cache.write();
             state.high_watermark = final_hwm;
-            if observed_epoch > 0 {
-                state.leader_epoch = observed_epoch;
+            if max_observed_epoch > state.leader_epoch {
+                state.leader_epoch = max_observed_epoch;
             }
         }
 
@@ -434,7 +448,7 @@ impl PartitionLogManager {
             records: bytes,
             high_watermark: final_hwm as i64,
             log_start_offset: log_start_offset as i64,
-            leader_epoch: observed_epoch,
+            leader_epoch: max_observed_epoch,
         })
     }
 
