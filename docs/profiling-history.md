@@ -343,7 +343,7 @@ Profiled at `b2da499` (including `CARBON-015`, 12-byte monotonic `LogAppendTime`
 
 ---
 
-## `v0.15.0+` Baseline (`b4480d8`, Superseded by `v0.16.0` / `f31a094`)
+## `v0.15.0+` Baseline (`b4480d8`, Superseded by `v0.17.0` / `f31a094`)
 
 Profiled at `b4480d8` (including `CARBON-015`, 12-byte monotonic `LogAppendTime` record timestamps, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, proactive Primary `HealReplica` `0x1D`, and failover RTO optimizations; prior to universal 16-byte `RecordBatch` framing, per-stream `TimestampType`, and interleaved 4 KiB `SparseExtentIndex`).
 

@@ -1,6 +1,6 @@
 # Lake Stream Service Level Agreement (SLA): Failover, RTO & RPO
 
-This document defines the **Recovery Time Objective (RTO)** and **Recovery Point Objective (RPO)** targets for **Lake Stream**, and records the **latest empirical single-node ExtentNode outage and restart failover benchmarks** executed across a live 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) for both **`RF = 2`** and **`RF = 3`** on **`v0.16.0` (`feat/record-batch`: `9a01e1b` / `f31a094`)** — featuring universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` (`0x1D`).
+This document defines the **Recovery Time Objective (RTO)** and **Recovery Point Objective (RPO)** targets for **Lake Stream**, and records the **latest empirical single-node ExtentNode outage and restart failover benchmarks** executed across a live 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) for both **`RF = 2`** and **`RF = 3`** on **`v0.17.0` (`feat/record-batch`: `9a01e1b` / `f31a094`)** — featuring universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` (`0x1D`).
 
 For earlier baselines (`b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix progression, see [docs/sla-history.md](sla-history.md).
 
@@ -12,7 +12,7 @@ For earlier baselines (`b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `Str
 
 | Failure Scope | Stream Configuration | RPO Goal | Mechanism & Verification |
 |---|---|---|---|
-| **Single ExtentNode crash / outage** (`SIGKILL`, `SIGTERM`, power loss, restart) | `RF >= 2`, `StorageClass::S3` or `Memory` | **0 records** (zero acknowledged data loss) | Broadcast quorum ACK (`Primary + RF/2 Secondaries`) before client ACK + intersecting secondary seal quorum (`RF=2: 1/1`, `RF=3: 2/2`) + immediate DR S3 flush. **Verified: `0 / 180,939` ACKed records lost in `v0.16.0` (`0 / 461,702` across 24 tests in `b4480d8` history).** |
+| **Single ExtentNode crash / outage** (`SIGKILL`, `SIGTERM`, power loss, restart) | `RF >= 2`, `StorageClass::S3` or `Memory` | **0 records** (zero acknowledged data loss) | Broadcast quorum ACK (`Primary + RF/2 Secondaries`) before client ACK + intersecting secondary seal quorum (`RF=2: 1/1`, `RF=3: 2/2`) + immediate DR S3 flush. **Verified: `0 / 180,939` ACKed records lost in `v0.17.0` (`0 / 461,702` across 24 tests in `b4480d8` history).** |
 | **Single AZ / rack outage** | `RF >= 2` across `>= RF` distinct AZs/racks | **0 records** | Hierarchical fault-domain replica spreading (`Allocator::select_fault_domain_diverse`: AZ -> placement group -> host). |
 | **Single StreamManager crash** | Multi-SM (`>= 2` instances) + HA MySQL | **0 records** | StreamManager is stateless (all metadata in MySQL); data plane writes continue autonomously during SM failover. |
 | **Simultaneous majority / full-cluster RAM loss** (`>= RF/2 + 1` nodes lost concurrently) | `RF >= 2`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**; tunable to **10–30 s**) | Active extents reside in replicated RAM without local WAL; time-based sealing (`flush_interval_secs`) and size-based rollovers (`min_extent_capacity`–`max_extent_capacity`) bound the unflushed S3 window. |
@@ -45,7 +45,7 @@ RTO depends on two configuration profiles:
 
 ### 2.1 Cluster Topology
 
-Tested on 3 physical/virtual Linux hosts (TencentOS 4, kernel `6.6.98`) on **`v0.16.0` (`9a01e1b` / `f31a094`)**, release binaries, universal 16-byte entry headers + v4 SST S3 format:
+Tested on 3 physical/virtual Linux hosts (TencentOS 4, kernel `6.6.98`) on **`v0.17.0` (`9a01e1b` / `f31a094`)**, release binaries, universal 16-byte entry headers + v4 SST S3 format:
 
 | Host | Node ID | IP (`eth1`) | Fault Domain | Hardware | Services | Inter-Host Ping RTT |
 |---|---|---|---|---|---|---|
@@ -85,7 +85,7 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 ---
 
-## 3. Empirical Failover Results (`v0.16.0` / `9a01e1b`, **10 / 10 PASS**)
+## 3. Empirical Failover Results (`v0.17.0` / `9a01e1b`, **10 / 10 PASS**)
 
 **Aggregate Integrity Across All 10 Verification Runs (`A1`–`A8`, `B1`–`B2`, victim `en-tx2`):**
 - **Verified ACKed records:** `180,939 / 180,939` (`+ 6` committed un-ACKed in-flight records)

@@ -4,7 +4,7 @@ This archive preserves earlier ChaosBlade fault-injection verification reports s
 
 ---
 
-## `v0.15.0+` Baseline ChaosBlade Verification (`b4480d8`, **20 / 20 PASS**, Superseded by `v0.16.0` / `f31a094`)
+## `v0.15.0+` Baseline ChaosBlade Verification (`b4480d8`, **20 / 20 PASS**, Superseded by `v0.17.0` / `f31a094`)
 
 Executed against a live 3-node Lake Stream cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) at `b4480d8` (`lake-stream v0.15.0+`, including graceful `IsolateNode`, degraded-RF auto-re-expansion, proactive Primary `HealReplica` `0x1D`, and failover RTO optimizations; prior to universal 16-byte `RecordBatch` framing and per-stream `TimestampType`).
 

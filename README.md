@@ -122,7 +122,7 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 ### Micro-benchmark (`ExtentNodeStore::handle_frame`, RF=1, single-threaded)
 
-`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path on `v0.16.0`: `papaya` stream & `sealed_epochs` lookup, epoch check, leader election, universal 16-byte arena write, interleaved `SparseExtentIndex`, incremental CRC32, and `AppendAck` creation):
+`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path on `v0.17.0`: `papaya` stream & `sealed_epochs` lookup, epoch check, leader election, universal 16-byte arena write, interleaved `SparseExtentIndex`, incremental CRC32, and `AppendAck` creation):
 
 | Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
 |---------|------------------|--------------------|--------------------|
@@ -133,7 +133,7 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 ### End-to-end Loopback (`pipeline_append` & `concurrent_multi_stream`, RF=2 broadcast replication)
 
-`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs on `v0.16.0` (`f31a094` / `9a01e1b`): 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
+`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs on `v0.17.0` (`f31a094` / `9a01e1b`): 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
 | Benchmark | Payload | Run | Steady / Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
 |-----------|---------|-----|--------------------------------|---------------|-------------|-----|-------|------------|
@@ -171,7 +171,7 @@ Key cluster-level optimizations and live failover/chaos behavior validated on th
 - **Off-lock `spawn_blocking` single-pass v4 SST encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
 - **Byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard) + lock-free `forward_quarantine`:** Eliminated slow-secondary `BytesMut` slab pinning under RF=3, cutting peak `RF=3 @ 4 KiB` ExtentNode RSS by **-83%** (`10.46 GiB → 1.79 GiB`).
 - **4-way sharded `DownstreamPool` + 4-way concurrent `s3_flusher` + primary-balanced `Allocator` + self-healing backpressure recovery** scaled 9-stream RF=2 to **`385.7k ops/s` (`376.7 MB/s`)** at 1 KiB and **`469.9 MB/s`** at 4 KiB, and 9-stream RF=3 to **`417.7 MB/s`** logical (**`1.25 GB/s`** replicated).
-- **Live 3-node SLA Failover & ChaosBlade verification (`v0.16.0`):** **10/10 SLA failover scenarios passed** (`21–30 ms` active Primary crash RTO, `27–34 ms` `RF=2` Secondary crash RTO via Primary `HealReplica`, `0 ms` `RF=3` Secondary outage pause, `0` client write errors, `180,939/180,939` ACKed verified with `RPO = 0`, `62/62` v4 SST extents flushed) and **20/20 ChaosBlade fault-injection scenarios passed** (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338/12,703,338` ACKed verified with `0` missing, `0` corrupt, `0` gaps).
+- **Live 3-node SLA Failover & ChaosBlade verification (`v0.17.0`):** **10/10 SLA failover scenarios passed** (`21–30 ms` active Primary crash RTO, `27–34 ms` `RF=2` Secondary crash RTO via Primary `HealReplica`, `0 ms` `RF=3` Secondary outage pause, `0` client write errors, `180,939/180,939` ACKed verified with `RPO = 0`, `62/62` v4 SST extents flushed) and **20/20 ChaosBlade fault-injection scenarios passed** (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338/12,703,338` ACKed verified with `0` missing, `0` corrupt, `0` gaps).
 
 The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check (`AtomicU32`), leader election (`AtomicU64`), arena write (atomic cursors), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`), and in-flight decrement (`AtomicU64`) all execute without any Mutex acquisition. The only synchronization on the critical path is uncontended `parking_lot::RwLock` read locks (~1 atomic each, amortized once per batch).
 

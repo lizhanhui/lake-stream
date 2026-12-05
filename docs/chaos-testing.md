@@ -1,6 +1,6 @@
 # Chaos Engineering & Fault-Injection Verification (`ChaosBlade`)
 
-This document records the latest distributed fault-injection suite executed on **`v0.16.0` (`feat/record-batch`: `9a01e1b` / `f31a094`)** — featuring universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` (`0x1D`) — against a live 3-node **Lake Stream** cluster using [ChaosBlade](https://github.com/chaosblade-io/chaosblade) (`v1.8.2`) and the deterministic correctness oracle (`examples/chaos_verify.rs`).
+This document records the latest distributed fault-injection suite executed on **`v0.17.0` (`feat/record-batch`: `9a01e1b` / `f31a094`)** — featuring universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` (`0x1D`) — against a live 3-node **Lake Stream** cluster using [ChaosBlade](https://github.com/chaosblade-io/chaosblade) (`v1.8.2`) and the deterministic correctness oracle (`examples/chaos_verify.rs`).
 
 For earlier baseline runs (`b4480d8`, `63d6fac` / `0ae68ba`), see [docs/chaos-testing-history.md](chaos-testing-history.md).
 
@@ -52,7 +52,7 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 ---
 
-## 3. Full ChaosBlade Results Matrix (`v0.16.0` / `f31a094`, **20 / 20 PASS**)
+## 3. Full ChaosBlade Results Matrix (`v0.17.0` / `f31a094`, **20 / 20 PASS**)
 
 **Aggregate Integrity Across All 20 Scenarios (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1`):**
 - **Verified ACKed records:** `12,703,338 / 12,703,338` (`+ 200` committed un-ACKed in-flight records)

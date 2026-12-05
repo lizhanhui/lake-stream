@@ -4,7 +4,7 @@ This archive preserves earlier SLA failover benchmark runs and historical root-c
 
 ---
 
-## `v0.15.0+` Baseline (`b4480d8`, Superseded by `v0.16.0` / `f31a094`)
+## `v0.15.0+` Baseline (`b4480d8`, Superseded by `v0.17.0` / `f31a094`)
 
 Executed on `tx.dev` (`9.134.132.135`), `tx2.dev` (`9.134.135.80`), and `tx3.dev` (`21.6.29.178`) at `b4480d8` (`lake-stream v0.15.0+`, 12-byte `LogAppendTime` record headers, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, proactive Primary self-healing `HealReplica` `0x1D` for `RF >= 2`, fixed-rate `heartbeat_checker` + parallel Phase 2 repair, `Connect` incarnation wake-up, and zero-sleep route-advance retries).
 
