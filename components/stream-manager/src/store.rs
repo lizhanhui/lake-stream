@@ -1574,34 +1574,63 @@ impl StreamManagerStore {
         }
 
         // Collect all alive replica addresses and all flushed S3 keys across every extent.
+        // KB2-003: Fail closed if describe fails so metadata is never deleted while S3 keys / arenas remain unknown.
+        let extents = match self.store.describe_stream_extents(stream_id, 0).await {
+            Ok(exts) => exts,
+            Err(e) => {
+                error!("delete_stream describe_stream_extents failed for stream {stream_id}: {e}");
+                return Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &format!("failed to enumerate extents before delete: {e}"),
+                );
+            }
+        };
+
         let mut alive_addrs: Vec<String> = Vec::new();
         let mut seen_addrs: HashSet<String> = HashSet::new();
         let mut s3_keys: Vec<String> = Vec::new();
-        if let Ok(extents) = self.store.describe_stream_extents(stream_id, 0).await {
-            for ext in extents {
-                if let Some(key) = ext.s3_key
-                    && !key.is_empty()
-                {
-                    s3_keys.push(key);
-                }
-                for r in ext.replicas {
-                    if r.is_alive && seen_addrs.insert(r.node_addr.clone()) {
-                        alive_addrs.push(r.node_addr);
-                    }
+        for ext in extents {
+            if let Some(key) = ext.s3_key
+                && !key.is_empty()
+            {
+                s3_keys.push(key);
+            }
+            for r in ext.replicas {
+                if r.is_alive && seen_addrs.insert(r.node_addr.clone()) {
+                    alive_addrs.push(r.node_addr);
                 }
             }
         }
 
         // If S3 objects exist but no historical replica is alive, delegate S3 deletion to any alive EN.
-        if !s3_keys.is_empty()
-            && alive_addrs.is_empty()
-            && let Ok(nodes) = self.store.get_alive_nodes().await
-            && let Some(first) = nodes.first()
-        {
-            alive_addrs.push(first.addr.clone());
+        if !s3_keys.is_empty() && alive_addrs.is_empty() {
+            match self.store.get_alive_nodes().await {
+                Ok(nodes) if !nodes.is_empty() => {
+                    alive_addrs.push(nodes[0].addr.clone());
+                }
+                Ok(_) => {
+                    return Frame::delete_stream_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::InternalError,
+                        "cannot delete flushed S3 objects: no alive ExtentNode available",
+                    );
+                }
+                Err(e) => {
+                    return Frame::delete_stream_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::InternalError,
+                        &format!("failed to look up alive nodes for S3 delete: {e}"),
+                    );
+                }
+            }
         }
 
-        // Dispatch DeleteStream to every alive replica (evicting RAM arenas and deleting S3 keys).
+        // Dispatch DeleteStream to every alive replica and verify ALL replicas & S3 deletes succeeded
+        // BEFORE deleting MySQL metadata (`KB2-003`).
         if !alive_addrs.is_empty() {
             let pool = self.en_pool.clone();
             let futs: Vec<_> = alive_addrs
@@ -1623,15 +1652,37 @@ impl StreamManagerStore {
                             },
                             None,
                         );
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
                             pool.send_request(&addr, req),
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(Ok(resp)) if !resp.is_error_response() => Ok(()),
+                            Ok(Ok(resp)) => Err(format!(
+                                "ExtentNode {addr} rejected DeleteStream: {}",
+                                resp.error_message()
+                            )),
+                            Ok(Err(e)) => {
+                                Err(format!("ExtentNode {addr} DeleteStream RPC failed: {e}"))
+                            }
+                            Err(_) => Err(format!("ExtentNode {addr} DeleteStream timed out")),
+                        }
                     }
                 })
                 .collect();
-            future::join_all(futs).await;
+            let outcomes = future::join_all(futs).await;
+            if let Some(err_msg) = outcomes.into_iter().find_map(Result::err) {
+                error!(
+                    "delete_stream({stream_id}) replica/S3 cleanup failed (keeping MySQL metadata for retry): {err_msg}"
+                );
+                return Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &err_msg,
+                );
+            }
         }
 
         match self.store.delete_stream(stream_id).await {

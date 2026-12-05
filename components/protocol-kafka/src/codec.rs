@@ -3,6 +3,39 @@ use kafka_protocol::messages::ResponseHeader;
 use kafka_protocol::protocol::Encodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::forward::INTERNAL_FORWARD_MAGIC;
+
+/// Outcome of reading the very first 4-byte prefix on a newly accepted Kafka TCP connection.
+pub enum FirstRead {
+    Eof,
+    /// Peer sent [`INTERNAL_FORWARD_MAGIC`] indicating a 1-hop broker-to-broker forwarded request.
+    ForwardedHop,
+    /// Standard Kafka client request frame.
+    Frame(Bytes),
+}
+
+/// Read the first 4 bytes on a connection: detect [`INTERNAL_FORWARD_MAGIC`] for 1-hop loop
+/// prevention (`KB2-002`), otherwise parse the normal length-prefixed Kafka frame.
+pub async fn read_first_kafka_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max_request_bytes: usize,
+) -> std::io::Result<FirstRead> {
+    let mut prefix = [0u8; 4];
+    match reader.read_exact(&mut prefix).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(FirstRead::Eof),
+        Err(e) => return Err(e),
+    }
+
+    if prefix == INTERNAL_FORWARD_MAGIC {
+        return Ok(FirstRead::ForwardedHop);
+    }
+
+    read_kafka_frame_body(reader, prefix, max_request_bytes)
+        .await
+        .map(FirstRead::Frame)
+}
+
 /// Read a single length-prefixed Kafka wire frame (`[len: u32 BE][payload]`).
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
@@ -17,6 +50,16 @@ pub async fn read_kafka_frame<R: AsyncReadExt + Unpin>(
         Err(e) => return Err(e),
     }
 
+    read_kafka_frame_body(reader, len_buf, max_request_bytes)
+        .await
+        .map(Some)
+}
+
+async fn read_kafka_frame_body<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    len_buf: [u8; 4],
+    max_request_bytes: usize,
+) -> std::io::Result<Bytes> {
     let frame_len = u32::from_be_bytes(len_buf) as usize;
     if frame_len < 4 {
         return Err(std::io::Error::new(
@@ -33,7 +76,7 @@ pub async fn read_kafka_frame<R: AsyncReadExt + Unpin>(
 
     let mut body = BytesMut::zeroed(frame_len);
     reader.read_exact(&mut body).await?;
-    Ok(Some(body.freeze()))
+    Ok(body.freeze())
 }
 
 /// Write a pre-framed Kafka response buffer (`[len: u32 BE][header][body]`).
@@ -95,5 +138,16 @@ mod tests {
         // Oversized frame rejected
         let mut oversized: &[u8] = &framed;
         assert!(read_kafka_frame(&mut oversized, 8).await.is_err());
+
+        // Forward magic detected on first read
+        let mut with_magic = BytesMut::new();
+        with_magic.extend_from_slice(&INTERNAL_FORWARD_MAGIC);
+        with_magic.extend_from_slice(&framed);
+        let mut mslice: &[u8] = &with_magic;
+        assert!(matches!(
+            read_first_kafka_frame(&mut mslice, 1024).await.unwrap(),
+            FirstRead::ForwardedHop
+        ));
+        assert!(read_kafka_frame(&mut mslice, 1024).await.unwrap().is_some());
     }
 }

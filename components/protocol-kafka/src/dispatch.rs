@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use broker_core::BrokerContext;
 use bytes::Bytes;
@@ -72,6 +72,7 @@ pub async fn dispatch_request(
     ctx: &Arc<BrokerContext>,
     mut raw: Bytes,
     client_host: &str,
+    allow_forward: bool,
 ) -> anyhow::Result<Option<Bytes>> {
     let started = Instant::now();
     ctx.metrics
@@ -276,129 +277,184 @@ pub async fn dispatch_request(
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(&mut raw, api_version)?;
-            if let Some(forwarded) = crate::forward::maybe_forward_group_request(
+            // KB2-002: Match forward I/O timeout to rebalance/session timeout (up to 305s).
+            let fwd_timeout = Duration::from_millis(
+                req.rebalance_timeout_ms
+                    .max(req.session_timeout_ms)
+                    .clamp(5_000, 300_000) as u64
+                    + 5_000,
+            );
+            match crate::forward::maybe_forward_group_request(
                 ctx,
+                api_key,
+                api_version,
+                resp_hdr_ver,
                 req.group_id.0.as_str(),
                 &raw_original,
+                fwd_timeout,
+                allow_forward,
             )
-            .await?
+            .await
             {
-                (Some(forwarded), 0)
-            } else {
-                let resp =
-                    groups::handle_join_group(ctx, api_version, client_id, client_host, req).await;
-                let code = resp.error_code;
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
-                )
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp =
+                        groups::handle_join_group(ctx, api_version, client_id, client_host, req)
+                            .await;
+                    let code = resp.error_code;
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(&mut raw, api_version)?;
-            if let Some(forwarded) = crate::forward::maybe_forward_group_request(
+            // KB2-002: SyncGroup can wait up to max_rebalance_timeout (300s) for leader assignment.
+            let fwd_timeout = Duration::from_secs(305);
+            match crate::forward::maybe_forward_group_request(
                 ctx,
+                api_key,
+                api_version,
+                resp_hdr_ver,
                 req.group_id.0.as_str(),
                 &raw_original,
+                fwd_timeout,
+                allow_forward,
             )
-            .await?
+            .await
             {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_sync_group(ctx, api_version, req).await;
-                let code = resp.error_code;
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
-                )
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_sync_group(ctx, api_version, req).await;
+                    let code = resp.error_code;
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(&mut raw, api_version)?;
-            if let Some(forwarded) = crate::forward::maybe_forward_group_request(
+            match crate::forward::maybe_forward_group_request(
                 ctx,
+                api_key,
+                api_version,
+                resp_hdr_ver,
                 req.group_id.0.as_str(),
                 &raw_original,
+                Duration::from_secs(30),
+                allow_forward,
             )
-            .await?
+            .await
             {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_heartbeat(ctx, api_version, req).await;
-                let code = resp.error_code;
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
-                )
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_heartbeat(ctx, api_version, req).await;
+                    let code = resp.error_code;
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(&mut raw, api_version)?;
-            if let Some(forwarded) = crate::forward::maybe_forward_group_request(
+            match crate::forward::maybe_forward_group_request(
                 ctx,
+                api_key,
+                api_version,
+                resp_hdr_ver,
                 req.group_id.0.as_str(),
                 &raw_original,
+                Duration::from_secs(30),
+                allow_forward,
             )
-            .await?
+            .await
             {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_leave_group(ctx, api_version, req).await;
-                let code = resp.error_code;
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
-                )
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_leave_group(ctx, api_version, req).await;
+                    let code = resp.error_code;
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(&mut raw, api_version)?;
-            if let Some(forwarded) = crate::forward::maybe_forward_group_request(
+            match crate::forward::maybe_forward_group_request(
                 ctx,
+                api_key,
+                api_version,
+                resp_hdr_ver,
                 req.group_id.0.as_str(),
                 &raw_original,
+                Duration::from_secs(30),
+                allow_forward,
             )
-            .await?
+            .await
             {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_offset_commit(ctx, api_version, req).await;
-                let code = resp
-                    .topics
-                    .iter()
-                    .flat_map(|t| t.partitions.iter())
-                    .map(|p| p.error_code)
-                    .find(|&c| c != 0)
-                    .unwrap_or(0);
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
-                )
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_offset_commit(ctx, api_version, req).await;
+                    let code = resp
+                        .topics
+                        .iter()
+                        .flat_map(|t| t.partitions.iter())
+                        .map(|p| p.error_code)
+                        .find(|&c| c != 0)
+                        .unwrap_or(0);
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::OffsetFetch => {
@@ -408,58 +464,90 @@ pub async fn dispatch_request(
             } else {
                 Some(req.group_id.0.as_str())
             };
-            if let Some(gid) = single_group
-                && let Some(forwarded) =
-                    crate::forward::maybe_forward_group_request(ctx, gid, &raw_original).await?
-            {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_offset_fetch(ctx, api_version, req).await;
-                let code = if api_version >= 8 {
-                    resp.groups
-                        .iter()
-                        .map(|g| g.error_code)
-                        .find(|&c| c != 0)
-                        .unwrap_or(0)
-                } else {
-                    resp.error_code
-                };
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
+            let fwd = if let Some(gid) = single_group {
+                crate::forward::maybe_forward_group_request(
+                    ctx,
+                    api_key,
+                    api_version,
+                    resp_hdr_ver,
+                    gid,
+                    &raw_original,
+                    Duration::from_secs(30),
+                    allow_forward,
                 )
+                .await
+            } else {
+                crate::forward::ForwardResult::HandleLocal
+            };
+            match fwd {
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_offset_fetch(ctx, api_version, req).await;
+                    let code = if api_version >= 8 {
+                        resp.groups
+                            .iter()
+                            .map(|g| g.error_code)
+                            .find(|&c| c != 0)
+                            .unwrap_or(0)
+                    } else {
+                        resp.error_code
+                    };
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::DescribeGroups => {
             let req = DescribeGroupsRequest::decode(&mut raw, api_version)?;
             let single_group = (req.groups.len() == 1).then(|| req.groups[0].0.as_str());
-            if let Some(gid) = single_group
-                && let Some(forwarded) =
-                    crate::forward::maybe_forward_group_request(ctx, gid, &raw_original).await?
-            {
-                (Some(forwarded), 0)
-            } else {
-                let resp = groups::handle_describe_groups(ctx, api_version, req).await;
-                let code = resp
-                    .groups
-                    .iter()
-                    .map(|g| g.error_code)
-                    .find(|&c| c != 0)
-                    .unwrap_or(0);
-                (
-                    Some(encode_kafka_response(
-                        correlation_id,
-                        resp_hdr_ver,
-                        api_version,
-                        &resp,
-                    )?),
-                    code,
+            let fwd = if let Some(gid) = single_group {
+                crate::forward::maybe_forward_group_request(
+                    ctx,
+                    api_key,
+                    api_version,
+                    resp_hdr_ver,
+                    gid,
+                    &raw_original,
+                    Duration::from_secs(30),
+                    allow_forward,
                 )
+                .await
+            } else {
+                crate::forward::ForwardResult::HandleLocal
+            };
+            match fwd {
+                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                    (Some(framed), error_code)
+                }
+                crate::forward::ForwardResult::HandleLocal
+                | crate::forward::ForwardResult::ForwardFailed => {
+                    let resp = groups::handle_describe_groups(ctx, api_version, req).await;
+                    let code = resp
+                        .groups
+                        .iter()
+                        .map(|g| g.error_code)
+                        .find(|&c| c != 0)
+                        .unwrap_or(0);
+                    (
+                        Some(encode_kafka_response(
+                            correlation_id,
+                            resp_hdr_ver,
+                            api_version,
+                            &resp,
+                        )?),
+                        code,
+                    )
+                }
             }
         }
         ApiKey::ListGroups => {

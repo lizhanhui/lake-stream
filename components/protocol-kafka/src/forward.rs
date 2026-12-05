@@ -3,72 +3,118 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use bytes::{BufMut, Bytes, BytesMut};
-use log::debug;
+use kafka_protocol::messages::{
+    ApiKey, DescribeGroupsResponse, HeartbeatResponse, JoinGroupResponse, LeaveGroupResponse,
+    OffsetCommitResponse, OffsetFetchResponse, ResponseHeader, SyncGroupResponse,
+};
+use kafka_protocol::protocol::Decodable;
+use log::{debug, warn};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::codec::read_kafka_frame;
 
-/// Timeout for internal pod-to-pod coordinator forwarding (`KB-008`).
-const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const FORWARD_IO_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// If `advertise_vip` mode is enabled and this pod is NOT the rendezvous coordinator for
-/// `group_id`, transparently forward the raw Kafka request frame to the owning pod over
-/// the internal pod network and return its pre-framed Kafka response (`[len: u32 BE][body]`).
+/// 4-byte internal preamble sent at the start of broker-to-broker forwarded TCP streams (`KB2-002`).
 ///
-/// Returns `Ok(None)` when this pod should handle the request locally (either VIP mode is
-/// disabled, or this pod is the rendezvous owner after refreshing live brokers).
+/// MSB is `0xFF` (`> 2 GiB`), so it can never collide with a valid Kafka `frame_len` (`<= 100 MiB`).
+/// The receiving broker detects this preamble and disables further forwarding (`allow_forward = false`),
+/// strictly capping coordinator forwarding to **1 hop** so ownership disagreements can never loop.
+pub const INTERNAL_FORWARD_MAGIC: [u8; 4] = [0xFF, b'L', b'K', b'F'];
+
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Result of attempting 1-hop internal coordinator forwarding (`KB2-002`).
+pub enum ForwardResult {
+    /// Request should be handled locally by this pod (either VIP mode off, hop limit reached,
+    /// or this pod is the coordinator owner).
+    HandleLocal,
+    /// Successfully forwarded to the rendezvous coordinator owner; carries the exact pre-framed
+    /// Kafka response (`[len: u32 BE][header][body]`) and its decoded Kafka error code for metrics.
+    Forwarded { framed: Bytes, error_code: i16 },
+    /// Forwarding to the remote owner failed (connect/IO/timeout); caller should return
+    /// `NOT_COORDINATOR` rather than dropping the client's TCP connection.
+    ForwardFailed,
+}
+
+/// If `advertise_vip` mode is enabled, `allow_forward` is true (hop 0), and this pod is NOT
+/// the rendezvous coordinator for `group_id`, transparently forward the raw Kafka request frame
+/// to the owning pod over the internal pod network using `io_timeout`.
+#[allow(clippy::too_many_arguments)]
 pub async fn maybe_forward_group_request(
     ctx: &Arc<BrokerContext>,
+    api_key: ApiKey,
+    api_version: i16,
+    resp_hdr_ver: i16,
     group_id: &str,
     raw_request: &Bytes,
-) -> anyhow::Result<Option<Bytes>> {
-    if ctx.config.advertise_vip.is_none() || group_id.is_empty() {
-        return Ok(None);
+    io_timeout: Duration,
+    allow_forward: bool,
+) -> ForwardResult {
+    if !allow_forward || ctx.config.advertise_vip.is_none() || group_id.is_empty() {
+        return ForwardResult::HandleLocal;
     }
     if ctx.registry.is_local_group_coordinator(group_id) {
-        return Ok(None);
+        return ForwardResult::HandleLocal;
     }
 
     // Refresh live broker topology from MySQL before forwarding so both pods agree on ownership.
     let _ = ctx.registry.refresh_now().await;
     if ctx.registry.is_local_group_coordinator(group_id) {
-        return Ok(None);
+        return ForwardResult::HandleLocal;
     }
 
     let owner = ctx.registry.owner_for_group(group_id);
     let local = ctx.registry.local();
     if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
-        return Ok(None);
+        return ForwardResult::HandleLocal;
     }
 
     let target_addr = format!("{}:{}", owner.host, owner.kafka_port);
     debug!(
-        "broker={} forwarding group='{}' request to coordinator broker={} at {}",
-        local.broker_id, group_id, owner.broker_id, target_addr
+        "broker={} forwarding {:?} group='{}' to coordinator broker={} at {} (timeout={:?})",
+        local.broker_id, api_key, group_id, owner.broker_id, target_addr, io_timeout
     );
 
-    let framed =
-        forward_raw_kafka_frame(&target_addr, raw_request, ctx.config.max_request_bytes).await?;
-    Ok(Some(framed))
+    match forward_raw_kafka_frame(
+        &target_addr,
+        raw_request,
+        ctx.config.max_request_bytes,
+        io_timeout,
+    )
+    .await
+    {
+        Ok((framed, resp_body)) => {
+            let error_code =
+                extract_forwarded_error_code(api_key, api_version, resp_hdr_ver, resp_body);
+            ForwardResult::Forwarded { framed, error_code }
+        }
+        Err(e) => {
+            warn!(
+                "broker={} forward {:?} group='{}' to {} failed (returning NOT_COORDINATOR): {e}",
+                local.broker_id, api_key, group_id, target_addr
+            );
+            ForwardResult::ForwardFailed
+        }
+    }
 }
 
 async fn forward_raw_kafka_frame(
     target_addr: &str,
     raw_request: &Bytes,
     max_frame_bytes: usize,
-) -> anyhow::Result<Bytes> {
+    io_timeout: Duration,
+) -> anyhow::Result<(Bytes, Bytes)> {
     let mut stream = tokio::time::timeout(FORWARD_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
         .await
         .map_err(|_| anyhow::anyhow!("connect timeout forwarding to {target_addr}"))??;
     let _ = stream.set_nodelay(true);
 
-    let mut wire = BytesMut::with_capacity(4 + raw_request.len());
+    let mut wire = BytesMut::with_capacity(8 + raw_request.len());
+    wire.extend_from_slice(&INTERNAL_FORWARD_MAGIC);
     wire.put_u32(raw_request.len() as u32);
     wire.extend_from_slice(raw_request);
 
-    tokio::time::timeout(FORWARD_IO_TIMEOUT, async {
+    tokio::time::timeout(io_timeout, async {
         stream.write_all(&wire).await?;
         stream.flush().await?;
         let resp_body = read_kafka_frame(&mut stream, max_frame_bytes)
@@ -82,9 +128,69 @@ async fn forward_raw_kafka_frame(
         let mut framed = BytesMut::with_capacity(4 + resp_body.len());
         framed.put_u32(resp_body.len() as u32);
         framed.extend_from_slice(&resp_body);
-        Ok::<Bytes, std::io::Error>(framed.freeze())
+        Ok::<(Bytes, Bytes), std::io::Error>((framed.freeze(), resp_body))
     })
     .await
-    .map_err(|_| anyhow::anyhow!("I/O timeout forwarding to {target_addr}"))?
+    .map_err(|_| anyhow::anyhow!("I/O timeout ({io_timeout:?}) forwarding to {target_addr}"))?
     .map_err(Into::into)
+}
+
+/// Extract the Kafka protocol error code from a forwarded response body for accurate
+/// per-API metrics accounting (`KB2-002`).
+fn extract_forwarded_error_code(
+    api_key: ApiKey,
+    api_version: i16,
+    resp_hdr_ver: i16,
+    mut body: Bytes,
+) -> i16 {
+    if ResponseHeader::decode(&mut body, resp_hdr_ver).is_err() {
+        return crate::error_codes::UNKNOWN_SERVER_ERROR;
+    }
+    match api_key {
+        ApiKey::JoinGroup => JoinGroupResponse::decode(&mut body, api_version)
+            .map(|r| r.error_code)
+            .unwrap_or(0),
+        ApiKey::SyncGroup => SyncGroupResponse::decode(&mut body, api_version)
+            .map(|r| r.error_code)
+            .unwrap_or(0),
+        ApiKey::Heartbeat => HeartbeatResponse::decode(&mut body, api_version)
+            .map(|r| r.error_code)
+            .unwrap_or(0),
+        ApiKey::LeaveGroup => LeaveGroupResponse::decode(&mut body, api_version)
+            .map(|r| r.error_code)
+            .unwrap_or(0),
+        ApiKey::OffsetCommit => OffsetCommitResponse::decode(&mut body, api_version)
+            .map(|r| {
+                r.topics
+                    .iter()
+                    .flat_map(|t| t.partitions.iter())
+                    .map(|p| p.error_code)
+                    .find(|&c| c != 0)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0),
+        ApiKey::OffsetFetch => OffsetFetchResponse::decode(&mut body, api_version)
+            .map(|r| {
+                if api_version >= 8 {
+                    r.groups
+                        .iter()
+                        .map(|g| g.error_code)
+                        .find(|&c| c != 0)
+                        .unwrap_or(0)
+                } else {
+                    r.error_code
+                }
+            })
+            .unwrap_or(0),
+        ApiKey::DescribeGroups => DescribeGroupsResponse::decode(&mut body, api_version)
+            .map(|r| {
+                r.groups
+                    .iter()
+                    .map(|g| g.error_code)
+                    .find(|&c| c != 0)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
 }

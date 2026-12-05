@@ -1207,7 +1207,7 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
 /// `KB-006` (KIP-74 multi-partition `max_bytes` cap + idempotent producer opt-out failure).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn test_kb003_kb005_kb006_fencing_readiness_kip74_and_idempotence_opt_out() {
+async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
     let cluster = TestCluster::start(1).await;
     let addr = cluster.broker_addr(0);
     let broker_ctx = cluster.brokers[0].as_ref().unwrap().context().clone();
@@ -1297,6 +1297,11 @@ async fn test_kb003_kb005_kb006_fencing_readiness_kip74_and_idempotence_opt_out(
             .unwrap()
             .is_empty()
     );
+    // KB2-001: Byte-capped unread partition 1 MUST still report its real high_watermark (1),
+    // NOT fetch_offset (0), so consumers know unread data remains!
+    assert_eq!(fresp.responses[0].partitions[1].error_code, 0);
+    assert_eq!(fresp.responses[0].partitions[1].high_watermark, 1);
+    assert_eq!(fresp.responses[0].partitions[1].log_start_offset, 0);
 
     // 3. KB-005: Per-API labeled Prometheus metrics & latency histograms are populated.
     let prom = broker_ctx.metrics.render_prometheus();
@@ -1398,7 +1403,7 @@ async fn test_kb003_kb005_kb006_fencing_readiness_kip74_and_idempotence_opt_out(
 ///   to the rendezvous owner pod so both consumers join the same generation and receive assignments!
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn test_kb008_stateless_deployment_vip_mode_and_coordinator_forwarding() {
+async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
     support::init_logging("warn");
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
@@ -1570,6 +1575,82 @@ async fn test_kb008_stateless_deployment_vip_mode_and_coordinator_forwarding() {
         .await;
     assert_eq!(hb1.error_code, 0);
 
+    // KB2-002: Verify 1-hop loop guard + forwarded error-code metrics accounting.
+    let non_owner_idx = if brokers[0]
+        .context()
+        .registry
+        .is_local_group_coordinator("vip-group")
+    {
+        1
+    } else {
+        0
+    };
+    let non_owner_addr = brokers[non_owner_idx].addr().to_string();
+
+    // 1) Forwarded Heartbeat with unknown member_id -> returns UNKNOWN_MEMBER_ID (25) AND records error_code=25 on forwarding pod!
+    let mut non_owner_cli = RawKafkaClient::connect(&non_owner_addr).await;
+    let bad_hb: HeartbeatResponse = non_owner_cli
+        .call(
+            ApiKey::Heartbeat,
+            4,
+            &HeartbeatRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+                .with_generation_id(j1.generation_id)
+                .with_member_id(StrBytes::from_static_str("nonexistent-member")),
+        )
+        .await;
+    assert_eq!(bad_hb.error_code, 25);
+    let prom_fwd = brokers[non_owner_idx].context().metrics.render_prometheus();
+    assert!(
+        prom_fwd
+            .contains("lake_broker_kafka_api_responses_total{api=\"Heartbeat\",error_code=\"25\"}"),
+        "KB2-002: forwarded error code must be counted in forwarding broker metrics: {prom_fwd}"
+    );
+
+    // 2) Connection prefixed with INTERNAL_FORWARD_MAGIC to non-owner pod MUST NOT forward again
+    //    (1-hop cap -> returns NOT_COORDINATOR = 16 directly instead of looping!).
+    {
+        let mut raw_stream = TcpStream::connect(&non_owner_addr).await.unwrap();
+        raw_stream.set_nodelay(true).unwrap();
+        raw_stream
+            .write_all(&protocol_kafka::forward::INTERNAL_FORWARD_MAGIC)
+            .await
+            .unwrap();
+        let req_hdr_ver = ApiKey::Heartbeat.request_header_version(4);
+        let resp_hdr_ver = ApiKey::Heartbeat.response_header_version(4);
+        let hdr = RequestHeader::default()
+            .with_request_api_key(ApiKey::Heartbeat as i16)
+            .with_request_api_version(4)
+            .with_correlation_id(99)
+            .with_client_id(Some(StrBytes::from_static_str("hop-test")));
+        let body = HeartbeatRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+            .with_generation_id(j1.generation_id)
+            .with_member_id(StrBytes::from_static_str("m-hop"));
+        let mut buf = BytesMut::new();
+        buf.put_u32(0);
+        hdr.encode(&mut buf, req_hdr_ver).unwrap();
+        body.encode(&mut buf, 4).unwrap();
+        let flen = (buf.len() - 4) as u32;
+        buf[0..4].copy_from_slice(&flen.to_be_bytes());
+        raw_stream.write_all(&buf).await.unwrap();
+        raw_stream.flush().await.unwrap();
+
+        let mut lbuf = [0u8; 4];
+        raw_stream.read_exact(&mut lbuf).await.unwrap();
+        let rlen = u32::from_be_bytes(lbuf) as usize;
+        let mut rbytes = BytesMut::zeroed(rlen);
+        raw_stream.read_exact(&mut rbytes).await.unwrap();
+        let mut rbuf = rbytes.freeze();
+        let rhdr = ResponseHeader::decode(&mut rbuf, resp_hdr_ver).unwrap();
+        assert_eq!(rhdr.correlation_id, 99);
+        let rresp = HeartbeatResponse::decode(&mut rbuf, 4).unwrap();
+        assert_eq!(
+            rresp.error_code, 16,
+            "KB2-002: second-hop forwarded connection must return NOT_COORDINATOR without forwarding"
+        );
+    }
+
     for b in brokers {
         b.stop().await;
     }
@@ -1586,7 +1667,7 @@ async fn test_kb008_stateless_deployment_vip_mode_and_coordinator_forwarding() {
 /// S3 is not configured/reachable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
+async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     support::init_logging("warn");
     if std::env::var_os("AWS_ENDPOINT_URL").is_none() && std::env::var_os("AWS_PROFILE").is_none() {
         eprintln!("skipping S3 cold Kafka Fetch test: set AWS_ENDPOINT_URL + credentials to run");
@@ -1754,6 +1835,19 @@ async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
     }
     tokio::time::sleep(Duration::from_millis(1_500)).await;
 
+    // Verify Metadata v7 advertises epoch 2 after producing in epoch 2 (`KB2-004`).
+    let md_before: kafka_protocol::messages::MetadataResponse = cli
+        .call(
+            ApiKey::Metadata,
+            7,
+            &kafka_protocol::messages::MetadataRequest::default().with_topics(Some(vec![
+                kafka_protocol::messages::metadata_request::MetadataRequestTopic::default()
+                    .with_name(Some(TopicName(StrBytes::from_static_str("cold-s3-topic")))),
+            ])),
+        )
+        .await;
+    assert_eq!(md_before.topics[0].partitions[0].leader_epoch, 2);
+
     // 1. KB-001: Cold S3 Fetch of offset=0 with small max_bytes (returns 1 batch strictly from
     // Flushed extent [0..5)) MUST report high_watermark == 10 (live stream tail), NOT 5!
     let cold_fetch: FetchResponse = cli
@@ -1784,6 +1878,22 @@ async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
     );
     assert_eq!(cold_pd.log_start_offset, 0);
     assert!(!cold_pd.records.as_ref().unwrap().is_empty());
+
+    // KB2-004: Historical cold Fetch from epoch 1 extent MUST NOT regress Metadata leader_epoch below 2!
+    let md_after_cold: kafka_protocol::messages::MetadataResponse = cli
+        .call(
+            ApiKey::Metadata,
+            7,
+            &kafka_protocol::messages::MetadataRequest::default().with_topics(Some(vec![
+                kafka_protocol::messages::metadata_request::MetadataRequestTopic::default()
+                    .with_name(Some(TopicName(StrBytes::from_static_str("cold-s3-topic")))),
+            ])),
+        )
+        .await;
+    assert_eq!(
+        md_after_cold.topics[0].partitions[0].leader_epoch, 2,
+        "KB2-004: cold read of epoch 1 extent must not lower advertised leader_epoch"
+    );
 
     // 2. KB-002: Run StreamManager retention GC to trim extent 1 (trim_offset -> 5).
     let pool = sqlx::mysql::MySqlPoolOptions::new()
@@ -1884,8 +1994,29 @@ async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
         5
     );
 
-    // Delete topic via DeleteTopics and verify clean deletion + S3 object cleanup.
-    let _ = s3.delete_object(&flushed_s3_key).await;
+    // KB2-003: Also seal epoch 2 so a live flushed S3 object exists at DeleteTopics time,
+    // then verify DeleteTopics deletes the S3 object itself (without manual cleanup)!
+    let (ep3, _) = sm_cli
+        .seal(stream_id, common::types::Epoch(2))
+        .await
+        .unwrap();
+    assert_eq!(ep3, common::types::Epoch(3));
+    let flush2_deadline = Instant::now() + Duration::from_secs(15);
+    let mut flushed_s3_key_2 = None;
+    while Instant::now() < flush2_deadline {
+        let exts = sm_cli.describe_stream(stream_id, 0).await.unwrap();
+        if let Some(flushed) = exts
+            .iter()
+            .find(|e| e.state == common::types::ExtentState::Flushed && e.s3_key.is_some())
+        {
+            flushed_s3_key_2 = flushed.s3_key.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let flushed_s3_key_2 = flushed_s3_key_2.expect("extent 2 must flush to S3");
+    assert!(s3.exists(&flushed_s3_key_2).await);
+
     let del_resp: DeleteTopicsResponse = cli
         .call(
             ApiKey::DeleteTopics,
@@ -1897,6 +2028,12 @@ async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
         )
         .await;
     assert_eq!(del_resp.responses[0].error_code, 0);
+    assert!(
+        !s3.exists(&flushed_s3_key_2).await,
+        "KB2-003: DeleteTopics must delete flushed S3 objects before returning success"
+    );
+    // Clean up trimmed extent 1 object from earlier GC step.
+    let _ = s3.delete_object(&flushed_s3_key).await;
 
     broker.stop().await;
     en.stop().await;

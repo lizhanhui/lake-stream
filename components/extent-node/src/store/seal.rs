@@ -559,8 +559,8 @@ impl ExtentNodeStore {
         )
     }
 
-    /// Evict in-memory stream state (`streams`, `replicas`, `forward_quarantine`) and
-    /// best-effort delete any specified S3 objects for a deleted stream (`KB-004`).
+    /// Delete any specified S3 objects (failing closed on error so SM retains metadata for retry,
+    /// `KB2-003`), then evict in-memory stream state (`streams`, `replicas`, `forward_quarantine`).
     pub(crate) async fn handle_delete_stream(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, s3_keys) = match &frame.variable_header {
             VariableHeader::DeleteStream {
@@ -578,6 +578,41 @@ impl ExtentNodeStore {
             }
         };
 
+        // KB2-003: Delete flushed S3 objects BEFORE returning success or dropping metadata;
+        // fail closed if S3 is unconfigured or any delete_object fails so SM keeps metadata for retry.
+        if !s3_keys.is_empty() {
+            let Some(s3) = self.s3_client.get() else {
+                return Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    "ExtentNode has no S3 client configured to delete flushed stream objects",
+                );
+            };
+            let expected_prefix = format!("{}/data/{}/", s3.namespace(), stream_id.0);
+            for key in &s3_keys {
+                if !key.starts_with(&expected_prefix) || key.contains("..") || key.contains('\0') {
+                    return Frame::delete_stream_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::InternalError,
+                        &format!(
+                            "invalid s3_key '{key}' for stream {stream_id} (expected prefix '{expected_prefix}')"
+                        ),
+                    );
+                }
+                if let Err(e) = s3.delete_object(key).await {
+                    warn!("DeleteStream({stream_id}): delete_object('{key}') failed: {e}");
+                    return Frame::delete_stream_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::InternalError,
+                        &format!("failed to delete S3 object '{key}': {e}"),
+                    );
+                }
+            }
+        }
+
         // Fence and drop in-memory arenas / replica metadata under exclusive role transition lock.
         {
             let _transition = self.role_transition.write().unwrap();
@@ -586,25 +621,6 @@ impl ExtentNodeStore {
             self.streams.pin().remove(&stream_id);
             // Permanently fence any delayed frames for this stream_id.
             self.sealed_epochs.pin().insert(stream_id, u64::MAX);
-        }
-
-        if !s3_keys.is_empty()
-            && let Some(s3) = self.s3_client.get()
-        {
-            let expected_prefix = format!("{}/data/{}/", s3.namespace(), stream_id.0);
-            for key in &s3_keys {
-                if !key.starts_with(&expected_prefix) || key.contains("..") || key.contains('\0') {
-                    warn!(
-                        "DeleteStream({stream_id}): skipping invalid s3_key '{key}' (expected prefix '{expected_prefix}')"
-                    );
-                    continue;
-                }
-                if let Err(e) = s3.delete_object(key).await {
-                    warn!(
-                        "DeleteStream({stream_id}): best-effort delete_object('{key}') failed: {e}"
-                    );
-                }
-            }
         }
 
         Frame::new(
