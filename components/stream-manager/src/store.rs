@@ -743,6 +743,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::IsolateNode => self.handle_isolate_node(frame).await,
             Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
             Opcode::HealReplica => self.handle_heal_replica(frame).await,
+            Opcode::DeleteStream => self.handle_delete_stream(frame).await,
             Opcode::UpdateExtent => self.handle_extent_update(frame).await,
             Opcode::ReportExtents
             | Opcode::RegisterExtent
@@ -1531,6 +1532,95 @@ impl StreamManagerStore {
     }
 
     // ── Management API handlers ──
+
+    /// DeleteStream: fence active replicas (best-effort) and remove all stream metadata.
+    #[fastrace::trace(name = "sm.delete_stream")]
+    async fn handle_delete_stream(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id) = match &frame.variable_header {
+            VariableHeader::DeleteStream {
+                request_id,
+                stream_id,
+            } => (*request_id, *stream_id),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid DeleteStream frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        match self.store.get_stream(stream_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::UnknownStream,
+                    &format!("stream {stream_id} not found"),
+                );
+            }
+            Err(e) => {
+                error!("delete_stream get_stream failed: {e}");
+                return Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                );
+            }
+        }
+
+        // Best-effort fence live replicas of the latest extent so zombie appends fail fast.
+        if let Ok(extents) = self.store.describe_stream_extents(stream_id, 1).await
+            && let Some(latest) = extents.first()
+        {
+            let pool = self.en_pool.clone();
+            let futs: Vec<_> = latest
+                .replicas
+                .iter()
+                .filter(|r| r.is_alive)
+                .map(|r| {
+                    let pool = pool.clone();
+                    let addr = r.node_addr.clone();
+                    let epoch = latest.epoch;
+                    let eid = ExtentId(latest.extent_id);
+                    let start_offset = latest.start_offset;
+                    async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            seal_extent_node_pooled(&pool, &addr, stream_id, epoch, eid, start_offset),
+                        )
+                        .await;
+                    }
+                })
+                .collect();
+            future::join_all(futs).await;
+        }
+
+        match self.store.delete_stream(stream_id).await {
+            Ok(()) => {
+                info!("deleted stream {stream_id}");
+                Frame::new(
+                    VariableHeader::DeleteStreamResp {
+                        request_id,
+                        stream_id,
+                    },
+                    None,
+                )
+            }
+            Err(e) => {
+                error!("delete_stream failed for stream {stream_id}: {e}");
+                Frame::delete_stream_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                )
+            }
+        }
+    }
 
     /// DescribeStream: return extent metadata with replica info and node liveness.
     ///

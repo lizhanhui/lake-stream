@@ -1,0 +1,53 @@
+# Example configuration for stateless `lake-broker` (Unified Multi-Protocol Broker — Kafka MVP)
+# All fields are optional; omitted fields fall back to defaults.
+
+# Positive integer Kafka broker ID (0 = auto-allocate unique ID on startup).
+broker_id = 0
+
+# Logical Kafka cluster ID advertised in MetadataResponse.
+cluster_id = "lake-stream-cluster"
+
+# Local bind IP and Kafka TCP listener port.
+bind_ip = "0.0.0.0"
+kafka_port = 9092
+
+# Optional advertised host/port for clients (defaults to auto-detected host & bound kafka_port).
+# advertise_host = "127.0.0.1"
+# advertise_kafka_port = 9092
+
+# Optional rack / availability zone label.
+rack = ""
+
+# HTTP health & Prometheus metrics port (/healthz, /readyz, /metrics; 0 disables).
+health_port = 9812
+
+# LakeStream StreamManager endpoints (round-robin failover).
+stream_manager_addrs = ["127.0.0.1:9800"]
+
+# MySQL metadata database (inject real credentials via environment / Kubernetes Secret in production).
+mysql_host = "localhost"
+mysql_port = 3306
+mysql_user = "root"
+mysql_password = "CHANGE_ME_STRONG_SECRET"
+mysql_database = "lake_stream"
+mysql_max_connections = 32
+
+# Broker membership heartbeat & liveness TTL (ms).
+heartbeat_interval_ms = 3000
+broker_ttl_ms = 10000
+
+# Default topic settings.
+auto_create_topics_enable = true
+default_num_partitions = 1
+default_replication_factor = 2
+# 0 = S3 (durable), 1 = Memory (ephemeral)
+default_storage_class = 0
+# 0 = LogAppendTime, 1 = CreateTime (Kafka default)
+default_timestamp_type = 1
+default_retention_ms = 604800000
+max_message_bytes = 1048588
+
+# Consumer group coordinator timeouts (ms).
+group_min_session_timeout_ms = 6000
+group_max_session_timeout_ms = 1800000
+group_initial_rebalance_delay_ms = 50

@@ -1,0 +1,467 @@
+use bytes::{Bytes, BytesMut};
+use common::types::TimestampType;
+use kafka_protocol::indexmap::IndexMap;
+use kafka_protocol::protocol::StrBytes;
+use kafka_protocol::records::{
+    Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions,
+    TimestampType as KafkaTimestampType,
+};
+
+use crate::errors::{BrokerError, InvalidRecordBatchSnafu};
+
+/// Minimum byte length of a Kafka `RecordBatch` v2 header (magic = 2).
+pub const RECORD_BATCH_V2_HEADER_LEN: usize = 61;
+
+/// Byte offsets inside a Kafka `RecordBatch` v2 frame.
+const OFF_BASE_OFFSET: usize = 0;
+const OFF_BATCH_LENGTH: usize = 8;
+const OFF_LEADER_EPOCH: usize = 12;
+const OFF_MAGIC: usize = 16;
+const OFF_CRC: usize = 17;
+const OFF_ATTRIBUTES: usize = 21;
+const OFF_LAST_OFFSET_DELTA: usize = 23;
+const OFF_FIRST_TIMESTAMP: usize = 27;
+const OFF_MAX_TIMESTAMP: usize = 35;
+const OFF_RECORDS_COUNT: usize = 57;
+
+const ATTR_TIMESTAMP_TYPE_BIT: u16 = 1 << 3;
+const ATTR_COMPRESSION_MASK: u16 = 0x07;
+
+/// Zero-decompression validated Kafka `RecordBatch` v2 slice ready for LakeStream append.
+#[derive(Debug, Clone)]
+pub struct ValidatedRecordBatch {
+    /// Raw untouched `RecordBatch` bytes (zero-copy slice from the Kafka request buffer).
+    pub raw: Bytes,
+    /// Number of logical offsets spanned by this batch (`lastOffsetDelta + 1 >= 1`).
+    pub offset_span: u32,
+    /// Client-supplied `maxTimestamp` clamped to `>= 0` (used for LakeStream `CreateTime` indexing).
+    pub timestamp_ms: u64,
+    /// Number of records declared in the batch header.
+    pub record_count: u32,
+}
+
+/// Validate one or more concatenated Kafka `RecordBatch` v2 frames **without decompressing**.
+///
+/// Enforces:
+/// - `magic == 2`
+/// - `batchLength` bounds and `max_message_bytes`
+/// - Hardware-accelerated `CRC32C` over `bytes[21..total_len]`
+/// - Valid compression codec (`0..=4`) and non-negative `lastOffsetDelta` / `recordsCount`
+pub fn parse_and_validate_record_batches(
+    raw: Bytes,
+    max_message_bytes: usize,
+) -> Result<Vec<ValidatedRecordBatch>, BrokerError> {
+    if raw.is_empty() {
+        return InvalidRecordBatchSnafu {
+            message: "empty record batch payload",
+        }
+        .fail();
+    }
+
+    let mut batches = Vec::with_capacity(1);
+    let mut pos = 0usize;
+    let total = raw.len();
+
+    while pos < total {
+        let rem = total - pos;
+        if rem < RECORD_BATCH_V2_HEADER_LEN {
+            return InvalidRecordBatchSnafu {
+                message: format!(
+                    "truncated RecordBatch header at byte {pos}: {rem} < {RECORD_BATCH_V2_HEADER_LEN}"
+                ),
+            }
+            .fail();
+        }
+
+        let slice = &raw[pos..];
+        let batch_length =
+            i32::from_be_bytes(slice[OFF_BATCH_LENGTH..OFF_BATCH_LENGTH + 4].try_into().unwrap());
+        if batch_length < (RECORD_BATCH_V2_HEADER_LEN - 12) as i32 {
+            return InvalidRecordBatchSnafu {
+                message: format!("invalid batchLength {batch_length} (< 49)"),
+            }
+            .fail();
+        }
+        let batch_total_len = 12usize + batch_length as usize;
+        if batch_total_len > rem {
+            return InvalidRecordBatchSnafu {
+                message: format!(
+                    "truncated RecordBatch body: declared {batch_total_len} bytes, only {rem} remaining"
+                ),
+            }
+            .fail();
+        }
+        if max_message_bytes > 0 && batch_total_len > max_message_bytes {
+            return InvalidRecordBatchSnafu {
+                message: format!(
+                    "RecordBatch size {batch_total_len} exceeds max.message.bytes ({max_message_bytes})"
+                ),
+            }
+            .fail();
+        }
+
+        let magic = slice[OFF_MAGIC] as i8;
+        if magic != 2 {
+            return InvalidRecordBatchSnafu {
+                message: format!("unsupported RecordBatch magic {magic} (only magic v2 supported)"),
+            }
+            .fail();
+        }
+
+        let expected_crc = u32::from_be_bytes(slice[OFF_CRC..OFF_CRC + 4].try_into().unwrap());
+        let actual_crc = crc32c::crc32c(&slice[OFF_ATTRIBUTES..batch_total_len]);
+        if actual_crc != expected_crc {
+            return InvalidRecordBatchSnafu {
+                message: format!(
+                    "RecordBatch CRC32C mismatch: header={expected_crc:#010x}, computed={actual_crc:#010x}"
+                ),
+            }
+            .fail();
+        }
+
+        let attributes =
+            u16::from_be_bytes(slice[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].try_into().unwrap());
+        let compression = attributes & ATTR_COMPRESSION_MASK;
+        if compression > 4 {
+            return InvalidRecordBatchSnafu {
+                message: format!("unknown RecordBatch compression codec {compression}"),
+            }
+            .fail();
+        }
+
+        let last_offset_delta = i32::from_be_bytes(
+            slice[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if last_offset_delta < 0 {
+            return InvalidRecordBatchSnafu {
+                message: format!("negative lastOffsetDelta {last_offset_delta}"),
+            }
+            .fail();
+        }
+
+        let record_count = i32::from_be_bytes(
+            slice[OFF_RECORDS_COUNT..OFF_RECORDS_COUNT + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if record_count < 0 {
+            return InvalidRecordBatchSnafu {
+                message: format!("negative recordsCount {record_count}"),
+            }
+            .fail();
+        }
+        if record_count > 0 && last_offset_delta < record_count - 1 {
+            return InvalidRecordBatchSnafu {
+                message: format!(
+                    "lastOffsetDelta ({last_offset_delta}) < recordsCount - 1 ({})",
+                    record_count - 1
+                ),
+            }
+            .fail();
+        }
+
+        let max_ts = i64::from_be_bytes(
+            slice[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let first_ts = i64::from_be_bytes(
+            slice[OFF_FIRST_TIMESTAMP..OFF_FIRST_TIMESTAMP + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let chosen_ts = if max_ts >= 0 {
+            max_ts as u64
+        } else if first_ts >= 0 {
+            first_ts as u64
+        } else {
+            0
+        };
+
+        let offset_span = (last_offset_delta as u32)
+            .checked_add(1)
+            .ok_or_else(|| {
+                InvalidRecordBatchSnafu {
+                    message: "lastOffsetDelta overflow",
+                }
+                .build()
+            })?;
+
+        batches.push(ValidatedRecordBatch {
+            raw: raw.slice(pos..pos + batch_total_len),
+            offset_span,
+            timestamp_ms: chosen_ts,
+            record_count: record_count as u32,
+        });
+        pos += batch_total_len;
+    }
+
+    Ok(batches)
+}
+
+/// Append a stored `RecordBatch v2` into `dst` and patch its wire header for Kafka `Fetch`:
+///
+/// - **Always**: patches `baseOffset` (`bytes[0..8]`) and `partitionLeaderEpoch` (`bytes[12..16]`),
+///   which sit **outside** the CRC32C coverage range (`[21..]`).
+/// - **`TimestampType::CreateTime`**: zero decompression and **zero CRC recomputation**.
+/// - **`TimestampType::LogAppendTime`**: sets `attributes` bit 3 (`LogAppendTime`), writes the
+///   LakeStream-assigned `log_append_time_ms` into `maxTimestamp` (`bytes[35..43]`), and updates
+///   `CRC32C` (`bytes[17..21]`) — still with **zero decompression**.
+pub fn patch_record_batch_for_fetch(
+    raw: &[u8],
+    base_offset: i64,
+    leader_epoch: i32,
+    timestamp_type: TimestampType,
+    log_append_time_ms: i64,
+    dst: &mut BytesMut,
+) -> Result<(), BrokerError> {
+    if raw.len() < RECORD_BATCH_V2_HEADER_LEN {
+        return InvalidRecordBatchSnafu {
+            message: format!(
+                "stored RecordBatch too small ({} < {RECORD_BATCH_V2_HEADER_LEN})",
+                raw.len()
+            ),
+        }
+        .fail();
+    }
+
+    let start = dst.len();
+    dst.extend_from_slice(raw);
+    let batch = &mut dst[start..];
+
+    batch[OFF_BASE_OFFSET..OFF_BASE_OFFSET + 8].copy_from_slice(&base_offset.to_be_bytes());
+    batch[OFF_LEADER_EPOCH..OFF_LEADER_EPOCH + 4].copy_from_slice(&leader_epoch.to_be_bytes());
+
+    if timestamp_type == TimestampType::LogAppendTime {
+        let attrs =
+            u16::from_be_bytes(batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].try_into().unwrap())
+                | ATTR_TIMESTAMP_TYPE_BIT;
+        batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].copy_from_slice(&attrs.to_be_bytes());
+        batch[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
+            .copy_from_slice(&log_append_time_ms.to_be_bytes());
+        let new_crc = crc32c::crc32c(&batch[OFF_ATTRIBUTES..]);
+        batch[OFF_CRC..OFF_CRC + 4].copy_from_slice(&new_crc.to_be_bytes());
+    }
+
+    Ok(())
+}
+
+/// Protocol-agnostic message envelope for cross-protocol interoperability
+/// (e.g., future MQTT / AMQP 0-9-1 / Core NATS producers & consumers reading/writing
+/// the same LakeStream partitions stored as `RecordBatch v2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalMessage {
+    pub key: Option<Bytes>,
+    pub value: Option<Bytes>,
+    pub headers: Vec<(String, Option<Bytes>)>,
+    pub timestamp_ms: i64,
+}
+
+/// Encode a [`CanonicalMessage`] into a single-record uncompressed Kafka `RecordBatch v2`
+/// (`offset_span = 1`).
+pub fn encode_canonical_to_record_batch(msg: &CanonicalMessage) -> Result<Bytes, BrokerError> {
+    let mut headers = IndexMap::with_capacity(msg.headers.len());
+    for (k, v) in &msg.headers {
+        headers.insert(StrBytes::from_string(k.clone()), v.clone());
+    }
+    let rec = Record {
+        transactional: false,
+        control: false,
+        delete_horizon: false,
+        partition_leader_epoch: 0,
+        producer_id: -1,
+        producer_epoch: -1,
+        timestamp_type: KafkaTimestampType::Creation,
+        offset: 0,
+        sequence: -1,
+        timestamp: msg.timestamp_ms,
+        key: msg.key.clone(),
+        value: msg.value.clone(),
+        headers,
+    };
+    let mut buf = BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        &[rec],
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )
+    .map_err(|e| {
+        InvalidRecordBatchSnafu {
+            message: format!("encode canonical message to RecordBatch v2: {e}"),
+        }
+        .build()
+    })?;
+    Ok(buf.freeze())
+}
+
+/// Decode a stored `RecordBatch v2` into protocol-agnostic [`CanonicalMessage`] items.
+pub fn decode_record_batch_to_canonical(
+    mut raw: Bytes,
+) -> Result<Vec<(i64 /* offset */, CanonicalMessage)>, BrokerError> {
+    let record_set = RecordBatchDecoder::decode(&mut raw).map_err(|e| {
+        InvalidRecordBatchSnafu {
+            message: format!("decode RecordBatch v2 to canonical messages: {e}"),
+        }
+        .build()
+    })?;
+
+    Ok(record_set
+        .records
+        .into_iter()
+        .map(|r| {
+            let headers = r
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            (
+                r.offset,
+                CanonicalMessage {
+                    key: r.key,
+                    value: r.value,
+                    headers,
+                    timestamp_ms: r.timestamp,
+                },
+            )
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_sample_batch(compression: Compression, count: usize) -> Bytes {
+        let records: Vec<Record> = (0..count as i64)
+            .map(|i| Record {
+                transactional: false,
+                control: false,
+                delete_horizon: false,
+                partition_leader_epoch: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                timestamp_type: KafkaTimestampType::Creation,
+                offset: i,
+                sequence: i as i32,
+                timestamp: 1_700_000_000_000 + i * 10,
+                key: Some(Bytes::from(format!("key-{i}"))),
+                value: Some(Bytes::from(format!("val-{i}"))),
+                headers: IndexMap::new(),
+            })
+            .collect();
+        let mut buf = BytesMut::new();
+        RecordBatchEncoder::encode(
+            &mut buf,
+            &records,
+            &RecordEncodeOptions {
+                version: 2,
+                compression,
+            },
+        )
+        .unwrap();
+        buf.freeze()
+    }
+
+    #[test]
+    fn validate_and_patch_create_time_all_codecs() {
+        for codec in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let raw = build_sample_batch(codec, 5);
+            let validated = parse_and_validate_record_batches(raw, 1024 * 1024).unwrap();
+            assert_eq!(validated.len(), 1);
+            assert_eq!(validated[0].offset_span, 5);
+            assert_eq!(validated[0].record_count, 5);
+            assert_eq!(validated[0].timestamp_ms, 1_700_000_000_040);
+
+            // Patch for Fetch on CreateTime topic (zero CRC recomputation)
+            let mut out = BytesMut::new();
+            patch_record_batch_for_fetch(
+                &validated[0].raw,
+                420,
+                7,
+                TimestampType::CreateTime,
+                0,
+                &mut out,
+            )
+            .unwrap();
+            let mut patched = out.freeze();
+            let decoded = RecordBatchDecoder::decode(&mut patched).unwrap();
+            assert_eq!(decoded.records.len(), 5);
+            assert_eq!(decoded.records[0].offset, 420);
+            assert_eq!(decoded.records[4].offset, 424);
+            assert_eq!(decoded.records[0].partition_leader_epoch, 7);
+        }
+    }
+
+    #[test]
+    fn patch_log_append_time_updates_timestamp_and_crc() {
+        let raw = build_sample_batch(Compression::Zstd, 3);
+        let validated = parse_and_validate_record_batches(raw, 1024 * 1024).unwrap();
+        let mut out = BytesMut::new();
+        patch_record_batch_for_fetch(
+            &validated[0].raw,
+            100,
+            2,
+            TimestampType::LogAppendTime,
+            1_800_000_000_999,
+            &mut out,
+        )
+        .unwrap();
+        let mut patched = out.freeze();
+        // Verify CRC passes and LogAppendTime bit is set
+        let info = RecordBatchDecoder::decode_batch_info(&mut patched.clone()).unwrap();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].min_offset, 100);
+        assert_eq!(info[0].timestamp_type, KafkaTimestampType::LogAppend);
+        let max_ts = i64::from_be_bytes(patched[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8].try_into().unwrap());
+        assert_eq!(max_ts, 1_800_000_000_999);
+        // Full decode also succeeds
+        let decoded = RecordBatchDecoder::decode(&mut patched).unwrap();
+        assert_eq!(decoded.records.len(), 3);
+    }
+
+    #[test]
+    fn rejects_corrupt_crc_and_oversized_batch() {
+        let mut raw = BytesMut::from(&build_sample_batch(Compression::None, 2)[..]);
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        assert!(parse_and_validate_record_batches(raw.freeze(), 1024 * 1024).is_err());
+
+        let valid = build_sample_batch(Compression::None, 2);
+        assert!(parse_and_validate_record_batches(valid, 32).is_err());
+    }
+
+    #[test]
+    fn canonical_message_round_trip() {
+        let msg = CanonicalMessage {
+            key: Some(Bytes::from_static(b"dev-42")),
+            value: Some(Bytes::from_static(b"{\"temp\":22.5}")),
+            headers: vec![
+                ("protocol".to_string(), Some(Bytes::from_static(b"mqtt"))),
+                ("empty".to_string(), None),
+            ],
+            timestamp_ms: 1_765_000_000_123,
+        };
+        let batch = encode_canonical_to_record_batch(&msg).unwrap();
+        let validated = parse_and_validate_record_batches(batch.clone(), 1024 * 1024).unwrap();
+        assert_eq!(validated[0].offset_span, 1);
+
+        let mut patched = BytesMut::new();
+        patch_record_batch_for_fetch(&batch, 55, 1, TimestampType::CreateTime, 0, &mut patched)
+            .unwrap();
+        let decoded = decode_record_batch_to_canonical(patched.freeze()).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, 55);
+        assert_eq!(decoded[0].1, msg);
+    }
+}

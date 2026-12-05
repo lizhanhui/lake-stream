@@ -656,6 +656,7 @@ fn read_resp_with_count() {
             stream_id: StreamId(1),
             base_offset: Offset(0),
             entry_count: 5,
+            high_watermark: Offset(42),
         },
         Some(Bytes::from_static(b"messages")),
     );
@@ -666,6 +667,12 @@ fn read_resp_with_count() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.count(), 5);
     assert_eq!(decoded.payload, Some(Bytes::from_static(b"messages")));
+    match decoded.variable_header {
+        VariableHeader::ReadResp { high_watermark, .. } => {
+            assert_eq!(high_watermark, Offset(42));
+        }
+        other => panic!("expected ReadResp, got {other:?}"),
+    }
 }
 
 #[test]

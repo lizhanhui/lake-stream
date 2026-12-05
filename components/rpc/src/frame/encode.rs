@@ -518,6 +518,7 @@ impl Frame {
                 stream_id,
                 base_offset,
                 entry_count,
+                high_watermark,
             } => (
                 fb::Message::ReadResp,
                 fb::ReadResp::create(
@@ -527,6 +528,7 @@ impl Frame {
                         stream_id: stream_id.0,
                         base_offset: base_offset.0,
                         entry_count: *entry_count,
+                        high_watermark: high_watermark.0,
                     },
                 )
                 .as_union_value(),
@@ -1934,6 +1936,50 @@ impl Frame {
                 fb::HealReplicaRespError::create(
                     fbb,
                     &fb::HealReplicaRespErrorArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        error_code: to_fb_error_code(*error_code),
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DeleteStream {
+                request_id,
+                stream_id,
+            } => (
+                fb::Message::DeleteStream,
+                fb::DeleteStream::create(
+                    fbb,
+                    &fb::DeleteStreamArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DeleteStreamResp {
+                request_id,
+                stream_id,
+            } => (
+                fb::Message::DeleteStreamResp,
+                fb::DeleteStreamResp::create(
+                    fbb,
+                    &fb::DeleteStreamRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                    },
+                )
+                .as_union_value(),
+            ),
+            VariableHeader::DeleteStreamRespError {
+                request_id,
+                stream_id,
+                error_code,
+            } => (
+                fb::Message::DeleteStreamRespError,
+                fb::DeleteStreamRespError::create(
+                    fbb,
+                    &fb::DeleteStreamRespErrorArgs {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         error_code: to_fb_error_code(*error_code),

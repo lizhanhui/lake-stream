@@ -1,0 +1,38 @@
+{{- if .Values.broker.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-broker-entrypoint
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: lake-broker
+data:
+  entrypoint.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    cat > /tmp/lake-broker.toml <<EOF
+    cluster_id = "{{ .Values.broker.clusterId }}"
+    bind_ip = "0.0.0.0"
+    advertise_host = "${POD_IP}"
+    kafka_port = {{ .Values.broker.kafkaPort }}
+    health_port = {{ .Values.broker.healthPort }}
+    stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port }}"]
+    mysql_host = "{{ .Values.mysql.host }}"
+    mysql_port = {{ .Values.mysql.port }}
+    mysql_user = "{{ .Values.mysql.username }}"
+    mysql_password = "${MYSQL_PASSWORD}"
+    mysql_database = "{{ .Values.mysql.database }}"
+    auto_create_topics_enable = {{ .Values.broker.autoCreateTopicsEnable }}
+    default_num_partitions = {{ .Values.broker.defaultNumPartitions }}
+    default_replication_factor = {{ .Values.broker.defaultReplicationFactor }}
+    default_storage_class = {{ .Values.broker.defaultStorageClass }}
+    default_timestamp_type = {{ .Values.broker.defaultTimestampType }}
+    default_retention_ms = {{ .Values.broker.defaultRetentionMs }}
+    max_message_bytes = {{ .Values.broker.maxMessageBytes }}
+    heartbeat_interval_ms = {{ .Values.broker.heartbeatIntervalMs }}
+    broker_ttl_ms = {{ .Values.broker.brokerTtlMs }}
+    EOF
+
+    exec /app/lake-broker --config /tmp/lake-broker.toml
+{{- end }}

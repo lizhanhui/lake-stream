@@ -95,6 +95,8 @@ pub enum VariableHeader {
         /// Actual floor-aligned base offset of the first emitted entry.
         base_offset: Offset,
         entry_count: u32,
+        /// Quorum-committed exclusive tail offset (High Watermark) observed on the serving node.
+        high_watermark: Offset,
     },
     ReadRespError {
         request_id: u32,
@@ -597,6 +599,22 @@ pub enum VariableHeader {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
+    /// Client deletes a stream and its metadata from StreamManager (`0x3E`).
+    DeleteStream {
+        request_id: u32,
+        stream_id: StreamId,
+    },
+    /// Successful response from SM for `DeleteStream`.
+    DeleteStreamResp {
+        request_id: u32,
+        stream_id: StreamId,
+    },
+    /// Error response from SM for `DeleteStream`.
+    DeleteStreamRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -686,6 +704,9 @@ impl VariableHeader {
             VariableHeader::HealReplica { .. }
             | VariableHeader::HealReplicaResp { .. }
             | VariableHeader::HealReplicaRespError { .. } => Opcode::HealReplica,
+            VariableHeader::DeleteStream { .. }
+            | VariableHeader::DeleteStreamResp { .. }
+            | VariableHeader::DeleteStreamRespError { .. } => Opcode::DeleteStream,
         }
     }
 }

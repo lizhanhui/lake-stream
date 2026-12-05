@@ -178,6 +178,7 @@ table ReadResp {
     stream_id: uint32;
     base_offset: uint64;
     entry_count: uint32;
+    high_watermark: uint64 = 0;
 }
 
 table ReadRespError {
@@ -722,6 +723,22 @@ table HealReplicaRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table DeleteStream {
+    request_id: uint32;
+    stream_id: uint32;
+}
+
+table DeleteStreamResp {
+    request_id: uint32;
+    stream_id: uint32;
+}
+
+table DeleteStreamRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -805,6 +822,9 @@ union Message {
     HealReplica,
     HealReplicaResp,
     HealReplicaRespError,
+    DeleteStream,
+    DeleteStreamResp,
+    DeleteStreamRespError,
 }
 
 table FrameMetadata {
