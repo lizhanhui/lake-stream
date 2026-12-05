@@ -605,7 +605,7 @@ pub struct ExtentInfo {
     /// Authoritative S3 object key when `state == ExtentState::Flushed`, enabling
     /// stateless cold reads on any live ExtentNode regardless of replica restarts.
     pub s3_key: Option<String>,
-    /// Minimum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
+    /// First entry timestamp (Unix ms, entry 0) in this extent (0 when empty/unsealed).
     pub first_timestamp_ms: u64,
     /// Maximum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
     pub max_timestamp_ms: u64,

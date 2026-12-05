@@ -615,6 +615,30 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
 
+        // Pre-validate batch framing and per-entry max_extent_capacity before touching
+        // the active extent so oversized entries fail immediately without triggering
+        // unnecessary rollovers or non-atomic partial batch commits (CRB-003).
+        let (_, max_cap, _) = stream.capacity_bounds();
+        if let Err(e) = crate::extent::Extent::validate_batch_entry_sizes(
+            &raw_payload,
+            entry_count,
+            max_cap as usize,
+        ) {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::InternalError,
+                &e.to_string(),
+            );
+            if let Some(ref tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
+
         let _transition = self.role_transition.read().unwrap();
         let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
             let err = Frame::append_ack_error(

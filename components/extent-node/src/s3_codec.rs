@@ -733,7 +733,7 @@ impl ExtentFlushSnapshot {
         } else {
             0
         };
-        let offset_span = std::cmp::min(requested_span, local_span);
+        let mut offset_span = std::cmp::min(requested_span, local_span);
         if offset_span < requested_span {
             log::warn!(
                 "encode_extent_range: local offset_span ({local_span}) < requested ({requested_span}) \
@@ -741,25 +741,25 @@ impl ExtentFlushSnapshot {
                  encoding span {offset_span} under partial key",
             );
         }
-        let actual_end_offset = start_offset + offset_span as u64;
-        let (first_timestamp_ms, max_timestamp_ms) = if offset_span == 0 {
-            (0, 0)
-        } else {
-            extent
-                .timestamp_bounds_up_to(actual_end_offset)
-                .unwrap_or((0, 0))
-        };
+        let mut actual_end_offset = start_offset + offset_span as u64;
 
         let data: Bytes = if offset_span == 0 {
             Bytes::new()
         } else {
             let full_data = extent.committed_data();
             if offset_span < local_span {
-                let byte_end = match extent.byte_end_for_offset(actual_end_offset) {
-                    Some(bp) => (bp as usize).min(full_data.len()),
+                match extent.complete_prefix_end_for_offset(actual_end_offset) {
+                    Some((complete_end, bp)) => {
+                        // Floor-align `actual_end_offset` / `offset_span` to the last
+                        // complete entry <= `end_offset` so snapshot metadata, `data`,
+                        // and `S3ExtentFooter::end_offset` always agree identically.
+                        actual_end_offset = complete_end;
+                        offset_span = (complete_end - start_offset) as u32;
+                        full_data.slice(0..(bp as usize).min(full_data.len()))
+                    }
                     None => {
                         log::error!(
-                            "s3_codec: byte_end_for_offset({}) returned None for stream={} extent={} (start={}, local_span={}); failing closed",
+                            "s3_codec: complete_prefix_end_for_offset({}) returned None for stream={} extent={} (start={}, local_span={}); failing closed",
                             actual_end_offset,
                             stream_id,
                             extent.id,
@@ -768,15 +768,24 @@ impl ExtentFlushSnapshot {
                         );
                         debug_assert!(
                             false,
-                            "byte_end_for_offset must succeed for valid downward-trimmed offset"
+                            "complete_prefix_end_for_offset must succeed for valid downward-trimmed offset"
                         );
-                        0
+                        actual_end_offset = start_offset;
+                        offset_span = 0;
+                        Bytes::new()
                     }
-                };
-                full_data.slice(0..byte_end)
+                }
             } else {
                 full_data
             }
+        };
+
+        let (first_timestamp_ms, max_timestamp_ms) = if offset_span == 0 {
+            (0, 0)
+        } else {
+            extent
+                .timestamp_bounds_up_to(actual_end_offset)
+                .unwrap_or((0, 0))
         };
 
         Self {
@@ -2080,5 +2089,40 @@ mod tests {
             decode_data_block_records_exact(stored, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, 0, 4)
                 .unwrap_err();
         assert!(err.to_string().contains("offset_span mismatch"), "{err}");
+    }
+
+    #[test]
+    fn crb_004_snapshot_floor_aligns_straddling_end_offset() {
+        // Multi-offset extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
+        let ext = Extent::with_capacity(ExtentId(20), Offset(0), 4096, Epoch(1));
+        ext.append_entry(Bytes::from_static(b"batch-a"), 10, 1000)
+            .unwrap();
+        ext.append_entry(Bytes::from_static(b"batch-b"), 10, 5000)
+            .unwrap();
+        ext.seal(None);
+
+        // Straddling end_offset = 15 must floor-align to complete entry boundary 10 so
+        // snapshot.actual_end_offset, snapshot.offset_span, and footer.end_offset agree.
+        let snap = ExtentFlushSnapshot::from_extent(StreamId(7), &ext, 15);
+        assert_eq!(snap.actual_end_offset, 10);
+        assert_eq!(snap.offset_span, 10);
+        assert_eq!(
+            (snap.first_timestamp_ms, snap.max_timestamp_ms),
+            (1000, 1000)
+        );
+        let encoded = snap.encode(Compression::None);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer.end_offset, 10);
+        assert_eq!(footer.offset_span, 10);
+        assert_eq!(footer.entry_count, 1);
+
+        // Straddling Entry 0 (end_offset = 5) produces an empty snapshot (0..0).
+        let empty_snap = ExtentFlushSnapshot::from_extent(StreamId(7), &ext, 5);
+        assert_eq!(empty_snap.actual_end_offset, 0);
+        assert_eq!(empty_snap.offset_span, 0);
+        assert_eq!(
+            (empty_snap.first_timestamp_ms, empty_snap.max_timestamp_ms),
+            (0, 0)
+        );
     }
 }

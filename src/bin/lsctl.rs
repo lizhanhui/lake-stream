@@ -469,7 +469,7 @@ fn print_stream_table(stream_id: StreamId, extents: &[ExtentInfo]) {
         "STATE",
         "START",
         "END",
-        "MIN_TS_MS",
+        "FIRST_TS_MS",
         "MAX_TS_MS",
         "REPLICAS",
         "S3_KEY",
@@ -503,7 +503,7 @@ fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
         ext.start_offset, ext.end_offset
     );
     println!(
-        "Timestamp Range:   [{}, {}] ms",
+        "Timestamps (first/max): [{}, {}] ms",
         ext.first_timestamp_ms, ext.max_timestamp_ms
     );
     println!(
