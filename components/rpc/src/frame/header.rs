@@ -31,7 +31,11 @@ pub enum VariableHeader {
         epoch: Epoch,
         /// Number of logical offsets spanned by this entry (1-based `>= 1`).
         offset_span: u32,
-        /// `0` = server-assigned monotonic `LogAppendTime`; `> 0` = client `CreateTime`.
+        /// Client-supplied timestamp in Unix epoch milliseconds.
+        ///
+        /// Interpretation is governed by the stream's `TimestampType`:
+        /// - `LogAppendTime`: ignored/overwritten by the Primary's monotonic clock.
+        /// - `CreateTime`: stored verbatim (including `0` and out-of-order values).
         timestamp_ms: u64,
     },
     AppendAck {
