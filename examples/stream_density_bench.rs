@@ -48,7 +48,11 @@ async fn main() {
     let prefix = env_str("DENSITY_PREFIX", "density");
     let n_streams = env_u64("DENSITY_STREAMS", 120) as usize;
     let rf = env_u64("DENSITY_RF", 3) as u8;
-    let min_mb = env_u64("DENSITY_MIN_EXTENT_MB", 4) as u32;
+    let min_kb = std::env::var("DENSITY_MIN_EXTENT_KB")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| (env_u64("DENSITY_MIN_EXTENT_MB", 4) as u32) * 1024);
     let max_mb = env_u64("DENSITY_MAX_EXTENT_MB", 32) as u32;
     let cache = env_u64("DENSITY_CACHE_EXTENTS", 2) as u16;
     let scale = env_u64("DENSITY_SCALE_FACTOR", 2) as u8;
@@ -59,22 +63,42 @@ async fn main() {
     // Optional per-connection sleep (microseconds) between batches for "warm" trickle workloads.
     let pace_us = env_u64("DENSITY_PACE_US", 0);
     let enable_extent_pool = env_u64("DENSITY_EXTENT_POOL", 0) != 0;
+    // Optional 3-tier skewed traffic distribution (e.g. 10% hot / 40% warm / 50% almost-idle).
+    let skew_enabled = env_u64("DENSITY_SKEW", 0) != 0;
+    let hot_pct = env_u64("DENSITY_HOT_PCT", 10).min(100) as usize;
+    let warm_pct = env_u64("DENSITY_WARM_PCT", 40).min(100 - hot_pct as u64) as usize;
+    let hot_traffic_pct = env_u64("DENSITY_HOT_TRAFFIC_PCT", 85).min(100) as usize;
+    let warm_traffic_pct =
+        env_u64("DENSITY_WARM_TRAFFIC_PCT", 14).min(100 - hot_traffic_pct as u64) as usize;
+    let idle_pct = 100usize.saturating_sub(hot_pct + warm_pct);
+    let idle_traffic_pct = 100usize.saturating_sub(hot_traffic_pct + warm_traffic_pct);
 
     let policy = ExtentPolicy {
         cache,
-        min_capacity: min_mb * 1024 * 1024,
+        min_capacity: min_kb * 1024,
         max_capacity: max_mb * 1024 * 1024,
         scale_factor: scale,
         enable_extent_pool,
     };
 
-    println!(
-        "DENSITY_CONFIG streams={n_streams} rf={rf} policy=min:{min_mb}MiB/max:{max_mb}MiB/cache:{cache}/scale:{scale}x/pool:{enable_extent_pool} payload={payload_bytes}B conns/node={conns_per_node} inflight/conn={in_flight_per_conn} pace_us={pace_us} duration={duration_secs}s"
-    );
+    let min_label = if min_kb.is_multiple_of(1024) {
+        format!("{}MiB", min_kb / 1024)
+    } else {
+        format!("{min_kb}KiB")
+    };
+    if skew_enabled {
+        println!(
+            "DENSITY_CONFIG streams={n_streams} rf={rf} policy=min:{min_label}/max:{max_mb}MiB/cache:{cache}/scale:{scale}x/pool:{enable_extent_pool} skew=hot:{hot_pct}%({hot_traffic_pct}%)/warm:{warm_pct}%({warm_traffic_pct}%)/idle:{idle_pct}%({idle_traffic_pct}%) payload={payload_bytes}B conns/node={conns_per_node} inflight/conn={in_flight_per_conn} pace_us={pace_us} duration={duration_secs}s"
+        );
+    } else {
+        println!(
+            "DENSITY_CONFIG streams={n_streams} rf={rf} policy=min:{min_label}/max:{max_mb}MiB/cache:{cache}/scale:{scale}x/pool:{enable_extent_pool} payload={payload_bytes}B conns/node={conns_per_node} inflight/conn={in_flight_per_conn} pace_us={pace_us} duration={duration_secs}s"
+        );
+    }
 
-    // 1. Create streams concurrently (8 SM connections) so creating 3,000+ streams is fast.
+    // 1. Create streams concurrently so creating thousands of streams is fast.
     let t_create = Instant::now();
-    let create_workers = 8usize;
+    let create_workers = env_u64("DENSITY_CREATE_WORKERS", 8).max(1) as usize;
     let next_idx = Arc::new(AtomicU64::new(0));
     let created_ok = Arc::new(AtomicU64::new(0));
     let created_err = Arc::new(AtomicU64::new(0));
@@ -156,6 +180,9 @@ async fn main() {
     let total_ops = Arc::new(AtomicU64::new(0));
     let total_errs = Arc::new(AtomicU64::new(0));
     let total_bp = Arc::new(AtomicU64::new(0));
+    let hot_ops = Arc::new(AtomicU64::new(0));
+    let warm_ops = Arc::new(AtomicU64::new(0));
+    let idle_ops = Arc::new(AtomicU64::new(0));
     let hist = Arc::new(std::sync::Mutex::new(
         Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap(),
     ));
@@ -175,6 +202,9 @@ async fn main() {
             let total_ops = Arc::clone(&total_ops);
             let total_errs = Arc::clone(&total_errs);
             let total_bp = Arc::clone(&total_bp);
+            let hot_ops = Arc::clone(&hot_ops);
+            let warm_ops = Arc::clone(&warm_ops);
+            let idle_ops = Arc::clone(&idle_ops);
             let hist = Arc::clone(&hist);
             let payload = payload.clone();
 
@@ -197,13 +227,61 @@ async fn main() {
                     return;
                 }
 
+                // Split this worker's streams into Hot / Warm / Idle slices for skewed workloads.
+                let len = my_streams.len();
+                let hot_end = if skew_enabled && hot_pct > 0 {
+                    ((len * hot_pct) / 100).max(1).min(len)
+                } else {
+                    0
+                };
+                let warm_end = if skew_enabled && warm_pct > 0 && hot_end < len {
+                    (hot_end + ((len * warm_pct) / 100).max(1)).min(len)
+                } else {
+                    hot_end
+                };
+                let hot_slice = &my_streams[..hot_end];
+                let warm_slice = &my_streams[hot_end..warm_end];
+                let idle_slice = &my_streams[warm_end..];
+
                 let mut rr = 0usize;
+                let mut rr_hot = 0usize;
+                let mut rr_warm = 0usize;
+                let mut rr_idle = 0usize;
                 let mut in_flight = FuturesUnordered::new();
 
                 while !stop.load(Ordering::Relaxed) {
                     while in_flight.len() < in_flight_per_conn && !stop.load(Ordering::Relaxed) {
-                        let target = &my_streams[rr % my_streams.len()];
-                        rr = rr.wrapping_add(1);
+                        let (target, tier): (&StreamTarget, u8) = if skew_enabled {
+                            let bucket = rr % 100;
+                            rr = rr.wrapping_add(1);
+                            if bucket < hot_traffic_pct && !hot_slice.is_empty() {
+                                let t = &hot_slice[rr_hot % hot_slice.len()];
+                                rr_hot = rr_hot.wrapping_add(1);
+                                (t, 0)
+                            } else if bucket < hot_traffic_pct + warm_traffic_pct
+                                && !warm_slice.is_empty()
+                            {
+                                let t = &warm_slice[rr_warm % warm_slice.len()];
+                                rr_warm = rr_warm.wrapping_add(1);
+                                (t, 1)
+                            } else if !idle_slice.is_empty() {
+                                let t = &idle_slice[rr_idle % idle_slice.len()];
+                                rr_idle = rr_idle.wrapping_add(1);
+                                (t, 2)
+                            } else if !warm_slice.is_empty() {
+                                let t = &warm_slice[rr_warm % warm_slice.len()];
+                                rr_warm = rr_warm.wrapping_add(1);
+                                (t, 1)
+                            } else {
+                                let t = &hot_slice[rr_hot % hot_slice.len()];
+                                rr_hot = rr_hot.wrapping_add(1);
+                                (t, 0)
+                            }
+                        } else {
+                            let t = &my_streams[rr % my_streams.len()];
+                            rr = rr.wrapping_add(1);
+                            (t, 0)
+                        };
                         let sid = target.stream_id;
                         let ep = target.epoch;
                         let cli = Arc::clone(&client);
@@ -211,20 +289,27 @@ async fn main() {
                         let t0 = Instant::now();
                         in_flight.push(async move {
                             let res = cli.append(sid, ep, p).await;
-                            (t0.elapsed(), res)
+                            (t0.elapsed(), tier, res)
                         });
                         if pace_us > 0 {
                             sleep(Duration::from_micros(pace_us)).await;
                         }
                     }
 
-                    let Some((lat, res)) = in_flight.next().await else {
+                    let Some((lat, tier, res)) = in_flight.next().await else {
                         break;
                     };
                     match res {
                         Ok(_) => {
                             interval_ops.fetch_add(1, Ordering::Relaxed);
                             total_ops.fetch_add(1, Ordering::Relaxed);
+                            if skew_enabled {
+                                match tier {
+                                    0 => hot_ops.fetch_add(1, Ordering::Relaxed),
+                                    1 => warm_ops.fetch_add(1, Ordering::Relaxed),
+                                    _ => idle_ops.fetch_add(1, Ordering::Relaxed),
+                                };
+                            }
                             let us = (lat.as_micros() as u64).max(1);
                             let _ = hist.lock().unwrap().record(us);
                         }
@@ -249,10 +334,17 @@ async fn main() {
                         }
                     }
                 }
-                while let Some((lat, res)) = in_flight.next().await {
+                while let Some((lat, tier, res)) = in_flight.next().await {
                     if res.is_ok() {
                         interval_ops.fetch_add(1, Ordering::Relaxed);
                         total_ops.fetch_add(1, Ordering::Relaxed);
+                        if skew_enabled {
+                            match tier {
+                                0 => hot_ops.fetch_add(1, Ordering::Relaxed),
+                                1 => warm_ops.fetch_add(1, Ordering::Relaxed),
+                                _ => idle_ops.fetch_add(1, Ordering::Relaxed),
+                            };
+                        }
                         let us = (lat.as_micros() as u64).max(1);
                         let _ = hist.lock().unwrap().record(us);
                     }
@@ -297,7 +389,16 @@ async fn main() {
     let t_bp = total_bp.load(Ordering::Relaxed);
     let avg_ops = t_ops as f64 / duration_secs as f64;
     let avg_mb = (avg_ops * payload_bytes as f64) / (1024.0 * 1024.0);
-    println!(
-        "DENSITY_SUMMARY streams_created={ok_cnt}/{n_streams} avg_ops={avg_ops:.0} avg_mb={avg_mb:.2} total_appends={t_ops} errors={t_errs} bp_sealed={t_bp}"
-    );
+    if skew_enabled {
+        let h_ops = hot_ops.load(Ordering::Relaxed);
+        let w_ops = warm_ops.load(Ordering::Relaxed);
+        let i_ops = idle_ops.load(Ordering::Relaxed);
+        println!(
+            "DENSITY_SUMMARY streams_created={ok_cnt}/{n_streams} avg_ops={avg_ops:.0} avg_mb={avg_mb:.2} total_appends={t_ops} (hot={h_ops} warm={w_ops} idle={i_ops}) errors={t_errs} bp_sealed={t_bp}"
+        );
+    } else {
+        println!(
+            "DENSITY_SUMMARY streams_created={ok_cnt}/{n_streams} avg_ops={avg_ops:.0} avg_mb={avg_mb:.2} total_appends={t_ops} errors={t_errs} bp_sealed={t_bp}"
+        );
+    }
 }
