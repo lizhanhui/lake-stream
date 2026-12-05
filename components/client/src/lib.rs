@@ -1301,6 +1301,7 @@ impl StreamClient {
             VariableHeader::DeleteStream {
                 request_id: self.alloc_request_id(),
                 stream_id,
+                s3_keys: Vec::new(),
             },
             None,
         );
@@ -2446,6 +2447,7 @@ impl ClusterClient {
                     max_entries,
                     max_bytes,
                     &extent_info,
+                    false,
                 )
                 .await
             {
@@ -2620,7 +2622,29 @@ impl ClusterClient {
         sm.query_offset(stream_id).await
     }
 
+    /// Probe StreamManager liveness (used by broker `/readyz` checks).
+    pub async fn ping_sm(&self) -> Result<(), StorageError> {
+        for attempt in 0..2 {
+            let sm = self.get_sm_client().await?;
+            match sm.describe_node(None).await {
+                Ok(_) => return Ok(()),
+                Err(StorageError::Network { .. }) if attempt == 0 => {
+                    self.invalidate_sm_client().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: "StreamManager ping failed",
+        }
+        .build())
+    }
+
     /// Read directly from a cached `ExtentInfo` without contacting StreamManager/MySQL.
+    ///
+    /// For `ExtentState::Active` extents, reads strictly from the Primary replica
+    /// (zero Secondary hedging) so `ReadResp` and `high_watermark` are strictly
+    /// bounded by the Primary's quorum-committed offset (`KB-001`).
     ///
     /// Returns `(records, high_watermark, reached_active_tail)`.
     pub async fn read_extent_bounded(
@@ -2631,8 +2655,15 @@ impl ClusterClient {
         max_entries: u32,
         max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
-        self.read_single_extent_from_info(stream_id, offset, max_entries, max_bytes, extent_info)
-            .await
+        self.read_single_extent_from_info(
+            stream_id,
+            offset,
+            max_entries,
+            max_bytes,
+            extent_info,
+            true,
+        )
+        .await
     }
 
     async fn read_single_extent_from_info(
@@ -2642,6 +2673,7 @@ impl ClusterClient {
         max_entries: u32,
         max_bytes: u32,
         extent_info: &ExtentInfo,
+        primary_only_active: bool,
     ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
@@ -2672,7 +2704,12 @@ impl ClusterClient {
         let live_replicas: Vec<(String, u8)> = extent_info
             .replicas
             .iter()
-            .filter(|r| r.is_alive)
+            .filter(|r| {
+                r.is_alive
+                    && (!primary_only_active
+                        || state != ExtentState::Active
+                        || r.role == common::types::ROLE_PRIMARY)
+            })
             .map(|r| (r.node_addr.clone(), r.role))
             .collect();
 

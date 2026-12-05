@@ -817,6 +817,7 @@ impl RequestHandler for ExtentNodeStore {
             )),
             Opcode::ReportExtents => Some(self.handle_report_extents(frame)),
             Opcode::FlushExtent => Some(self.handle_flush_extent(frame)),
+            Opcode::DeleteStream => Some(self.handle_delete_stream(frame).await),
             Opcode::UpdateExtent | Opcode::Watermark | Opcode::SealStreamManager => {
                 warn!(
                     "EN received unexpected opcode {:?} that should not be sent to ExtentNode",

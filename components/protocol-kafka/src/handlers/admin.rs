@@ -63,8 +63,18 @@ pub async fn handle_create_topics(
                     }
                 },
                 "retention.ms" => match val.parse::<i64>() {
-                    Ok(v) if v >= -1 => retention_ms = v,
-                    _ => {
+                    Ok(v) if v == -1 || v == ctx.config.default_retention_ms => retention_ms = v,
+                    Ok(v) => {
+                        config_error = Some((
+                            error_codes::INVALID_CONFIG,
+                            format!(
+                                "custom per-topic retention.ms={v} is not supported in MVP (use -1 or cluster default {}; retention is governed by LakeStream metadata_retention_secs and S3 lifecycle)",
+                                ctx.config.default_retention_ms
+                            ),
+                        ));
+                        break;
+                    }
+                    Err(_) => {
                         config_error = Some((
                             error_codes::INVALID_CONFIG,
                             format!("invalid retention.ms '{val}'"),
@@ -302,16 +312,16 @@ pub async fn handle_describe_configs(
         let filter = resource.configuration_keys;
 
         match resource.resource_type {
-            RESOURCE_TYPE_TOPIC => match ctx.catalog.get_topic(&name).await {
+            RESOURCE_TYPE_TOPIC => match ctx.catalog.get_topic_fresh(&name).await {
                 Ok(Some(info)) => {
                     let ts_str = match info.timestamp_type {
                         TimestampType::CreateTime => "CreateTime",
                         TimestampType::LogAppendTime => "LogAppendTime",
                     };
                     let entries = vec![
-                        ("cleanup.policy", "delete".to_string(), false),
+                        ("cleanup.policy", "delete".to_string(), true),
                         ("message.timestamp.type", ts_str.to_string(), false),
-                        ("retention.ms", info.retention_ms.to_string(), false),
+                        ("retention.ms", info.retention_ms.to_string(), true),
                         (
                             "max.message.bytes",
                             info.max_message_bytes.to_string(),

@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use broker_core::BrokerContext;
 use bytes::Bytes;
@@ -9,7 +10,7 @@ use futures_util::Future;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use log::{debug, info, warn};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::{read_kafka_frame, write_kafka_frame};
@@ -17,12 +18,15 @@ use crate::dispatch::dispatch_request;
 
 /// Maximum concurrent pipelined requests in flight per Kafka TCP connection.
 const MAX_IN_FLIGHT_PER_CONN: usize = 32;
+/// Maximum time `KafkaServer::stop` waits for already-admitted in-flight responses to drain (`KB-005`).
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Stateless Kafka TCP protocol server backed by [`BrokerContext`].
 pub struct KafkaServer {
     addr: SocketAddr,
     ctx: Arc<BrokerContext>,
     shutdown_tx: watch::Sender<bool>,
+    drain_notify: Arc<Notify>,
     accept_task: Option<JoinHandle<()>>,
     health_task: Option<JoinHandle<()>>,
 }
@@ -41,13 +45,13 @@ impl KafkaServer {
 
         let ctx = BrokerContext::start(config, addr.port()).await?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let drain_notify = Arc::new(Notify::new());
 
         let health_task = if health_port > 0 {
             let health_addr = format!("{bind_ip}:{health_port}");
             match broker_core::metrics::spawn_health_server(
                 &health_addr,
-                ctx.store.clone(),
-                ctx.metrics.clone(),
+                ctx.clone(),
                 shutdown_rx.clone(),
             )
             .await
@@ -68,6 +72,7 @@ impl KafkaServer {
         );
 
         let accept_ctx = ctx.clone();
+        let accept_notify = drain_notify.clone();
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -76,8 +81,9 @@ impl KafkaServer {
                             Ok((stream, peer_addr)) => {
                                 let conn_ctx = accept_ctx.clone();
                                 let conn_shutdown = shutdown_rx.clone();
+                                let conn_notify = accept_notify.clone();
                                 tokio::spawn(async move {
-                                    serve_connection(stream, peer_addr, conn_ctx, conn_shutdown).await;
+                                    serve_connection(stream, peer_addr, conn_ctx, conn_shutdown, conn_notify).await;
                                 });
                             }
                             Err(e) => {
@@ -98,6 +104,7 @@ impl KafkaServer {
             addr,
             ctx,
             shutdown_tx,
+            drain_notify,
             accept_task: Some(accept_task),
             health_task,
         })
@@ -111,12 +118,30 @@ impl KafkaServer {
         &self.ctx
     }
 
-    /// Gracefully shut down listeners, drain active state, and deregister broker node.
+    /// Gracefully shut down (`KB-005`):
+    /// 1. Stop accepting new TCP connections.
+    /// 2. Drain already-admitted in-flight requests across active connections (bounded by 5s).
+    /// 3. Stop coordinator sweepers and deregister broker node in MySQL.
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(h) = self.accept_task.take() {
             let _ = h.await;
         }
+
+        // Wait for active connection tasks to finish draining in-flight responses.
+        let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        while self.ctx.metrics.active_connections.load(Ordering::Acquire) > 0 {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!(
+                    "lake-broker shutdown drain timed out with {} active connection(s)",
+                    self.ctx.metrics.active_connections.load(Ordering::Relaxed)
+                );
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, self.drain_notify.notified()).await;
+        }
+
         if let Some(h) = self.health_task.take() {
             let _ = h.await;
         }
@@ -128,22 +153,26 @@ type InFlightFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Bytes>>>
 
 /// Serve one Kafka client TCP connection with bounded concurrent execution (`FuturesOrdered`)
 /// preserving strict FIFO response ordering on the wire.
+///
+/// On shutdown signal, stops reading new request frames and finishes flushing all
+/// already-admitted `in_flight` responses (`KB-005`).
 async fn serve_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     ctx: Arc<BrokerContext>,
     mut shutdown_rx: watch::Receiver<bool>,
+    drain_notify: Arc<Notify>,
 ) {
     let _ = stream.set_nodelay(true);
     ctx.metrics
         .active_connections
-        .fetch_add(1, Ordering::Relaxed);
+        .fetch_add(1, Ordering::AcqRel);
     let client_host = peer_addr.ip().to_string();
     let max_request_bytes = ctx.config.max_request_bytes;
 
     let (mut reader, mut writer) = stream.into_split();
     let mut in_flight: FuturesOrdered<InFlightFuture> = FuturesOrdered::new();
-    let mut read_eof = false;
+    let mut read_eof = *shutdown_rx.borrow();
 
     loop {
         if read_eof && in_flight.is_empty() {
@@ -151,7 +180,7 @@ async fn serve_connection(
         }
 
         tokio::select! {
-            // Read next request frame when pipeline has capacity.
+            // Read next request frame when not draining and pipeline has capacity.
             frame_res = read_kafka_frame(&mut reader, max_request_bytes),
                 if !read_eof && in_flight.len() < MAX_IN_FLIGHT_PER_CONN =>
             {
@@ -174,7 +203,7 @@ async fn serve_connection(
                 }
             }
 
-            // Write completed responses in strict FIFO arrival order.
+            // Write completed responses in strict FIFO arrival order (continues draining during shutdown).
             Some(resp_res) = in_flight.next(), if !in_flight.is_empty() => {
                 match resp_res {
                     Ok(Some(framed)) => {
@@ -194,15 +223,21 @@ async fn serve_connection(
                 }
             }
 
-            _ = shutdown_rx.changed() => {
+            // On shutdown, stop admitting new requests and drain remaining in-flight responses.
+            _ = shutdown_rx.changed(), if !read_eof => {
                 if *shutdown_rx.borrow() {
-                    break;
+                    read_eof = true;
                 }
             }
         }
     }
 
-    ctx.metrics
+    if ctx
+        .metrics
         .active_connections
-        .fetch_sub(1, Ordering::Relaxed);
+        .fetch_sub(1, Ordering::AcqRel)
+        == 1
+    {
+        drain_notify.notify_waiters();
+    }
 }

@@ -16,8 +16,8 @@ use crate::record_batch::{ValidatedRecordBatch, patch_record_batch_for_fetch};
 
 /// Max entries requested per single LakeStream `Read` RPC when fulfilling a Kafka `Fetch`.
 const MAX_FETCH_ENTRIES_PER_READ: u32 = 4096;
-/// TTL before refreshing `trim_offset` from StreamManager on cache hit.
-const TRIM_REFRESH_TTL: Duration = Duration::from_secs(30);
+/// TTL before refreshing `trim_offset` from StreamManager (`KB-002`).
+const TRIM_REFRESH_TTL: Duration = Duration::from_secs(5);
 /// Maximum cached historical (Sealed/Flushed) extents per partition.
 const MAX_CACHED_SEALED_EXTENTS: usize = 32;
 
@@ -28,6 +28,7 @@ struct CachedPartitionState {
     sealed_extents: Vec<ExtentInfo>,
     trim_offset: u64,
     high_watermark: u64,
+    leader_epoch: i32,
     trim_refreshed_at: Option<Instant>,
 }
 
@@ -45,6 +46,9 @@ impl CachedPartitionState {
     }
 
     fn record_extent(&mut self, info: ExtentInfo) {
+        if info.epoch.0 > 0 {
+            self.leader_epoch = self.leader_epoch.max(info.epoch.0 as i32);
+        }
         if info.state == ExtentState::Active {
             self.active_extent = Some(info);
             return;
@@ -91,12 +95,14 @@ pub struct FetchPartitionResult {
     pub records: Bytes,
     pub high_watermark: i64,
     pub log_start_offset: i64,
+    pub leader_epoch: i32,
 }
 
 /// Manages partition-level data plane operations against LakeStream:
 /// - Lock-free `PartitionExtentCache` (`papaya::HashMap`) eliminating per-Fetch SM/MySQL `Seek`s
 /// - In-memory `PartitionNotifier` (`tokio::sync::watch`) for sub-millisecond Fetch long-poll wakeups
 /// - Zero-decompression `RecordBatch v2` append & header-patched Fetch
+/// - Strict quorum-committed High Watermark (`KB-001`) and TTL-refreshed `trim_offset` (`KB-002`)
 pub struct PartitionLogManager {
     cluster_client: Arc<ClusterClient>,
     metrics: Arc<BrokerMetrics>,
@@ -161,6 +167,22 @@ impl PartitionLogManager {
         });
     }
 
+    /// Return the latest observed LakeStream epoch for `stream_id` (defaults to 1 before first observation).
+    pub fn cached_leader_epoch(&self, stream_id: StreamId) -> i32 {
+        let guard = self.extent_cache.pin();
+        guard
+            .get(&stream_id)
+            .map(|st| st.read().leader_epoch.max(1))
+            .unwrap_or(1)
+    }
+
+    /// Force-invalidate cached `trim_offset` (e.g., for testing or immediate retention refresh).
+    pub fn invalidate_trim_cache(&self, stream_id: StreamId) {
+        if let Some(st) = self.extent_cache.pin().get(&stream_id) {
+            st.write().trim_refreshed_at = None;
+        }
+    }
+
     /// Drop cached state for a deleted partition stream.
     pub fn evict_stream(&self, stream_id: StreamId) {
         self.extent_cache.pin().remove(&stream_id);
@@ -168,6 +190,7 @@ impl PartitionLogManager {
     }
 
     /// Append one or more validated `RecordBatch v2` frames to `stream_id` (quorum-durable).
+    #[fastrace::trace(name = "broker.append_record_batches")]
     pub async fn append_record_batches(
         &self,
         stream_id: StreamId,
@@ -194,13 +217,17 @@ impl PartitionLogManager {
         let next_offset = base_offset.saturating_add(res.offset_span as u64);
 
         let cache = self.get_or_init_cache(stream_id);
-        let log_start_offset = {
+        {
             let mut state = cache.write();
-            if next_offset > state.high_watermark {
-                state.high_watermark = next_offset;
+            if res.epoch.0 > 0 {
+                state.leader_epoch = state.leader_epoch.max(res.epoch.0 as i32);
             }
-            state.trim_offset
-        };
+            state.high_watermark = next_offset;
+        }
+        let log_start_offset = self
+            .get_or_refresh_trim_offset(stream_id)
+            .await
+            .unwrap_or_else(|_| cache.read().trim_offset);
 
         self.notify_offset(stream_id, next_offset);
         self.metrics
@@ -226,53 +253,46 @@ impl PartitionLogManager {
 
     /// Fetch up to `max_bytes` of patched `RecordBatch v2` bytes starting at `fetch_offset`.
     ///
-    /// Hot-tail and cached historical/S3 reads execute with **0 StreamManager / MySQL calls**,
-    /// refreshing from `StreamManager::Seek` only on cache miss, autonomous extent rollover,
-    /// or replica failure.
+    /// Guarantees (`KB-001`, `KB-002`):
+    /// - Active reads execute strictly on the Primary (`quorum_committed_offset`), never hedging to a Secondary.
+    /// - Cold `Sealed` / `Flushed` reads query the live Primary for the authoritative stream-level
+    ///   `high_watermark` so `FetchResponse.high_watermark` is never truncated to a historical extent's `end_offset`.
+    /// - Every Fetch refreshes `trim_offset` on `TRIM_REFRESH_TTL`, returning `OFFSET_OUT_OF_RANGE`
+    ///   when `fetch_offset < trim_offset` and publishing `log_start_offset == trim_offset`.
+    /// - Authoritative Primary `high_watermark` replaces the cached value rather than latching upward.
+    #[fastrace::trace(name = "broker.fetch_partition")]
     pub async fn fetch_partition(
         &self,
         stream_id: StreamId,
         timestamp_type: TimestampType,
-        leader_epoch: i32,
         fetch_offset: i64,
         max_bytes: usize,
     ) -> Result<FetchPartitionResult, BrokerError> {
-        if fetch_offset < 0 {
-            let trim = self
-                .get_or_refresh_trim_offset(stream_id)
-                .await
-                .unwrap_or(0);
+        let cache = self.get_or_init_cache(stream_id);
+        let log_start_offset = self.get_or_refresh_trim_offset(stream_id).await?;
+
+        if fetch_offset < 0 || (fetch_offset as u64) < log_start_offset {
             let hwm = self
                 .cluster_client
                 .query_primary_offset(stream_id)
                 .await
                 .map(|o| o.0)
-                .unwrap_or(trim);
+                .unwrap_or(log_start_offset);
+            cache.write().high_watermark = hwm;
             return OffsetOutOfRangeSnafu {
                 offset: fetch_offset,
-                low: trim as i64,
+                low: log_start_offset as i64,
                 high: hwm as i64,
             }
             .fail();
         }
 
-        let cache = self.get_or_init_cache(stream_id);
         let mut cursor = fetch_offset as u64;
         let effective_max_bytes = max_bytes.max(1);
         let mut out = BytesMut::new();
-        let mut observed_hwm: u64 = 0;
-        let mut log_start_offset = { cache.read().trim_offset };
-
-        if cursor < log_start_offset {
-            let hwm = self.resolve_hwm_and_trim(stream_id, &cache).await?.0;
-            let trim = cache.read().trim_offset;
-            return OffsetOutOfRangeSnafu {
-                offset: fetch_offset,
-                low: trim as i64,
-                high: hwm as i64,
-            }
-            .fail();
-        }
+        // Only populated from an Active Primary read (never from a Sealed/Flushed extent bound).
+        let mut authoritative_hwm: Option<u64> = None;
+        let mut observed_epoch: i32 = cache.read().leader_epoch.max(1);
 
         // Loop across extent boundaries until `max_bytes` is filled or we reach the active tail.
         for _hop in 0..8 {
@@ -283,7 +303,7 @@ impl PartitionLogManager {
             let req_max_bytes = remaining_bytes.min(u32::MAX as usize) as u32;
 
             let cached_ext = { cache.read().find_covering_extent(cursor) };
-            let (records, hwm, reached_tail) = match cached_ext {
+            let (records, ext_state, ext_epoch, resp_hwm, reached_tail) = match cached_ext {
                 Some(ext) => {
                     self.metrics
                         .extent_cache_hits_total
@@ -306,21 +326,11 @@ impl PartitionLogManager {
                             let rollover_detected = ext.state == ExtentState::Active
                                 && recs.is_empty()
                                 && hwm.0 > cursor;
-                            if rollover_detected {
-                                cache.write().invalidate_extent(ext.extent_id);
-                                self.seek_and_read(
-                                    stream_id,
-                                    &cache,
-                                    cursor,
-                                    req_max_bytes,
-                                    out.is_empty(),
-                                )
-                                .await?
-                            } else if ext.state == ExtentState::Active
-                                && recs.is_empty()
-                                && cursor > hwm.0
+                            if rollover_detected
+                                || (ext.state == ExtentState::Active
+                                    && recs.is_empty()
+                                    && cursor > hwm.0)
                             {
-                                // Double-check before returning OffsetOutOfRange in case of epoch failover.
                                 cache.write().invalidate_extent(ext.extent_id);
                                 self.seek_and_read(
                                     stream_id,
@@ -331,7 +341,7 @@ impl PartitionLogManager {
                                 )
                                 .await?
                             } else {
-                                (recs, hwm, tail)
+                                (recs, ext.state, ext.epoch.0 as i32, hwm, tail)
                             }
                         }
                         Err(_) => {
@@ -354,7 +364,13 @@ impl PartitionLogManager {
                 }
             };
 
-            observed_hwm = observed_hwm.max(hwm.0);
+            if ext_epoch > 0 {
+                observed_epoch = ext_epoch;
+            }
+            if ext_state == ExtentState::Active {
+                authoritative_hwm = Some(resp_hwm.0);
+            }
+
             if records.is_empty() {
                 break;
             }
@@ -369,13 +385,12 @@ impl PartitionLogManager {
                 patch_record_batch_for_fetch(
                     &rec.payload,
                     rec.offset.0 as i64,
-                    leader_epoch,
+                    observed_epoch,
                     timestamp_type,
                     rec.timestamp_ms as i64,
                     &mut out,
                 )?;
                 cursor = rec.next_offset().0;
-                observed_hwm = observed_hwm.max(cursor);
             }
 
             if reached_tail || hit_byte_cap {
@@ -383,30 +398,31 @@ impl PartitionLogManager {
             }
         }
 
-        // Refresh cached HWM & trim offset metadata.
+        // KB-001: If we only served Sealed/Flushed extents (e.g., cold S3 read), query the live
+        // Primary's authoritative quorum High Watermark rather than publishing the extent's end_offset!
+        let final_hwm = match authoritative_hwm {
+            Some(hwm) => hwm,
+            None => self.cluster_client.query_primary_offset(stream_id).await?.0,
+        };
+
+        // Replace cached HWM with authoritative Primary truth (never latch upward past a real lower HWM).
         {
             let mut state = cache.write();
-            if observed_hwm > state.high_watermark {
-                state.high_watermark = observed_hwm;
-            } else {
-                observed_hwm = state.high_watermark;
+            state.high_watermark = final_hwm;
+            if observed_epoch > 0 {
+                state.leader_epoch = observed_epoch;
             }
-            log_start_offset = state.trim_offset;
         }
 
-        // If the first fetch returned empty and cursor > hwm, enforce Kafka OFFSET_OUT_OF_RANGE.
-        if out.is_empty() && (fetch_offset as u64) > observed_hwm {
-            let (hwm, trim) = self.resolve_hwm_and_trim(stream_id, &cache).await?;
-            if (fetch_offset as u64) > hwm || (fetch_offset as u64) < trim {
-                return OffsetOutOfRangeSnafu {
-                    offset: fetch_offset,
-                    low: trim as i64,
-                    high: hwm as i64,
-                }
-                .fail();
+        // If empty and requested offset is past authoritative HWM, enforce Kafka OFFSET_OUT_OF_RANGE.
+        if out.is_empty() && (fetch_offset as u64) > final_hwm {
+            let trim = self.force_refresh_trim_offset(stream_id).await?;
+            return OffsetOutOfRangeSnafu {
+                offset: fetch_offset,
+                low: trim as i64,
+                high: final_hwm as i64,
             }
-            observed_hwm = hwm;
-            log_start_offset = trim;
+            .fail();
         }
 
         let bytes = out.freeze();
@@ -416,8 +432,9 @@ impl PartitionLogManager {
 
         Ok(FetchPartitionResult {
             records: bytes,
-            high_watermark: observed_hwm as i64,
+            high_watermark: final_hwm as i64,
             log_start_offset: log_start_offset as i64,
+            leader_epoch: observed_epoch,
         })
     }
 
@@ -429,7 +446,16 @@ impl PartitionLogManager {
         cursor: u64,
         req_max_bytes: u32,
         is_first_hop: bool,
-    ) -> Result<(Vec<common::types::StreamRecord>, Offset, bool), BrokerError> {
+    ) -> Result<
+        (
+            Vec<common::types::StreamRecord>,
+            ExtentState,
+            i32,
+            Offset,
+            bool,
+        ),
+        BrokerError,
+    > {
         self.metrics
             .extent_cache_misses_total
             .fetch_add(1, Ordering::Relaxed);
@@ -451,15 +477,29 @@ impl PartitionLogManager {
                         req_max_bytes,
                     )
                     .await?;
-                Ok((recs, hwm, tail))
+                Ok((recs, ext_info.state, ext_info.epoch.0 as i32, hwm, tail))
             }
             Err(StorageError::InvalidOffset { .. }) => {
-                let (hwm, trim) = self.resolve_hwm_and_trim(stream_id, cache).await?;
+                let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
+                let trim = self.force_refresh_trim_offset(stream_id).await?;
+                cache.write().high_watermark = hwm;
                 if cursor == hwm && cursor >= trim {
-                    return Ok((Vec::new(), Offset(hwm), true));
+                    return Ok((
+                        Vec::new(),
+                        ExtentState::Active,
+                        cache.read().leader_epoch.max(1),
+                        Offset(hwm),
+                        true,
+                    ));
                 }
                 if !is_first_hop {
-                    return Ok((Vec::new(), Offset(hwm), true));
+                    return Ok((
+                        Vec::new(),
+                        ExtentState::Active,
+                        cache.read().leader_epoch.max(1),
+                        Offset(hwm),
+                        true,
+                    ));
                 }
                 OffsetOutOfRangeSnafu {
                     offset: cursor as i64,
@@ -472,21 +512,6 @@ impl PartitionLogManager {
         }
     }
 
-    async fn resolve_hwm_and_trim(
-        &self,
-        stream_id: StreamId,
-        cache: &Arc<RwLock<CachedPartitionState>>,
-    ) -> Result<(u64, u64), BrokerError> {
-        let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
-        let trim = self.get_or_refresh_trim_offset(stream_id).await?;
-        {
-            let mut state = cache.write();
-            state.high_watermark = state.high_watermark.max(hwm);
-            state.trim_offset = trim;
-        }
-        Ok((hwm, trim))
-    }
-
     async fn get_or_refresh_trim_offset(&self, stream_id: StreamId) -> Result<u64, BrokerError> {
         let cache = self.get_or_init_cache(stream_id);
         {
@@ -497,7 +522,12 @@ impl PartitionLogManager {
                 return Ok(state.trim_offset);
             }
         }
+        self.force_refresh_trim_offset(stream_id).await
+    }
+
+    async fn force_refresh_trim_offset(&self, stream_id: StreamId) -> Result<u64, BrokerError> {
         let trim = self.cluster_client.stream_trim_offset(stream_id).await?;
+        let cache = self.get_or_init_cache(stream_id);
         {
             let mut state = cache.write();
             state.trim_offset = trim;
@@ -517,23 +547,13 @@ impl PartitionLogManager {
     ) -> Result<(i64 /* offset */, i64 /* timestamp */), BrokerError> {
         match timestamp_req {
             -2 => {
-                // Force fresh trim_offset read for ListOffsets(EARLIEST).
-                let trim = self.cluster_client.stream_trim_offset(stream_id).await?;
-                let cache = self.get_or_init_cache(stream_id);
-                {
-                    let mut state = cache.write();
-                    state.trim_offset = trim;
-                    state.trim_refreshed_at = Some(Instant::now());
-                }
+                let trim = self.force_refresh_trim_offset(stream_id).await?;
                 Ok((trim as i64, -1))
             }
             -1 => {
                 let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
                 let cache = self.get_or_init_cache(stream_id);
-                {
-                    let mut state = cache.write();
-                    state.high_watermark = state.high_watermark.max(hwm);
-                }
+                cache.write().high_watermark = hwm;
                 Ok((hwm as i64, -1))
             }
             ts if ts >= 0 => {

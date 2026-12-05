@@ -726,6 +726,7 @@ table HealReplicaRespError {
 table DeleteStream {
     request_id: uint32;
     stream_id: uint32;
+    s3_keys: [string];
 }
 
 table DeleteStreamResp {

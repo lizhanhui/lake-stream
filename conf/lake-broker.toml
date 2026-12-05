@@ -1,5 +1,11 @@
 # Example configuration for stateless `lake-broker` (Unified Multi-Protocol Broker — Kafka MVP)
 # All fields are optional; omitted fields fall back to defaults.
+#
+# MVP client compatibility notes:
+# - Idempotent / transactional producers (`InitProducerId`) are deferred to Phase 2;
+#   configure Kafka 3.0+/4.x producers with `enable.idempotence=false`.
+# - Retention is governed cluster-wide by StreamManager `metadata_retention_secs`
+#   and S3 bucket lifecycle policies (per-topic `retention.ms` overrides are rejected).
 
 # Positive integer Kafka broker ID (0 = auto-allocate unique ID on startup).
 broker_id = 0
@@ -11,9 +17,14 @@ cluster_id = "lake-stream-cluster"
 bind_ip = "0.0.0.0"
 kafka_port = 9092
 
-# Optional advertised host/port for clients (defaults to auto-detected host & bound kafka_port).
+# Optional advertised host/port for clients (and internal pod-to-pod forwarding in VIP mode).
 # advertise_host = "127.0.0.1"
 # advertise_kafka_port = 9092
+#
+# Optional shared VIP / Service / NLB DNS advertised to Kafka clients when running as a
+# stateless Kubernetes Deployment. Non-owner pods forward consumer group RPCs internally.
+# advertise_vip = "kafka.example.com"
+# advertise_vip_port = 9092
 
 # Optional rack / availability zone label.
 rack = ""

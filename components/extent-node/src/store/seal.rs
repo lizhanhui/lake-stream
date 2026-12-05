@@ -559,6 +559,63 @@ impl ExtentNodeStore {
         )
     }
 
+    /// Evict in-memory stream state (`streams`, `replicas`, `forward_quarantine`) and
+    /// best-effort delete any specified S3 objects for a deleted stream (`KB-004`).
+    pub(crate) async fn handle_delete_stream(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, s3_keys) = match &frame.variable_header {
+            VariableHeader::DeleteStream {
+                request_id,
+                stream_id,
+                s3_keys,
+            } => (*request_id, *stream_id, s3_keys.clone()),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid DeleteStream frame",
+                    ExtentId(0),
+                );
+            }
+        };
+
+        // Fence and drop in-memory arenas / replica metadata under exclusive role transition lock.
+        {
+            let _transition = self.role_transition.write().unwrap();
+            self.replicas.pin().remove(&stream_id);
+            self.forward_quarantine.pin().remove(&stream_id);
+            self.streams.pin().remove(&stream_id);
+            // Permanently fence any delayed frames for this stream_id.
+            self.sealed_epochs.pin().insert(stream_id, u64::MAX);
+        }
+
+        if !s3_keys.is_empty()
+            && let Some(s3) = self.s3_client.get()
+        {
+            let expected_prefix = format!("{}/data/{}/", s3.namespace(), stream_id.0);
+            for key in &s3_keys {
+                if !key.starts_with(&expected_prefix) || key.contains("..") || key.contains('\0') {
+                    warn!(
+                        "DeleteStream({stream_id}): skipping invalid s3_key '{key}' (expected prefix '{expected_prefix}')"
+                    );
+                    continue;
+                }
+                if let Err(e) = s3.delete_object(key).await {
+                    warn!(
+                        "DeleteStream({stream_id}): best-effort delete_object('{key}') failed: {e}"
+                    );
+                }
+            }
+        }
+
+        Frame::new(
+            VariableHeader::DeleteStreamResp {
+                request_id,
+                stream_id,
+            },
+            None,
+        )
+    }
+
     /// Handle SealExtentNode phase 2: commit local seal point to SM's
     /// authoritative committed offset. Returns SealExtentNodeCommitResp.
     pub(crate) fn handle_seal_commit(&self, frame: Frame) -> Frame {

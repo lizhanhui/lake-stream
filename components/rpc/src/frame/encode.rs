@@ -1946,17 +1946,27 @@ impl Frame {
             VariableHeader::DeleteStream {
                 request_id,
                 stream_id,
-            } => (
-                fb::Message::DeleteStream,
-                fb::DeleteStream::create(
-                    fbb,
-                    &fb::DeleteStreamArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                    },
+                s3_keys,
+            } => {
+                let s3_keys_off = if s3_keys.is_empty() {
+                    None
+                } else {
+                    let offs: Vec<_> = s3_keys.iter().map(|k| fbb.create_string(k)).collect();
+                    Some(fbb.create_vector(&offs))
+                };
+                (
+                    fb::Message::DeleteStream,
+                    fb::DeleteStream::create(
+                        fbb,
+                        &fb::DeleteStreamArgs {
+                            request_id: *request_id,
+                            stream_id: stream_id.0,
+                            s3_keys: s3_keys_off,
+                        },
+                    )
+                    .as_union_value(),
                 )
-                .as_union_value(),
-            ),
+            }
             VariableHeader::DeleteStreamResp {
                 request_id,
                 stream_id,

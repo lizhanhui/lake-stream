@@ -11,11 +11,19 @@ data:
     #!/bin/bash
     set -euo pipefail
 
+    # Stateless Deployment behind a single shared VIP (Kubernetes Service or external NLB):
+    # - `advertise_host` registers this pod's internal IP in MySQL for pod-to-pod group forwarding.
+    # - `advertise_vip` is the sole endpoint returned to Kafka clients in Metadata / FindCoordinator.
+    ADVERTISE_VIP="{{ .Values.broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) }}"
+
     cat > /tmp/lake-broker.toml <<EOF
+    broker_id = 0
     cluster_id = "{{ .Values.broker.clusterId }}"
     bind_ip = "0.0.0.0"
     advertise_host = "${POD_IP}"
     kafka_port = {{ .Values.broker.kafkaPort }}
+    advertise_vip = "${ADVERTISE_VIP}"
+    advertise_vip_port = {{ .Values.broker.advertiseVipPort | default .Values.broker.kafkaPort }}
     health_port = {{ .Values.broker.healthPort }}
     stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port }}"]
     mysql_host = "{{ .Values.mysql.host }}"

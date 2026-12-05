@@ -1160,9 +1160,14 @@ impl Frame {
             }
             fb::Message::DeleteStream => {
                 let m = meta.message_as_delete_stream().ok_or_else(missing)?;
+                let s3_keys = m
+                    .s3_keys()
+                    .map(|v| v.iter().map(str::to_owned).collect())
+                    .unwrap_or_default();
                 VariableHeader::DeleteStream {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
+                    s3_keys,
                 }
             }
             fb::Message::DeleteStreamResp => {
