@@ -292,33 +292,34 @@ impl StreamClient {
                     }
 
                     if end - idx >= 2 {
+                        const {
+                            assert!(MAX_COALESCED_RECORDS <= 64);
+                        }
                         let batch_req_id = inner.next_request_id.fetch_add(1, Ordering::Relaxed);
                         let mut waiters: CoalescedWaiters = Vec::with_capacity(end - idx);
-                        let mut packed = BytesMut::with_capacity(total_bytes);
+                        let mut live_mask = 0u64;
                         let mut count = 0u32;
 
+                        // Keep `inner.pending.lock()` hold time minimal: swap waiters in
+                        // the map first, then pack payload bytes lock-free below.
                         {
                             let mut state = inner.pending.lock();
                             if state.closed {
                                 break;
                             }
-                            for frame in &drained[idx..end] {
+                            for (slot, frame) in drained[idx..end].iter().enumerate() {
                                 let orig_id = frame.request_id();
-                                let (span, req_ts) = match frame.variable_header {
-                                    VariableHeader::Append {
-                                        offset_span,
-                                        timestamp_ms,
-                                        ..
-                                    } => (offset_span, timestamp_ms),
-                                    _ => (1, 0),
-                                };
                                 if let Some(PendingWaiter::Single(tx)) = state.map.remove(&orig_id)
                                 {
-                                    let bytes = frame.payload.as_deref().unwrap_or(&[]);
-                                    packed.put_u32(bytes.len() as u32);
-                                    packed.put_u64(req_ts);
-                                    packed.put_u32(span);
-                                    packed.extend_from_slice(bytes);
+                                    let (span, req_ts) = match frame.variable_header {
+                                        VariableHeader::Append {
+                                            offset_span,
+                                            timestamp_ms,
+                                            ..
+                                        } => (offset_span, timestamp_ms),
+                                        _ => (1, 0),
+                                    };
+                                    live_mask |= 1u64 << slot;
                                     waiters.push((orig_id, span, req_ts, tx));
                                     count += 1;
                                 }
@@ -331,6 +332,25 @@ impl StreamClient {
                         }
 
                         if count > 0 {
+                            let mut packed = BytesMut::with_capacity(total_bytes);
+                            for (slot, frame) in drained[idx..end].iter().enumerate() {
+                                if (live_mask >> slot) & 1 == 0 {
+                                    continue;
+                                }
+                                let (span, req_ts) = match frame.variable_header {
+                                    VariableHeader::Append {
+                                        offset_span,
+                                        timestamp_ms,
+                                        ..
+                                    } => (offset_span, timestamp_ms),
+                                    _ => (1, 0),
+                                };
+                                let bytes = frame.payload.as_deref().unwrap_or(&[]);
+                                packed.put_u32(bytes.len() as u32);
+                                packed.put_u64(req_ts);
+                                packed.put_u32(span);
+                                packed.extend_from_slice(bytes);
+                            }
                             out_frames.push(Frame::new(
                                 VariableHeader::AppendBatch {
                                     request_id: batch_req_id,
