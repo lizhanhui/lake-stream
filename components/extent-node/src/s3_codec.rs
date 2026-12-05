@@ -755,11 +755,24 @@ impl ExtentFlushSnapshot {
         } else {
             let full_data = extent.committed_data();
             if offset_span < local_span {
-                let byte_end = extent
-                    .byte_end_for_offset(actual_end_offset)
-                    .map(|bp| bp as usize)
-                    .unwrap_or(full_data.len())
-                    .min(full_data.len());
+                let byte_end = match extent.byte_end_for_offset(actual_end_offset) {
+                    Some(bp) => (bp as usize).min(full_data.len()),
+                    None => {
+                        log::error!(
+                            "s3_codec: byte_end_for_offset({}) returned None for stream={} extent={} (start={}, local_span={}); failing closed",
+                            actual_end_offset,
+                            stream_id,
+                            extent.id,
+                            start_offset,
+                            local_span,
+                        );
+                        debug_assert!(
+                            false,
+                            "byte_end_for_offset must succeed for valid downward-trimmed offset"
+                        );
+                        0
+                    }
+                };
                 full_data.slice(0..byte_end)
             } else {
                 full_data
@@ -840,7 +853,8 @@ impl ExtentFlushSnapshot {
 
         let mut block_start_rel = 0u32;
         let mut block_start_pos = 0usize;
-        let mut running_max_ts = 0u64;
+        let mut block_max_ts = 0u64;
+        let mut extent_max_ts = 0u64;
         let mut first_ts_seen: Option<u64> = None;
 
         while rel_offset < self.offset_span && pos < data_len {
@@ -885,18 +899,22 @@ impl ExtentFlushSnapshot {
                     rel_offset: block_start_rel,
                     block_offset: out.len() as u64,
                 });
-                time_index.push(running_max_ts);
+                time_index.push(block_max_ts);
                 encode_block_into(&mut out, &data[block_start_pos..pos], compression);
 
                 block_start_rel = rel_offset;
                 block_start_pos = pos;
+                block_max_ts = 0;
             }
 
             if first_ts_seen.is_none() {
                 first_ts_seen = Some(rec_ts);
             }
-            if rec_ts > running_max_ts {
-                running_max_ts = rec_ts;
+            if rec_ts > block_max_ts {
+                block_max_ts = rec_ts;
+            }
+            if rec_ts > extent_max_ts {
+                extent_max_ts = rec_ts;
             }
             pos += entry_bytes;
             rel_offset = next_rel;
@@ -912,7 +930,7 @@ impl ExtentFlushSnapshot {
             rel_offset: block_start_rel,
             block_offset: out.len() as u64,
         });
-        time_index.push(running_max_ts);
+        time_index.push(block_max_ts);
         encode_block_into(&mut out, &data[block_start_pos..pos], compression);
 
         let block_count = offset_index.len() as u32;
@@ -949,7 +967,7 @@ impl ExtentFlushSnapshot {
         let actual_offset_span = rel_offset;
         let actual_end_offset = self.start_offset + actual_offset_span as u64;
         let first_timestamp_ms = first_ts_seen.unwrap_or(0);
-        let max_timestamp_ms = running_max_ts;
+        let max_timestamp_ms = extent_max_ts;
 
         let mut footer = S3ExtentFooter {
             stream_id: self.stream_id.0 as u64,
@@ -1124,26 +1142,16 @@ pub fn decode_time_index(
     for i in 0..footer.block_count as usize {
         let pos = i * TIME_INDEX_ENTRY_SIZE;
         let ts = u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap());
-        if let Some(&prev) = timestamps.last()
-            && ts < prev
-        {
+        if ts > footer.max_timestamp_ms {
             return Err(CorruptDataSnafu {
-                message: format!("time index not monotonic at block {i}: {ts} < {prev}"),
+                message: format!(
+                    "time index block {i} max {ts} exceeds footer max_timestamp_ms {}",
+                    footer.max_timestamp_ms
+                ),
             }
             .build());
         }
         timestamps.push(ts);
-    }
-    if let Some(&last_ts) = timestamps.last()
-        && last_ts > footer.max_timestamp_ms
-    {
-        return Err(CorruptDataSnafu {
-            message: format!(
-                "time index max {} exceeds footer max_timestamp_ms {}",
-                last_ts, footer.max_timestamp_ms
-            ),
-        }
-        .build());
     }
     Ok(timestamps)
 }
@@ -1932,8 +1940,10 @@ mod tests {
         // Raw size mismatch (only 1 entry when block_count == 2)
         assert!(decode_offset_index(&footer, &encode_off(&[(0, 0)])).is_err());
 
-        // Time index: non-monotonic, exceeds footer.max_timestamp_ms, raw size mismatch
-        assert!(decode_time_index(&footer, &encode_ts(&[300, 200])).is_err());
+        // Time index: out-of-order per-block maxes are valid (CreateTime),
+        // while any entry exceeding footer.max_timestamp_ms or raw size mismatch is rejected.
+        assert!(decode_time_index(&footer, &encode_ts(&[300, 200])).is_ok());
+        assert!(decode_time_index(&footer, &encode_ts(&[501, 200])).is_err());
         assert!(decode_time_index(&footer, &encode_ts(&[300, 501])).is_err());
         assert!(decode_time_index(&footer, &encode_ts(&[300])).is_err());
     }

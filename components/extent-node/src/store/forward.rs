@@ -59,7 +59,7 @@ impl ExtentNodeStore {
             _max_extent_capacity,
             _extent_growth_factor,
             _storage_class,
-            _timestamp_type,
+            timestamp_type,
             _enable_extent_pool,
         ) = match &frame.variable_header {
             VariableHeader::ForwardInitExtent {
@@ -186,6 +186,7 @@ impl ExtentNodeStore {
         // most one extent remains Active per stream and any already-received
         // ForwardChecksum can verify immediately.
         if let Some(stream) = self.streams.pin().get(&stream_id) {
+            stream.set_timestamp_type(timestamp_type);
             let mut crc_mismatch = false;
             stream.with_extent(prev_eid, |ext| {
                 if !ext.is_sealed() {

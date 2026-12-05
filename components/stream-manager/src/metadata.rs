@@ -852,8 +852,8 @@ impl MetadataStore {
              ON DUPLICATE KEY UPDATE \
                start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
                end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
-               first_timestamp = IF(state = ? OR VALUES(first_timestamp) = 0, first_timestamp, VALUES(first_timestamp)), \
-               max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
+               first_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), first_timestamp, VALUES(first_timestamp)), \
+               max_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), max_timestamp, VALUES(max_timestamp)), \
                sealed_at = IF(state = ?, IFNULL(sealed_at, NOW(3)), sealed_at), \
                state = IF(state = ?, VALUES(state), state)",
         )
@@ -1944,14 +1944,52 @@ impl MetadataStore {
         stream_id: StreamId,
         target_ts: u64,
     ) -> Result<Option<SeekTimestampDbResult>, StorageError> {
+        self.seek_timestamp_with_hook(stream_id, target_ts, || async {})
+            .await
+    }
+
+    /// Internal/testable implementation of [`Self::seek_timestamp`] accepting an
+    /// async hook invoked between the `Sealed`/`Flushed` query and the `Active`
+    /// fallback query so integration tests can verify consistent-snapshot isolation
+    /// against a concurrent rollover (`RB-002`).
+    #[doc(hidden)]
+    pub async fn seek_timestamp_with_hook<F, Fut>(
+        &self,
+        stream_id: StreamId,
+        target_ts: u64,
+        after_sealed_query: F,
+    ) -> Result<Option<SeekTimestampDbResult>, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "seek_timestamp (acquire)",
+        })?;
+        // Force REPEATABLE READ for this single read-only transaction so all
+        // queries (trim_offset, Sealed/Flushed, Active, and tail fallback) observe
+        // one consistent MVCC snapshot even on servers defaulting to READ-COMMITTED.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *conn)
+            .await
+            .context(DatabaseSnafu {
+                message: "seek_timestamp (isolation)",
+            })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "seek_timestamp (begin)",
+        })?;
+
         let trim_row = sqlx::query("SELECT trim_offset FROM stream WHERE stream_id = ?")
             .bind(stream_id.0)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .context(DatabaseSnafu {
                 message: "seek_timestamp (trim_offset)",
             })?;
         let Some(trim_row) = trim_row else {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit missing stream)",
+            })?;
             return Ok(None);
         };
         let trim_offset = trim_row.get::<u64, _>("trim_offset");
@@ -1970,13 +2008,16 @@ impl MetadataStore {
         .bind(ExtentState::Flushed.as_u8())
         .bind(trim_offset as i64)
         .bind(target_ts)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .context(DatabaseSnafu {
             message: "seek_timestamp (sealed/flushed)",
         })?;
 
         if let Some(r) = sealed_row {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit sealed)",
+            })?;
             let ext = Self::map_extent_row(r);
             let replicas_with_state = self
                 .get_replicas_with_node_state(stream_id, ext.epoch)
@@ -2009,6 +2050,8 @@ impl MetadataStore {
             }));
         }
 
+        after_sealed_query().await;
+
         // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
         let active_row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
@@ -2018,13 +2061,16 @@ impl MetadataStore {
         )
         .bind(stream_id.0)
         .bind(ExtentState::Active.as_u8())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .context(DatabaseSnafu {
             message: "seek_timestamp (active)",
         })?;
 
         if let Some(r) = active_row {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit active)",
+            })?;
             let ext = Self::map_extent_row(r);
             let replicas = self
                 .get_replicas_with_liveness(stream_id, ext.epoch)
@@ -2053,7 +2099,7 @@ impl MetadataStore {
              FROM extent WHERE stream_id = ? AND primary_ready = 1",
         )
         .bind(stream_id.0)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .context(DatabaseSnafu {
             message: "seek_timestamp (tail)",
@@ -2061,6 +2107,10 @@ impl MetadataStore {
         .try_get::<i64, _>("max_end")
         .unwrap_or(0)
         .max(0) as u64;
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "seek_timestamp (commit tail)",
+        })?;
 
         Ok(Some(SeekTimestampDbResult {
             trim_offset,
@@ -3340,8 +3390,8 @@ impl MetadataStore {
              ON DUPLICATE KEY UPDATE \
                start_offset = VALUES(start_offset), \
                end_offset = IF(state = ?, end_offset, VALUES(end_offset)), \
-               first_timestamp = IF(state = ? OR VALUES(first_timestamp) = 0, first_timestamp, VALUES(first_timestamp)), \
-               max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
+               first_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), first_timestamp, VALUES(first_timestamp)), \
+               max_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), max_timestamp, VALUES(max_timestamp)), \
                sealed_at = IFNULL(sealed_at, NOW(3)), \
                state = IF(state = ?, VALUES(state), state)",
         )
@@ -3670,8 +3720,8 @@ impl MetadataStore {
             "UPDATE extent \
              SET state = ?, \
                  end_offset = GREATEST(start_offset, ?), \
-                 first_timestamp = IF(GREATEST(start_offset, ?) > start_offset AND ? > 0, ?, first_timestamp), \
-                 max_timestamp = IF(GREATEST(start_offset, ?) > start_offset AND ? > 0, ?, max_timestamp), \
+                 first_timestamp = IF(GREATEST(start_offset, ?) > start_offset, ?, first_timestamp), \
+                 max_timestamp = IF(GREATEST(start_offset, ?) > start_offset, ?, max_timestamp), \
                  sealed_at = IFNULL(sealed_at, NOW(3)) \
              WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
         )
@@ -3679,9 +3729,7 @@ impl MetadataStore {
         .bind(clamped_end as i64)
         .bind(clamped_end as i64)
         .bind(first_timestamp_ms)
-        .bind(first_timestamp_ms)
         .bind(clamped_end as i64)
-        .bind(max_timestamp_ms)
         .bind(max_timestamp_ms)
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
@@ -3967,19 +4015,23 @@ impl MetadataStore {
             return Ok(false);
         }
 
+        // Preserve existing Sealed timestamps if caller passed (0, 0) (e.g. legacy
+        // flush metadata without timestamps), while still allowing legitimate
+        // CreateTime extents with first_timestamp = 0 and max_timestamp > 0.
+        let has_nonzero_ts = first_timestamp_ms > 0 || max_timestamp_ms > 0;
         let committed_flushed = match extent_state {
             ExtentState::Sealed => {
                 sqlx::query(
                     "UPDATE extent SET state = ?, s3_key = ?, flushed_at = NOW(3), \
-                        first_timestamp = IF(? > 0, ?, first_timestamp), \
-                        max_timestamp = IF(? > 0, ?, max_timestamp) \
+                        first_timestamp = IF(?, ?, first_timestamp), \
+                        max_timestamp = IF(?, ?, max_timestamp) \
                      WHERE stream_id = ? AND extent_id = ? AND state = ?",
                 )
                 .bind(ExtentState::Flushed.as_u8())
                 .bind(s3_key)
+                .bind(has_nonzero_ts)
                 .bind(first_timestamp_ms)
-                .bind(first_timestamp_ms)
-                .bind(max_timestamp_ms)
+                .bind(has_nonzero_ts)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
                 .bind(extent_id.0 as i64)
@@ -4001,14 +4053,14 @@ impl MetadataStore {
             ExtentState::Flushed => {
                 sqlx::query(
                     "UPDATE extent SET s3_key = IFNULL(s3_key, ?), flushed_at = IFNULL(flushed_at, NOW(3)), \
-                        first_timestamp = IF(first_timestamp = 0 AND ? > 0, ?, first_timestamp), \
-                        max_timestamp = IF(max_timestamp = 0 AND ? > 0, ?, max_timestamp) \
+                        first_timestamp = IF(max_timestamp = 0 AND ?, ?, first_timestamp), \
+                        max_timestamp = IF(max_timestamp = 0 AND ?, ?, max_timestamp) \
                      WHERE stream_id = ? AND extent_id = ? AND state = ?",
                 )
                 .bind(s3_key)
+                .bind(has_nonzero_ts)
                 .bind(first_timestamp_ms)
-                .bind(first_timestamp_ms)
-                .bind(max_timestamp_ms)
+                .bind(has_nonzero_ts)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
                 .bind(extent_id.0 as i64)

@@ -282,15 +282,15 @@ pub fn encode_entry_header(
 /// dual sparse indices:
 /// - `offset_index[k]` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for
 ///   the first entry starting sparse span `k` (spaced by `>= 4 KiB` of arena bytes).
-/// - `time_index[k]` stores the monotonic **prefix-max `running_max_ts`** through
-///   span `k`, supporting both monotonic `LogAppendTime` and out-of-order `CreateTime`
-///   timestamp lookups lock-free in O(log S) + <= 4 KiB linear scan.
+/// - `time_index[k]` stores the **per-span maximum timestamp** of entries starting
+///   inside span `k`, supporting both monotonic `LogAppendTime` and out-of-order
+///   `CreateTime` timestamp lookups lock-free while scanning at most 2 spans (`<= 8 KiB`)
+///   and never suffering prefix-max inflation from earlier spans.
 struct SparseExtentIndex {
     offset_index: Box<[AtomicU64]>,
     time_index: Box<[AtomicU64]>,
     len: AtomicU32,
     last_byte_pos: AtomicU32,
-    running_max_ts: AtomicU64,
 }
 
 impl SparseExtentIndex {
@@ -301,7 +301,6 @@ impl SparseExtentIndex {
             time_index: zeroed_atomic_u64_slice(slots),
             len: AtomicU32::new(0),
             last_byte_pos: AtomicU32::new(0),
-            running_max_ts: AtomicU64::new(0),
         }
     }
 
@@ -310,7 +309,6 @@ impl SparseExtentIndex {
     fn reset(&self) {
         self.len.store(0, Ordering::Relaxed);
         self.last_byte_pos.store(0, Ordering::Relaxed);
-        self.running_max_ts.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -327,16 +325,9 @@ impl SparseExtentIndex {
     /// Record a committed entry into the sparse index (single-writer only).
     ///
     /// Inserts a new anchor when `len == 0` or `byte_pos - last_byte_pos >= 4096`,
-    /// otherwise updates the tail span's prefix-max `time_index` if `timestamp_ms`
-    /// advances the running maximum.
+    /// otherwise updates the current tail span's per-span maximum `time_index[len - 1]`.
     #[inline]
     fn record_entry(&self, rel_offset: u32, byte_pos: u32, timestamp_ms: u64) {
-        let prev_max_ts = self.running_max_ts.load(Ordering::Relaxed);
-        let new_max_ts = prev_max_ts.max(timestamp_ms);
-        if new_max_ts > prev_max_ts {
-            self.running_max_ts.store(new_max_ts, Ordering::Relaxed);
-        }
-
         let len = self.len.load(Ordering::Relaxed) as usize;
         if len == 0
             || byte_pos.saturating_sub(self.last_byte_pos.load(Ordering::Relaxed))
@@ -345,11 +336,14 @@ impl SparseExtentIndex {
             debug_assert!(len < self.offset_index.len());
             self.offset_index[len]
                 .store(pack_offset_entry(rel_offset, byte_pos), Ordering::Release);
-            self.time_index[len].store(new_max_ts, Ordering::Release);
+            self.time_index[len].store(timestamp_ms, Ordering::Release);
             self.last_byte_pos.store(byte_pos, Ordering::Relaxed);
             self.len.store((len + 1) as u32, Ordering::Release);
-        } else if new_max_ts > prev_max_ts {
-            self.time_index[len - 1].store(new_max_ts, Ordering::Release);
+        } else {
+            let prev = self.time_index[len - 1].load(Ordering::Relaxed);
+            if timestamp_ms > prev {
+                self.time_index[len - 1].store(timestamp_ms, Ordering::Release);
+            }
         }
     }
 
@@ -384,7 +378,8 @@ impl SparseExtentIndex {
         lo.checked_sub(1)
     }
 
-    /// Binary-search `first_span..=last_span` for the first span whose `time_index[k] >= target_ts`.
+    /// Find the first span `k` in `first_span..=last_span` whose per-span max
+    /// `time_index[k] >= target_ts`.
     #[inline]
     fn first_span_ge_timestamp(
         &self,
@@ -392,17 +387,7 @@ impl SparseExtentIndex {
         last_span: usize,
         target_ts: u64,
     ) -> Option<usize> {
-        let mut lo = first_span;
-        let mut hi = last_span + 1;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.time_entry(mid) < target_ts {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo <= last_span).then_some(lo)
+        (first_span..=last_span).find(|&k| self.time_entry(k) >= target_ts)
     }
 }
 
@@ -1637,16 +1622,15 @@ impl Extent {
             return Some((first_ts, max_ts));
         }
 
-        // Out-of-order CreateTime + downward trimmed prefix: O(log S) + <= 4 KiB scan
-        // using SparseExtentIndex's prefix-max `time_index`.
+        // Out-of-order CreateTime + downward trimmed prefix: max over per-span
+        // `time_index[0..last_span]` + <= 4 KiB scan of `last_span`.
         let idx_len = self.index.len();
         let last_rel = u32::try_from(readable_end - 1 - self.start_offset.0).ok()?;
         let last_span = self.index.floor_span(last_rel, idx_len)?;
-        let mut max_ts = if last_span > 0 {
-            self.index.time_entry(last_span - 1)
-        } else {
-            0
-        };
+        let mut max_ts = 0u64;
+        for k in 0..last_span {
+            max_ts = max_ts.max(self.index.time_entry(k));
+        }
         let (anchor_rel, anchor_bp) = self.index.offset_entry(last_span);
         let mut pos = anchor_bp as usize;
         let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
@@ -1663,7 +1647,7 @@ impl Extent {
         Some((first_ts, max_ts))
     }
 
-    /// Return `(min_timestamp_ms, max_timestamp_ms)` across all externally
+    /// Return `(first_timestamp_ms, max_timestamp_ms)` across all externally
     /// readable entries in this extent, or `None` if empty.
     pub fn timestamp_bounds(&self) -> Option<(u64, u64)> {
         self.timestamp_bounds_up_to(self.readable_end_offset().0)
@@ -1672,9 +1656,9 @@ impl Extent {
     /// Lock-free search over `[max(start_offset, min_offset), min(readable_end_offset, max_offset_exclusive))`
     /// for the earliest entry whose `timestamp_ms >= target_ts`.
     ///
-    /// Uses `SparseExtentIndex`'s monotonic prefix-max `time_index` (O(log S) <= 16 steps)
-    /// to isolate the single 4 KiB candidate span, then scans that <= 4 KiB span in L1 cache.
-    /// Exact for both monotonic `LogAppendTime` and out-of-order client `CreateTime`.
+    /// Uses `SparseExtentIndex`'s per-span max `time_index` to skip non-matching
+    /// 4 KiB spans without touching arena bytes, scanning at most 2 spans (`<= 8 KiB`)
+    /// in L1 cache. Exact for both monotonic `LogAppendTime` and out-of-order `CreateTime`.
     pub fn lookup_timestamp_in_range(
         &self,
         min_offset: u64,
@@ -1703,47 +1687,44 @@ impl Extent {
         let first_span = self.index.floor_span(lo_rel, idx_len)?;
         let last_span = self.index.floor_span(last_rel, idx_len)?;
 
-        // Binary-search prefix-max `time_index[first_span..=last_span]`.
-        let candidate_span = self
-            .index
-            .first_span_ge_timestamp(first_span, last_span, target_ts)?;
-        let (anchor_rel, anchor_bp) = self.index.offset_entry(candidate_span);
-
-        let mut pos = anchor_bp as usize;
-        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
         let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+        let mut span_idx = first_span;
+        while let Some(candidate_span) = self
+            .index
+            .first_span_ge_timestamp(span_idx, last_span, target_ts)
+        {
+            let (anchor_rel, anchor_bp) = self.index.offset_entry(candidate_span);
+            let mut pos = anchor_bp as usize;
+            let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+            let span_byte_limit = if candidate_span + 1 >= idx_len {
+                committed_bytes
+            } else {
+                let (_, next_bp) = self.index.offset_entry(candidate_span + 1);
+                (next_bp as usize).min(committed_bytes)
+            };
 
-        // Determine scan upper byte bound:
-        // - If `candidate_span == first_span` and `lo_offset > cur_offset`, an earlier
-        //   entry `< lo_offset` in `first_span` may have inflated prefix-max `time_index`
-        //   across subsequent spans under out-of-order CreateTime; allow walking up to
-        //   `readable_end` so we never miss a later matching entry.
-        // - Otherwise, `time_index[candidate_span - 1] < target_ts <= time_index[candidate_span]`
-        //   guarantees the match (if `< readable_end`) lies inside `candidate_span`.
-        let may_need_cross_span = candidate_span == first_span && lo_offset > cur_offset;
-        let span_byte_limit = if may_need_cross_span || candidate_span + 1 >= idx_len {
-            committed_bytes
-        } else {
-            let (_, next_bp) = self.index.offset_entry(candidate_span + 1);
-            (next_bp as usize).min(committed_bytes)
-        };
+            while pos + ENTRY_HEADER_SIZE <= span_byte_limit && cur_offset < readable_end {
+                let (len, ts, span) = decode_entry_header(&arena[pos..]);
+                let next_pos = pos + ENTRY_HEADER_SIZE + len;
+                if next_pos > committed_bytes {
+                    break;
+                }
+                let next_offset = cur_offset + span as u64;
+                if next_offset > readable_end {
+                    break;
+                }
+                // Match entries whose range overlaps `[lo_offset, readable_end)`.
+                if next_offset > lo_offset && ts >= target_ts {
+                    return Some((Offset(cur_offset), ts));
+                }
+                pos = next_pos;
+                cur_offset = next_offset;
+            }
 
-        while pos + ENTRY_HEADER_SIZE <= span_byte_limit && cur_offset < readable_end {
-            let (len, ts, span) = decode_entry_header(&arena[pos..]);
-            let next_pos = pos + ENTRY_HEADER_SIZE + len;
-            if next_pos > committed_bytes {
+            if candidate_span >= last_span {
                 break;
             }
-            let next_offset = cur_offset + span as u64;
-            if next_offset > readable_end {
-                break;
-            }
-            // Match entries whose range overlaps `[lo_offset, readable_end)`.
-            if next_offset > lo_offset && ts >= target_ts {
-                return Some((Offset(cur_offset), ts));
-            }
-            pos = next_pos;
-            cur_offset = next_offset;
+            span_idx = candidate_span + 1;
         }
 
         None
@@ -1972,9 +1953,23 @@ impl Extent {
         let committed = self.committed_offset.load(Ordering::Acquire);
         let limit = self.limit_offset.load(Ordering::Acquire);
         let cb = if limit != LIMIT_OPEN && limit < committed {
-            self.byte_end_for_offset(limit)
-                .unwrap_or_else(|| self.committed_bytes.load(Ordering::Acquire))
-                as usize
+            match self.byte_end_for_offset(limit) {
+                Some(bp) => bp as usize,
+                None => {
+                    log::error!(
+                        "Extent::committed_data: byte_end_for_offset({}) returned None for extent={} (start={}, committed={}); failing closed",
+                        limit,
+                        self.id,
+                        self.start_offset,
+                        committed,
+                    );
+                    debug_assert!(
+                        false,
+                        "byte_end_for_offset must succeed for valid seal limit"
+                    );
+                    0
+                }
+            }
         } else {
             self.committed_bytes.load(Ordering::Acquire) as usize
         };
@@ -2651,5 +2646,47 @@ mod tests {
         assert_eq!(res_lat.max_timestamp_ms, 9999);
         let recs_lat = ext_lat.read_records(0, Offset(0), 0, 10).unwrap();
         assert!(recs_lat.iter().all(|r| r.timestamp_ms == 9999));
+    }
+
+    #[test]
+    fn rb_001_out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
+        // RB-001 regression: 256-byte entries (~16 per 4 KiB span), offset_span=1.
+        // Span 0 starts with high CreateTime ts=5000 (which used to inflate a prefix-max
+        // time_index across all subsequent spans), span 1 has only ts=1000, and span 2
+        // has a match ts=3000.
+        let ext = Extent::with_capacity(ExtentId(9), Offset(0), 32 * 1024, Epoch(1));
+        let payload = Bytes::from(vec![b'x'; 240]); // 16 + 240 = 256 bytes/entry
+
+        // Span 0: offset 0..16 -> [5000, 1000 x15]
+        ext.append_entry(payload.clone(), 1, 5000).unwrap();
+        for _ in 1..16 {
+            ext.append_entry(payload.clone(), 1, 1000).unwrap();
+        }
+        // Span 1: offset 16..32 -> [1000 x16]
+        for _ in 0..16 {
+            ext.append_entry(payload.clone(), 1, 1000).unwrap();
+        }
+        // Span 2: offset 32 -> [3000]
+        ext.append_entry(payload.clone(), 1, 3000).unwrap();
+
+        // Confirm offset 16 is an exact span-1 anchor and span 2 starts at offset 32.
+        assert!(ext.index.len() >= 3);
+        assert_eq!(ext.index.offset_entry(1).0, 16);
+        assert_eq!(ext.index.offset_entry(2).0, 32);
+
+        // Anchor-aligned min_offset = 16 must skip span 1 (max=1000) and find offset 32 (ts=3000).
+        assert_eq!(
+            ext.lookup_timestamp_in_range(16, u64::MAX, 2500),
+            Some((Offset(32), 3000))
+        );
+        // Mid-span min_offset = 1 inside span 0 (skipping entry 0's 5000) must also find offset 32.
+        assert_eq!(
+            ext.lookup_timestamp_in_range(1, u64::MAX, 2500),
+            Some((Offset(32), 3000))
+        );
+        // Trimmed prefix timestamp_bounds_up_to on non-monotonic extent remains exact.
+        assert_eq!(ext.timestamp_bounds_up_to(16), Some((5000, 5000)));
+        assert_eq!(ext.timestamp_bounds_up_to(32), Some((5000, 5000)));
+        assert_eq!(ext.timestamp_bounds_up_to(33), Some((5000, 5000)));
     }
 }
