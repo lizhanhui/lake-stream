@@ -102,3 +102,35 @@ Clean DB + fresh ExtentNodes per cell (`az-1` / `az-2` / `az-3`, `pg-1`, `Storag
 
 1. **SLA Failover Suite (`v0.17.0` / `9a01e1b`, `RF={2, 3}`, v4 SST + `lz4`):** See [docs/sla.md](sla.md) (**10 / 10 PASS**, **`21–30 ms`** active Primary failover, **`27–34 ms`** `RF=2` Secondary crash/restart failover via Primary-driven `HealReplica` `0x1D`, **`0 ms`** `RF=3` Secondary outage pause, **`0` client write errors** across every active scenario, **`0` missing ACKed records (`RPO = 0`)** across `180,939` ACKed records, `62 / 62` v4 SST extents flushed to Silo).
 2. **Full ChaosBlade Fault-Injection Suite (`v0.17.0` / `f31a094`):** See [docs/chaos-testing.md](chaos-testing.md) (**20 / 20 PASS** across `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338 / 12,703,338` ACKed records verified with `0` missing, `0` corrupt, `0` gaps).
+
+---
+
+## 6. Kafka Single-Partition Produce / Consume Benchmark (`kafka_cluster`, `confluent-kafka`, `tx1` Loopback)
+
+Executed with `benches/kafka_cluster.rs` using **`confluent-kafka` `1.1.0`** (`AdminClient`, `KafkaProducer<Vec<u8>, Vec<u8>>` with `ByteArraySerializer`, `KafkaConsumer<Bytes, Bytes>` with zero-copy `BytesDeserializer`) on **`v0.17.0` (`40da075+`)** against a local `lake-broker` + `StreamManager` + 2 `ExtentNode` cluster (`RF=2`, `StorageClass::Memory`, `1 KiB` record value, `acks=all`, `enable.idempotence=false`, `linger.ms=0`, `max.in.flight.requests.per.connection=16`, `fetch.max.bytes=1 MiB`, `fetch.min.bytes=1`, `fetch.max.wait.ms=50`, `max.poll.records=4096`, 15s per case). Producers drive async pipelined `send_with_callback` bounded by `BENCH_PIPELINE`; live-tailing consumers measure monotonic end-to-end (`produce → consume`) latency via an embedded 16-byte payload header (`LSKB` + `run_id` + `sent_ns`).
+
+### Single-Partition Loopback Matrix (`RF=2`, `StorageClass::Memory`, `1 KiB` payload, 15s, `0` errors / `0` reconnects)
+
+| Case (`kafka_cluster`) | Mode / Topology | `batch.size` / Codec | Role | Sustained rec/s | Sustained MB/s | ops/s (`poll/s`) | Avg | p50 | p99 | p99.9 | E2E Avg / p50 / p99 |
+|------------------------|-----------------|----------------------|------|----------------:|---------------:|-----------------:|----:|----:|----:|------:|---------------------|
+| **Unbatched Produce-Only** | `produce` (`4p`, `pipe=16`) | `1 B` / `none` | Produce | **`53,007`** | **`51.76 MB/s`** | `53,007` | `953 µs` | `904 µs` | **`2.0 ms`** | **`4.2 ms`** | — |
+| **Batched Produce-Only** | `produce` (`4p`, `pipe=256`) | `16 KiB` / `none` | Produce | **`485,166`** *(steady `531k`)* | **`473.79 MB/s`** *(steady `519 MB/s`)* | `485,166` | `1.6 ms` | `1.4 ms` | **`4.0 ms`** | **`5.0 ms`** | — |
+| **Batched Uncompressed (`both`)** | `both` (`2p + 1c`, `pipe=256`) | `16 KiB` / `none` | Produce | **`303,550`** *(steady `310k`)* | **`296.44 MB/s`** *(steady `303 MB/s`)* | `303,550` | `1.2 ms` | `1.2 ms` | **`2.2 ms`** | **`3.3 ms`** | — |
+| | | | Consume | **`303,550`** | **`296.44 MB/s`** | `1,023` | `960 µs` | `916 µs` | **`2.2 ms`** | **`10.4 ms`** | **`2.4 ms` / `2.1 ms` / `11.1 ms`** (`4.55M` samples) |
+| **Batched `lz4` (`both`)** | `both` (`4p + 1c`, `pipe=256`) | `16 KiB` / `lz4` | Produce | **`925,616`** *(peak `947k`)* | **`903.92 MB/s`** *(peak `925 MB/s`)* | `925,616` | **`627 µs`** | **`593 µs`** | **`1.2 ms`** | **`5.0 ms`** | — |
+| | | | Consume | **`922,416`** *(peak `955k`)* | **`900.80 MB/s`** *(peak `933 MB/s`)* | `256` | `3.5 ms` | `3.6 ms` | **`7.2 ms`** | **`10.0 ms`** | **`27.3 ms` / `23.7 ms` / `79.7 ms`** (`13.84M` samples) |
+| **Sequential Scan (`none`)** | `consume` (`1c`) | `16 KiB` / `none` | Consume | **`363,911`** | **`355.38 MB/s`** | `366` | `2.0 ms` | `1.9 ms` | **`8.5 ms`** | **`8.9 ms`** | — |
+| **Sequential Scan (`lz4`)** | `consume` (`1c`) | `16 KiB` / `lz4` | Consume | **`1,180,886`** | **`1,153.21 MB/s`** *(uncomp.)* | `293` | `2.7 ms` | `2.5 ms` | **`6.7 ms`** | **`11.9 ms`** | — |
+
+- **Key observations (`confluent-kafka` via `lake-broker`):**
+  - All 6 scenarios completed with **`0` client errors and `0` reconnects**; `confluent-kafka`'s built-in retry handling transparently absorbed extent-rollover `NOT_LEADER_OR_FOLLOWER` transitions.
+  - With default `16 KiB` Kafka producer batching (`linger.ms=0`), single-partition `KafkaProducer` throughput reaches **`485k rec/s` (`474 MB/s`, steady `531k`)** uncompressed and **`926k rec/s` (`904 MB/s`, `627 µs` avg / `1.2 ms` p99)** with `lz4` zero-decompression broker pass-through while a live `KafkaConsumer` keeps up at **`922k rec/s` (`901 MB/s`)** across `13.84M` records.
+  - Under balanced uncompressed live produce + consume (`2p + 1c`, `304k rec/s` / `296 MB/s`), `produce → consume` E2E latency holds at **`2.4 ms` avg / `2.1 ms` p50 / `11.1 ms` p99** across `4.55M` records.
+  - Sequential catch-up `KafkaConsumer::poll` (`1` consumer, `BytesDeserializer`, `1 MiB` fetch cap) sustains **`364k rec/s` (`355 MB/s`)** uncompressed and **`1.18M rec/s` (`1.15 GB/s` uncompressed)** with `lz4` decompression.
+- **Reproduce:**
+  ```sh
+  # Default concurrent single-partition produce + live consume + E2E latency (confluent-kafka)
+  KAFKA_BOOTSTRAP_SERVERS=tx.dev:9092 BENCH_MODE=both BENCH_BATCH_BYTES=16384 \
+    BENCH_COMPRESSION=lz4 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=60 \
+    cargo bench --bench kafka_cluster
+  ```
