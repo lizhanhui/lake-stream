@@ -656,7 +656,12 @@ impl StreamClient {
         }
     }
 
-    /// Append a message to a stream. Returns the assigned offset and diagnostics.
+    /// Append a stride-1 message (`offset_span = 1`, `timestamp_ms = 0`) to a stream.
+    /// Returns the assigned offset and diagnostics.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
+    /// monotonic server time). On [`TimestampType::CreateTime`] streams this persists
+    /// Unix epoch `0`; use [`Self::append_entry`] with an explicit timestamp instead.
     ///
     /// The `epoch` parameter identifies which replica set the client is targeting.
     /// If the epoch is stale or this connection targets a non-Primary replica,
@@ -725,8 +730,12 @@ impl StreamClient {
         }
     }
 
-    /// Append a batch of stride-1 records (`offset_span = 1`, `LogAppendTime`) in a single
+    /// Append a batch of stride-1 records (`offset_span = 1`, `timestamp_ms = 0`) in a single
     /// universally framed `AppendBatch` RPC.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
+    /// monotonic server time on every entry). On [`TimestampType::CreateTime`] streams this
+    /// persists Unix epoch `0`; use [`Self::append_entries`] with explicit timestamps instead.
     pub async fn append_batch(
         &self,
         stream_id: StreamId,
@@ -743,7 +752,7 @@ impl StreamClient {
         let mut packed = BytesMut::with_capacity(total_bytes);
         for p in payloads {
             packed.put_u32(p.len() as u32);
-            packed.put_u64(0); // LogAppendTime
+            packed.put_u64(0); // 0: Primary stamps LogAppendTime (use append_entries for CreateTime)
             packed.put_u32(1); // offset_span = 1
             packed.extend_from_slice(p);
         }
@@ -1867,7 +1876,11 @@ impl ClusterClient {
         }
     }
 
-    /// Append a stride-1 record (`offset_span = 1`, `LogAppendTime`) to `stream_id`.
+    /// Append a stride-1 record (`offset_span = 1`, `timestamp_ms = 0`) to `stream_id`.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
+    /// monotonic server time). On [`TimestampType::CreateTime`] streams this persists
+    /// Unix epoch `0`; use [`Self::append_entry`] with an explicit timestamp instead.
     pub async fn append(
         &self,
         stream_id: StreamId,
@@ -1876,9 +1889,13 @@ impl ClusterClient {
         self.append_entry(stream_id, payload, 1, 0).await
     }
 
-    /// Append a variable-stride entry (`offset_span >= 1`, optional client `CreateTime`)
-    /// to `stream_id`, automatically routing to the cached Primary ExtentNode and
-    /// refreshing/retrying on epoch or topology changes.
+    /// Append a variable-stride entry (`offset_span >= 1`) to `stream_id`, automatically
+    /// routing to the cached Primary ExtentNode and refreshing/retrying on epoch or topology
+    /// changes.
+    ///
+    /// Timestamp behavior is governed by the stream's [`TimestampType`]:
+    /// - [`TimestampType::LogAppendTime`]: Primary stamps monotonic server time (ignoring `timestamp_ms`).
+    /// - [`TimestampType::CreateTime`]: Primary stores `timestamp_ms` verbatim (including `0`).
     pub async fn append_entry(
         &self,
         stream_id: StreamId,
@@ -2007,9 +2024,13 @@ impl ClusterClient {
         }))
     }
 
-    /// Append a batch of records to `stream_id` in a single `AppendBatch` RPC,
-    /// automatically routing to the cached Primary ExtentNode and refreshing/retrying
-    /// on epoch or topology changes.
+    /// Append a batch of stride-1 records (`offset_span = 1`, `timestamp_ms = 0`) to
+    /// `stream_id` in a single `AppendBatch` RPC, automatically routing to the cached
+    /// Primary ExtentNode and refreshing/retrying on epoch or topology changes.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams. On [`TimestampType::CreateTime`]
+    /// streams this persists Unix epoch `0`; use [`Self::append_entries`] with explicit
+    /// timestamps instead.
     pub async fn append_batch(
         &self,
         stream_id: StreamId,

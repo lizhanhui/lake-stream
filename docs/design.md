@@ -456,14 +456,14 @@ Each extent maintains a compact, heap-allocated, lock-free **4 KiB byte-sparse d
 - `len: AtomicU32` — count of committed sparse anchors (`0` on `Extent::reset()`, 1 ns reset, zero `memset`).
 - **Memory & OS footprint**: 32 KiB total for an 8 MiB extent, 1 MiB max for a 256 MiB extent (0.4% of arena), eliminating per-extent `mmap`/`munmap` syscalls, kernel VMAs, and TLB shootdowns.
 
-**Write path:** Inside `append_entry()` / `append_entries_batch()`, after `committed_bytes.store(Release)`, the single writer appends a sparse anchor only when `len == 0 || byte_pos - last_byte_pos >= 4096` (otherwise updating `time_index[len - 1]` if `timestamp_ms` advances `running_max_ts`), then publishes `committed_offset` with `Release`.
+**Write path:** Inside `append_entry()` / `append_entries_batch()`, after `committed_bytes.store(Release)`, the single writer appends a sparse anchor only when `len == 0 || byte_pos - last_byte_pos >= 4096` (otherwise updating the current tail span's per-span maximum `time_index[len - 1]` if `timestamp_ms` exceeds it), then publishes `committed_offset` with `Release`.
 
 **Read path (`lookup_entry_floor`):** When a client sends `READ(stream_id, offset, max_entries, max_offset, max_bytes)`:
 1. Binary-search `offset_index[0..len]` (`<= 16` steps) to locate the last anchor with `rel_offset <= offset - start_offset`.
 2. Walk at most **4 KiB** of contiguous arena headers (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) to find the floor-aligned containing entry `(base_offset, byte_pos)` where `base_offset <= offset < base_offset + offset_span`.
 3. Slice up to `max_entries` entries strictly below `max_offset` and `max_bytes`, returning zero-copy `Bytes` slices with `ReadResp.base_offset = base_offset`.
 
-**Timestamp lookup (`lookup_timestamp_in_range`):** Binary-search `time_index[first_span..=last_span]` (`<= 16` steps) to isolate a single 4 KiB span, then linearly scan entries inside that span bounded by `[min_offset, readable_end)` — exact for both `LogAppendTime` and out-of-order `CreateTime`.
+**Timestamp lookup (`lookup_timestamp_in_range`):** Locate `[first_span..=last_span]` via `offset_index`, walk per-span max `time_index[first_span..=last_span]` skipping spans with `time_index[k] < target_ts` without touching arena bytes, and linearly scan only the qualifying 4 KiB span(s) bounded by `[lo_offset, readable_end)` (at most 2 spans / `<= 8 KiB` even when `lo_offset` lands mid-span under out-of-order `CreateTime`) — exact for both `LogAppendTime` and out-of-order `CreateTime`.
 
 #### Adaptive Extent Capacity
 

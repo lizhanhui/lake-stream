@@ -44,10 +44,10 @@ Use a single big-endian entry layout everywhere (`AppendBatch`, `Extent` arena, 
 - Layout: `[payload_len: u32 BE (4B)][timestamp_ms: u64 BE (8B)][offset_span: u32 BE (4B)][payload: payload_len bytes]`
 - Invariants:
   - `offset_span >= 1` (`0` rejected with `InvalidFrame`). Normal/MQTT records use `offset_span = 1`; Kafka `RecordBatch`es use `offset_span = lastOffsetDelta + 1`.
-  - On ingest (`Append` / `AppendBatch`): `timestamp_ms == 0` requests server-assigned monotonic `LogAppendTime`; `timestamp_ms > 0` preserves client-supplied `CreateTime` verbatim.
+  - On ingest (`Append` / `AppendBatch`), timestamp handling is governed strictly by the stream's configured `TimestampType` (see [`timestamp-type.md`](timestamp-type.md)): `LogAppendTime` streams stamp monotonic server time on every entry (overwriting client timestamps), whereas `CreateTime` streams preserve client-supplied timestamps verbatim (including `0` and out-of-order values).
 - **Hot-path benefit for `AppendBatch`**:
-  - `StreamClient`'s zero-linger auto-coalescer can seamlessly coalesce mixed `append` and `append_entry` (`offset_span`, `timestamp_ms`) requests into a single `AppendBatch` frame.
-  - Primary `append_entries_batch` performs a single contiguous `memcpy` into the arena and stamps `batch_timestamp_ms` in-place only for entries whose `timestamp_ms == 0`.
+  - `StreamClient`'s zero-linger auto-coalescer can seamlessly coalesce `append` and `append_entry` (`offset_span`, `timestamp_ms`) requests into a single `AppendBatch` frame, dispatching per-waiter timestamps based on `AppendBatchAck.timestamp_type`.
+  - Primary `append_entries_batch` performs a single contiguous `memcpy` into the arena — with zero header rewrites on `CreateTime` streams, and stamping `batch_timestamp_ms` in-place on all entries for `LogAppendTime` streams before CRC32/replication.
 
 ### 2. Heap-Allocated 4 KiB Byte-Sparse Dual `SparseExtentIndex` (No `mmap`)
 Replace the dense `mmap` `ExtentIndex` in [`components/extent-node/src/extent.rs`](../../components/extent-node/src/extent.rs) with a compact, heap-allocated **4 KiB byte-sparse dual index** mirroring S3 SST (`OffsetIndexBlock` + `TimeIndexBlock`) and Apache Kafka (`.index` + `.timeindex`):
@@ -74,18 +74,18 @@ Replace the dense `mmap` `ExtentIndex` in [`components/extent-node/src/extent.rs
 ### 3. Lock-Free Dual Timestamp Support (`LogAppendTime` + `CreateTime`)
 One unified, 100% lock-free algorithm handles both monotonic `LogAppendTime` and out-of-order `CreateTime`:
 
-- **Ingest**:
-  - `timestamp_ms == 0`: Primary stamps `stream.next_timestamp_ms()` (`LogAppendTime`).
-  - `timestamp_ms > 0`: Primary stores client's `timestamp_ms` verbatim (e.g. Kafka `RecordBatch.maxTimestamp`) and calls `stream.raise_timestamp_floor(ts)` so `last_timestamp_ms` and `evicted_max_timestamp_ms` track the true prefix max across rollovers and failovers.
+- **Ingest** (governed by per-stream `TimestampType`):
+  - `TimestampType::LogAppendTime`: Primary always stamps `stream.next_timestamp_ms()` (ignoring client-supplied timestamps).
+  - `TimestampType::CreateTime`: Primary stores client-supplied `timestamp_ms` verbatim (including `0` and out-of-order values) and updates `stream.evicted_max_timestamp_ms` on eviction/rollover so cross-extent first-match lookups remain exact.
 - **In-memory `Extent::lookup_timestamp_in_range(min_offset, max_offset_exclusive, target_ts)`**:
-  - Track `min_timestamp_ms: AtomicU64` (init `u64::MAX`) and `max_timestamp_ms: AtomicU64` (init `0`) on `Extent`.
+  - Track `max_timestamp_ms: AtomicU64` (init `0`) on `Extent` for O(1) whole-extent rejection (`first_timestamp_ms` is read in O(1) from entry 0 at `arena[4..12]`).
   - Locate span bounds `[first_span..=last_span]` covering `[lo_offset, readable_end)` via `offset_index`.
-  - Binary-search `time_index[first_span..=last_span]` with `partition_point(|&t| t < target_ts)` (<= 16 steps) to isolate a single 4 KiB candidate span `target_span`.
-  - Walk entries in `target_span` (skipping `cur_offset < lo_offset`, stopping at `cur_offset >= readable_end`) and return the first entry with `entry.timestamp_ms >= target_ts`.
-  - If `target_span == first_span` and `lo_offset > anchor_offset` (an earlier entry `< lo_offset` had a larger `CreateTime`), continue walking forward up to `readable_end`; if `target_span == last_span` and only unquorumed entries `>= readable_end` matched, stopping at `readable_end` cleanly returns `None`.
+  - Walk per-span max `time_index[first_span..=last_span]`, skipping every span whose `time_index[k] < target_ts` without touching arena bytes.
+  - Linearly scan the qualifying 4 KiB span (bounded by `[lo_offset, readable_end)`) and return the first entry overlapping `[lo_offset, readable_end)` with `entry.timestamp_ms >= target_ts`, clamped to `Offset(cur_offset.max(lo_offset))`.
+  - Only `first_span` (if `lo_offset > anchor_offset` skipped matching entries) can fail to yield a hit; advancing to the next qualifying span guarantees at most **2 spans (`<= 8 KiB`)** are ever scanned.
 - **S3 cold `lookup_timestamp_by_key`** ([`components/extent-node/src/s3_reader.rs`](../../components/extent-node/src/s3_reader.rs)):
-  - `TimeIndexBlock` stores the **per-block maximum timestamp** `block_max_ts` for each ~128 KiB Data Block, bounding cold S3 lookups to at most 1 Data Block GET when `min_offset` is block-aligned or monotonic (at most 2 Data Block GETs even when `min_offset` lands mid-block under out-of-order `CreateTime`).
-  - Inside the matched Data Block, replace `partition_point` with `.iter().position(|r| r.timestamp_ms >= target_ts)` (~1 us) to handle arbitrary intra-block out-of-order `CreateTime`s. If `lo_offset > start_offset` skips earlier records in the first candidate block that inflated `running_max_ts`, advance to subsequent blocks up to `last_block`.
+  - `TimeIndexBlock` stores the **per-block maximum timestamp** `block_max_ts` for each ~128 KiB Data Block, skipping non-matching blocks with zero S3 GETs and bounding cold lookups to at most 1 Data Block GET when `min_offset` is block-aligned or monotonic (at most 2 Data Block GETs even when `min_offset` lands mid-block under out-of-order `CreateTime`).
+  - Inside a qualifying Data Block, linear scan (`.iter().find(...)`, ~1 us) handles arbitrary intra-block out-of-order `CreateTime`s and clamps the returned offset to `lo_offset`.
 
 ### 4. Clean Wire Protocol & Client API Updates
 Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuffers/protocol.fbs), [`components/rpc/src/frame/`](../../components/rpc/src/frame/), [`components/common/src/types.rs`](../../components/common/src/types.rs), and [`components/client/src/lib.rs`](../../components/client/src/lib.rs) in place:
