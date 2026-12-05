@@ -125,3 +125,7 @@ harness = false
 name = "concurrent_multi_stream_cluster"
 harness = false
 
+[[bench]]
+name = "kafka_cluster"
+harness = false
+
