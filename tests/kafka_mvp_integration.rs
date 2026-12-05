@@ -145,10 +145,8 @@ impl TestCluster {
     }
 
     async fn stop(mut self) {
-        for b in self.brokers.drain(..) {
-            if let Some(server) = b {
-                server.stop().await;
-            }
+        for server in self.brokers.drain(..).flatten() {
+            server.stop().await;
         }
         for en in self.ens.drain(..) {
             en.stop().await;
