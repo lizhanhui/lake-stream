@@ -6851,3 +6851,195 @@ async fn crb_003_append_batch_rejects_oversized_entry_without_partial_commit_or_
     assert_eq!(stream.active_extent_id(), Some(ExtentId(1)));
     assert_eq!(stream.max_offset(), Offset(0));
 }
+
+/// Regression test for `KB-001`: On an RF=2 Primary, local appends must remain invisible to
+/// `Read` and `QueryOffset` (returning `high_watermark = 0` and 0 entries) until a Secondary
+/// `Watermark` advances the quorum-committed frontier in `AckQueue`.
+#[tokio::test]
+async fn kb001_rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_watermark() {
+    let store = Arc::new(ExtentNodeStore::new());
+    let stream_id = StreamId(777);
+    let epoch = Epoch(1);
+
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: common::types::ROLE_PRIMARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 2,
+                epoch,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::CreateTime,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64 * 1024,
+                    max_capacity: 64 * 1024,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec!["127.0.0.1:19999".to_string()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+        },
+        None,
+    );
+    let reg_resp = store.handle_frame(reg, None).await.unwrap();
+    assert!(!reg_resp.is_error_response());
+
+    // Append 1 entry spanning 3 logical offsets (offsets 0..3). Without a downstream Secondary
+    // Watermark, the record sits in Primary's local arena (`max_offset() == 3`), NOT quorum-acked!
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel(4);
+    let append = Frame::new(
+        VariableHeader::Append {
+            request_id: 2,
+            stream_id,
+            epoch,
+            offset_span: 3,
+            timestamp_ms: 12345,
+        },
+        Some(Bytes::from_static(b"unquorumed-batch")),
+    );
+    let immediate = store.handle_frame(append, Some(&resp_tx)).await;
+    assert!(
+        immediate.is_none(),
+        "RF=2 append must defer ACK until quorum"
+    );
+
+    // Local arena wrote it, so max_offset() == 3, but quorum_committed_offset == 0.
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        assert_eq!(stream.max_offset(), Offset(3));
+        assert_eq!(stream.quorum_committed_offset(epoch, false), Offset(0));
+    }
+
+    // QueryOffset must return 0 (quorum HWM), NOT 3!
+    let qo = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::QueryOffset {
+                    request_id: 3,
+                    stream_id,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(qo.offset(), Offset(0));
+
+    // Read(offset=0) must return 0 entries and high_watermark=0!
+    let rd_before = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 4,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    offset: Offset(0),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 64 * 1024,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    match rd_before.variable_header {
+        VariableHeader::ReadResp {
+            entry_count,
+            high_watermark,
+            ..
+        } => {
+            assert_eq!(entry_count, 0, "unquorumed append must NOT be readable");
+            assert_eq!(high_watermark, Offset(0));
+        }
+        other => panic!("expected ReadResp, got {other:?}"),
+    }
+
+    // Simulate Secondary Watermark(offset=2) confirming offsets 0..=2 (exclusive end = 3).
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        let aq = stream.ack_queue().expect("AckQueue initialized");
+        let _ = aq.update_watermark(epoch, ExtentId(1), 0, 2);
+    }
+    let ack = resp_rx
+        .try_recv()
+        .expect("AppendAck delivered after quorum");
+    assert!(!ack.is_error_response());
+
+    // Now QueryOffset == 3 and Read(0) returns the entry with high_watermark == 3!
+    let qo_after = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::QueryOffset {
+                    request_id: 5,
+                    stream_id,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(qo_after.offset(), Offset(3));
+
+    let rd_after = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 6,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    offset: Offset(0),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 64 * 1024,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    match rd_after.variable_header {
+        VariableHeader::ReadResp {
+            entry_count,
+            high_watermark,
+            ..
+        } => {
+            assert_eq!(entry_count, 1);
+            assert_eq!(high_watermark, Offset(3));
+        }
+        other => panic!("expected ReadResp, got {other:?}"),
+    }
+
+    // DeleteStream evicts in-memory stream and replica state immediately (`KB-004`).
+    let del_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::DeleteStream {
+                    request_id: 7,
+                    stream_id,
+                    s3_keys: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!del_resp.is_error_response());
+    assert!(store.streams.pin().get(&stream_id).is_none());
+    assert!(store.replicas.pin().get(&stream_id).is_none());
+}

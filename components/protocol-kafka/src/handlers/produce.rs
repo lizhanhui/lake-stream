@@ -2,11 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use broker_core::BrokerContext;
+use broker_core::errors::BrokerError;
 use broker_core::record_batch::parse_and_validate_record_batches;
+use common::errors::StorageError;
 use futures_util::future;
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
 use kafka_protocol::protocol::StrBytes;
+use log::warn;
 
 use crate::error_codes;
 
@@ -82,6 +85,13 @@ pub async fn handle_produce(
                             } else {
                                 error_codes::CORRUPT_MESSAGE
                             };
+                            warn!(
+                                "broker={} Produce rejected topic='{}' partition={} code={}: {e}",
+                                ctx.registry.local().broker_id,
+                                topic.name,
+                                partition_index,
+                                code
+                            );
                             return build_partition_error(
                                 api_version,
                                 partition_index,
@@ -91,11 +101,38 @@ pub async fn handle_produce(
                         }
                     };
 
-                    match ctx
+                    let mut append_res = ctx
                         .log_manager
-                        .append_record_batches(stream_id, topic.timestamp_type, batches)
-                        .await
+                        .append_record_batches(stream_id, topic.timestamp_type, batches.clone())
+                        .await;
+
+                    // KB-004: If the stream was deleted/recreated by another broker while cached,
+                    // immediately invalidate local catalog cache and retry once against the new topic.
+                    if let Err(BrokerError::Storage {
+                        source: StorageError::UnknownStream { .. },
+                        ..
+                    }) = &append_res
                     {
+                        ctx.catalog.invalidate_name(&topic.name);
+                        ctx.log_manager.evict_stream(stream_id);
+                        if let Ok(Some(fresh_topic)) =
+                            ctx.catalog.get_topic_fresh(&topic.name).await
+                            && let Some(fresh_sid) =
+                                fresh_topic.stream_id_for_partition(partition_index)
+                            && fresh_sid != stream_id
+                        {
+                            append_res = ctx
+                                .log_manager
+                                .append_record_batches(
+                                    fresh_sid,
+                                    fresh_topic.timestamp_type,
+                                    batches,
+                                )
+                                .await;
+                        }
+                    }
+
+                    match append_res {
                         Ok(res) => {
                             let mut pr = PartitionProduceResponse::default()
                                 .with_index(partition_index)
@@ -107,12 +144,22 @@ pub async fn handle_produce(
                             }
                             pr
                         }
-                        Err(e) => build_partition_error(
-                            api_version,
-                            partition_index,
-                            error_codes::broker_error_to_kafka_code(&e),
-                            Some(e.to_string()),
-                        ),
+                        Err(e) => {
+                            let code = error_codes::broker_error_to_kafka_code(&e);
+                            warn!(
+                                "broker={} Produce failed topic='{}' partition={} code={}: {e}",
+                                ctx.registry.local().broker_id,
+                                topic.name,
+                                partition_index,
+                                code
+                            );
+                            build_partition_error(
+                                api_version,
+                                partition_index,
+                                code,
+                                Some(e.to_string()),
+                            )
+                        }
                     }
                 }
             });

@@ -181,12 +181,20 @@ benchmark:
       memory: 4Gi
 
 broker:
-  # Stateless unified multi-protocol broker (Kafka MVP).
+  # Stateless unified multi-protocol broker (Kafka MVP) deployed as a Kubernetes Deployment
+  # behind a single Service / L4 LoadBalancer VIP with transparent pod-to-pod group forwarding.
   enabled: false
   replicas: 2
   kafkaPort: 9092
   healthPort: 9812
+  # Optional external VIP / NLB DNS advertised to Kafka clients (defaults to in-cluster Service DNS).
+  advertiseVip: ""
+  advertiseVipPort: 9092
+  serviceType: ClusterIP
   clusterId: "lake-stream-cluster"
+  pdb:
+    enabled: true
+    minAvailable: 1
   autoCreateTopicsEnable: true
   defaultNumPartitions: 1
   defaultReplicationFactor: 2
@@ -206,6 +214,13 @@ broker:
     limits:
       cpu: "2"
       memory: 2Gi
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
   affinity: {}
   nodeSelector: {}
   tolerations: []

@@ -521,6 +521,7 @@ impl Frame {
             VariableHeader::DeleteStream {
                 request_id,
                 stream_id,
+                ..
             } => Self::delete_stream_resp_error(*request_id, *stream_id, error_code, message),
             VariableHeader::FlushExtent {
                 request_id,

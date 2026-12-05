@@ -74,13 +74,15 @@ impl BrokerContext {
         )
         .await?;
 
+        let bindings = Arc::new(BindingStore::new(store.clone()));
+        let _ = bindings.reload().await;
+
         let catalog = Arc::new(TopicCatalog::new(
             store.clone(),
             cluster_client.clone(),
+            bindings.clone(),
             config.clone(),
         ));
-        let bindings = Arc::new(BindingStore::new(store.clone()));
-        let _ = bindings.reload().await;
 
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let coordinator = GroupCoordinator::start(

@@ -599,10 +599,12 @@ pub enum VariableHeader {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
-    /// Client deletes a stream and its metadata from StreamManager (`0x3E`).
+    /// Delete a stream and its metadata from StreamManager (`0x3E`), or evict
+    /// in-memory extents & delete flushed S3 objects on ExtentNode.
     DeleteStream {
         request_id: u32,
         stream_id: StreamId,
+        s3_keys: Vec<String>,
     },
     /// Successful response from SM for `DeleteStream`.
     DeleteStreamResp {

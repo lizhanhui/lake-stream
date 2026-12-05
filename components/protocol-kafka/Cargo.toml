@@ -9,6 +9,7 @@ anyhow = "1"
 tokio = { workspace = true }
 bytes = { workspace = true }
 log = { workspace = true }
+fastrace = { workspace = true }
 futures-util = { workspace = true }
 uuid = { workspace = true }
 kafka-protocol = { workspace = true }

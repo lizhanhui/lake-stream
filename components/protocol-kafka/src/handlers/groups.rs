@@ -40,17 +40,36 @@ pub async fn handle_find_coordinator(
     // Refresh live brokers so FindCoordinator reflects recently stopped/started pods.
     let _ = ctx.registry.refresh_now().await;
 
+    let vip_endpoint = ctx
+        .config
+        .advertise_vip
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|vip_host| {
+            let vip_port = ctx
+                .config
+                .advertise_vip_port
+                .unwrap_or(ctx.registry.local().kafka_port);
+            (1i32, vip_host.to_string(), vip_port as i32)
+        });
+
     if api_version >= 4 {
         let coordinators = req
             .coordinator_keys
             .into_iter()
             .map(|key| {
-                let owner = ctx.registry.owner_for_group(key.as_str());
+                let (node_id, host, port) = match &vip_endpoint {
+                    Some((id, h, p)) => (*id, h.clone(), *p),
+                    None => {
+                        let owner = ctx.registry.owner_for_group(key.as_str());
+                        (owner.broker_id, owner.host, owner.kafka_port as i32)
+                    }
+                };
                 Coordinator::default()
                     .with_key(key)
-                    .with_node_id(BrokerId(owner.broker_id))
-                    .with_host(StrBytes::from_string(owner.host))
-                    .with_port(owner.kafka_port as i32)
+                    .with_node_id(BrokerId(node_id))
+                    .with_host(StrBytes::from_string(host))
+                    .with_port(port)
                     .with_error_code(error_codes::NONE)
             })
             .collect();
@@ -59,12 +78,18 @@ pub async fn handle_find_coordinator(
             .with_coordinators(coordinators);
     }
 
-    let owner = ctx.registry.owner_for_group(req.key.as_str());
+    let (node_id, host, port) = match vip_endpoint {
+        Some((id, h, p)) => (id, h, p),
+        None => {
+            let owner = ctx.registry.owner_for_group(req.key.as_str());
+            (owner.broker_id, owner.host, owner.kafka_port as i32)
+        }
+    };
     let mut resp = FindCoordinatorResponse::default()
         .with_error_code(error_codes::NONE)
-        .with_node_id(BrokerId(owner.broker_id))
-        .with_host(StrBytes::from_string(owner.host))
-        .with_port(owner.kafka_port as i32);
+        .with_node_id(BrokerId(node_id))
+        .with_host(StrBytes::from_string(host))
+        .with_port(port);
     if api_version >= 1 {
         resp = resp.with_throttle_time_ms(0);
     }

@@ -17,7 +17,7 @@ use crate::errors::{
     UnknownTopicIdSnafu, UnknownTopicSnafu,
 };
 use crate::metadata::BrokerMetadataStore;
-use crate::routing::{DestinationType, kafka_topic_to_routing_filter};
+use crate::routing::{BindingStore, DestinationType, kafka_topic_to_routing_filter};
 
 const TOPIC_STATE_ACTIVE: u8 = 1;
 const CACHE_TTL: Duration = Duration::from_secs(2);
@@ -84,6 +84,7 @@ struct CatalogCache {
 pub struct TopicCatalog {
     store: BrokerMetadataStore,
     cluster_client: Arc<ClusterClient>,
+    bindings: Arc<BindingStore>,
     config: BrokerConfig,
     cache: RwLock<CatalogCache>,
 }
@@ -92,11 +93,13 @@ impl TopicCatalog {
     pub fn new(
         store: BrokerMetadataStore,
         cluster_client: Arc<ClusterClient>,
+        bindings: Arc<BindingStore>,
         config: BrokerConfig,
     ) -> Self {
         Self {
             store,
             cluster_client,
+            bindings,
             config,
             cache: RwLock::new(CatalogCache::default()),
         }
@@ -313,6 +316,7 @@ impl TopicCatalog {
             partitions: created_partitions,
         });
         self.insert_cache(info.clone());
+        let _ = self.bindings.reload().await;
         info!(
             "created topic '{}' (id={}, partitions={}, rf={})",
             info.name, info.topic_id, info.num_partitions, info.replication_factor
@@ -415,6 +419,7 @@ impl TopicCatalog {
         })?;
 
         self.evict_cache(&info.name, info.topic_id);
+        let _ = self.bindings.reload().await;
 
         if res.rows_affected() == 0 {
             return UnknownTopicSnafu {
@@ -439,6 +444,31 @@ impl TopicCatalog {
             }
         });
         future::join_all(futs).await;
+    }
+
+    /// Look up topic by name directly from MySQL (bypasses local cache for control-plane freshness, `KB-004`).
+    pub async fn get_topic_fresh(&self, name: &str) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        let loaded = self.load_topic_by_name(name).await?;
+        if let Some(ref info) = loaded {
+            self.insert_cache(info.clone());
+        } else {
+            self.invalidate_name(name);
+        }
+        Ok(loaded)
+    }
+
+    /// Look up topic by UUID directly from MySQL (bypasses local cache for control-plane freshness, `KB-004`).
+    pub async fn get_topic_by_id_fresh(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        let loaded = self.load_topic_by_id(topic_id).await?;
+        if let Some(ref info) = loaded {
+            self.insert_cache(info.clone());
+        } else {
+            self.invalidate_id(topic_id);
+        }
+        Ok(loaded)
     }
 
     /// Look up topic by name (cache-first with short TTL).
@@ -655,10 +685,17 @@ impl TopicCatalog {
         guard.by_id.insert(info.topic_id, (info, now));
     }
 
-    fn invalidate_name(&self, name: &str) {
+    pub fn invalidate_name(&self, name: &str) {
         let mut guard = self.cache.write();
         if let Some((info, _)) = guard.by_name.remove(name) {
             guard.by_id.remove(&info.topic_id);
+        }
+    }
+
+    pub fn invalidate_id(&self, topic_id: Uuid) {
+        let mut guard = self.cache.write();
+        if let Some((info, _)) = guard.by_id.remove(&topic_id) {
+            guard.by_name.remove(&info.name);
         }
     }
 

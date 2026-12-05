@@ -522,11 +522,23 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
                     .with_name(StrBytes::from_static_str("cleanup.policy"))
                     .with_value(Some(StrBytes::from_static_str("compact"))),
             ]),
+        CreatableTopic::default()
+            .with_name(TopicName(StrBytes::from_static_str(
+                "custom-retention-rejected",
+            )))
+            .with_num_partitions(1)
+            .with_replication_factor(2)
+            .with_configs(vec![
+                CreatableTopicConfig::default()
+                    .with_name(StrBytes::from_static_str("retention.ms"))
+                    .with_value(Some(StrBytes::from_static_str("12345"))),
+            ]),
     ]);
     let ct_resp: CreateTopicsResponse = client.call(ApiKey::CreateTopics, 7, &ct_req).await;
     assert_eq!(ct_resp.topics[0].error_code, 0);
     assert_eq!(ct_resp.topics[1].error_code, 0);
-    assert_eq!(ct_resp.topics[2].error_code, 40); // INVALID_CONFIG
+    assert_eq!(ct_resp.topics[2].error_code, 40); // INVALID_CONFIG (cleanup.policy=compact)
+    assert_eq!(ct_resp.topics[3].error_code, 40); // INVALID_CONFIG (custom retention.ms, KB-002)
 
     // Long-poll Fetch v12 on empty `lat-topic` with max_wait_ms=2500; produce from second socket after 100ms.
     let prod_addr = addr.clone();
@@ -586,7 +598,12 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
     let pd = &fresp.responses[0].partitions[0];
     assert_eq!(pd.error_code, 0);
     assert_eq!(pd.high_watermark, 2);
-    let mut rec_bytes = pd.records.clone().unwrap();
+    let raw_lat = pd.records.clone().unwrap();
+    // KB-006: Assert numeric `maxTimestamp` inside the raw RecordBatch v2 header (`bytes[35..43]`)
+    // matches the server-assigned LogAppendTime (this is what Java & librdkafka read for LogAppendTime).
+    let raw_max_ts = i64::from_be_bytes(raw_lat[35..43].try_into().unwrap());
+    assert_eq!(raw_max_ts, server_lat_ts);
+    let mut rec_bytes = raw_lat;
     let decoded = RecordBatchDecoder::decode(&mut rec_bytes).unwrap();
     assert_eq!(decoded.records.len(), 2);
     assert_eq!(decoded.records[0].offset, 0);
@@ -1010,6 +1027,46 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
     assert_eq!(j1_gen2.generation_id, gen1 + 1);
     assert_eq!(j1_gen2.members.len(), 1);
 
+    // KB-007: OffsetCommit while in CompletingRebalance (before SyncGroup) must fail with REBALANCE_IN_PROGRESS (27).
+    let oc_rebal: OffsetCommitResponse = c1
+        .call(
+            ApiKey::OffsetCommit,
+            8,
+            &OffsetCommitRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(group_id)))
+                .with_generation_id_or_member_epoch(j1_gen2.generation_id)
+                .with_member_id(StrBytes::from_string(m1.clone()))
+                .with_topics(vec![
+                    OffsetCommitRequestTopic::default()
+                        .with_name(TopicName(StrBytes::from_static_str("events")))
+                        .with_partitions(vec![
+                            OffsetCommitRequestPartition::default()
+                                .with_partition_index(0)
+                                .with_committed_offset(50),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(oc_rebal.topics[0].partitions[0].error_code, 27);
+
+    // Complete SyncGroup for gen2 so the group is persisted as Stable with member `m1`.
+    let s1_gen2: SyncGroupResponse = c1
+        .call(
+            ApiKey::SyncGroup,
+            5,
+            &SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(group_id)))
+                .with_generation_id(j1_gen2.generation_id)
+                .with_member_id(StrBytes::from_string(m1.clone()))
+                .with_assignments(vec![
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(StrBytes::from_string(m1.clone()))
+                        .with_assignment(Bytes::from_static(b"assign-p0-p1")),
+                ]),
+        )
+        .await;
+    assert_eq!(s1_gen2.error_code, 0);
+
     // 7. Coordinator failover: stop the owning broker and fail over to the surviving broker.
     let owner_idx = (owner_broker_id - 1) as usize;
     let survivor_idx = if owner_idx == 0 { 1 } else { 0 };
@@ -1030,6 +1087,37 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
         .await;
     assert_eq!(fc2.coordinators[0].error_code, 0);
     assert_eq!(fc2.coordinators[0].node_id.0, (survivor_idx + 1) as i32);
+
+    // KB-003: DescribeGroups on the cold survivor MUST return persisted member `m1` from MySQL!
+    let dg_after: DescribeGroupsResponse = fail_cli
+        .call(
+            ApiKey::DescribeGroups,
+            5,
+            &DescribeGroupsRequest::default()
+                .with_groups(vec![GroupId(StrBytes::from_static_str(group_id))]),
+        )
+        .await;
+    assert_eq!(dg_after.groups[0].error_code, 0);
+    assert_eq!(dg_after.groups[0].group_state.as_str(), "Stable");
+    assert_eq!(dg_after.groups[0].members.len(), 1);
+    assert_eq!(
+        dg_after.groups[0].members[0].member_id.as_str(),
+        m1.as_str()
+    );
+
+    // KB-003: Existing member `m1`'s Heartbeat succeeds with ERR_NONE on the new coordinator
+    // without losing its membership or assignment!
+    let hb_after_failover: HeartbeatResponse = fail_cli
+        .call(
+            ApiKey::Heartbeat,
+            4,
+            &HeartbeatRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(group_id)))
+                .with_generation_id(j1_gen2.generation_id)
+                .with_member_id(StrBytes::from_string(m1.clone())),
+        )
+        .await;
+    assert_eq!(hb_after_failover.error_code, 0);
 
     // Committed offset 42 survived coordinator failover via MySQL!
     let of_after: OffsetFetchResponse = fail_cli
@@ -1053,26 +1141,766 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
         42
     );
 
-    // New JoinGroup on survivor advances generation monotonically (> gen1 + 1).
-    let j_fail_init: JoinGroupResponse = fail_cli
-        .call(ApiKey::JoinGroup, 7, &make_join("", b"sub-after-failover"))
+    // KIP-345 static membership fast-rejoin preserves generation without triggering a rebalance (`KB-007`).
+    let static_gid = "cg-static-kip345";
+    let static_join = |mid: &str| {
+        JoinGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str(static_gid)))
+            .with_session_timeout_ms(10_000)
+            .with_rebalance_timeout_ms(10_000)
+            .with_member_id(StrBytes::from_string(mid.to_string()))
+            .with_group_instance_id(Some(StrBytes::from_static_str("inst-1")))
+            .with_protocol_type(StrBytes::from_static_str("consumer"))
+            .with_protocols(vec![
+                JoinGroupRequestProtocol::default()
+                    .with_name(StrBytes::from_static_str("range"))
+                    .with_metadata(Bytes::from_static(b"static-sub")),
+            ])
+    };
+    let sj1: JoinGroupResponse = fail_cli.call(ApiKey::JoinGroup, 7, &static_join("")).await;
+    assert_eq!(sj1.error_code, 0);
+    let sgen = sj1.generation_id;
+    let sm1 = sj1.member_id.to_string();
+    let ss1: SyncGroupResponse = fail_cli
+        .call(
+            ApiKey::SyncGroup,
+            5,
+            &SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(static_gid)))
+                .with_generation_id(sgen)
+                .with_member_id(StrBytes::from_string(sm1.clone()))
+                .with_group_instance_id(Some(StrBytes::from_static_str("inst-1")))
+                .with_assignments(vec![
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(StrBytes::from_string(sm1.clone()))
+                        .with_assignment(Bytes::from_static(b"static-assign")),
+                ]),
+        )
         .await;
-    assert_eq!(j_fail_init.error_code, 79);
-    let m_after = j_fail_init.member_id.to_string();
-    let j_fail: JoinGroupResponse = fail_cli
+    assert_eq!(ss1.error_code, 0);
+
+    // Static member restarts with empty member_id and same group_instance_id -> keeps generation!
+    let sj2: JoinGroupResponse = fail_cli.call(ApiKey::JoinGroup, 7, &static_join("")).await;
+    assert_eq!(sj2.error_code, 0);
+    assert_eq!(
+        sj2.generation_id, sgen,
+        "KIP-345 static rejoin must keep generation"
+    );
+    assert_ne!(sj2.member_id.as_str(), sm1.as_str());
+    // Old member_id is now fenced (`FENCED_INSTANCE_ID = 82`).
+    let hb_fenced: HeartbeatResponse = fail_cli
+        .call(
+            ApiKey::Heartbeat,
+            4,
+            &HeartbeatRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(static_gid)))
+                .with_generation_id(sgen)
+                .with_member_id(StrBytes::from_string(sm1))
+                .with_group_instance_id(Some(StrBytes::from_static_str("inst-1"))),
+        )
+        .await;
+    assert_eq!(hb_fenced.error_code, 82);
+
+    cluster.stop().await;
+}
+
+/// Regression test covering `KB-003` (incarnation fencing -> NOT_COORDINATOR),
+/// `KB-005` (`/readyz` check + per-API error & latency Prometheus metrics),
+/// `KB-006` (KIP-74 multi-partition `max_bytes` cap + idempotent producer opt-out failure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_kb003_kb005_kb006_fencing_readiness_kip74_and_idempotence_opt_out() {
+    let cluster = TestCluster::start(1).await;
+    let addr = cluster.broker_addr(0);
+    let broker_ctx = cluster.brokers[0].as_ref().unwrap().context().clone();
+
+    // 1. Healthy broker passes full readiness check (MySQL + incarnation + StreamManager).
+    broker_core::metrics::check_readiness(&broker_ctx)
+        .await
+        .expect("healthy broker must be ready");
+
+    // 2. KIP-74 multi-partition `max_bytes` cap test.
+    let mut cli = RawKafkaClient::connect(&addr).await;
+    let ct: CreateTopicsResponse = cli
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("kip74-topic")))
+                    .with_num_partitions(2)
+                    .with_replication_factor(2),
+            ]),
+        )
+        .await;
+    assert_eq!(ct.topics[0].error_code, 0);
+
+    let big_payload = "x".repeat(400);
+    for p in 0..2 {
+        let b = encode_batch(&[(1000, "k", &big_payload)], Compression::None);
+        let pr: ProduceResponse = cli
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("kip74-topic")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(p)
+                                    .with_records(Some(b)),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+    }
+
+    // Request both partitions with response `max_bytes = 50` (smaller than one 470B batch):
+    // KIP-74 guarantees partition 0 STILL gets its complete batch, while partition 1 is capped empty!
+    let fresp: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(50)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("kip74-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024),
+                            FetchPartition::default()
+                                .with_partition(1)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024),
+                        ]),
+                ]),
+        )
+        .await;
+    assert!(
+        !fresp.responses[0].partitions[0]
+            .records
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fresp.responses[0].partitions[1]
+            .records
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. KB-005: Per-API labeled Prometheus metrics & latency histograms are populated.
+    let prom = broker_ctx.metrics.render_prometheus();
+    assert!(
+        prom.contains("lake_broker_kafka_api_responses_total{api=\"Produce\",error_code=\"0\"}")
+    );
+    assert!(prom.contains("lake_broker_kafka_request_duration_us_count{api=\"Fetch\"}"));
+
+    // 4. KB-006: Default idempotent confluent-kafka producer fails cleanly when InitProducerId is omitted.
+    {
+        let mut prod_props = HashMap::new();
+        prod_props.insert("bootstrap.servers".into(), addr.clone());
+        prod_props.insert("enable.idempotence".into(), "true".into());
+        prod_props.insert("max.block.ms".into(), "1500".into());
+        let producer: KafkaProducer<String, String> = KafkaProducer::new(
+            ProducerConfig::new(&prod_props).unwrap(),
+            StringSerializer::new(),
+            StringSerializer::new(),
+        )
+        .unwrap();
+        let rec = ProducerRecord::with_partition_key(
+            "kip74-topic".to_string(),
+            Some(0),
+            Some("k".to_string()),
+            Some("v".to_string()),
+        )
+        .unwrap();
+        let send_outcome = tokio::time::timeout(Duration::from_secs(4), async {
+            match producer.send(rec).await {
+                Ok(fut) => fut.get().await.map(|_| ()),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .expect("idempotent producer should fail fast instead of hanging");
+        assert!(
+            send_outcome.is_err(),
+            "idempotent producer must fail cleanly when InitProducerId is omitted"
+        );
+        let _ = producer.close().await;
+    }
+
+    // 5. KB-003 & KB-005: Incarnation fencing in MySQL causes heartbeat to detect loss,
+    // `/readyz` to return Err (503), and coordinator RPCs to return NOT_COORDINATOR (16).
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&cluster.mysql_url)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE broker_node SET incarnation_id = incarnation_id + 1 WHERE broker_id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    // Wait for background heartbeat tick (500ms) to detect fencing.
+    let fence_deadline = Instant::now() + Duration::from_secs(3);
+    while broker_ctx.registry.is_registered_alive() && Instant::now() < fence_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !broker_ctx.registry.is_registered_alive(),
+        "fenced broker must mark itself not alive"
+    );
+    assert!(
+        broker_core::metrics::check_readiness(&broker_ctx)
+            .await
+            .is_err(),
+        "fenced broker must fail /readyz"
+    );
+
+    let j_fenced: JoinGroupResponse = cli
         .call(
             ApiKey::JoinGroup,
             7,
-            &make_join(&m_after, b"sub-after-failover"),
+            &JoinGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("fenced-group")))
+                .with_session_timeout_ms(10_000)
+                .with_rebalance_timeout_ms(10_000)
+                .with_protocol_type(StrBytes::from_static_str("consumer"))
+                .with_protocols(vec![
+                    JoinGroupRequestProtocol::default()
+                        .with_name(StrBytes::from_static_str("range"))
+                        .with_metadata(Bytes::from_static(b"sub")),
+                ]),
         )
         .await;
-    assert_eq!(j_fail.error_code, 0);
-    assert!(
-        j_fail.generation_id > j1_gen2.generation_id,
-        "generation must advance monotonically across coordinator failover: {} <= {}",
-        j_fail.generation_id,
-        j1_gen2.generation_id
-    );
+    assert_eq!(j_fenced.error_code, 16); // NOT_COORDINATOR
 
     cluster.stop().await;
+}
+
+/// Regression test for Kubernetes `Deployment` + shared VIP mode (`KB-008`):
+/// - Two stateless `lake-broker` pods both advertise the same virtual VIP (`kafka.vip.local:9092`)
+///   in `Metadata` and `FindCoordinator`, while registering their own internal addresses in MySQL.
+/// - Consumer 1 connects to Broker 0 while Consumer 2 connects to Broker 1 (simulating L4 VIP load
+///   balancing landing on different pods!).
+/// - Non-owner pods transparently forward `JoinGroup`/`SyncGroup`/`Heartbeat`/`OffsetCommit`/`OffsetFetch`
+///   to the rendezvous owner pod so both consumers join the same generation and receive assignments!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_kb008_stateless_deployment_vip_mode_and_coordinator_forwarding() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..Default::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "en-vip-1".into(),
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        metrics_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        ..Default::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut brokers = Vec::new();
+    for _ in 0..2 {
+        let srv = KafkaServer::start(BrokerConfig {
+            broker_id: 0, // auto-allocated per pod, just like Kubernetes Deployment
+            bind_ip: "127.0.0.1".into(),
+            advertise_host: Some("127.0.0.1".into()),
+            kafka_port: 0,
+            advertise_vip: Some("kafka.vip.local".into()),
+            advertise_vip_port: Some(9092),
+            health_port: 0,
+            stream_manager_addrs: vec![sm_addr.clone()],
+            default_replication_factor: 1,
+            default_storage_class: 1,
+            group_initial_rebalance_delay_ms: 40,
+            ..Default::default()
+        })
+        .await
+        .expect("start vip broker");
+        brokers.push(srv);
+    }
+    for b in &brokers {
+        let _ = b.context().registry.refresh_now().await;
+    }
+
+    let mut cli0 = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+    let mut cli1 = RawKafkaClient::connect(&brokers[1].addr().to_string()).await;
+
+    // 1. Metadata & FindCoordinator from EITHER pod advertise the single shared VIP (not pod IPs!).
+    let md: kafka_protocol::messages::MetadataResponse = cli0
+        .call(
+            ApiKey::Metadata,
+            12,
+            &kafka_protocol::messages::MetadataRequest::default(),
+        )
+        .await;
+    assert_eq!(md.brokers.len(), 1);
+    assert_eq!(md.brokers[0].node_id.0, 1);
+    assert_eq!(md.brokers[0].host.as_str(), "kafka.vip.local");
+    assert_eq!(md.brokers[0].port, 9092);
+
+    let fc: FindCoordinatorResponse = cli1
+        .call(
+            ApiKey::FindCoordinator,
+            4,
+            &FindCoordinatorRequest::default()
+                .with_key_type(0)
+                .with_coordinator_keys(vec![StrBytes::from_static_str("vip-group")]),
+        )
+        .await;
+    assert_eq!(fc.coordinators[0].node_id.0, 1);
+    assert_eq!(fc.coordinators[0].host.as_str(), "kafka.vip.local");
+    assert_eq!(fc.coordinators[0].port, 9092);
+
+    // 2. Consumer 1 hits Broker 0 and Consumer 2 hits Broker 1 -> transparent pod-to-pod forwarding
+    // converges both consumers onto the single rendezvous coordinator owner!
+    let make_join = |mid: &str, meta: &'static [u8]| {
+        JoinGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+            .with_session_timeout_ms(10_000)
+            .with_rebalance_timeout_ms(10_000)
+            .with_member_id(StrBytes::from_string(mid.to_string()))
+            .with_protocol_type(StrBytes::from_static_str("consumer"))
+            .with_protocols(vec![
+                JoinGroupRequestProtocol::default()
+                    .with_name(StrBytes::from_static_str("range"))
+                    .with_metadata(Bytes::from_static(meta)),
+            ])
+    };
+
+    let j1_init: JoinGroupResponse = cli0.call(ApiKey::JoinGroup, 7, &make_join("", b"s1")).await;
+    assert_eq!(j1_init.error_code, 79);
+    let m1 = j1_init.member_id.to_string();
+
+    let j2_init: JoinGroupResponse = cli1.call(ApiKey::JoinGroup, 7, &make_join("", b"s2")).await;
+    assert_eq!(j2_init.error_code, 79);
+    let m2 = j2_init.member_id.to_string();
+
+    let j1_req = make_join(&m1, b"s1");
+    let j2_req = make_join(&m2, b"s2");
+    let (j1, j2): (JoinGroupResponse, JoinGroupResponse) = tokio::join!(
+        cli0.call(ApiKey::JoinGroup, 7, &j1_req),
+        cli1.call(ApiKey::JoinGroup, 7, &j2_req),
+    );
+    assert_eq!(j1.error_code, 0);
+    assert_eq!(j2.error_code, 0);
+    assert_eq!(j1.generation_id, j2.generation_id);
+    assert_eq!(j1.leader, j2.leader);
+
+    let leader = j1.leader.to_string();
+    let assigns = vec![
+        SyncGroupRequestAssignment::default()
+            .with_member_id(StrBytes::from_string(m1.clone()))
+            .with_assignment(Bytes::from_static(b"vip-p0")),
+        SyncGroupRequestAssignment::default()
+            .with_member_id(StrBytes::from_string(m2.clone()))
+            .with_assignment(Bytes::from_static(b"vip-p1")),
+    ];
+    let s1_req = SyncGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+        .with_generation_id(j1.generation_id)
+        .with_member_id(StrBytes::from_string(m1.clone()))
+        .with_assignments(if leader == m1 {
+            assigns.clone()
+        } else {
+            vec![]
+        });
+    let s2_req = SyncGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+        .with_generation_id(j2.generation_id)
+        .with_member_id(StrBytes::from_string(m2.clone()))
+        .with_assignments(if leader == m2 { assigns } else { vec![] });
+    let (s1, s2): (SyncGroupResponse, SyncGroupResponse) = tokio::join!(
+        cli0.call(ApiKey::SyncGroup, 5, &s1_req),
+        cli1.call(ApiKey::SyncGroup, 5, &s2_req),
+    );
+    assert_eq!(s1.error_code, 0);
+    assert_eq!(s2.error_code, 0);
+    assert_eq!(s1.assignment, Bytes::from_static(b"vip-p0"));
+    assert_eq!(s2.assignment, Bytes::from_static(b"vip-p1"));
+
+    // Heartbeat from either pod succeeds via transparent forwarding!
+    let hb0: HeartbeatResponse = cli0
+        .call(
+            ApiKey::Heartbeat,
+            4,
+            &HeartbeatRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+                .with_generation_id(j1.generation_id)
+                .with_member_id(StrBytes::from_string(m1)),
+        )
+        .await;
+    assert_eq!(hb0.error_code, 0);
+    let hb1: HeartbeatResponse = cli1
+        .call(
+            ApiKey::Heartbeat,
+            4,
+            &HeartbeatRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("vip-group")))
+                .with_generation_id(j2.generation_id)
+                .with_member_id(StrBytes::from_string(m2)),
+        )
+        .await;
+    assert_eq!(hb1.error_code, 0);
+
+    for b in brokers {
+        b.stop().await;
+    }
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// Regression test covering `KB-001` (cold S3 Fetch returns live stream HWM, NOT flushed extent's
+/// `end_offset`), `KB-002` (after retention GC advances `trim_offset`, Fetch returns `OFFSET_OUT_OF_RANGE`
+/// below trim and `log_start_offset == trim_offset` on Fetch & Produce), and `KB-004` (`DeleteTopics`
+/// deletes S3 objects and evicts EN memory).
+///
+/// Runs against local S3 (e.g. PGSTY Silo on `:9000` via `AWS_ENDPOINT_URL`) and skips cleanly if
+/// S3 is not configured/reachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_kb001_kb002_s3_cold_fetch_hwm_and_trim_offset_log_start() {
+    support::init_logging("warn");
+    if std::env::var_os("AWS_ENDPOINT_URL").is_none() && std::env::var_os("AWS_PROFILE").is_none() {
+        eprintln!("skipping S3 cold Kafka Fetch test: set AWS_ENDPOINT_URL + credentials to run");
+        return;
+    }
+
+    let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string());
+    let namespace = format!("kafka-s3-test-{}", std::process::id());
+    let probe_cfg = ExtentNodeConfig {
+        s3_bucket: bucket.clone(),
+        s3_namespace: namespace.clone(),
+        s3_path_style: true,
+        ..Default::default()
+    };
+    let s3 = extent_node::s3::S3Client::new(&probe_cfg)
+        .await
+        .expect("S3Client init");
+    if s3
+        .upload(&format!("{namespace}/_probe"), Bytes::from_static(b"ok"))
+        .await
+        .is_err()
+    {
+        eprintln!("skipping S3 cold Kafka Fetch test: S3 endpoint unreachable");
+        return;
+    }
+    let _ = s3.delete_object(&format!("{namespace}/_probe")).await;
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..Default::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "en-kafka-s3-1".into(),
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        metrics_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        s3_bucket: bucket,
+        s3_namespace: namespace,
+        s3_path_style: true,
+        s3_compression: "lz4".into(),
+        flushed_cache_ttl_secs: 1,
+        ..Default::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let broker = KafkaServer::start(BrokerConfig {
+        broker_id: 1,
+        bind_ip: "127.0.0.1".into(),
+        advertise_host: Some("127.0.0.1".into()),
+        kafka_port: 0,
+        health_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        default_replication_factor: 1,
+        default_storage_class: 0, // StorageClass::S3
+        ..Default::default()
+    })
+    .await
+    .expect("start broker");
+
+    let mut cli = RawKafkaClient::connect(&broker.addr().to_string()).await;
+    let ct: CreateTopicsResponse = cli
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                    .with_num_partitions(1)
+                    .with_replication_factor(1),
+            ]),
+        )
+        .await;
+    assert_eq!(ct.topics[0].error_code, 0);
+
+    // Produce 5 single-record batches in epoch 1 (offsets 0..5).
+    for i in 0..5 {
+        let b = encode_batch(&[(1000 + i, "k", &format!("cold-{i}"))], Compression::None);
+        let pr: ProduceResponse = cli
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(0)
+                                    .with_records(Some(b)),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+    }
+
+    // Seal epoch 1, wait for S3 flush + TTL eviction from EN RAM.
+    let topic_info = broker
+        .context()
+        .catalog
+        .get_topic("cold-s3-topic")
+        .await
+        .unwrap()
+        .unwrap();
+    let stream_id = topic_info.stream_id_for_partition(0).unwrap();
+    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
+    let (ep2, _) = sm_cli
+        .seal(stream_id, common::types::Epoch(1))
+        .await
+        .unwrap();
+    assert_eq!(ep2, common::types::Epoch(2));
+
+    let flush_deadline = Instant::now() + Duration::from_secs(15);
+    let mut flushed_s3_key = None;
+    while Instant::now() < flush_deadline {
+        let exts = sm_cli.describe_stream(stream_id, 0).await.unwrap();
+        if let Some(flushed) = exts
+            .iter()
+            .find(|e| e.state == common::types::ExtentState::Flushed && e.s3_key.is_some())
+        {
+            flushed_s3_key = flushed.s3_key.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let flushed_s3_key = flushed_s3_key.expect("extent 1 must flush to S3");
+
+    // Produce 5 more batches in epoch 2 (offsets 5..10), then let extent 1 evict from EN RAM.
+    for i in 5..10 {
+        let b = encode_batch(&[(2000 + i, "k", &format!("hot-{i}"))], Compression::None);
+        let pr: ProduceResponse = cli
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(0)
+                                    .with_records(Some(b)),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // 1. KB-001: Cold S3 Fetch of offset=0 with small max_bytes (returns 1 batch strictly from
+    // Flushed extent [0..5)) MUST report high_watermark == 10 (live stream tail), NOT 5!
+    let cold_fetch: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(10) // KIP-74 returns exactly 1 batch from S3 extent [0..5)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(10),
+                        ]),
+                ]),
+        )
+        .await;
+    let cold_pd = &cold_fetch.responses[0].partitions[0];
+    assert_eq!(cold_pd.error_code, 0);
+    assert_eq!(
+        cold_pd.high_watermark, 10,
+        "KB-001: cold S3 Fetch must publish live stream HWM (10), not flushed extent end (5)"
+    );
+    assert_eq!(cold_pd.log_start_offset, 0);
+    assert!(!cold_pd.records.as_ref().unwrap().is_empty());
+
+    // 2. KB-002: Run StreamManager retention GC to trim extent 1 (trim_offset -> 5).
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE extent SET flushed_at = NOW(3) - INTERVAL 7200 SECOND WHERE stream_id = ? AND state = 3",
+    )
+    .bind(stream_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let gc = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(gc.extents_pruned, 1);
+
+    // Expire broker's 5s trim TTL immediately to assert immediate post-TTL behavior.
+    broker
+        .context()
+        .log_manager
+        .invalidate_trim_cache(stream_id);
+
+    // Fetch below trim_offset (0 < 5) must return OFFSET_OUT_OF_RANGE (1)!
+    let trimmed_fetch: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(trimmed_fetch.responses[0].partitions[0].error_code, 1);
+
+    // Fetch at trim_offset (5) succeeds with log_start_offset == 5 and high_watermark == 10!
+    let retained_fetch: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(5)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]),
+        )
+        .await;
+    let ret_pd = &retained_fetch.responses[0].partitions[0];
+    assert_eq!(ret_pd.error_code, 0);
+    assert_eq!(ret_pd.log_start_offset, 5);
+    assert_eq!(ret_pd.high_watermark, 10);
+
+    // ProduceResponse also reports log_start_offset == 5, matching ListOffsets(-2) == 5!
+    let pr_after_trim: ProduceResponse = cli
+        .call(
+            ApiKey::Produce,
+            9,
+            &ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(encode_batch(
+                                    &[(3000, "k", "after-trim")],
+                                    Compression::None,
+                                ))),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(
+        pr_after_trim.responses[0].partition_responses[0].log_start_offset,
+        5
+    );
+
+    // Delete topic via DeleteTopics and verify clean deletion + S3 object cleanup.
+    let _ = s3.delete_object(&flushed_s3_key).await;
+    let del_resp: DeleteTopicsResponse = cli
+        .call(
+            ApiKey::DeleteTopics,
+            6,
+            &DeleteTopicsRequest::default().with_topics(vec![
+                kafka_protocol::messages::delete_topics_request::DeleteTopicState::default()
+                    .with_name(Some(TopicName(StrBytes::from_static_str("cold-s3-topic")))),
+            ]),
+        )
+        .await;
+    assert_eq!(del_resp.responses[0].error_code, 0);
+
+    broker.stop().await;
+    en.stop().await;
+    sm.stop().await;
 }

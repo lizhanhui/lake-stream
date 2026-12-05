@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use log::{info, warn};
+use log::{error, info, warn};
 use parking_lot::RwLock;
 use snafu::ResultExt;
 use sqlx::Row;
@@ -26,13 +27,15 @@ pub struct BrokerNodeInfo {
 }
 
 /// Manages `broker_node` registration, heartbeats, live cluster membership,
-/// and deterministic rendezvous hashing for partition & group soft-affinity.
+/// incarnation fencing (`KB-003`), and deterministic rendezvous hashing for
+/// partition & group soft-affinity.
 pub struct BrokerRegistry {
     store: BrokerMetadataStore,
     local: BrokerNodeInfo,
     cluster_id: String,
     broker_ttl: Duration,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
+    registered_alive: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     bg_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
@@ -83,14 +86,14 @@ impl BrokerRegistry {
             incarnation_id,
         };
 
-        let mut initial_live = fetch_live_brokers(&store, broker_ttl).await?;
-        if !initial_live.iter().any(|b| b.broker_id == local.broker_id) {
-            initial_live.push(local.clone());
-            initial_live.sort_by_key(|b| b.broker_id);
-        }
+        let initial_live = fetch_live_brokers(&store, broker_ttl).await?;
+        let initially_present = initial_live
+            .iter()
+            .any(|b| b.broker_id == local.broker_id && b.incarnation_id == local.incarnation_id);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let live = Arc::new(RwLock::new(initial_live));
+        let registered_alive = Arc::new(AtomicBool::new(initially_present));
 
         let registry = Arc::new(Self {
             store: store.clone(),
@@ -98,6 +101,7 @@ impl BrokerRegistry {
             cluster_id,
             broker_ttl,
             live: live.clone(),
+            registered_alive: registered_alive.clone(),
             shutdown_tx,
             bg_task: parking_lot::Mutex::new(None),
         });
@@ -105,6 +109,7 @@ impl BrokerRegistry {
         let bg_store = store;
         let bg_local = local.clone();
         let bg_live = live;
+        let bg_alive = registered_alive;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -112,15 +117,30 @@ impl BrokerRegistry {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if let Err(e) = update_broker_heartbeat(&bg_store, bg_local.broker_id, bg_local.incarnation_id).await {
-                            warn!("broker {} heartbeat failed: {e}", bg_local.broker_id);
+                        match update_broker_heartbeat(&bg_store, bg_local.broker_id, bg_local.incarnation_id).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // KB-003: Our incarnation was replaced or expired; fence immediately.
+                                if bg_alive.swap(false, Ordering::AcqRel) {
+                                    error!(
+                                        "broker {} incarnation {} heartbeat matched 0 rows (fenced); stepping down as coordinator",
+                                        bg_local.broker_id, bg_local.incarnation_id
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!("broker {} heartbeat failed: {e}", bg_local.broker_id);
+                            }
                         }
                         match fetch_live_brokers(&bg_store, broker_ttl).await {
-                            Ok(mut nodes) => {
-                                if !nodes.iter().any(|b| b.broker_id == bg_local.broker_id) {
-                                    nodes.push(bg_local.clone());
-                                    nodes.sort_by_key(|b| b.broker_id);
-                                }
+                            Ok(nodes) => {
+                                // Never forcefully re-insert ourselves if MySQL does not show our
+                                // exact (broker_id, incarnation_id) as alive (`KB-003`).
+                                let still_present = nodes.iter().any(|b| {
+                                    b.broker_id == bg_local.broker_id
+                                        && b.incarnation_id == bg_local.incarnation_id
+                                });
+                                bg_alive.store(still_present, Ordering::Release);
                                 *bg_live.write() = nodes;
                             }
                             Err(e) => {
@@ -153,13 +173,19 @@ impl BrokerRegistry {
         &self.cluster_id
     }
 
+    /// True iff this broker's exact `(broker_id, incarnation_id)` is currently alive in MySQL (`KB-003`, `KB-005`).
+    pub fn is_registered_alive(&self) -> bool {
+        self.registered_alive.load(Ordering::Acquire)
+    }
+
     /// Force an immediate refresh of live brokers from MySQL (useful after cluster changes).
     pub async fn refresh_now(&self) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
-        let mut nodes = fetch_live_brokers(&self.store, self.broker_ttl).await?;
-        if !nodes.iter().any(|b| b.broker_id == self.local.broker_id) {
-            nodes.push(self.local.clone());
-            nodes.sort_by_key(|b| b.broker_id);
-        }
+        let nodes = fetch_live_brokers(&self.store, self.broker_ttl).await?;
+        let still_present = nodes.iter().any(|b| {
+            b.broker_id == self.local.broker_id && b.incarnation_id == self.local.incarnation_id
+        });
+        self.registered_alive
+            .store(still_present, Ordering::Release);
         *self.live.write() = nodes.clone();
         Ok(nodes)
     }
@@ -190,8 +216,14 @@ impl BrokerRegistry {
         self.rendezvous_pick(group_id.as_bytes())
     }
 
+    /// Returns true iff this exact process incarnation is both registered alive in MySQL
+    /// and selected as the rendezvous coordinator for `group_id` (`KB-003`).
     pub fn is_local_group_coordinator(&self, group_id: &str) -> bool {
-        self.owner_for_group(group_id).broker_id == self.local.broker_id
+        if !self.is_registered_alive() {
+            return false;
+        }
+        let owner = self.owner_for_group(group_id);
+        owner.broker_id == self.local.broker_id && owner.incarnation_id == self.local.incarnation_id
     }
 
     fn rendezvous_pick(&self, key: &[u8]) -> BrokerNodeInfo {
@@ -209,6 +241,7 @@ impl BrokerRegistry {
     /// Stop background heartbeat loop and mark this broker `Dead` in MySQL so
     /// peers immediately shift rendezvous affinity away on graceful shutdown.
     pub async fn stop(&self) {
+        self.registered_alive.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         let handle = self.bg_task.lock().take();
         if let Some(h) = handle {
@@ -336,24 +369,26 @@ async fn allocate_and_register_broker_node(
     .fail()
 }
 
+/// Returns `Ok(true)` iff our `(broker_id, incarnation_id)` row was still live and refreshed (`KB-003`).
 async fn update_broker_heartbeat(
     store: &BrokerMetadataStore,
     broker_id: i32,
     incarnation_id: u64,
-) -> Result<(), BrokerError> {
-    sqlx::query(
+) -> Result<bool, BrokerError> {
+    let res = sqlx::query(
         "UPDATE broker_node SET last_heartbeat = NOW(3), state = ?
-         WHERE broker_id = ? AND incarnation_id = ?",
+         WHERE broker_id = ? AND incarnation_id = ? AND state = ?",
     )
     .bind(BROKER_STATE_ALIVE)
     .bind(broker_id)
     .bind(incarnation_id)
+    .bind(BROKER_STATE_ALIVE)
     .execute(store.pool())
     .await
     .context(DatabaseSnafu {
         message: "update broker_node heartbeat",
     })?;
-    Ok(())
+    Ok(res.rows_affected() > 0)
 }
 
 async fn fetch_live_brokers(

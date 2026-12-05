@@ -25,12 +25,21 @@ pub struct BrokerConfig {
     pub cluster_id: String,
     /// Local IP to bind TCP listeners on.
     pub bind_ip: String,
-    /// Hostname/IP advertised to clients in `Metadata` / `FindCoordinator`.
+    /// Hostname/IP advertised to clients in `Metadata` / `FindCoordinator` (and used
+    /// for internal pod-to-pod forwarding when `advertise_vip` is set).
     pub advertise_host: Option<String>,
     /// Kafka TCP listener port (`0` = OS-assigned ephemeral port).
     pub kafka_port: u16,
     /// Optional advertised Kafka port (defaults to actual bound listener port).
     pub advertise_kafka_port: Option<u16>,
+    /// Optional shared virtual endpoint (Kubernetes Service DNS or L4 NLB/CLB DNS)
+    /// advertised to Kafka clients in `Metadata` and `FindCoordinator` when running
+    /// as a stateless Kubernetes `Deployment`. When set, Classic Consumer Group RPCs
+    /// arriving on a non-owner pod are transparently forwarded over the internal pod
+    /// network to the rendezvous coordinator owner (`KB-008`).
+    pub advertise_vip: Option<String>,
+    /// Optional advertised port for `advertise_vip` (defaults to `advertise_kafka_port` / bound port).
+    pub advertise_vip_port: Option<u16>,
     /// Optional rack / availability zone advertised to Kafka clients.
     pub rack: String,
     /// HTTP health & Prometheus `/metrics` listener port (`0` = disabled).
@@ -83,6 +92,8 @@ impl Default for BrokerConfig {
             advertise_host: None,
             kafka_port: DEFAULT_KAFKA_PORT,
             advertise_kafka_port: None,
+            advertise_vip: None,
+            advertise_vip_port: None,
             rack: String::new(),
             health_port: DEFAULT_BROKER_HEALTH_PORT,
             stream_manager_addrs: vec!["127.0.0.1:9800".to_string()],
@@ -156,6 +167,8 @@ impl fmt::Debug for BrokerConfig {
             .field("advertise_host", &self.advertise_host)
             .field("kafka_port", &self.kafka_port)
             .field("advertise_kafka_port", &self.advertise_kafka_port)
+            .field("advertise_vip", &self.advertise_vip)
+            .field("advertise_vip_port", &self.advertise_vip_port)
             .field("rack", &self.rack)
             .field("health_port", &self.health_port)
             .field("stream_manager_addrs", &self.stream_manager_addrs)

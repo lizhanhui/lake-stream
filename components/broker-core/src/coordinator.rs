@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use log::warn;
+use log::{error, info, warn};
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use sqlx::Row;
@@ -18,6 +18,7 @@ use crate::errors::{BrokerError, DatabaseSnafu, NotCoordinatorSnafu};
 use crate::metadata::BrokerMetadataStore;
 
 // Standard Kafka coordinator protocol error codes.
+pub const ERR_UNKNOWN_SERVER_ERROR: i16 = -1;
 pub const ERR_NONE: i16 = 0;
 pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 pub const ERR_NOT_COORDINATOR: i16 = 16;
@@ -224,6 +225,12 @@ struct GroupEntry {
     sync_deadline: Option<Instant>,
 }
 
+/// Join completion payload held until `persist_group_snapshot` commits durably to MySQL (`KB-003`).
+struct PendingJoinCompletion {
+    snapshot: PersistedGroupSnapshot,
+    deliveries: Vec<(oneshot::Sender<JoinGroupOutput>, JoinGroupOutput)>,
+}
+
 impl GroupEntry {
     fn new(group_id: String, generation_id: i32, protocol_type: String) -> Self {
         Self {
@@ -301,6 +308,30 @@ impl GroupEntry {
         }
     }
 
+    fn fail_all_waiters(&mut self, error_code: i16) {
+        for m in self.members.values_mut() {
+            if let Some(tx) = m.awaiting_join.take() {
+                let _ = tx.send(JoinGroupOutput {
+                    error_code,
+                    generation_id: -1,
+                    protocol_type: None,
+                    protocol_name: None,
+                    leader_id: String::new(),
+                    member_id: m.member_id.clone(),
+                    members: Vec::new(),
+                });
+            }
+            if let Some(tx) = m.awaiting_sync.take() {
+                let _ = tx.send(SyncGroupOutput {
+                    error_code,
+                    protocol_type: None,
+                    protocol_name: None,
+                    assignment: Bytes::new(),
+                });
+            }
+        }
+    }
+
     fn enter_preparing_rebalance(&mut self, initial_delay: Option<Duration>) {
         self.cancel_awaiting_syncs(ERR_REBALANCE_IN_PROGRESS);
         self.state = GroupState::PreparingRebalance;
@@ -310,10 +341,11 @@ impl GroupEntry {
         self.sync_deadline = None;
     }
 
-    /// Complete the `PreparingRebalance` phase: bump generation, select protocol & leader,
-    /// transition to `CompletingRebalance`, and wake all waiting `JoinGroup` callers.
-    /// Returns a DB persistence snapshot when state transitioned.
-    fn complete_join_phase(&mut self) -> Option<PersistedGroupSnapshot> {
+    /// Prepare `PreparingRebalance -> CompletingRebalance` transition without waking waiters yet.
+    ///
+    /// Callers MUST durably persist `PendingJoinCompletion.snapshot` to MySQL BEFORE calling
+    /// `deliver_join_completion` (`KB-003`).
+    fn prepare_join_completion(&mut self) -> Option<PendingJoinCompletion> {
         self.rebalance_deadline = None;
         self.initial_delay_deadline = None;
 
@@ -321,28 +353,37 @@ impl GroupEntry {
             self.state = GroupState::Empty;
             self.leader_id.clear();
             self.protocol_name.clear();
-            return Some(self.snapshot_for_db());
+            return Some(PendingJoinCompletion {
+                snapshot: self.snapshot_for_db(),
+                deliveries: Vec::new(),
+            });
         }
 
         let Some(selected_protocol) = self.select_protocol() else {
-            // Incompatible protocols: notify waiters with INCONSISTENT_GROUP_PROTOCOL.
+            let mut deliveries = Vec::new();
             for m in self.members.values_mut() {
                 if let Some(tx) = m.awaiting_join.take() {
-                    let _ = tx.send(JoinGroupOutput {
-                        error_code: ERR_INCONSISTENT_GROUP_PROTOCOL,
-                        generation_id: -1,
-                        protocol_type: None,
-                        protocol_name: None,
-                        leader_id: String::new(),
-                        member_id: m.member_id.clone(),
-                        members: Vec::new(),
-                    });
+                    deliveries.push((
+                        tx,
+                        JoinGroupOutput {
+                            error_code: ERR_INCONSISTENT_GROUP_PROTOCOL,
+                            generation_id: -1,
+                            protocol_type: None,
+                            protocol_name: None,
+                            leader_id: String::new(),
+                            member_id: m.member_id.clone(),
+                            members: Vec::new(),
+                        },
+                    ));
                 }
             }
             self.members.clear();
             self.static_members.clear();
             self.state = GroupState::Empty;
-            return Some(self.snapshot_for_db());
+            return Some(PendingJoinCompletion {
+                snapshot: self.snapshot_for_db(),
+                deliveries,
+            });
         };
 
         self.generation_id += 1;
@@ -373,6 +414,7 @@ impl GroupEntry {
         self.state = GroupState::CompletingRebalance;
         self.sync_deadline = Some(now + self.max_rebalance_timeout());
 
+        let mut deliveries = Vec::with_capacity(self.members.len());
         for m in self.members.values_mut() {
             m.last_heartbeat = now;
             if let Some(tx) = m.awaiting_join.take() {
@@ -381,19 +423,25 @@ impl GroupEntry {
                 } else {
                     Vec::new()
                 };
-                let _ = tx.send(JoinGroupOutput {
-                    error_code: ERR_NONE,
-                    generation_id,
-                    protocol_type: Some(protocol_type.clone()),
-                    protocol_name: Some(selected_protocol.clone()),
-                    leader_id: leader_id.clone(),
-                    member_id: m.member_id.clone(),
-                    members: members_for_this,
-                });
+                deliveries.push((
+                    tx,
+                    JoinGroupOutput {
+                        error_code: ERR_NONE,
+                        generation_id,
+                        protocol_type: Some(protocol_type.clone()),
+                        protocol_name: Some(selected_protocol.clone()),
+                        leader_id: leader_id.clone(),
+                        member_id: m.member_id.clone(),
+                        members: members_for_this,
+                    },
+                ));
             }
         }
 
-        Some(self.snapshot_for_db())
+        Some(PendingJoinCompletion {
+            snapshot: self.snapshot_for_db(),
+            deliveries,
+        })
     }
 
     fn snapshot_for_db(&self) -> PersistedGroupSnapshot {
@@ -444,14 +492,20 @@ struct PersistedMemberSnapshot {
     assignment: Bytes,
 }
 
-/// Stateless Classic Consumer Group Coordinator backed by MySQL durability
-/// and rendezvous soft-affinity ownership.
+struct SweepWork {
+    join_completions: Vec<PendingJoinCompletion>,
+    snapshots: Vec<PersistedGroupSnapshot>,
+}
+
+/// Stateless Classic Consumer Group Coordinator backed by MySQL durability,
+/// incarnation-fenced soft-affinity ownership (`KB-003`), and full member restoration.
 pub struct GroupCoordinator {
     store: BrokerMetadataStore,
     registry: Arc<BrokerRegistry>,
     catalog: Arc<TopicCatalog>,
     config: BrokerConfig,
     groups: Arc<Mutex<HashMap<String, GroupEntry>>>,
+    load_lock: tokio::sync::Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
     sweeper_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -472,6 +526,7 @@ impl GroupCoordinator {
             catalog,
             config,
             groups: groups.clone(),
+            load_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
             sweeper_task: Mutex::new(None),
         });
@@ -485,10 +540,20 @@ impl GroupCoordinator {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let snapshots = sweep_groups(&bg_groups, &bg_registry);
-                        for snap in snapshots {
+                        let work = sweep_groups(&bg_groups, &bg_registry);
+                        for completion in work.join_completions {
+                            deliver_join_completion(&bg_store, &bg_groups, &bg_registry, completion).await;
+                        }
+                        for snap in work.snapshots {
                             if let Err(e) = persist_group_snapshot(&bg_store, &snap).await {
-                                warn!("persist swept group '{}' failed: {e}", snap.group_id);
+                                error!(
+                                    "broker={} persist swept group '{}' failed (evicting stale in-memory state): {e}",
+                                    bg_registry.local().broker_id,
+                                    snap.group_id
+                                );
+                                if let Some(mut evicted) = bg_groups.lock().remove(&snap.group_id) {
+                                    evicted.fail_all_waiters(ERR_UNKNOWN_SERVER_ERROR);
+                                }
                             }
                         }
                     }
@@ -510,36 +575,27 @@ impl GroupCoordinator {
         if let Some(h) = handle {
             let _ = h.await;
         }
-        // Fail any blocked JoinGroup / SyncGroup waiters with NOT_COORDINATOR on shutdown.
         let mut guard = self.groups.lock();
         for group in guard.values_mut() {
-            for m in group.members.values_mut() {
-                if let Some(tx) = m.awaiting_join.take() {
-                    let _ = tx.send(JoinGroupOutput {
-                        error_code: ERR_NOT_COORDINATOR,
-                        generation_id: -1,
-                        protocol_type: None,
-                        protocol_name: None,
-                        leader_id: String::new(),
-                        member_id: m.member_id.clone(),
-                        members: Vec::new(),
-                    });
-                }
-                if let Some(tx) = m.awaiting_sync.take() {
-                    let _ = tx.send(SyncGroupOutput {
-                        error_code: ERR_NOT_COORDINATOR,
-                        protocol_type: None,
-                        protocol_name: None,
-                        assignment: Bytes::new(),
-                    });
-                }
-            }
+            group.fail_all_waiters(ERR_NOT_COORDINATOR);
+        }
+        guard.clear();
+    }
+
+    fn evict_group_as_not_coordinator(&self, group_id: &str) {
+        if let Some(mut g) = self.groups.lock().remove(group_id) {
+            info!(
+                "broker={} stepping down as coordinator for group '{}'",
+                self.registry.local().broker_id,
+                group_id
+            );
+            g.fail_all_waiters(ERR_NOT_COORDINATOR);
         }
     }
 
     fn ensure_coordinator(&self, group_id: &str) -> Result<(), BrokerError> {
         if !self.registry.is_local_group_coordinator(group_id) {
-            self.groups.lock().remove(group_id);
+            self.evict_group_as_not_coordinator(group_id);
             return NotCoordinatorSnafu {
                 group_id: group_id.to_string(),
             }
@@ -548,14 +604,20 @@ impl GroupCoordinator {
         Ok(())
     }
 
-    /// Ensure `group_id` is loaded into the local in-memory map (hydrating persisted
-    /// `generation_id` from MySQL after coordinator failover).
+    /// Ensure `group_id` is hydrated from MySQL (`broker_consumer_group` + `broker_group_member`)
+    /// so active members, assignments, static instances, and `generation_id` survive failover (`KB-003`).
     async fn ensure_group_loaded(&self, group_id: &str) -> Result<(), BrokerError> {
         if self.groups.lock().contains_key(group_id) {
             return Ok(());
         }
+        let _load_guard = self.load_lock.lock().await;
+        if self.groups.lock().contains_key(group_id) {
+            return Ok(());
+        }
+
         let row = sqlx::query(
-            "SELECT generation_id, protocol_type FROM broker_consumer_group WHERE group_id = ?",
+            "SELECT state, generation_id, protocol_type, protocol_name, leader_id
+             FROM broker_consumer_group WHERE group_id = ?",
         )
         .bind(group_id)
         .fetch_optional(self.store.pool())
@@ -564,22 +626,81 @@ impl GroupCoordinator {
             message: "load broker_consumer_group",
         })?;
 
-        let (gen_id, proto_type) = match row {
-            Some(r) => (
-                r.get::<i32, _>("generation_id"),
-                r.get::<String, _>("protocol_type"),
-            ),
-            None => (0, String::new()),
+        let entry = match row {
+            Some(r) => {
+                let state = GroupState::from_u8(r.get::<u8, _>("state"));
+                let gen_id: i32 = r.get("generation_id");
+                let protocol_type: String = r.get("protocol_type");
+                let protocol_name: String = r.get("protocol_name");
+                let leader_id: String = r.get("leader_id");
+
+                let member_rows = load_persisted_members(&self.store, group_id).await?;
+                let mut g = GroupEntry::new(group_id.to_string(), gen_id, protocol_type);
+                g.protocol_name = protocol_name.clone();
+                g.leader_id = leader_id;
+
+                let now = Instant::now();
+                for m in member_rows {
+                    if let Some(ref inst) = m.group_instance_id {
+                        g.static_members.insert(inst.clone(), m.member_id.clone());
+                    }
+                    let protocols = if protocol_name.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![JoinProtocol {
+                            name: protocol_name.clone(),
+                            metadata: m.subscription_meta,
+                        }]
+                    };
+                    g.members.insert(
+                        m.member_id.clone(),
+                        MemberState {
+                            member_id: m.member_id,
+                            group_instance_id: m.group_instance_id,
+                            client_id: m.client_id,
+                            client_host: m.client_host,
+                            session_timeout_ms: m.session_timeout_ms,
+                            rebalance_timeout_ms: m.rebalance_timeout_ms,
+                            protocols,
+                            assignment: m.assignment,
+                            last_heartbeat: now,
+                            awaiting_join: None,
+                            awaiting_sync: None,
+                        },
+                    );
+                }
+
+                if g.members.is_empty() {
+                    g.state = GroupState::Empty;
+                } else if state == GroupState::Stable {
+                    g.state = GroupState::Stable;
+                } else {
+                    // Previous coordinator crashed mid-rebalance: prompt surviving members to rejoin.
+                    g.enter_preparing_rebalance(None);
+                }
+
+                info!(
+                    "broker={} hydrated group '{}' (state={:?}, gen={}, members={})",
+                    self.registry.local().broker_id,
+                    group_id,
+                    g.state,
+                    g.generation_id,
+                    g.members.len()
+                );
+                g
+            }
+            None => GroupEntry::new(group_id.to_string(), 0, String::new()),
         };
 
-        let mut guard = self.groups.lock();
-        guard
+        self.groups
+            .lock()
             .entry(group_id.to_string())
-            .or_insert_with(|| GroupEntry::new(group_id.to_string(), gen_id, proto_type));
+            .or_insert(entry);
         Ok(())
     }
 
-    /// Handle Kafka `JoinGroup` (v0..v9).
+    /// Handle Kafka `JoinGroup` (v0..v9), including KIP-394 (`MEMBER_ID_REQUIRED`) and
+    /// KIP-345 static member fast-rejoin without rebalance (`KB-007`).
     pub async fn join_group(&self, input: JoinGroupInput) -> Result<JoinGroupOutput, BrokerError> {
         if input.group_id.is_empty() {
             return Ok(JoinGroupOutput {
@@ -621,13 +742,20 @@ impl GroupCoordinator {
 
         self.ensure_group_loaded(&input.group_id).await?;
 
-        let (rx, snapshot_to_persist) = {
+        enum JoinAction {
+            StaticFastRejoin(Box<(JoinGroupOutput, PersistedGroupSnapshot)>),
+            Await {
+                rx: oneshot::Receiver<JoinGroupOutput>,
+                completion: Option<PendingJoinCompletion>,
+            },
+        }
+
+        let action = {
             let mut guard = self.groups.lock();
             let group = guard
                 .entry(input.group_id.clone())
                 .or_insert_with(|| GroupEntry::new(input.group_id.clone(), 0, String::new()));
 
-            // Prune expired pending KIP-394 member IDs.
             let now = Instant::now();
             group.pending_members.retain(|_, exp| *exp > now);
 
@@ -658,140 +786,247 @@ impl GroupCoordinator {
                 }
             }
 
-            // Static membership replacement if group_instance_id is supplied.
-            let assigned_member_id = if let Some(ref inst_id) = input.group_instance_id {
-                if let Some(old_id) = group.static_members.get(inst_id).cloned()
-                    && (input.member_id.is_empty() || input.member_id != old_id)
-                {
-                    group.members.remove(&old_id);
-                }
-                if input.member_id.is_empty() {
+            // KIP-345 static membership rejoin in Stable state: if group_instance_id matches
+            // an existing live member whose protocol & subscription metadata are unchanged,
+            // fence the old member_id and return the current generation WITHOUT rebalancing (`KB-007`).
+            if let Some(ref inst_id) = input.group_instance_id
+                && group.state == GroupState::Stable
+                && let Some(old_id) = group.static_members.get(inst_id).cloned()
+                && let Some(old_member) = group.members.get(&old_id)
+                && !group.protocol_name.is_empty()
+                && input
+                    .protocols
+                    .iter()
+                    .find(|p| p.name == group.protocol_name)
+                    .map(|p| p.metadata == old_member.metadata_for_protocol(&group.protocol_name))
+                    .unwrap_or(false)
+            {
+                let old_member = group.members.remove(&old_id).unwrap();
+                let new_member_id = if input.member_id.is_empty() || input.member_id == old_id {
                     format!("{}-{inst_id}-{}", input.client_id, Uuid::new_v4())
                 } else {
                     input.member_id.clone()
+                };
+                if group.leader_id == old_id {
+                    group.leader_id = new_member_id.clone();
                 }
-            } else if input.member_id.is_empty() {
-                let new_id = format!("{}-{}", input.client_id, Uuid::new_v4());
-                if input.require_known_member_id {
-                    let ttl = Duration::from_millis(input.session_timeout_ms.max(6_000) as u64);
-                    group.pending_members.insert(new_id.clone(), now + ttl);
-                    return Ok(JoinGroupOutput {
-                        error_code: ERR_MEMBER_ID_REQUIRED,
-                        generation_id: -1,
-                        protocol_type: None,
-                        protocol_name: None,
-                        leader_id: String::new(),
-                        member_id: new_id,
-                        members: Vec::new(),
-                    });
-                }
-                new_id
-            } else {
-                // Non-empty member_id must be either active or pending (KIP-394).
-                if !group.members.contains_key(&input.member_id)
-                    && group.pending_members.remove(&input.member_id).is_none()
-                {
-                    return Ok(JoinGroupOutput {
-                        error_code: ERR_UNKNOWN_MEMBER_ID,
-                        generation_id: -1,
-                        protocol_type: None,
-                        protocol_name: None,
-                        leader_id: String::new(),
-                        member_id: String::new(),
-                        members: Vec::new(),
-                    });
-                }
-                input.member_id.clone()
-            };
-
-            let was_empty = group.members.is_empty();
-            if group.protocol_type.is_empty() || was_empty {
-                group.protocol_type = input.protocol_type.clone();
-            }
-
-            let (tx, rx) = oneshot::channel();
-            let rebalance_timeout_ms = if input.rebalance_timeout_ms > 0 {
-                input.rebalance_timeout_ms
-            } else {
-                input.session_timeout_ms
-            };
-
-            if let Some(ref inst_id) = input.group_instance_id {
                 group
                     .static_members
-                    .insert(inst_id.clone(), assigned_member_id.clone());
-            }
+                    .insert(inst_id.clone(), new_member_id.clone());
 
-            let member = group
-                .members
-                .entry(assigned_member_id.clone())
-                .or_insert_with(|| MemberState {
-                    member_id: assigned_member_id.clone(),
-                    group_instance_id: input.group_instance_id.clone(),
-                    client_id: input.client_id.clone(),
-                    client_host: input.client_host.clone(),
+                let replaced = MemberState {
+                    member_id: new_member_id.clone(),
+                    group_instance_id: Some(inst_id.clone()),
+                    client_id: input.client_id,
+                    client_host: input.client_host,
                     session_timeout_ms: input.session_timeout_ms,
-                    rebalance_timeout_ms,
-                    protocols: input.protocols.clone(),
-                    assignment: Bytes::new(),
+                    rebalance_timeout_ms: if input.rebalance_timeout_ms > 0 {
+                        input.rebalance_timeout_ms
+                    } else {
+                        input.session_timeout_ms
+                    },
+                    protocols: input.protocols,
+                    assignment: old_member.assignment,
                     last_heartbeat: now,
                     awaiting_join: None,
                     awaiting_sync: None,
-                });
-            member.session_timeout_ms = input.session_timeout_ms;
-            member.rebalance_timeout_ms = rebalance_timeout_ms;
-            member.protocols = input.protocols;
-            member.client_id = input.client_id;
-            member.client_host = input.client_host;
-            member.last_heartbeat = now;
-            member.awaiting_join = Some(tx);
+                };
+                group.members.insert(new_member_id.clone(), replaced);
 
-            if group.state != GroupState::PreparingRebalance {
-                let delay = if was_empty && self.config.group_initial_rebalance_delay_ms > 0 {
-                    Some(Duration::from_millis(
-                        self.config.group_initial_rebalance_delay_ms,
-                    ))
+                let proto_name = group.protocol_name.clone();
+                let members_for_this = if group.leader_id == new_member_id {
+                    let mut views: Vec<JoinGroupMemberView> = group
+                        .members
+                        .values()
+                        .map(|m| JoinGroupMemberView {
+                            member_id: m.member_id.clone(),
+                            group_instance_id: m.group_instance_id.clone(),
+                            metadata: m.metadata_for_protocol(&proto_name),
+                        })
+                        .collect();
+                    views.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+                    views
+                } else {
+                    Vec::new()
+                };
+
+                let out = JoinGroupOutput {
+                    error_code: ERR_NONE,
+                    generation_id: group.generation_id,
+                    protocol_type: Some(group.protocol_type.clone()),
+                    protocol_name: Some(proto_name),
+                    leader_id: group.leader_id.clone(),
+                    member_id: new_member_id,
+                    members: members_for_this,
+                };
+                let snap = group.snapshot_for_db();
+                JoinAction::StaticFastRejoin(Box::new((out, snap)))
+            } else {
+                // Standard JoinGroup path (dynamic or static with subscription change / new member).
+                let assigned_member_id = if let Some(ref inst_id) = input.group_instance_id {
+                    if let Some(old_id) = group.static_members.get(inst_id).cloned()
+                        && (input.member_id.is_empty() || input.member_id != old_id)
+                    {
+                        group.members.remove(&old_id);
+                        if group.leader_id == old_id {
+                            group.leader_id.clear();
+                        }
+                    }
+                    if input.member_id.is_empty() {
+                        format!("{}-{inst_id}-{}", input.client_id, Uuid::new_v4())
+                    } else {
+                        input.member_id.clone()
+                    }
+                } else if input.member_id.is_empty() {
+                    let new_id = format!("{}-{}", input.client_id, Uuid::new_v4());
+                    if input.require_known_member_id {
+                        let ttl = Duration::from_millis(input.session_timeout_ms.max(6_000) as u64);
+                        group.pending_members.insert(new_id.clone(), now + ttl);
+                        return Ok(JoinGroupOutput {
+                            error_code: ERR_MEMBER_ID_REQUIRED,
+                            generation_id: -1,
+                            protocol_type: None,
+                            protocol_name: None,
+                            leader_id: String::new(),
+                            member_id: new_id,
+                            members: Vec::new(),
+                        });
+                    }
+                    new_id
+                } else {
+                    if !group.members.contains_key(&input.member_id)
+                        && group.pending_members.remove(&input.member_id).is_none()
+                    {
+                        return Ok(JoinGroupOutput {
+                            error_code: ERR_UNKNOWN_MEMBER_ID,
+                            generation_id: -1,
+                            protocol_type: None,
+                            protocol_name: None,
+                            leader_id: String::new(),
+                            member_id: String::new(),
+                            members: Vec::new(),
+                        });
+                    }
+                    input.member_id.clone()
+                };
+
+                let was_empty = group.members.is_empty();
+                if group.protocol_type.is_empty() || was_empty {
+                    group.protocol_type = input.protocol_type.clone();
+                }
+
+                let (tx, rx) = oneshot::channel();
+                let rebalance_timeout_ms = if input.rebalance_timeout_ms > 0 {
+                    input.rebalance_timeout_ms
+                } else {
+                    input.session_timeout_ms
+                };
+
+                if let Some(ref inst_id) = input.group_instance_id {
+                    group
+                        .static_members
+                        .insert(inst_id.clone(), assigned_member_id.clone());
+                }
+
+                let member = group
+                    .members
+                    .entry(assigned_member_id.clone())
+                    .or_insert_with(|| MemberState {
+                        member_id: assigned_member_id.clone(),
+                        group_instance_id: input.group_instance_id.clone(),
+                        client_id: input.client_id.clone(),
+                        client_host: input.client_host.clone(),
+                        session_timeout_ms: input.session_timeout_ms,
+                        rebalance_timeout_ms,
+                        protocols: input.protocols.clone(),
+                        assignment: Bytes::new(),
+                        last_heartbeat: now,
+                        awaiting_join: None,
+                        awaiting_sync: None,
+                    });
+                member.session_timeout_ms = input.session_timeout_ms;
+                member.rebalance_timeout_ms = rebalance_timeout_ms;
+                member.protocols = input.protocols;
+                member.client_id = input.client_id;
+                member.client_host = input.client_host;
+                member.last_heartbeat = now;
+                member.awaiting_join = Some(tx);
+
+                if group.state != GroupState::PreparingRebalance {
+                    let delay = if was_empty && self.config.group_initial_rebalance_delay_ms > 0 {
+                        Some(Duration::from_millis(
+                            self.config.group_initial_rebalance_delay_ms,
+                        ))
+                    } else {
+                        None
+                    };
+                    group.enter_preparing_rebalance(delay);
+                }
+
+                let delay_ready = group
+                    .initial_delay_deadline
+                    .map(|d| Instant::now() >= d)
+                    .unwrap_or(true);
+
+                let completion = if group.all_members_joined() && delay_ready {
+                    group.prepare_join_completion()
                 } else {
                     None
                 };
-                group.enter_preparing_rebalance(delay);
+
+                JoinAction::Await { rx, completion }
             }
-
-            let delay_ready = group
-                .initial_delay_deadline
-                .map(|d| Instant::now() >= d)
-                .unwrap_or(true);
-
-            let snap = if group.all_members_joined() && delay_ready {
-                group.complete_join_phase()
-            } else {
-                None
-            };
-
-            (rx, snap)
         };
 
-        if let Some(snap) = snapshot_to_persist
-            && let Err(e) = persist_group_snapshot(&self.store, &snap).await
-        {
-            warn!("persist group '{}' after join failed: {e}", snap.group_id);
-        }
-
-        match rx.await {
-            Ok(out) => Ok(out),
-            Err(_) => Ok(JoinGroupOutput {
-                error_code: ERR_REBALANCE_IN_PROGRESS,
-                generation_id: -1,
-                protocol_type: None,
-                protocol_name: None,
-                leader_id: String::new(),
-                member_id: String::new(),
-                members: Vec::new(),
-            }),
+        match action {
+            JoinAction::StaticFastRejoin(boxed) => {
+                let (out, snap) = *boxed;
+                if let Err(e) = persist_group_snapshot(&self.store, &snap).await {
+                    error!(
+                        "broker={} persist static fast-rejoin for group '{}' failed: {e}",
+                        self.registry.local().broker_id,
+                        snap.group_id
+                    );
+                    self.groups.lock().remove(&snap.group_id);
+                    return Err(e);
+                }
+                info!(
+                    "broker={} static fast-rejoin group='{}' member='{}' kept gen={}",
+                    self.registry.local().broker_id,
+                    snap.group_id,
+                    out.member_id,
+                    out.generation_id
+                );
+                Ok(out)
+            }
+            JoinAction::Await { rx, completion } => {
+                if let Some(c) = completion {
+                    deliver_join_completion(&self.store, &self.groups, &self.registry, c).await;
+                }
+                match rx.await {
+                    Ok(out) => Ok(out),
+                    Err(_) => {
+                        let code = if !self.registry.is_local_group_coordinator(&input.group_id) {
+                            ERR_NOT_COORDINATOR
+                        } else {
+                            ERR_REBALANCE_IN_PROGRESS
+                        };
+                        Ok(JoinGroupOutput {
+                            error_code: code,
+                            generation_id: -1,
+                            protocol_type: None,
+                            protocol_name: None,
+                            leader_id: String::new(),
+                            member_id: String::new(),
+                            members: Vec::new(),
+                        })
+                    }
+                }
+            }
         }
     }
 
-    /// Handle Kafka `SyncGroup` (v0..v5).
+    /// Handle Kafka `SyncGroup` (v0..v5), persisting assignments durably BEFORE waking followers (`KB-003`).
     pub async fn sync_group(
         &self,
         group_id: &str,
@@ -811,8 +1046,15 @@ impl GroupCoordinator {
         self.ensure_coordinator(group_id)?;
         self.ensure_group_loaded(group_id).await?;
 
+        struct LeaderSyncCommit {
+            leader_out: SyncGroupOutput,
+            snapshot: PersistedGroupSnapshot,
+            follower_deliveries: Vec<(oneshot::Sender<SyncGroupOutput>, SyncGroupOutput)>,
+        }
+
         enum Action {
-            Immediate(Box<(SyncGroupOutput, Option<PersistedGroupSnapshot>)>),
+            Immediate(Box<SyncGroupOutput>),
+            LeaderCommit(Box<LeaderSyncCommit>),
             Wait(oneshot::Receiver<SyncGroupOutput>),
         }
 
@@ -857,45 +1099,43 @@ impl GroupCoordinator {
             }
 
             match group.state {
-                GroupState::PreparingRebalance => Action::Immediate(Box::new((
-                    SyncGroupOutput {
-                        error_code: ERR_REBALANCE_IN_PROGRESS,
-                        protocol_type: None,
-                        protocol_name: None,
-                        assignment: Bytes::new(),
-                    },
-                    None,
-                ))),
+                GroupState::PreparingRebalance => Action::Immediate(Box::new(SyncGroupOutput {
+                    error_code: ERR_REBALANCE_IN_PROGRESS,
+                    protocol_type: None,
+                    protocol_name: None,
+                    assignment: Bytes::new(),
+                })),
                 GroupState::Stable => {
                     let member = group.members.get_mut(member_id).unwrap();
                     member.last_heartbeat = Instant::now();
-                    Action::Immediate(Box::new((
-                        SyncGroupOutput {
-                            error_code: ERR_NONE,
-                            protocol_type: Some(group.protocol_type.clone()),
-                            protocol_name: Some(group.protocol_name.clone()),
-                            assignment: member.assignment.clone(),
-                        },
-                        None,
-                    )))
+                    Action::Immediate(Box::new(SyncGroupOutput {
+                        error_code: ERR_NONE,
+                        protocol_type: Some(group.protocol_type.clone()),
+                        protocol_name: Some(group.protocol_name.clone()),
+                        assignment: member.assignment.clone(),
+                    }))
                 }
                 GroupState::CompletingRebalance => {
                     let now = Instant::now();
                     if member_id == group.leader_id {
                         let proto_type = group.protocol_type.clone();
                         let proto_name = group.protocol_name.clone();
+                        let mut follower_deliveries = Vec::new();
                         for (mid, m) in group.members.iter_mut() {
                             m.assignment = assignments.get(mid).cloned().unwrap_or_default();
                             m.last_heartbeat = now;
                             if mid != member_id
                                 && let Some(tx) = m.awaiting_sync.take()
                             {
-                                let _ = tx.send(SyncGroupOutput {
-                                    error_code: ERR_NONE,
-                                    protocol_type: Some(proto_type.clone()),
-                                    protocol_name: Some(proto_name.clone()),
-                                    assignment: m.assignment.clone(),
-                                });
+                                follower_deliveries.push((
+                                    tx,
+                                    SyncGroupOutput {
+                                        error_code: ERR_NONE,
+                                        protocol_type: Some(proto_type.clone()),
+                                        protocol_name: Some(proto_name.clone()),
+                                        assignment: m.assignment.clone(),
+                                    },
+                                ));
                             }
                         }
                         let leader_assignment = group
@@ -905,16 +1145,17 @@ impl GroupCoordinator {
                             .unwrap_or_default();
                         group.state = GroupState::Stable;
                         group.sync_deadline = None;
-                        let snap = group.snapshot_for_db();
-                        Action::Immediate(Box::new((
-                            SyncGroupOutput {
+                        let snapshot = group.snapshot_for_db();
+                        Action::LeaderCommit(Box::new(LeaderSyncCommit {
+                            leader_out: SyncGroupOutput {
                                 error_code: ERR_NONE,
                                 protocol_type: Some(proto_type),
                                 protocol_name: Some(proto_name),
                                 assignment: leader_assignment,
                             },
-                            Some(snap),
-                        )))
+                            snapshot,
+                            follower_deliveries,
+                        }))
                     } else {
                         let (tx, rx) = oneshot::channel();
                         let member = group.members.get_mut(member_id).unwrap();
@@ -923,36 +1164,69 @@ impl GroupCoordinator {
                         Action::Wait(rx)
                     }
                 }
-                GroupState::Empty | GroupState::Dead => Action::Immediate(Box::new((
-                    SyncGroupOutput {
+                GroupState::Empty | GroupState::Dead => {
+                    Action::Immediate(Box::new(SyncGroupOutput {
                         error_code: ERR_UNKNOWN_MEMBER_ID,
                         protocol_type: None,
                         protocol_name: None,
                         assignment: Bytes::new(),
-                    },
-                    None,
-                ))),
+                    }))
+                }
             }
         };
 
         match action {
-            Action::Immediate(boxed) => {
-                let (out, snap) = *boxed;
-                if let Some(snap) = snap
-                    && let Err(e) = persist_group_snapshot(&self.store, &snap).await
-                {
-                    warn!("persist group '{}' after sync failed: {e}", snap.group_id);
+            Action::Immediate(out) => Ok(*out),
+            Action::LeaderCommit(commit) => {
+                let commit = *commit;
+                match persist_group_snapshot(&self.store, &commit.snapshot).await {
+                    Ok(()) => {
+                        info!(
+                            "broker={} group='{}' stabilized at gen={} (members={})",
+                            self.registry.local().broker_id,
+                            commit.snapshot.group_id,
+                            commit.snapshot.generation_id,
+                            commit.snapshot.members.len()
+                        );
+                        for (tx, out) in commit.follower_deliveries {
+                            let _ = tx.send(out);
+                        }
+                        Ok(commit.leader_out)
+                    }
+                    Err(e) => {
+                        error!(
+                            "broker={} persist group '{}' after SyncGroup failed (evicting group): {e}",
+                            self.registry.local().broker_id,
+                            commit.snapshot.group_id
+                        );
+                        self.groups.lock().remove(&commit.snapshot.group_id);
+                        for (tx, _) in commit.follower_deliveries {
+                            let _ = tx.send(SyncGroupOutput {
+                                error_code: ERR_UNKNOWN_SERVER_ERROR,
+                                protocol_type: None,
+                                protocol_name: None,
+                                assignment: Bytes::new(),
+                            });
+                        }
+                        Err(e)
+                    }
                 }
-                Ok(out)
             }
             Action::Wait(rx) => match rx.await {
                 Ok(out) => Ok(out),
-                Err(_) => Ok(SyncGroupOutput {
-                    error_code: ERR_REBALANCE_IN_PROGRESS,
-                    protocol_type: None,
-                    protocol_name: None,
-                    assignment: Bytes::new(),
-                }),
+                Err(_) => {
+                    let code = if !self.registry.is_local_group_coordinator(group_id) {
+                        ERR_NOT_COORDINATOR
+                    } else {
+                        ERR_REBALANCE_IN_PROGRESS
+                    };
+                    Ok(SyncGroupOutput {
+                        error_code: code,
+                        protocol_type: None,
+                        protocol_name: None,
+                        assignment: Bytes::new(),
+                    })
+                }
             },
         }
     }
@@ -1011,7 +1285,7 @@ impl GroupCoordinator {
         self.ensure_coordinator(group_id)?;
         self.ensure_group_loaded(group_id).await?;
 
-        let (results, snap_to_persist) = {
+        let (results, completion_to_deliver, snap_to_persist) = {
             let mut guard = self.groups.lock();
             let Some(group) = guard.get_mut(group_id) else {
                 let res = members_to_leave
@@ -1059,45 +1333,62 @@ impl GroupCoordinator {
                 });
             }
 
-            let snap = if removed_any {
+            let mut completion = None;
+            let mut snap = None;
+            if removed_any {
                 if group.members.is_empty() {
                     group.state = GroupState::Empty;
                     group.leader_id.clear();
                     group.protocol_name.clear();
                     group.rebalance_deadline = None;
                     group.sync_deadline = None;
-                    Some(group.snapshot_for_db())
+                    snap = Some(group.snapshot_for_db());
                 } else if group.state == GroupState::PreparingRebalance {
                     let delay_ready = group
                         .initial_delay_deadline
                         .map(|d| Instant::now() >= d)
                         .unwrap_or(true);
                     if group.all_members_joined() && delay_ready {
-                        group.complete_join_phase()
+                        completion = group.prepare_join_completion();
                     } else {
-                        Some(group.snapshot_for_db())
+                        snap = Some(group.snapshot_for_db());
                     }
                 } else {
                     group.enter_preparing_rebalance(None);
-                    Some(group.snapshot_for_db())
+                    snap = Some(group.snapshot_for_db());
                 }
-            } else {
-                None
-            };
+            }
 
-            (outputs, snap)
+            (outputs, completion, snap)
         };
 
-        if let Some(snap) = snap_to_persist
-            && let Err(e) = persist_group_snapshot(&self.store, &snap).await
-        {
-            warn!("persist group '{group_id}' after leave failed: {e}");
+        if let Some(c) = completion_to_deliver {
+            deliver_join_completion(&self.store, &self.groups, &self.registry, c).await;
+        } else if let Some(snap) = snap_to_persist {
+            if let Err(e) = persist_group_snapshot(&self.store, &snap).await {
+                error!(
+                    "broker={} persist group '{group_id}' after LeaveGroup failed: {e}",
+                    self.registry.local().broker_id
+                );
+                self.groups.lock().remove(group_id);
+                return Err(e);
+            }
+            info!(
+                "broker={} LeaveGroup processed for group='{}' (remaining_members={}, state={:?})",
+                self.registry.local().broker_id,
+                group_id,
+                snap.members.len(),
+                snap.state
+            );
         }
 
         Ok((ERR_NONE, results))
     }
 
-    /// Handle Kafka `OffsetCommit` (v2..v8), persisting offsets durably to MySQL.
+    /// Handle Kafka `OffsetCommit` (v2..v9), persisting offsets durably to MySQL.
+    ///
+    /// Rejects member-scoped commits (`generation_id >= 0`) when the group is not `Stable`
+    /// (`REBALANCE_IN_PROGRESS`, `KB-007`).
     pub async fn offset_commit(
         &self,
         group_id: &str,
@@ -1114,7 +1405,7 @@ impl GroupCoordinator {
         self.ensure_coordinator(group_id)?;
         self.ensure_group_loaded(group_id).await?;
 
-        // Validate member/generation when caller supplies a non-simple commit (generation_id >= 0).
+        // Validate member, generation, and Stable state for member-scoped commits (generation_id >= 0).
         if generation_id >= 0 {
             let guard = self.groups.lock();
             if let Some(group) = guard.get(group_id) {
@@ -1128,6 +1419,12 @@ impl GroupCoordinator {
                     return Ok(entries
                         .into_iter()
                         .map(|e| (e.topic, e.partition, ERR_ILLEGAL_GENERATION))
+                        .collect());
+                }
+                if group.state != GroupState::Stable {
+                    return Ok(entries
+                        .into_iter()
+                        .map(|e| (e.topic, e.partition, ERR_REBALANCE_IN_PROGRESS))
                         .collect());
                 }
             }
@@ -1186,11 +1483,7 @@ impl GroupCoordinator {
         Ok(results)
     }
 
-    /// Handle Kafka `OffsetFetch` (v1..v8).
-    ///
-    /// When `requested` is `None`, returns all committed offsets for `group_id`.
-    /// When `requested` is `Some(topics)`, returns each requested `(topic, partition)` with
-    /// `offset = -1` if uncommitted.
+    /// Handle Kafka `OffsetFetch` (v1..v9).
     pub async fn offset_fetch(
         &self,
         group_id: &str,
@@ -1272,7 +1565,7 @@ impl GroupCoordinator {
         }
     }
 
-    /// Handle Kafka `ListGroups` (v0..v4).
+    /// Handle Kafka `ListGroups` (v0..v5).
     pub async fn list_groups(
         &self,
         states_filter: &[String],
@@ -1310,7 +1603,8 @@ impl GroupCoordinator {
         Ok(out)
     }
 
-    /// Handle Kafka `DescribeGroups` (v0..v5).
+    /// Handle Kafka `DescribeGroups` (v0..v5), including persisted `broker_group_member` rows
+    /// for unloaded groups (`KB-003`).
     pub async fn describe_groups(
         &self,
         group_ids: &[String],
@@ -1329,7 +1623,6 @@ impl GroupCoordinator {
                 continue;
             }
 
-            // Check live in-memory state first.
             let mem_view = {
                 let guard = self.groups.lock();
                 guard.get(gid).map(|g| DescribedGroup {
@@ -1358,7 +1651,6 @@ impl GroupCoordinator {
                 continue;
             }
 
-            // Fallback to persisted metadata in MySQL (e.g. Empty group with committed offsets).
             let row = sqlx::query(
                 "SELECT state, protocol_type, protocol_name FROM broker_consumer_group WHERE group_id = ?",
             )
@@ -1372,13 +1664,25 @@ impl GroupCoordinator {
             match row {
                 Some(r) => {
                     let st = GroupState::from_u8(r.get::<u8, _>("state"));
+                    let persisted_members = load_persisted_members(&self.store, gid).await?;
+                    let members = persisted_members
+                        .into_iter()
+                        .map(|m| DescribedGroupMember {
+                            member_id: m.member_id,
+                            group_instance_id: m.group_instance_id,
+                            client_id: m.client_id,
+                            client_host: m.client_host,
+                            metadata: m.subscription_meta,
+                            assignment: m.assignment,
+                        })
+                        .collect();
                     results.push(DescribedGroup {
                         error_code: ERR_NONE,
                         group_id: gid.clone(),
                         state: st.as_kafka_str().to_string(),
                         protocol_type: r.get("protocol_type"),
                         protocol_name: r.get("protocol_name"),
-                        members: Vec::new(),
+                        members,
                     });
                 }
                 None => {
@@ -1397,17 +1701,63 @@ impl GroupCoordinator {
     }
 }
 
+/// Durably persist a Join completion snapshot BEFORE delivering `JoinGroupOutput` to waiters (`KB-003`).
+async fn deliver_join_completion(
+    store: &BrokerMetadataStore,
+    groups: &Mutex<HashMap<String, GroupEntry>>,
+    registry: &BrokerRegistry,
+    completion: PendingJoinCompletion,
+) {
+    match persist_group_snapshot(store, &completion.snapshot).await {
+        Ok(()) => {
+            info!(
+                "broker={} group='{}' completed join phase (gen={}, leader='{}', members={})",
+                registry.local().broker_id,
+                completion.snapshot.group_id,
+                completion.snapshot.generation_id,
+                completion.snapshot.leader_id,
+                completion.snapshot.members.len()
+            );
+            for (tx, out) in completion.deliveries {
+                let _ = tx.send(out);
+            }
+        }
+        Err(e) => {
+            error!(
+                "broker={} persist group '{}' after JoinGroup failed (evicting unpersisted state): {e}",
+                registry.local().broker_id,
+                completion.snapshot.group_id
+            );
+            groups.lock().remove(&completion.snapshot.group_id);
+            for (tx, out) in completion.deliveries {
+                let _ = tx.send(JoinGroupOutput {
+                    error_code: ERR_UNKNOWN_SERVER_ERROR,
+                    generation_id: -1,
+                    protocol_type: None,
+                    protocol_name: None,
+                    leader_id: String::new(),
+                    member_id: out.member_id,
+                    members: Vec::new(),
+                });
+            }
+        }
+    }
+}
+
 /// Periodic sweeper handling initial rebalance delay expiry, Join/Sync timeouts,
 /// session timeouts, and coordinator ownership handoff.
 fn sweep_groups(
     groups: &Mutex<HashMap<String, GroupEntry>>,
     registry: &BrokerRegistry,
-) -> Vec<PersistedGroupSnapshot> {
+) -> SweepWork {
     let now = Instant::now();
-    let mut snapshots = Vec::new();
+    let mut work = SweepWork {
+        join_completions: Vec::new(),
+        snapshots: Vec::new(),
+    };
     let mut guard = groups.lock();
 
-    // Evict groups we no longer own due to rendezvous topology shift.
+    // Evict groups we no longer own due to rendezvous topology shift or incarnation fencing.
     let unowned: Vec<String> = guard
         .keys()
         .filter(|gid| !registry.is_local_group_coordinator(gid))
@@ -1415,27 +1765,12 @@ fn sweep_groups(
         .collect();
     for gid in unowned {
         if let Some(mut g) = guard.remove(&gid) {
-            for m in g.members.values_mut() {
-                if let Some(tx) = m.awaiting_join.take() {
-                    let _ = tx.send(JoinGroupOutput {
-                        error_code: ERR_NOT_COORDINATOR,
-                        generation_id: -1,
-                        protocol_type: None,
-                        protocol_name: None,
-                        leader_id: String::new(),
-                        member_id: m.member_id.clone(),
-                        members: Vec::new(),
-                    });
-                }
-                if let Some(tx) = m.awaiting_sync.take() {
-                    let _ = tx.send(SyncGroupOutput {
-                        error_code: ERR_NOT_COORDINATOR,
-                        protocol_type: None,
-                        protocol_name: None,
-                        assignment: Bytes::new(),
-                    });
-                }
-            }
+            info!(
+                "broker={} evicting unowned group '{}' from local coordinator",
+                registry.local().broker_id,
+                gid
+            );
+            g.fail_all_waiters(ERR_NOT_COORDINATOR);
         }
     }
 
@@ -1449,19 +1784,26 @@ fn sweep_groups(
                     .map(|d| now >= d)
                     .unwrap_or(true);
                 if group.all_members_joined() && delay_ready {
-                    if let Some(snap) = group.complete_join_phase() {
-                        snapshots.push(snap);
+                    if let Some(c) = group.prepare_join_completion() {
+                        work.join_completions.push(c);
                     }
                 } else if let Some(deadline) = group.rebalance_deadline
                     && now >= deadline
                 {
-                    // Drop members that failed to send JoinGroup before rebalance timeout.
                     let stale: Vec<String> = group
                         .members
                         .iter()
                         .filter(|(_, m)| m.awaiting_join.is_none())
                         .map(|(id, _)| id.clone())
                         .collect();
+                    if !stale.is_empty() {
+                        warn!(
+                            "broker={} group='{}' rebalance timeout expired; dropping {} unjoined member(s)",
+                            registry.local().broker_id,
+                            group.group_id,
+                            stale.len()
+                        );
+                    }
                     for id in stale {
                         if let Some(m) = group.members.remove(&id)
                             && let Some(inst) = m.group_instance_id
@@ -1472,8 +1814,8 @@ fn sweep_groups(
                             group.leader_id.clear();
                         }
                     }
-                    if let Some(snap) = group.complete_join_phase() {
-                        snapshots.push(snap);
+                    if let Some(c) = group.prepare_join_completion() {
+                        work.join_completions.push(c);
                     }
                 }
             }
@@ -1481,8 +1823,13 @@ fn sweep_groups(
                 if let Some(deadline) = group.sync_deadline
                     && now >= deadline
                 {
-                    // Leader failed to SyncGroup in time: evict leader and re-trigger rebalance.
                     let leader = group.leader_id.clone();
+                    warn!(
+                        "broker={} group='{}' SyncGroup leader '{}' timed out; restarting rebalance",
+                        registry.local().broker_id,
+                        group.group_id,
+                        leader
+                    );
                     if let Some(m) = group.members.remove(&leader)
                         && let Some(inst) = m.group_instance_id
                     {
@@ -1495,7 +1842,7 @@ fn sweep_groups(
                     } else {
                         group.enter_preparing_rebalance(None);
                     }
-                    snapshots.push(group.snapshot_for_db());
+                    work.snapshots.push(group.snapshot_for_db());
                 }
             }
             GroupState::Stable => {
@@ -1509,6 +1856,12 @@ fn sweep_groups(
                     .map(|(id, _)| id.clone())
                     .collect();
                 if !expired.is_empty() {
+                    warn!(
+                        "broker={} group='{}' expiring {} timed-out member(s)",
+                        registry.local().broker_id,
+                        group.group_id,
+                        expired.len()
+                    );
                     for id in expired {
                         if let Some(m) = group.members.remove(&id)
                             && let Some(inst) = m.group_instance_id
@@ -1525,14 +1878,51 @@ fn sweep_groups(
                     } else {
                         group.enter_preparing_rebalance(None);
                     }
-                    snapshots.push(group.snapshot_for_db());
+                    work.snapshots.push(group.snapshot_for_db());
                 }
             }
             GroupState::Empty | GroupState::Dead => {}
         }
     }
 
-    snapshots
+    work
+}
+
+async fn load_persisted_members(
+    store: &BrokerMetadataStore,
+    group_id: &str,
+) -> Result<Vec<PersistedMemberSnapshot>, BrokerError> {
+    let rows = sqlx::query(
+        "SELECT member_id, group_instance_id, client_id, client_host,
+                session_timeout_ms, rebalance_timeout_ms, subscription_meta, assignment
+         FROM broker_group_member
+         WHERE group_id = ?
+         ORDER BY member_id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(store.pool())
+    .await
+    .context(DatabaseSnafu {
+        message: "load broker_group_member rows",
+    })?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let sub: Option<Vec<u8>> = r.get("subscription_meta");
+            let assign: Option<Vec<u8>> = r.get("assignment");
+            PersistedMemberSnapshot {
+                member_id: r.get("member_id"),
+                group_instance_id: r.get("group_instance_id"),
+                client_id: r.get("client_id"),
+                client_host: r.get("client_host"),
+                session_timeout_ms: r.get("session_timeout_ms"),
+                rebalance_timeout_ms: r.get("rebalance_timeout_ms"),
+                subscription_meta: Bytes::from(sub.unwrap_or_default()),
+                assignment: Bytes::from(assign.unwrap_or_default()),
+            }
+        })
+        .collect())
 }
 
 async fn persist_group_snapshot(
@@ -1659,11 +2049,14 @@ mod tests {
         );
 
         assert!(g.all_members_joined());
-        let snap = g.complete_join_phase().unwrap();
-        assert_eq!(snap.generation_id, 1);
-        assert_eq!(snap.protocol_name, "range");
-        assert_eq!(snap.state, GroupState::CompletingRebalance);
-        assert_eq!(snap.leader_id, "m1");
+        let completion = g.prepare_join_completion().unwrap();
+        assert_eq!(completion.snapshot.generation_id, 1);
+        assert_eq!(completion.snapshot.protocol_name, "range");
+        assert_eq!(completion.snapshot.state, GroupState::CompletingRebalance);
+        assert_eq!(completion.snapshot.leader_id, "m1");
+        for (tx, out) in completion.deliveries {
+            let _ = tx.send(out);
+        }
 
         let out1 = rx1.try_recv().unwrap();
         let out2 = rx2.try_recv().unwrap();

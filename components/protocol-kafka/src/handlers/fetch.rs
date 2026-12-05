@@ -4,10 +4,13 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::catalog::TopicInfo;
+use broker_core::errors::BrokerError;
 use bytes::Bytes;
+use common::errors::StorageError;
 use common::types::StreamId;
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::{FetchRequest, FetchResponse, TopicName};
+use log::warn;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -202,13 +205,7 @@ async fn execute_fetch_pass(
 
                 match ctx
                     .log_manager
-                    .fetch_partition(
-                        *stream_id,
-                        topic.timestamp_type,
-                        1,
-                        item.fetch_offset,
-                        budget,
-                    )
+                    .fetch_partition(*stream_id, topic.timestamp_type, item.fetch_offset, budget)
                     .await
                 {
                     Ok(res) => {
@@ -229,10 +226,29 @@ async fn execute_fetch_pass(
                         per_topic[item.topic_idx].push(pd);
                     }
                     Err(e) => {
+                        if matches!(
+                            e,
+                            BrokerError::Storage {
+                                source: StorageError::UnknownStream { .. },
+                                ..
+                            }
+                        ) {
+                            ctx.catalog.invalidate_name(&topic.name);
+                            ctx.log_manager.evict_stream(*stream_id);
+                        }
+                        let code = error_codes::broker_error_to_kafka_code(&e);
+                        warn!(
+                            "broker={} Fetch failed topic='{}' partition={} offset={} code={}: {e}",
+                            ctx.registry.local().broker_id,
+                            topic.name,
+                            item.partition_index,
+                            item.fetch_offset,
+                            code
+                        );
                         has_error = true;
                         let mut pd = PartitionData::default()
                             .with_partition_index(item.partition_index)
-                            .with_error_code(error_codes::broker_error_to_kafka_code(&e))
+                            .with_error_code(code)
                             .with_high_watermark(-1)
                             .with_last_stable_offset(-1)
                             .with_records(None);

@@ -1533,13 +1533,14 @@ impl StreamManagerStore {
 
     // ── Management API handlers ──
 
-    /// DeleteStream: fence active replicas (best-effort) and remove all stream metadata.
+    /// DeleteStream: evict replica RAM and flushed S3 objects across ExtentNodes, then remove metadata (`KB-004`).
     #[fastrace::trace(name = "sm.delete_stream")]
     async fn handle_delete_stream(&self, frame: Frame) -> Frame {
         let (request_id, stream_id) = match &frame.variable_header {
             VariableHeader::DeleteStream {
                 request_id,
                 stream_id,
+                ..
             } => (*request_id, *stream_id),
             _ => {
                 return Frame::error_from_request(
@@ -1572,32 +1573,59 @@ impl StreamManagerStore {
             }
         }
 
-        // Best-effort fence live replicas of the latest extent so zombie appends fail fast.
-        if let Ok(extents) = self.store.describe_stream_extents(stream_id, 1).await
-            && let Some(latest) = extents.first()
+        // Collect all alive replica addresses and all flushed S3 keys across every extent.
+        let mut alive_addrs: Vec<String> = Vec::new();
+        let mut seen_addrs: HashSet<String> = HashSet::new();
+        let mut s3_keys: Vec<String> = Vec::new();
+        if let Ok(extents) = self.store.describe_stream_extents(stream_id, 0).await {
+            for ext in extents {
+                if let Some(key) = ext.s3_key
+                    && !key.is_empty()
+                {
+                    s3_keys.push(key);
+                }
+                for r in ext.replicas {
+                    if r.is_alive && seen_addrs.insert(r.node_addr.clone()) {
+                        alive_addrs.push(r.node_addr);
+                    }
+                }
+            }
+        }
+
+        // If S3 objects exist but no historical replica is alive, delegate S3 deletion to any alive EN.
+        if !s3_keys.is_empty()
+            && alive_addrs.is_empty()
+            && let Ok(nodes) = self.store.get_alive_nodes().await
+            && let Some(first) = nodes.first()
         {
+            alive_addrs.push(first.addr.clone());
+        }
+
+        // Dispatch DeleteStream to every alive replica (evicting RAM arenas and deleting S3 keys).
+        if !alive_addrs.is_empty() {
             let pool = self.en_pool.clone();
-            let futs: Vec<_> = latest
-                .replicas
-                .iter()
-                .filter(|r| r.is_alive)
-                .map(|r| {
+            let futs: Vec<_> = alive_addrs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, addr)| {
                     let pool = pool.clone();
-                    let addr = r.node_addr.clone();
-                    let epoch = latest.epoch;
-                    let eid = ExtentId(latest.extent_id);
-                    let start_offset = latest.start_offset;
+                    let keys_for_node = if idx == 0 {
+                        s3_keys.clone()
+                    } else {
+                        Vec::new()
+                    };
                     async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(200),
-                            seal_extent_node_pooled(
-                                &pool,
-                                &addr,
+                        let req = Frame::new(
+                            VariableHeader::DeleteStream {
+                                request_id: pool.alloc_request_id(),
                                 stream_id,
-                                epoch,
-                                eid,
-                                start_offset,
-                            ),
+                                s3_keys: keys_for_node,
+                            },
+                            None,
+                        );
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            pool.send_request(&addr, req),
                         )
                         .await;
                     }

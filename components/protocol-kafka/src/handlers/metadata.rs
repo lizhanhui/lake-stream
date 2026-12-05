@@ -22,22 +22,46 @@ pub async fn handle_metadata(
         Err(_) => ctx.registry.live_brokers(),
     };
 
-    let brokers: Vec<MetadataResponseBroker> = brokers_list
-        .iter()
-        .map(|b| {
-            let mut item = MetadataResponseBroker::default()
-                .with_node_id(BrokerId(b.broker_id))
-                .with_host(StrBytes::from_string(b.host.clone()))
-                .with_port(b.kafka_port as i32);
-            if api_version >= 1 && !b.rack.is_empty() {
-                item = item.with_rack(Some(StrBytes::from_string(b.rack.clone())));
-            }
-            item
-        })
-        .collect();
+    let vip_mode = ctx
+        .config
+        .advertise_vip
+        .as_deref()
+        .filter(|s| !s.is_empty());
 
-    let replica_ids: Vec<BrokerId> = brokers_list.iter().map(|b| BrokerId(b.broker_id)).collect();
-    let controller_id = ctx.registry.controller_id();
+    let (brokers, replica_ids, controller_id) = if let Some(vip_host) = vip_mode {
+        let vip_port = ctx
+            .config
+            .advertise_vip_port
+            .unwrap_or(ctx.registry.local().kafka_port);
+        let mut item = MetadataResponseBroker::default()
+            .with_node_id(BrokerId(1))
+            .with_host(StrBytes::from_string(vip_host.to_string()))
+            .with_port(vip_port as i32);
+        if api_version >= 1 && !ctx.registry.local().rack.is_empty() {
+            item = item.with_rack(Some(StrBytes::from_string(
+                ctx.registry.local().rack.clone(),
+            )));
+        }
+        (vec![item], vec![BrokerId(1)], 1)
+    } else {
+        let brokers: Vec<MetadataResponseBroker> = brokers_list
+            .iter()
+            .map(|b| {
+                let mut item = MetadataResponseBroker::default()
+                    .with_node_id(BrokerId(b.broker_id))
+                    .with_host(StrBytes::from_string(b.host.clone()))
+                    .with_port(b.kafka_port as i32);
+                if api_version >= 1 && !b.rack.is_empty() {
+                    item = item.with_rack(Some(StrBytes::from_string(b.rack.clone())));
+                }
+                item
+            })
+            .collect();
+        let replica_ids: Vec<BrokerId> =
+            brokers_list.iter().map(|b| BrokerId(b.broker_id)).collect();
+        let controller_id = ctx.registry.controller_id();
+        (brokers, replica_ids, controller_id)
+    };
 
     let mut response_topics = Vec::new();
     match req.topics {
@@ -60,7 +84,7 @@ pub async fn handle_metadata(
             for rt in req_topics {
                 // Lookup by topic_id (v10+) when name is None and topic_id != nil.
                 if rt.name.is_none() && rt.topic_id != Uuid::nil() {
-                    match ctx.catalog.get_topic_by_id(rt.topic_id).await {
+                    match ctx.catalog.get_topic_by_id_fresh(rt.topic_id).await {
                         Ok(Some(t)) => response_topics.push(build_topic_metadata(
                             ctx,
                             api_version,
@@ -92,9 +116,13 @@ pub async fn handle_metadata(
                 };
                 let name_str = topic_name.0.as_str();
                 let lookup = if req.allow_auto_topic_creation {
-                    ctx.catalog.get_or_auto_create_topic(name_str).await
+                    match ctx.catalog.get_topic_fresh(name_str).await {
+                        Ok(Some(t)) => Ok(t),
+                        Ok(None) => ctx.catalog.get_or_auto_create_topic(name_str).await,
+                        Err(e) => Err(e),
+                    }
                 } else {
-                    match ctx.catalog.get_topic(name_str).await {
+                    match ctx.catalog.get_topic_fresh(name_str).await {
                         Ok(Some(t)) => Ok(t),
                         Ok(None) => Err(broker_core::errors::UnknownTopicSnafu {
                             topic: name_str.to_string(),
@@ -151,14 +179,25 @@ fn build_topic_metadata(
     topic: &TopicInfo,
     live_replica_ids: &[BrokerId],
 ) -> MetadataResponseTopic {
+    let vip_mode = ctx
+        .config
+        .advertise_vip
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+
     let partitions = topic
         .partitions
         .iter()
         .map(|pm| {
-            let owner = ctx
-                .registry
-                .owner_for_partition(topic.topic_id, pm.partition);
-            let leader = BrokerId(owner.broker_id);
+            let leader = if vip_mode {
+                BrokerId(1)
+            } else {
+                BrokerId(
+                    ctx.registry
+                        .owner_for_partition(topic.topic_id, pm.partition)
+                        .broker_id,
+                )
+            };
             let replicas = if live_replica_ids.is_empty() {
                 vec![leader]
             } else {
@@ -171,7 +210,7 @@ fn build_topic_metadata(
                 .with_replica_nodes(replicas.clone())
                 .with_isr_nodes(replicas);
             if api_version >= 7 {
-                p = p.with_leader_epoch(1);
+                p = p.with_leader_epoch(ctx.log_manager.cached_leader_epoch(pm.stream_id));
             }
             p
         })

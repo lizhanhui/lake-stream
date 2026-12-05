@@ -36,7 +36,11 @@ pub async fn handle_list_offsets(
                                 .with_timestamp(ts)
                                 .with_offset(offset);
                             if api_version >= 4 {
-                                pr = pr.with_leader_epoch(if offset >= 0 { 1 } else { -1 });
+                                pr = pr.with_leader_epoch(if offset >= 0 {
+                                    ctx.log_manager.cached_leader_epoch(stream_id)
+                                } else {
+                                    -1
+                                });
                             }
                             pr
                         }
