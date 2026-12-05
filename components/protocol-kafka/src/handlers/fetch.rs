@@ -98,7 +98,12 @@ pub async fn handle_fetch(
     // so we cannot miss an append racing between the empty fetch and awaiting wakeup.
     let mut watchers: Vec<tokio::sync::watch::Receiver<u64>> = resolved
         .iter()
-        .filter_map(|p| p.target.as_ref().ok().map(|(_, sid)| ctx.log_manager.subscribe(*sid)))
+        .filter_map(|p| {
+            p.target
+                .as_ref()
+                .ok()
+                .map(|(_, sid)| ctx.log_manager.subscribe(*sid))
+        })
         .collect();
 
     loop {
@@ -197,7 +202,13 @@ async fn execute_fetch_pass(
 
                 match ctx
                     .log_manager
-                    .fetch_partition(*stream_id, topic.timestamp_type, 1, item.fetch_offset, budget)
+                    .fetch_partition(
+                        *stream_id,
+                        topic.timestamp_type,
+                        1,
+                        item.fetch_offset,
+                        budget,
+                    )
                     .await
                 {
                     Ok(res) => {
@@ -245,9 +256,10 @@ async fn await_any_watcher(
     if watchers.is_empty() || timeout.is_zero() {
         return false;
     }
-    let futs = watchers
-        .iter_mut()
-        .map(|rx| Box::pin(rx.changed()));
+    let futs = watchers.iter_mut().map(|rx| Box::pin(rx.changed()));
     let race = futures_util::future::select_all(futs);
-    matches!(tokio::time::timeout(timeout, race).await, Ok((Ok(()), _, _)))
+    matches!(
+        tokio::time::timeout(timeout, race).await,
+        Ok((Ok(()), _, _))
+    )
 }

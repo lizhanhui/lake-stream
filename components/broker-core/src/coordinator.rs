@@ -266,13 +266,11 @@ impl GroupEntry {
                 *votes.entry(first_supported.name.clone()).or_insert(0) += 1;
             }
         }
-        candidates
-            .into_iter()
-            .max_by(|a, b| {
-                let va = votes.get(a).copied().unwrap_or(0);
-                let vb = votes.get(b).copied().unwrap_or(0);
-                va.cmp(&vb).then_with(|| b.cmp(a))
-            })
+        candidates.into_iter().max_by(|a, b| {
+            let va = votes.get(a).copied().unwrap_or(0);
+            let vb = votes.get(b).copied().unwrap_or(0);
+            va.cmp(&vb).then_with(|| b.cmp(a))
+        })
     }
 
     fn all_members_joined(&self) -> bool {
@@ -647,9 +645,7 @@ impl GroupCoordinator {
                     });
                 }
                 let common = group.candidate_protocols();
-                if !common.is_empty()
-                    && !input.protocols.iter().any(|p| common.contains(&p.name))
-                {
+                if !common.is_empty() && !input.protocols.iter().any(|p| common.contains(&p.name)) {
                     return Ok(JoinGroupOutput {
                         error_code: ERR_INCONSISTENT_GROUP_PROTOCOL,
                         generation_id: -1,
@@ -1228,17 +1224,19 @@ impl GroupCoordinator {
         match requested {
             None => Ok(committed
                 .into_iter()
-                .map(|((topic, partition), (offset, leader_epoch, metadata))| FetchedOffset {
-                    topic,
-                    partition,
-                    offset,
-                    leader_epoch,
-                    metadata: if metadata.is_empty() {
-                        None
-                    } else {
-                        Some(metadata)
+                .map(
+                    |((topic, partition), (offset, leader_epoch, metadata))| FetchedOffset {
+                        topic,
+                        partition,
+                        offset,
+                        leader_epoch,
+                        metadata: if metadata.is_empty() {
+                            None
+                        } else {
+                            Some(metadata)
+                        },
                     },
-                })
+                )
                 .collect()),
             Some(topics) => {
                 let mut out = Vec::new();
@@ -1275,7 +1273,10 @@ impl GroupCoordinator {
     }
 
     /// Handle Kafka `ListGroups` (v0..v4).
-    pub async fn list_groups(&self, states_filter: &[String]) -> Result<Vec<ListedGroup>, BrokerError> {
+    pub async fn list_groups(
+        &self,
+        states_filter: &[String],
+    ) -> Result<Vec<ListedGroup>, BrokerError> {
         let rows = sqlx::query(
             "SELECT group_id, state, protocol_type FROM broker_consumer_group ORDER BY group_id ASC",
         )

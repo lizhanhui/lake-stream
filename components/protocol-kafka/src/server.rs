@@ -135,7 +135,9 @@ async fn serve_connection(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let _ = stream.set_nodelay(true);
-    ctx.metrics.active_connections.fetch_add(1, Ordering::Relaxed);
+    ctx.metrics
+        .active_connections
+        .fetch_add(1, Ordering::Relaxed);
     let client_host = peer_addr.ip().to_string();
     let max_request_bytes = ctx.config.max_request_bytes;
 
@@ -200,5 +202,7 @@ async fn serve_connection(
         }
     }
 
-    ctx.metrics.active_connections.fetch_sub(1, Ordering::Relaxed);
+    ctx.metrics
+        .active_connections
+        .fetch_sub(1, Ordering::Relaxed);
 }

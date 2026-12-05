@@ -8,9 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use confluent_kafka::admin::{AdminClient, AdminClientConfig, NewTopic};
 use confluent_kafka::common::TopicPartition;
-use confluent_kafka::common::serialization::{
-    StringDeserializer, StringSerializer,
-};
+use confluent_kafka::common::serialization::{StringDeserializer, StringSerializer};
 use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord};
 use extent_node::ExtentNode;
@@ -299,7 +297,10 @@ async fn test_confluent_kafka_e2e_admin_produce_consume_all_codecs() {
         .expect("AdminClient create_topics failed");
 
     let names = admin.list_topics().names().get().await.unwrap();
-    assert!(names.contains(topic_name), "topic missing from list_topics: {names:?}");
+    assert!(
+        names.contains(topic_name),
+        "topic missing from list_topics: {names:?}"
+    );
 
     // Delete and immediately recreate the same topic name to verify clean metadata & stream cleanup.
     admin
@@ -395,7 +396,10 @@ async fn test_confluent_kafka_e2e_admin_produce_consume_all_codecs() {
         }
     }
 
-    assert_eq!(received, expected, "consumed records did not match produced records");
+    assert_eq!(
+        received, expected,
+        "consumed records did not match produced records"
+    );
 
     // Produce 3 more records and poll again so the consumer performs hot-tail Fetches
     // that hit `PartitionExtentCache` directly (0 StreamManager/MySQL calls).
@@ -476,8 +480,18 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
         .call(ApiKey::ApiVersions, 3, &ApiVersionsRequest::default())
         .await;
     assert_eq!(api_resp.error_code, 0);
-    assert!(api_resp.api_keys.iter().any(|k| k.api_key == ApiKey::Produce as i16));
-    assert!(api_resp.api_keys.iter().any(|k| k.api_key == ApiKey::JoinGroup as i16));
+    assert!(
+        api_resp
+            .api_keys
+            .iter()
+            .any(|k| k.api_key == ApiKey::Produce as i16)
+    );
+    assert!(
+        api_resp
+            .api_keys
+            .iter()
+            .any(|k| k.api_key == ApiKey::JoinGroup as i16)
+    );
 
     // CreateTopics v7: 1) LogAppendTime topic, 2) CreateTime topic, 3) invalid cleanup.policy=compact
     let ct_req = CreateTopicsRequest::default().with_topics(vec![
@@ -539,7 +553,10 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
         let pr = &presp.responses[0].partition_responses[0];
         assert_eq!(pr.error_code, 0);
         assert_eq!(pr.base_offset, 0);
-        assert!(pr.log_append_time_ms > 1_700_000_000_000, "expected server LogAppendTime");
+        assert!(
+            pr.log_append_time_ms > 1_700_000_000_000,
+            "expected server LogAppendTime"
+        );
         pr.log_append_time_ms
     });
 
@@ -574,7 +591,10 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
     assert_eq!(decoded.records.len(), 2);
     assert_eq!(decoded.records[0].offset, 0);
     assert_eq!(decoded.records[1].offset, 1);
-    assert_eq!(decoded.records[0].timestamp_type, KafkaTimestampType::LogAppend);
+    assert_eq!(
+        decoded.records[0].timestamp_type,
+        KafkaTimestampType::LogAppend
+    );
 
     // Produce to `ct-topic` with explicit CreateTime timestamps and test ListOffsets (EARLIEST, LATEST, BY_TIMESTAMP).
     let b1 = encode_batch(&[(5000, "a", "1"), (5100, "b", "2")], Compression::None);
@@ -597,7 +617,10 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
     let presp: ProduceResponse = client.call(ApiKey::Produce, 9, &preq).await;
     assert_eq!(presp.responses[0].partition_responses[0].error_code, 0);
     assert_eq!(presp.responses[0].partition_responses[0].base_offset, 0);
-    assert_eq!(presp.responses[0].partition_responses[0].log_append_time_ms, -1);
+    assert_eq!(
+        presp.responses[0].partition_responses[0].log_append_time_ms,
+        -1
+    );
 
     // ListOffsets: EARLIEST (-2) -> 0, LATEST (-1) -> 3, ts=6000 -> offset 2 (ts=9000), ts=99999 -> (-1, -1)
     for (query_ts, expect_off, expect_ts) in [
@@ -618,8 +641,14 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
         let lo_resp: ListOffsetsResponse = client.call(ApiKey::ListOffsets, 6, &lo_req).await;
         let lp = &lo_resp.topics[0].partitions[0];
         assert_eq!(lp.error_code, 0);
-        assert_eq!(lp.offset, expect_off, "ListOffsets({query_ts}) offset mismatch");
-        assert_eq!(lp.timestamp, expect_ts, "ListOffsets({query_ts}) ts mismatch");
+        assert_eq!(
+            lp.offset, expect_off,
+            "ListOffsets({query_ts}) offset mismatch"
+        );
+        assert_eq!(
+            lp.timestamp, expect_ts,
+            "ListOffsets({query_ts}) ts mismatch"
+        );
     }
 
     // ListOffsets by timestamp on LogAppendTime topic
@@ -940,7 +969,12 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
         .call(ApiKey::ListGroups, 4, &ListGroupsRequest::default())
         .await;
     assert_eq!(lg_resp.error_code, 0);
-    assert!(lg_resp.groups.iter().any(|g| g.group_id.0.as_str() == group_id));
+    assert!(
+        lg_resp
+            .groups
+            .iter()
+            .any(|g| g.group_id.0.as_str() == group_id)
+    );
 
     // 6. c2 leaves -> c1's Heartbeat receives REBALANCE_IN_PROGRESS (27), c1 re-joins -> gen2.
     let leave_resp: LeaveGroupResponse = c2
@@ -969,7 +1003,9 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
         .await;
     assert_eq!(hb_rebal.error_code, 27); // REBALANCE_IN_PROGRESS
 
-    let j1_gen2: JoinGroupResponse = c1.call(ApiKey::JoinGroup, 7, &make_join(&m1, b"sub1")).await;
+    let j1_gen2: JoinGroupResponse = c1
+        .call(ApiKey::JoinGroup, 7, &make_join(&m1, b"sub1"))
+        .await;
     assert_eq!(j1_gen2.error_code, 0);
     assert_eq!(j1_gen2.generation_id, gen1 + 1);
     assert_eq!(j1_gen2.members.len(), 1);
@@ -1012,7 +1048,10 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
         )
         .await;
     assert_eq!(of_after.groups[0].error_code, 0);
-    assert_eq!(of_after.groups[0].topics[0].partitions[0].committed_offset, 42);
+    assert_eq!(
+        of_after.groups[0].topics[0].partitions[0].committed_offset,
+        42
+    );
 
     // New JoinGroup on survivor advances generation monotonically (> gen1 + 1).
     let j_fail_init: JoinGroupResponse = fail_cli

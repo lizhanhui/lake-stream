@@ -2820,7 +2820,9 @@ impl ClusterClient {
                 let hwm_hint = res.as_ref().ok().map(|(_, h)| *h);
                 match classify(addr, *role, res) {
                     Ok(Some(out)) => return Ok(out),
-                    Ok(None) => saw_empty_active_secondary = hwm_hint.or(saw_empty_active_secondary),
+                    Ok(None) => {
+                        saw_empty_active_secondary = hwm_hint.or(saw_empty_active_secondary)
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }

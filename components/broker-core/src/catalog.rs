@@ -321,7 +321,10 @@ impl TopicCatalog {
     }
 
     /// Auto-create a topic using broker defaults when enabled, handling concurrent races gracefully.
-    pub async fn get_or_auto_create_topic(&self, name: &str) -> Result<Arc<TopicInfo>, BrokerError> {
+    pub async fn get_or_auto_create_topic(
+        &self,
+        name: &str,
+    ) -> Result<Arc<TopicInfo>, BrokerError> {
         if let Some(t) = self.get_topic(name).await? {
             return Ok(t);
         }
@@ -370,9 +373,10 @@ impl TopicCatalog {
 
     /// Delete a topic by UUID, removing broker metadata and deleting backing LakeStream streams.
     pub async fn delete_topic_by_id(&self, topic_id: Uuid) -> Result<Arc<TopicInfo>, BrokerError> {
-        let info = self.load_topic_by_id(topic_id).await?.ok_or_else(|| {
-            UnknownTopicIdSnafu { topic_id }.build()
-        })?;
+        let info = self
+            .load_topic_by_id(topic_id)
+            .await?
+            .ok_or_else(|| UnknownTopicIdSnafu { topic_id }.build())?;
         self.delete_topic_inner(&info).await?;
         Ok(info)
     }
@@ -457,7 +461,10 @@ impl TopicCatalog {
     }
 
     /// Look up topic by UUID (cache-first with short TTL).
-    pub async fn get_topic_by_id(&self, topic_id: Uuid) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+    pub async fn get_topic_by_id(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
         {
             let guard = self.cache.read();
             if let Some((info, inserted_at)) = guard.by_id.get(&topic_id)
@@ -582,7 +589,10 @@ impl TopicCatalog {
         })))
     }
 
-    async fn load_topic_by_id(&self, topic_id: Uuid) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+    async fn load_topic_by_id(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
         let row = sqlx::query(
             "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
              FROM broker_topic
@@ -641,9 +651,7 @@ impl TopicCatalog {
     fn insert_cache(&self, info: Arc<TopicInfo>) {
         let now = Instant::now();
         let mut guard = self.cache.write();
-        guard
-            .by_name
-            .insert(info.name.clone(), (info.clone(), now));
+        guard.by_name.insert(info.name.clone(), (info.clone(), now));
         guard.by_id.insert(info.topic_id, (info, now));
     }
 

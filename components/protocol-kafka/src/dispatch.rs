@@ -74,11 +74,7 @@ pub async fn dispatch_request(
     let resp_hdr_ver = api_key.response_header_version(api_version);
     let header = RequestHeader::decode(&mut raw, req_hdr_ver)?;
     let correlation_id = header.correlation_id;
-    let client_id = header
-        .client_id
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or("");
+    let client_id = header.client_id.as_ref().map(|s| s.as_str()).unwrap_or("");
 
     let encoded = match api_key {
         ApiKey::Metadata => {

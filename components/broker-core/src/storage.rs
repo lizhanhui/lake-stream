@@ -186,7 +186,10 @@ impl PartitionLogManager {
             })
             .collect();
 
-        let res = self.cluster_client.append_entries(stream_id, &entries).await?;
+        let res = self
+            .cluster_client
+            .append_entries(stream_id, &entries)
+            .await?;
         let base_offset = res.base_offset.0;
         let next_offset = base_offset.saturating_add(res.offset_span as u64);
 
@@ -235,7 +238,10 @@ impl PartitionLogManager {
         max_bytes: usize,
     ) -> Result<FetchPartitionResult, BrokerError> {
         if fetch_offset < 0 {
-            let trim = self.get_or_refresh_trim_offset(stream_id).await.unwrap_or(0);
+            let trim = self
+                .get_or_refresh_trim_offset(stream_id)
+                .await
+                .unwrap_or(0);
             let hwm = self
                 .cluster_client
                 .query_primary_offset(stream_id)
@@ -428,7 +434,11 @@ impl PartitionLogManager {
             .extent_cache_misses_total
             .fetch_add(1, Ordering::Relaxed);
 
-        match self.cluster_client.seek_extent(stream_id, Offset(cursor)).await {
+        match self
+            .cluster_client
+            .seek_extent(stream_id, Offset(cursor))
+            .await
+        {
             Ok(ext_info) => {
                 cache.write().record_extent(ext_info.clone());
                 let (recs, hwm, tail) = self

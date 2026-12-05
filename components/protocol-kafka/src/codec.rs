@@ -65,8 +65,8 @@ pub fn encode_kafka_response<M: Encodable>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kafka_protocol::messages::api_versions_response::ApiVersion;
     use kafka_protocol::messages::ApiVersionsResponse;
+    use kafka_protocol::messages::api_versions_response::ApiVersion;
     use kafka_protocol::protocol::Decodable;
 
     #[tokio::test]

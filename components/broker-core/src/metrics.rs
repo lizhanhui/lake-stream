@@ -77,7 +77,10 @@ impl BrokerMetrics {
             "lake_broker_fetch_bytes_total {}",
             self.fetch_bytes_total.load(Ordering::Relaxed)
         );
-        let _ = writeln!(out, "# TYPE lake_broker_fetch_long_poll_wakeups_total counter");
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_fetch_long_poll_wakeups_total counter"
+        );
         let _ = writeln!(
             out,
             "lake_broker_fetch_long_poll_wakeups_total {}",

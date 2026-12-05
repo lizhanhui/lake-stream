@@ -1590,7 +1590,14 @@ impl StreamManagerStore {
                     async move {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(200),
-                            seal_extent_node_pooled(&pool, &addr, stream_id, epoch, eid, start_offset),
+                            seal_extent_node_pooled(
+                                &pool,
+                                &addr,
+                                stream_id,
+                                epoch,
+                                eid,
+                                start_offset,
+                            ),
                         )
                         .await;
                     }

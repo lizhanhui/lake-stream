@@ -74,8 +74,11 @@ pub fn parse_and_validate_record_batches(
         }
 
         let slice = &raw[pos..];
-        let batch_length =
-            i32::from_be_bytes(slice[OFF_BATCH_LENGTH..OFF_BATCH_LENGTH + 4].try_into().unwrap());
+        let batch_length = i32::from_be_bytes(
+            slice[OFF_BATCH_LENGTH..OFF_BATCH_LENGTH + 4]
+                .try_into()
+                .unwrap(),
+        );
         if batch_length < (RECORD_BATCH_V2_HEADER_LEN - 12) as i32 {
             return InvalidRecordBatchSnafu {
                 message: format!("invalid batchLength {batch_length} (< 49)"),
@@ -119,8 +122,11 @@ pub fn parse_and_validate_record_batches(
             .fail();
         }
 
-        let attributes =
-            u16::from_be_bytes(slice[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].try_into().unwrap());
+        let attributes = u16::from_be_bytes(
+            slice[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2]
+                .try_into()
+                .unwrap(),
+        );
         let compression = attributes & ATTR_COMPRESSION_MASK;
         if compression > 4 {
             return InvalidRecordBatchSnafu {
@@ -180,14 +186,12 @@ pub fn parse_and_validate_record_batches(
             0
         };
 
-        let offset_span = (last_offset_delta as u32)
-            .checked_add(1)
-            .ok_or_else(|| {
-                InvalidRecordBatchSnafu {
-                    message: "lastOffsetDelta overflow",
-                }
-                .build()
-            })?;
+        let offset_span = (last_offset_delta as u32).checked_add(1).ok_or_else(|| {
+            InvalidRecordBatchSnafu {
+                message: "lastOffsetDelta overflow",
+            }
+            .build()
+        })?;
 
         batches.push(ValidatedRecordBatch {
             raw: raw.slice(pos..pos + batch_total_len),
@@ -235,9 +239,11 @@ pub fn patch_record_batch_for_fetch(
     batch[OFF_LEADER_EPOCH..OFF_LEADER_EPOCH + 4].copy_from_slice(&leader_epoch.to_be_bytes());
 
     if timestamp_type == TimestampType::LogAppendTime {
-        let attrs =
-            u16::from_be_bytes(batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].try_into().unwrap())
-                | ATTR_TIMESTAMP_TYPE_BIT;
+        let attrs = u16::from_be_bytes(
+            batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2]
+                .try_into()
+                .unwrap(),
+        ) | ATTR_TIMESTAMP_TYPE_BIT;
         batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].copy_from_slice(&attrs.to_be_bytes());
         batch[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
             .copy_from_slice(&log_append_time_ms.to_be_bytes());
@@ -423,7 +429,11 @@ mod tests {
         assert_eq!(info.len(), 1);
         assert_eq!(info[0].min_offset, 100);
         assert_eq!(info[0].timestamp_type, KafkaTimestampType::LogAppend);
-        let max_ts = i64::from_be_bytes(patched[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8].try_into().unwrap());
+        let max_ts = i64::from_be_bytes(
+            patched[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(max_ts, 1_800_000_000_999);
         // Full decode also succeeds
         let decoded = RecordBatchDecoder::decode(&mut patched).unwrap();
