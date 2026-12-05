@@ -16,8 +16,11 @@ use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
 
-/// Buffer capacity for hot-path TCP FramedRead / FramedWrite codecs (64 KiB).
-const CODEC_BUFFER_CAPACITY: usize = 64 * 1024;
+/// Buffer capacity for hot-path TCP FramedRead / FramedWrite codecs (128 KiB,
+/// large enough to decode 16×4 KiB auto-coalesced `AppendBatch` / `ForwardBatch`
+/// frames without `BytesMut::reserve_inner` reallocation while keeping per-connection
+/// L2 cache footprint compact).
+const CODEC_BUFFER_CAPACITY: usize = 128 * 1024;
 
 /// Sample 1 in every 1024 hot-path data-plane operations (`Append`, `Forward`, `Watermark`)
 /// so the fast path incurs only a single counter increment + bitmask while still emitting

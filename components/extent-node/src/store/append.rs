@@ -615,29 +615,33 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
 
-        // Pre-validate batch framing and per-entry max_extent_capacity before touching
+        // Pre-validate batch framing and per-entry max_extent_capacity once before touching
         // the active extent so oversized entries fail immediately without triggering
-        // unnecessary rollovers or non-atomic partial batch commits (CRB-003).
+        // unnecessary rollovers or non-atomic partial batch commits (CRB-003), while avoiding
+        // duplicate header validation inside `append_entries_batch_prevalidated`.
         let (_, max_cap, _) = stream.capacity_bounds();
-        if let Err(e) = crate::extent::Extent::validate_batch_entry_sizes(
+        let (total_span, client_max_ts) = match crate::extent::Extent::validate_batch_entry_sizes(
             &raw_payload,
             entry_count,
             max_cap as usize,
         ) {
-            let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
-                ExtentId(0),
-                ErrorCode::InternalError,
-                &e.to_string(),
-            );
-            if let Some(ref tx) = response_tx {
-                let _ = tx.try_send(err);
-                return (None, false);
+            Ok(v) => v,
+            Err(e) => {
+                let err = Frame::append_ack_error(
+                    request_id,
+                    stream_id,
+                    epoch,
+                    ExtentId(0),
+                    ErrorCode::InternalError,
+                    &e.to_string(),
+                );
+                if let Some(ref tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return (None, false);
+                }
+                return (Some(err), false);
             }
-            return (Some(err), false);
-        }
+        };
 
         let _transition = self.role_transition.read().unwrap();
         let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
@@ -664,7 +668,14 @@ impl ExtentNodeStore {
         let is_standalone = replica.is_standalone();
         let append_res = stream.with_active_extent(|ext| {
             let eid = ext.id;
-            match ext.append_entries_batch(&raw_payload, entry_count, ts_type, log_append_ts) {
+            match ext.append_entries_batch_prevalidated(
+                &raw_payload,
+                entry_count,
+                total_span,
+                client_max_ts,
+                ts_type,
+                log_append_ts,
+            ) {
                 Ok(res) => {
                     let arena_slice = if is_standalone {
                         None
@@ -685,9 +696,11 @@ impl ExtentNodeStore {
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream)
                     && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
                         let eid = ext.id;
-                        match ext.append_entries_batch(
+                        match ext.append_entries_batch_prevalidated(
                             &raw_payload,
                             entry_count,
+                            total_span,
+                            client_max_ts,
                             ts_type,
                             log_append_ts,
                         ) {
