@@ -134,3 +134,44 @@ Executed with `benches/kafka_cluster.rs` using **`confluent-kafka` `1.1.0`** (`A
     BENCH_COMPRESSION=lz4 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=60 \
     cargo bench --bench kafka_cluster
   ```
+
+---
+
+## 7. 3-Node Cross-AZ Kafka Cluster (`kafka_cluster`, `RF=3`, `StorageClass::S3`)
+
+Executed with `benches/kafka_cluster.rs` (`confluent-kafka` `1.1.0`, `acks=all`, `enable.idempotence=false`, `linger.ms=0`, `max.in.flight.requests.per.connection=16`, `fetch.max.bytes=1 MiB`, `fetch.min.bytes=1`, `fetch.max.wait.ms=50`, `max.poll.records=4096`) against a **3-node cross-AZ cluster** serving a **1-partition, 3-replica (`RF=3`, `StorageClass::S3`, v4 SST + `s3_compression = "lz4"`)** topic for `25s` per case (`0` client errors and `0` client reconnects across every case):
+
+- **`tx1.dev` (`9.134.132.135`, `az-1`):** MySQL 8 (`:3306`), `StreamManager` (`:9800`), `en-tx1` (`:9801`), `lake-broker` id=1 (`:9092`), local Silo S3 (`127.0.0.1:9000`, custom credentials)
+- **`tx2.dev` (`9.134.135.80`, `az-2`):** `en-tx2` (`:9801`), `lake-broker` id=2 (`:9092`), local Silo S3 (`127.0.0.1:9100`, custom credentials)
+- **`tx3.dev` (`21.6.29.178`, `az-3`):** `en-tx3` (`:9801`), `lake-broker` id=3 (`:9092`), local Silo S3 (`127.0.0.1:9000`, custom credentials)
+- **Bootstrap:** `9.134.132.135:9092,9.134.135.80:9092,21.6.29.178:9092` (benchmark client on `tx1.dev`)
+
+### Single-Partition `RF=3` S3 Matrix (Local Silo S3 per Host vs. Shared Silo on `tx1`, 25s/case)
+
+| Case (`RF=3`, `StorageClass::S3`) | Mode / Topology | Payload / `batch.size` / Codec | Role | Local Silo rec/s (MB/s) | Avg / p50 / p99 | p99.9 | E2E Avg / p50 / p99 | Epochs / S3 Flushed | Shared Silo on `tx1` Comparison |
+|---|---|---|---|---:|---|---:|---|---|---|
+| **1. Unbatched Produce** | `produce` (`4p`, `pipe=16`) | `1 KiB` / `1 B` / `none` | Produce | **`48,518`** (`47.38 MB/s`) | **`1.1 ms` / `1.1 ms` / `2.1 ms`** | `5.1 ms` | — | `1` / `10/10` | `40,470` (`39.5 MB/s`), `1.4 ms` avg (**`+19.9%`**, avg `-21%`) |
+| **2. Batched Produce** | `produce` (`4p`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce | **`102,460`** (`100.06 MB/s`) | `9.9 ms` / `8.4 ms` / `20.4 ms` | `216.3 ms` | — | `3` / `19/19` | `106,927` (`104.4 MB/s`), `6` epochs, max `427 ms → 232 ms` |
+| **3. Balanced `both` (`none`)** | `both` (`1p + 1c`, `pipe=64`) | `1 KiB` / `16 KiB` / `none` | Produce | **`52,095`** (`50.87 MB/s`) | **`1.2 ms` / `1.1 ms` / `1.6 ms`** | `4.2 ms` | — | `1` / `10/10` | `84,337` (`82.4 MB/s`), `671 µs` avg / `982 µs` p99, E2E **`991 µs` avg / `1.5 ms` p99** (`1` epoch, `12/12` S3)* |
+| | | | Consume | **`52,093`** (`50.87 MB/s`) | **`1.0 ms` / `1.0 ms` / `1.4 ms`** | `3.8 ms` | **`2.1 ms` / `2.1 ms` / `3.0 ms`** (`1.30M`) | | |
+| **4. High-Load `both` (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce / Consume | `~65.8k` / `~65.5k` (`64 MB/s` @ 5s) | `14.7 ms` / `6.9 ms` / `218 ms` | `222 ms` | `62.3 ms` / `289 ms` (5s) | **`1`** / `11/11` | `64.1k` / `36.0k` lagging, **`4 → 1` epochs** |
+| **5. Batched `both` (`lz4`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `lz4` | Produce | **`767,850`** (`749.85 MB/s`) | **`1.0 ms` / `993 µs` / `2.2 ms`** | `6.7 ms` | — | `1` / `6/6` | `862,757` (`842.5 MB/s`), `844 µs` avg; **E2E nearly 2× faster** (`12.9 ms → 7.5 ms` avg, `33.1 ms → 21.8 ms` p99) |
+| | | | Consume | **`767,707`** (`749.71 MB/s`) | **`2.8 ms` / `2.4 ms` / `6.5 ms`** | `9.2 ms` | **`7.5 ms` / `5.7 ms` / `21.8 ms`** (`19.19M`) | | |
+| **6. Batched 4 KiB (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `4 KiB` / `64 KiB` / `none` | Produce | `20,405` (`79.71 MB/s`) | `49.7 ms` / `20.9 ms` / `397.8 ms` | `685.6 ms` | — | `5` / `26/26` | `19,943` (`77.9 MB/s`), E2E avg `6.21 s → 3.56 s` |
+| | | | Consume | `11,612` (`45.36 MB/s`) | `11.8 ms` / `10.5 ms` / `32.2 ms` | `47.1 ms` | `3.56 s` / `2.67 s` / `10.69 s` | | |
+| **7a. Sequential Scan (`none`)** | `consume` (`1c`, Case 3 data) | `1 KiB` / `16 KiB` / `none` | Consume | **`153,415`** (`149.82 MB/s`) | **`6.2 ms` / `6.2 ms` / `7.3 ms`** | `33.2 ms` | — *(hot + local S3)* | — | `101,210` (`98.8 MB/s`), `9.5 ms` avg / `17.4 ms` p99 (**`+51.6%`**, p99 `-58%`) |
+| **7b. Sequential Scan (`lz4`)** | `consume` (`1c`, Case 5 data) | `1 KiB` / `16 KiB` / `lz4` | Consume | **`1,059,325`** (`1,034.50 MB/s` uncomp.) | **`3.5 ms` / `3.2 ms` / `8.7 ms`** | `22.6 ms` | — *(hot + local S3)* | — | `1,083,885` (`1,058.5 MB/s` uncomp.), `3.4 ms` avg |
+
+*\*Case 3 throughput (`52.1k` vs `84.3k rec/s`) varies with broker-to-primary locality: when the Kafka client routes to a stateless `lake-broker` co-located with the partition's Primary `ExtentNode` (or on `tx1` with `0.18 ms` RTT to `en-tx3`), round-trip latency drops to `671 µs` Produce / `991 µs` E2E (`1.5 ms` p99); routing across an intermediate broker adds one LAN RTT hop (`~0.3 ms`), yielding `1.2 ms` Produce / `2.1 ms` E2E (`3.0 ms` p99).*
+
+### Bottleneck Analysis (3-Node Cross-AZ `RF=3` S3)
+
+1. **Impact of removing cross-node S3 traffic (Local Silo S3 per host):**
+   - Moving each `ExtentNode`'s S3 target from the shared Silo on `tx1` to a local Silo S3 container eliminated cross-host S3 PUT traffic competing on the `tx1 ↔ tx2/tx3` NICs. This lifted unbatched RF=3 produce **`+19.9%`** (`40.5k → 48.5k rec/s`, avg `1.4 ms → 1.1 ms`), boosted sequential uncompressed reads **`+51.6%`** (`98.8 MB/s → 149.8 MB/s`, saturating the `1.15 Gbps` / `143.8 MB/s` single-flow LAN TCP ceiling while cutting p99 poll latency `-58%` to `7.3 ms`), eliminated epoch churn on high-load `1 KiB` `both` (`4 → 1` epoch), and nearly halved `lz4` E2E latency (`12.9 ms → 7.5 ms` avg).
+2. **Why high-load uncompressed RF=3 writes (Cases 2 & 6) still cap around `~100 MB/s` with `~216 ms` p99.9 spikes:**
+   - Even with zero cross-node S3 traffic, an uncompressed single-partition RF=3 write traverses **three network hops**: `client (tx1) → stateless lake-broker → Primary ExtentNode → 2 Secondary ExtentNodes`.
+   - Under `RF=3` hedged quorum, the Primary ACKs as soon as the faster secondary (`tx1 ↔ tx3`, `0.18 ms` RTT) responds, allowing ingress to outpace the slower `tx1 ↔ tx2` single-flow TCP ceiling (`1.15 Gbps` / `143.8 MB/s`). Once the slower secondary's `32 MiB` bounded `DownstreamSender` buffer fills (`extent_node::stream: downstream channel full`), the Primary drops forward frames to that secondary, triggering quarantine and a proactive `HealReplica` epoch seal (`3–5` epochs in 25s, producing the `~216 ms` tail spikes). Throughout every live epoch seal, `confluent-kafka` transparently retried with **`0` client errors, `0` reconnects, and `100%` (`82/82`) S3 extent flush completion**.
+3. **Why `lz4` compression (Cases 5 & 7b) completely removes the wire bottleneck:**
+   - Because `lake-broker` validates `RecordBatch` v2 CRC32C headers and stores compressed batches verbatim **without decompressing**, cross-AZ wire bandwidth drops by an order of magnitude. Single-partition RF=3 live produce + consume scales to **`768k–863k rec/s` (`750–843 MB/s` uncompressed)** at **`~0.84–1.0 ms` avg Produce latency** (`1` single epoch, `0` HealReplica bumps), and sequential catch-up reads sustain **`1.06–1.08M rec/s` (`1.03–1.06 GB/s` uncompressed)** across hot cache and S3 v4 SST extents.
+4. **Stateless broker hop locality:**
+   - Because any stateless `lake-broker` can serve any partition, routing a client to a broker co-located with the partition's Primary `ExtentNode` (or using rack-aware / primary-local routing) avoids an extra cross-AZ hop between `lake-broker` and Primary `ExtentNode` — cutting balanced uncompressed `both` E2E latency in half (`2.1 ms → 991 µs` avg, `3.0 ms → 1.5 ms` p99).
