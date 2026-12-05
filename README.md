@@ -15,12 +15,12 @@ The core storage engine uses a **pre-allocated contiguous arena** with a **pipel
 - **Leader election** via `AtomicU64::fetch_add` — the first writer becomes the active writer (leader); concurrent writers delegate their payloads to the leader via a lock-free channel.
 - **Single-writer append** — the leader uses plain `load`/`store` on cursors (no contention, no spin-wait), then batch-drains all queued follower payloads, amortizing synchronization cost across the group.
 - **No cache-line bouncing** — followers push to an unbounded channel and return immediately; only the leader touches arena cursors.
-- Internal compressed index (`AtomicU32` pointers) enables **O(1) random reads** at ~950M lookups/sec.
-- **Zero-copy reads** via `Bytes::slice` into the arena buffer.
-- **Chunk-compressed S3 flush** -- sealed extents are encoded with sparse index and independently compressible 64-record chunks (zstd/lz4) for random-access S3 range reads. Multipart upload for large extents (parallel part uploads with per-part retry).
-- **Per-stream StorageClass** -- S3 (durable, eviction only after flush) or Memory (ephemeral, eviction on cache limit). S3 backpressure redirects writes to healthy nodes when flush is blocked.
-
-Micro-benchmark: ~230M appends/sec single-threaded, ~10ns per append.
+- **Universal 16-byte variable-stride entry format (`ENTRY_HEADER_SIZE = 16`)** — `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]` shared identically across `AppendBatch`, `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks, storing both stride-1 MQTT/native records (`offset_span = 1`) and opaque Kafka `RecordBatch`es (`offset_span = lastOffsetDelta + 1`) zero-copy without decompression.
+- **Per-stream `TimestampType` (`LogAppendTime` vs `CreateTime`)** — enforces server-assigned monotonic timestamps or verbatim client timestamps (including Unix epoch `0` and out-of-order values) with exact first-match `ListOffsets` / `lookup_timestamp` semantics via O(1) `first_timestamp_ms` shortcuts and consistent-snapshot `SeekTimestamp`.
+- **Interleaved 4 KiB byte-sparse dual index (`SparseExtentIndex`)** — heap-allocated `Box<[(AtomicU64, AtomicU64)]>` (32 KiB for 8 MiB extents, 1 MiB max for 256 MiB extents, 1 ns `reset()`, zero `mmap`/VMAs) serving floor-aligned offset lookups (`O(log S)` + `<= 4 KiB` walk, `0` scan steps for `>= 4 KiB` batches) and lock-free timestamp lookups (`O(log S)` when monotonic, `<= 2` spans / `<= 8 KiB` worst-case scan under out-of-order `CreateTime`).
+- **Zero-copy reads** via `Bytes::slice` into the arena buffer, with `max_offset` / `max_bytes` byte-budgeted reads (`ClusterClient::read_bytes`).
+- **RocksDB-style v4 SST S3 flush** — sealed extents are encoded into byte-targeted `128 KiB` Data Blocks (auto-bypassing compression for incompressible/pre-compressed payloads; `zstd`/`lz4`/`none`) with 5-byte block trailers, dual sparse indices (`OffsetIndexBlock` + per-block max `TimeIndexBlock`), and a fixed 128-byte EOF footer enabling 1-IOPS suffix prefetch and bounded cold reads/lookups (`<= 1`–`2` Data Block GETs). Multipart upload for large extents (parallel part uploads with per-part retry).
+- **Per-stream StorageClass** — S3 (durable, eviction only after flush) or Memory (ephemeral, eviction on cache limit). S3 backpressure redirects writes to healthy nodes when flush is blocked.
 
 ### Broadcast Replication
 
@@ -122,58 +122,56 @@ Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv
 
 ### Micro-benchmark (`ExtentNodeStore::handle_frame`, RF=1, single-threaded)
 
-`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path at `9dbc2c4`: `papaya` stream & `sealed_epochs` lookup, epoch check, leader election, arena write, incremental CRC32, and `AppendAck` creation):
+`cargo bench -p extent-node --bench store_append` (full `handle_frame(Append)` path on `v0.16.0`: `papaya` stream & `sealed_epochs` lookup, epoch check, leader election, universal 16-byte arena write, interleaved `SparseExtentIndex`, incremental CRC32, and `AppendAck` creation):
 
 | Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
 |---------|------------------|--------------------|--------------------|
-| 64 B | **1.59 µs** | ~628k ops/s | 38.3 MiB/s |
-| 256 B | **1.63 µs** | ~615k ops/s | 150.2 MiB/s |
-| 1 KiB | **1.92 µs** | ~520k ops/s | 507.9 MiB/s |
-| 4 KiB | **3.24 µs** | ~309k ops/s | **1.18 GiB/s** |
-
-Raw lock-free arena operations (without RPC/store framing): ~230M appends/sec single-threaded (~10ns/append) and ~950M compressed `AtomicU32` index lookups/sec.
+| 64 B | **1.68 µs** | ~595k ops/s | 36.3 MiB/s |
+| 256 B | **1.71 µs** | ~585k ops/s | 142.7 MiB/s |
+| 1 KiB | **2.00 µs** | ~500k ops/s | 489.3 MiB/s |
+| 4 KiB | **3.53 µs** | ~283k ops/s | **1.08 GiB/s** |
 
 ### End-to-end Loopback (`pipeline_append` & `concurrent_multi_stream`, RF=2 broadcast replication)
 
-`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs at `9dbc2c4`: 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
+`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs on `v0.16.0` (`f31a094` / `9a01e1b`): 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
-| Benchmark | Payload | Run | Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
-|-----------|---------|-----|-----------------------|---------------|-------------|-----|-------|------------|
-| `pipeline_append` (4×16) | **1 KiB** | 20s | **342,595 ops/s (334.57 MB/s)** (`366.8k` steady) | **375,331 ops/s (366.53 MB/s)** | **172 µs** (`156–163 µs` steady) | **242–257 µs** | **276–309 µs** | **417–438 µs** |
-| `pipeline_append` (4×16) | **4 KiB** | 20s | **183,232 ops/s (715.75 MB/s)** steady | **183,362 ops/s (716.26 MB/s)** | **335–336 µs** | **455–463 µs** | **508–563 µs** | **931 µs – 1.1 ms** |
-| `concurrent_multi_stream` (8×4, pipe=2) | **1 KiB** | 15s | **179,736 ops/s (175.52 MB/s)** (`2.79M` appends) | **183,623 ops/s (179.32 MB/s)** | **342 µs** | **634 µs** | **1.5 ms** | **2.4–2.6 ms** |
-| `concurrent_multi_stream` (32×4, pipe=2) | **1 KiB** | 15s | **290,946 ops/s (284.13 MB/s)** (`4.34M` appends) | **294,634 ops/s (287.73 MB/s)** | **882 µs** | **2.0 ms** | **3.0 ms** | **3.5–4.2 ms** |
+| Benchmark | Payload | Run | Steady / Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
+|-----------|---------|-----|--------------------------------|---------------|-------------|-----|-------|------------|
+| `pipeline_append` (4×16) | **1 KiB** | 15s | **370,158 ops/s (361.5 MB/s)** steady | **373,510 ops/s (364.8 MB/s)** | **156–159 µs** | **245–249 µs** | **283–288 µs** | **426–473 µs** |
+| `pipeline_append` (4×16) | **4 KiB** | 20s | **184,158 ops/s (719.4 MB/s)** steady | **185,024 ops/s (722.8 MB/s)** | **331–333 µs** | **450–461 µs** | **496–515 µs** | **847–970 µs** |
+| `concurrent_multi_stream` (8×4, pipe=2) | **1 KiB** | 15s | **188,213 ops/s (183.8 MB/s)** active | **194,806 ops/s (190.2 MB/s)** | **337 µs** | **556 µs** | **1.3 ms** | **0.96–3.4 ms** |
+| `concurrent_multi_stream` (32×4, pipe=2) | **1 KiB** | 15s | **287,640 ops/s (280.9 MB/s)** active | **297,213 ops/s (290.3 MB/s)** | **886 µs** | **2.0 ms** | **3.0 ms** | **3.7–7.0 ms** |
 
-End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 64 KiB codec buffers, unified FlatBuffers control-plane metadata (`bulk_payload` exclusively for zero-copy user data), `mmap`-backed `ExtentIndex`, pool recycling, lock-free `forward_quarantine` & `sealed_epochs`, and Fibonacci-mixed `IdentityHasher` — lifted 1 KiB loopback throughput from `130.3k` to **`342.6k ops/s`** (**+163% / 2.63×**, peaking at **`375.3k ops/s`** with **`417–438 µs`** steady max) and 4 KiB steady throughput to **`715.8 MB/s`**, while cutting 1 KiB avg latency from `453 µs` to **`156–172 µs`** (**-62%**) and p99.9 latency from `1.2 ms` to **`276–309 µs`** (**-74%+**).
+End-to-end hot-path & write-protocol optimizations — `fastrace` + `logforth` telemetry, lock-free `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, fused single-pass `append_entries_batch_prevalidated`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, Primary watermark coalescing + `fastant::Instant` `AckQueue`, zero-copy scatter-gather `writev` transmit, 128 KiB codec buffers, unified FlatBuffers control-plane metadata (`bulk_payload` exclusively for zero-copy user data), interleaved heap `SparseExtentIndex`, pool recycling, lock-free `forward_quarantine` & `sealed_epochs`, and Fibonacci-mixed `IdentityHasher` — lifted 1 KiB steady loopback throughput from `130.3k` to **`370.2k ops/s`** (**+184% / 2.84×**, peaking at **`373.5k ops/s`** with **`1.4 ms`** overall max) and 4 KiB steady throughput to **`719.4 MB/s`**, while cutting 1 KiB avg latency from `453 µs` to **`156–159 µs`** (**-65%**) and p99.9 latency from `1.2 ms` to **`283–288 µs`** (**-76%**).
 
 ### Multi-Node Cross-Machine S3 Cluster (`pipeline_append_cluster` & `concurrent_multi_stream_cluster`)
 
-Measured across **2-node** and **3-node** Linux clusters (`Intel Xeon Platinum 8255C` 16 vCPU + `Intel Xeon Gold 6133` 8 vCPU + `AMD EPYC 7K62` 8 vCPU; `0.18–0.35 ms` full-mesh LAN RTT; local PGSTY Silo / MinIO S3 containers; `StorageClass::S3`, `s3_compression = "none"`, `downstream_conns_per_peer = 4`, `s3_flush_concurrency = 4`):
+Measured across **2-node** and **3-node** Linux clusters (`Intel Xeon Platinum 8255C` 16 vCPU + `Intel Xeon Gold 6133` 8 vCPU + `AMD EPYC 7K62` 8 vCPU; `0.18–0.35 ms` full-mesh LAN RTT; local PGSTY Silo S3 containers; `StorageClass::S3`, v4 SST format, `s3_compression = "none"`, `downstream_conns_per_peer = 4`, `s3_flush_concurrency = 4`):
 
 #### 3-Node `RF ∈ {1, 2, 3} × {1 KiB, 4 KiB}` Matrix (30s sustained per cell)
 
 | Workload | Payload | RF | Sustained ops/s | Sustained MB/s | Peak 5s | Avg / p99 Latency | S3 Flushed |
 |----------|---------|---:|-----------------|----------------|---------|-------------------|------------|
 | Single-stream (1 primary) | **1 KiB** | **1** | `180,039` | `175.8 MB/s` | `282.6k` (`276.0 MB/s`) | `124 µs` / `281 µs` | `24` (256 MiB) |
-| Single-stream (1 primary) | **1 KiB** | **2** | `65,533` | `64.0 MB/s` | `66.7k` (`65.1 MB/s`) | `962 µs` / `1.2 ms` | `11` (256 MiB) |
-| Single-stream (1 primary) | **1 KiB** | **3** | **`143,041`** | **`139.7 MB/s`** | **`149.0k` (`145.5 MB/s`)** | **`435 µs` / `724 µs`** | `20` (256 MiB) |
+| Single-stream (1 primary) | **1 KiB** | **2** | `69,100` | `67.5 MB/s` | `70.9k` (`69.2 MB/s`) | `907 µs` / `1.2 ms` | `10` (256 MiB) |
+| Single-stream (1 primary) | **1 KiB** | **3** | **`133,800`** | **`130.6 MB/s`** | **`140.4k` (`137.1 MB/s`)** | **`462 µs` / `753 µs`** | `16` (256 MiB) |
 | Single-stream (1 primary) | **4 KiB** | **1** | `45,760` | `178.7 MB/s` | `65.1k` (`254.1 MB/s`) | `224 µs` / `457 µs` | `25` (256 MiB) |
 | Single-stream (1 primary) | **4 KiB** | **2** | `34,677` | `135.5 MB/s` | `35.4k` (`138.1 MB/s`) | `1.8 ms` / `2.4 ms` | `19` (256 MiB) |
-| Single-stream (1 primary) | **4 KiB** | **3** | **`41,396`** | **`161.7 MB/s`** | **`52.2k` (`203.8 MB/s`)** | **`1.2 ms` / `5.6 ms`** | `23` (256 MiB) |
+| Single-stream (1 primary) | **4 KiB** | **3** | **`39,100`** | **`152.6 MB/s`** | **`52.7k` (`205.8 MB/s`)** | **`1.2 ms` / `5.4 ms`** | `30` (256 MiB) |
 | **9-stream (`3 + 3 + 3` primaries)** | **1 KiB** | **1** | **`512,981`** | **`501.0 MB/s`** | — | `163–269 µs` / `0.5–2.2 ms` | `233` (64 MiB) |
-| **9-stream (`3 + 3 + 3` primaries)** | **1 KiB** | **2** | **`388,990`** | **`379.9 MB/s`** | — | `556–892 µs` / `2.0–3.1 ms` | `182` (64 MiB) |
-| **9-stream (`3 + 3 + 3` primaries)** | **1 KiB** | **3** | **`295,186`** | **`288.3 MB/s`** (`864.8 MB/s` repl.) | `324.6k` (`317.0 MB/s`) | `0.88–1.2 ms` / `3.3–4.5 ms` | `138` (64 MiB) |
+| **9-stream (`3 + 3 + 3` primaries)** | **1 KiB** | **2** | **`385,746`** | **`376.7 MB/s`** | — | `494–942 µs` / `0.82–1.7 ms` | `182` (64 MiB) |
+| **9-stream (`3 + 3 + 3` primaries)** | **1 KiB** | **3** | **`285,148`** | **`278.5 MB/s`** (`835.4 MB/s` repl.) | — | `0.92–1.1 ms` / `2.4–3.5 ms` | `151` (64 MiB) |
 | **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **1** | **`130,050`** | **`508.0 MB/s`** | — | `230–386 µs` / `0.5–2.9 ms` | `228` (64 MiB) |
-| **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **2** | **`118,472`** | **`462.8 MB/s`** | **`540.3 MB/s`** | `1.6–2.6 ms` / `5.2–5.9 ms` | `443` (32 MiB) |
-| **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **3** | **`104,347`** | **`407.6 MB/s`** | **`464.6 MB/s`** (`1.22 GB/s` repl.) | `2.7 ms` / `8.6–9.9 ms` | `390` (32 MiB) |
+| **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **2** | **`120,297`** | **`469.9 MB/s`** | — | `1.5–2.6 ms` / `5.6–6.6 ms` | `451` (32 MiB) |
+| **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **3** | **`106,940`** | **`417.7 MB/s`** (`1.25 GB/s` repl.) | — | `2.6–2.7 ms` / `8.1–9.9 ms` | `437` (32 MiB) |
 
-Key cluster-level optimizations and live failover behavior validated on this testbed (see [docs/profiling.md](docs/profiling.md) for 2-node comparisons, root-cause breakdowns, and failover logs):
-- **RF=3 hedged quorum advantage:** Single-stream RF=3 runs **2.2× faster** at **-55% avg latency** than RF=2 (`143k` vs `65.5k ops/s`, `435 µs` vs `962 µs` at 1 KiB) because broadcast quorum ACKs on `Primary + fastest 1 of 2 secondaries`.
-- **Demand-paged `mmap` `ExtentIndex` + pool recycling + async standby pre-allocation** reduced 256 MiB Primary `seal_and_create` from `~92 ms` to **`2–8 µs`**, Secondary `ForwardInitExtent` from `~92 ms` to **`0.16–0.60 ms`**, and physical ExtentNode RSS by **~50%** (`~2.6 GiB → ~1.3 GiB`).
-- **Off-lock `spawn_blocking` single-allocation S3 encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
-- **Byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard) + lock-free `forward_quarantine` (`e1f0f2e`):** Eliminated slow-secondary `BytesMut` slab pinning under RF=3, cutting peak `RF=3 @ 4 KiB` ExtentNode RSS by **-83%** (`10.46 GiB → 1.79 GiB`) and `RF=3 @ 1 KiB` RSS by **-35%** (`4.92 GiB → 3.19 GiB`) while achieving **`295.2k ops/s`** (`0` errors) on 9-stream RF=3 @ 1 KiB and **`462.8 MB/s`** (`540.3 MB/s` peak) on 9-stream RF=2 @ 4 KiB.
-- **4-way sharded `DownstreamPool` + 4-way concurrent `s3_flusher` + primary-balanced `Allocator` + self-healing backpressure recovery** scaled 9-stream RF=2 to **`389k ops/s` (`380 MB/s`)** at 1 KiB and **`462.8 MB/s`** (`540.3 MB/s` peak) at 4 KiB, and 9-stream RF=3 to **`407.6 MB/s`** logical (**`1.22 GB/s`** replicated).
-- **Live 3-node RF=3 `SIGKILL` failover:** Single-stream Primary `SIGKILL` failed over in **`12 ms`** via strict intersecting RF=3 seal quorum (`2/2` surviving secondaries), reconciled all autonomous extents with **0 offset gaps**, and DR-flushed all pre-crash extents to S3; 9-stream `SIGKILL` kept unaffected primaries running on `epoch = 0` uninterrupted while failing over affected streams smoothly at `165–184k ops/s` with **0 offset gaps** across 160 extents.
+Key cluster-level optimizations and live failover/chaos behavior validated on this testbed (see [docs/profiling.md](docs/profiling.md), [docs/sla.md](docs/sla.md), and [docs/chaos-testing.md](docs/chaos-testing.md)):
+- **RF=3 hedged quorum advantage:** Single-stream RF=3 runs **~2× faster** at **-49% avg latency** than RF=2 (`133.8k` vs `69.1k ops/s`, `462 µs` vs `907 µs` at 1 KiB) because broadcast quorum ACKs on `Primary + fastest 1 of 2 secondaries`.
+- **Interleaved heap `SparseExtentIndex` + pool recycling + async standby pre-allocation** eliminated per-extent `mmap`/`munmap` VMAs, kept 256 MiB Primary `seal_and_create` at **`2–15 µs`**, and cut index memory by **57×–134×** (`<= 1 MiB` for 256 MiB extents).
+- **Off-lock `spawn_blocking` single-pass v4 SST encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
+- **Byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard) + lock-free `forward_quarantine`:** Eliminated slow-secondary `BytesMut` slab pinning under RF=3, cutting peak `RF=3 @ 4 KiB` ExtentNode RSS by **-83%** (`10.46 GiB → 1.79 GiB`).
+- **4-way sharded `DownstreamPool` + 4-way concurrent `s3_flusher` + primary-balanced `Allocator` + self-healing backpressure recovery** scaled 9-stream RF=2 to **`385.7k ops/s` (`376.7 MB/s`)** at 1 KiB and **`469.9 MB/s`** at 4 KiB, and 9-stream RF=3 to **`417.7 MB/s`** logical (**`1.25 GB/s`** replicated).
+- **Live 3-node SLA Failover & ChaosBlade verification (`v0.16.0`):** **10/10 SLA failover scenarios passed** (`21–30 ms` active Primary crash RTO, `27–34 ms` `RF=2` Secondary crash RTO via Primary `HealReplica`, `0 ms` `RF=3` Secondary outage pause, `0` client write errors, `180,939/180,939` ACKed verified with `RPO = 0`, `62/62` v4 SST extents flushed) and **20/20 ChaosBlade fault-injection scenarios passed** (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338/12,703,338` ACKed verified with `0` missing, `0` corrupt, `0` gaps).
 
 The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check (`AtomicU32`), leader election (`AtomicU64`), arena write (atomic cursors), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`), and in-flight decrement (`AtomicU64`) all execute without any Mutex acquisition. The only synchronization on the critical path is uncontended `parking_lot::RwLock` read locks (~1 atomic each, amortized once per batch).
 
@@ -193,7 +191,7 @@ lake-stream/
 │   ├── server/                     # Server infrastructure (RequestHandler, ServerBuilder)
 │   ├── client/                     # StreamClient for Extent Node & Stream Manager
 │   ├── extent-node/                # Pipelined group commit arena, stream, replication,
-│   │                               # S3 codec (chunk-compressed), S3 flusher (multipart, DR flush), watermark
+│   │                               # S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
 │   └── stream-manager/             # Metadata store, allocator, heartbeat checker
 ├── conf/                           # Example TOML configuration files
 ├── tests/                          # Integration tests
