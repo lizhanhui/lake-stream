@@ -8,7 +8,7 @@ Replace cloud block-based disk storage with object storage (S3-compatible) to re
 
 ### Stream
 
-An ordered, append-only sequence of variable-stride entries (`offset_span >= 1`: `1` for single MQTT/native records, `lastOffsetDelta + 1` for Kafka `RecordBatch`es). Each extent maintains a heap-allocated 4 KiB byte-sparse dual index (`SparseExtentIndex`: `offset_index` + prefix-max `time_index`) mapping logical offsets and timestamps to arena byte positions.
+An ordered, append-only sequence of variable-stride entries (`offset_span >= 1`: `1` for single MQTT/native records, `lastOffsetDelta + 1` for Kafka `RecordBatch`es). Each extent maintains a heap-allocated 4 KiB byte-sparse dual index (`SparseExtentIndex`: `offset_index` + per-span max `time_index`) mapping logical offsets and timestamps to arena byte positions.
 
 ### Extent
 
@@ -452,7 +452,7 @@ Each extent maintains a compact, heap-allocated, lock-free **4 KiB byte-sparse d
 
 **Index structure (`INDEX_INTERVAL_BYTES = 4096`, `slots = capacity.div_ceil(4096) + 1`):**
 - `offset_index: Box<[AtomicU64]>` — slot `k` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for the first entry starting sparse span `k`.
-- `time_index: Box<[AtomicU64]>` — slot `k` stores the monotonic **prefix-max `running_max_ts`** through span `k` (supporting both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups with one lock-free algorithm).
+- `time_index: Box<[AtomicU64]>` — slot `k` stores the **per-span maximum timestamp** of entries starting inside span `k` (supporting both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups lock-free while scanning at most 2 spans / `<= 8 KiB` with zero prefix-max inflation from earlier spans).
 - `len: AtomicU32` — count of committed sparse anchors (`0` on `Extent::reset()`, 1 ns reset, zero `memset`).
 - **Memory & OS footprint**: 32 KiB total for an 8 MiB extent, 1 MiB max for a 256 MiB extent (0.4% of arena), eliminating per-extent `mmap`/`munmap` syscalls, kernel VMAs, and TLB shootdowns.
 

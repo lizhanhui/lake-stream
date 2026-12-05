@@ -992,3 +992,105 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
     en.stop().await;
     sm.stop().await;
 }
+
+/// RB-002 regression: interleaving a rollover commit between `seek_timestamp`'s
+/// `Sealed/Flushed` query and its `Active` fallback query must still observe one
+/// consistent REPEATABLE READ snapshot so `seek_timestamp` returns the pre-rollover
+/// Active extent (start_offset=0), never the post-rollover successor (start_offset=100)
+/// which would cause `active_min_offset` clamping to skip matching records in Extent 1.
+#[tokio::test]
+#[serial]
+async fn rb_002_seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".to_string(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 1000,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(300)).await;
+
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+    let (stream_id, _, epoch, _) = cluster
+        .create_stream_with_timestamp_type(
+            "rb-002-snapshot-stream",
+            1,
+            StorageClass::S3,
+            common::types::TimestampType::CreateTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    // Run `seek_timestamp_with_hook` for target_ts = 3500:
+    //  - Query 1 (trim_offset) & Query 2 (Sealed/Flushed) execute while Extent 1 is Active
+    //    (so Query 2 finds no sealed match).
+    //  - Inside the hook (between Query 2 and Query 3), commit an autonomous rollover on
+    //    a separate connection: Extent 1 becomes Sealed [0..100) with [3500, 3500], and
+    //    Extent 2 becomes Active [100..?).
+    //  - Under REPEATABLE READ consistent snapshot, Query 3 MUST still return Extent 1
+    //    (start_offset = 0), NOT Extent 2 (start_offset = 100)!
+    let meta_for_hook = meta.clone();
+    let res = meta
+        .seek_timestamp_with_hook(stream_id, 3500, move || async move {
+            let applied = meta_for_hook
+                .record_extent_sealed(
+                    stream_id,
+                    epoch,
+                    common::types::ExtentId(1),
+                    0,
+                    100,
+                    3500,
+                    3500,
+                    common::types::ExtentId(2),
+                )
+                .await
+                .unwrap();
+            assert!(applied, "rollover inside hook must commit");
+        })
+        .await
+        .unwrap()
+        .expect("stream must exist");
+
+    assert_eq!(res.exact_match, None);
+    assert_eq!(res.extents.len(), 1);
+    assert_eq!(
+        (
+            res.extents[0].extent_id,
+            res.extents[0].start_offset,
+            res.extents[0].state,
+        ),
+        (1, 0, ExtentState::Active),
+        "consistent snapshot must return pre-rollover Active Extent 1 (start_offset=0), never post-rollover Extent 2 (start_offset=100)"
+    );
+
+    // A subsequent seek_timestamp (new snapshot) immediately sees Sealed Extent 1
+    // with 0-IOPS exact_match (Offset(0), Some(3500)).
+    let res_after = meta
+        .seek_timestamp(stream_id, 3500)
+        .await
+        .unwrap()
+        .expect("stream must exist");
+    assert_eq!(res_after.exact_match, Some((Offset(0), Some(3500))));
+    assert_eq!(res_after.extents[0].extent_id, 1);
+    assert_eq!(res_after.extents[0].state, ExtentState::Sealed);
+
+    en.stop().await;
+    sm.stop().await;
+}

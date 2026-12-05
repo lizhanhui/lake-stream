@@ -73,7 +73,7 @@ In [`components/client/src/lib.rs`](../../components/client/src/lib.rs) (`Cluste
   - If an autonomous rollover + flush + eviction raced *after* SM answered (`extent_info` rolled over and evicted), `latest_evicted_end_offset > extent_info.start_offset`, so `NeedSmFallback` still fires and retries SM to read the newly flushed extent from S3.
 
 ### 4. Note on Future Dynamic Config Changes (`AlterConfigs`)
-Because every entry stores its resolved `timestamp_ms` inline and every index (`SparseExtentIndex::time_index`, S3 `TimeIndexBlock`, MySQL `(first_timestamp, max_timestamp)`) uses the exact same prefix-max / first-match algorithm for both modes, supporting Kafka's dynamic `AlterConfigs(message.timestamp.type)` later only requires updating `stream.timestamp_type` and bumping the epoch — zero data migration.
+Because every entry stores its resolved `timestamp_ms` inline and every index (`SparseExtentIndex::time_index`, S3 `TimeIndexBlock`, MySQL `(first_timestamp, max_timestamp)`) uses the exact same per-span/per-block max & first-match algorithm for both modes, supporting Kafka's dynamic `AlterConfigs(message.timestamp.type)` later only requires updating `stream.timestamp_type` and bumping the epoch — zero data migration.
 
 ---
 

@@ -54,7 +54,7 @@ Replace the dense `mmap` `ExtentIndex` in [`components/extent-node/src/extent.rs
 
 - **Structure** (`INDEX_INTERVAL_BYTES = 4096`, `slots = extent_capacity.div_ceil(4096) + 1`):
   - `offset_index: Box<[AtomicU64]>` — slot `k` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for the first entry of span `k`.
-  - `time_index: Box<[AtomicU64]>` — slot `k` stores the monotonic **prefix-max `running_max_ts`** through span `k` (updated by the single writer whenever `ts > prev_max`).
+  - `time_index: Box<[AtomicU64]>` — slot `k` stores the **per-span maximum timestamp** of entries starting inside span `k` (skipping non-matching spans without touching arena bytes and bounding scans to at most 2 spans / `<= 8 KiB`).
   - `len: AtomicU32` — number of committed sparse anchors (`0` on `Extent::reset()`, 1 ns reset, zero `memset`).
   - `last_byte_pos: AtomicU32` — byte offset of the last inserted anchor.
 - **Memory & OS savings**:
@@ -84,7 +84,7 @@ One unified, 100% lock-free algorithm handles both monotonic `LogAppendTime` and
   - Walk entries in `target_span` (skipping `cur_offset < lo_offset`, stopping at `cur_offset >= readable_end`) and return the first entry with `entry.timestamp_ms >= target_ts`.
   - If `target_span == first_span` and `lo_offset > anchor_offset` (an earlier entry `< lo_offset` had a larger `CreateTime`), continue walking forward up to `readable_end`; if `target_span == last_span` and only unquorumed entries `>= readable_end` matched, stopping at `readable_end` cleanly returns `None`.
 - **S3 cold `lookup_timestamp_by_key`** ([`components/extent-node/src/s3_reader.rs`](../../components/extent-node/src/s3_reader.rs)):
-  - `TimeIndexBlock` already stores monotonic prefix-max `running_max_ts` per ~128 KiB Data Block.
+  - `TimeIndexBlock` stores the **per-block maximum timestamp** `block_max_ts` for each ~128 KiB Data Block, bounding cold S3 lookups to at most 1 Data Block GET when `min_offset` is block-aligned or monotonic (at most 2 Data Block GETs even when `min_offset` lands mid-block under out-of-order `CreateTime`).
   - Inside the matched Data Block, replace `partition_point` with `.iter().position(|r| r.timestamp_ms >= target_ts)` (~1 us) to handle arbitrary intra-block out-of-order `CreateTime`s. If `lo_offset > start_offset` skips earlier records in the first candidate block that inflated `running_max_ts`, advance to subsequent blocks up to `last_block`.
 
 ### 4. Clean Wire Protocol & Client API Updates

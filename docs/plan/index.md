@@ -139,7 +139,7 @@ Suppose `Data Block 0` has timestamps `[100, 150, 200]` and `Data Block 1` has `
 - If indexed by `first_timestamp_ms` (`[100, 210]`), `100 <= 205 < 210` cannot tell whether `Data Block 0` ends at `200` (`< 205`) or `208` (`>= 205`), forcing a wasted S3 `GET` of `Data Block 0` followed by a second S3 `GET` of `Data Block 1`.
 - Indexed by `max_timestamp_ms` (`[200, 300]`), `partition_point(|&max_ts| max_ts < 205)` evaluates `200 < 205` (`true`) and `300 < 205` (`false`), skipping `Data Block 0` in memory and landing **directly on `Data Block 1` in a single block fetch**.
 - When duplicate timestamps (`205`) straddle the boundary between `Data Block 0` and `Data Block 1` (`max_ts = [205, 300]`), `205 < 205` is `false`, so `partition_point` lands on **`Data Block 0`**, returning the **earliest** matching offset.
-- To remain safe even if a future stream mode ever ingested non-monotonic client timestamps, the encoder writes prefix-max `running_max_ts = running_max_ts.max(block_max_ts)` (identical to `block_max_ts` under monotonic `LogAppendTime`).
+- Each entry stores the **per-block maximum timestamp** `block_max_ts` of its ~128 KiB Data Block so both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups skip non-matching blocks with zero S3 GETs (fetching at most 1 Data Block when `min_offset` is block-aligned/monotonic, and at most 2 Data Blocks even when `min_offset` lands mid-block under out-of-order `CreateTime`).
 
 ### 5. Fixed 128-Byte `S3ExtentFooter`
 

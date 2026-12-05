@@ -1068,8 +1068,10 @@ impl S3ReadCache {
     ///
     /// Performs 0 Data Block fetches when `target_ts <= footer.first_timestamp_ms`
     /// (with `min_offset <= start_offset`), `target_ts > footer.max_timestamp_ms`, or
-    /// the target Data Block was already delivered in the 64 KiB suffix prefetch; and
-    /// at most 1 Data Block fetch otherwise (warming `S3ReadCache` for the follow-up `Read`).
+    /// the target Data Block was already delivered in the 64 KiB suffix prefetch; at most
+    /// 1 Data Block fetch when `min_offset` is block-aligned or timestamps are monotonic;
+    /// and at most 2 Data Block fetches even when `min_offset` lands mid-block under
+    /// out-of-order `CreateTime` (warming `S3ReadCache` for the follow-up `Read`).
     #[allow(clippy::too_many_arguments)]
     pub async fn lookup_timestamp_by_key<F: RangeFetcher>(
         &self,
@@ -1136,25 +1138,20 @@ impl S3ReadCache {
             return Ok(not_found);
         }
 
-        // Binary-search sparse TimeIndexBlock over `[first_block..=last_block]`.
-        let ts_slice = &cached_footer.time_index[first_block..=last_block];
-        let rel_block = ts_slice.partition_point(|&block_max| block_max < target_ts);
-        if rel_block >= ts_slice.len() {
-            return Ok(not_found);
-        }
-        let candidate_block = first_block + rel_block;
-        // If `lo_rel` skipped earlier entries in `first_block` that may have inflated
-        // prefix-max `time_index` under out-of-order CreateTime, allow advancing across
-        // subsequent blocks up to `last_block`.
-        let may_need_cross_block = candidate_block == first_block
-            && lo_rel > cached_footer.offset_index[first_block].rel_offset;
-        let end_scan_block = if may_need_cross_block {
-            last_block
-        } else {
-            candidate_block
-        };
-
-        for b in candidate_block..=end_scan_block {
+        // Scan per-block max TimeIndexBlock over `[first_block..=last_block]`.
+        // Skipping blocks whose `block_max < target_ts` without fetching S3 data
+        // guarantees at most 1 Data Block GET when `lo_rel` is block-aligned (or
+        // monotonic), and at most 2 Data Block GETs even when `lo_rel` lands mid-block
+        // under out-of-order CreateTime and skips all matching entries in `first_block`.
+        let mut block_idx = first_block;
+        while block_idx <= last_block {
+            let Some(rel_block) = cached_footer.time_index[block_idx..=last_block]
+                .iter()
+                .position(|&block_max| block_max >= target_ts)
+            else {
+                break;
+            };
+            let candidate_block = block_idx + rel_block;
             let loaded = self
                 .load_blocks_coalesced(
                     fetcher,
@@ -1162,8 +1159,8 @@ impl S3ReadCache {
                     stream_id,
                     extent_id,
                     &cached_footer,
-                    b as u32,
-                    b as u32,
+                    candidate_block as u32,
+                    candidate_block as u32,
                     maybe_tail.as_ref(),
                 )
                 .await?;
@@ -1179,6 +1176,7 @@ impl S3ReadCache {
                     timestamp_ms: rec.timestamp_ms,
                 });
             }
+            block_idx = candidate_block + 1;
         }
 
         Ok(not_found)
@@ -2436,6 +2434,97 @@ mod tests {
                 offset: Offset(1660),
                 timestamp_ms: 4500,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn rb_001_s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() {
+        // RB-001 S3 regression: 10 x 256-byte entries, timestamps [5000, 1000 x7, 3000, 1000],
+        // encoded with block_size = 512 -> 5 blocks with anchors [0, 2, 4, 6, 8] and per-block
+        // max time_index = [5000, 1000, 1000, 1000, 3000].
+        let ext = Extent::with_capacity(ExtentId(12), Offset(0), 16 * 1024, Epoch(1));
+        let payload = Bytes::from(vec![b'y'; 240]); // 16 + 240 = 256 bytes/entry
+        let timestamps = [
+            5000u64, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 3000, 1000,
+        ];
+        for &ts in &timestamps {
+            ext.append_entry(payload.clone(), 1, ts).unwrap();
+        }
+        ext.seal(None);
+
+        let encoded = ExtentFlushSnapshot::from_extent(StreamId(89), &ext, 10)
+            .encode_with_block_size(Compression::None, 512);
+        let footer = S3ExtentFooter::decode(&encoded).unwrap();
+        assert_eq!(footer.block_count, 5);
+        assert_eq!(footer.first_timestamp_ms, 5000);
+        assert_eq!(footer.max_timestamp_ms, 5000);
+
+        let key = s3_key("ns", StreamId(89), 0, 10);
+        let mut objects = HashMap::new();
+        objects.insert(key.clone(), encoded);
+        let fetcher = MockFetcher::new(objects);
+        // Disable tail prefetch covering data blocks so every Data Block fetch shows up in range_calls.
+        let cache = S3ReadCache::default().with_tail_prefetch_bytes(256);
+
+        // Warm footer + sparse indices via a 0-Data-Block shortcut query first.
+        let r0 = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 0, 0, 2500)
+            .await
+            .unwrap();
+        assert_eq!(
+            r0,
+            S3TimestampLookup::Found {
+                offset: Offset(0),
+                timestamp_ms: 5000,
+            }
+        );
+
+        // 1. Block-aligned min_offset = 2 (block 1 anchor): must skip blocks 1, 2, 3 with
+        //    ZERO S3 GETs and fetch ONLY block 4 (exactly 1 range GET)!
+        let range_before = fetcher.range_calls.load(Ordering::Relaxed);
+        let r_aligned = cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 2, 0, 2500)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_aligned,
+            S3TimestampLookup::Found {
+                offset: Offset(8),
+                timestamp_ms: 3000,
+            }
+        );
+        let range_after_aligned = fetcher.range_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            range_after_aligned - range_before,
+            1,
+            "block-aligned lookup must fetch only the single matching Data Block (block 4)"
+        );
+
+        // 2. Mid-block min_offset = 1 (inside block 0, skipping entry 0's ts=5000):
+        //    fetches block 0 (1 GET), skips blocks 1..=3 via per-block max (0 GETs),
+        //    and hits cached block 4 (or at most 2 GETs on a cold cache).
+        let fresh_cache = S3ReadCache::default().with_tail_prefetch_bytes(256);
+        let _ = fresh_cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 0, 0, 2500)
+            .await
+            .unwrap();
+        let range_before_mid = fetcher.range_calls.load(Ordering::Relaxed);
+        let r_mid = fresh_cache
+            .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 1, 0, 2500)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_mid,
+            S3TimestampLookup::Found {
+                offset: Offset(8),
+                timestamp_ms: 3000,
+            }
+        );
+        let range_after_mid = fetcher.range_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            range_after_mid - range_before_mid,
+            2,
+            "mid-block out-of-order lookup must fetch at most 2 Data Blocks (block 0 and block 4), never blocks 1..=3"
         );
     }
 }
