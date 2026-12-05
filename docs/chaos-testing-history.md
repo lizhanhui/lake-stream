@@ -4,6 +4,37 @@ This archive preserves earlier ChaosBlade fault-injection verification reports s
 
 ---
 
+## `v0.15.0+` Baseline ChaosBlade Verification (`b4480d8`, **20 / 20 PASS**, Superseded by `v0.16.0` / `f31a094`)
+
+Executed against a live 3-node Lake Stream cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) at `b4480d8` (`lake-stream v0.15.0+`, including graceful `IsolateNode`, degraded-RF auto-re-expansion, proactive Primary `HealReplica` `0x1D`, and failover RTO optimizations; prior to universal 16-byte `RecordBatch` framing and per-stream `TimestampType`).
+
+**Aggregate Integrity (`20 / 20 PASS`):** `21,124,977 / 21,124,977` verified ACKed records (`+ 184` committed un-ACKed), `2,020,507` live concurrent hot+cold read records (`0` corrupt), `0` missing (`RPO = 0`), `0` gaps, `1,691 / 1,691` (`100%`) sealed v4 SST extents flushed to Silo S3.
+
+| ID | Scenario | ChaosBlade Fault | Result | Verified ACKed Records | S3 Flushed | Key Observations |
+|---|---|---|---|---:|---:|---|
+| **D1** | **Slow Secondary Link** | `network delay --interface eth1 --local-port 9801 --time 200 --offset 50` (14s on `en-tx2`) | **PASS** | `1,612,840 / 1,612,840` (`0` gaps) | `102 / 102` | `max_zero_streak = 0s`; proactive `HealReplica` healed quarantined Secondary in 1 epoch bump (`1 → 2`). |
+| **D2** | **Latency > Quorum Timeout** | `network delay --interface eth1 --remote-port 9801 --time 650` (10s on `en-tx1`) | **PASS** | `588,211 / 588,211` + `16` unacked | `47 / 47` | Recovered across `epoch 1 → 10` with `0` data loss (`max_zero_streak = 11s` due to SM/client co-location). |
+| **D3** | **Secondary Packet Loss** | `network loss --interface eth1 --local-port 9801 --percent 5` (14s on `en-tx2`) | **PASS** | `1,631,688 / 1,631,688` | `102 / 102` | `0` errors, `0` seals (`epoch 1`), `max_zero_streak = 0s`. |
+| **D4** | **Primary S3 Outage** | `network drop --network-traffic out --destination-port 9000` (12s on `en-tx1`) | **PASS** | `874,320 / 874,320` | `158 / 158` | Backpressure across `epoch 1 → 139`, `max_zero_streak = 0s`; drained `158 / 158`. |
+| **D5** | **Secondary CPU Saturation** | `cpu fullload --cpu-percent 95` (12s on `en-tx2`) | **PASS** | `1,370,838 / 1,370,838` | `85 / 85` | `0` errors, `0` seals, `0` false heartbeat evictions, `max_zero_streak = 0s`. |
+| **P1** | **Primary Process Freeze (`SIGSTOP`)** | `process stop --process extent-node` (12s on `en-tx1`) | **PASS** | `1,015,233 / 1,015,233` + `16` unacked | `72 / 72` | `max_zero_streak = 1s`; DR-flushed; unfrozen Primary fenced (`0` split-brain). |
+| **P2** | **Asymmetric Primary Partition** | `network drop --network-traffic out --destination-port 9800,9801` (12s on `en-tx1`) | **PASS** | `501,873 / 501,873` + `16` unacked | `36 / 36` | `100%` canonical S3 keys, `0` truncated flushes (`epoch 1 → 3`). |
+| **P3** | **Majority Loss / Double Fault** | `process stop --process extent-node` on 2 of 3 ENs (8s) | **PASS** | `768,736 / 768,736` + `16` unacked | `52 / 52` | Fail-closed safety verified (`max_zero_streak = 11s`); auto-recovered (`epoch 1 → 3`). |
+| **F1** | **Periodic Replication Flap** | `network drop --destination-port 9801` 3s ON / 3s OFF × 5 | **PASS** | `1,203,600 / 1,203,600` + `72` unacked | `92 / 92` | Survived 5 chasing flaps (`epoch 1 → 16`, `max_zero_streak = 4s`). |
+| **F2** | **Periodic S3 Micro-Outages** | `network drop --destination-port 9000` 4s ON / 4s OFF × 4 | **PASS** | `1,433,400 / 1,433,400` | `196 / 196` | `epoch 1 → 140`, `max_zero_streak = 0s`, drained `196 / 196`. |
+| **F3** | **Hypervisor / GC Micro-Freezes** | `process stop --process extent-node` 2s / 3s × 5 | **PASS** | `1,244,685 / 1,244,685` + `40` unacked | `109 / 109` | Clean failover across 5 freezes (`epoch 1 → 34`, `max_zero_streak = 1s`). |
+| **C1** | **Sustained S3 Slowdown** | `network delay --remote-port 9000 --time 2500 --offset 500` (24s) | **PASS** | `2,112,688 / 2,112,688` | `131 / 131` | `0` errors, `0` seals (`epoch 1`), `max_zero_streak = 0s`. |
+| **C2** | **Sustained Packet Reorder** | `network reorder --local-port 9801 --percent 25 --gap 3 --time 50` (16s) | **PASS** | `1,471,937 / 1,471,937` | `99 / 99` | `max_zero_streak = 0s`, `0` corrupt (`epoch 1 → 9`). |
+| **C3** | **Sustained Wire Corruption** | `network corrupt --local-port 9801 --percent 2` (16s) | **PASS** | `1,716,208 / 1,716,208` | `107 / 107` | `0` errors, `0` seals (`epoch 1`), `0` corrupt, `max_zero_streak = 0s`. |
+| **K1** | **S3 Disk I/O Burn + Live Reader** | `disk burn --read --write --path /data --size 64` (16s) + `CHAOS_LIVE_READER=1` | **PASS** | `852,049` + `1,103,276` live-read | `58 / 58` | `19,528` live hot+cold reads (`0` corrupt), `max_zero_streak = 0s`. |
+| **K2** | **S3 Disk 100% Full (`ENOSPC`)** | `disk fill --path /data/silo-k2 --reserve 4` (12s) | **PASS** | `882,703 / 882,703` | `119 / 119` | Backpressure across `epoch 1 → 85` (`max_zero_streak = 0s`); drained `119 / 119`. |
+| **K3** | **MySQL Outage** | `network drop --destination-port 3306` (10s) | **PASS** | `534,592 / 534,592` | `36 / 36` | Backpressured at `cache = 4` (`max_zero_streak = 10s`); reconciled `36 / 36` on heal. |
+| **S1** | **StreamManager Freeze (`SIGSTOP`)** | `process stop --process stream-manager` (12s) | **PASS** | `639,360 / 639,360` | `44 / 44` | Backpressured at `cache = 4` (`max_zero_streak = 12s`); reconciled `44 / 44` on `SIGCONT`. |
+| **M1** | **Host RAM Pressure (`Allocator`)** | `mem load --mode ram --mem-percent 75` (22s on `en-tx2`) | **PASS** | 4 RF=2 streams created | — | Steered highest primary count (`2`) onto `en-tx3`. |
+| **R1** | **Primary `SIGKILL` + Live Reader** | `process kill --signal 9` on `en-tx1` + restart + `CHAOS_LIVE_READER=1` | **PASS** | `670,016` + `8` unacked + `917,231` live-read | `46 / 46` | `14,351` live reads (`0` corrupt), `max_zero_streak = 0s` (`epoch 1 → 3`). |
+
+---
+
 ## Baseline ChaosBlade Verification (`63d6fac` / `0ae68ba`, **20 / 20 PASS**, Superseded by `b4480d8`)
 
 Executed against a live 3-node Lake Stream cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) using ChaosBlade `v1.8.2` and `examples/chaos_verify.rs`, prior to graceful decommissioning (`IsolateNode`), degraded-RF auto-re-expansion, proactive Primary self-healing (`HealReplica` `0x1D`), and the `b4480d8` RTO optimizations.
