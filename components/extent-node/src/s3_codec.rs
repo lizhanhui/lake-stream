@@ -19,7 +19,7 @@
 //! │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 //! │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
 //! ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes) ────────────────┤
-//! │  stream_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms,│
+//! │  stream_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms,│
 //! │  file_size, data_size, record_count, block_count, target_block_size,     │
 //! │  offset_index_handle, time_index_handle, meta_block_handle,              │
 //! │  default_compression, checksum_type(1), flags, reserved,                 │
@@ -47,11 +47,6 @@ pub const BLOCK_TRAILER_SIZE: usize = 5;
 
 /// Checksum algorithm tag stored in `S3ExtentFooter::checksum_type` (`1` = CRC32 via `crc32fast`).
 pub const S3_CHECKSUM_CRC32: u8 = 1;
-
-/// Footer flag bit indicating all entries in this extent have monotonically
-/// non-decreasing timestamps (enables 0-Data-Block `target_ts <= min_timestamp_ms`
-/// fast path in `S3ReadCache::lookup_timestamp_by_key`).
-pub const FOOTER_FLAG_TS_MONOTONIC: u16 = 0x0001;
 
 /// Default uncompressed target size for each Data Block (128 KiB).
 ///
@@ -288,7 +283,7 @@ pub struct OffsetIndexEntry {
 ///   0..8    stream_id             u64
 ///   8..16   start_offset          u64
 ///  16..24   end_offset            u64
-///  24..32   min_timestamp_ms      u64
+///  24..32   first_timestamp_ms      u64
 ///  32..40   max_timestamp_ms      u64
 ///  40..48   file_size             u64
 ///  48..56   data_size             u64
@@ -315,7 +310,7 @@ pub struct S3ExtentFooter {
     pub stream_id: u64,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub file_size: u64,
     pub data_size: u64,
@@ -339,7 +334,7 @@ impl S3ExtentFooter {
         buf[0..8].copy_from_slice(&self.stream_id.to_be_bytes());
         buf[8..16].copy_from_slice(&self.start_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&self.end_offset.to_be_bytes());
-        buf[24..32].copy_from_slice(&self.min_timestamp_ms.to_be_bytes());
+        buf[24..32].copy_from_slice(&self.first_timestamp_ms.to_be_bytes());
         buf[32..40].copy_from_slice(&self.max_timestamp_ms.to_be_bytes());
         buf[40..48].copy_from_slice(&self.file_size.to_be_bytes());
         buf[48..56].copy_from_slice(&self.data_size.to_be_bytes());
@@ -418,7 +413,7 @@ impl S3ExtentFooter {
         let stream_id = u64::from_be_bytes(f[0..8].try_into().unwrap());
         let start_offset = u64::from_be_bytes(f[8..16].try_into().unwrap());
         let end_offset = u64::from_be_bytes(f[16..24].try_into().unwrap());
-        let min_timestamp_ms = u64::from_be_bytes(f[24..32].try_into().unwrap());
+        let first_timestamp_ms = u64::from_be_bytes(f[24..32].try_into().unwrap());
         let max_timestamp_ms = u64::from_be_bytes(f[32..40].try_into().unwrap());
         let file_size = u64::from_be_bytes(f[40..48].try_into().unwrap());
         let data_size = u64::from_be_bytes(f[48..56].try_into().unwrap());
@@ -444,7 +439,7 @@ impl S3ExtentFooter {
             stream_id,
             start_offset,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             file_size,
             data_size,
@@ -483,11 +478,11 @@ impl S3ExtentFooter {
             }
             .build());
         }
-        if self.min_timestamp_ms > self.max_timestamp_ms {
+        if self.first_timestamp_ms > self.max_timestamp_ms {
             return Err(CorruptDataSnafu {
                 message: format!(
                     "footer timestamps inverted: min={} > max={}",
-                    self.min_timestamp_ms, self.max_timestamp_ms
+                    self.first_timestamp_ms, self.max_timestamp_ms
                 ),
             }
             .build());
@@ -723,7 +718,7 @@ pub struct ExtentFlushSnapshot {
     pub start_offset: u64,
     pub actual_end_offset: u64,
     pub offset_span: u32,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub data: Bytes,
 }
@@ -747,7 +742,7 @@ impl ExtentFlushSnapshot {
             );
         }
         let actual_end_offset = start_offset + offset_span as u64;
-        let (min_timestamp_ms, max_timestamp_ms) = if offset_span == 0 {
+        let (first_timestamp_ms, max_timestamp_ms) = if offset_span == 0 {
             (0, 0)
         } else {
             extent
@@ -776,7 +771,7 @@ impl ExtentFlushSnapshot {
             start_offset,
             actual_end_offset,
             offset_span,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             data,
         }
@@ -787,7 +782,7 @@ impl ExtentFlushSnapshot {
             stream_id: self.stream_id.0 as u64,
             start_offset: self.start_offset,
             end_offset: self.start_offset,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             file_size: S3_EXTENT_FOOTER_SIZE as u64,
             data_size: 0,
@@ -800,7 +795,7 @@ impl ExtentFlushSnapshot {
             meta_block_handle: BlockHandle::default(),
             default_compression: compression,
             checksum_type: S3_CHECKSUM_CRC32,
-            flags: FOOTER_FLAG_TS_MONOTONIC,
+            flags: 0,
             version: S3_EXTENT_VERSION,
             footer_crc32: 0,
             magic: S3_EXTENT_FOOTER_MAGIC,
@@ -846,8 +841,7 @@ impl ExtentFlushSnapshot {
         let mut block_start_rel = 0u32;
         let mut block_start_pos = 0usize;
         let mut running_max_ts = 0u64;
-        let mut min_ts_seen = u64::MAX;
-        let mut ts_monotonic = true;
+        let mut first_ts_seen: Option<u64> = None;
 
         while rel_offset < self.offset_span && pos < data_len {
             if pos + ENTRY_HEADER_SIZE > data_len {
@@ -898,11 +892,8 @@ impl ExtentFlushSnapshot {
                 block_start_pos = pos;
             }
 
-            if rec_ts < min_ts_seen {
-                min_ts_seen = rec_ts;
-            }
-            if entry_count > 0 && rec_ts < running_max_ts {
-                ts_monotonic = false;
+            if first_ts_seen.is_none() {
+                first_ts_seen = Some(rec_ts);
             }
             if rec_ts > running_max_ts {
                 running_max_ts = rec_ts;
@@ -957,23 +948,14 @@ impl ExtentFlushSnapshot {
         let file_size = (out.len() + S3_EXTENT_FOOTER_SIZE) as u64;
         let actual_offset_span = rel_offset;
         let actual_end_offset = self.start_offset + actual_offset_span as u64;
-        let min_timestamp_ms = if min_ts_seen == u64::MAX {
-            0
-        } else {
-            min_ts_seen
-        };
+        let first_timestamp_ms = first_ts_seen.unwrap_or(0);
         let max_timestamp_ms = running_max_ts;
-        let flags = if ts_monotonic {
-            FOOTER_FLAG_TS_MONOTONIC
-        } else {
-            0
-        };
 
         let mut footer = S3ExtentFooter {
             stream_id: self.stream_id.0 as u64,
             start_offset: self.start_offset,
             end_offset: actual_end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             file_size,
             data_size,
@@ -986,7 +968,7 @@ impl ExtentFlushSnapshot {
             meta_block_handle: BlockHandle::default(),
             default_compression: compression,
             checksum_type: S3_CHECKSUM_CRC32,
-            flags,
+            flags: 0,
             version: S3_EXTENT_VERSION,
             footer_crc32: 0,
             magic: S3_EXTENT_FOOTER_MAGIC,
@@ -1443,7 +1425,7 @@ mod tests {
             stream_id: 42,
             start_offset: 1000,
             end_offset: 2000,
-            min_timestamp_ms: 1_764_580_000_000,
+            first_timestamp_ms: 1_764_580_000_000,
             max_timestamp_ms: 1_764_580_060_000,
             file_size: 50000 + 200 + 133 + S3_EXTENT_FOOTER_SIZE as u64,
             data_size: 50000,
@@ -1456,7 +1438,7 @@ mod tests {
             meta_block_handle: BlockHandle::default(),
             default_compression: Compression::Zstd,
             checksum_type: S3_CHECKSUM_CRC32,
-            flags: FOOTER_FLAG_TS_MONOTONIC,
+            flags: 0,
             version: S3_EXTENT_VERSION,
             footer_crc32: 0,
             magic: S3_EXTENT_FOOTER_MAGIC,
@@ -1587,7 +1569,7 @@ mod tests {
             assert_eq!(footer.end_offset, 400);
             assert_eq!(footer.offset_span, 300);
             assert_eq!(footer.entry_count, 300);
-            assert_eq!(footer.min_timestamp_ms, 10_000);
+            assert_eq!(footer.first_timestamp_ms, 10_000);
             assert_eq!(footer.max_timestamp_ms, 10_000 + 299 * 10);
             assert_eq!(footer.default_compression, comp);
             assert_eq!(offset_idx.len(), footer.block_count as usize);
@@ -1765,7 +1747,7 @@ mod tests {
             stream_id: 1,
             start_offset: 100,
             end_offset: 200,
-            min_timestamp_ms: 1000,
+            first_timestamp_ms: 1000,
             max_timestamp_ms: 2000,
             file_size: 1000 + 50 + 40 + S3_EXTENT_FOOTER_SIZE as u64,
             data_size: 1000,
@@ -1795,7 +1777,7 @@ mod tests {
 
         // 2. Inverted min/max timestamps
         let mut f = base_valid();
-        f.min_timestamp_ms = 3000;
+        f.first_timestamp_ms = 3000;
         assert!(matches!(
             S3ExtentFooter::decode(&f.encode()),
             Err(CodecError::CorruptData { .. })
@@ -1806,7 +1788,7 @@ mod tests {
             stream_id: 1,
             start_offset: 0,
             end_offset: 0,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             file_size: 10 + S3_EXTENT_FOOTER_SIZE as u64,
             data_size: 0,
@@ -1893,7 +1875,7 @@ mod tests {
             stream_id: 1,
             start_offset: 0,
             end_offset: 20,
-            min_timestamp_ms: 100,
+            first_timestamp_ms: 100,
             max_timestamp_ms: 500,
             file_size: 200 + 29 + 21 + S3_EXTENT_FOOTER_SIZE as u64,
             data_size: 200,

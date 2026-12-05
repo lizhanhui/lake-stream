@@ -29,10 +29,10 @@ use tokio::sync::{Semaphore, watch};
 use crate::extent::ENTRY_HEADER_SIZE;
 use crate::s3::S3Client;
 use crate::s3_codec::{
-    CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, FOOTER_FLAG_TS_MONOTONIC,
-    OFFSET_INDEX_ENTRY_SIZE, OffsetIndexEntry, S3_EXTENT_FOOTER_SIZE, S3ExtentFooter,
-    TIME_INDEX_ENTRY_SIZE, data_block_byte_range, data_block_offset_span,
-    decode_data_block_records_exact, decode_offset_index, decode_time_index, s3_key,
+    CachedRecord, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES, OFFSET_INDEX_ENTRY_SIZE, OffsetIndexEntry,
+    S3_EXTENT_FOOTER_SIZE, S3ExtentFooter, TIME_INDEX_ENTRY_SIZE, data_block_byte_range,
+    data_block_offset_span, decode_data_block_records_exact, decode_offset_index,
+    decode_time_index, s3_key,
 };
 use crate::stream::EvictedExtentMeta;
 
@@ -1066,7 +1066,7 @@ impl S3ReadCache {
     /// Statelessly resolve the smallest offset in `[max(start_offset, min_offset), min(end_offset, max_offset))`
     /// with `record.timestamp_ms >= target_ts` in a flushed S3 extent.
     ///
-    /// Performs 0 Data Block fetches when `target_ts <= footer.min_timestamp_ms`
+    /// Performs 0 Data Block fetches when `target_ts <= footer.first_timestamp_ms`
     /// (with `min_offset <= start_offset`), `target_ts > footer.max_timestamp_ms`, or
     /// the target Data Block was already delivered in the 64 KiB suffix prefetch; and
     /// at most 1 Data Block fetch otherwise (warming `S3ReadCache` for the follow-up `Read`).
@@ -1108,14 +1108,13 @@ impl S3ReadCache {
             return Ok(not_found);
         }
 
-        // O(1) zero-Data-Block shortcut when timestamps are monotonic and entry 0 satisfies `target_ts`.
-        if lo_offset == footer.start_offset
-            && (footer.flags & FOOTER_FLAG_TS_MONOTONIC != 0)
-            && target_ts <= footer.min_timestamp_ms
-        {
+        // O(1) zero-Data-Block shortcut: entry 0 at `start_offset` is guaranteed to be
+        // the exact first-match answer whenever `target_ts <= footer.first_timestamp_ms`
+        // (valid for BOTH LogAppendTime and out-of-order CreateTime!).
+        if lo_offset == footer.start_offset && target_ts <= footer.first_timestamp_ms {
             return Ok(S3TimestampLookup::Found {
                 offset: Offset(footer.start_offset),
-                timestamp_ms: footer.min_timestamp_ms,
+                timestamp_ms: footer.first_timestamp_ms,
             });
         }
 
@@ -1295,7 +1294,7 @@ mod tests {
                 extent_id: ExtentId(7),
                 start_offset: 100,
                 end_offset: 250,
-                min_timestamp_ms: 0,
+                first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
             };
 
@@ -1805,7 +1804,7 @@ mod tests {
             stream_id: 44,
             start_offset: 0,
             end_offset: 4,
-            min_timestamp_ms: 1000,
+            first_timestamp_ms: 1000,
             max_timestamp_ms: 2000,
             file_size: (obj.len() + S3_EXTENT_FOOTER_SIZE) as u64,
             data_size,
@@ -2238,7 +2237,7 @@ mod tests {
         let fetcher = MockFetcher::new(objects);
         let cache = S3ReadCache::default();
 
-        // 1. target_ts <= min_timestamp_ms: 1 suffix GET, 0 Data Block GETs!
+        // 1. target_ts <= first_timestamp_ms: 1 suffix GET, 0 Data Block GETs!
         let res = cache
             .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 9_000)
             .await
@@ -2372,7 +2371,8 @@ mod tests {
         let footer = S3ExtentFooter::decode(&encoded).unwrap();
         assert_eq!(footer.offset_span, 100_670);
         assert_eq!(footer.entry_count, 6);
-        assert_eq!(footer.flags & FOOTER_FLAG_TS_MONOTONIC, 0);
+        assert_eq!(footer.first_timestamp_ms, 5000);
+        assert_eq!(footer.max_timestamp_ms, 6000);
         assert!(footer.block_count >= 3);
 
         let key = s3_key("ns", StreamId(88), 1000, end_off);
@@ -2406,19 +2406,23 @@ mod tests {
             (Offset(1650), 10, 3000)
         );
 
-        // 2. Out-of-order CreateTime lookup from start: target_ts=500 must return entry 0's ACTUAL ts=5000
-        //    (NOT footer.min_timestamp_ms=1000!).
-        let r_start = cache
-            .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 0, 0, 500)
-            .await
-            .unwrap();
-        assert_eq!(
-            r_start,
-            S3TimestampLookup::Found {
-                offset: Offset(1000),
-                timestamp_ms: 5000,
-            }
-        );
+        // 2. Out-of-order CreateTime lookup from start: both target_ts=500 AND target_ts=2500
+        //    resolve in 0 Data Block GETs via `first_timestamp_ms=5000`!
+        let calls_before_shortcut = fetcher.calls.load(Ordering::Relaxed);
+        for target in [500u64, 2500] {
+            let r_start = cache
+                .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 0, 0, target)
+                .await
+                .unwrap();
+            assert_eq!(
+                r_start,
+                S3TimestampLookup::Found {
+                    offset: Offset(1000),
+                    timestamp_ms: 5000,
+                }
+            );
+        }
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), calls_before_shortcut);
 
         // 3. Skipping entry 0 via min_offset=1100: target_ts=4000 must scan past block 0 & 1 and hit
         //    entry [1660..101660) with ts=4500!

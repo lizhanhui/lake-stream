@@ -257,6 +257,33 @@ impl StorageClass {
     }
 }
 
+/// Per-stream timestamp assignment policy (mirrors Kafka's `message.timestamp.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TimestampType {
+    /// Server-assigned monotonic `LogAppendTime` (`max(unix_now_ms(), stream.last_timestamp_ms)`).
+    /// Any client-provided timestamp on append is ignored and overwritten by the Primary.
+    #[default]
+    LogAppendTime = 0,
+    /// Client-supplied `CreateTime` (e.g., Kafka `RecordBatch.maxTimestamp`).
+    /// Stored verbatim (including `0` and out-of-order timestamps).
+    CreateTime = 1,
+}
+
+impl TimestampType {
+    pub fn from_u8(value: u8) -> Option<TimestampType> {
+        match value {
+            0 => Some(TimestampType::LogAppendTime),
+            1 => Some(TimestampType::CreateTime),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Capacity-scaling policy for extents within a stream. Describes only
 /// sizing/caching — no durability or identity semantics.
 ///
@@ -285,6 +312,7 @@ pub struct StreamConfig {
     pub replication_factor: u8,
     pub epoch: Epoch,
     pub storage_class: StorageClass,
+    pub timestamp_type: TimestampType,
     pub policy: ExtentPolicy,
 }
 
@@ -551,7 +579,7 @@ pub struct ExtentSummary {
     pub start_offset: u64,
     pub end_offset: u64,
     pub state: ExtentState,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
 }
 
@@ -578,7 +606,7 @@ pub struct ExtentInfo {
     /// stateless cold reads on any live ExtentNode regardless of replica restarts.
     pub s3_key: Option<String>,
     /// Minimum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     /// Maximum record timestamp (Unix ms) in this extent (0 when empty/unsealed).
     pub max_timestamp_ms: u64,
 }

@@ -24,6 +24,7 @@ fn test_config(stream_id: u32, replication_factor: u8) -> StreamConfig {
         replication_factor,
         epoch: Epoch(0),
         storage_class: StorageClass::S3,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
         policy: ExtentPolicy {
             cache: DEFAULT_CACHE_EXTENTS,
             min_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
@@ -395,6 +396,7 @@ async fn forward_init_extent_creates_secondary_extent() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -422,6 +424,7 @@ async fn forward_init_extent_creates_secondary_extent() {
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -568,6 +571,7 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -843,6 +847,7 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
                 max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
                 extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 enable_extent_pool: false,
             },
             None,
@@ -1037,6 +1042,7 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -1115,6 +1121,7 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
             max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
             extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -1433,6 +1440,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             entry_count: 0,
             offset_span: 1,
             timestamp_ms: 1000 + i,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             created_at: fastant::Instant::now(),
         });
     }
@@ -1492,6 +1500,7 @@ async fn pending_ack_timeout() {
         entry_count: 0,
         offset_span: 1,
         timestamp_ms: 1000,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
         created_at: fastant::Instant::now(),
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1507,6 +1516,7 @@ async fn pending_ack_timeout() {
         entry_count: 0,
         offset_span: 1,
         timestamp_ms: 1001,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
         created_at: fastant::Instant::now(),
     });
 
@@ -2752,6 +2762,7 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
             max_extent_capacity: 256 * 1024 * 1024,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -2811,6 +2822,7 @@ async fn seal_predecessor_payload_includes_state_byte() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 1024 * 1024,
@@ -2862,6 +2874,7 @@ async fn memory_stream_does_not_flush_on_sm_seal() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 4096,
@@ -2916,6 +2929,7 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 64,
@@ -2969,6 +2983,7 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 4096,
@@ -3074,6 +3089,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -3109,6 +3125,7 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 0,
                     min_capacity: 4096,
@@ -3138,6 +3155,7 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 0,
                     min_capacity: 4096,
@@ -3179,6 +3197,7 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 4096,
@@ -3245,6 +3264,7 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 2, // allow 2 extents total
                     min_capacity: 64,
@@ -3367,6 +3387,7 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 64,
@@ -3528,6 +3549,7 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
                 replication_factor: 1,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 4096,
@@ -3656,6 +3678,7 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
                 replication_factor: 1,
                 epoch: Epoch(1),
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 4096,
@@ -3994,6 +4017,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -4097,6 +4121,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
             max_extent_capacity: 8192,
             extent_growth_factor: 2,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -4209,6 +4234,7 @@ async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby()
                     max_extent_capacity: 4096,
                     extent_growth_factor: 2,
                     storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     enable_extent_pool: true,
                 },
                 None,
@@ -4250,6 +4276,7 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
         replication_factor: 1,
         epoch: Epoch(0),
         storage_class: StorageClass::Memory,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
         policy: ExtentPolicy {
             cache: 2,
             min_capacity: 4096,
@@ -4534,6 +4561,7 @@ async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
                 max_extent_capacity: 4096,
                 extent_growth_factor: 2,
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 enable_extent_pool: false,
             },
             None,
@@ -4936,6 +4964,7 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
                 replication_factor: 2,
                 epoch: Epoch(0),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 64,
@@ -5311,6 +5340,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
                     max_extent_capacity: 4096,
                     extent_growth_factor: 1,
                     storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     enable_extent_pool: false,
                 },
                 None,
@@ -5435,6 +5465,7 @@ async fn carbon_003_ttl_evicted_secondary_handles_resumed_rollover_and_higher_ex
             max_extent_capacity: 4096,
             extent_growth_factor: 1,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -5559,6 +5590,7 @@ async fn carbon_004_shutdown_seals_only_non_empty_standalone_s3_active_extents()
                     replication_factor: rf,
                     epoch: Epoch(0),
                     storage_class: sc,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     policy: ExtentPolicy {
                         cache: 4,
                         min_capacity: 4096,
@@ -5677,6 +5709,7 @@ async fn carbon_005_seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_an
                     replication_factor: 1,
                     epoch: Epoch(0),
                     storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     policy: ExtentPolicy {
                         cache: 4,
                         min_capacity: 4096,
@@ -5843,6 +5876,7 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
                     replication_factor: 1,
                     epoch: Epoch(0),
                     storage_class: StorageClass::Memory,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     policy: ExtentPolicy {
                         cache: 2,
                         min_capacity: 4096,
@@ -6094,7 +6128,7 @@ async fn carbon_006_5000_streams_batched_delta_progress_skips_unchanged_and_keep
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 0,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             new_extent_id: None,
             new_extent_capacity: 0,
@@ -6145,6 +6179,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
                 replication_factor: 2,
                 epoch,
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 1,
                     min_capacity: 1024,
@@ -6193,6 +6228,7 @@ async fn carbon_012_post_eviction_forward_checksum_does_not_quarantine() {
             max_extent_capacity: 1024,
             extent_growth_factor: 1,
             storage_class: StorageClass::S3,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             enable_extent_pool: false,
         },
         None,
@@ -6284,6 +6320,7 @@ async fn carbon_012_rollover_emits_forward_checksum_before_successor_init() {
                 replication_factor: 2,
                 epoch,
                 storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy {
                     cache: 2,
                     min_capacity: 128,
@@ -6407,6 +6444,7 @@ async fn r2_1_shutdown_seals_fenced_but_still_active_rf1_extent_and_rejects_late
                         replication_factor: 1,
                         epoch: Epoch(1),
                         storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: vec![],
@@ -6507,6 +6545,7 @@ async fn r2_2_shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_e
                         replication_factor: 1,
                         epoch: Epoch(1),
                         storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: vec![],
@@ -6569,6 +6608,7 @@ async fn r2_2_shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_e
                         replication_factor: 1,
                         epoch: Epoch(2),
                         storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: vec![],
@@ -6645,6 +6685,7 @@ async fn r2_3_and_r2_4_shutdown_delivers_updates_and_flushes_with_backpressure_o
                             replication_factor: 1,
                             epoch: Epoch(1),
                             storage_class: StorageClass::S3,
+                            timestamp_type: common::types::TimestampType::LogAppendTime,
                             policy: ExtentPolicy::default(),
                         },
                         replica_addrs: vec![],

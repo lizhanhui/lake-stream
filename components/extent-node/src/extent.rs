@@ -12,7 +12,7 @@ use common::errors::{
     ReplicationPositionMismatchSnafu, StorageError,
 };
 pub use common::types::ENTRY_HEADER_SIZE;
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StreamRecord};
+use common::types::{Epoch, ExtentId, ExtentState, Offset, StreamRecord, TimestampType};
 
 /// Byte interval between sparse anchors in [`SparseExtentIndex`] (4 KiB, matching
 /// Apache Kafka's default `log.index.interval.bytes`).
@@ -465,9 +465,6 @@ pub struct Extent {
     ///   appends reaching or exceeding `L` are rejected with `ExtentSealed`.
     limit_offset: AtomicU64,
 
-    /// Minimum entry timestamp observed across all committed entries (`u64::MAX` when empty).
-    min_timestamp_ms: AtomicU64,
-
     /// Maximum entry timestamp observed across all committed entries (`0` when empty).
     max_timestamp_ms: AtomicU64,
 
@@ -551,7 +548,6 @@ impl Extent {
             committed_offset: AtomicU64::new(start_offset.0),
             committed_bytes: AtomicU64::new(0),
             limit_offset: AtomicU64::new(LIMIT_OPEN),
-            min_timestamp_ms: AtomicU64::new(u64::MAX),
             max_timestamp_ms: AtomicU64::new(0),
             ts_monotonic: AtomicBool::new(true),
             index,
@@ -696,7 +692,6 @@ impl Extent {
             .store(start_offset.0, Ordering::Relaxed);
         self.committed_bytes.store(0, Ordering::Relaxed);
         self.limit_offset.store(LIMIT_OPEN, Ordering::Relaxed);
-        self.min_timestamp_ms.store(u64::MAX, Ordering::Relaxed);
         self.max_timestamp_ms.store(0, Ordering::Relaxed);
         self.ts_monotonic.store(true, Ordering::Relaxed);
         self.index.reset();
@@ -719,13 +714,9 @@ impl Extent {
             .as_millis() as u64
     }
 
-    /// Record timestamp bounds/monotonicity for a newly written entry (single-writer only).
+    /// Record timestamp max/monotonicity for a newly written entry (single-writer only).
     #[inline]
     fn track_timestamp_single_writer(&self, timestamp_ms: u64) {
-        let prev_min = self.min_timestamp_ms.load(Ordering::Relaxed);
-        if timestamp_ms < prev_min {
-            self.min_timestamp_ms.store(timestamp_ms, Ordering::Release);
-        }
         let prev_max = self.max_timestamp_ms.load(Ordering::Relaxed);
         if timestamp_ms < prev_max {
             self.ts_monotonic.store(false, Ordering::Release);
@@ -910,15 +901,16 @@ impl Extent {
     /// Single-writer contiguous batch append of `entry_count` universally framed
     /// 16-byte-header entries (`[len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`).
     ///
-    /// Performs a single contiguous `memcpy` into the arena, stamps `default_timestamp_ms`
-    /// in-place for any entry with `timestamp_ms == 0` (`LogAppendTime`), preserves
-    /// non-zero `CreateTime` timestamps verbatim, runs a single SIMD `crc32.update`,
-    /// updates the 4 KiB sparse dual index, and publishes committed state once.
+    /// - Under [`TimestampType::LogAppendTime`]: stamps `log_append_ts_ms` on every entry
+    ///   in the batch (overwriting any client-supplied timestamp).
+    /// - Under [`TimestampType::CreateTime`]: preserves every entry's client timestamp
+    ///   verbatim (including `0`) with zero header rewrites — pure single `memcpy` + SIMD CRC32.
     pub(crate) fn append_entries_batch(
         &self,
         raw_entries: &[u8],
         entry_count: u32,
-        default_timestamp_ms: u64,
+        timestamp_type: TimestampType,
+        log_append_ts_ms: u64,
     ) -> Result<AppendBatchExtentResult, StorageError> {
         if entry_count == 0 {
             return Err(InvalidFrameSnafu {
@@ -927,7 +919,7 @@ impl Extent {
             .build());
         }
 
-        let (total_span, _) = Self::validate_universal_batch(raw_entries, entry_count)?;
+        let (total_span, client_max_ts) = Self::validate_universal_batch(raw_entries, entry_count)?;
 
         let current_offset = self.committed_offset.load(Ordering::Relaxed);
         let new_offset = current_offset
@@ -961,26 +953,28 @@ impl Extent {
             std::ptr::copy_nonoverlapping(raw_entries.as_ptr(), dst, raw_entries.len());
         }
 
-        // 2. Patch zero timestamps in-place (LogAppendTime) & collect effective max_ts.
-        let default_ts_bytes = default_timestamp_ms.to_be_bytes();
-        let mut rel = 0usize;
-        let mut max_ts = 0u64;
-        unsafe {
+        // 2. Enforce stream TimestampType & compute single SIMD CRC32 over finalized arena slice.
+        let max_ts = unsafe {
             let base_ptr = self.buf.add(byte_pos as usize);
-            for _ in 0..entry_count {
-                let hdr = std::slice::from_raw_parts_mut(base_ptr.add(rel), ENTRY_HEADER_SIZE);
-                let (payload_len, mut ts, _span) = decode_entry_header(hdr);
-                if ts == 0 {
-                    ts = default_timestamp_ms;
-                    hdr[4..12].copy_from_slice(&default_ts_bytes);
+            let max_ts = match timestamp_type {
+                TimestampType::LogAppendTime => {
+                    let ts_bytes = log_append_ts_ms.to_be_bytes();
+                    let mut rel = 0usize;
+                    for _ in 0..entry_count {
+                        let hdr =
+                            std::slice::from_raw_parts_mut(base_ptr.add(rel), ENTRY_HEADER_SIZE);
+                        let (payload_len, _, _) = decode_entry_header(hdr);
+                        hdr[4..12].copy_from_slice(&ts_bytes);
+                        rel += ENTRY_HEADER_SIZE + payload_len;
+                    }
+                    log_append_ts_ms
                 }
-                max_ts = max_ts.max(ts);
-                rel += ENTRY_HEADER_SIZE + payload_len;
-            }
-            // 3. Single SIMD CRC32 over the finalized arena slice.
+                TimestampType::CreateTime => client_max_ts,
+            };
             let written = std::slice::from_raw_parts(base_ptr, raw_entries.len());
             (&mut *self.hasher.get()).update(written);
-        }
+            max_ts
+        };
 
         // 4. Advance cursors and update sparse index + timestamp bounds.
         let new_byte_pos = byte_pos + batch_bytes;
@@ -1612,58 +1606,61 @@ impl Extent {
         (pos == target).then_some(Offset(cur_offset))
     }
 
-    /// Return `(min_timestamp_ms, max_timestamp_ms)` for the readable prefix
+    /// Return `(first_timestamp_ms, max_timestamp_ms)` for the readable prefix
     /// `[start_offset, min(end_offset, readable_end_offset))`, or `None` if empty.
     ///
-    /// - O(1) when covering the full committed extent (both `LogAppendTime` and `CreateTime`).
-    /// - Exact prefix scan when trimmed below `committed_offset` (DR / quorum bound).
+    /// - `first_timestamp_ms` is always O(1) (entry 0's inline header at `byte_pos = 0`).
+    /// - `max_timestamp_ms` is O(1) for full committed extents, or O(log S) + <= 4 KiB
+    ///   for downward-trimmed DR/quorum prefixes (even under out-of-order `CreateTime`).
     pub fn timestamp_bounds_up_to(&self, end_offset: u64) -> Option<(u64, u64)> {
         let readable_end = self.readable_end_offset().0.min(end_offset);
         if readable_end <= self.start_offset.0 {
             return None;
         }
-        let committed_offset = self.committed_offset.load(Ordering::Acquire);
-        if readable_end >= committed_offset {
-            let min_ts = self.min_timestamp_ms.load(Ordering::Acquire);
-            if min_ts == u64::MAX {
-                return None;
-            }
-            let max_ts = self.max_timestamp_ms.load(Ordering::Acquire);
-            return Some((min_ts, max_ts));
-        }
-
-        // Trimmed prefix path (cold seal/DR/quorum path):
         let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
         if committed_bytes < ENTRY_HEADER_SIZE {
             return None;
         }
         let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
-        if self.ts_monotonic.load(Ordering::Acquire) {
-            let (_, min_ts, _) = decode_entry_header(&arena[0..]);
-            let (_, last_bp) = self.lookup_entry_floor(Offset(readable_end - 1))?;
-            let (_, max_ts, _) = decode_entry_header(&arena[last_bp as usize..]);
-            return Some((min_ts, max_ts));
+        let (_, first_ts, _) = decode_entry_header(&arena[0..]);
+
+        let committed_offset = self.committed_offset.load(Ordering::Acquire);
+        if readable_end >= committed_offset {
+            let max_ts = self.max_timestamp_ms.load(Ordering::Acquire);
+            return Some((first_ts, max_ts));
         }
 
-        // Rare out-of-order CreateTime + downward trimmed prefix: exact header scan.
-        let mut pos = 0usize;
-        let mut cur_offset = self.start_offset.0;
-        let mut min_ts = u64::MAX;
-        let mut max_ts = 0u64;
-        let mut found = false;
+        // Trimmed prefix path (cold seal/DR/quorum path):
+        if self.ts_monotonic.load(Ordering::Acquire) {
+            let (_, last_bp) = self.lookup_entry_floor(Offset(readable_end - 1))?;
+            let (_, max_ts, _) = decode_entry_header(&arena[last_bp as usize..]);
+            return Some((first_ts, max_ts));
+        }
+
+        // Out-of-order CreateTime + downward trimmed prefix: O(log S) + <= 4 KiB scan
+        // using SparseExtentIndex's prefix-max `time_index`.
+        let idx_len = self.index.len();
+        let last_rel = u32::try_from(readable_end - 1 - self.start_offset.0).ok()?;
+        let last_span = self.index.floor_span(last_rel, idx_len)?;
+        let mut max_ts = if last_span > 0 {
+            self.index.time_entry(last_span - 1)
+        } else {
+            0
+        };
+        let (anchor_rel, anchor_bp) = self.index.offset_entry(last_span);
+        let mut pos = anchor_bp as usize;
+        let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
         while pos + ENTRY_HEADER_SIZE <= committed_bytes && cur_offset < readable_end {
             let (len, ts, span) = decode_entry_header(&arena[pos..]);
             let next_offset = cur_offset + span as u64;
             if next_offset > readable_end {
                 break;
             }
-            min_ts = min_ts.min(ts);
             max_ts = max_ts.max(ts);
-            found = true;
             pos += ENTRY_HEADER_SIZE + len;
             cur_offset = next_offset;
         }
-        found.then_some((min_ts, max_ts))
+        Some((first_ts, max_ts))
     }
 
     /// Return `(min_timestamp_ms, max_timestamp_ms)` across all externally
@@ -2270,7 +2267,7 @@ mod tests {
         let r_4500 = ext.append_entry(pad.clone(), 10, 4500).unwrap();
         let r_6000 = ext.append_entry(pad.clone(), 10, 6000).unwrap();
 
-        assert_eq!(ext.timestamp_bounds(), Some((1000, 6000)));
+        assert_eq!(ext.timestamp_bounds(), Some((5000, 6000)));
         // Earliest entry >= 3000 from start is offset 100 (ts=5000 >= 3000)!
         assert_eq!(
             ext.lookup_timestamp_in_range(0, u64::MAX, 3000),
@@ -2300,7 +2297,7 @@ mod tests {
         // Downward trim timestamp_bounds_up_to on out-of-order CreateTime.
         assert_eq!(
             ext.timestamp_bounds_up_to(r_4500.offset.0),
-            Some((1000, 5000))
+            Some((5000, 5000))
         );
     }
 
@@ -2613,18 +2610,20 @@ mod tests {
         raw.extend_from_slice(&encode_entry_header(1, 0, 4));
         raw.extend_from_slice(b"c");
 
-        let res = ext.append_entries_batch(&raw, 3, 2000).unwrap();
+        let res = ext
+            .append_entries_batch(&raw, 3, TimestampType::CreateTime, 2000)
+            .unwrap();
         assert_eq!(res.base_offset, Offset(50));
         assert_eq!(res.entry_count, 3);
         assert_eq!(res.offset_span, 15);
-        assert_eq!(res.max_timestamp_ms, 2000);
+        assert_eq!(res.max_timestamp_ms, 500);
         assert_eq!(ext.readable_end_offset(), Offset(65));
 
         let recs = ext.read_records(0, Offset(50), 0, 10).unwrap();
         assert_eq!(recs.len(), 3);
         assert_eq!(
             (recs[0].offset, recs[0].offset_span, recs[0].timestamp_ms),
-            (Offset(50), 1, 2000)
+            (Offset(50), 1, 0)
         );
         assert_eq!(
             (recs[1].offset, recs[1].offset_span, recs[1].timestamp_ms),
@@ -2632,7 +2631,7 @@ mod tests {
         );
         assert_eq!(
             (recs[2].offset, recs[2].offset_span, recs[2].timestamp_ms),
-            (Offset(61), 4, 2000)
+            (Offset(61), 4, 0)
         );
 
         // Verify Secondary replicate_raw_batch produces bit-identical arena & CRC32.
@@ -2641,7 +2640,16 @@ mod tests {
         let (cnt, span, pbytes, max_ts) = sec
             .replicate_raw_batch(Offset(50), 0, 3, 15, &slice)
             .unwrap();
-        assert_eq!((cnt, span, pbytes, max_ts), (3, 15, 6, 2000));
+        assert_eq!((cnt, span, pbytes, max_ts), (3, 15, 6, 500));
         assert_eq!(ext.committed_data(), sec.committed_data());
+
+        // Verify LogAppendTime mode overwrites all entries (including non-zero client ts) with batch_ts.
+        let ext_lat = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(1));
+        let res_lat = ext_lat
+            .append_entries_batch(&raw, 3, TimestampType::LogAppendTime, 9999)
+            .unwrap();
+        assert_eq!(res_lat.max_timestamp_ms, 9999);
+        let recs_lat = ext_lat.read_records(0, Offset(0), 0, 10).unwrap();
+        assert!(recs_lat.iter().all(|r| r.timestamp_ms == 9999));
     }
 }

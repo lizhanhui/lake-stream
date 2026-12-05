@@ -46,13 +46,13 @@ impl ExtentNodeStore {
             .report_extents(epoch)
             .into_iter()
             .map(
-                |(extent_id, start, end_offset, state, min_timestamp_ms, max_timestamp_ms)| {
+                |(extent_id, start, end_offset, state, first_timestamp_ms, max_timestamp_ms)| {
                     ExtentSummary {
                         extent_id,
                         start_offset: start.0,
                         end_offset,
                         state,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     }
                 },
@@ -184,7 +184,7 @@ impl ExtentNodeStore {
                 // No active extent — check whether this node holds sealed (or
                 // flushed+evicted) state for `epoch`. If it holds neither, fail
                 // closed with UnknownStream rather than fabricating `start_offset`.
-                let (extent_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms) =
+                let (extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms) =
                     if let Some(sealed) = stream.last_sealed_extent_at_epoch(epoch) {
                         if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
                             stream.with_extent(sealed.0, |ext| {
@@ -223,7 +223,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     },
                     None,
@@ -234,7 +234,7 @@ impl ExtentNodeStore {
         match stream.seal(active_id, None) {
             Some((start_offset, end_offset)) => {
                 let sealed_extent_id = active_id;
-                let (min_timestamp_ms, max_timestamp_ms) = stream
+                let (first_timestamp_ms, max_timestamp_ms) = stream
                     .with_extent(sealed_extent_id, |ext| ext.timestamp_bounds())
                     .flatten()
                     .unwrap_or((0, 0));
@@ -274,7 +274,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     },
                     None,
@@ -294,7 +294,7 @@ impl ExtentNodeStore {
                     });
                 }
                 let end_offset = stream.sealed_end_offset(active_id);
-                let (start_offset, (min_timestamp_ms, max_timestamp_ms)) = stream
+                let (start_offset, (first_timestamp_ms, max_timestamp_ms)) = stream
                     .with_extent(active_id, |e| {
                         (e.start_offset.0, e.timestamp_bounds().unwrap_or((0, 0)))
                     })
@@ -317,7 +317,7 @@ impl ExtentNodeStore {
                         start_offset,
                         end_offset,
                         predecessors,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     },
                     None,
@@ -342,7 +342,7 @@ impl ExtentNodeStore {
         let mut predecessors = Vec::new();
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
-            if let Some((start_offset, end_offset, state, min_timestamp_ms, max_timestamp_ms)) =
+            if let Some((start_offset, end_offset, state, first_timestamp_ms, max_timestamp_ms)) =
                 stream.with_extent(eid, |ext| {
                     let start = ext.start_offset.0;
                     let end = ext.readable_end_offset().0;
@@ -355,7 +355,7 @@ impl ExtentNodeStore {
                     start_offset,
                     end_offset,
                     state,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                 });
             } else if let Some(ev) = stream.evicted_extent_meta(eid) {
@@ -364,7 +364,7 @@ impl ExtentNodeStore {
                     start_offset: ev.start_offset,
                     end_offset: ev.end_offset,
                     state: common::types::ExtentState::Flushed,
-                    min_timestamp_ms: ev.min_timestamp_ms,
+                    first_timestamp_ms: ev.first_timestamp_ms,
                     max_timestamp_ms: ev.max_timestamp_ms,
                 });
             }

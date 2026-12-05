@@ -69,7 +69,7 @@ struct SealPrepareReply {
     extent_id: ExtentId,
     start_offset: u64,
     end_offset: u64,
-    min_timestamp_ms: u64,
+    first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     predecessors: Vec<common::types::ExtentSummary>,
 }
@@ -80,7 +80,7 @@ pub struct SealResolution {
     pub sealed_extent_id: ExtentId,
     pub sealed_start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     /// True when Primary was unreachable, timed out, or restarted in-place without
     /// Primary state for the sealed epoch (requiring immediate DR flush on S3 streams).
@@ -280,14 +280,14 @@ async fn seal_extent_node_pooled(
             start_offset: so,
             end_offset,
             predecessors,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             ..
         } => Ok(SealPrepareReply {
             extent_id,
             start_offset: so,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             predecessors,
         }),
@@ -922,29 +922,31 @@ impl StreamManagerStore {
     /// Response variable header carries primary_addr.
     #[fastrace::trace(name = "sm.create_stream")]
     async fn handle_create_stream(&self, frame: Frame) -> Frame {
-        let (stream_name, replication_factor, storage_class, policy) = match &frame.variable_header
-        {
-            VariableHeader::CreateStream {
-                stream_name,
-                replication_factor,
-                storage_class,
-                policy,
-                ..
-            } => (
-                String::from_utf8_lossy(stream_name).to_string(),
-                *replication_factor,
-                *storage_class,
-                *policy,
-            ),
-            _ => {
-                return Frame::error_from_request(
-                    &frame,
-                    ErrorCode::InternalError,
-                    "invalid CreateStream frame",
-                    ExtentId(0),
-                );
-            }
-        };
+        let (stream_name, replication_factor, storage_class, timestamp_type, policy) =
+            match &frame.variable_header {
+                VariableHeader::CreateStream {
+                    stream_name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    ..
+                } => (
+                    String::from_utf8_lossy(stream_name).to_string(),
+                    *replication_factor,
+                    *storage_class,
+                    *timestamp_type,
+                    *policy,
+                ),
+                _ => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        "invalid CreateStream frame",
+                        ExtentId(0),
+                    );
+                }
+            };
 
         // Streams must be created with a concrete replication factor. The
         // wire protocol reserves 0 as an error sentinel now that the server
@@ -1019,6 +1021,7 @@ impl StreamManagerStore {
                     &stream_name,
                     replication_factor,
                     storage_class,
+                    timestamp_type,
                     policy,
                     0,
                     &replicas,
@@ -1045,6 +1048,7 @@ impl StreamManagerStore {
                 replication_factor: node_addrs.len() as u8,
                 epoch: INITIAL_STREAM_EPOCH,
                 storage_class,
+                timestamp_type,
                 policy,
             };
 
@@ -1211,7 +1215,7 @@ impl StreamManagerStore {
                         (
                             p.start_offset,
                             p.end_offset,
-                            p.min_timestamp_ms,
+                            p.first_timestamp_ms,
                             p.max_timestamp_ms,
                         ),
                     );
@@ -1223,7 +1227,7 @@ impl StreamManagerStore {
                     (
                         reply.start_offset,
                         reply.end_offset,
-                        reply.min_timestamp_ms,
+                        reply.first_timestamp_ms,
                         reply.max_timestamp_ms,
                     ),
                 );
@@ -1245,7 +1249,7 @@ impl StreamManagerStore {
                 sealed_extent_id: reply.extent_id,
                 sealed_start_offset: reply.start_offset,
                 end_offset: reply.end_offset,
-                min_timestamp_ms: reply.min_timestamp_ms,
+                first_timestamp_ms: reply.first_timestamp_ms,
                 max_timestamp_ms: reply.max_timestamp_ms,
                 primary_lost_state: false,
                 reconciled_extents,
@@ -1337,7 +1341,7 @@ impl StreamManagerStore {
                         reply.extent_id,
                         reply.start_offset,
                         reply.end_offset,
-                        reply.min_timestamp_ms,
+                        reply.first_timestamp_ms,
                         reply.max_timestamp_ms,
                     ));
                     for p in &reply.predecessors {
@@ -1349,17 +1353,17 @@ impl StreamManagerStore {
                                 }
                                 if p.end_offset > *eo {
                                     *eo = p.end_offset;
-                                    *min_ts = p.min_timestamp_ms;
+                                    *min_ts = p.first_timestamp_ms;
                                     *max_ts = p.max_timestamp_ms;
                                 } else if p.end_offset == *eo && *max_ts == 0 {
-                                    *min_ts = p.min_timestamp_ms;
+                                    *min_ts = p.first_timestamp_ms;
                                     *max_ts = p.max_timestamp_ms;
                                 }
                             })
                             .or_insert((
                                 p.start_offset,
                                 p.end_offset,
-                                p.min_timestamp_ms,
+                                p.first_timestamp_ms,
                                 p.max_timestamp_ms,
                             ));
                     }
@@ -1465,7 +1469,7 @@ impl StreamManagerStore {
             sealed_extent_id: sealed_eid,
             sealed_start_offset: sealed_start,
             end_offset: committed,
-            min_timestamp_ms: sealed_min_ts,
+            first_timestamp_ms: sealed_min_ts,
             max_timestamp_ms: sealed_max_ts,
             primary_lost_state,
             reconciled_extents,
@@ -2155,6 +2159,7 @@ impl StreamManagerStore {
                         replication_factor: replicas.len() as u8,
                         epoch,
                         storage_class: stream_row.storage_class,
+                        timestamp_type: stream_row.timestamp_type,
                         policy: ExtentPolicy {
                             cache: stream_row.cache_extents,
                             min_capacity: stream_row.min_extent_capacity,
@@ -2399,6 +2404,7 @@ impl StreamManagerStore {
                     replication_factor: new_replicas.len() as u8,
                     epoch: new_epoch,
                     storage_class: stream_row.storage_class,
+                    timestamp_type: stream_row.timestamp_type,
                     policy: ExtentPolicy {
                         cache: stream_row.cache_extents,
                         min_capacity: stream_row.min_extent_capacity,
@@ -2672,6 +2678,7 @@ impl StreamManagerStore {
         let max_extent_capacity = stream_row.max_extent_capacity;
         let extent_growth_factor = stream_row.extent_growth_factor;
         let storage_class = stream_row.storage_class;
+        let timestamp_type = stream_row.timestamp_type;
         let enable_extent_pool = stream_row.enable_extent_pool;
         let quorum = replication_factor / 2 + 1;
         // ISO-10: Check `get_alive_nodes()` once before Phase 1 (skipping the
@@ -2736,7 +2743,7 @@ impl StreamManagerStore {
             sealed_extent_id,
             sealed_start_offset,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             primary_lost_state,
             reconciled_extents,
@@ -2762,7 +2769,7 @@ impl StreamManagerStore {
                 sealed_extent_id: active.extent_id,
                 sealed_start_offset: active.start_offset,
                 end_offset: active.end_offset,
-                min_timestamp_ms: active.min_timestamp_ms,
+                first_timestamp_ms: active.first_timestamp_ms,
                 max_timestamp_ms: preserved_max_ts,
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
@@ -2876,7 +2883,7 @@ impl StreamManagerStore {
                 expected_epoch,
                 sealed_extent_id,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 &new_replicas,
                 &reconciled_extents,
@@ -2949,6 +2956,7 @@ impl StreamManagerStore {
                     replication_factor: replica_pairs.len() as u8,
                     epoch: new_epoch,
                     storage_class,
+                    timestamp_type,
                     policy: ExtentPolicy {
                         cache: cache_extents,
                         min_capacity: min_extent_capacity,
@@ -3553,7 +3561,7 @@ impl StreamManagerStore {
                 end_offset,
                 new_extent_id,
                 new_extent_capacity: _,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
             } => {
                 info!(
@@ -3568,7 +3576,7 @@ impl StreamManagerStore {
                         *sealed_extent_id,
                         start_offset.0,
                         end_offset.0,
-                        *min_timestamp_ms,
+                        *first_timestamp_ms,
                         *max_timestamp_ms,
                         *new_extent_id,
                     )
@@ -3671,7 +3679,7 @@ impl StreamManagerStore {
                 start_offset,
                 end_offset,
                 s3_key,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
             } => {
                 info!(
@@ -3687,7 +3695,7 @@ impl StreamManagerStore {
                         start_offset.0,
                         end_offset.0,
                         s3_key.as_deref(),
-                        *min_timestamp_ms,
+                        *first_timestamp_ms,
                         *max_timestamp_ms,
                     )
                     .await

@@ -59,6 +59,7 @@ impl ExtentNodeStore {
             _max_extent_capacity,
             _extent_growth_factor,
             _storage_class,
+            _timestamp_type,
             _enable_extent_pool,
         ) = match &frame.variable_header {
             VariableHeader::ForwardInitExtent {
@@ -72,6 +73,7 @@ impl ExtentNodeStore {
                 max_extent_capacity,
                 extent_growth_factor,
                 storage_class,
+                timestamp_type,
                 enable_extent_pool,
             } => (
                 *stream_id,
@@ -84,6 +86,7 @@ impl ExtentNodeStore {
                 *max_extent_capacity,
                 *extent_growth_factor,
                 *storage_class,
+                *timestamp_type,
                 *enable_extent_pool,
             ),
             _ => return,

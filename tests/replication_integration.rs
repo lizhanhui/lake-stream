@@ -48,6 +48,27 @@ async fn register_extent(
     replication_factor: u8,
     replica_addrs: &[&str],
 ) {
+    register_extent_with_timestamp_type(
+        addr,
+        stream_id,
+        extent_id,
+        role,
+        replication_factor,
+        common::types::TimestampType::LogAppendTime,
+        replica_addrs,
+    )
+    .await;
+}
+
+async fn register_extent_with_timestamp_type(
+    addr: &str,
+    stream_id: u32,
+    extent_id: u32,
+    role: u8,
+    replication_factor: u8,
+    timestamp_type: common::types::TimestampType,
+    replica_addrs: &[&str],
+) {
     use futures_util::{SinkExt, StreamExt};
     use rpc::codec::FrameCodec;
     use tokio_util::codec::Framed;
@@ -67,6 +88,7 @@ async fn register_extent(
                     replication_factor,
                     epoch: Epoch(0),
                     storage_class: StorageClass::S3,
+                    timestamp_type,
                     policy: ExtentPolicy {
                         cache: 4,
                         min_capacity: 8 * 1024 * 1024,
@@ -414,13 +436,23 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     let stream_id = 600;
     let extent_id = 1u32;
 
-    register_extent(&secondary_addr, stream_id, extent_id, 1, 2, &[]).await;
-    register_extent(
+    register_extent_with_timestamp_type(
+        &secondary_addr,
+        stream_id,
+        extent_id,
+        1,
+        2,
+        common::types::TimestampType::CreateTime,
+        &[],
+    )
+    .await;
+    register_extent_with_timestamp_type(
         &primary_addr,
         stream_id,
         extent_id,
         0,
         2,
+        common::types::TimestampType::CreateTime,
         &[&secondary_addr],
     )
     .await;
@@ -475,7 +507,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
         (Offset(510), 100_000, 3000)
     );
 
-    // 2. Explicit `append_entries` batch mixing CreateTime and server LogAppendTime (ts = 0).
+    // 2. Explicit `append_entries` batch on CreateTime stream preserves ts == 0 verbatim!
     let batch_res = client
         .append_entries(
             StreamId(stream_id),
@@ -487,7 +519,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
                     timestamp_ms: 4000,
                 },
                 client::AppendEntryInput {
-                    payload: Bytes::from_static(b"batch-lat"),
+                    payload: Bytes::from_static(b"batch-ct-zero"),
                     offset_span: 5,
                     timestamp_ms: 0,
                 },
@@ -498,22 +530,36 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     assert_eq!(batch_res.base_offset, Offset(100_510));
     assert_eq!(batch_res.entry_count, 2);
     assert_eq!(batch_res.offset_span, 30);
-    assert!(batch_res.timestamp_ms >= 5000);
+    assert_eq!(batch_res.timestamp_ms, 4000);
 
-    // 3. Concurrent variable-stride `append_entry` calls exercising client auto-coalescing.
+    // Verify `timestamp_ms == 0` was preserved verbatim on both Primary and Secondary.
+    let batch_read = client
+        .read(StreamId(stream_id), ExtentId(1), Offset(100_510), 2)
+        .await
+        .unwrap();
+    assert_eq!(batch_read.len(), 2);
+    assert_eq!(batch_read[0].timestamp_ms, 4000);
+    assert_eq!(batch_read[1].timestamp_ms, 0);
+
+    // 3. Concurrent variable-stride `append_entry` calls exercising client auto-coalescing,
+    //    including a CreateTime == 0 entry that must NOT be overwritten by batch_ts!
     let mut handles = Vec::new();
     for i in 0..8u32 {
         let c = Arc::clone(&client);
+        let req_ts = if i == 0 { 0 } else { 6000 + i as u64 };
         handles.push(tokio::spawn(async move {
-            c.append_entry(
-                StreamId(stream_id),
-                Epoch(0),
-                Bytes::from(format!("coal-{i}")),
-                (i + 1) * 3,
-                6000 + i as u64,
-            )
-            .await
-            .unwrap()
+            let res = c
+                .append_entry(
+                    StreamId(stream_id),
+                    Epoch(0),
+                    Bytes::from(format!("coal-{i}")),
+                    (i + 1) * 3,
+                    req_ts,
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.timestamp_ms, req_ts);
+            res
         }));
     }
     let mut coal_results = Vec::new();
@@ -605,4 +651,117 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
             matched_timestamp_ms: Some(3000),
         })
     );
+}
+
+#[tokio::test]
+async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
+    support::init_logging("warn");
+    let (primary_addr, _) = start_extent_node().await;
+    let (secondary_addr, _) = start_extent_node().await;
+
+    let stream_id = 601;
+    let extent_id = 1u32;
+
+    register_extent_with_timestamp_type(
+        &secondary_addr,
+        stream_id,
+        extent_id,
+        1,
+        2,
+        common::types::TimestampType::LogAppendTime,
+        &[],
+    )
+    .await;
+    register_extent_with_timestamp_type(
+        &primary_addr,
+        stream_id,
+        extent_id,
+        0,
+        2,
+        common::types::TimestampType::LogAppendTime,
+        &[&secondary_addr],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+    let bogus_client_ts = 12345u64; // far in the past (1970)
+
+    // 1. Single append_entry with bogus client timestamp -> server overwrites with LogAppendTime!
+    let r0 = client
+        .append_entry(
+            StreamId(stream_id),
+            Epoch(0),
+            Bytes::from_static(b"lat-single"),
+            4,
+            bogus_client_ts,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r0.timestamp_ms > 1_700_000_000_000,
+        "got {}",
+        r0.timestamp_ms
+    );
+
+    // 2. Explicit append_entries batch with bogus client timestamps -> overwritten with LogAppendTime!
+    let batch = client
+        .append_entries(
+            StreamId(stream_id),
+            Epoch(0),
+            &[
+                client::AppendEntryInput {
+                    payload: Bytes::from_static(b"lat-b0"),
+                    offset_span: 2,
+                    timestamp_ms: bogus_client_ts,
+                },
+                client::AppendEntryInput {
+                    payload: Bytes::from_static(b"lat-b1"),
+                    offset_span: 3,
+                    timestamp_ms: bogus_client_ts + 1,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(batch.timestamp_ms >= r0.timestamp_ms);
+
+    // 3. Auto-coalesced concurrent append_entry calls with bogus client timestamps -> all receive server LogAppendTime!
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move {
+            c.append_entry(
+                StreamId(stream_id),
+                Epoch(0),
+                Bytes::from(format!("lat-coal-{i}")),
+                2,
+                bogus_client_ts + i as u64,
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    for h in handles {
+        let ack = h.await.unwrap();
+        assert!(
+            ack.timestamp_ms >= batch.timestamp_ms,
+            "coalesced LogAppendTime must overwrite client ts, got {}",
+            ack.timestamp_ms
+        );
+    }
+
+    // Verify stored timestamps on both Primary and Secondary are monotonic LogAppendTime.
+    for addr in [&primary_addr, &secondary_addr] {
+        let c = client::StreamClient::connect(addr).await.unwrap();
+        let recs = c
+            .read(StreamId(stream_id), ExtentId(1), Offset(0), 32)
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 11);
+        for w in recs.windows(2) {
+            assert!(w[0].timestamp_ms > 1_700_000_000_000);
+            assert!(w[1].timestamp_ms >= w[0].timestamp_ms);
+        }
+    }
 }

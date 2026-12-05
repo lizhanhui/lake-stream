@@ -378,7 +378,7 @@ async fn flush<U: S3Uploader>(
     };
 
     let actual_end_offset = snapshot.actual_end_offset;
-    let min_timestamp_ms = snapshot.min_timestamp_ms;
+    let first_timestamp_ms = snapshot.first_timestamp_ms;
     let max_timestamp_ms = snapshot.max_timestamp_ms;
     let is_canonical = actual_end_offset == req.end_offset;
 
@@ -665,7 +665,7 @@ async fn flush<U: S3Uploader>(
                     start_offset: req.start_offset,
                     end_offset: req.end_offset,
                     s3_key: key.clone(),
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                 })
                 .await;

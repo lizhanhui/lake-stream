@@ -2,7 +2,7 @@ use bytes::Bytes;
 use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
     HealReplicaAction, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode,
-    StorageClass, StreamConfig, StreamId,
+    StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -69,6 +69,7 @@ pub enum VariableHeader {
         entry_count: u32,
         offset_span: u32,
         timestamp_ms: u64,
+        timestamp_type: TimestampType,
     },
     Read {
         request_id: u32,
@@ -131,7 +132,7 @@ pub enum VariableHeader {
         end_offset: u64,
         /// Autonomous predecessor extents (`extent_id_from .. extent_id`) for SM reconciliation.
         predecessors: Vec<ExtentSummary>,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
     },
     SealExtentNodeRespError {
@@ -162,6 +163,8 @@ pub enum VariableHeader {
         replication_factor: u8,
         /// Storage class for sealed extents: S3 (0) or Memory (1).
         storage_class: StorageClass,
+        /// Per-stream timestamp policy: LogAppendTime (0) or CreateTime (1).
+        timestamp_type: TimestampType,
         /// Extent sizing/caching policy.
         policy: ExtentPolicy,
     },
@@ -303,7 +306,7 @@ pub enum VariableHeader {
         new_extent_id: ExtentId,
         /// Capacity of the newly created extent (may be different due to adaptive scaling).
         new_extent_capacity: u32,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
     },
     /// Active extent progress report (UpdateExtent, flag=0x04).
@@ -330,7 +333,7 @@ pub enum VariableHeader {
         start_offset: Offset,
         end_offset: Offset,
         s3_key: Option<String>,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
     },
     /// Successful acknowledgement for an `UpdateExtent*` lifecycle RPC.
@@ -411,6 +414,8 @@ pub enum VariableHeader {
         extent_growth_factor: u8,
         /// Storage class for sealed extents: S3 (0) or Memory (1).
         storage_class: StorageClass,
+        /// Per-stream timestamp policy: LogAppendTime (0) or CreateTime (1).
+        timestamp_type: TimestampType,
         /// Whether extent-pool recycling and background standby arena pre-allocation are enabled.
         enable_extent_pool: bool,
     },

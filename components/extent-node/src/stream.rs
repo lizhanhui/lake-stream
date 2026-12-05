@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,9 @@ use common::config::{
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, StreamId, StreamRecord};
+use common::types::{
+    Epoch, ExtentId, ExtentState, Offset, StorageClass, StreamId, StreamRecord, TimestampType,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use log::error;
 use parking_lot::RwLock;
@@ -83,7 +85,7 @@ pub struct EvictedExtentMeta {
     pub extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
 }
 
@@ -194,7 +196,7 @@ struct DeferredSuccessor {
     sealed_extent_id: ExtentId,
     start_offset: u64,
     end_offset: u64,
-    min_timestamp_ms: u64,
+    first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     epoch: Epoch,
 }
@@ -449,14 +451,14 @@ impl StreamInner {
             if is_s3 && evicted.is_flushed() {
                 let start_offset = evicted.start_offset.0;
                 let end_offset = evicted.readable_end_offset().0;
-                let (min_timestamp_ms, max_timestamp_ms) =
+                let (first_timestamp_ms, max_timestamp_ms) =
                     evicted.timestamp_bounds().unwrap_or((0, 0));
                 self.insert_evicted_meta(
                     EvictedExtentMeta {
                         extent_id: evicted.id,
                         start_offset,
                         end_offset,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     },
                     evicted.epoch,
@@ -582,6 +584,10 @@ pub struct Stream {
     /// and raised via `fetch_max` during Secondary replication.
     last_timestamp_ms: AtomicU64,
 
+    /// Per-stream timestamp assignment policy (`LogAppendTime = 0`, `CreateTime = 1`).
+    /// Stored as a lock-free `AtomicU8` for 0-ns reads on the append hot path.
+    timestamp_type: AtomicU8,
+
     /// Shared node-level atomic arena capacity budget.
     arena_budget: Arc<ArenaBudget>,
 }
@@ -641,6 +647,7 @@ impl Stream {
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
             sealed_epoch: AtomicU64::new(u64::MAX),
             last_timestamp_ms: AtomicU64::new(0),
+            timestamp_type: AtomicU8::new(TimestampType::LogAppendTime.as_u8()),
             arena_budget,
         }
     }
@@ -770,6 +777,20 @@ impl Stream {
     #[inline]
     pub fn last_timestamp_ms(&self) -> u64 {
         self.last_timestamp_ms.load(Ordering::Acquire)
+    }
+
+    /// Return the per-stream timestamp assignment policy (`LogAppendTime` or `CreateTime`).
+    #[inline]
+    pub fn timestamp_type(&self) -> TimestampType {
+        TimestampType::from_u8(self.timestamp_type.load(Ordering::Acquire))
+            .unwrap_or(TimestampType::LogAppendTime)
+    }
+
+    /// Set the per-stream timestamp assignment policy (`LogAppendTime` or `CreateTime`).
+    #[inline]
+    pub fn set_timestamp_type(&self, timestamp_type: TimestampType) {
+        self.timestamp_type
+            .store(timestamp_type.as_u8(), Ordering::Release);
     }
 
     /// Apply SM-authoritative epoch metadata (`timestamp_floor_ms`, `trim_offset`)
@@ -998,6 +1019,7 @@ impl Stream {
                 max_extent_capacity: inner.max_extent_capacity,
                 extent_growth_factor: inner.growth_factor,
                 storage_class: inner.storage_class,
+                timestamp_type: self.timestamp_type(),
                 enable_extent_pool: inner.enable_extent_pool,
             },
             None,
@@ -1388,7 +1410,7 @@ impl Stream {
     }
 
     /// The last sealed extent at the given epoch.
-    /// Returns `(extent_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms)`
+    /// Returns `(extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms)`
     /// or None if no sealed extent exists at that epoch.
     pub fn last_sealed_extent_at_epoch(
         &self,
@@ -1428,7 +1450,7 @@ impl Stream {
                     ev.extent_id,
                     ev.start_offset,
                     ev.end_offset,
-                    ev.min_timestamp_ms,
+                    ev.first_timestamp_ms,
                     ev.max_timestamp_ms,
                 )
             })
@@ -1777,14 +1799,14 @@ impl Stream {
                 let evicted = inner.extents.remove(0);
                 let start_offset = evicted.start_offset.0;
                 let end_offset = evicted.readable_end_offset().0;
-                let (min_timestamp_ms, max_timestamp_ms) =
+                let (first_timestamp_ms, max_timestamp_ms) =
                     evicted.timestamp_bounds().unwrap_or((0, 0));
                 inner.insert_evicted_meta(
                     EvictedExtentMeta {
                         extent_id: evicted.id,
                         start_offset,
                         end_offset,
-                        min_timestamp_ms,
+                        first_timestamp_ms,
                         max_timestamp_ms,
                     },
                     evicted.epoch,
@@ -2380,7 +2402,7 @@ impl Stream {
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::Skipped;
             };
-            let (min_timestamp_ms, max_timestamp_ms) = inner
+            let (first_timestamp_ms, max_timestamp_ms) = inner
                 .find_extent(active_id)
                 .and_then(|e| e.timestamp_bounds())
                 .unwrap_or((0, 0));
@@ -2424,7 +2446,7 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
                 });
@@ -2434,7 +2456,7 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
                 };
@@ -2454,7 +2476,7 @@ impl Stream {
                     sealed_extent_id: active_id,
                     start_offset,
                     end_offset,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                     new_extent_id: new_id,
                     epoch,
@@ -2500,7 +2522,7 @@ impl Stream {
         let Some((start_offset, end_offset)) = inner.seal_extent(active_id, seal_arg) else {
             return (SealOutcome::Skipped, false);
         };
-        let (min_timestamp_ms, max_timestamp_ms) = inner
+        let (first_timestamp_ms, max_timestamp_ms) = inner
             .find_extent(active_id)
             .and_then(|e| e.timestamp_bounds())
             .unwrap_or((0, 0));
@@ -2511,7 +2533,7 @@ impl Stream {
                 sealed_extent_id: active_id,
                 start_offset,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
             },
@@ -2532,7 +2554,7 @@ impl Stream {
         else {
             return SealOutcome::Skipped;
         };
-        let (min_timestamp_ms, max_timestamp_ms) = inner
+        let (first_timestamp_ms, max_timestamp_ms) = inner
             .find_extent(active_id)
             .and_then(|e| e.timestamp_bounds())
             .unwrap_or((0, 0));
@@ -2542,7 +2564,7 @@ impl Stream {
                 sealed_extent_id: active_id,
                 start_offset,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
             });
@@ -2553,7 +2575,7 @@ impl Stream {
             sealed_extent_id: active_id,
             start_offset,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             epoch,
         }
@@ -2607,7 +2629,7 @@ impl Stream {
                     sealed_extent_id: deferred.sealed_extent_id,
                     start_offset: deferred.start_offset,
                     end_offset: deferred.end_offset,
-                    min_timestamp_ms: deferred.min_timestamp_ms,
+                    first_timestamp_ms: deferred.first_timestamp_ms,
                     max_timestamp_ms: deferred.max_timestamp_ms,
                     new_extent_id: new_id,
                     epoch: deferred.epoch,
@@ -2653,7 +2675,7 @@ pub struct SealNotification {
     pub sealed_extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub new_extent_id: ExtentId,
     pub epoch: Epoch,
@@ -2672,7 +2694,7 @@ pub enum SealOutcome {
         sealed_extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         epoch: Epoch,
     },
@@ -3559,8 +3581,8 @@ mod tests {
         assert_eq!(ev.extent_id, ExtentId(0));
         assert_eq!(ev.start_offset, 0);
         assert_eq!(ev.end_offset, 1);
-        assert!(ev.min_timestamp_ms > 0);
-        assert_eq!(ev.min_timestamp_ms, ev.max_timestamp_ms);
+        assert!(ev.first_timestamp_ms > 0);
+        assert_eq!(ev.first_timestamp_ms, ev.max_timestamp_ms);
     }
 
     #[test]

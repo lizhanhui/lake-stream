@@ -210,6 +210,7 @@ impl ExtentNodeStore {
         &self,
         stream_id: StreamId,
         storage_class: StorageClass,
+        timestamp_type: common::types::TimestampType,
         policy: &ExtentPolicy,
     ) -> bool {
         let guard = self.streams.pin();
@@ -218,6 +219,7 @@ impl ExtentNodeStore {
                 stream.set_max_extents(policy.cache as usize);
             }
             stream.set_storage_class(storage_class);
+            stream.set_timestamp_type(timestamp_type);
             stream.set_enable_extent_pool(policy.enable_extent_pool);
             stream.set_capacity_bounds(
                 policy.min_capacity,
@@ -231,6 +233,7 @@ impl ExtentNodeStore {
                 stream.set_max_extents(policy.cache as usize);
             }
             stream.set_storage_class(storage_class);
+            stream.set_timestamp_type(timestamp_type);
             stream.set_enable_extent_pool(policy.enable_extent_pool);
             stream.set_capacity_bounds(
                 policy.min_capacity,
@@ -687,7 +690,7 @@ impl ExtentNodeStore {
                     end_offset,
                     new_extent_id,
                     new_extent_capacity,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                 ) in stream.unacked_quorum_sealed_extents(epoch)
                 {
@@ -697,7 +700,7 @@ impl ExtentNodeStore {
                             sealed_extent_id,
                             start_offset,
                             end_offset,
-                            min_timestamp_ms,
+                            first_timestamp_ms,
                             max_timestamp_ms,
                             new_extent_id,
                             new_extent_capacity,

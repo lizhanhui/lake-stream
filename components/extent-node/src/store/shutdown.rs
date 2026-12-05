@@ -24,7 +24,7 @@ fn sealed_only_update(
     sealed_extent_id: ExtentId,
     start_offset: u64,
     end_offset: u64,
-    min_timestamp_ms: u64,
+    first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     epoch: Epoch,
 ) -> ExtentUpdate {
@@ -33,7 +33,7 @@ fn sealed_only_update(
         sealed_extent_id,
         start_offset,
         end_offset,
-        min_timestamp_ms,
+        first_timestamp_ms,
         max_timestamp_ms,
         new_extent_id: ExtentId(0),
         new_extent_capacity: 0,
@@ -154,7 +154,7 @@ impl ExtentNodeStore {
                 sealed_extent_id,
                 start_offset,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
                 ..
@@ -176,7 +176,7 @@ impl ExtentNodeStore {
                     sealed_extent_id,
                     start_offset,
                     end_offset,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
                 ));
@@ -335,7 +335,7 @@ impl ExtentNodeStore {
                 sealed_extent_id,
                 start_offset,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
             } = sealed_outcome
@@ -349,7 +349,7 @@ impl ExtentNodeStore {
                     sealed_extent_id,
                     start_offset,
                     end_offset,
-                    min_timestamp_ms,
+                    first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
                 ));

@@ -260,7 +260,7 @@ impl StreamManagerStore {
             sealed_extent_id,
             sealed_start_offset,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             primary_lost_state,
             reconciled_extents,
@@ -283,7 +283,7 @@ impl StreamManagerStore {
                 expected_epoch,
                 sealed_extent_id,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 &reconciled_extents,
             )
