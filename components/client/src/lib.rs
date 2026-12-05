@@ -52,7 +52,11 @@ pub struct AppendEntryInput {
     pub payload: Bytes,
     /// Number of logical offsets spanned by this entry (`>= 1`).
     pub offset_span: u32,
-    /// `0` = server-assigned `LogAppendTime`; `> 0` = client-supplied `CreateTime`.
+    /// Client-supplied timestamp in Unix epoch milliseconds.
+    ///
+    /// Interpretation is governed by the stream's [`TimestampType`]:
+    /// - [`TimestampType::LogAppendTime`]: ignored/overwritten by the Primary's monotonic clock.
+    /// - [`TimestampType::CreateTime`]: stored verbatim (including `0` and out-of-order values).
     pub timestamp_ms: u64,
 }
 
@@ -669,8 +673,9 @@ impl StreamClient {
 
     /// Append a single entry spanning `offset_span` (`>= 1`) logical offsets.
     ///
-    /// - `timestamp_ms == 0`: server stamps monotonic `LogAppendTime`.
-    /// - `timestamp_ms > 0`: server preserves client-supplied `CreateTime` verbatim.
+    /// Timestamp behavior is governed by the stream's configured [`TimestampType`]:
+    /// - [`TimestampType::LogAppendTime`]: Primary stamps monotonic server time (ignoring `timestamp_ms`).
+    /// - [`TimestampType::CreateTime`]: Primary stores `timestamp_ms` verbatim (including `0`).
     pub async fn append_entry(
         &self,
         stream_id: StreamId,

@@ -9,21 +9,21 @@
 //! │  Data Block 0:     [compressed_or_raw_records][compression: u8][crc: u32]│
 //! │  Data Block 1:     [compressed_or_raw_records][compression: u8][crc: u32]│
 //! │  ...                                                                     │
-//! │  Uncompressed:     [len: u32 BE][timestamp_ms: u64 BE][payload]...       │
+//! │  Uncompressed:     [len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]... │
 //! ├─ Sparse Index & Meta Section [footer.data_size .. file_size - 128) ──────┤
 //! │  Offset Index Block (Kafka sparse .index):                               │
 //! │    uncompressed: B × [rel_offset: u32 BE][block_offset: u64 BE]          │
 //! │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 //! │  Time Index Block (sparse .timeindex):                                   │
-//! │    uncompressed: B × [max_timestamp_ms: u64 BE]                          │
+//! │    uncompressed: B × [block_max_timestamp_ms: u64 BE]                    │
 //! │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 //! │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
 //! ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes) ────────────────┤
 //! │  stream_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms,│
-//! │  file_size, data_size, record_count, block_count, target_block_size,     │
-//! │  offset_index_handle, time_index_handle, meta_block_handle,              │
-//! │  default_compression, checksum_type(1), flags, reserved,                 │
-//! │  version(4), footer_crc32, magic("LKSTSEXT")                             │
+//! │  file_size, data_size, offset_span, entry_count, block_count,            │
+//! │  target_block_size, offset_index_handle, time_index_handle,              │
+//! │  meta_block_handle, default_compression, checksum_type(1), flags,        │
+//! │  reserved, version(4), footer_crc32, magic("LKSTSEXT")                   │
 //! └──────────────────────────────────────────────────────────────────────────┘
 //! ```
 
@@ -299,7 +299,7 @@ pub struct OffsetIndexEntry {
 /// 104..108  meta_block_size       u32
 /// 108..109  default_compression   u8
 /// 109..110  checksum_type         u8    (1 = CRC32)
-/// 110..112  flags                 u16   (bit 0 = FOOTER_FLAG_TS_MONOTONIC)
+/// 110..112  flags                 u16   (reserved; 0)
 /// 112..114  _reserved             [u8; 2]
 /// 114..116  version               u16   (4)
 /// 116..120  footer_crc32          u32   (CRC32 over bytes 0..116)
