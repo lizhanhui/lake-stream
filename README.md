@@ -60,26 +60,36 @@ The storage service runs as a dedicated Rust process:
 
 A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) with zero-copy scatter-gather (`writev`) transmission and native batching (`AppendBatch` / `AppendBatchAck`, `ForwardBatch`). Covers data path (APPEND, READ, SEAL), replication (FORWARD, WATERMARK), lifecycle (CONNECT, HEARTBEAT, REGISTER_EXTENT), and cluster management.
 
+### Stateless Unified Broker & Kafka Protocol (`lake-broker`)
+
+Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** implementing the **Apache Kafka TCP wire protocol** directly on top of the replicated in-memory + S3 storage engine (see [docs/plan/unified-broker-kafka-mvp.md](docs/plan/unified-broker-kafka-mvp.md)):
+
+- **Kafka wire APIs (`protocol-kafka`):** `Produce` (v3–v9, `acks=-1/0/1`), `Fetch` (v4–v13, long-polling via local `PartitionNotifier` + KIP-74 byte budgeting), `ListOffsets` (v1–v9, `EARLIEST`/`LATEST`/timestamp), `Metadata` (v0–v12, including stateless VIP/NLB mode), `ApiVersions` (v0–v4, KIP-511), Admin (`CreateTopics`, `DeleteTopics`, `DescribeConfigs`), and Classic Consumer Groups (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups` with MySQL persistence & automatic coordinator failover).
+- **Zero-decompression `RecordBatch` v2 pass-through (`broker-core`):** Validates `magic == 2` and hardware-accelerated `CRC32C` without decompressing (`none`, `gzip`, `snappy`, `lz4`, `zstd`), stores each Kafka `RecordBatch` as a single variable-stride Lake Stream entry (`offset_span = lastOffsetDelta + 1`), and patches only `baseOffset`/`leaderEpoch` (plus `maxTimestamp` under `LogAppendTime`) on `Fetch`.
+- **Hot-tail caching & stateless horizontal scaling:** Per-partition `PartitionExtentCache` serves hot `Fetch` requests directly from `ExtentNode`s with zero `StreamManager`/MySQL round-trips; any `lake-broker` instance can serve any partition, with internal pod-to-pod RPC forwarding for consumer-group coordinator ownership in VIP deployments.
+- **Standard Kafka client compatibility:** Verified end-to-end with `confluent-kafka` (`AdminClient`, `KafkaProducer`, `KafkaConsumer` with `enable.idempotence=false` in MVP; transactional/idempotent `InitProducerId` planned for Phase 2).
+
 ## Architecture
 
 ```
-                      ┌─────────────────────────────────────────────────┐
-                      │                Lake Stream (Rust)               │
-                      │                                                 │
-  ┌──────────┐  TCP   │   ┌──────────────┐        ┌──────────────────┐  │   ┌────────┐
-  │          │────────┤   │              │  alloc │                  │  │   │        │
-  │  Client  │────────┤   │   Stream     │───────►│    Extent        │  ├──►│  S3    │
-  │          │  TCP   │   │   Manager    │  seal  │    Node(s)       │  │   │ (cold) │
-  └──────────┘        │   │   (MySQL)    │        │   (in-memory,    │  │   │        │
-                      │   └──────────────┘        │    replicated)   │  │   └────────┘
-                      │     metadata              └──────────────────┘  │
-                      │    control plane               data plane       │
-                      └─────────────────────────────────────────────────┘
+                      ┌─────────────────────────────────────────────────────────────────┐
+                      │                       Lake Stream (Rust)                        │
+                      │                                                                 │
+  ┌──────────┐ Kafka  │   ┌──────────────┐   ┌──────────────┐       ┌────────────────┐  │   ┌────────┐
+  │  Kafka   │───────►│   │ lake-broker  │──►│   Stream     │ alloc │    Extent      │  │   │        │
+  │  Client  │  :9092 │   │ (stateless)  │   │   Manager    │──────►│    Node(s)     ├──┼──►│  S3    │
+  └──────────┘        │   └──────┬───────┘   │   (MySQL)    │ seal  │  (in-memory,   │  │   │ (cold) │
+                      │          │           └──────────────┘       │   replicated)  │  │   └────────┘
+  ┌──────────┐ Native │          └───────────────► data plane ─────►│                │  │
+  │  Native  │───────►│                         (append / read)     └────────────────┘  │
+  │  Client  │  TCP   └─────────────────────────────────────────────────────────────────┘
+  └──────────┘
 ```
 
-- **Client -> Stream Manager**: Metadata operations (create/describe streams, seal extents)
-- **Client -> Extent Node**: Data operations (append, read)
-- **Stream Manager -> Extent Node**: Extent allocation, seal commands, heartbeat monitoring
+- **Kafka Client -> `lake-broker` (`:9092`)**: Standard Kafka TCP protocol (`Produce`, `Fetch`, `ListOffsets`, `Metadata`, `Admin`, Classic Consumer Groups); stateless brokers translate partitions to Lake Stream `StreamId`s and pass `RecordBatch` v2 frames straight through without decompression.
+- **Client / `lake-broker` -> Stream Manager (`:9800`)**: Metadata operations (create/describe streams, seal extents).
+- **Client / `lake-broker` -> Extent Node (`:9801`)**: Data operations (append, read).
+- **Stream Manager -> Extent Node**: Extent allocation, seal commands, heartbeat monitoring.
 
 ```
   Broadcast Replication (RF=2):
@@ -99,6 +109,7 @@ A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u3
 
 ### Process Types
 
+- **`lake-broker` (Unified Broker)** -- Stateless Kafka-compatible TCP protocol server (`:9092`, health/metrics `:9812`) backed by `broker-core` and `protocol-kafka`. Persists topic/partition/group metadata in MySQL, routes partition reads/writes to Lake Stream `ExtentNode`s with zero-decompression `RecordBatch` pass-through, and supports multi-broker VIP deployments with coordinator forwarding.
 - **Extent Node** -- Holds in-memory extent replicas, participates in broadcast replication, serves APPEND/READ requests. Primary runs background S3 flusher for sealed extents (multipart upload for large objects, indefinite retry with exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded) and broadcasts ForwardFlushed to secondaries for coordinated eviction. On Primary outage, SM sends `FlushExtent` to ALL secondaries for concurrent upload (S3 PUT idempotent), maximizing data durability. Per-stream StorageClass controls flush behavior (S3 vs Memory). S3 backpressure blocks new extent creation when flush is stalled, redirecting clients to healthy nodes via seal.
 - **Stream Manager** -- Stateless metadata coordinator managing stream-to-extent mappings, orchestrating seal-and-new, persisting metadata to MySQL. Fully stateless design (no in-memory caches) allows multiple SM nodes to run against the same database for high availability. Includes load-aware extent placement, heartbeat-based failure detection, DB-based leadership lease for failover coordination, and disaster recovery flush delegation (detects stale sealed extents and commands all replicas to upload).
 
@@ -177,6 +188,22 @@ The append hot path is **Mutex-free**: stream lookup (`papaya` pin), epoch check
 
 Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's Law: `64 in-flight / ~196 µs RTT ≈ 326k ops/s`) and kernel TCP syscall time (`writev`, `recvfrom`), confirming the storage layer is not the bottleneck.
 
+### Kafka Protocol Single-Partition Benchmarks (`kafka_cluster`, `confluent-kafka`)
+
+Measured with `benches/kafka_cluster.rs` using `confluent-kafka 1.1.0` (`AdminClient`, `KafkaProducer` with `ByteArraySerializer`, `KafkaConsumer` with zero-copy `BytesDeserializer`, `acks=all`, `linger.ms=0`, `1 KiB` payload, **`0` errors / `0` reconnects** across all cases; see [docs/profiling.md](docs/profiling.md) Sections 6 & 7 for full matrices and bottleneck analysis):
+
+| Environment | Case (1 Partition) | `batch.size` / Codec | Produce rec/s (MB/s) | Consume rec/s (MB/s) | Produce Avg / p99 | E2E Avg / p50 / p99 |
+|---|---|---|---|---|---|---|
+| **Loopback `RF=2` (Memory)** | Produce-only (`4p`) | `16 KiB` / `none` | **`485.2k`** (`473.8 MB/s`, steady `531k`) | — | `1.6 ms` / `4.0 ms` | — |
+| **Loopback `RF=2` (Memory)** | `both` (`2p + 1c`) | `16 KiB` / `none` | **`303.6k`** (`296.4 MB/s`) | **`303.6k`** (`296.4 MB/s`) | `1.2 ms` / `2.2 ms` | **`2.4 ms` / `2.1 ms` / `11.1 ms`** |
+| **Loopback `RF=2` (Memory)** | `both` (`4p + 1c`) | `16 KiB` / `lz4` | **`925.6k`** (`903.9 MB/s`) | **`922.4k`** (`900.8 MB/s`) | **`627 µs` / `1.2 ms`** | `27.3 ms` / `23.7 ms` / `79.7 ms` |
+| **Loopback `RF=2` (Memory)** | Sequential scan (`1c`) | `16 KiB` / `lz4` | — | **`1.18M`** (`1.15 GB/s` uncomp.) | — | — (`2.7 ms` avg poll) |
+| **3-Node Cross-AZ `RF=3` (S3)** | Unbatched produce (`4p`) | `1 B` / `none` | **`48.5k`** (`47.4 MB/s`) | — | **`1.1 ms` / `2.1 ms`** | — (`10/10` S3 flushed) |
+| **3-Node Cross-AZ `RF=3` (S3)** | Balanced `both` (`1p + 1c`) | `16 KiB` / `none` | **`52.1k–84.3k`** (`50.9–82.4 MB/s`) | **`52.1k–84.3k`** (`50.9–82.4 MB/s`) | **`0.67–1.2 ms` / `0.98–1.6 ms`** | **`0.99–2.1 ms` / `0.94–2.1 ms` / `1.5–3.0 ms`** |
+| **3-Node Cross-AZ `RF=3` (S3)** | Batched `both` (`4p + 1c`) | `16 KiB` / `lz4` | **`767.9k–862.8k`** (`750–843 MB/s`) | **`767.7k–862.5k`** (`750–842 MB/s`) | **`0.84–1.0 ms` / `1.7–2.2 ms`** | **`7.5–12.9 ms` / `5.7–11.5 ms` / `21.8–33.1 ms`** |
+| **3-Node Cross-AZ `RF=3` (S3)** | Sequential scan (`1c`) | `16 KiB` / `none` | — | **`153.4k`** (`149.8 MB/s`) | — | — (`6.2 ms` avg / `7.3 ms` p99 poll) |
+| **3-Node Cross-AZ `RF=3` (S3)** | Sequential scan (`1c`) | `16 KiB` / `lz4` | — | **`1.06M–1.08M`** (`1.03–1.06 GB/s` uncomp.) | — | — (`3.4–3.5 ms` avg poll) |
+
 ## Project Structure
 
 ```
@@ -184,6 +211,7 @@ lake-stream/
 ├── src/bin/
 │   ├── extent-node.rs              # Extent Node binary
 │   ├── stream-manager.rs           # Stream Manager binary
+│   ├── lake-broker.rs              # Stateless Unified Broker (Kafka TCP protocol) binary
 │   └── lsctl.rs                    # Cluster admin & decommissioning CLI binary
 ├── components/
 │   ├── common/                     # Shared types, config, errors
@@ -192,12 +220,15 @@ lake-stream/
 │   ├── client/                     # StreamClient for Extent Node & Stream Manager
 │   ├── extent-node/                # Pipelined group commit arena, stream, replication,
 │   │                               # S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
-│   └── stream-manager/             # Metadata store, allocator, heartbeat checker
-├── conf/                           # Example TOML configuration files
-├── tests/                          # Integration tests
-├── benches/                        # End-to-end benchmarks
+│   ├── stream-manager/             # Metadata store, allocator, heartbeat checker
+│   ├── broker-core/                # Stateless broker catalog, RecordBatch validation/patching,
+│   │                               # PartitionExtentCache, consumer group coordinator (MySQL)
+│   └── protocol-kafka/             # Kafka TCP wire codec, dispatch, Produce/Fetch/Admin/Group handlers
+├── conf/                           # Example TOML configuration files (including lake-broker.toml)
+├── tests/                          # Integration tests (including Kafka MVP E2E & confluent-kafka tests)
+├── benches/                        # End-to-end benchmarks (native + kafka_cluster)
 ├── examples/                       # Client usage example
-└── docs/                           # Design docs and reference papers
+└── docs/                           # Design docs, profiling, SLA, chaos-testing, and reference papers
 ```
 
 ## Getting Started
@@ -216,7 +247,7 @@ cargo build --release
 
 ### Run
 
-Both binaries accept an optional `--config <path>` flag to load a TOML configuration file. Missing fields fall back to defaults.
+All server binaries accept an optional `--config <path>` flag to load a TOML configuration file. Missing fields fall back to defaults.
 
 ```bash
 # Start Stream Manager (requires MySQL)
@@ -225,9 +256,13 @@ cargo run --release --bin stream-manager -- --config conf/stream-manager.toml
 # Start Extent Node(s)
 cargo run --release --bin extent-node -- --config conf/extent-node.toml
 
+# Start stateless Unified Broker (Kafka TCP protocol on :9092, health/metrics on :9812)
+cargo run --release --bin lake-broker -- --config conf/lake-broker.toml
+
 # Or use defaults (no config file needed)
 cargo run --release --bin stream-manager
 cargo run --release --bin extent-node
+cargo run --release --bin lake-broker
 ```
 
 ### Cluster Operations (`lsctl`) & Graceful Decommissioning
@@ -279,6 +314,10 @@ STREAM_MANAGER_ADDR=127.0.0.1:9800 BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=
 # External cluster multi-stream S3 benchmark (optional BENCH_PRIMARY_FILTER for distributed clients)
 STREAM_MANAGER_ADDR=127.0.0.1:9800 BENCH_STREAMS=8 BENCH_WRITERS=2 BENCH_PIPELINE=16 \
   BENCH_PAYLOAD_BYTES=4096 BENCH_DURATION_SECS=60 cargo bench --bench concurrent_multi_stream_cluster
+
+# External cluster Kafka single-partition produce/consume/E2E benchmark (confluent-kafka)
+KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 BENCH_RF=3 BENCH_MODE=both BENCH_BATCH_BYTES=16384 \
+  BENCH_COMPRESSION=lz4 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=60 cargo bench --bench kafka_cluster
 ```
 
 ## Implementation Status
@@ -290,6 +329,7 @@ STREAM_MANAGER_ADDR=127.0.0.1:9800 BENCH_STREAMS=8 BENCH_WRITERS=2 BENCH_PIPELIN
 | 2.5 | Stateless multi-active SM with DB-based leader lease, CAS-fenced failover | Done |
 | 2b | Lock-free hot-path: papaya HashMap, AckQueue producer/consumer split, Arc\<ReplicaInfo\> | Done |
 | 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage), S3 cold reads with LRU cache | Done |
+| 4 | Unified Stateless Broker (`lake-broker`) & Kafka Protocol MVP: `Produce`/`Fetch`/`ListOffsets`/`Metadata`/`Admin`/Classic Consumer Groups over MySQL, zero-decompression `RecordBatch` v2 pass-through, `PartitionExtentCache`, VIP coordinator forwarding, `confluent-kafka` E2E & cluster benchmarks | Done |
 
 ## Contributing
 
