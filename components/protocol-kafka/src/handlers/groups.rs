@@ -529,7 +529,11 @@ pub async fn handle_describe_groups(
     req: DescribeGroupsRequest,
 ) -> DescribeGroupsResponse {
     let gids: Vec<String> = req.groups.iter().map(|g| g.0.to_string()).collect();
-    let described = ctx.coordinator.describe_groups(&gids).await.unwrap_or_default();
+    let described = ctx
+        .coordinator
+        .describe_groups(&gids)
+        .await
+        .unwrap_or_default();
 
     let groups = described
         .into_iter()

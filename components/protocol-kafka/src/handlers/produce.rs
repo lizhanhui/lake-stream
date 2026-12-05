@@ -4,9 +4,7 @@ use std::sync::atomic::Ordering;
 use broker_core::BrokerContext;
 use broker_core::record_batch::parse_and_validate_record_batches;
 use futures_util::future;
-use kafka_protocol::messages::produce_response::{
-    PartitionProduceResponse, TopicProduceResponse,
-};
+use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
 use kafka_protocol::protocol::StrBytes;
 

@@ -45,24 +45,14 @@ pub async fn handle_metadata(
         None => {
             if let Ok(all_topics) = ctx.catalog.list_topics().await {
                 for t in all_topics {
-                    response_topics.push(build_topic_metadata(
-                        ctx,
-                        api_version,
-                        &t,
-                        &replica_ids,
-                    ));
+                    response_topics.push(build_topic_metadata(ctx, api_version, &t, &replica_ids));
                 }
             }
         }
         Some(req_topics) if req_topics.is_empty() && api_version == 0 => {
             if let Ok(all_topics) = ctx.catalog.list_topics().await {
                 for t in all_topics {
-                    response_topics.push(build_topic_metadata(
-                        ctx,
-                        api_version,
-                        &t,
-                        &replica_ids,
-                    ));
+                    response_topics.push(build_topic_metadata(ctx, api_version, &t, &replica_ids));
                 }
             }
         }
@@ -165,7 +155,9 @@ fn build_topic_metadata(
         .partitions
         .iter()
         .map(|pm| {
-            let owner = ctx.registry.owner_for_partition(topic.topic_id, pm.partition);
+            let owner = ctx
+                .registry
+                .owner_for_partition(topic.topic_id, pm.partition);
             let leader = BrokerId(owner.broker_id);
             let replicas = if live_replica_ids.is_empty() {
                 vec![leader]

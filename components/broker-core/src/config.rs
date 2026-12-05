@@ -167,7 +167,10 @@ impl fmt::Debug for BrokerConfig {
             .field("mysql_max_connections", &self.mysql_max_connections)
             .field("auto_create_topics_enable", &self.auto_create_topics_enable)
             .field("default_num_partitions", &self.default_num_partitions)
-            .field("default_replication_factor", &self.default_replication_factor)
+            .field(
+                "default_replication_factor",
+                &self.default_replication_factor,
+            )
             .field("default_storage_class", &self.default_storage_class)
             .field("default_timestamp_type", &self.default_timestamp_type)
             .field("default_retention_ms", &self.default_retention_ms)

@@ -66,15 +66,14 @@ impl ExtentNodeStore {
 
                     // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
                     // so readers never observe un-quorumed local appends.
-                    let active_primary_quorum_end =
-                        if let Some((ext_epoch, _, false)) = extent_meta
-                            && let Some(replica) = self.primary_replica_at(stream_id, ext_epoch)
-                            && !replica.is_standalone()
-                        {
-                            Some(stream.quorum_committed_offset(ext_epoch, false).0)
-                        } else {
-                            None
-                        };
+                    let active_primary_quorum_end = if let Some((ext_epoch, _, false)) = extent_meta
+                        && let Some(replica) = self.primary_replica_at(stream_id, ext_epoch)
+                        && !replica.is_standalone()
+                    {
+                        Some(stream.quorum_committed_offset(ext_epoch, false).0)
+                    } else {
+                        None
+                    };
 
                     let mut res = if let Some(quorum_end) = active_primary_quorum_end {
                         if offset.0 >= quorum_end {
