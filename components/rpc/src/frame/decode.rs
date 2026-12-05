@@ -5,7 +5,7 @@ use common::types::{
     ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
     HealReplicaAction, IsolateMode, IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail,
     NodeMetrics, NodeState, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig,
-    StreamId,
+    StreamId, TimestampType,
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
@@ -16,6 +16,16 @@ fn from_fb_storage_class(sc: fb::StorageClass) -> Result<StorageClass, StorageEr
     StorageClass::from_u8(sc.0).ok_or_else(|| {
         InvalidFrameSnafu {
             message: format!("unknown StorageClass value: {}", sc.0),
+        }
+        .build()
+    })
+}
+
+#[inline]
+fn from_fb_timestamp_type(tt: fb::TimestampType) -> Result<TimestampType, StorageError> {
+    TimestampType::from_u8(tt.0).ok_or_else(|| {
+        InvalidFrameSnafu {
+            message: format!("unknown TimestampType value: {}", tt.0),
         }
         .build()
     })
@@ -101,7 +111,7 @@ fn from_fb_extent_summaries(
                 start_offset: s.start_offset(),
                 end_offset: s.end_offset(),
                 state: from_fb_extent_state(s.state()),
-                min_timestamp_ms: s.min_timestamp_ms(),
+                first_timestamp_ms: s.first_timestamp_ms(),
                 max_timestamp_ms: s.max_timestamp_ms(),
             })
             .collect(),
@@ -136,7 +146,7 @@ fn from_fb_extent_infos(
                     epoch: Epoch(ext.epoch()),
                     replicas,
                     s3_key,
-                    min_timestamp_ms: ext.min_timestamp_ms(),
+                    first_timestamp_ms: ext.first_timestamp_ms(),
                     max_timestamp_ms: ext.max_timestamp_ms(),
                 }
             })
@@ -359,6 +369,7 @@ impl Frame {
                     entry_count: m.entry_count(),
                     offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
+                    timestamp_type: from_fb_timestamp_type(m.timestamp_type())?,
                 }
             }
             fb::Message::Read => {
@@ -452,7 +463,7 @@ impl Frame {
                     start_offset: m.start_offset(),
                     end_offset: m.end_offset(),
                     predecessors: from_fb_extent_summaries(m.predecessors()),
-                    min_timestamp_ms: m.min_timestamp_ms(),
+                    first_timestamp_ms: m.first_timestamp_ms(),
                     max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
@@ -498,6 +509,7 @@ impl Frame {
                     ),
                     replication_factor: m.replication_factor(),
                     storage_class: from_fb_storage_class(m.storage_class())?,
+                    timestamp_type: from_fb_timestamp_type(m.timestamp_type())?,
                     policy: from_fb_policy(m.policy()),
                 }
             }
@@ -665,6 +677,7 @@ impl Frame {
                         replication_factor: m.replication_factor(),
                         epoch: Epoch(m.epoch()),
                         storage_class: from_fb_storage_class(m.storage_class())?,
+                        timestamp_type: from_fb_timestamp_type(m.timestamp_type())?,
                         policy: from_fb_policy(m.policy()),
                     },
                     replica_addrs,
@@ -711,7 +724,7 @@ impl Frame {
                     end_offset: Offset(m.end_offset()),
                     new_extent_id: ExtentId(m.new_extent_id()),
                     new_extent_capacity: m.new_extent_capacity(),
-                    min_timestamp_ms: m.min_timestamp_ms(),
+                    first_timestamp_ms: m.first_timestamp_ms(),
                     max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
@@ -760,7 +773,7 @@ impl Frame {
                     start_offset: Offset(m.start_offset()),
                     end_offset: Offset(m.end_offset()),
                     s3_key: m.s3_key().filter(|s| !s.is_empty()).map(str::to_string),
-                    min_timestamp_ms: m.min_timestamp_ms(),
+                    first_timestamp_ms: m.first_timestamp_ms(),
                     max_timestamp_ms: m.max_timestamp_ms(),
                 }
             }
@@ -846,6 +859,7 @@ impl Frame {
                     max_extent_capacity: m.max_extent_capacity(),
                     extent_growth_factor: m.extent_growth_factor(),
                     storage_class: from_fb_storage_class(m.storage_class())?,
+                    timestamp_type: from_fb_timestamp_type(m.timestamp_type())?,
                     enable_extent_pool: m.enable_extent_pool(),
                 }
             }

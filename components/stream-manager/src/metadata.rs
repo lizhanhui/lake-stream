@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};
 use common::types::{
     Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeDetail,
-    NodeMetrics, NodeState, Offset, ReplicaDetail, StorageClass, StreamId,
+    NodeMetrics, NodeState, Offset, ReplicaDetail, StorageClass, StreamId, TimestampType,
 };
 use log::info;
 use snafu::ResultExt;
@@ -27,6 +27,7 @@ pub struct StreamRow {
     pub extent_growth_factor: u8,
     pub enable_extent_pool: bool,
     pub storage_class: StorageClass,
+    pub timestamp_type: TimestampType,
     pub trim_offset: u64,
 }
 
@@ -57,7 +58,7 @@ pub struct ExtentRow {
     pub stream_id: StreamId,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub state: ExtentState,
     pub epoch: Epoch,
@@ -368,6 +369,7 @@ impl MetadataStore {
         name: &str,
         replication_factor: u8,
         storage_class: StorageClass,
+        timestamp_type: TimestampType,
         policy: ExtentPolicy,
         start_offset: u64,
         nodes: &[(String, u8)],
@@ -388,7 +390,7 @@ impl MetadataStore {
         })?;
 
         let result = sqlx::query(
-            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
         .bind(replication_factor)
@@ -398,6 +400,7 @@ impl MetadataStore {
         .bind(policy.scale_factor)
         .bind(u8::from(policy.enable_extent_pool))
         .bind(storage_class.as_u8())
+        .bind(timestamp_type.as_u8())
         .bind(epoch.0 as i32)
         .execute(&mut *tx)
         .await
@@ -503,7 +506,7 @@ impl MetadataStore {
     /// Get a stream by ID.
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, trim_offset FROM stream WHERE stream_id = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_id = ?",
         )
         .bind(id.0 as i64)
         .fetch_optional(&self.pool)
@@ -521,6 +524,8 @@ impl MetadataStore {
             enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
             storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
                 .unwrap_or(StorageClass::S3),
+            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
+                .unwrap_or(TimestampType::LogAppendTime),
             trim_offset: r.get::<u64, _>("trim_offset"),
         }))
     }
@@ -528,7 +533,7 @@ impl MetadataStore {
     /// Get a stream by name.
     pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, trim_offset FROM stream WHERE stream_name = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_name = ?",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -548,6 +553,8 @@ impl MetadataStore {
             enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
             storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
                 .unwrap_or(StorageClass::S3),
+            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
+                .unwrap_or(TimestampType::LogAppendTime),
             trim_offset: r.get::<u64, _>("trim_offset"),
         }))
     }
@@ -771,7 +778,7 @@ impl MetadataStore {
         expected_epoch: Epoch,
         extent_id: ExtentId,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
@@ -781,7 +788,7 @@ impl MetadataStore {
             expected_epoch,
             extent_id,
             end_offset,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             nodes,
             reconciled_extents,
@@ -830,22 +837,22 @@ impl MetadataStore {
         extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         context_msg: &'static str,
     ) -> Result<(), StorageError> {
         let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
-            (min_timestamp_ms, max_timestamp_ms)
+            (first_timestamp_ms, max_timestamp_ms)
         } else {
             (0, 0)
         };
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
              ON DUPLICATE KEY UPDATE \
                start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
                end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
-               min_timestamp = IF(state = ? OR VALUES(min_timestamp) = 0, min_timestamp, VALUES(min_timestamp)), \
+               first_timestamp = IF(state = ? OR VALUES(first_timestamp) = 0, first_timestamp, VALUES(first_timestamp)), \
                max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
                sealed_at = IF(state = ?, IFNULL(sealed_at, NOW(3)), sealed_at), \
                state = IF(state = ?, VALUES(state), state)",
@@ -878,7 +885,7 @@ impl MetadataStore {
         expected_epoch: Epoch,
         extent_id: ExtentId,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
@@ -994,7 +1001,7 @@ impl MetadataStore {
                 trim_offset,
                 extent_id,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 reconciled_extents,
             )
@@ -1208,7 +1215,7 @@ impl MetadataStore {
     /// Return all active extents whose Primary has not yet acknowledged `RegisterExtent`.
     pub async fn get_unready_active_extents(&self) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE state = ? AND primary_ready = 0 \
              ORDER BY stream_id, extent_id",
         )
@@ -1231,7 +1238,7 @@ impl MetadataStore {
         epoch: Epoch,
     ) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? AND epoch = ? AND state = ? \
              ORDER BY extent_id ASC",
         )
@@ -1254,7 +1261,7 @@ impl MetadataStore {
         epoch: Epoch,
     ) -> Result<Option<ExtentRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? AND epoch = ? AND state IN (?, ?) \
              ORDER BY extent_id DESC LIMIT 1",
         )
@@ -1277,7 +1284,7 @@ impl MetadataStore {
         stream_id: StreamId,
     ) -> Result<Option<ExtentRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? AND state = ? ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
@@ -1302,7 +1309,7 @@ impl MetadataStore {
         epoch: Epoch,
     ) -> Result<Option<ExtentRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? AND epoch = ? ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
@@ -1319,7 +1326,7 @@ impl MetadataStore {
     /// Get all extents for a stream, ordered by extent_id.
     pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? ORDER BY extent_id",
         )
         .bind(stream_id.0)
@@ -1338,7 +1345,7 @@ impl MetadataStore {
         node_addr: &str,
     ) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.min_timestamp, e.max_timestamp, e.state, e.epoch, e.s3_key, e.primary_ready \
+            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.first_timestamp, e.max_timestamp, e.state, e.epoch, e.s3_key, e.primary_ready \
              FROM extent e \
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
              WHERE r.node_addr = ? AND e.state = ?",
@@ -1396,14 +1403,14 @@ impl MetadataStore {
             .try_get::<u8, _>("primary_ready")
             .map(|v| v != 0)
             .unwrap_or(true);
-        let min_timestamp_ms = r.try_get::<u64, _>("min_timestamp").unwrap_or(0);
+        let first_timestamp_ms = r.try_get::<u64, _>("first_timestamp").unwrap_or(0);
         let max_timestamp_ms = r.try_get::<u64, _>("max_timestamp").unwrap_or(0);
         ExtentRow {
             extent_id: ExtentId(r.get::<i64, _>("extent_id") as u32),
             stream_id: StreamId(r.get::<u32, _>("stream_id")),
             start_offset: r.get::<i64, _>("start_offset") as u64,
             end_offset: r.get::<i64, _>("end_offset") as u64,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             state: ExtentState::from_u8(state_val).unwrap_or(ExtentState::Unspecified),
             epoch: Epoch(r.get::<i32, _>("epoch") as u32),
@@ -1494,7 +1501,7 @@ impl MetadataStore {
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let extent_rows = if count == 0 {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
                  FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC",
             )
             .bind(stream_id.0)
@@ -1502,7 +1509,7 @@ impl MetadataStore {
             .await
         } else {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
                  FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC LIMIT ?",
             )
             .bind(stream_id.0)
@@ -1602,7 +1609,7 @@ impl MetadataStore {
                 state: ext.state,
                 replicas,
                 s3_key: ext.s3_key,
-                min_timestamp_ms: ext.min_timestamp_ms,
+                first_timestamp_ms: ext.first_timestamp_ms,
                 max_timestamp_ms: ext.max_timestamp_ms,
             });
         }
@@ -1618,7 +1625,7 @@ impl MetadataStore {
         extent_id: ExtentId,
     ) -> Result<Option<ExtentInfo>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE stream_id = ? AND extent_id = ? AND primary_ready = 1",
         )
         .bind(stream_id.0)
@@ -1644,7 +1651,7 @@ impl MetadataStore {
                     state: ext.state,
                     replicas,
                     s3_key: ext.s3_key,
-                    min_timestamp_ms: ext.min_timestamp_ms,
+                    first_timestamp_ms: ext.first_timestamp_ms,
                     max_timestamp_ms: ext.max_timestamp_ms,
                 }))
             }
@@ -1765,7 +1772,7 @@ impl MetadataStore {
 
         // Try sealed/flushed extents first: start_offset <= offset < end_offset.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent \
              WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
                AND start_offset <= ? AND ? < end_offset \
@@ -1799,14 +1806,14 @@ impl MetadataStore {
                 state: ext.state,
                 replicas,
                 s3_key: ext.s3_key,
-                min_timestamp_ms: ext.min_timestamp_ms,
+                first_timestamp_ms: ext.first_timestamp_ms,
                 max_timestamp_ms: ext.max_timestamp_ms,
             }));
         }
 
         // Fall back to the Active extent where start_offset <= offset and primary_ready = 1.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent \
              WHERE stream_id = ? AND state = ? AND primary_ready = 1 AND start_offset <= ? \
              ORDER BY extent_id DESC LIMIT 1",
@@ -1833,7 +1840,7 @@ impl MetadataStore {
                 state: ext.state,
                 replicas,
                 s3_key: ext.s3_key,
-                min_timestamp_ms: ext.min_timestamp_ms,
+                first_timestamp_ms: ext.first_timestamp_ms,
                 max_timestamp_ms: ext.max_timestamp_ms,
             }));
         }
@@ -1844,7 +1851,7 @@ impl MetadataStore {
         // `end_offset` (and `>= trim_offset`), return that extent so readers
         // observe a clean empty EOF rather than `InvalidOffset`.
         let tail_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent \
              WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
                AND NOT EXISTS ( \
@@ -1881,7 +1888,7 @@ impl MetadataStore {
                     state: ext.state,
                     replicas,
                     s3_key: ext.s3_key,
-                    min_timestamp_ms: ext.min_timestamp_ms,
+                    first_timestamp_ms: ext.first_timestamp_ms,
                     max_timestamp_ms: ext.max_timestamp_ms,
                 }));
             }
@@ -1926,8 +1933,8 @@ impl MetadataStore {
     /// Returns `Ok(None)` if `stream_id` does not exist.
     /// Otherwise returns:
     /// 1. Earliest non-empty retained `Sealed`/`Flushed` extent with `max_timestamp >= target_ts`.
-    ///    - If `target_ts <= ext.min_timestamp_ms && ext.start_offset >= trim_offset`, populates
-    ///      `exact_match = Some((Offset(ext.start_offset), Some(ext.min_timestamp_ms)))` so the
+    ///    - If `target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset`, populates
+    ///      `exact_match = Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))` so the
     ///      client avoids any EN/S3 round-trip.
     /// 2. Otherwise the current `Active` extent (client queries Primary EN directly).
     /// 3. If no `Active` extent exists (e.g. `SealedOnly` backpressure or empty stream),
@@ -1951,7 +1958,7 @@ impl MetadataStore {
 
         // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
         let sealed_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent \
              WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
                AND end_offset > start_offset AND end_offset > ? \
@@ -1979,8 +1986,8 @@ impl MetadataStore {
                 .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
                 .await?;
             let exact_match =
-                if target_ts <= ext.min_timestamp_ms && ext.start_offset >= trim_offset {
-                    Some((Offset(ext.start_offset), Some(ext.min_timestamp_ms)))
+                if target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset {
+                    Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))
                 } else {
                     None
                 };
@@ -1992,7 +1999,7 @@ impl MetadataStore {
                 state: ext.state,
                 replicas,
                 s3_key: ext.s3_key,
-                min_timestamp_ms: ext.min_timestamp_ms,
+                first_timestamp_ms: ext.first_timestamp_ms,
                 max_timestamp_ms: ext.max_timestamp_ms,
             };
             return Ok(Some(SeekTimestampDbResult {
@@ -2004,7 +2011,7 @@ impl MetadataStore {
 
         // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
         let active_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent \
              WHERE stream_id = ? AND state = ? AND primary_ready = 1 \
              ORDER BY extent_id DESC LIMIT 1",
@@ -2030,7 +2037,7 @@ impl MetadataStore {
                 state: ext.state,
                 replicas,
                 s3_key: ext.s3_key,
-                min_timestamp_ms: ext.min_timestamp_ms,
+                first_timestamp_ms: ext.first_timestamp_ms,
                 max_timestamp_ms: ext.max_timestamp_ms,
             };
             return Ok(Some(SeekTimestampDbResult {
@@ -3286,7 +3293,7 @@ impl MetadataStore {
         sealed_extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         new_extent_id: ExtentId,
     ) -> Result<bool, StorageError> {
@@ -3320,20 +3327,20 @@ impl MetadataStore {
         }
 
         let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
-            (min_timestamp_ms, max_timestamp_ms)
+            (first_timestamp_ms, max_timestamp_ms)
         } else {
             (0, 0)
         };
 
         // Upsert the sealed extent with its explicit authoritative [start_offset, end_offset)
-        // and [min_timestamp, max_timestamp]. Idempotent: never regresses Flushed -> Sealed.
+        // and [first_timestamp, max_timestamp]. Idempotent: never regresses Flushed -> Sealed.
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, min_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
              ON DUPLICATE KEY UPDATE \
                start_offset = VALUES(start_offset), \
                end_offset = IF(state = ?, end_offset, VALUES(end_offset)), \
-               min_timestamp = IF(state = ? OR VALUES(min_timestamp) = 0, min_timestamp, VALUES(min_timestamp)), \
+               first_timestamp = IF(state = ? OR VALUES(first_timestamp) = 0, first_timestamp, VALUES(first_timestamp)), \
                max_timestamp = IF(state = ? OR VALUES(max_timestamp) = 0, max_timestamp, VALUES(max_timestamp)), \
                sealed_at = IFNULL(sealed_at, NOW(3)), \
                state = IF(state = ?, VALUES(state), state)",
@@ -3408,7 +3415,7 @@ impl MetadataStore {
         expected_epoch: Epoch,
         sealed_extent_id: ExtentId,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
@@ -3447,7 +3454,7 @@ impl MetadataStore {
                 trim_offset,
                 sealed_extent_id,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 reconciled_extents,
             )
@@ -3477,7 +3484,7 @@ impl MetadataStore {
         trim_offset: u64,
         extent_id: ExtentId,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
     ) -> Result<(ExtentId, u64, u32), StorageError> {
@@ -3663,7 +3670,7 @@ impl MetadataStore {
             "UPDATE extent \
              SET state = ?, \
                  end_offset = GREATEST(start_offset, ?), \
-                 min_timestamp = IF(GREATEST(start_offset, ?) > start_offset AND ? > 0, ?, min_timestamp), \
+                 first_timestamp = IF(GREATEST(start_offset, ?) > start_offset AND ? > 0, ?, first_timestamp), \
                  max_timestamp = IF(GREATEST(start_offset, ?) > start_offset AND ? > 0, ?, max_timestamp), \
                  sealed_at = IFNULL(sealed_at, NOW(3)) \
              WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
@@ -3671,8 +3678,8 @@ impl MetadataStore {
         .bind(ExtentState::Sealed.as_u8())
         .bind(clamped_end as i64)
         .bind(clamped_end as i64)
-        .bind(min_timestamp_ms)
-        .bind(min_timestamp_ms)
+        .bind(first_timestamp_ms)
+        .bind(first_timestamp_ms)
         .bind(clamped_end as i64)
         .bind(max_timestamp_ms)
         .bind(max_timestamp_ms)
@@ -3875,7 +3882,7 @@ impl MetadataStore {
         start_offset: u64,
         end_offset: u64,
         s3_key: Option<&str>,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
     ) -> Result<bool, StorageError> {
         let owned_default;
@@ -3964,14 +3971,14 @@ impl MetadataStore {
             ExtentState::Sealed => {
                 sqlx::query(
                     "UPDATE extent SET state = ?, s3_key = ?, flushed_at = NOW(3), \
-                        min_timestamp = IF(? > 0, ?, min_timestamp), \
+                        first_timestamp = IF(? > 0, ?, first_timestamp), \
                         max_timestamp = IF(? > 0, ?, max_timestamp) \
                      WHERE stream_id = ? AND extent_id = ? AND state = ?",
                 )
                 .bind(ExtentState::Flushed.as_u8())
                 .bind(s3_key)
-                .bind(min_timestamp_ms)
-                .bind(min_timestamp_ms)
+                .bind(first_timestamp_ms)
+                .bind(first_timestamp_ms)
                 .bind(max_timestamp_ms)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
@@ -3994,13 +4001,13 @@ impl MetadataStore {
             ExtentState::Flushed => {
                 sqlx::query(
                     "UPDATE extent SET s3_key = IFNULL(s3_key, ?), flushed_at = IFNULL(flushed_at, NOW(3)), \
-                        min_timestamp = IF(min_timestamp = 0 AND ? > 0, ?, min_timestamp), \
+                        first_timestamp = IF(first_timestamp = 0 AND ? > 0, ?, first_timestamp), \
                         max_timestamp = IF(max_timestamp = 0 AND ? > 0, ?, max_timestamp) \
                      WHERE stream_id = ? AND extent_id = ? AND state = ?",
                 )
                 .bind(s3_key)
-                .bind(min_timestamp_ms)
-                .bind(min_timestamp_ms)
+                .bind(first_timestamp_ms)
+                .bind(first_timestamp_ms)
                 .bind(max_timestamp_ms)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)

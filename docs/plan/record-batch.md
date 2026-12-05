@@ -32,6 +32,8 @@ flowchart LR
     S3 -->|"floor-aligned cold Read"| Fetch
 ```
 
+- **Per-stream `TimestampType` & `first_timestamp` follow-up**: Subsequently extended in [`timestamp-type.md`](timestamp-type.md) with explicit per-stream `TimestampType` (`LogAppendTime = 0`, `CreateTime = 1`) in MySQL/RPC (eliminating the `timestamp_ms == 0` sentinel) and `first_timestamp` (replacing `min_timestamp`) for exact 0-IOPS first-match `ListOffsets` on out-of-order `CreateTime` streams.
+
 ---
 
 ## Core Design Decisions

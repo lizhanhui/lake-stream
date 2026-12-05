@@ -232,7 +232,7 @@ struct ExtentJson {
     state: &'static str,
     start_offset: u64,
     end_offset: u64,
-    min_timestamp_ms: u64,
+    first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     s3_key: Option<String>,
     replicas: Vec<ReplicaJson>,
@@ -267,7 +267,7 @@ fn to_extent_json(ext: &ExtentInfo) -> ExtentJson {
         state: extent_state_str(ext.state),
         start_offset: ext.start_offset,
         end_offset: ext.end_offset,
-        min_timestamp_ms: ext.min_timestamp_ms,
+        first_timestamp_ms: ext.first_timestamp_ms,
         max_timestamp_ms: ext.max_timestamp_ms,
         s3_key: ext.s3_key.clone(),
         replicas: ext
@@ -483,7 +483,7 @@ fn print_stream_table(stream_id: StreamId, extents: &[ExtentInfo]) {
                 extent_state_str(e.state).to_string(),
                 e.start_offset.to_string(),
                 e.end_offset.to_string(),
-                e.min_timestamp_ms.to_string(),
+                e.first_timestamp_ms.to_string(),
                 e.max_timestamp_ms.to_string(),
                 format_replicas(e),
                 e.s3_key.as_deref().unwrap_or("-").to_string(),
@@ -504,7 +504,7 @@ fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
     );
     println!(
         "Timestamp Range:   [{}, {}] ms",
-        ext.min_timestamp_ms, ext.max_timestamp_ms
+        ext.first_timestamp_ms, ext.max_timestamp_ms
     );
     println!(
         "S3 Key:            {}",

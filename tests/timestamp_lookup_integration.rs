@@ -267,7 +267,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
         .iter()
         .find(|e| e.extent_id == e1.0)
         .expect("sealed e1 must exist");
-    assert_eq!(sealed_e1.min_timestamp_ms, rec_timestamps[0]);
+    assert_eq!(sealed_e1.first_timestamp_ms, rec_timestamps[0]);
     assert_eq!(sealed_e1.max_timestamp_ms, batch_res.timestamp_ms);
 
     let skewed_future_ts = now_ms() + 60_000;
@@ -764,6 +764,230 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     for key in s3_keys.into_iter().chain(s3_keys2) {
         let _ = s3.delete_object(&key).await;
     }
+    pool.close().await;
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// Live MySQL + StreamManager + ExtentNode + ClusterClient verification for
+/// Kafka `message.timestamp.type=CreateTime`:
+/// 1. `stream.timestamp_type` persists in MySQL and survives epoch seals/failovers.
+/// 2. Out-of-order `CreateTime` extent `[5000, 1000]` returns exact first-match
+///    `(start_offset, first_timestamp_ms = 5000)` via SM `seek_timestamp` 0-IOPS shortcut
+///    for both `target_ts = 500` and `target_ts = 2500` (not `min_timestamp = 1000`).
+/// 3. Retention GC trimming a high-`CreateTime` Extent 1 while lower-`CreateTime`
+///    Extent 2 remains evicted and Active Extent 3 holds the match resolves cleanly
+///    without hitting a `NeedSmFallback` livelock.
+#[tokio::test]
+#[serial]
+async fn create_time_first_match_and_retention_gc_no_livelock() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    support::poll_leader(&meta, Duration::from_secs(5)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".to_string(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 1000,
+        ..Default::default()
+    })
+    .await;
+    sleep(Duration::from_millis(300)).await;
+
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::new(vec![sm_addr.clone()]);
+
+    // Create a CreateTime S3 stream (cache=1 so Flushed extents evict from Primary RAM
+    // immediately on ForwardFlushed, exercising the exact S3 NeedSmFallback path).
+    let policy = ExtentPolicy {
+        cache: 1,
+        min_capacity: 64 * 1024,
+        max_capacity: 64 * 1024,
+        scale_factor: 1,
+        enable_extent_pool: false,
+    };
+    let (stream_id, _, ep1, en_addr) = cluster
+        .create_stream_with_timestamp_type(
+            "kafka-create-time-stream",
+            1,
+            StorageClass::S3,
+            common::types::TimestampType::CreateTime,
+            policy,
+        )
+        .await
+        .unwrap();
+    let en_client = StreamClient::connect(&en_addr).await.unwrap();
+    assert_eq!(
+        meta.get_stream(stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .timestamp_type,
+        common::types::TimestampType::CreateTime
+    );
+
+    // Epoch 1 (Extent 1): [0..10) ts=5000, [10..20) ts=1000 (out-of-order CreateTime!).
+    let a0 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e1-0"), 10, 5000)
+        .await
+        .unwrap();
+    let a1 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e1-1"), 10, 1000)
+        .await
+        .unwrap();
+    assert_eq!((a0.offset, a0.timestamp_ms), (Offset(0), 5000));
+    assert_eq!((a1.offset, a1.timestamp_ms), (Offset(10), 1000));
+
+    // Seal Epoch 1 -> Epoch 2 (Extent 2), mark Extent 1 Flushed + notify EN to evict.
+    let (ep2, _) = sm_client.seal(stream_id, ep1).await.unwrap();
+    assert_eq!(ep2, Epoch(2));
+    meta.record_extent_flushed(
+        stream_id,
+        ep1,
+        common::types::ExtentId(1),
+        0,
+        20,
+        Some("test/data/1/0_20.dat"),
+        5000,
+        5000,
+    )
+    .await
+    .unwrap();
+    let _ = en_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::ForwardFlushed {
+                request_id: 901,
+                stream_id,
+                extent_id: common::types::ExtentId(1),
+                epoch: ep1,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Verify MySQL recorded first_timestamp = 5000, max_timestamp = 5000 on Extent 1,
+    // and SM seek_timestamp returns exact_match (Offset(0), Some(5000)) for BOTH 500 and 2500!
+    for target in [500u64, 2500] {
+        let seek = sm_client.seek_timestamp(stream_id, target).await.unwrap();
+        assert_eq!(
+            seek.exact_match,
+            Some((Offset(0), Some(5000))),
+            "seek_timestamp({target}) must return first_timestamp=5000 (not min=1000)"
+        );
+    }
+
+    // Epoch 2 (Extent 2): [20..30) ts=2500, [30..40) ts=0 (CreateTime == 0 preserved verbatim!).
+    let b0 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e2-0"), 10, 2500)
+        .await
+        .unwrap();
+    let b1 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e2-1-zero"), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!((b0.offset, b0.timestamp_ms), (Offset(20), 2500));
+    assert_eq!((b1.offset, b1.timestamp_ms), (Offset(30), 0));
+
+    // Seal Epoch 2 -> Epoch 3 (Extent 3), mark Extent 2 Flushed + notify EN to evict.
+    let (ep3, _) = sm_client.seal(stream_id, ep2).await.unwrap();
+    assert_eq!(ep3, Epoch(3));
+    meta.record_extent_flushed(
+        stream_id,
+        ep2,
+        common::types::ExtentId(2),
+        20,
+        40,
+        Some("test/data/1/20_40.dat"),
+        2500,
+        2500,
+    )
+    .await
+    .unwrap();
+    let _ = en_client
+        .send_frame(rpc::frame::Frame::new(
+            rpc::frame::VariableHeader::ForwardFlushed {
+                request_id: 902,
+                stream_id,
+                extent_id: common::types::ExtentId(2),
+                epoch: ep2,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Epoch 3 (Extent 3, Active): [40..50) ts=4000.
+    let c0 = cluster
+        .append_entry(stream_id, Bytes::from_static(b"e3-0"), 10, 4000)
+        .await
+        .unwrap();
+    assert_eq!((c0.offset, c0.timestamp_ms), (Offset(40), 4000));
+
+    // Simulate retention GC trimming ONLY Extent 1 (trim_offset = 20):
+    // Extent 1 (max_ts = 5000) is pruned, Extent 2 ([20..40), max_ts = 2500) is retained & evicted,
+    // Extent 3 ([40..50), ts = 4000) is Active on Primary (whose evicted_max_timestamp_ms is STILL 5000
+    // and latest_evicted_end_offset == 40!).
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&mysql_url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE extent SET flushed_at = NOW(3) - INTERVAL 7200 SECOND \
+         WHERE stream_id = ? AND extent_id = 1",
+    )
+    .bind(stream_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gc = meta.prune_expired_metadata(60, 100).await.unwrap();
+    assert_eq!(gc.extents_pruned, 1);
+    assert_eq!(
+        meta.get_stream(stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .trim_offset,
+        20
+    );
+
+    // Regression test: target_ts = 3500 (< stale evicted_max_timestamp_ms 5000, > Extent 2 max_ts 2500)
+    // MUST resolve cleanly to Extent 3 (Offset(40), Some(4000)) without NeedSmFallback livelock!
+    let res_3500 = cluster
+        .lookup_timestamp(stream_id, 3500)
+        .await
+        .expect("lookup_timestamp(3500) must not livelock after trimming high-CreateTime Extent 1");
+    assert_eq!(
+        res_3500,
+        TimestampLookupResult {
+            offset: Offset(40),
+            matched_timestamp_ms: Some(4000),
+        }
+    );
+
+    // And target_ts = 2000 still hits retained Extent 2 at Offset(20), Some(2500)!
+    let res_2000 = cluster.lookup_timestamp(stream_id, 2000).await.unwrap();
+    assert_eq!(
+        res_2000,
+        TimestampLookupResult {
+            offset: Offset(20),
+            matched_timestamp_ms: Some(2500),
+        }
+    );
+
     pool.close().await;
     en.stop().await;
     sm.stop().await;

@@ -66,6 +66,7 @@ async fn setup_stream_with_active_extent(
             name,
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[("127.0.0.1:1".to_string(), 0)],
@@ -318,6 +319,7 @@ async fn record_extent_flushed_ordering_variants() {
             "scenario6-rf2",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -435,6 +437,7 @@ async fn record_extent_flushed_ordering_variants() {
             "scenario9-empty-sealed",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -524,6 +527,7 @@ async fn record_extent_flushed_ordering_variants() {
             "scenario11-carbon001-phantom-successor",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -796,6 +800,7 @@ async fn record_extent_flushed_ordering_variants() {
             "scenario14-same-addr",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[(shared_addr.to_string(), 0)],

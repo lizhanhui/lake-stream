@@ -368,7 +368,7 @@ Each stream on an Extent Node uses a **pipelined group commit** pattern to maxim
 
 #### Arena Layout
 
-Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Entries are stored sequentially in the arena in the universal 16-byte entry wire format: `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload: bytes]` (`ENTRY_HEADER_SIZE = 16`). Timestamps support both server-assigned monotonic `LogAppendTime` (`timestamp_ms == 0` on ingest -> `max(unix_now_ms(), stream.last_timestamp_ms)`) and client-supplied `CreateTime` (`timestamp_ms > 0` preserved verbatim). This exact 16-byte entry layout is shared identically by `AppendBatch`, `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks — enabling single-`memcpy` batch ingest, zero-copy `ReadResp` slicing, zero-copy `ForwardBatch` replication, and O(1) zero-copy S3 flush snapshots.
+Each active extent pre-allocates a contiguous buffer (adaptive sizing: starts at `min_extent_capacity`, default 8 MiB, and grows by `extent_growth_factor` up to `max_extent_capacity`, default 256 MiB). Entries are stored sequentially in the arena in the universal 16-byte entry wire format: `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload: bytes]` (`ENTRY_HEADER_SIZE = 16`). Each stream carries an explicit `TimestampType` policy (mirroring Kafka's `message.timestamp.type`): `LogAppendTime` (default; Primary stamps monotonic `max(unix_now_ms(), stream.last_timestamp_ms)` overwriting any client value) or `CreateTime` (Primary preserves client-supplied `timestamp_ms` verbatim, including `0` and out-of-order values, with zero header rewrites on batch ingest). This exact 16-byte entry layout is shared identically by `AppendBatch`, `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks — enabling single-`memcpy` batch ingest, zero-copy `ReadResp` slicing, zero-copy `ForwardBatch` replication, and O(1) zero-copy S3 flush snapshots.
 
 Entries are self-contained: a reader can walk forward from any byte position by reading the 16-byte header and advancing by `16 + payload_len` bytes and `offset_span` logical offsets. Floor-aligned offset lookups and lock-free timestamp-to-offset searches (both `LogAppendTime` and out-of-order `CreateTime`) are served by the **4 KiB byte-sparse dual index** (`SparseExtentIndex`).
 
@@ -574,7 +574,7 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
 ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes, v4) ────────────┤
-│  stream_id, start_offset, end_offset, min_timestamp_ms, max_timestamp_ms,│
+│  stream_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms,│
 │  file_size, data_size, offset_span, entry_count, block_count,            │
 │  target_block_size, offset_index_handle, time_index_handle,              │
 │  meta_block_handle, default_compression, checksum_type(1), flags,        │
@@ -667,7 +667,7 @@ lookup_timestamp(stream, target_ts)
          binary-search in-memory extents up to quorum frontier -> { offset, matched_timestamp_ms }
   -> Historical / cold fallback:
        SM SeekTimestamp(stream, target_ts) -> earliest Sealed/Flushed extent with max_timestamp >= target_ts
-       If target_ts <= extent.min_timestamp: return (start_offset, min_timestamp) immediately (0 EN/S3)
+       If target_ts <= extent.first_timestamp: return (start_offset, first_timestamp) immediately (0 EN/S3)
        Else EN LookupTimestamp(stream, target_ts, extent_id, s3_key) -> binary search RAM or S3 v4 SST footer + TimeIndexBlock + single Data Block
 ```
 

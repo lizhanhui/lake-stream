@@ -129,7 +129,12 @@ impl ExtentNodeStore {
         // `Stream::try_register_extent_if_absent` AFTER eligible eviction and
         // pool recycling (OPEN-001).
         let stream_existed = self.streams.pin().contains_key(&stream_id);
-        self.try_create_stream(stream_id, config.storage_class, &policy);
+        self.try_create_stream(
+            stream_id,
+            config.storage_class,
+            config.timestamp_type,
+            &policy,
+        );
 
         let streams_guard = self.streams.pin();
         if let Some(stream) = streams_guard.get(&stream_id) {

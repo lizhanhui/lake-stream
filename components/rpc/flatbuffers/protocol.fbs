@@ -15,6 +15,11 @@ enum StorageClass : ubyte {
     Memory = 1,
 }
 
+enum TimestampType : ubyte {
+    LogAppendTime = 0,
+    CreateTime = 1,
+}
+
 enum ExtentState : ubyte {
     Unspecified = 0,
     Active = 1,
@@ -79,7 +84,7 @@ table ExtentInfo {
     epoch: uint32;
     replicas: [ReplicaDetail];
     s3_key: string;
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 
@@ -88,7 +93,7 @@ table ExtentSummary {
     start_offset: uint64;
     end_offset: uint64;
     state: ExtentState = Unspecified;
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 
@@ -154,6 +159,7 @@ table AppendBatchAck {
     entry_count: uint32;
     offset_span: uint32;
     timestamp_ms: uint64 = 0;
+    timestamp_type: TimestampType = LogAppendTime;
 }
 
 table Read {
@@ -258,6 +264,7 @@ table ForwardInitExtent {
     max_extent_capacity: uint32;
     extent_growth_factor: ubyte;
     storage_class: StorageClass = S3;
+    timestamp_type: TimestampType = LogAppendTime;
     enable_extent_pool: bool = false;
 }
 
@@ -327,7 +334,7 @@ table SealExtentNodeResp {
     start_offset: uint64;
     end_offset: uint64;
     predecessors: [ExtentSummary];
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 
@@ -453,6 +460,7 @@ table RegisterExtent {
     epoch: uint32;
     start_offset: uint64;
     storage_class: StorageClass = S3;
+    timestamp_type: TimestampType = LogAppendTime;
     policy: ExtentPolicy;
     replica_addrs: [string];
     timestamp_floor_ms: uint64 = 0;
@@ -481,7 +489,7 @@ table UpdateExtentSealed {
     end_offset: uint64;
     new_extent_id: uint32;
     new_extent_capacity: uint32;
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 
@@ -513,7 +521,7 @@ table UpdateExtentFlushed {
     start_offset: uint64;
     end_offset: uint64;
     s3_key: string;
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 
@@ -537,6 +545,7 @@ table CreateStream {
     stream_name: string;
     replication_factor: ubyte;
     storage_class: StorageClass = S3;
+    timestamp_type: TimestampType = LogAppendTime;
     policy: ExtentPolicy;
 }
 

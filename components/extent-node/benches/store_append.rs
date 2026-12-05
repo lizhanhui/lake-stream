@@ -44,6 +44,7 @@ async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_i
                         replication_factor: 1,
                         epoch: Epoch(0),
                         storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
                         policy: ExtentPolicy {
                             cache: 4,
                             min_capacity: 8 * 1024 * 1024,

@@ -13,7 +13,7 @@ use common::hasher::IdentityBuildHasher;
 use common::types::{
     ENTRY_HEADER_SIZE, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState,
     IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass,
-    StreamId, StreamRecord, TimestampLookupResult,
+    StreamId, StreamRecord, TimestampLookupResult, TimestampType,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -406,12 +406,22 @@ impl StreamClient {
                                 extent_id,
                                 base_offset,
                                 timestamp_ms,
+                                timestamp_type,
                                 ..
                             } => {
-                                let (sid, ep, eid, mut cur_offset, batch_ts) =
-                                    (*stream_id, *epoch, *extent_id, base_offset.0, *timestamp_ms);
+                                let (sid, ep, eid, mut cur_offset, batch_ts, ts_type) = (
+                                    *stream_id,
+                                    *epoch,
+                                    *extent_id,
+                                    base_offset.0,
+                                    *timestamp_ms,
+                                    *timestamp_type,
+                                );
                                 for (orig_req_id, span, req_ts, tx) in waiters {
-                                    let effective_ts = if req_ts > 0 { req_ts } else { batch_ts };
+                                    let effective_ts = match ts_type {
+                                        TimestampType::LogAppendTime => batch_ts,
+                                        TimestampType::CreateTime => req_ts,
+                                    };
                                     let ack = Frame::new(
                                         VariableHeader::AppendAck {
                                             request_id: orig_req_id,
@@ -581,17 +591,32 @@ impl StreamClient {
         })
     }
 
-    /// Create a new stream on the StreamManager.
-    /// Variable header carries stream name, per-stream replication factor, storage class,
-    /// and the stream's extent-sizing policy.
-    /// `replication_factor` must be >= 1; the server rejects `replication_factor = 0`.
-    /// If any `policy` field is 0, the StreamManager substitutes its default.
-    /// Returns (StreamId, ExtentId, Epoch, ExtentNode address for the first extent).
+    /// Create a new stream on the StreamManager (defaults to [`TimestampType::LogAppendTime`]).
     pub async fn create_stream(
         &self,
         name: &str,
         replication_factor: u8,
         storage_class: StorageClass,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        self.create_stream_with_timestamp_type(
+            name,
+            replication_factor,
+            storage_class,
+            TimestampType::LogAppendTime,
+            policy,
+        )
+        .await
+    }
+
+    /// Create a new stream on the StreamManager with an explicit [`TimestampType`]
+    /// (`LogAppendTime` or Kafka-style `CreateTime`).
+    pub async fn create_stream_with_timestamp_type(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
         let req = Frame::new(
@@ -600,6 +625,7 @@ impl StreamClient {
                 stream_name: Bytes::from(name.to_owned()),
                 replication_factor,
                 storage_class,
+                timestamp_type,
                 policy,
             },
             None,
@@ -1706,7 +1732,7 @@ impl ClusterClient {
         Ok(route)
     }
 
-    /// Create a stream and cache its initial Primary route.
+    /// Create a stream (default [`TimestampType::LogAppendTime`]) and cache its initial Primary route.
     pub async fn create_stream(
         &self,
         name: &str,
@@ -1714,9 +1740,35 @@ impl ClusterClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        self.create_stream_with_timestamp_type(
+            name,
+            replication_factor,
+            storage_class,
+            TimestampType::LogAppendTime,
+            policy,
+        )
+        .await
+    }
+
+    /// Create a stream with an explicit [`TimestampType`] (`LogAppendTime` or `CreateTime`)
+    /// and cache its initial Primary route.
+    pub async fn create_stream_with_timestamp_type(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
         let sm = self.get_sm_client().await?;
         let (stream_id, extent_id, epoch, primary_addr) = sm
-            .create_stream(name, replication_factor, storage_class, policy)
+            .create_stream_with_timestamp_type(
+                name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+            )
             .await?;
         self.routes.lock().await.insert(
             stream_id,
@@ -2668,13 +2720,20 @@ impl ClusterClient {
                         primary_addr: addr.clone(),
                     },
                 );
+                // SM has authoritatively proved no retained Sealed/Flushed extent strictly
+                // before `extent_info.start_offset` matches `timestamp_ms`. Clamp `min_offset`
+                // to `max(trim_offset, extent_info.start_offset)` so stale `evicted_max_timestamp_ms`
+                // from trimmed high-CreateTime predecessors can never cause a `NeedSmFallback`
+                // livelock, while any concurrent post-SM rollover/eviction of this active extent
+                // still triggers `NeedSmFallback` cleanly (`latest_evicted_end_offset > start_offset`).
+                let active_min_offset = seek_res.trim_offset.max(extent_info.start_offset);
                 match self
                     .lookup_timestamp_on_en_with_reconnect(
                         &addr,
                         stream_id,
                         timestamp_ms,
                         None,
-                        seek_res.trim_offset,
+                        active_min_offset,
                         0,
                         None,
                     )

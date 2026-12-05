@@ -112,7 +112,7 @@ FlatBuffers Message::Append (flags=0x00):
   stream_id    : uint32    -- target stream
   epoch        : uint32    -- target epoch (0 = accept any epoch)
   offset_span  : uint32    -- 1-based logical offset span (>= 1; default 1)
-  timestamp_ms : uint64    -- 0 = server LogAppendTime; > 0 = client CreateTime
+  timestamp_ms : uint64    -- client CreateTime (preserved verbatim on CreateTime streams; ignored on LogAppendTime streams)
 Bulk Payload:
   raw entry payload bytes (application data or opaque Kafka RecordBatch)
 ```
@@ -157,8 +157,9 @@ FlatBuffers Message::AppendBatchAck:
   extent_id    : uint32    -- extent that was appended to
   base_offset  : uint64    -- assigned base logical offset of first entry in batch
   entry_count  : uint32    -- number of committed entries
-  offset_span  : uint32    -- sum of offset_span across all entries in the batch
-  timestamp_ms : uint64    -- max stored timestamp (Unix ms) across the batch
+  offset_span    : uint32    -- sum of offset_span across all entries in the batch
+  timestamp_ms   : uint64    -- max stored timestamp (Unix ms) across the batch
+  timestamp_type : TimestampType -- stream timestamp policy (LogAppendTime=0, CreateTime=1)
 No Bulk Payload.
 ```
 
@@ -961,7 +962,7 @@ For sealed/flushed extents: `start_offset <= offset < end_offset`. For the activ
 
 ##### 0x36 SEEK_TIMESTAMP (Client <-> Stream Manager)
 
-Resolve a target millisecond timestamp against MySQL `extent` metadata (`min_timestamp`, `max_timestamp`) and `stream.trim_offset`, returning either an immediate exact offset (`has_exact = true`, avoiding EN/S3 calls) or the candidate `ExtentInfo`.
+Resolve a target millisecond timestamp against MySQL `extent` metadata (`first_timestamp`, `max_timestamp`) and `stream.trim_offset`, returning either an immediate exact offset (`has_exact = true`, avoiding EN/S3 calls when `target_ts <= first_timestamp` and `start_offset >= trim_offset`, accurate for both `LogAppendTime` and out-of-order `CreateTime`) or the candidate `ExtentInfo`.
 
 ```fbs
 table SeekTimestamp {
@@ -1007,7 +1008,7 @@ table ExtentInfo {
     epoch: uint32;
     replicas: [ReplicaDetail];
     s3_key: string;    // canonical S3 object key when state == Flushed (omitted if absent)
-    min_timestamp_ms: uint64 = 0;
+    first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
 }
 ```

@@ -15,7 +15,7 @@ pub enum ExtentUpdate {
         sealed_extent_id: ExtentId,
         start_offset: u64,
         end_offset: u64,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         new_extent_id: ExtentId,
         new_extent_capacity: u32,
@@ -36,7 +36,7 @@ pub enum ExtentUpdate {
         start_offset: u64,
         end_offset: u64,
         s3_key: String,
-        min_timestamp_ms: u64,
+        first_timestamp_ms: u64,
         max_timestamp_ms: u64,
     },
 }

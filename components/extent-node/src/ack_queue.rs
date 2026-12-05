@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::config::{DEFAULT_REPLICATION_TIMEOUT_MS, MAX_REPLICATION_FACTOR};
-use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId};
+use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
 use crossbeam_channel::Receiver;
 use fastant::Instant;
 use log::warn;
@@ -47,6 +47,9 @@ pub struct PendingAck {
     pub offset_span: u32,
     /// Entry/batch timestamp (Unix ms).
     pub timestamp_ms: u64,
+    /// Stream timestamp policy (echoed in `AppendBatchAck` so coalesced clients
+    /// preserve verbatim `CreateTime` values including `0`).
+    pub timestamp_type: TimestampType,
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
@@ -65,7 +68,7 @@ pub struct PendingSealBarrier {
     pub sealed_extent_id: ExtentId,
     pub start_offset: u64,
     pub end_offset: u64,
-    pub min_timestamp_ms: u64,
+    pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub new_extent_id: Option<ExtentId>,
     pub new_extent_capacity: u32,
@@ -492,6 +495,7 @@ impl AckQueueInner {
                         entry_count: ack.entry_count,
                         offset_span: ack.offset_span,
                         timestamp_ms: ack.timestamp_ms,
+                        timestamp_type: ack.timestamp_type,
                     },
                     None,
                 )
@@ -649,7 +653,7 @@ mod tests {
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 0,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             new_extent_id: Some(ExtentId(2)),
             new_extent_capacity: 4096,
@@ -666,7 +670,7 @@ mod tests {
             sealed_extent_id: ExtentId(1),
             start_offset: 0,
             end_offset: 5,
-            min_timestamp_ms: 1000,
+            first_timestamp_ms: 1000,
             max_timestamp_ms: 1004,
             new_extent_id: Some(ExtentId(2)),
             new_extent_capacity: 8192,
@@ -688,7 +692,7 @@ mod tests {
             sealed_extent_id: ExtentId(2),
             start_offset: 5,
             end_offset: 5,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             new_extent_id: Some(ExtentId(3)),
             new_extent_capacity: 4096,
@@ -702,7 +706,7 @@ mod tests {
             sealed_extent_id: ExtentId(3),
             start_offset: 5,
             end_offset: 10,
-            min_timestamp_ms: 2000,
+            first_timestamp_ms: 2000,
             max_timestamp_ms: 2004,
             new_extent_id: Some(ExtentId(4)),
             new_extent_capacity: 4096,

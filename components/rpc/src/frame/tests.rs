@@ -5,7 +5,7 @@ use common::types::{
     Epoch, ErrorCode, ExtentId, ExtentPolicy, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_RESPONSE,
     FLAG_SEAL_COMMIT, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN, HEADER_LEN,
     METADATA_LENGTH_FIELD_LEN, Offset, Opcode, PROTOCOL_VERSION, StorageClass, StreamConfig,
-    StreamId,
+    StreamId, TimestampType,
 };
 
 /// Assert the length-field FlatBuffers framing invariant:
@@ -370,6 +370,7 @@ fn append_batch_and_forward_batch_round_trip() {
             entry_count: 3,
             offset_span: 511,
             timestamp_ms: 1_764_580_000_456,
+            timestamp_type: TimestampType::CreateTime,
         },
         None,
     );
@@ -552,7 +553,7 @@ fn seal_extent_node_resp_round_trip() {
         start_offset: 0,
         end_offset: 100,
         state: common::types::ExtentState::Sealed,
-        min_timestamp_ms: 1_000,
+        first_timestamp_ms: 1_000,
         max_timestamp_ms: 2_000,
     }];
     let frame = Frame::new(
@@ -564,7 +565,7 @@ fn seal_extent_node_resp_round_trip() {
             start_offset: 100,
             end_offset: 500,
             predecessors: preds.clone(),
-            min_timestamp_ms: 2_001,
+            first_timestamp_ms: 2_001,
             max_timestamp_ms: 3_000,
         },
         None,
@@ -586,14 +587,14 @@ fn seal_extent_node_resp_round_trip() {
             start_offset,
             end_offset,
             predecessors,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             ..
         } => {
             assert_eq!(*start_offset, 100);
             assert_eq!(*end_offset, 500);
             assert_eq!(*predecessors, preds);
-            assert_eq!(*min_timestamp_ms, 2_001);
+            assert_eq!(*first_timestamp_ms, 2_001);
             assert_eq!(*max_timestamp_ms, 3_000);
         }
         _ => panic!("expected SealExtentNodeResp"),
@@ -695,6 +696,7 @@ fn create_stream_round_trip() {
             stream_name: Bytes::from_static(b"my-stream"),
             replication_factor: 3,
             storage_class: StorageClass::S3,
+            timestamp_type: TimestampType::CreateTime,
             policy: ExtentPolicy {
                 cache: 4,
                 min_capacity: 8_388_608,
@@ -934,7 +936,7 @@ fn update_extent_flushed_round_trip() {
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
             s3_key: None,
-            min_timestamp_ms: 10_000,
+            first_timestamp_ms: 10_000,
             max_timestamp_ms: 20_000,
         },
         None,
@@ -956,7 +958,7 @@ fn update_extent_flushed_round_trip() {
             start_offset,
             end_offset,
             s3_key,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
         } => {
             assert_eq!(*request_id, 77);
@@ -966,7 +968,7 @@ fn update_extent_flushed_round_trip() {
             assert_eq!(*start_offset, Offset(1_234));
             assert_eq!(*end_offset, Offset(9_999));
             assert_eq!(*s3_key, None);
-            assert_eq!(*min_timestamp_ms, 10_000);
+            assert_eq!(*first_timestamp_ms, 10_000);
             assert_eq!(*max_timestamp_ms, 20_000);
         }
         _ => panic!("expected UpdateExtentFlushed"),
@@ -987,7 +989,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             end_offset: Offset(500),
             new_extent_id: ExtentId(6),
             new_extent_capacity: 16 * 1024 * 1024,
-            min_timestamp_ms: 5_000,
+            first_timestamp_ms: 5_000,
             max_timestamp_ms: 9_000,
         },
         None,
@@ -1009,7 +1011,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             end_offset,
             new_extent_id,
             new_extent_capacity,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
         } => {
             assert_eq!(request_id, 101);
@@ -1020,7 +1022,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             assert_eq!(end_offset, Offset(500));
             assert_eq!(new_extent_id, ExtentId(6));
             assert_eq!(new_extent_capacity, 16 * 1024 * 1024);
-            assert_eq!(min_timestamp_ms, 5_000);
+            assert_eq!(first_timestamp_ms, 5_000);
             assert_eq!(max_timestamp_ms, 9_000);
         }
         other => panic!("expected UpdateExtentSealed, got {other:?}"),
@@ -1109,6 +1111,7 @@ fn register_extent_round_trip() {
                 replication_factor: 2,
                 epoch: Epoch(3),
                 storage_class: StorageClass::S3,
+                timestamp_type: TimestampType::CreateTime,
                 policy: ExtentPolicy {
                     cache: 4,
                     min_capacity: 8 * 1024 * 1024,
@@ -1278,6 +1281,7 @@ fn try_encode_rejects_invalid_utf8_stream_name() {
             stream_name: bad_utf8,
             replication_factor: 1,
             storage_class: StorageClass::S3,
+            timestamp_type: TimestampType::LogAppendTime,
             policy: ExtentPolicy::default(),
         },
         None,
@@ -1299,7 +1303,7 @@ fn update_extent_flushed_with_s3_key_round_trip() {
             start_offset: Offset(1_234),
             end_offset: Offset(9_999),
             s3_key: Some(key.clone()),
-            min_timestamp_ms: 111,
+            first_timestamp_ms: 111,
             max_timestamp_ms: 222,
         },
         None,
@@ -1311,12 +1315,12 @@ fn update_extent_flushed_with_s3_key_round_trip() {
     match &decoded.variable_header {
         VariableHeader::UpdateExtentFlushed {
             s3_key,
-            min_timestamp_ms,
+            first_timestamp_ms,
             max_timestamp_ms,
             ..
         } => {
             assert_eq!(s3_key.as_deref(), Some(key.as_str()));
-            assert_eq!(*min_timestamp_ms, 111);
+            assert_eq!(*first_timestamp_ms, 111);
             assert_eq!(*max_timestamp_ms, 222);
         }
         other => panic!("expected UpdateExtentFlushed, got {other:?}"),
@@ -1345,7 +1349,7 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
                 },
             ],
             s3_key: Some("ns/data/1/0_500.dat".to_string()),
-            min_timestamp_ms: 1000,
+            first_timestamp_ms: 1000,
             max_timestamp_ms: 2000,
         },
         common::types::ExtentInfo {
@@ -1360,7 +1364,7 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
                 is_alive: true,
             }],
             s3_key: None,
-            min_timestamp_ms: 0,
+            first_timestamp_ms: 0,
             max_timestamp_ms: 0,
         },
     ];
@@ -1537,7 +1541,7 @@ fn lookup_timestamp_and_seek_timestamp_round_trip() {
                     epoch: Epoch(2),
                     replicas: Vec::new(),
                     s3_key: Some("ns/data/77/100_500.dat".to_string()),
-                    min_timestamp_ms: 1_764_580_000_005,
+                    first_timestamp_ms: 1_764_580_000_005,
                     max_timestamp_ms: 1_764_580_009_000,
                 }],
             },

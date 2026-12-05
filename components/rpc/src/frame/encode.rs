@@ -5,7 +5,7 @@ use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
     ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary,
     FRAME_LENGTH_FIELD_LEN, HealReplicaAction, IsolateMode, METADATA_LENGTH_FIELD_LEN, NodeDetail,
-    NodeMetrics, NodeState, PROTOCOL_VERSION, StorageClass,
+    NodeMetrics, NodeState, PROTOCOL_VERSION, StorageClass, TimestampType,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -24,6 +24,14 @@ fn to_fb_storage_class(sc: StorageClass) -> fb::StorageClass {
     match sc {
         StorageClass::S3 => fb::StorageClass::S3,
         StorageClass::Memory => fb::StorageClass::Memory,
+    }
+}
+
+#[inline]
+fn to_fb_timestamp_type(tt: TimestampType) -> fb::TimestampType {
+    match tt {
+        TimestampType::LogAppendTime => fb::TimestampType::LogAppendTime,
+        TimestampType::CreateTime => fb::TimestampType::CreateTime,
     }
 }
 
@@ -174,7 +182,7 @@ fn build_fb_extent_summaries<'a>(
                     start_offset: s.start_offset,
                     end_offset: s.end_offset,
                     state: to_fb_extent_state(s.state),
-                    min_timestamp_ms: s.min_timestamp_ms,
+                    first_timestamp_ms: s.first_timestamp_ms,
                     max_timestamp_ms: s.max_timestamp_ms,
                 },
             )
@@ -232,7 +240,7 @@ fn build_fb_extent_infos<'a>(
                     epoch: ext.epoch.0,
                     replicas,
                     s3_key,
-                    min_timestamp_ms: ext.min_timestamp_ms,
+                    first_timestamp_ms: ext.first_timestamp_ms,
                     max_timestamp_ms: ext.max_timestamp_ms,
                 },
             )
@@ -457,6 +465,7 @@ impl Frame {
                 entry_count,
                 offset_span,
                 timestamp_ms,
+                timestamp_type,
             } => (
                 fb::Message::AppendBatchAck,
                 fb::AppendBatchAck::create(
@@ -470,6 +479,7 @@ impl Frame {
                         entry_count: *entry_count,
                         offset_span: *offset_span,
                         timestamp_ms: *timestamp_ms,
+                        timestamp_type: to_fb_timestamp_type(*timestamp_type),
                     },
                 )
                 .as_union_value(),
@@ -625,7 +635,7 @@ impl Frame {
                 start_offset,
                 end_offset,
                 predecessors,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
             } => {
                 let preds_off = build_fb_extent_summaries(fbb, predecessors);
@@ -641,7 +651,7 @@ impl Frame {
                             start_offset: *start_offset,
                             end_offset: *end_offset,
                             predecessors: preds_off,
-                            min_timestamp_ms: *min_timestamp_ms,
+                            first_timestamp_ms: *first_timestamp_ms,
                             max_timestamp_ms: *max_timestamp_ms,
                         },
                     )
@@ -707,6 +717,7 @@ impl Frame {
                 stream_name,
                 replication_factor,
                 storage_class,
+                timestamp_type,
                 policy,
             } => {
                 let name_str = checked_str("stream_name", stream_name)?;
@@ -721,6 +732,7 @@ impl Frame {
                             stream_name: Some(name_off),
                             replication_factor: *replication_factor,
                             storage_class: to_fb_storage_class(*storage_class),
+                            timestamp_type: to_fb_timestamp_type(*timestamp_type),
                             policy: Some(&fb_policy),
                         },
                     )
@@ -1050,6 +1062,7 @@ impl Frame {
                             epoch: config.epoch.0,
                             start_offset: start_offset.0,
                             storage_class: to_fb_storage_class(config.storage_class),
+                            timestamp_type: to_fb_timestamp_type(config.timestamp_type),
                             policy: Some(&fb_policy),
                             replica_addrs: addrs_off,
                             timestamp_floor_ms: *timestamp_floor_ms,
@@ -1120,7 +1133,7 @@ impl Frame {
                 end_offset,
                 new_extent_id,
                 new_extent_capacity,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
             } => (
                 fb::Message::UpdateExtentSealed,
@@ -1135,7 +1148,7 @@ impl Frame {
                         end_offset: end_offset.0,
                         new_extent_id: new_extent_id.0,
                         new_extent_capacity: *new_extent_capacity,
-                        min_timestamp_ms: *min_timestamp_ms,
+                        first_timestamp_ms: *first_timestamp_ms,
                         max_timestamp_ms: *max_timestamp_ms,
                     },
                 )
@@ -1186,7 +1199,7 @@ impl Frame {
                 start_offset,
                 end_offset,
                 s3_key,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
             } => {
                 let s3_key_off = s3_key
@@ -1205,7 +1218,7 @@ impl Frame {
                             start_offset: start_offset.0,
                             end_offset: end_offset.0,
                             s3_key: s3_key_off,
-                            min_timestamp_ms: *min_timestamp_ms,
+                            first_timestamp_ms: *first_timestamp_ms,
                             max_timestamp_ms: *max_timestamp_ms,
                         },
                     )
@@ -1360,6 +1373,7 @@ impl Frame {
                 max_extent_capacity,
                 extent_growth_factor,
                 storage_class,
+                timestamp_type,
                 enable_extent_pool,
             } => (
                 fb::Message::ForwardInitExtent,
@@ -1376,6 +1390,7 @@ impl Frame {
                         max_extent_capacity: *max_extent_capacity,
                         extent_growth_factor: *extent_growth_factor,
                         storage_class: to_fb_storage_class(*storage_class),
+                        timestamp_type: to_fb_timestamp_type(*timestamp_type),
                         enable_extent_pool: *enable_extent_pool,
                     },
                 )

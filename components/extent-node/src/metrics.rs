@@ -1177,6 +1177,7 @@ mod tests {
                     replication_factor: 1,
                     epoch: Epoch(0),
                     storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
                     policy: ExtentPolicy {
                         cache: 2,
                         min_capacity: 4096,

@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::errors::StorageError;
-use common::types::{Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId};
+use common::types::{
+    Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId, TimestampType,
+};
 use fastant::Instant;
 use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
@@ -447,11 +449,13 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
         let payload_for_forward = payload.clone();
-        let timestamp_ms = if req_timestamp_ms > 0 {
-            stream.raise_timestamp_floor(req_timestamp_ms);
-            req_timestamp_ms
-        } else {
-            stream.next_timestamp_ms()
+        let ts_type = stream.timestamp_type();
+        let timestamp_ms = match ts_type {
+            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
+            TimestampType::CreateTime => {
+                stream.raise_timestamp_floor(req_timestamp_ms);
+                req_timestamp_ms
+            }
         };
 
         // Write locally via single-writer append on the active extent.
@@ -554,6 +558,7 @@ impl ExtentNodeStore {
                     entry_count: 0,
                     offset_span: append_result.offset_span,
                     timestamp_ms: append_result.timestamp_ms,
+                    timestamp_type: ts_type,
                     extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -627,11 +632,15 @@ impl ExtentNodeStore {
             return (Some(err), false);
         };
 
-        let default_ts = stream.next_timestamp_ms();
+        let ts_type = stream.timestamp_type();
+        let log_append_ts = match ts_type {
+            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
+            TimestampType::CreateTime => 0,
+        };
         let is_standalone = replica.is_standalone();
         let append_res = stream.with_active_extent(|ext| {
             let eid = ext.id;
-            match ext.append_entries_batch(&raw_payload, entry_count, default_ts) {
+            match ext.append_entries_batch(&raw_payload, entry_count, ts_type, log_append_ts) {
                 Ok(res) => {
                     let arena_slice = if is_standalone {
                         None
@@ -652,7 +661,12 @@ impl ExtentNodeStore {
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream)
                     && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
                         let eid = ext.id;
-                        match ext.append_entries_batch(&raw_payload, entry_count, default_ts) {
+                        match ext.append_entries_batch(
+                            &raw_payload,
+                            entry_count,
+                            ts_type,
+                            log_append_ts,
+                        ) {
                             Ok(res) => {
                                 let arena_slice = if is_standalone {
                                     None
@@ -730,6 +744,7 @@ impl ExtentNodeStore {
                     entry_count: batch_result.entry_count,
                     offset_span: batch_result.offset_span,
                     timestamp_ms: batch_result.max_timestamp_ms,
+                    timestamp_type: ts_type,
                 },
                 None,
             );
@@ -754,6 +769,7 @@ impl ExtentNodeStore {
                     entry_count: batch_result.entry_count,
                     offset_span: batch_result.offset_span,
                     timestamp_ms: batch_result.max_timestamp_ms,
+                    timestamp_type: ts_type,
                     extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -869,12 +885,19 @@ impl ExtentNodeStore {
         let mut base_offset: Option<Offset> = None;
         let mut last_offset = Offset(0);
         let mut last_extent_id = ExtentId(0);
-        let default_ts = {
+        let (ts_type, log_append_ts) = {
             let guard = self.streams.pin();
             guard
                 .get(&stream_id)
-                .map(|s| s.next_timestamp_ms())
-                .unwrap_or(0)
+                .map(|s| {
+                    let tt = s.timestamp_type();
+                    let ts = match tt {
+                        TimestampType::LogAppendTime => s.next_timestamp_ms(),
+                        TimestampType::CreateTime => 0,
+                    };
+                    (tt, ts)
+                })
+                .unwrap_or((TimestampType::LogAppendTime, 0))
         };
         let mut max_ts = 0u64;
 
@@ -899,11 +922,12 @@ impl ExtentNodeStore {
                         }
                         return Some(err);
                     };
-                    let effective_ts = if req_ts > 0 {
-                        stream.raise_timestamp_floor(req_ts);
-                        req_ts
-                    } else {
-                        default_ts
+                    let effective_ts = match ts_type {
+                        TimestampType::LogAppendTime => log_append_ts,
+                        TimestampType::CreateTime => {
+                            stream.raise_timestamp_floor(req_ts);
+                            req_ts
+                        }
                     };
                     let rec_for_fwd = rec.clone();
                     match stream.try_append_active(rec.clone(), span, effective_ts) {
@@ -1052,6 +1076,7 @@ impl ExtentNodeStore {
                     entry_count,
                     offset_span: total_offset_span,
                     timestamp_ms: max_ts,
+                    timestamp_type: ts_type,
                 },
                 None,
             );
@@ -1076,6 +1101,7 @@ impl ExtentNodeStore {
                     entry_count,
                     offset_span: total_offset_span,
                     timestamp_ms: max_ts,
+                    timestamp_type: ts_type,
                     extent_id: last_extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -1425,7 +1451,7 @@ impl ExtentNodeStore {
                     sealed_extent_id: n.sealed_extent_id,
                     start_offset: n.start_offset,
                     end_offset: n.end_offset,
-                    min_timestamp_ms: n.min_timestamp_ms,
+                    first_timestamp_ms: n.first_timestamp_ms,
                     max_timestamp_ms: n.max_timestamp_ms,
                     new_extent_id: n.new_extent_id,
                     new_extent_capacity: n.new_extent_capacity,
@@ -1453,7 +1479,7 @@ impl ExtentNodeStore {
                     sealed_extent_id: n.sealed_extent_id,
                     start_offset: n.start_offset,
                     end_offset: n.end_offset,
-                    min_timestamp_ms: n.min_timestamp_ms,
+                    first_timestamp_ms: n.first_timestamp_ms,
                     max_timestamp_ms: n.max_timestamp_ms,
                     new_extent_id: Some(n.new_extent_id),
                     new_extent_capacity: n.new_extent_capacity,
@@ -1463,7 +1489,7 @@ impl ExtentNodeStore {
                 sealed_extent_id,
                 start_offset,
                 end_offset,
-                min_timestamp_ms,
+                first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
             } => {
@@ -1473,7 +1499,7 @@ impl ExtentNodeStore {
                     sealed_extent_id: *sealed_extent_id,
                     start_offset: *start_offset,
                     end_offset: *end_offset,
-                    min_timestamp_ms: *min_timestamp_ms,
+                    first_timestamp_ms: *first_timestamp_ms,
                     max_timestamp_ms: *max_timestamp_ms,
                     new_extent_id: None,
                     new_extent_capacity: 0,
@@ -1546,7 +1572,7 @@ impl ExtentNodeStore {
                 sealed_extent_id: barrier.sealed_extent_id,
                 start_offset: barrier.start_offset,
                 end_offset: barrier.end_offset,
-                min_timestamp_ms: barrier.min_timestamp_ms,
+                first_timestamp_ms: barrier.first_timestamp_ms,
                 max_timestamp_ms: barrier.max_timestamp_ms,
                 new_extent_id: barrier.new_extent_id.unwrap_or(ExtentId(0)),
                 new_extent_capacity: barrier.new_extent_capacity,
@@ -1828,7 +1854,11 @@ impl ExtentNodeStore {
                 let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
             }
             let (_, max_cap, _) = stream.capacity_bounds();
-            let default_ts = stream.next_timestamp_ms();
+            let ts_type = stream.timestamp_type();
+            let log_append_ts = match ts_type {
+                TimestampType::LogAppendTime => stream.next_timestamp_ms(),
+                TimestampType::CreateTime => 0,
+            };
             let mut batch_arena_slice: Option<Bytes> = None;
             let mut batch_total_span = 0u32;
             let active_res = stream.with_active_extent(|extent| {
@@ -1876,11 +1906,12 @@ impl ExtentNodeStore {
                         continue;
                     }
 
-                    let effective_ts = if req_ts > 0 {
-                        stream.raise_timestamp_floor(req_ts);
-                        req_ts
-                    } else {
-                        default_ts
+                    let effective_ts = match ts_type {
+                        TimestampType::LogAppendTime => log_append_ts,
+                        TimestampType::CreateTime => {
+                            stream.raise_timestamp_floor(req_ts);
+                            req_ts
+                        }
                     };
 
                     match extent.append_entry(payload.clone(), offset_span, effective_ts) {
@@ -2036,6 +2067,7 @@ impl ExtentNodeStore {
                                         entry_count: 0,
                                         offset_span: entry.offset_span,
                                         timestamp_ms: entry.timestamp_ms,
+                                        timestamp_type: ts_type,
                                         extent_id: entry.extent_id,
                                         epoch,
                                         created_at: now,

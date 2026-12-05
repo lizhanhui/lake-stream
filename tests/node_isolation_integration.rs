@@ -1639,6 +1639,7 @@ async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concu
                 replication_factor: 1,
                 epoch: Epoch(2),
                 storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             replica_addrs: vec![],
@@ -2444,6 +2445,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
             "seal-prune-stream",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -2586,6 +2588,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             "iso4-nonempty-flushed",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -2655,6 +2658,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             "iso4-empty-flushed-tail",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
             &[
@@ -3618,6 +3622,7 @@ async fn h2_heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() 
             replication_factor: 3,
             epoch: Epoch(1),
             storage_class: StorageClass::Memory,
+            timestamp_type: common::types::TimestampType::LogAppendTime,
             policy: ExtentPolicy::default(),
         };
         let reg_s1 = send_raw_frame(
