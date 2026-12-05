@@ -20,6 +20,7 @@ use crate::metadata::BrokerMetadataStore;
 use crate::routing::{BindingStore, DestinationType, kafka_topic_to_routing_filter};
 
 const TOPIC_STATE_ACTIVE: u8 = 1;
+const TOPIC_STATE_DELETING: u8 = 2;
 const CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Mapping of one logical partition index to its backing LakeStream [`StreamId`].
@@ -363,22 +364,27 @@ impl TopicCatalog {
         }
     }
 
-    /// Delete a topic by name, removing broker metadata and deleting backing LakeStream streams.
+    /// Delete a topic by name: marks `TOPIC_STATE_DELETING`, deletes all backing LakeStream streams
+    /// (failing closed on error so retries retain `broker_partition` rows, `KBC-005`), and only
+    /// removes MySQL topic metadata once every stream is confirmed deleted.
     pub async fn delete_topic_by_name(&self, name: &str) -> Result<Arc<TopicInfo>, BrokerError> {
-        let info = self.load_topic_by_name(name).await?.ok_or_else(|| {
-            UnknownTopicSnafu {
-                topic: name.to_string(),
-            }
-            .build()
-        })?;
+        let info = self
+            .load_topic_by_name_for_delete(name)
+            .await?
+            .ok_or_else(|| {
+                UnknownTopicSnafu {
+                    topic: name.to_string(),
+                }
+                .build()
+            })?;
         self.delete_topic_inner(&info).await?;
         Ok(info)
     }
 
-    /// Delete a topic by UUID, removing broker metadata and deleting backing LakeStream streams.
+    /// Delete a topic by UUID (supports retrying topics stuck in `TOPIC_STATE_DELETING`, `KBC-005`).
     pub async fn delete_topic_by_id(&self, topic_id: Uuid) -> Result<Arc<TopicInfo>, BrokerError> {
         let info = self
-            .load_topic_by_id(topic_id)
+            .load_topic_by_id_for_delete(topic_id)
             .await?
             .ok_or_else(|| UnknownTopicIdSnafu { topic_id }.build())?;
         self.delete_topic_inner(&info).await?;
@@ -386,6 +392,39 @@ impl TopicCatalog {
     }
 
     async fn delete_topic_inner(&self, info: &TopicInfo) -> Result<(), BrokerError> {
+        // 1. Mark topic DELETING so it immediately disappears from Metadata / ListTopics while
+        //    preserving `broker_partition` rows in case backing stream deletion fails (`KBC-005`).
+        sqlx::query("UPDATE broker_topic SET state = ? WHERE topic_id = ?")
+            .bind(TOPIC_STATE_DELETING)
+            .bind(info.topic_id.as_bytes().as_slice())
+            .execute(self.store.pool())
+            .await
+            .context(DatabaseSnafu {
+                message: "mark broker_topic DELETING",
+            })?;
+
+        self.evict_cache(&info.name, info.topic_id);
+        let _ = self.bindings.reload().await;
+
+        // 2. Delete all backing LakeStream streams BEFORE removing `broker_topic` / `broker_partition`.
+        //    Treat `StorageError::UnknownStream` as idempotent success so retries after partial failure succeed.
+        let results = future::join_all(info.partitions.iter().map(|pm| {
+            let client = self.cluster_client.clone();
+            let sid = pm.stream_id;
+            async move {
+                match client.delete_stream(sid).await {
+                    Ok(()) => Ok(()),
+                    Err(common::errors::StorageError::UnknownStream { .. }) => Ok(()),
+                    Err(e) => Err(BrokerError::from(e)),
+                }
+            }
+        }))
+        .await;
+        for r in results {
+            r?;
+        }
+
+        // 3. All backing streams & S3 objects are gone: remove broker metadata atomically.
         let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
             message: "begin delete_topic tx",
         })?;
@@ -406,7 +445,7 @@ impl TopicCatalog {
                 message: "delete broker_committed_offset for topic",
             })?;
 
-        let res = sqlx::query("DELETE FROM broker_topic WHERE topic_id = ?")
+        sqlx::query("DELETE FROM broker_topic WHERE topic_id = ?")
             .bind(info.topic_id.as_bytes().as_slice())
             .execute(&mut *tx)
             .await
@@ -420,15 +459,6 @@ impl TopicCatalog {
 
         self.evict_cache(&info.name, info.topic_id);
         let _ = self.bindings.reload().await;
-
-        if res.rows_affected() == 0 {
-            return UnknownTopicSnafu {
-                topic: info.name.clone(),
-            }
-            .fail();
-        }
-
-        self.cleanup_streams(&info.partitions).await;
         info!("deleted topic '{}' (id={})", info.name, info.topic_id);
         Ok(())
     }
@@ -580,15 +610,44 @@ impl TopicCatalog {
     }
 
     async fn load_topic_by_name(&self, name: &str) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
-        let row = sqlx::query(
+        self.load_topic_by_name_states(name, false).await
+    }
+
+    async fn load_topic_by_name_for_delete(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        self.load_topic_by_name_states(name, true).await
+    }
+
+    async fn load_topic_by_name_states(
+        &self,
+        name: &str,
+        include_deleting: bool,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        let query = if include_deleting {
             "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
              FROM broker_topic
-             WHERE topic_name = ? AND state = ?",
-        )
-        .bind(name)
-        .bind(TOPIC_STATE_ACTIVE)
-        .fetch_optional(self.store.pool())
-        .await
+             WHERE topic_name = ? AND state IN (?, ?)"
+        } else {
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+             FROM broker_topic
+             WHERE topic_name = ? AND state = ?"
+        };
+        let row = if include_deleting {
+            sqlx::query(query)
+                .bind(name)
+                .bind(TOPIC_STATE_ACTIVE)
+                .bind(TOPIC_STATE_DELETING)
+                .fetch_optional(self.store.pool())
+                .await
+        } else {
+            sqlx::query(query)
+                .bind(name)
+                .bind(TOPIC_STATE_ACTIVE)
+                .fetch_optional(self.store.pool())
+                .await
+        }
         .context(DatabaseSnafu {
             message: "load topic by name",
         })?;
@@ -623,15 +682,44 @@ impl TopicCatalog {
         &self,
         topic_id: Uuid,
     ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
-        let row = sqlx::query(
+        self.load_topic_by_id_states(topic_id, false).await
+    }
+
+    async fn load_topic_by_id_for_delete(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        self.load_topic_by_id_states(topic_id, true).await
+    }
+
+    async fn load_topic_by_id_states(
+        &self,
+        topic_id: Uuid,
+        include_deleting: bool,
+    ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
+        let query = if include_deleting {
             "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
              FROM broker_topic
-             WHERE topic_id = ? AND state = ?",
-        )
-        .bind(topic_id.as_bytes().as_slice())
-        .bind(TOPIC_STATE_ACTIVE)
-        .fetch_optional(self.store.pool())
-        .await
+             WHERE topic_id = ? AND state IN (?, ?)"
+        } else {
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+             FROM broker_topic
+             WHERE topic_id = ? AND state = ?"
+        };
+        let row = if include_deleting {
+            sqlx::query(query)
+                .bind(topic_id.as_bytes().as_slice())
+                .bind(TOPIC_STATE_ACTIVE)
+                .bind(TOPIC_STATE_DELETING)
+                .fetch_optional(self.store.pool())
+                .await
+        } else {
+            sqlx::query(query)
+                .bind(topic_id.as_bytes().as_slice())
+                .bind(TOPIC_STATE_ACTIVE)
+                .fetch_optional(self.store.pool())
+                .await
+        }
         .context(DatabaseSnafu {
             message: "load topic by id",
         })?;

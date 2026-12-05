@@ -130,11 +130,25 @@ spec:
     - name: kafka
       port: {{ .Values.broker.kafkaPort }}
       targetPort: kafka
-    {{- if gt (int .Values.broker.healthPort) 0 }}
+{{- if gt (int .Values.broker.healthPort) 0 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-broker-metrics
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: lake-broker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: lake-broker
+  ports:
     - name: health
       port: {{ .Values.broker.healthPort }}
       targetPort: health
-    {{- end }}
+{{- end }}
 {{- if .Values.broker.pdb.enabled }}
 ---
 apiVersion: policy/v1

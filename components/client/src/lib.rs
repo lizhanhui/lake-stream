@@ -933,7 +933,7 @@ impl StreamClient {
         max_bytes: u32,
         s3_key: Option<&str>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        let (records, _) = self
+        let (records, _, _) = self
             .read_bounded_with_hwm(
                 stream_id,
                 extent_id,
@@ -947,7 +947,7 @@ impl StreamClient {
         Ok(records)
     }
 
-    /// Read up to `max_entries` entries and return `(records, high_watermark)` from `ReadResp`.
+    /// Read up to `max_entries` entries and return `(records, high_watermark, is_active_primary)` from `ReadResp`.
     #[allow(clippy::too_many_arguments)]
     pub async fn read_bounded_with_hwm(
         &self,
@@ -958,7 +958,7 @@ impl StreamClient {
         max_offset: u64,
         max_bytes: u32,
         s3_key: Option<&str>,
-    ) -> Result<(Vec<StreamRecord>, Offset), StorageError> {
+    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let req = Frame::new(
             VariableHeader::Read {
                 request_id: self.alloc_request_id(),
@@ -975,20 +975,27 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
 
-        let (base_offset, entry_count, high_watermark) = match &resp.variable_header {
-            VariableHeader::ReadResp {
-                base_offset,
-                entry_count,
-                high_watermark,
-                ..
-            } => (*base_offset, *entry_count as usize, *high_watermark),
-            other => {
-                return Err(InvalidFrameSnafu {
-                    message: format!("expected ReadResp, got {:?}", other.opcode()),
+        let (base_offset, entry_count, high_watermark, is_active_primary) =
+            match &resp.variable_header {
+                VariableHeader::ReadResp {
+                    base_offset,
+                    entry_count,
+                    high_watermark,
+                    is_active_primary,
+                    ..
+                } => (
+                    *base_offset,
+                    *entry_count as usize,
+                    *high_watermark,
+                    *is_active_primary,
+                ),
+                other => {
+                    return Err(InvalidFrameSnafu {
+                        message: format!("expected ReadResp, got {:?}", other.opcode()),
+                    }
+                    .build());
                 }
-                .build());
-            }
-        };
+            };
 
         // Decode universal 16-byte entry framing:
         // `[u32 BE payload_len][u64 BE timestamp_ms][u32 BE offset_span][payload]` repeated.
@@ -1048,7 +1055,7 @@ impl StreamClient {
             .build());
         }
 
-        Ok((records, high_watermark))
+        Ok((records, high_watermark, is_active_primary))
     }
 
     /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
@@ -1104,10 +1111,25 @@ impl StreamClient {
 
     /// Query the max offset (exclusive) for a stream.
     pub async fn query_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        self.query_offset_inner(stream_id, false).await
+    }
+
+    /// Query the quorum-committed High Watermark from an ExtentNode, failing with
+    /// `StorageError::NotPrimary` if the target node is not the current unsealed Primary (`KBC-002`).
+    pub async fn query_primary_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        self.query_offset_inner(stream_id, true).await
+    }
+
+    async fn query_offset_inner(
+        &self,
+        stream_id: StreamId,
+        require_active_primary: bool,
+    ) -> Result<Offset, StorageError> {
         let req = Frame::new(
             VariableHeader::QueryOffset {
                 request_id: self.alloc_request_id(),
                 stream_id,
+                require_active_primary,
             },
             None,
         );
@@ -1761,7 +1783,7 @@ impl ClusterClient {
         max_offset: u64,
         max_bytes: u32,
         s3_key: Option<&str>,
-    ) -> Result<(Vec<StreamRecord>, Offset), StorageError> {
+    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let had_pooled = self.en_pool.lock().await.contains_key(addr);
         let en = self.get_extent_node_client(addr).await?;
         match en
@@ -2594,7 +2616,7 @@ impl ClusterClient {
 
             let had_pooled = self.en_pool.lock().await.contains_key(&primary_addr);
             if let Ok(en) = self.get_extent_node_client(&primary_addr).await {
-                match en.query_offset(stream_id).await {
+                match en.query_primary_offset(stream_id).await {
                     Ok(off) => return Ok(off),
                     Err(e)
                         if attempt == 0
@@ -2734,10 +2756,10 @@ impl ClusterClient {
 
         let classify = |addr: &str,
                         role: u8,
-                        res: Result<(Vec<StreamRecord>, Offset), StorageError>|
+                        res: Result<(Vec<StreamRecord>, Offset, bool), StorageError>|
          -> Result<Option<(Vec<StreamRecord>, Offset, bool)>, StorageError> {
             match res {
-                Ok((mut msgs, hwm)) => {
+                Ok((mut msgs, hwm, is_active_primary)) => {
                     msgs.truncate(limit);
                     if !msgs.is_empty() {
                         let wire_bytes: usize = msgs
@@ -2746,6 +2768,7 @@ impl ClusterClient {
                             .sum();
                         let reached_active_tail = state == ExtentState::Active
                             && role == common::types::ROLE_PRIMARY
+                            && is_active_primary
                             && msgs.len() < limit
                             && wire_bytes < effective_byte_cap;
                         Ok(Some((msgs, hwm, reached_active_tail)))
@@ -2758,7 +2781,14 @@ impl ClusterClient {
                         }
                         .build())
                     } else if role == common::types::ROLE_PRIMARY {
-                        Ok(Some((msgs, hwm, true)))
+                        // KBC-002: If the cached Active extent has since been sealed or this node
+                        // is no longer the unsealed Primary, error so callers invalidate their
+                        // extent cache and re-seek via StreamManager instead of stalling forever.
+                        if primary_only_active && !is_active_primary {
+                            Err(ExtentSealedSnafu { extent_id }.build())
+                        } else {
+                            Ok(Some((msgs, hwm, true)))
+                        }
                     } else {
                         Ok(None)
                     }
@@ -2785,7 +2815,7 @@ impl ClusterClient {
 
             let fallback_start = tokio::select! {
                 res0 = &mut f0 => {
-                    let hwm_hint = res0.as_ref().ok().map(|(_, h)| *h);
+                    let hwm_hint = res0.as_ref().ok().map(|(_, h, _)| *h);
                     match classify(&addr0, role0, res0) {
                         Ok(Some(out)) => return Ok(out),
                         Ok(None) => saw_empty_active_secondary = hwm_hint,
@@ -2807,14 +2837,14 @@ impl ClusterClient {
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
-                            let hwm0 = res0.as_ref().ok().map(|(_, h)| *h);
+                            let hwm0 = res0.as_ref().ok().map(|(_, h, _)| *h);
                             match classify(&addr0, role0, res0) {
                                 Ok(Some(out)) => return Ok(out),
                                 Ok(None) => saw_empty_active_secondary = hwm0,
                                 Err(e) => last_err = Some(e),
                             }
                             let res1 = f1.await;
-                            let hwm1 = res1.as_ref().ok().map(|(_, h)| *h);
+                            let hwm1 = res1.as_ref().ok().map(|(_, h, _)| *h);
                             match classify(&addr1, role1, res1) {
                                 Ok(Some(out)) => return Ok(out),
                                 Ok(None) => saw_empty_active_secondary = hwm1.or(saw_empty_active_secondary),
@@ -2822,14 +2852,14 @@ impl ClusterClient {
                             }
                         }
                         res1 = &mut f1 => {
-                            let hwm1 = res1.as_ref().ok().map(|(_, h)| *h);
+                            let hwm1 = res1.as_ref().ok().map(|(_, h, _)| *h);
                             match classify(&addr1, role1, res1) {
                                 Ok(Some(out)) => return Ok(out),
                                 Ok(None) => saw_empty_active_secondary = hwm1,
                                 Err(e) => last_err = Some(e),
                             }
                             let res0 = f0.await;
-                            let hwm0 = res0.as_ref().ok().map(|(_, h)| *h);
+                            let hwm0 = res0.as_ref().ok().map(|(_, h, _)| *h);
                             match classify(&addr0, role0, res0) {
                                 Ok(Some(out)) => return Ok(out),
                                 Ok(None) => saw_empty_active_secondary = hwm0.or(saw_empty_active_secondary),
@@ -2854,7 +2884,7 @@ impl ClusterClient {
                         cold_s3_key,
                     )
                     .await;
-                let hwm_hint = res.as_ref().ok().map(|(_, h)| *h);
+                let hwm_hint = res.as_ref().ok().map(|(_, h, _)| *h);
                 match classify(addr, *role, res) {
                     Ok(Some(out)) => return Ok(out),
                     Ok(None) => {
@@ -2891,7 +2921,7 @@ impl ClusterClient {
                     cold_s3_key,
                 )
                 .await;
-            let hwm_hint = res.as_ref().ok().map(|(_, h)| *h);
+            let hwm_hint = res.as_ref().ok().map(|(_, h, _)| *h);
             match classify(addr, *role, res) {
                 Ok(Some(out)) => return Ok(out),
                 Ok(None) => saw_empty_active_secondary = hwm_hint.or(saw_empty_active_secondary),

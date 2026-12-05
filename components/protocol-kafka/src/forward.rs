@@ -5,9 +5,9 @@ use broker_core::BrokerContext;
 use bytes::{BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::{
     ApiKey, DescribeGroupsResponse, HeartbeatResponse, JoinGroupResponse, LeaveGroupResponse,
-    OffsetCommitResponse, OffsetFetchResponse, ResponseHeader, SyncGroupResponse,
+    OffsetCommitResponse, OffsetFetchResponse, RequestHeader, ResponseHeader, SyncGroupResponse,
 };
-use kafka_protocol::protocol::Decodable;
+use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use log::{debug, warn};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -96,6 +96,43 @@ pub async fn maybe_forward_group_request(
             ForwardResult::ForwardFailed
         }
     }
+}
+
+/// Forward a typed sub-request over a 1-hop [`INTERNAL_FORWARD_MAGIC`] connection and decode
+/// its typed response (used for VIP-mode batched multi-group `OffsetFetch` / `DescribeGroups`, `KBC-006`).
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_typed_sub_request<Req: Encodable, Resp: Decodable>(
+    target_addr: &str,
+    api_key: ApiKey,
+    api_version: i16,
+    correlation_id: i32,
+    client_id: &str,
+    req: &Req,
+    max_frame_bytes: usize,
+    io_timeout: Duration,
+) -> anyhow::Result<Resp> {
+    let req_hdr_ver = api_key.request_header_version(api_version);
+    let resp_hdr_ver = api_key.response_header_version(api_version);
+
+    let hdr = RequestHeader::default()
+        .with_request_api_key(api_key as i16)
+        .with_request_api_version(api_version)
+        .with_correlation_id(correlation_id)
+        .with_client_id(if client_id.is_empty() {
+            None
+        } else {
+            Some(StrBytes::from_string(client_id.to_string()))
+        });
+
+    let mut raw = BytesMut::with_capacity(128);
+    hdr.encode(&mut raw, req_hdr_ver)?;
+    req.encode(&mut raw, api_version)?;
+    let raw_bytes = raw.freeze();
+
+    let (_, mut resp_body) =
+        forward_raw_kafka_frame(target_addr, &raw_bytes, max_frame_bytes, io_timeout).await?;
+    let _resp_hdr = ResponseHeader::decode(&mut resp_body, resp_hdr_ver)?;
+    Resp::decode(&mut resp_body, api_version)
 }
 
 async fn forward_raw_kafka_frame(

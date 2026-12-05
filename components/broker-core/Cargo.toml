@@ -22,6 +22,7 @@ papaya = { workspace = true }
 parking_lot = { workspace = true }
 crc32c = { workspace = true }
 uuid = { workspace = true }
+urlencoding = "2"
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 client = { path = "../client" }

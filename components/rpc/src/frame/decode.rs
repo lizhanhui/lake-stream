@@ -394,6 +394,8 @@ impl Frame {
                     base_offset: Offset(m.base_offset()),
                     entry_count: m.entry_count(),
                     high_watermark: Offset(m.high_watermark()),
+                    extent_sealed: m.extent_sealed(),
+                    is_active_primary: m.is_active_primary(),
                 }
             }
             fb::Message::ReadRespError => {
@@ -540,6 +542,7 @@ impl Frame {
                 VariableHeader::QueryOffset {
                     request_id: m.request_id(),
                     stream_id: StreamId(m.stream_id()),
+                    require_active_primary: m.require_active_primary(),
                 }
             }
             fb::Message::QueryOffsetResp => {

@@ -104,6 +104,7 @@ snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 env_logger = { workspace = true }
 crc32fast = { workspace = true }
+crc32c = { workspace = true }
 kafka-protocol = { workspace = true }
 uuid = { workspace = true }
 confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }

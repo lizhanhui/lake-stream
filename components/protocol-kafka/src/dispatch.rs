@@ -73,6 +73,7 @@ pub async fn dispatch_request(
     mut raw: Bytes,
     client_host: &str,
     allow_forward: bool,
+    fetch_rotation: usize,
 ) -> anyhow::Result<Option<Bytes>> {
     let started = Instant::now();
     ctx.metrics
@@ -100,6 +101,22 @@ pub async fn dispatch_request(
         ctx.metrics
             .record_kafka_request(label, code, started.elapsed());
         return Ok(Some(encoded));
+    }
+
+    // KBC-009: Validate (api_key, api_version) against SUPPORTED_APIS before decoding RequestHeader.
+    let version_supported = SUPPORTED_APIS
+        .iter()
+        .find(|&&(k, _, _)| k == api_key)
+        .is_some_and(|&(_, min_v, max_v)| api_version >= min_v && api_version <= max_v);
+    if !version_supported {
+        ctx.metrics.record_kafka_request(
+            label,
+            crate::error_codes::UNSUPPORTED_VERSION,
+            started.elapsed(),
+        );
+        anyhow::bail!(
+            "unsupported kafka version for {api_key:?}: v{api_version} (not in SUPPORTED_APIS)"
+        );
     }
 
     let raw_original = raw.clone();
@@ -212,7 +229,7 @@ pub async fn dispatch_request(
         }
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut raw, api_version)?;
-            let resp = fetch::handle_fetch(ctx, api_version, req).await;
+            let resp = fetch::handle_fetch(ctx, api_version, req, fetch_rotation).await;
             let code = if resp.error_code != 0 {
                 resp.error_code
             } else {
@@ -459,94 +476,145 @@ pub async fn dispatch_request(
         }
         ApiKey::OffsetFetch => {
             let req = OffsetFetchRequest::decode(&mut raw, api_version)?;
-            let single_group = if api_version >= 8 {
-                (req.groups.len() == 1).then(|| req.groups[0].group_id.0.as_str())
-            } else {
-                Some(req.group_id.0.as_str())
-            };
-            let fwd = if let Some(gid) = single_group {
-                crate::forward::maybe_forward_group_request(
-                    ctx,
-                    api_key,
-                    api_version,
-                    resp_hdr_ver,
-                    gid,
-                    &raw_original,
-                    Duration::from_secs(30),
-                    allow_forward,
+            if api_version >= 8
+                && req.groups.len() > 1
+                && allow_forward
+                && ctx.config.advertise_vip.is_some()
+            {
+                let resp =
+                    fanout_batched_offset_fetch(ctx, api_version, correlation_id, client_id, req)
+                        .await;
+                let code = resp
+                    .groups
+                    .iter()
+                    .map(|g| g.error_code)
+                    .find(|&c| c != 0)
+                    .unwrap_or(0);
+                (
+                    Some(encode_kafka_response(
+                        correlation_id,
+                        resp_hdr_ver,
+                        api_version,
+                        &resp,
+                    )?),
+                    code,
                 )
-                .await
             } else {
-                crate::forward::ForwardResult::HandleLocal
-            };
-            match fwd {
-                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
-                    (Some(framed), error_code)
-                }
-                crate::forward::ForwardResult::HandleLocal
-                | crate::forward::ForwardResult::ForwardFailed => {
-                    let resp = groups::handle_offset_fetch(ctx, api_version, req).await;
-                    let code = if api_version >= 8 {
-                        resp.groups
-                            .iter()
-                            .map(|g| g.error_code)
-                            .find(|&c| c != 0)
-                            .unwrap_or(0)
-                    } else {
-                        resp.error_code
-                    };
-                    (
-                        Some(encode_kafka_response(
-                            correlation_id,
-                            resp_hdr_ver,
-                            api_version,
-                            &resp,
-                        )?),
-                        code,
+                let single_group = if api_version >= 8 {
+                    (req.groups.len() == 1).then(|| req.groups[0].group_id.0.as_str())
+                } else {
+                    Some(req.group_id.0.as_str())
+                };
+                let fwd = if let Some(gid) = single_group {
+                    crate::forward::maybe_forward_group_request(
+                        ctx,
+                        api_key,
+                        api_version,
+                        resp_hdr_ver,
+                        gid,
+                        &raw_original,
+                        Duration::from_secs(30),
+                        allow_forward,
                     )
+                    .await
+                } else {
+                    crate::forward::ForwardResult::HandleLocal
+                };
+                match fwd {
+                    crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                        (Some(framed), error_code)
+                    }
+                    crate::forward::ForwardResult::HandleLocal
+                    | crate::forward::ForwardResult::ForwardFailed => {
+                        let resp = groups::handle_offset_fetch(ctx, api_version, req).await;
+                        let code = if api_version >= 8 {
+                            resp.groups
+                                .iter()
+                                .map(|g| g.error_code)
+                                .find(|&c| c != 0)
+                                .unwrap_or(0)
+                        } else {
+                            resp.error_code
+                        };
+                        (
+                            Some(encode_kafka_response(
+                                correlation_id,
+                                resp_hdr_ver,
+                                api_version,
+                                &resp,
+                            )?),
+                            code,
+                        )
+                    }
                 }
             }
         }
         ApiKey::DescribeGroups => {
             let req = DescribeGroupsRequest::decode(&mut raw, api_version)?;
-            let single_group = (req.groups.len() == 1).then(|| req.groups[0].0.as_str());
-            let fwd = if let Some(gid) = single_group {
-                crate::forward::maybe_forward_group_request(
+            if req.groups.len() > 1 && allow_forward && ctx.config.advertise_vip.is_some() {
+                let resp = fanout_batched_describe_groups(
                     ctx,
-                    api_key,
                     api_version,
-                    resp_hdr_ver,
-                    gid,
-                    &raw_original,
-                    Duration::from_secs(30),
-                    allow_forward,
+                    correlation_id,
+                    client_id,
+                    req,
                 )
-                .await
+                .await;
+                let code = resp
+                    .groups
+                    .iter()
+                    .map(|g| g.error_code)
+                    .find(|&c| c != 0)
+                    .unwrap_or(0);
+                (
+                    Some(encode_kafka_response(
+                        correlation_id,
+                        resp_hdr_ver,
+                        api_version,
+                        &resp,
+                    )?),
+                    code,
+                )
             } else {
-                crate::forward::ForwardResult::HandleLocal
-            };
-            match fwd {
-                crate::forward::ForwardResult::Forwarded { framed, error_code } => {
-                    (Some(framed), error_code)
-                }
-                crate::forward::ForwardResult::HandleLocal
-                | crate::forward::ForwardResult::ForwardFailed => {
-                    let resp = groups::handle_describe_groups(ctx, api_version, req).await;
-                    let code = resp
-                        .groups
-                        .iter()
-                        .map(|g| g.error_code)
-                        .find(|&c| c != 0)
-                        .unwrap_or(0);
-                    (
-                        Some(encode_kafka_response(
-                            correlation_id,
-                            resp_hdr_ver,
-                            api_version,
-                            &resp,
-                        )?),
-                        code,
+                let single_group = (req.groups.len() == 1).then(|| req.groups[0].0.as_str());
+                let fwd = if let Some(gid) = single_group {
+                    crate::forward::maybe_forward_group_request(
+                        ctx,
+                        api_key,
+                        api_version,
+                        resp_hdr_ver,
+                        gid,
+                        &raw_original,
+                        Duration::from_secs(30),
+                        allow_forward,
                     )
+                    .await
+                } else {
+                    crate::forward::ForwardResult::HandleLocal
+                };
+                match fwd {
+                    crate::forward::ForwardResult::Forwarded { framed, error_code } => {
+                        (Some(framed), error_code)
+                    }
+                    crate::forward::ForwardResult::HandleLocal
+                    | crate::forward::ForwardResult::ForwardFailed => {
+                        let resp = groups::handle_describe_groups(ctx, api_version, req).await;
+                        let code = resp
+                            .groups
+                            .iter()
+                            .map(|g| g.error_code)
+                            .find(|&c| c != 0)
+                            .unwrap_or(0);
+                        (
+                            Some(encode_kafka_response(
+                                correlation_id,
+                                resp_hdr_ver,
+                                api_version,
+                                &resp,
+                            )?),
+                            code,
+                        )
+                    }
                 }
             }
         }
@@ -573,6 +641,244 @@ pub async fn dispatch_request(
     ctx.metrics
         .record_kafka_request(label, sample_error_code, started.elapsed());
     Ok(encoded)
+}
+
+/// Partition a batched VIP-mode `OffsetFetchRequest` (v8+) across rendezvous coordinator owners,
+/// execute local and 1-hop forwarded sub-requests concurrently, and merge in original order (`KBC-006`).
+async fn fanout_batched_offset_fetch(
+    ctx: &Arc<BrokerContext>,
+    api_version: i16,
+    correlation_id: i32,
+    client_id: &str,
+    req: OffsetFetchRequest,
+) -> kafka_protocol::messages::OffsetFetchResponse {
+    use kafka_protocol::messages::OffsetFetchResponse;
+    use kafka_protocol::messages::offset_fetch_response::OffsetFetchResponseGroup;
+    use std::collections::HashMap;
+
+    let any_remote = req.groups.iter().any(|g| {
+        !ctx.registry
+            .is_local_group_coordinator(g.group_id.0.as_str())
+    });
+    if any_remote {
+        let _ = ctx.registry.refresh_now().await;
+    }
+
+    let total = req.groups.len();
+    let require_stable = req.require_stable;
+    let mut local_items = Vec::new();
+    let mut remote_buckets: HashMap<
+        (i32, String),
+        Vec<(
+            usize,
+            kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup,
+        )>,
+    > = HashMap::new();
+
+    for (idx, g) in req.groups.into_iter().enumerate() {
+        let gid = g.group_id.0.as_str();
+        if ctx.registry.is_local_group_coordinator(gid) {
+            local_items.push((idx, g));
+        } else {
+            let owner = ctx.registry.owner_for_group(gid);
+            let local = ctx.registry.local();
+            if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
+                local_items.push((idx, g));
+            } else {
+                let addr = format!("{}:{}", owner.host, owner.kafka_port);
+                remote_buckets
+                    .entry((owner.broker_id, addr))
+                    .or_default()
+                    .push((idx, g));
+            }
+        }
+    }
+
+    let mut merged: Vec<Option<OffsetFetchResponseGroup>> = (0..total).map(|_| None).collect();
+
+    if !local_items.is_empty() {
+        let indices: Vec<usize> = local_items.iter().map(|(i, _)| *i).collect();
+        let sub_req = OffsetFetchRequest::default()
+            .with_groups(local_items.into_iter().map(|(_, g)| g).collect())
+            .with_require_stable(require_stable);
+        let sub_resp = groups::handle_offset_fetch(ctx, api_version, sub_req).await;
+        for (idx, resp_g) in indices.into_iter().zip(sub_resp.groups) {
+            merged[idx] = Some(resp_g);
+        }
+    }
+
+    let remote_futs = remote_buckets.into_iter().map(|((_, addr), items)| {
+        let max_bytes = ctx.config.max_request_bytes;
+        let client_id = client_id.to_string();
+        async move {
+            let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+            let group_ids: Vec<_> = items.iter().map(|(_, g)| g.group_id.clone()).collect();
+            let sub_req = OffsetFetchRequest::default()
+                .with_groups(items.into_iter().map(|(_, g)| g).collect())
+                .with_require_stable(require_stable);
+            match crate::forward::forward_typed_sub_request::<
+                    OffsetFetchRequest,
+                    OffsetFetchResponse,
+                >(
+                    &addr,
+                    ApiKey::OffsetFetch,
+                    api_version,
+                    correlation_id,
+                    &client_id,
+                    &sub_req,
+                    max_bytes,
+                    Duration::from_secs(30),
+                )
+                .await
+                {
+                    Ok(sub_resp) if sub_resp.groups.len() == indices.len() => {
+                        indices.into_iter().zip(sub_resp.groups).collect::<Vec<_>>()
+                    }
+                    _ => indices
+                        .into_iter()
+                        .zip(group_ids)
+                        .map(|(idx, gid)| {
+                            (
+                                idx,
+                                OffsetFetchResponseGroup::default()
+                                    .with_group_id(gid)
+                                    .with_error_code(crate::error_codes::NOT_COORDINATOR),
+                            )
+                        })
+                        .collect(),
+                }
+        }
+    });
+
+    for batch in futures_util::future::join_all(remote_futs).await {
+        for (idx, resp_g) in batch {
+            merged[idx] = Some(resp_g);
+        }
+    }
+
+    OffsetFetchResponse::default()
+        .with_throttle_time_ms(0)
+        .with_groups(merged.into_iter().flatten().collect())
+}
+
+/// Partition a batched VIP-mode `DescribeGroupsRequest` across rendezvous coordinator owners,
+/// execute local and 1-hop forwarded sub-requests concurrently, and merge in original order (`KBC-006`).
+async fn fanout_batched_describe_groups(
+    ctx: &Arc<BrokerContext>,
+    api_version: i16,
+    correlation_id: i32,
+    client_id: &str,
+    req: DescribeGroupsRequest,
+) -> kafka_protocol::messages::DescribeGroupsResponse {
+    use kafka_protocol::messages::DescribeGroupsResponse;
+    use kafka_protocol::messages::describe_groups_response::DescribedGroup;
+    use kafka_protocol::protocol::StrBytes;
+    use std::collections::HashMap;
+
+    let any_remote = req
+        .groups
+        .iter()
+        .any(|g| !ctx.registry.is_local_group_coordinator(g.0.as_str()));
+    if any_remote {
+        let _ = ctx.registry.refresh_now().await;
+    }
+
+    let total = req.groups.len();
+    let include_auth = req.include_authorized_operations;
+    let mut local_items = Vec::new();
+    let mut remote_buckets: HashMap<
+        (i32, String),
+        Vec<(usize, kafka_protocol::messages::GroupId)>,
+    > = HashMap::new();
+
+    for (idx, gid) in req.groups.into_iter().enumerate() {
+        if ctx.registry.is_local_group_coordinator(gid.0.as_str()) {
+            local_items.push((idx, gid));
+        } else {
+            let owner = ctx.registry.owner_for_group(gid.0.as_str());
+            let local = ctx.registry.local();
+            if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
+                local_items.push((idx, gid));
+            } else {
+                let addr = format!("{}:{}", owner.host, owner.kafka_port);
+                remote_buckets
+                    .entry((owner.broker_id, addr))
+                    .or_default()
+                    .push((idx, gid));
+            }
+        }
+    }
+
+    let mut merged: Vec<Option<DescribedGroup>> = (0..total).map(|_| None).collect();
+
+    if !local_items.is_empty() {
+        let indices: Vec<usize> = local_items.iter().map(|(i, _)| *i).collect();
+        let sub_req = DescribeGroupsRequest::default()
+            .with_groups(local_items.into_iter().map(|(_, g)| g).collect())
+            .with_include_authorized_operations(include_auth);
+        let sub_resp = groups::handle_describe_groups(ctx, api_version, sub_req).await;
+        for (idx, resp_g) in indices.into_iter().zip(sub_resp.groups) {
+            merged[idx] = Some(resp_g);
+        }
+    }
+
+    let remote_futs = remote_buckets.into_iter().map(|((_, addr), items)| {
+        let max_bytes = ctx.config.max_request_bytes;
+        let client_id = client_id.to_string();
+        async move {
+            let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+            let gids: Vec<_> = items.iter().map(|(_, g)| g.clone()).collect();
+            let sub_req = DescribeGroupsRequest::default()
+                .with_groups(gids.clone())
+                .with_include_authorized_operations(include_auth);
+            match crate::forward::forward_typed_sub_request::<
+                DescribeGroupsRequest,
+                DescribeGroupsResponse,
+            >(
+                &addr,
+                ApiKey::DescribeGroups,
+                api_version,
+                correlation_id,
+                &client_id,
+                &sub_req,
+                max_bytes,
+                Duration::from_secs(30),
+            )
+            .await
+            {
+                Ok(sub_resp) if sub_resp.groups.len() == indices.len() => {
+                    indices.into_iter().zip(sub_resp.groups).collect::<Vec<_>>()
+                }
+                _ => indices
+                    .into_iter()
+                    .zip(gids)
+                    .map(|(idx, gid)| {
+                        let mut dg = DescribedGroup::default()
+                            .with_error_code(crate::error_codes::NOT_COORDINATOR)
+                            .with_group_id(gid)
+                            .with_group_state(StrBytes::from_static_str("Dead"));
+                        if api_version >= 3 {
+                            dg = dg.with_authorized_operations(-2147483648);
+                        }
+                        (idx, dg)
+                    })
+                    .collect(),
+            }
+        }
+    });
+
+    for batch in futures_util::future::join_all(remote_futs).await {
+        for (idx, resp_g) in batch {
+            merged[idx] = Some(resp_g);
+        }
+    }
+
+    let mut resp =
+        DescribeGroupsResponse::default().with_groups(merged.into_iter().flatten().collect());
+    if api_version >= 1 {
+        resp = resp.with_throttle_time_ms(0);
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -440,9 +440,6 @@ impl PartitionLogManager {
         }
 
         let bytes = out.freeze();
-        self.metrics
-            .fetch_bytes_total
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
 
         Ok(FetchPartitionResult {
             records: bytes,

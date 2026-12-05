@@ -1,4 +1,5 @@
 use broker_core::errors::BrokerError;
+use common::errors::StorageError;
 
 // Standard Apache Kafka protocol error codes.
 pub const NONE: i16 = 0;
@@ -6,9 +7,13 @@ pub const UNKNOWN_SERVER_ERROR: i16 = -1;
 pub const OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const CORRUPT_MESSAGE: i16 = 2;
 pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
-pub const RECORD_LIST_TOO_LARGE: i16 = 18;
+pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+pub const REQUEST_TIMED_OUT: i16 = 7;
+pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
 pub const NOT_COORDINATOR: i16 = 16;
 pub const INVALID_TOPIC_EXCEPTION: i16 = 17;
+pub const RECORD_LIST_TOO_LARGE: i16 = 18;
+pub const INVALID_REQUIRED_ACKS: i16 = 21;
 pub const UNSUPPORTED_VERSION: i16 = 35;
 pub const TOPIC_ALREADY_EXISTS: i16 = 36;
 pub const INVALID_PARTITIONS: i16 = 37;
@@ -17,7 +22,10 @@ pub const INVALID_CONFIG: i16 = 40;
 pub const INVALID_REQUEST: i16 = 42;
 pub const UNKNOWN_TOPIC_ID: i16 = 100;
 
-/// Map a [`BrokerError`] to the corresponding Kafka wire error code.
+/// Map a [`BrokerError`] to the corresponding Kafka wire error code (`KBC-005`).
+///
+/// Transient LakeStream storage errors map to retriable Kafka protocol codes (`3`, `6`, `7`)
+/// instead of non-retriable `UNKNOWN_SERVER_ERROR (-1)`.
 pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
     match err {
         BrokerError::TopicAlreadyExists { .. } => TOPIC_ALREADY_EXISTS,
@@ -32,10 +40,76 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::NotCoordinator { .. } => NOT_COORDINATOR,
         BrokerError::CoordinatorLoadInProgress { .. } => 14,
         BrokerError::GroupError { code, .. } => *code,
-        BrokerError::Storage { .. }
-        | BrokerError::Database { .. }
+        BrokerError::Storage { source, .. } => match source {
+            StorageError::UnknownStream { .. } => UNKNOWN_TOPIC_OR_PARTITION,
+            StorageError::InvalidOffset { .. } => OFFSET_OUT_OF_RANGE,
+            StorageError::NotPrimary { .. }
+            | StorageError::ExtentSealed { .. }
+            | StorageError::EpochStale { .. } => NOT_LEADER_OR_FOLLOWER,
+            StorageError::Network { .. } | StorageError::Io { .. } => REQUEST_TIMED_OUT,
+            _ => UNKNOWN_SERVER_ERROR,
+        },
+        BrokerError::Database { .. }
         | BrokerError::Migration { .. }
         | BrokerError::Io { .. }
         | BrokerError::Internal { .. } => UNKNOWN_SERVER_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::errors::{
+        EpochStaleSnafu, ExtentSealedSnafu, NetworkSnafu, NotPrimarySnafu, UnknownStreamSnafu,
+    };
+
+    use common::types::{Epoch, ExtentId, StreamId};
+
+    #[test]
+    fn maps_transient_storage_errors_to_retriable_kafka_codes() {
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                UnknownStreamSnafu {
+                    stream_id: StreamId(1),
+                }
+                .build()
+            )),
+            UNKNOWN_TOPIC_OR_PARTITION
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                NotPrimarySnafu {
+                    stream_id: StreamId(1),
+                    epoch: Epoch(1),
+                }
+                .build()
+            )),
+            NOT_LEADER_OR_FOLLOWER
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                ExtentSealedSnafu {
+                    extent_id: ExtentId(1),
+                }
+                .build()
+            )),
+            NOT_LEADER_OR_FOLLOWER
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                EpochStaleSnafu {
+                    stream_id: StreamId(1),
+                    epoch: Epoch(1),
+                }
+                .build()
+            )),
+            NOT_LEADER_OR_FOLLOWER
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                NetworkSnafu { message: "timeout" }.build()
+            )),
+            REQUEST_TIMED_OUT
+        );
     }
 }

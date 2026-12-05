@@ -1303,6 +1303,50 @@ async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
     assert_eq!(fresp.responses[0].partitions[1].high_watermark, 1);
     assert_eq!(fresp.responses[0].partitions[1].log_start_offset, 0);
 
+    // KBC-009: A second Fetch on the same connection rotates the first-served partition so
+    // partition 1 is not starved when `max_bytes` only fits one batch.
+    let fresp2: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(50)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("kip74-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024),
+                            FetchPartition::default()
+                                .with_partition(1)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024),
+                        ]),
+                ]),
+        )
+        .await;
+    assert!(
+        fresp2.responses[0].partitions[0]
+            .records
+            .as_ref()
+            .unwrap()
+            .is_empty(),
+        "second rotated Fetch must serve partition 1 first and cap partition 0"
+    );
+    assert!(
+        !fresp2.responses[0].partitions[1]
+            .records
+            .as_ref()
+            .unwrap()
+            .is_empty(),
+        "second rotated Fetch must serve partition 1 without starvation"
+    );
+    assert_eq!(fresp2.responses[0].partitions[0].high_watermark, 1);
+
     // 3. KB-005: Per-API labeled Prometheus metrics & latency histograms are populated.
     let prom = broker_ctx.metrics.render_prometheus();
     assert!(
@@ -2036,6 +2080,864 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     let _ = s3.delete_object(&flushed_s3_key).await;
 
     broker.stop().await;
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// Verifies cancellation-safe pipelined TCP framing under fragmented writes (`KBC-001`)
+/// and Slowloris partial-frame read timeout without upfront 50 MiB allocation (`KBC-007`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..Default::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "en-pipe-1".into(),
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        metrics_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        ..Default::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let broker = KafkaServer::start(BrokerConfig {
+        broker_id: 1,
+        bind_ip: "127.0.0.1".into(),
+        advertise_host: Some("127.0.0.1".into()),
+        kafka_port: 0,
+        health_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        default_replication_factor: 1,
+        default_storage_class: 1,
+        frame_read_timeout_ms: 350,
+        ..Default::default()
+    })
+    .await
+    .expect("start broker");
+
+    let addr = broker.addr().to_string();
+    let mut setup_cli = RawKafkaClient::connect(&addr).await;
+    let ct: CreateTopicsResponse = setup_cli
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("pipelined-topic")))
+                    .with_num_partitions(1)
+                    .with_replication_factor(1),
+            ]),
+        )
+        .await;
+    assert_eq!(ct.topics[0].error_code, 0);
+
+    // 1. Pipeline 16 multi-KiB ProduceRequests over one TCP socket, writing in fragmented
+    //    100-byte chunks with yields so earlier in-flight responses complete mid-read (`KBC-001`).
+    let num_reqs = 16i32;
+    let stream = TcpStream::connect(&addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let (mut rd, mut wr) = stream.into_split();
+
+    let writer_task = tokio::spawn(async move {
+        let req_hdr_ver = ApiKey::Produce.request_header_version(9);
+        let payload = "p".repeat(3000);
+        for i in 0..num_reqs {
+            let batch = encode_batch(&[(1000 + i as i64, "k", &payload)], Compression::None);
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("pipelined-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(9)
+                .with_correlation_id(100 + i)
+                .with_client_id(Some(StrBytes::from_static_str("pipe-writer")));
+            let mut frame = BytesMut::new();
+            frame.put_u32(0);
+            hdr.encode(&mut frame, req_hdr_ver).unwrap();
+            req.encode(&mut frame, 9).unwrap();
+            let flen = (frame.len() - 4) as u32;
+            frame[0..4].copy_from_slice(&flen.to_be_bytes());
+
+            for chunk in frame.chunks(100) {
+                wr.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }
+        wr.flush().await.unwrap();
+    });
+
+    let resp_hdr_ver = ApiKey::Produce.response_header_version(9);
+    for i in 0..num_reqs {
+        let mut lbuf = [0u8; 4];
+        rd.read_exact(&mut lbuf).await.unwrap();
+        let rlen = u32::from_be_bytes(lbuf) as usize;
+        let mut body = BytesMut::zeroed(rlen);
+        rd.read_exact(&mut body).await.unwrap();
+        let mut rbuf = body.freeze();
+        let rhdr = ResponseHeader::decode(&mut rbuf, resp_hdr_ver).unwrap();
+        assert_eq!(
+            rhdr.correlation_id,
+            100 + i,
+            "pipelined responses must arrive in strict FIFO order"
+        );
+        let presp = ProduceResponse::decode(&mut rbuf, 9).unwrap();
+        let pr = &presp.responses[0].partition_responses[0];
+        assert_eq!(pr.error_code, 0);
+        assert_eq!(pr.base_offset, i as i64);
+    }
+    writer_task.await.unwrap();
+
+    // 2. Slowloris partial-frame timeout: send 50 MiB length prefix + 16 bytes and stall (`KBC-007`).
+    let mut slow = TcpStream::connect(&addr).await.unwrap();
+    let mut slow_bytes = BytesMut::new();
+    slow_bytes.put_u32(50 * 1024 * 1024);
+    slow_bytes.extend_from_slice(&[0u8; 16]);
+    slow.write_all(&slow_bytes).await.unwrap();
+    slow.flush().await.unwrap();
+    let mut probe = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(3), slow.read(&mut probe))
+        .await
+        .expect("broker must close slowloris connection on partial frame read timeout");
+    assert!(
+        matches!(closed, Ok(0) | Err(_)),
+        "expected EOF/reset from slowloris timeout, got {closed:?}"
+    );
+
+    broker.stop().await;
+    en.stop().await;
+    sm.stop().await;
+}
+
+/// Verifies that after sealing & migrating an Active Primary extent onto new ExtentNodes while
+/// the former Primary stays alive, a warm broker's `PartitionExtentCache` and `query_primary_offset`
+/// immediately invalidate and serve the new epoch (`KBC-002`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migration() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..Default::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
+
+    let mut ens = Vec::new();
+    for idx in 1..=3 {
+        let en = ExtentNode::start(ExtentNodeConfig {
+            node_id: format!("en-mig-{idx}"),
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            metrics_port: 0,
+            stream_manager_addrs: vec![sm_addr.clone()],
+            heartbeat_interval_ms: 500,
+            ..Default::default()
+        })
+        .await;
+        ens.push(en);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let mut brokers = Vec::new();
+    for idx in 1..=2 {
+        brokers.push(
+            KafkaServer::start(BrokerConfig {
+                broker_id: idx,
+                bind_ip: "127.0.0.1".into(),
+                advertise_host: Some("127.0.0.1".into()),
+                kafka_port: 0,
+                health_port: 0,
+                stream_manager_addrs: vec![sm_addr.clone()],
+                default_replication_factor: 2,
+                default_storage_class: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("start broker"),
+        );
+    }
+
+    let mut b1 = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+    let mut b2 = RawKafkaClient::connect(&brokers[1].addr().to_string()).await;
+
+    let ct: CreateTopicsResponse = b1
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("migrate-topic")))
+                    .with_num_partitions(1)
+                    .with_replication_factor(2),
+            ]),
+        )
+        .await;
+    assert_eq!(ct.topics[0].error_code, 0);
+
+    // 1. Produce offsets 0..5 and Fetch on Broker 1 so Broker 1 caches Epoch 1 Active extent & route.
+    for i in 0..5 {
+        let pr: ProduceResponse = b1
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("migrate-topic")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(0)
+                                    .with_records(Some(encode_batch(
+                                        &[(1000 + i, "k", &format!("e1-{i}"))],
+                                        Compression::None,
+                                    ))),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+    }
+    let warm_fetch: FetchResponse = b1
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("migrate-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(warm_fetch.responses[0].partitions[0].high_watermark, 5);
+
+    // 2. Isolate Epoch 1's Primary EN (keeping the process alive!) so Epoch 2 moves Primary elsewhere.
+    let topic_info = brokers[0]
+        .context()
+        .catalog
+        .get_topic("migrate-topic")
+        .await
+        .unwrap()
+        .unwrap();
+    let stream_id = topic_info.stream_id_for_partition(0).unwrap();
+    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
+    let exts = sm_cli.describe_stream(stream_id, 1).await.unwrap();
+    let old_primary_addr = exts[0]
+        .replicas
+        .iter()
+        .find(|r| r.role == common::types::ROLE_PRIMARY)
+        .unwrap()
+        .node_addr
+        .clone();
+    let iso = sm_cli.isolate_node(&old_primary_addr).await.unwrap();
+    assert_eq!(iso.streams_sealed, 1);
+
+    // 3. Produce offsets 5..10 via Broker 2 (so Broker 1's cache is completely untouched!).
+    for i in 5..10 {
+        let pr: ProduceResponse = b2
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("migrate-topic")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(0)
+                                    .with_records(Some(encode_batch(
+                                        &[(2000 + i, "k", &format!("e2-{i}"))],
+                                        Compression::None,
+                                    ))),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+    }
+
+    // 4. Broker 1 (with stale active_extent + stale route pointing at alive old Primary) must NOT
+    //    stall at offset 5 on Fetch(5) or freeze at 5 on ListOffsets(-1) (`KBC-002`)!
+    let lo_after: ListOffsetsResponse = b1
+        .call(
+            ApiKey::ListOffsets,
+            6,
+            &ListOffsetsRequest::default().with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("migrate-topic")))
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_timestamp(-1),
+                    ]),
+            ]),
+        )
+        .await;
+    assert_eq!(lo_after.topics[0].partitions[0].error_code, 0);
+    assert_eq!(lo_after.topics[0].partitions[0].offset, 10);
+
+    let fetch_after: FetchResponse = b1
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("migrate-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(5)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]),
+        )
+        .await;
+    let pd = &fetch_after.responses[0].partitions[0];
+    assert_eq!(pd.error_code, 0);
+    assert_eq!(pd.high_watermark, 10);
+    let mut rec_bytes = pd.records.clone().unwrap();
+    let decoded = RecordBatchDecoder::decode_all(&mut rec_bytes).unwrap();
+    let total_recs: usize = decoded.iter().map(|rs| rs.records.len()).sum();
+    assert_eq!(total_recs, 5);
+    assert_eq!(decoded[0].records[0].offset, 5);
+
+    for b in brokers {
+        b.stop().await;
+    }
+    for en in ens {
+        en.stop().await;
+    }
+    sm.stop().await;
+}
+
+/// Verifies `KBC-003` (`MEDIUMBLOB` > 100 KiB assignments), `KBC-004` (KIP-345 static waiter
+/// fencing with `FENCED_INSTANCE_ID (82)` + strict `OffsetCommit` checks), `KBC-006` (VIP batched
+/// multi-group `OffsetFetch` v8 & `DescribeGroups` v5 across distinct owning pods), and `KBC-009`
+/// (`FindCoordinator` key_type rejection, invalid `acks`, transactional/control/0-record batches,
+/// and non-amplified `min_bytes` long-poll metrics).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validation() {
+    support::init_logging("warn");
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        health_port: 0,
+        heartbeat_check_interval_ms: 500,
+        leadership_lease_duration_secs: 3,
+        ..Default::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+    let sm = StreamManager::start(sm_cfg).await;
+    let sm_addr = sm.addr().to_string();
+    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
+
+    let en = ExtentNode::start(ExtentNodeConfig {
+        node_id: "en-kbc-1".into(),
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        metrics_port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 500,
+        ..Default::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut brokers = Vec::new();
+    for _ in 0..2 {
+        brokers.push(
+            KafkaServer::start(BrokerConfig {
+                broker_id: 0,
+                bind_ip: "127.0.0.1".into(),
+                advertise_host: Some("127.0.0.1".into()),
+                kafka_port: 0,
+                advertise_vip: Some("kafka.vip.local".into()),
+                advertise_vip_port: Some(9092),
+                health_port: 0,
+                stream_manager_addrs: vec![sm_addr.clone()],
+                default_replication_factor: 1,
+                default_storage_class: 1,
+                group_initial_rebalance_delay_ms: 30,
+                ..Default::default()
+            })
+            .await
+            .expect("start broker"),
+        );
+    }
+    for b in &brokers {
+        let _ = b.context().registry.refresh_now().await;
+    }
+
+    let mut cli = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+    let ct: CreateTopicsResponse = cli
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                    .with_num_partitions(1)
+                    .with_replication_factor(1),
+            ]),
+        )
+        .await;
+    assert_eq!(ct.topics[0].error_code, 0);
+
+    // 1. KBC-009: FindCoordinator(key_type = 1 TRANSACTION) returns COORDINATOR_NOT_AVAILABLE (15).
+    let fc_txn: FindCoordinatorResponse = cli
+        .call(
+            ApiKey::FindCoordinator,
+            3,
+            &FindCoordinatorRequest::default()
+                .with_key_type(1)
+                .with_key(StrBytes::from_static_str("txn-1")),
+        )
+        .await;
+    assert_eq!(fc_txn.error_code, 15);
+
+    // 2. KBC-009: Produce(acks = 2) returns INVALID_REQUIRED_ACKS (21).
+    let valid_batch = encode_batch(&[(1000, "k", "payload-100")], Compression::None);
+    let pr_bad_acks: ProduceResponse = cli
+        .call(
+            ApiKey::Produce,
+            9,
+            &ProduceRequest::default()
+                .with_acks(2)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(valid_batch.clone())),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(
+        pr_bad_acks.responses[0].partition_responses[0].error_code,
+        21
+    );
+
+    // 3. KBC-009: Transactional batch (attributes bit 4) rejected with CORRUPT_MESSAGE (2).
+    let mut txn_batch = BytesMut::from(&valid_batch[..]);
+    let attrs = u16::from_be_bytes(txn_batch[21..23].try_into().unwrap()) | (1 << 4);
+    txn_batch[21..23].copy_from_slice(&attrs.to_be_bytes());
+    let crc = crc32c::crc32c(&txn_batch[21..]);
+    txn_batch[17..21].copy_from_slice(&crc.to_be_bytes());
+    let pr_txn: ProduceResponse = cli
+        .call(
+            ApiKey::Produce,
+            9,
+            &ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(txn_batch.freeze())),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(pr_txn.responses[0].partition_responses[0].error_code, 2);
+
+    // 4. KBC-009: Partial `min_bytes` Fetch increments `fetch_bytes_total` only once for final response.
+    let pr_ok: ProduceResponse = cli
+        .call(
+            ApiKey::Produce,
+            9,
+            &ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(valid_batch)),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(pr_ok.responses[0].partition_responses[0].error_code, 0);
+
+    let before_bytes = brokers[0]
+        .context()
+        .metrics
+        .fetch_bytes_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let f_min: FetchResponse = cli
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(220)
+                .with_min_bytes(4096)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]),
+        )
+        .await;
+    let emitted_len = f_min.responses[0].partitions[0]
+        .records
+        .as_ref()
+        .unwrap()
+        .len() as u64;
+    let after_bytes = brokers[0]
+        .context()
+        .metrics
+        .fetch_bytes_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        after_bytes - before_bytes,
+        emitted_len,
+        "fetch_bytes_total must only count the final emitted response once"
+    );
+
+    // 5. KBC-003 (MEDIUMBLOB > 100 KiB) & KBC-004 (strict OffsetCommit & static waiter fencing).
+    let large_assignment = Bytes::from(vec![0xABu8; 100 * 1024]);
+    let big_gid = "cg-large-blob";
+    let j_big: JoinGroupResponse = cli
+        .call(
+            ApiKey::JoinGroup,
+            7,
+            &JoinGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(big_gid)))
+                .with_session_timeout_ms(10_000)
+                .with_rebalance_timeout_ms(10_000)
+                .with_group_instance_id(Some(StrBytes::from_static_str("big-inst")))
+                .with_protocol_type(StrBytes::from_static_str("consumer"))
+                .with_protocols(vec![
+                    JoinGroupRequestProtocol::default()
+                        .with_name(StrBytes::from_static_str("range"))
+                        .with_metadata(Bytes::from_static(b"sub-big")),
+                ]),
+        )
+        .await;
+    assert_eq!(j_big.error_code, 0);
+    let s_big: SyncGroupResponse = cli
+        .call(
+            ApiKey::SyncGroup,
+            5,
+            &SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(big_gid)))
+                .with_generation_id(j_big.generation_id)
+                .with_member_id(j_big.member_id.clone())
+                .with_group_instance_id(Some(StrBytes::from_static_str("big-inst")))
+                .with_assignments(vec![
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(j_big.member_id.clone())
+                        .with_assignment(large_assignment.clone()),
+                ]),
+        )
+        .await;
+    assert_eq!(s_big.error_code, 0);
+    assert_eq!(s_big.assignment, large_assignment);
+
+    // KBC-004: OffsetCommit with generation >= 0 and empty member_id -> UNKNOWN_MEMBER_ID (25).
+    let oc_empty_mid: OffsetCommitResponse = cli
+        .call(
+            ApiKey::OffsetCommit,
+            8,
+            &OffsetCommitRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(big_gid)))
+                .with_generation_id_or_member_epoch(j_big.generation_id)
+                .with_member_id(StrBytes::from_static_str(""))
+                .with_topics(vec![
+                    OffsetCommitRequestTopic::default()
+                        .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partitions(vec![
+                            OffsetCommitRequestPartition::default()
+                                .with_partition_index(0)
+                                .with_committed_offset(1),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(oc_empty_mid.topics[0].partitions[0].error_code, 25);
+
+    // KBC-004: Standalone OffsetCommit (generation_id = -1) on Stable group -> ILLEGAL_GENERATION (22).
+    let oc_standalone: OffsetCommitResponse = cli
+        .call(
+            ApiKey::OffsetCommit,
+            8,
+            &OffsetCommitRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(big_gid)))
+                .with_generation_id_or_member_epoch(-1)
+                .with_member_id(StrBytes::from_static_str(""))
+                .with_topics(vec![
+                    OffsetCommitRequestTopic::default()
+                        .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                        .with_partitions(vec![
+                            OffsetCommitRequestPartition::default()
+                                .with_partition_index(0)
+                                .with_committed_offset(1),
+                        ]),
+                ]),
+        )
+        .await;
+    assert_eq!(oc_standalone.topics[0].partitions[0].error_code, 22);
+
+    // KBC-004: Static consumer A blocked in PreparingRebalance is fenced with FENCED_INSTANCE_ID (82)
+    // when replacement static consumer B joins with the same group_instance_id!
+    let fence_gid = "cg-static-waiter-fence";
+    let mut c_other = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+    let mut c_static_a = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+    let mut c_static_b = RawKafkaClient::connect(&brokers[0].addr().to_string()).await;
+
+    let j_other_init: JoinGroupResponse = c_other
+        .call(
+            ApiKey::JoinGroup,
+            7,
+            &JoinGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str(fence_gid)))
+                .with_session_timeout_ms(10_000)
+                .with_rebalance_timeout_ms(10_000)
+                .with_protocol_type(StrBytes::from_static_str("consumer"))
+                .with_protocols(vec![
+                    JoinGroupRequestProtocol::default()
+                        .with_name(StrBytes::from_static_str("range"))
+                        .with_metadata(Bytes::from_static(b"s-other")),
+                ]),
+        )
+        .await;
+    let m_other = j_other_init.member_id.to_string();
+    let j_other_req = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(fence_gid)))
+        .with_session_timeout_ms(10_000)
+        .with_rebalance_timeout_ms(10_000)
+        .with_member_id(StrBytes::from_string(m_other.clone()))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![
+            JoinGroupRequestProtocol::default()
+                .with_name(StrBytes::from_static_str("range"))
+                .with_metadata(Bytes::from_static(b"s-other")),
+        ]);
+    let j_a_req = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(fence_gid)))
+        .with_session_timeout_ms(10_000)
+        .with_rebalance_timeout_ms(10_000)
+        .with_group_instance_id(Some(StrBytes::from_static_str("inst-overlap")))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![
+            JoinGroupRequestProtocol::default()
+                .with_name(StrBytes::from_static_str("range"))
+                .with_metadata(Bytes::from_static(b"s-a")),
+        ]);
+    let (jo1, ja1): (JoinGroupResponse, JoinGroupResponse) = tokio::join!(
+        c_other.call(ApiKey::JoinGroup, 7, &j_other_req),
+        c_static_a.call(ApiKey::JoinGroup, 7, &j_a_req),
+    );
+    assert_eq!(jo1.error_code, 0);
+    assert_eq!(ja1.error_code, 0);
+
+    // Static A triggers PreparingRebalance (waiting on `c_other`), then Static B replaces `inst-overlap`:
+    // Static A MUST receive FENCED_INSTANCE_ID (82), NOT REBALANCE_IN_PROGRESS (27)!
+    let j_a_rejoin = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(fence_gid)))
+        .with_session_timeout_ms(10_000)
+        .with_rebalance_timeout_ms(10_000)
+        .with_member_id(ja1.member_id.clone())
+        .with_group_instance_id(Some(StrBytes::from_static_str("inst-overlap")))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![
+            JoinGroupRequestProtocol::default()
+                .with_name(StrBytes::from_static_str("range"))
+                .with_metadata(Bytes::from_static(b"s-a-v2")),
+        ]);
+    let j_b_replace = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(fence_gid)))
+        .with_session_timeout_ms(10_000)
+        .with_rebalance_timeout_ms(10_000)
+        .with_group_instance_id(Some(StrBytes::from_static_str("inst-overlap")))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![
+            JoinGroupRequestProtocol::default()
+                .with_name(StrBytes::from_static_str("range"))
+                .with_metadata(Bytes::from_static(b"s-b")),
+        ]);
+    let a_task = tokio::spawn(async move {
+        c_static_a
+            .call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_a_rejoin)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let b_and_other = tokio::join!(
+        c_static_b.call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_b_replace),
+        c_other.call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_other_req),
+    );
+    let a_resp = a_task.await.unwrap();
+    assert_eq!(
+        a_resp.error_code, 82,
+        "KBC-004: displaced static waiter must receive FENCED_INSTANCE_ID (82)"
+    );
+    assert_eq!(b_and_other.0.error_code, 0);
+    assert_eq!(b_and_other.1.error_code, 0);
+
+    // 6. KBC-006: VIP batched multi-group OffsetFetch (v8) and DescribeGroups (v5) spanning BOTH pods!
+    let mut g_on_0 = None;
+    let mut g_on_1 = None;
+    let id0 = brokers[0].context().registry.local().broker_id;
+    let id1 = brokers[1].context().registry.local().broker_id;
+    for i in 0..100 {
+        let candidate = format!("vip-batch-group-{i}");
+        let owner = brokers[0]
+            .context()
+            .registry
+            .owner_for_group(&candidate)
+            .broker_id;
+        if owner == id0 && g_on_0.is_none() {
+            g_on_0 = Some(candidate);
+        } else if owner == id1 && g_on_1.is_none() {
+            g_on_1 = Some(candidate);
+        }
+        if g_on_0.is_some() && g_on_1.is_some() {
+            break;
+        }
+    }
+    let g0 = g_on_0.expect("find group owned by broker 0");
+    let g1 = g_on_1.expect("find group owned by broker 1");
+
+    // Commit distinct standalone offsets (on Empty groups) via Broker 0 for BOTH g0 and g1!
+    for (gid, off) in [(&g0, 11i64), (&g1, 22i64)] {
+        let oc: OffsetCommitResponse = cli
+            .call(
+                ApiKey::OffsetCommit,
+                8,
+                &OffsetCommitRequest::default()
+                    .with_group_id(GroupId(StrBytes::from_string(gid.clone())))
+                    .with_generation_id_or_member_epoch(-1)
+                    .with_topics(vec![
+                        OffsetCommitRequestTopic::default()
+                            .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                            .with_partitions(vec![
+                                OffsetCommitRequestPartition::default()
+                                    .with_partition_index(0)
+                                    .with_committed_offset(off),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(oc.topics[0].partitions[0].error_code, 0);
+    }
+
+    // Batched OffsetFetch v8 for [g0, g1] in ONE request to Broker 0 -> both succeed with exact offsets!
+    let of_batch: OffsetFetchResponse = cli
+        .call(
+            ApiKey::OffsetFetch,
+            8,
+            &OffsetFetchRequest::default().with_groups(vec![
+                OffsetFetchRequestGroup::default()
+                    .with_group_id(GroupId(StrBytes::from_string(g0.clone())))
+                    .with_topics(Some(vec![
+                        OffsetFetchRequestTopics::default()
+                            .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                            .with_partition_indexes(vec![0]),
+                    ])),
+                OffsetFetchRequestGroup::default()
+                    .with_group_id(GroupId(StrBytes::from_string(g1.clone())))
+                    .with_topics(Some(vec![
+                        OffsetFetchRequestTopics::default()
+                            .with_name(TopicName(StrBytes::from_static_str("val-topic")))
+                            .with_partition_indexes(vec![0]),
+                    ])),
+            ]),
+        )
+        .await;
+    assert_eq!(of_batch.groups.len(), 2);
+    assert_eq!(of_batch.groups[0].error_code, 0);
+    assert_eq!(
+        of_batch.groups[0].topics[0].partitions[0].committed_offset,
+        11
+    );
+    assert_eq!(of_batch.groups[1].error_code, 0);
+    assert_eq!(
+        of_batch.groups[1].topics[0].partitions[0].committed_offset,
+        22
+    );
+
+    // Batched DescribeGroups v5 for [g0, g1] in ONE request to Broker 0 -> both succeed!
+    let dg_batch: DescribeGroupsResponse = cli
+        .call(
+            ApiKey::DescribeGroups,
+            5,
+            &DescribeGroupsRequest::default().with_groups(vec![
+                GroupId(StrBytes::from_string(g0)),
+                GroupId(StrBytes::from_string(g1)),
+            ]),
+        )
+        .await;
+    assert_eq!(dg_batch.groups.len(), 2);
+    assert_eq!(dg_batch.groups[0].error_code, 0);
+    assert_eq!(dg_batch.groups[1].error_code, 0);
+
+    for b in brokers {
+        b.stop().await;
+    }
     en.stop().await;
     sm.stop().await;
 }

@@ -97,6 +97,10 @@ pub enum VariableHeader {
         entry_count: u32,
         /// Quorum-committed exclusive tail offset (High Watermark) observed on the serving node.
         high_watermark: Offset,
+        /// True when the served extent is already sealed or read from S3 (`KBC-002`).
+        extent_sealed: bool,
+        /// True iff the serving node is currently the unsealed Active Primary for the read extent (`KBC-002`).
+        is_active_primary: bool,
     },
     ReadRespError {
         request_id: u32,
@@ -188,6 +192,9 @@ pub enum VariableHeader {
     QueryOffset {
         request_id: u32,
         stream_id: StreamId,
+        /// When true, ExtentNode rejects the request with `NotPrimary` unless it is the
+        /// current unsealed Primary replica for `stream_id` (`KBC-002`).
+        require_active_primary: bool,
     },
     QueryOffsetResp {
         request_id: u32,

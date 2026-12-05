@@ -179,6 +179,8 @@ table ReadResp {
     base_offset: uint64;
     entry_count: uint32;
     high_watermark: uint64 = 0;
+    extent_sealed: bool = false;
+    is_active_primary: bool = false;
 }
 
 table ReadRespError {
@@ -192,6 +194,7 @@ table ReadRespError {
 table QueryOffset {
     request_id: uint32;
     stream_id: uint32;
+    require_active_primary: bool = false;
 }
 
 table QueryOffsetResp {

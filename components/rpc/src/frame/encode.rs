@@ -519,6 +519,8 @@ impl Frame {
                 base_offset,
                 entry_count,
                 high_watermark,
+                extent_sealed,
+                is_active_primary,
             } => (
                 fb::Message::ReadResp,
                 fb::ReadResp::create(
@@ -529,6 +531,8 @@ impl Frame {
                         base_offset: base_offset.0,
                         entry_count: *entry_count,
                         high_watermark: high_watermark.0,
+                        extent_sealed: *extent_sealed,
+                        is_active_primary: *is_active_primary,
                     },
                 )
                 .as_union_value(),
@@ -782,6 +786,7 @@ impl Frame {
             VariableHeader::QueryOffset {
                 request_id,
                 stream_id,
+                require_active_primary,
             } => (
                 fb::Message::QueryOffset,
                 fb::QueryOffset::create(
@@ -789,6 +794,7 @@ impl Frame {
                     &fb::QueryOffsetArgs {
                         request_id: *request_id,
                         stream_id: stream_id.0,
+                        require_active_primary: *require_active_primary,
                     },
                 )
                 .as_union_value(),

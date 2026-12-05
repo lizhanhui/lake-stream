@@ -703,6 +703,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "toml",
+ "urlencoding",
  "uuid",
 ]
 
@@ -2338,6 +2339,7 @@ dependencies = [
  "client",
  "common",
  "confluent-kafka",
+ "crc32c",
  "crc32fast",
  "env_logger",
  "extent-node",
