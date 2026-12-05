@@ -197,40 +197,51 @@ async fn serve_connection(
     let (mut reader, mut writer) = stream.into_split();
     let mut frame_reader = KafkaFrameReader::new(max_request_bytes);
     let mut in_flight: FuturesOrdered<InFlightFuture> = FuturesOrdered::new();
+    let mut pending_frame: Option<Bytes> = None;
     let mut read_eof = *shutdown_rx.borrow();
     let mut allow_forward = true;
     let mut fetch_rotation: usize = 0;
 
+    let mut enqueue_admitted = |raw: Bytes,
+                                byte_permit: OwnedSemaphorePermit,
+                                in_flight: &mut FuturesOrdered<InFlightFuture>,
+                                allow_fwd: bool| {
+        let req_ctx = ctx.clone();
+        let host = client_host.clone();
+        let is_fetch = raw.len() >= 2 && i16::from_be_bytes([raw[0], raw[1]]) == 1;
+        let rotation = if is_fetch {
+            let r = fetch_rotation;
+            fetch_rotation = fetch_rotation.wrapping_add(1);
+            r
+        } else {
+            0
+        };
+        let fut: InFlightFuture = Box::pin(async move {
+            let _permit = byte_permit;
+            dispatch_request(&req_ctx, raw, &host, allow_fwd, rotation).await
+        });
+        in_flight.push_back(fut);
+    };
+
     'conn: loop {
-        // 1. Synchronously drain any complete frames already buffered in `frame_reader`.
-        while !read_eof && in_flight.len() < MAX_IN_FLIGHT_PER_CONN {
+        // 1. Synchronously drain complete frames already buffered in `frame_reader` while permits are available.
+        while !read_eof && pending_frame.is_none() && in_flight.len() < MAX_IN_FLIGHT_PER_CONN {
             match frame_reader.try_decode() {
                 Ok(Some(DecodedItem::ForwardedHop)) => {
                     allow_forward = false;
                 }
                 Ok(Some(DecodedItem::Frame(raw))) => {
                     let req_kib = (raw.len().div_ceil(1024) as u32).clamp(1, max_in_flight_kib);
-                    let byte_permit: Option<OwnedSemaphorePermit> =
-                        match in_flight_byte_sem.clone().acquire_many_owned(req_kib).await {
-                            Ok(p) => Some(p),
-                            Err(_) => break 'conn,
-                        };
-                    let req_ctx = ctx.clone();
-                    let host = client_host.clone();
-                    let can_fwd = allow_forward;
-                    let is_fetch = raw.len() >= 2 && i16::from_be_bytes([raw[0], raw[1]]) == 1;
-                    let rotation = if is_fetch {
-                        let r = fetch_rotation;
-                        fetch_rotation = fetch_rotation.wrapping_add(1);
-                        r
-                    } else {
-                        0
-                    };
-                    let fut: InFlightFuture = Box::pin(async move {
-                        let _permit = byte_permit;
-                        dispatch_request(&req_ctx, raw, &host, can_fwd, rotation).await
-                    });
-                    in_flight.push_back(fut);
+                    match in_flight_byte_sem.clone().try_acquire_many_owned(req_kib) {
+                        Ok(permit) => {
+                            enqueue_admitted(raw, permit, &mut in_flight, allow_forward);
+                        }
+                        Err(tokio::sync::TryAcquireError::NoPermits) => {
+                            pending_frame = Some(raw);
+                            break;
+                        }
+                        Err(tokio::sync::TryAcquireError::Closed) => break 'conn,
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -244,13 +255,41 @@ async fn serve_connection(
             break;
         }
 
-        let partial_deadline = frame_reader.partial_deadline(frame_read_timeout);
+        let can_read_socket =
+            !read_eof && pending_frame.is_none() && in_flight.len() < MAX_IN_FLIGHT_PER_CONN;
+        if can_read_socket {
+            frame_reader.arm_partial_timer_if_buffered();
+        } else {
+            frame_reader.pause_partial_timer();
+        }
+        let partial_deadline = if can_read_socket {
+            frame_reader.partial_deadline(frame_read_timeout)
+        } else {
+            None
+        };
 
         tokio::select! {
+            // Acquire byte-budget permit for a decoded `pending_frame` concurrently alongside
+            // `in_flight.next()` so already-admitted requests continue draining and releasing
+            // permits without self-deadlocking the connection or broker.
+            permit_res = async {
+                let req_kib = pending_frame
+                    .as_ref()
+                    .map(|b| (b.len().div_ceil(1024) as u32).clamp(1, max_in_flight_kib))
+                    .unwrap_or(1);
+                in_flight_byte_sem.clone().acquire_many_owned(req_kib).await
+            }, if !read_eof && pending_frame.is_some() && in_flight.len() < MAX_IN_FLIGHT_PER_CONN => {
+                match permit_res {
+                    Ok(permit) => {
+                        let raw = pending_frame.take().expect("pending_frame present");
+                        enqueue_admitted(raw, permit, &mut in_flight, allow_forward);
+                    }
+                    Err(_) => break 'conn,
+                }
+            }
+
             // Cancellation-safe socket read into `frame_reader`'s persistent BytesMut (`KBC-001`).
-            read_res = frame_reader.read_more(&mut reader),
-                if !read_eof && in_flight.len() < MAX_IN_FLIGHT_PER_CONN =>
-            {
+            read_res = frame_reader.read_more(&mut reader), if can_read_socket => {
                 match read_res {
                     Ok(0) => {
                         if frame_reader.has_partial_bytes() {
@@ -266,14 +305,14 @@ async fn serve_connection(
                 }
             }
 
-            // Slowloris partial-frame timeout (`KBC-007`).
+            // Slowloris partial-frame timeout (`KBC-007`), active only when waiting on client bytes.
             _ = async {
                 if let Some(dl) = partial_deadline {
                     tokio::time::sleep_until(dl).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if !read_eof && partial_deadline.is_some() => {
+            }, if can_read_socket && partial_deadline.is_some() => {
                 warn!("kafka connection {peer_addr} partial frame read timed out after {frame_read_timeout:?}");
                 break 'conn;
             }
@@ -301,6 +340,7 @@ async fn serve_connection(
             // On shutdown, stop admitting new requests and drain remaining in-flight responses.
             _ = shutdown_rx.changed(), if !read_eof => {
                 if *shutdown_rx.borrow() {
+                    pending_frame = None;
                     read_eof = true;
                 }
             }

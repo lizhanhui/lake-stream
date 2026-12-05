@@ -140,6 +140,20 @@ impl KafkaFrameReader {
         !self.buf.is_empty()
     }
 
+    /// Pause the partial-frame timer while server-side backpressure (`MAX_IN_FLIGHT_PER_CONN`
+    /// or `in_flight_byte_sem`) temporarily suspends decoding/reading on this socket.
+    pub fn pause_partial_timer(&mut self) {
+        self.partial_since = None;
+    }
+
+    /// Arm the partial-frame timer if incomplete bytes are currently buffered and we are
+    /// actively waiting for more client bytes.
+    pub fn arm_partial_timer_if_buffered(&mut self) {
+        if !self.buf.is_empty() {
+            self.partial_since.get_or_insert_with(Instant::now);
+        }
+    }
+
     /// Deadline by which the currently buffered partial frame must complete (`KBC-007`).
     pub fn partial_deadline(&self, timeout: Duration) -> Option<Instant> {
         if timeout.is_zero() {

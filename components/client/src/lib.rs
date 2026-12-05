@@ -2473,7 +2473,7 @@ impl ClusterClient {
                 )
                 .await
             {
-                Ok((msgs, _hwm, stop)) => return Ok((msgs, stop)),
+                Ok((msgs, _hwm, stop, _is_active_primary)) => return Ok((msgs, stop)),
                 Err(e)
                     if attempt == 0
                         && matches!(
@@ -2668,7 +2668,7 @@ impl ClusterClient {
     /// (zero Secondary hedging) so `ReadResp` and `high_watermark` are strictly
     /// bounded by the Primary's quorum-committed offset (`KB-001`).
     ///
-    /// Returns `(records, high_watermark, reached_active_tail)`.
+    /// Returns `(records, high_watermark, reached_active_tail, is_active_primary)`.
     pub async fn read_extent_bounded(
         &self,
         stream_id: StreamId,
@@ -2676,7 +2676,7 @@ impl ClusterClient {
         offset: Offset,
         max_entries: u32,
         max_bytes: u32,
-    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
+    ) -> Result<(Vec<StreamRecord>, Offset, bool, bool), StorageError> {
         self.read_single_extent_from_info(
             stream_id,
             offset,
@@ -2696,7 +2696,7 @@ impl ClusterClient {
         max_bytes: u32,
         extent_info: &ExtentInfo,
         primary_only_active: bool,
-    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
+    ) -> Result<(Vec<StreamRecord>, Offset, bool, bool), StorageError> {
         let extent_id = ExtentId(extent_info.extent_id);
         let state = extent_info.state;
         // ISSUE5-001: Clamp per-extent reads for non-Active extents by authoritative
@@ -2705,7 +2705,7 @@ impl ClusterClient {
         // or a wider S3 object.
         let max_offset = if state != ExtentState::Active {
             if offset.0 >= extent_info.end_offset {
-                return Ok((Vec::new(), Offset(extent_info.end_offset), true));
+                return Ok((Vec::new(), Offset(extent_info.end_offset), true, false));
             }
             extent_info.end_offset
         } else {
@@ -2716,6 +2716,7 @@ impl ClusterClient {
                 Vec::new(),
                 Offset(extent_info.end_offset),
                 state == ExtentState::Active,
+                false,
             ));
         }
         let cold_s3_key = if state == ExtentState::Flushed {
@@ -2754,24 +2755,25 @@ impl ClusterClient {
         let mut saw_empty_active_secondary: Option<Offset> = None;
         let mut last_err: Option<StorageError> = None;
 
+        type ClassifiedExtentRead = (Vec<StreamRecord>, Offset, bool, bool);
         let classify = |addr: &str,
                         role: u8,
                         res: Result<(Vec<StreamRecord>, Offset, bool), StorageError>|
-         -> Result<Option<(Vec<StreamRecord>, Offset, bool)>, StorageError> {
+         -> Result<Option<ClassifiedExtentRead>, StorageError> {
             match res {
                 Ok((mut msgs, hwm, is_active_primary)) => {
                     msgs.truncate(limit);
+                    let live_primary = state == ExtentState::Active
+                        && role == common::types::ROLE_PRIMARY
+                        && is_active_primary;
                     if !msgs.is_empty() {
                         let wire_bytes: usize = msgs
                             .iter()
                             .map(|m| ENTRY_HEADER_SIZE + m.payload.len())
                             .sum();
-                        let reached_active_tail = state == ExtentState::Active
-                            && role == common::types::ROLE_PRIMARY
-                            && is_active_primary
-                            && msgs.len() < limit
-                            && wire_bytes < effective_byte_cap;
-                        Ok(Some((msgs, hwm, reached_active_tail)))
+                        let reached_active_tail =
+                            live_primary && msgs.len() < limit && wire_bytes < effective_byte_cap;
+                        Ok(Some((msgs, hwm, reached_active_tail, live_primary)))
                     } else if state != ExtentState::Active {
                         Err(InternalSnafu {
                             message: format!(
@@ -2787,7 +2789,7 @@ impl ClusterClient {
                         if primary_only_active && !is_active_primary {
                             Err(ExtentSealedSnafu { extent_id }.build())
                         } else {
-                            Ok(Some((msgs, hwm, true)))
+                            Ok(Some((msgs, hwm, true, live_primary)))
                         }
                     } else {
                         Ok(None)
@@ -2894,7 +2896,7 @@ impl ClusterClient {
                 }
             }
             if let Some(hwm) = saw_empty_active_secondary {
-                return Ok((Vec::new(), hwm, true));
+                return Ok((Vec::new(), hwm, true, false));
             }
             return Err(last_err.unwrap_or_else(|| {
                 InternalSnafu {
@@ -2929,7 +2931,7 @@ impl ClusterClient {
             }
         }
         if let Some(hwm) = saw_empty_active_secondary {
-            return Ok((Vec::new(), hwm, true));
+            return Ok((Vec::new(), hwm, true, false));
         }
         Err(last_err.unwrap_or_else(|| {
             InternalSnafu {
