@@ -11,6 +11,9 @@ pub const DEFAULT_BROKER_TTL_MS: u64 = 10_000;
 pub const DEFAULT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 pub const DEFAULT_MAX_MESSAGE_BYTES: i32 = 1_048_588;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024; // 100 MiB
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4_096;
+pub const DEFAULT_FRAME_READ_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS: i32 = 6_000;
 pub const DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
 pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: u64 = 50;
@@ -73,6 +76,12 @@ pub struct BrokerConfig {
     pub max_message_bytes: i32,
     /// Maximum framed Kafka request size in bytes.
     pub max_request_bytes: usize,
+    /// Maximum concurrent Kafka client TCP connections per broker (`KBC-007`).
+    pub max_connections: usize,
+    /// Maximum time (ms) allowed to finish reading a partially received frame (`KBC-007`).
+    pub frame_read_timeout_ms: u64,
+    /// Global byte budget across all in-flight decoded Kafka requests on this broker (`KBC-007`).
+    pub max_in_flight_request_bytes: usize,
     /// Minimum allowed consumer group session timeout (ms).
     pub group_min_session_timeout_ms: i32,
     /// Maximum allowed consumer group session timeout (ms).
@@ -113,6 +122,9 @@ impl Default for BrokerConfig {
             default_retention_ms: DEFAULT_RETENTION_MS,
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            frame_read_timeout_ms: DEFAULT_FRAME_READ_TIMEOUT_MS,
+            max_in_flight_request_bytes: DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
             group_min_session_timeout_ms: DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS,
             group_max_session_timeout_ms: DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS,
             group_initial_rebalance_delay_ms: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
@@ -123,13 +135,11 @@ impl Default for BrokerConfig {
 
 impl BrokerConfig {
     pub fn mysql_url(&self) -> String {
+        let user = urlencoding::encode(&self.mysql_user);
+        let pass = urlencoding::encode(&self.mysql_password);
         format!(
-            "mysql://{}:{}@{}:{}/{}",
-            self.mysql_user,
-            self.mysql_password,
-            self.mysql_host,
-            self.mysql_port,
-            self.mysql_database
+            "mysql://{user}:{pass}@{}:{}/{}",
+            self.mysql_host, self.mysql_port, self.mysql_database
         )
     }
 
@@ -205,5 +215,21 @@ mod tests {
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-password"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mysql_url_percent_encodes_special_credential_chars() {
+        let cfg = BrokerConfig {
+            mysql_user: "app@user:1".to_string(),
+            mysql_password: "p@ss:w/rd?a#b%\"$".to_string(),
+            mysql_host: "db.internal".to_string(),
+            mysql_port: 3306,
+            mysql_database: "lake_stream".to_string(),
+            ..Default::default()
+        };
+        let url = cfg.mysql_url();
+        let opts = mysql_async::Opts::from_url(&url).expect("percent-encoded URL must parse");
+        assert_eq!(opts.user(), Some("app@user:1"));
+        assert_eq!(opts.pass(), Some("p@ss:w/rd?a#b%\"$"));
     }
 }

@@ -426,6 +426,7 @@ impl Frame {
             VariableHeader::QueryOffset {
                 request_id,
                 stream_id,
+                ..
             } => Self::query_offset_resp_error(*request_id, *stream_id, error_code, message),
             VariableHeader::LookupTimestamp {
                 request_id,

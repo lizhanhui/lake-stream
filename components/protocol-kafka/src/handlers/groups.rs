@@ -37,6 +37,36 @@ pub async fn handle_find_coordinator(
     api_version: i16,
     req: FindCoordinatorRequest,
 ) -> FindCoordinatorResponse {
+    // KBC-009: Only Classic Consumer Group coordinator (key_type = 0) is supported in MVP;
+    // reject TRANSACTION (1) and SHARE (2) coordinator lookups cleanly.
+    if api_version >= 1 && req.key_type != 0 {
+        let msg = Some(StrBytes::from_string(format!(
+            "unsupported coordinator key_type {} (only GROUP=0 is supported in MVP)",
+            req.key_type
+        )));
+        if api_version >= 4 {
+            let coordinators = req
+                .coordinator_keys
+                .into_iter()
+                .map(|key| {
+                    Coordinator::default()
+                        .with_key(key)
+                        .with_node_id(BrokerId(-1))
+                        .with_error_code(error_codes::COORDINATOR_NOT_AVAILABLE)
+                        .with_error_message(msg.clone())
+                })
+                .collect();
+            return FindCoordinatorResponse::default()
+                .with_throttle_time_ms(0)
+                .with_coordinators(coordinators);
+        }
+        return FindCoordinatorResponse::default()
+            .with_throttle_time_ms(0)
+            .with_error_code(error_codes::COORDINATOR_NOT_AVAILABLE)
+            .with_error_message(msg)
+            .with_node_id(BrokerId(-1));
+    }
+
     // Refresh live brokers so FindCoordinator reflects recently stopped/started pods.
     let _ = ctx.registry.refresh_now().await;
 
@@ -364,6 +394,7 @@ pub async fn handle_offset_commit(
             req.group_id.0.as_str(),
             req.generation_id_or_member_epoch,
             req.member_id.as_str(),
+            req.group_instance_id.as_ref().map(|s| s.as_str()),
             entries,
         )
         .await

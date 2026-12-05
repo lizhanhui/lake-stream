@@ -10,37 +10,47 @@ data:
   entrypoint.sh: |
     #!/bin/bash
     set -euo pipefail
+    umask 077
+
+    # Escape backslashes and double quotes for TOML basic string safety without shell re-evaluation (`KBC-008`).
+    escaped_pw="${MYSQL_PASSWORD//\\/\\\\}"
+    escaped_pw="${escaped_pw//\"/\\\"}"
 
     # Stateless Deployment behind a single shared VIP (Kubernetes Service or external NLB):
     # - `advertise_host` registers this pod's internal IP in MySQL for pod-to-pod group forwarding.
     # - `advertise_vip` is the sole endpoint returned to Kafka clients in Metadata / FindCoordinator.
-    ADVERTISE_VIP="{{ .Values.broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) }}"
+    ADVERTISE_VIP={{ .Values.broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) | quote }}
 
-    cat > /tmp/lake-broker.toml <<EOF
+    {
+      cat <<'EOF'
     broker_id = 0
-    cluster_id = "{{ .Values.broker.clusterId }}"
+    cluster_id = {{ .Values.broker.clusterId | quote }}
     bind_ip = "0.0.0.0"
-    advertise_host = "${POD_IP}"
-    kafka_port = {{ .Values.broker.kafkaPort }}
-    advertise_vip = "${ADVERTISE_VIP}"
-    advertise_vip_port = {{ .Values.broker.advertiseVipPort | default .Values.broker.kafkaPort }}
-    health_port = {{ .Values.broker.healthPort }}
-    stream_manager_addrs = ["{{ .Release.Name }}-stream-manager:{{ .Values.streamManager.port }}"]
-    mysql_host = "{{ .Values.mysql.host }}"
-    mysql_port = {{ .Values.mysql.port }}
-    mysql_user = "{{ .Values.mysql.username }}"
-    mysql_password = "${MYSQL_PASSWORD}"
-    mysql_database = "{{ .Values.mysql.database }}"
+    kafka_port = {{ .Values.broker.kafkaPort | int64 }}
+    advertise_vip_port = {{ .Values.broker.advertiseVipPort | default .Values.broker.kafkaPort | int64 }}
+    health_port = {{ .Values.broker.healthPort | int64 }}
+    stream_manager_addrs = [{{ printf "%s-stream-manager:%d" .Release.Name (.Values.streamManager.port | int64) | quote }}]
+    mysql_host = {{ required "mysql.host is required" .Values.mysql.host | quote }}
+    mysql_port = {{ .Values.mysql.port | int64 }}
+    mysql_user = {{ .Values.mysql.username | quote }}
+    mysql_database = {{ .Values.mysql.database | quote }}
     auto_create_topics_enable = {{ .Values.broker.autoCreateTopicsEnable }}
-    default_num_partitions = {{ .Values.broker.defaultNumPartitions }}
-    default_replication_factor = {{ .Values.broker.defaultReplicationFactor }}
-    default_storage_class = {{ .Values.broker.defaultStorageClass }}
-    default_timestamp_type = {{ .Values.broker.defaultTimestampType }}
-    default_retention_ms = {{ .Values.broker.defaultRetentionMs }}
-    max_message_bytes = {{ .Values.broker.maxMessageBytes }}
-    heartbeat_interval_ms = {{ .Values.broker.heartbeatIntervalMs }}
-    broker_ttl_ms = {{ .Values.broker.brokerTtlMs }}
+    default_num_partitions = {{ .Values.broker.defaultNumPartitions | int64 }}
+    default_replication_factor = {{ .Values.broker.defaultReplicationFactor | int64 }}
+    default_storage_class = {{ .Values.broker.defaultStorageClass | int64 }}
+    default_timestamp_type = {{ .Values.broker.defaultTimestampType | int64 }}
+    default_retention_ms = {{ .Values.broker.defaultRetentionMs | int64 }}
+    max_message_bytes = {{ .Values.broker.maxMessageBytes | int64 }}
+    heartbeat_interval_ms = {{ .Values.broker.heartbeatIntervalMs | int64 }}
+    broker_ttl_ms = {{ .Values.broker.brokerTtlMs | int64 }}
+    {{- if .Values.broker.otlpEndpoint }}
+    otlp_endpoint = {{ .Values.broker.otlpEndpoint | quote }}
+    {{- end }}
     EOF
+      printf 'advertise_host = "%s"\n' "${POD_IP}"
+      printf 'advertise_vip = "%s"\n' "${ADVERTISE_VIP}"
+      printf 'mysql_password = "%s"\n' "${escaped_pw}"
+    } > /tmp/lake-broker.toml
 
     exec /app/lake-broker --config /tmp/lake-broker.toml
 {{- end }}

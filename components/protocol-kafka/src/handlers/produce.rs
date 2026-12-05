@@ -28,6 +28,36 @@ pub async fn handle_produce(
         .fetch_add(1, Ordering::Relaxed);
 
     let acks = req.acks;
+    if !(-1..=1).contains(&acks) {
+        let responses = req
+            .topic_data
+            .into_iter()
+            .map(|td| {
+                let partition_responses = td
+                    .partition_data
+                    .into_iter()
+                    .map(|pd| {
+                        build_partition_error(
+                            api_version,
+                            pd.index,
+                            error_codes::INVALID_REQUIRED_ACKS,
+                            Some(format!(
+                                "invalid required acks {acks} (expected -1, 0, or 1)"
+                            )),
+                        )
+                    })
+                    .collect();
+                TopicProduceResponse::default()
+                    .with_name(td.name)
+                    .with_partition_responses(partition_responses)
+            })
+            .collect();
+        return Some(
+            ProduceResponse::default()
+                .with_responses(responses)
+                .with_throttle_time_ms(0),
+        );
+    }
     let topic_futs = req.topic_data.into_iter().map(|td| {
         let ctx = ctx.clone();
         async move {

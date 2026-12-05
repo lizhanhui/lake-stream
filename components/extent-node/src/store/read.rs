@@ -50,7 +50,14 @@ impl ExtentNodeStore {
         };
 
         // Fast path: zero-copy arena wire slice (drop papaya pin guard before any .await).
-        let (stream_found, high_watermark, in_memory_result, evicted_meta) = {
+        let (
+            stream_found,
+            high_watermark,
+            extent_sealed,
+            is_active_primary,
+            in_memory_result,
+            evicted_meta,
+        ) = {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
@@ -63,6 +70,12 @@ impl ExtentNodeStore {
                     };
                     let extent_meta = stream
                         .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()));
+                    let ext_sealed = extent_meta.is_none_or(|(_, _, sealed)| sealed);
+                    let active_primary_now = extent_meta.is_some_and(|(ext_epoch, _, sealed)| {
+                        !sealed
+                            && self.primary_replica_at(stream_id, ext_epoch).is_some()
+                            && !stream.is_epoch_sealed(ext_epoch)
+                    });
 
                     // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
                     // so readers never observe un-quorumed local appends.
@@ -124,9 +137,16 @@ impl ExtentNodeStore {
                     } else {
                         None
                     };
-                    (true, hwm, Some(res), evicted)
+                    (
+                        true,
+                        hwm,
+                        ext_sealed,
+                        active_primary_now,
+                        Some(res),
+                        evicted,
+                    )
                 }
-                None => (false, Offset(max_offset), None, None),
+                None => (false, Offset(max_offset), true, false, None, None),
             }
         };
 
@@ -146,6 +166,8 @@ impl ExtentNodeStore {
                     base_offset,
                     entry_count: emitted_count,
                     high_watermark,
+                    extent_sealed,
+                    is_active_primary,
                 },
                 if wire_slice.is_empty() {
                     None
@@ -248,6 +270,8 @@ impl ExtentNodeStore {
                         base_offset: resp_base_offset,
                         entry_count: emitted.len() as u32,
                         high_watermark,
+                        extent_sealed: true,
+                        is_active_primary: false,
                     },
                     if payload.is_empty() {
                         None
@@ -266,7 +290,21 @@ impl ExtentNodeStore {
     }
 
     pub(crate) fn handle_query_offset(&self, frame: Frame) -> Frame {
-        let stream_id = frame.stream_id();
+        let (request_id, stream_id, require_active_primary) = match &frame.variable_header {
+            VariableHeader::QueryOffset {
+                request_id,
+                stream_id,
+                require_active_primary,
+            } => (*request_id, *stream_id, *require_active_primary),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid QueryOffset frame",
+                    ExtentId(0),
+                );
+            }
+        };
         let guard = self.streams.pin();
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
@@ -281,6 +319,36 @@ impl ExtentNodeStore {
         };
 
         let cur_epoch = stream.epoch();
+        if require_active_primary {
+            // KBC-002: Reject stale/demoted Secondary or sealed Primary routes with NotPrimary
+            // so ClusterClient::query_primary_offset refreshes via StreamManager immediately.
+            let Some(replica) = self.primary_replica_at(stream_id, cur_epoch) else {
+                return Frame::query_offset_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::NotPrimary,
+                    "this extent node is not the active stream primary",
+                );
+            };
+            if stream.is_epoch_sealed(cur_epoch) || stream.active_extent_id().is_none() {
+                return Frame::query_offset_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::NotPrimary,
+                    "stream epoch is sealed on this extent node",
+                );
+            }
+            let offset = stream.quorum_committed_offset(cur_epoch, replica.is_standalone());
+            return Frame::new(
+                VariableHeader::QueryOffsetResp {
+                    request_id,
+                    stream_id,
+                    offset,
+                },
+                None,
+            );
+        }
+
         let offset = match self.primary_replica_at(stream_id, cur_epoch) {
             Some(replica) => stream.quorum_committed_offset(cur_epoch, replica.is_standalone()),
             None => stream.max_offset(),
@@ -288,7 +356,7 @@ impl ExtentNodeStore {
 
         Frame::new(
             VariableHeader::QueryOffsetResp {
-                request_id: frame.request_id(),
+                request_id,
                 stream_id,
                 offset,
             },

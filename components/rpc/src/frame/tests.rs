@@ -121,6 +121,7 @@ fn multiple_frames_in_buffer() {
         VariableHeader::QueryOffset {
             request_id: 99,
             stream_id: StreamId(200),
+            require_active_primary: true,
         },
         None,
     );
@@ -657,6 +658,8 @@ fn read_resp_with_count() {
             base_offset: Offset(0),
             entry_count: 5,
             high_watermark: Offset(42),
+            extent_sealed: false,
+            is_active_primary: true,
         },
         Some(Bytes::from_static(b"messages")),
     );

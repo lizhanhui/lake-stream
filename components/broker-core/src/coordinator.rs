@@ -206,12 +206,39 @@ impl MemberState {
     fn supports_protocol(&self, name: &str) -> bool {
         self.protocols.iter().any(|p| p.name == name)
     }
+
+    /// Notify any blocked JoinGroup / SyncGroup waiters that this static member instance was
+    /// fenced by a newer incarnation (`KBC-004`).
+    fn fail_waiters(&mut self, error_code: i16) {
+        if let Some(tx) = self.awaiting_join.take() {
+            let _ = tx.send(JoinGroupOutput {
+                error_code,
+                generation_id: -1,
+                protocol_type: None,
+                protocol_name: None,
+                leader_id: String::new(),
+                member_id: self.member_id.clone(),
+                members: Vec::new(),
+            });
+        }
+        if let Some(tx) = self.awaiting_sync.take() {
+            let _ = tx.send(SyncGroupOutput {
+                error_code,
+                protocol_type: None,
+                protocol_name: None,
+                assignment: Bytes::new(),
+            });
+        }
+    }
 }
 
 struct GroupEntry {
     group_id: String,
     state: GroupState,
     generation_id: i32,
+    /// Monotonic local snapshot sequence per loaded `GroupEntry` to prevent out-of-order
+    /// concurrent MySQL snapshot overwrites (`KBC-003`).
+    state_version: u64,
     protocol_type: String,
     protocol_name: String,
     leader_id: String,
@@ -237,6 +264,7 @@ impl GroupEntry {
             group_id,
             state: GroupState::Empty,
             generation_id,
+            state_version: 0,
             protocol_type,
             protocol_name: String::new(),
             leader_id: String::new(),
@@ -444,7 +472,8 @@ impl GroupEntry {
         })
     }
 
-    fn snapshot_for_db(&self) -> PersistedGroupSnapshot {
+    fn snapshot_for_db(&mut self) -> PersistedGroupSnapshot {
+        self.state_version += 1;
         let members = self
             .members
             .values()
@@ -461,6 +490,7 @@ impl GroupEntry {
             .collect();
         PersistedGroupSnapshot {
             group_id: self.group_id.clone(),
+            state_version: self.state_version,
             state: self.state,
             generation_id: self.generation_id,
             protocol_type: self.protocol_type.clone(),
@@ -473,6 +503,7 @@ impl GroupEntry {
 
 struct PersistedGroupSnapshot {
     group_id: String,
+    state_version: u64,
     state: GroupState,
     generation_id: i32,
     protocol_type: String,
@@ -497,14 +528,18 @@ struct SweepWork {
     snapshots: Vec<PersistedGroupSnapshot>,
 }
 
+type PersistLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>>;
+
 /// Stateless Classic Consumer Group Coordinator backed by MySQL durability,
-/// incarnation-fenced soft-affinity ownership (`KB-003`), and full member restoration.
+/// incarnation-fenced soft-affinity ownership (`KB-003`), per-group serialized
+/// snapshot persistence (`KBC-003`), and full member restoration.
 pub struct GroupCoordinator {
     store: BrokerMetadataStore,
     registry: Arc<BrokerRegistry>,
     catalog: Arc<TopicCatalog>,
     config: BrokerConfig,
     groups: Arc<Mutex<HashMap<String, GroupEntry>>>,
+    persist_locks: PersistLockMap,
     load_lock: tokio::sync::Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
     sweeper_task: Mutex<Option<JoinHandle<()>>>,
@@ -518,6 +553,7 @@ impl GroupCoordinator {
         config: BrokerConfig,
     ) -> Arc<Self> {
         let groups: Arc<Mutex<HashMap<String, GroupEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+        let persist_locks: PersistLockMap = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let coord = Arc::new(Self {
@@ -526,12 +562,14 @@ impl GroupCoordinator {
             catalog,
             config,
             groups: groups.clone(),
+            persist_locks: persist_locks.clone(),
             load_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
             sweeper_task: Mutex::new(None),
         });
 
         let bg_groups = groups;
+        let bg_persist = persist_locks;
         let bg_store = store;
         let bg_registry = registry;
         let handle = tokio::spawn(async move {
@@ -540,12 +578,12 @@ impl GroupCoordinator {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let work = sweep_groups(&bg_groups, &bg_registry);
+                        let work = sweep_groups(&bg_groups, &bg_persist, &bg_registry);
                         for completion in work.join_completions {
-                            deliver_join_completion(&bg_store, &bg_groups, &bg_registry, completion).await;
+                            deliver_join_completion(&bg_store, &bg_groups, &bg_persist, &bg_registry, completion).await;
                         }
                         for snap in work.snapshots {
-                            if let Err(e) = persist_group_snapshot(&bg_store, &snap).await {
+                            if let Err(e) = persist_group_snapshot_serialized(&bg_persist, &bg_store, &snap).await {
                                 error!(
                                     "broker={} persist swept group '{}' failed (evicting stale in-memory state): {e}",
                                     bg_registry.local().broker_id,
@@ -554,6 +592,7 @@ impl GroupCoordinator {
                                 if let Some(mut evicted) = bg_groups.lock().remove(&snap.group_id) {
                                     evicted.fail_all_waiters(ERR_UNKNOWN_SERVER_ERROR);
                                 }
+                                bg_persist.lock().remove(&snap.group_id);
                             }
                         }
                     }
@@ -591,6 +630,7 @@ impl GroupCoordinator {
             );
             g.fail_all_waiters(ERR_NOT_COORDINATOR);
         }
+        self.persist_locks.lock().remove(group_id);
     }
 
     fn ensure_coordinator(&self, group_id: &str) -> Result<(), BrokerError> {
@@ -801,7 +841,8 @@ impl GroupCoordinator {
                     .map(|p| p.metadata == old_member.metadata_for_protocol(&group.protocol_name))
                     .unwrap_or(false)
             {
-                let old_member = group.members.remove(&old_id).unwrap();
+                let mut old_member = group.members.remove(&old_id).unwrap();
+                old_member.fail_waiters(ERR_FENCED_INSTANCE_ID);
                 let new_member_id = if input.member_id.is_empty() || input.member_id == old_id {
                     format!("{}-{inst_id}-{}", input.client_id, Uuid::new_v4())
                 } else {
@@ -867,7 +908,9 @@ impl GroupCoordinator {
                     if let Some(old_id) = group.static_members.get(inst_id).cloned()
                         && (input.member_id.is_empty() || input.member_id != old_id)
                     {
-                        group.members.remove(&old_id);
+                        if let Some(mut old_member) = group.members.remove(&old_id) {
+                            old_member.fail_waiters(ERR_FENCED_INSTANCE_ID);
+                        }
                         if group.leader_id == old_id {
                             group.leader_id.clear();
                         }
@@ -981,13 +1024,16 @@ impl GroupCoordinator {
         match action {
             JoinAction::StaticFastRejoin(boxed) => {
                 let (out, snap) = *boxed;
-                if let Err(e) = persist_group_snapshot(&self.store, &snap).await {
+                if let Err(e) =
+                    persist_group_snapshot_serialized(&self.persist_locks, &self.store, &snap).await
+                {
                     error!(
                         "broker={} persist static fast-rejoin for group '{}' failed: {e}",
                         self.registry.local().broker_id,
                         snap.group_id
                     );
                     self.groups.lock().remove(&snap.group_id);
+                    self.persist_locks.lock().remove(&snap.group_id);
                     return Err(e);
                 }
                 info!(
@@ -1001,7 +1047,14 @@ impl GroupCoordinator {
             }
             JoinAction::Await { rx, completion } => {
                 if let Some(c) = completion {
-                    deliver_join_completion(&self.store, &self.groups, &self.registry, c).await;
+                    deliver_join_completion(
+                        &self.store,
+                        &self.groups,
+                        &self.persist_locks,
+                        &self.registry,
+                        c,
+                    )
+                    .await;
                 }
                 match rx.await {
                     Ok(out) => Ok(out),
@@ -1179,7 +1232,13 @@ impl GroupCoordinator {
             Action::Immediate(out) => Ok(*out),
             Action::LeaderCommit(commit) => {
                 let commit = *commit;
-                match persist_group_snapshot(&self.store, &commit.snapshot).await {
+                match persist_group_snapshot_serialized(
+                    &self.persist_locks,
+                    &self.store,
+                    &commit.snapshot,
+                )
+                .await
+                {
                     Ok(()) => {
                         info!(
                             "broker={} group='{}' stabilized at gen={} (members={})",
@@ -1200,6 +1259,7 @@ impl GroupCoordinator {
                             commit.snapshot.group_id
                         );
                         self.groups.lock().remove(&commit.snapshot.group_id);
+                        self.persist_locks.lock().remove(&commit.snapshot.group_id);
                         for (tx, _) in commit.follower_deliveries {
                             let _ = tx.send(SyncGroupOutput {
                                 error_code: ERR_UNKNOWN_SERVER_ERROR,
@@ -1363,14 +1423,24 @@ impl GroupCoordinator {
         };
 
         if let Some(c) = completion_to_deliver {
-            deliver_join_completion(&self.store, &self.groups, &self.registry, c).await;
+            deliver_join_completion(
+                &self.store,
+                &self.groups,
+                &self.persist_locks,
+                &self.registry,
+                c,
+            )
+            .await;
         } else if let Some(snap) = snap_to_persist {
-            if let Err(e) = persist_group_snapshot(&self.store, &snap).await {
+            if let Err(e) =
+                persist_group_snapshot_serialized(&self.persist_locks, &self.store, &snap).await
+            {
                 error!(
                     "broker={} persist group '{group_id}' after LeaveGroup failed: {e}",
                     self.registry.local().broker_id
                 );
                 self.groups.lock().remove(group_id);
+                self.persist_locks.lock().remove(group_id);
                 return Err(e);
             }
             info!(
@@ -1387,13 +1457,14 @@ impl GroupCoordinator {
 
     /// Handle Kafka `OffsetCommit` (v2..v9), persisting offsets durably to MySQL.
     ///
-    /// Rejects member-scoped commits (`generation_id >= 0`) when the group is not `Stable`
-    /// (`REBALANCE_IN_PROGRESS`, `KB-007`).
+    /// Enforces strict membership, generation, static instance fencing, and `Stable` state
+    /// (`KB-007`, `KBC-004`).
     pub async fn offset_commit(
         &self,
         group_id: &str,
         generation_id: i32,
         member_id: &str,
+        group_instance_id: Option<&str>,
         entries: Vec<OffsetCommitEntry>,
     ) -> Result<Vec<(String, i32, i16)>, BrokerError> {
         if group_id.is_empty() {
@@ -1405,26 +1476,43 @@ impl GroupCoordinator {
         self.ensure_coordinator(group_id)?;
         self.ensure_group_loaded(group_id).await?;
 
-        // Validate member, generation, and Stable state for member-scoped commits (generation_id >= 0).
-        if generation_id >= 0 {
+        // Validate member, static instance, generation, and group state (`KBC-004`).
+        {
             let guard = self.groups.lock();
             if let Some(group) = guard.get(group_id) {
-                if !member_id.is_empty() && !group.members.contains_key(member_id) {
-                    return Ok(entries
-                        .into_iter()
-                        .map(|e| (e.topic, e.partition, ERR_UNKNOWN_MEMBER_ID))
-                        .collect());
-                }
-                if generation_id != group.generation_id {
+                if generation_id >= 0 {
+                    if let Some(inst) = group_instance_id
+                        && let Some(active_id) = group.static_members.get(inst)
+                        && active_id != member_id
+                    {
+                        return Ok(entries
+                            .into_iter()
+                            .map(|e| (e.topic, e.partition, ERR_FENCED_INSTANCE_ID))
+                            .collect());
+                    }
+                    if member_id.is_empty() || !group.members.contains_key(member_id) {
+                        return Ok(entries
+                            .into_iter()
+                            .map(|e| (e.topic, e.partition, ERR_UNKNOWN_MEMBER_ID))
+                            .collect());
+                    }
+                    if generation_id != group.generation_id {
+                        return Ok(entries
+                            .into_iter()
+                            .map(|e| (e.topic, e.partition, ERR_ILLEGAL_GENERATION))
+                            .collect());
+                    }
+                    if group.state != GroupState::Stable {
+                        return Ok(entries
+                            .into_iter()
+                            .map(|e| (e.topic, e.partition, ERR_REBALANCE_IN_PROGRESS))
+                            .collect());
+                    }
+                } else if !group.members.is_empty() {
+                    // Standalone/admin offset commits (generation_id < 0) are only valid on Empty groups.
                     return Ok(entries
                         .into_iter()
                         .map(|e| (e.topic, e.partition, ERR_ILLEGAL_GENERATION))
-                        .collect());
-                }
-                if group.state != GroupState::Stable {
-                    return Ok(entries
-                        .into_iter()
-                        .map(|e| (e.topic, e.partition, ERR_REBALANCE_IN_PROGRESS))
                         .collect());
                 }
             }
@@ -1701,14 +1789,15 @@ impl GroupCoordinator {
     }
 }
 
-/// Durably persist a Join completion snapshot BEFORE delivering `JoinGroupOutput` to waiters (`KB-003`).
+/// Durably persist a Join completion snapshot BEFORE delivering `JoinGroupOutput` to waiters (`KB-003`, `KBC-003`).
 async fn deliver_join_completion(
     store: &BrokerMetadataStore,
     groups: &Mutex<HashMap<String, GroupEntry>>,
+    persist_locks: &PersistLockMap,
     registry: &BrokerRegistry,
     completion: PendingJoinCompletion,
 ) {
-    match persist_group_snapshot(store, &completion.snapshot).await {
+    match persist_group_snapshot_serialized(persist_locks, store, &completion.snapshot).await {
         Ok(()) => {
             info!(
                 "broker={} group='{}' completed join phase (gen={}, leader='{}', members={})",
@@ -1729,6 +1818,7 @@ async fn deliver_join_completion(
                 completion.snapshot.group_id
             );
             groups.lock().remove(&completion.snapshot.group_id);
+            persist_locks.lock().remove(&completion.snapshot.group_id);
             for (tx, out) in completion.deliveries {
                 let _ = tx.send(JoinGroupOutput {
                     error_code: ERR_UNKNOWN_SERVER_ERROR,
@@ -1748,6 +1838,7 @@ async fn deliver_join_completion(
 /// session timeouts, and coordinator ownership handoff.
 fn sweep_groups(
     groups: &Mutex<HashMap<String, GroupEntry>>,
+    persist_locks: &PersistLockMap,
     registry: &BrokerRegistry,
 ) -> SweepWork {
     let now = Instant::now();
@@ -1772,6 +1863,7 @@ fn sweep_groups(
             );
             g.fail_all_waiters(ERR_NOT_COORDINATOR);
         }
+        persist_locks.lock().remove(&gid);
     }
 
     for group in guard.values_mut() {
@@ -1923,6 +2015,29 @@ async fn load_persisted_members(
             }
         })
         .collect())
+}
+
+/// Serialize all MySQL snapshot commits per `group_id` and drop superseded snapshots
+/// (`snap.state_version <= committed_version`) so concurrent Join/Sync/Leave/sweeper writes
+/// never overwrite newer state out of order or trigger InnoDB gap-lock deadlocks (`KBC-003`).
+async fn persist_group_snapshot_serialized(
+    persist_locks: &PersistLockMap,
+    store: &BrokerMetadataStore,
+    snap: &PersistedGroupSnapshot,
+) -> Result<(), BrokerError> {
+    let lock = {
+        let mut map = persist_locks.lock();
+        map.entry(snap.group_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0u64)))
+            .clone()
+    };
+    let mut committed_version = lock.lock().await;
+    if snap.state_version <= *committed_version {
+        return Ok(());
+    }
+    persist_group_snapshot(store, snap).await?;
+    *committed_version = snap.state_version;
+    Ok(())
 }
 
 async fn persist_group_snapshot(

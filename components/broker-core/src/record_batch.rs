@@ -134,6 +134,19 @@ pub fn parse_and_validate_record_batches(
             }
             .fail();
         }
+        // KBC-009: Transactions and control batches are not supported in MVP.
+        if (attributes & (1 << 4)) != 0 {
+            return InvalidRecordBatchSnafu {
+                message: "transactional RecordBatch is not supported in MVP",
+            }
+            .fail();
+        }
+        if (attributes & (1 << 5)) != 0 {
+            return InvalidRecordBatchSnafu {
+                message: "control RecordBatch is not allowed on Produce",
+            }
+            .fail();
+        }
 
         let last_offset_delta = i32::from_be_bytes(
             slice[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
@@ -152,9 +165,9 @@ pub fn parse_and_validate_record_batches(
                 .try_into()
                 .unwrap(),
         );
-        if record_count < 0 {
+        if record_count <= 0 {
             return InvalidRecordBatchSnafu {
-                message: format!("negative recordsCount {record_count}"),
+                message: format!("invalid recordsCount {record_count} (must be >= 1)"),
             }
             .fail();
         }

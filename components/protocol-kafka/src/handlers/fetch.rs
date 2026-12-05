@@ -28,17 +28,20 @@ struct ResolvedFetchPartition {
     target: Result<(Arc<TopicInfo>, StreamId), i16>,
 }
 
-/// Handle Kafka `FetchRequest` (v4..v16).
+/// Handle Kafka `FetchRequest` (v4..v13).
 ///
 /// Supports:
-/// - Topic resolution by `topic` name (v4..v12) and `topic_id` UUID (v13..v16)
+/// - Topic resolution by `topic` name (v4..v12) and `topic_id` UUID (v13)
 /// - `min_bytes` + `max_wait_ms` long-polling via local `PartitionNotifier` watch channels
-///   (sub-millisecond wakeup for local Produce) with bounded 50ms cross-broker polling fallback
-/// - KIP-74 byte budgeting (always returning at least one batch on the first non-empty partition)
+///   (sub-millisecond wakeup for local Produce) with HWM-gated cross-broker polling to avoid
+///   redundant payload reads during partial `min_bytes` waits (`KBC-009`)
+/// - KIP-74 byte budgeting with per-connection partition rotation (`KBC-009`) and real
+///   `high_watermark` / `log_start_offset` on byte-capped partitions (`KB2-001`)
 pub async fn handle_fetch(
     ctx: &Arc<BrokerContext>,
     api_version: i16,
     req: FetchRequest,
+    rotation: usize,
 ) -> FetchResponse {
     ctx.metrics
         .fetch_requests_total
@@ -109,10 +112,18 @@ pub async fn handle_fetch(
         })
         .collect();
 
-    loop {
-        let (per_topic_parts, total_bytes, has_error) =
-            execute_fetch_pass(ctx, api_version, &resolved, topic_headers.len(), max_bytes).await;
+    let mut last_pass = execute_fetch_pass(
+        ctx,
+        api_version,
+        &resolved,
+        topic_headers.len(),
+        max_bytes,
+        rotation,
+    )
+    .await;
 
+    loop {
+        let (_, total_bytes, has_error, ref last_hwms) = last_pass;
         let satisfied = total_bytes >= min_bytes
             || min_bytes == 0
             || has_error
@@ -120,6 +131,12 @@ pub async fn handle_fetch(
             || Instant::now() >= deadline;
 
         if satisfied {
+            let (per_topic_parts, emitted_bytes, _, _) = last_pass;
+            // KBC-009: Increment fetch_bytes_total once on the final emitted response.
+            ctx.metrics
+                .fetch_bytes_total
+                .fetch_add(emitted_bytes as u64, Ordering::Relaxed);
+
             let responses = topic_headers
                 .into_iter()
                 .zip(per_topic_parts)
@@ -143,16 +160,86 @@ pub async fn handle_fetch(
             return resp;
         }
 
-        // Wait for either any subscribed local partition to advance, or the cross-broker poll tick / deadline.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_slice = remaining.min(CROSS_BROKER_POLL_INTERVAL);
-        let woken = await_any_watcher(&mut watchers, wait_slice).await;
-        if woken {
+        // Wait until either a local append notifies us, a remote broker advances HWM, or deadline arrives.
+        let mut hwm_advanced = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_slice = remaining.min(CROSS_BROKER_POLL_INTERVAL);
+            if await_any_watcher(&mut watchers, wait_slice).await {
+                ctx.metrics
+                    .fetch_long_poll_wakeups_total
+                    .fetch_add(1, Ordering::Relaxed);
+                hwm_advanced = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            // KBC-009: Avoid re-reading/patching partial payloads on every 50ms tick when no
+            // new records have arrived; only re-run execute_fetch_pass if any partition's HWM moved.
+            if any_hwm_advanced(ctx, &resolved, last_hwms).await {
+                hwm_advanced = true;
+                break;
+            }
+        }
+
+        if hwm_advanced {
+            last_pass = execute_fetch_pass(
+                ctx,
+                api_version,
+                &resolved,
+                topic_headers.len(),
+                max_bytes,
+                rotation,
+            )
+            .await;
+        } else {
+            // Deadline elapsed with no new writes: return the already-collected `last_pass`
+            // directly without issuing a redundant ExtentNode read (`KBC-009`).
+            let (per_topic_parts, emitted_bytes, _, _) = last_pass;
             ctx.metrics
-                .fetch_long_poll_wakeups_total
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_bytes_total
+                .fetch_add(emitted_bytes as u64, Ordering::Relaxed);
+            let responses = topic_headers
+                .into_iter()
+                .zip(per_topic_parts)
+                .map(|((topic_name, topic_id), partitions)| {
+                    let mut tr = FetchableTopicResponse::default().with_partitions(partitions);
+                    if api_version >= 13 {
+                        tr = tr.with_topic_id(topic_id);
+                    } else {
+                        tr = tr.with_topic(topic_name);
+                    }
+                    tr
+                })
+                .collect();
+            let mut resp = FetchResponse::default()
+                .with_throttle_time_ms(0)
+                .with_responses(responses);
+            if api_version >= 7 {
+                resp = resp.with_error_code(error_codes::NONE).with_session_id(0);
+            }
+            return resp;
         }
     }
+}
+
+async fn any_hwm_advanced(
+    ctx: &Arc<BrokerContext>,
+    resolved: &[ResolvedFetchPartition],
+    prev_hwms: &[i64],
+) -> bool {
+    for (idx, item) in resolved.iter().enumerate() {
+        let Ok((_, sid)) = &item.target else {
+            continue;
+        };
+        if let Ok((_, hwm)) = ctx.log_manager.partition_bounds(*sid).await
+            && hwm > prev_hwms[idx]
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn execute_fetch_pass(
@@ -161,12 +248,18 @@ async fn execute_fetch_pass(
     resolved: &[ResolvedFetchPartition],
     num_topics: usize,
     max_bytes: usize,
-) -> (Vec<Vec<PartitionData>>, usize, bool) {
-    let mut per_topic: Vec<Vec<PartitionData>> = (0..num_topics).map(|_| Vec::new()).collect();
+    rotation: usize,
+) -> (Vec<Vec<PartitionData>>, usize, bool, Vec<i64>) {
+    let n = resolved.len();
+    let mut results_by_slot: Vec<Option<PartitionData>> = (0..n).map(|_| None).collect();
+    let mut hwms_by_slot: Vec<i64> = vec![-1; n];
     let mut total_bytes: usize = 0;
     let mut has_error = false;
 
-    for item in resolved {
+    let start = if n > 0 { rotation % n } else { 0 };
+    for step in 0..n {
+        let slot = (start + step) % n;
+        let item = &resolved[slot];
         match &item.target {
             Err(code) => {
                 has_error = true;
@@ -179,7 +272,7 @@ async fn execute_fetch_pass(
                 if api_version >= 5 {
                     pd = pd.with_log_start_offset(-1);
                 }
-                per_topic[item.topic_idx].push(pd);
+                results_by_slot[slot] = Some(pd);
             }
             Ok((topic, stream_id)) => {
                 // If total response budget is already exhausted after returning >= 1 batch,
@@ -188,6 +281,7 @@ async fn execute_fetch_pass(
                 if total_bytes >= max_bytes && total_bytes > 0 {
                     let pd = match ctx.log_manager.partition_bounds(*stream_id).await {
                         Ok((log_start_offset, high_watermark)) => {
+                            hwms_by_slot[slot] = high_watermark;
                             let mut pd = PartitionData::default()
                                 .with_partition_index(item.partition_index)
                                 .with_error_code(error_codes::NONE)
@@ -216,7 +310,7 @@ async fn execute_fetch_pass(
                             pd
                         }
                     };
-                    per_topic[item.topic_idx].push(pd);
+                    results_by_slot[slot] = Some(pd);
                     continue;
                 }
 
@@ -233,6 +327,7 @@ async fn execute_fetch_pass(
                     Ok(res) => {
                         let rec_len = res.records.len();
                         total_bytes += rec_len;
+                        hwms_by_slot[slot] = res.high_watermark;
                         let mut pd = PartitionData::default()
                             .with_partition_index(item.partition_index)
                             .with_error_code(error_codes::NONE)
@@ -245,7 +340,7 @@ async fn execute_fetch_pass(
                         if api_version >= 4 {
                             pd = pd.with_aborted_transactions(Some(Vec::new()));
                         }
-                        per_topic[item.topic_idx].push(pd);
+                        results_by_slot[slot] = Some(pd);
                     }
                     Err(e) => {
                         if matches!(
@@ -277,14 +372,21 @@ async fn execute_fetch_pass(
                         if api_version >= 5 {
                             pd = pd.with_log_start_offset(-1);
                         }
-                        per_topic[item.topic_idx].push(pd);
+                        results_by_slot[slot] = Some(pd);
                     }
                 }
             }
         }
     }
 
-    (per_topic, total_bytes, has_error)
+    let mut per_topic: Vec<Vec<PartitionData>> = (0..num_topics).map(|_| Vec::new()).collect();
+    for (slot, item) in resolved.iter().enumerate() {
+        if let Some(pd) = results_by_slot[slot].take() {
+            per_topic[item.topic_idx].push(pd);
+        }
+    }
+
+    (per_topic, total_bytes, has_error, hwms_by_slot)
 }
 
 async fn await_any_watcher(

@@ -61,8 +61,8 @@ CREATE TABLE broker_group_member (
     client_host          VARCHAR(255) NOT NULL DEFAULT '',
     session_timeout_ms   INT NOT NULL DEFAULT 30000,
     rebalance_timeout_ms INT NOT NULL DEFAULT 60000,
-    subscription_meta    BLOB NULL,
-    assignment           BLOB NULL,
+    subscription_meta    MEDIUMBLOB NULL,
+    assignment           MEDIUMBLOB NULL,
     PRIMARY KEY (group_id, member_id),
     CONSTRAINT fk_bgm_group FOREIGN KEY (group_id)
         REFERENCES broker_consumer_group(group_id) ON DELETE CASCADE

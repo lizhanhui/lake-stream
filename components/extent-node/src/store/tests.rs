@@ -236,6 +236,7 @@ async fn append_read_query_offset() {
                 VariableHeader::QueryOffset {
                     request_id: 20,
                     stream_id: sid,
+                    require_active_primary: false,
                 },
                 None,
             ),
@@ -1624,6 +1625,7 @@ async fn concurrent_multi_stream_appends() {
                     VariableHeader::QueryOffset {
                         request_id: 0,
                         stream_id: sid,
+                        require_active_primary: false,
                     },
                     None,
                 ),
@@ -1816,6 +1818,7 @@ async fn concurrent_readers_and_writers_different_streams() {
                     VariableHeader::QueryOffset {
                         request_id: 0,
                         stream_id: sid,
+                        require_active_primary: false,
                     },
                     None,
                 ),
@@ -1833,6 +1836,7 @@ async fn concurrent_readers_and_writers_different_streams() {
                     VariableHeader::QueryOffset {
                         request_id: 0,
                         stream_id: sid,
+                        require_active_primary: false,
                     },
                     None,
                 ),
@@ -1916,6 +1920,7 @@ async fn concurrent_appends_same_stream() {
                 VariableHeader::QueryOffset {
                     request_id: 0,
                     stream_id: sid,
+                    require_active_primary: false,
                 },
                 None,
             ),
@@ -6924,6 +6929,7 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
                 VariableHeader::QueryOffset {
                     request_id: 3,
                     stream_id,
+                    require_active_primary: true,
                 },
                 None,
             ),
@@ -6984,6 +6990,7 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
                 VariableHeader::QueryOffset {
                     request_id: 5,
                     stream_id,
+                    require_active_primary: true,
                 },
                 None,
             ),
@@ -7063,4 +7070,168 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
     assert!(!del_resp.is_error_response());
     assert!(store.streams.pin().get(&stream_id).is_none());
     assert!(store.replicas.pin().get(&stream_id).is_none());
+}
+
+/// Regression test for `KBC-002`: `QueryOffset { require_active_primary: true }` returns
+/// `NotPrimary` on both a Secondary replica and a sealed former Primary, and `ReadResp` reports
+/// `is_active_primary = false` once an extent is sealed so brokers invalidate stale caches.
+#[tokio::test]
+async fn query_offset_require_active_primary_rejects_secondary_and_sealed_primary() {
+    let store = Arc::new(ExtentNodeStore::new());
+    let stream_id = StreamId(778);
+
+    // 1. Register as Secondary (role = ROLE_SECONDARY) at epoch 1.
+    let reg_sec = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: common::types::ROLE_SECONDARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 2,
+                epoch: Epoch(1),
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::CreateTime,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64 * 1024,
+                    max_capacity: 64 * 1024,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec![],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg_sec, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+
+    // Strict primary QueryOffset on a Secondary MUST fail with NotPrimary!
+    let qo_sec = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::QueryOffset {
+                    request_id: 2,
+                    stream_id,
+                    require_active_primary: true,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(qo_sec.is_error_response());
+    assert_eq!(qo_sec.error_code(), ErrorCode::NotPrimary as u16);
+
+    // 2. Promote to Primary at epoch 2, then seal epoch 2 -> must return NotPrimary & is_active_primary=false!
+    let reg_pri = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 3,
+            extent_id: ExtentId(2),
+            role: common::types::ROLE_PRIMARY,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(2),
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::CreateTime,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 64 * 1024,
+                    max_capacity: 64 * 1024,
+                    scale_factor: 1,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: vec![],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg_pri, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+
+    // Seal epoch 2 via SealExtentNodePrepare.
+    let seal = Frame::new(
+        VariableHeader::SealExtentNodePrepare {
+            request_id: 4,
+            stream_id,
+            epoch: Epoch(2),
+            extent_id_from: ExtentId(2),
+            start_offset: 0,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(seal, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+
+    let qo_sealed = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::QueryOffset {
+                    request_id: 5,
+                    stream_id,
+                    require_active_primary: true,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(qo_sealed.is_error_response());
+    assert_eq!(qo_sealed.error_code(), ErrorCode::NotPrimary as u16);
+
+    let rd_sealed = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 6,
+                    stream_id,
+                    extent_id: ExtentId(2),
+                    offset: Offset(0),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 64 * 1024,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    match rd_sealed.variable_header {
+        VariableHeader::ReadResp {
+            extent_sealed,
+            is_active_primary,
+            ..
+        } => {
+            assert!(extent_sealed);
+            assert!(!is_active_primary);
+        }
+        other => panic!("expected ReadResp, got {other:?}"),
+    }
 }

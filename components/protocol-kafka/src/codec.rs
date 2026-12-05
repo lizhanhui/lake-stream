@@ -1,82 +1,179 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use std::time::Duration;
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::ResponseHeader;
 use kafka_protocol::protocol::Encodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::forward::INTERNAL_FORWARD_MAGIC;
 
-/// Outcome of reading the very first 4-byte prefix on a newly accepted Kafka TCP connection.
-pub enum FirstRead {
-    Eof,
-    /// Peer sent [`INTERNAL_FORWARD_MAGIC`] indicating a 1-hop broker-to-broker forwarded request.
+/// Maximum per-read incremental reservation chunk (64 KiB) to prevent upfront OOM
+/// allocations when an untrusted client advertises a huge `frame_len` (`KBC-007`).
+const READ_CHUNK_RESERVE_BYTES: usize = 64 * 1024;
+
+/// Outcome of decoding from a [`KafkaFrameReader`].
+pub enum DecodedItem {
+    /// Peer sent [`INTERNAL_FORWARD_MAGIC`] indicating a 1-hop broker-to-broker forwarded stream.
     ForwardedHop,
-    /// Standard Kafka client request frame.
+    /// Complete Kafka wire frame payload (excluding its leading 4-byte length prefix).
     Frame(Bytes),
 }
 
-/// Read the first 4 bytes on a connection: detect [`INTERNAL_FORWARD_MAGIC`] for 1-hop loop
-/// prevention (`KB2-002`), otherwise parse the normal length-prefixed Kafka frame.
-pub async fn read_first_kafka_frame<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
+/// Cancellation-safe, incremental Kafka TCP frame reader (`KBC-001`, `KBC-007`).
+///
+/// Owns a persistent `BytesMut` buffer outside `tokio::select!`. Socket reads use
+/// `AsyncReadExt::read_buf` (which is cancellation-safe in Tokio) with bounded `<= 64 KiB`
+/// reservations, so:
+/// 1. Dropping a `read_more` future mid-select never loses already-received bytes.
+/// 2. Advertising a 100 MiB frame header and stalling does not allocate 100 MiB upfront.
+pub struct KafkaFrameReader {
+    buf: BytesMut,
     max_request_bytes: usize,
-) -> std::io::Result<FirstRead> {
-    let mut prefix = [0u8; 4];
-    match reader.read_exact(&mut prefix).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(FirstRead::Eof),
-        Err(e) => return Err(e),
-    }
-
-    if prefix == INTERNAL_FORWARD_MAGIC {
-        return Ok(FirstRead::ForwardedHop);
-    }
-
-    read_kafka_frame_body(reader, prefix, max_request_bytes)
-        .await
-        .map(FirstRead::Frame)
+    first_item: bool,
+    partial_since: Option<Instant>,
 }
 
-/// Read a single length-prefixed Kafka wire frame (`[len: u32 BE][payload]`).
+impl KafkaFrameReader {
+    pub fn new(max_request_bytes: usize) -> Self {
+        Self {
+            buf: BytesMut::with_capacity(8 * 1024),
+            max_request_bytes,
+            first_item: true,
+            partial_since: None,
+        }
+    }
+
+    /// Synchronously attempt to decode the next complete item already buffered in RAM.
+    ///
+    /// Returns `Ok(None)` when more socket bytes are needed.
+    pub fn try_decode(&mut self) -> std::io::Result<Option<DecodedItem>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+
+        let prefix: [u8; 4] = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
+        if self.first_item && prefix == INTERNAL_FORWARD_MAGIC {
+            self.buf.advance(4);
+            self.first_item = false;
+            self.partial_since = if self.buf.is_empty() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+            return Ok(Some(DecodedItem::ForwardedHop));
+        }
+
+        let frame_len = u32::from_be_bytes(prefix) as usize;
+        if frame_len < 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("kafka frame too short: {frame_len} bytes"),
+            ));
+        }
+        if frame_len > self.max_request_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "kafka frame length {frame_len} exceeds limit {}",
+                    self.max_request_bytes
+                ),
+            ));
+        }
+
+        let total = 4usize.checked_add(frame_len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "kafka frame length overflow",
+            )
+        })?;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+
+        self.buf.advance(4);
+        let frame = self.buf.split_to(frame_len).freeze();
+        self.first_item = false;
+        self.partial_since = if self.buf.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        Ok(Some(DecodedItem::Frame(frame)))
+    }
+
+    /// Read more bytes from `reader` into the persistent buffer (100% cancellation-safe).
+    ///
+    /// Returns `Ok(0)` on clean EOF.
+    pub async fn read_more<R: AsyncReadExt + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<usize> {
+        // Reserve incrementally (never pre-allocate an unverified 100 MiB frame).
+        let target_reserve = if self.buf.len() >= 4 {
+            let prefix = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
+            if self.first_item && prefix == INTERNAL_FORWARD_MAGIC {
+                READ_CHUNK_RESERVE_BYTES
+            } else {
+                let frame_len = u32::from_be_bytes(prefix) as usize;
+                let needed = 4usize
+                    .saturating_add(frame_len)
+                    .saturating_sub(self.buf.len());
+                needed.clamp(4096, READ_CHUNK_RESERVE_BYTES)
+            }
+        } else {
+            8 * 1024
+        };
+
+        if self.buf.capacity() - self.buf.len() < target_reserve {
+            self.buf.reserve(target_reserve);
+        }
+        let n = reader.read_buf(&mut self.buf).await?;
+        if n > 0 && self.partial_since.is_none() {
+            self.partial_since = Some(Instant::now());
+        }
+        Ok(n)
+    }
+
+    /// Returns true if an incomplete frame is currently buffered.
+    pub fn has_partial_bytes(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    /// Deadline by which the currently buffered partial frame must complete (`KBC-007`).
+    pub fn partial_deadline(&self, timeout: Duration) -> Option<Instant> {
+        if timeout.is_zero() {
+            return None;
+        }
+        self.partial_since.map(|since| since + timeout)
+    }
+}
+
+/// Read a single length-prefixed Kafka wire frame (`[len: u32 BE][payload]`) incrementally
+/// without upfront `frame_len` zeroing (`KBC-007`).
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
 pub async fn read_kafka_frame<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     max_request_bytes: usize,
 ) -> std::io::Result<Option<Bytes>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut fr = KafkaFrameReader::new(max_request_bytes);
+    fr.first_item = false;
+    loop {
+        if let Some(DecodedItem::Frame(frame)) = fr.try_decode()? {
+            return Ok(Some(frame));
+        }
+        let n = fr.read_more(reader).await?;
+        if n == 0 {
+            if fr.has_partial_bytes() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-frame",
+                ));
+            }
+            return Ok(None);
+        }
     }
-
-    read_kafka_frame_body(reader, len_buf, max_request_bytes)
-        .await
-        .map(Some)
-}
-
-async fn read_kafka_frame_body<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    len_buf: [u8; 4],
-    max_request_bytes: usize,
-) -> std::io::Result<Bytes> {
-    let frame_len = u32::from_be_bytes(len_buf) as usize;
-    if frame_len < 4 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("kafka frame too short: {frame_len} bytes"),
-        ));
-    }
-    if frame_len > max_request_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("kafka frame length {frame_len} exceeds limit {max_request_bytes}"),
-        ));
-    }
-
-    let mut body = BytesMut::zeroed(frame_len);
-    reader.read_exact(&mut body).await?;
-    Ok(body.freeze())
 }
 
 /// Write a pre-framed Kafka response buffer (`[len: u32 BE][header][body]`).
@@ -113,7 +210,7 @@ mod tests {
     use kafka_protocol::protocol::Decodable;
 
     #[tokio::test]
-    async fn frame_roundtrip_and_limit() {
+    async fn frame_roundtrip_limit_and_incremental_allocation() {
         let resp = ApiVersionsResponse::default()
             .with_error_code(0)
             .with_api_keys(vec![
@@ -144,10 +241,30 @@ mod tests {
         with_magic.extend_from_slice(&INTERNAL_FORWARD_MAGIC);
         with_magic.extend_from_slice(&framed);
         let mut mslice: &[u8] = &with_magic;
+        let mut fr = KafkaFrameReader::new(1024);
+        fr.read_more(&mut mslice).await.unwrap();
         assert!(matches!(
-            read_first_kafka_frame(&mut mslice, 1024).await.unwrap(),
-            FirstRead::ForwardedHop
+            fr.try_decode().unwrap(),
+            Some(DecodedItem::ForwardedHop)
         ));
-        assert!(read_kafka_frame(&mut mslice, 1024).await.unwrap().is_some());
+        assert!(matches!(
+            fr.try_decode().unwrap(),
+            Some(DecodedItem::Frame(_))
+        ));
+
+        // KBC-007: Advertising a 50 MiB frame and stalling after 16 bytes does NOT allocate 50 MiB!
+        let mut slowloris = BytesMut::new();
+        slowloris.put_u32(50 * 1024 * 1024);
+        slowloris.extend_from_slice(&[0u8; 16]);
+        let mut sslice: &[u8] = &slowloris;
+        let mut fr_slow = KafkaFrameReader::new(100 * 1024 * 1024);
+        fr_slow.read_more(&mut sslice).await.unwrap();
+        assert!(fr_slow.try_decode().unwrap().is_none());
+        assert!(fr_slow.has_partial_bytes());
+        assert!(
+            fr_slow.buf.capacity() <= 256 * 1024,
+            "must not pre-allocate 50 MiB upfront (capacity={})",
+            fr_slow.buf.capacity()
+        );
     }
 }

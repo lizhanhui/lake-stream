@@ -186,4 +186,111 @@ spec:
         {{- end }}
       {{- end }}
     {{- end }}
+{{- if .Values.broker.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-broker
+  labels:
+    {{- include "lake-stream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: lake-broker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: lake-broker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Kafka client traffic + peer broker pod-to-pod group forwarding
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.broker.kafkaPort }}
+      {{- if eq (.Values.broker.serviceType | default "ClusterIP") "ClusterIP" }}
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.networkPolicy.clientNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.clientNamespaceSelector | nindent 12 }}
+        {{- end }}
+      {{- end }}
+    {{- if gt (int .Values.broker.healthPort) 0 }}
+    # Internal Prometheus /metrics & probe scrapes only
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.broker.healthPort }}
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- range .Values.networkPolicy.metricsCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+  egress:
+    # DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # RPC to StreamManager
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: stream-manager
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.port }}
+    # RPC to ExtentNodes
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: extent-node
+      ports:
+        - protocol: TCP
+          port: {{ .Values.extentNode.port }}
+    # Peer lake-broker pod-to-pod group coordinator forwarding
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: lake-broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.kafkaPort }}
+    # External MySQL metadata store
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.mysql.port }}
+      {{- if .Values.networkPolicy.mysqlCidrs }}
+      to:
+        {{- range .Values.networkPolicy.mysqlCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- if or .Values.broker.otlpEndpoint .Values.networkPolicy.otlpCidrs }}
+    # OpenTelemetry OTLP traces egress
+    - ports:
+        {{- range .Values.networkPolicy.otlpPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      {{- if .Values.networkPolicy.otlpCidrs }}
+      to:
+        {{- range .Values.networkPolicy.otlpCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+{{- end }}
 {{- end }}
