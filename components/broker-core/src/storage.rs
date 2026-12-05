@@ -312,34 +312,55 @@ impl PartitionLogManager {
             let req_max_bytes = remaining_bytes.min(u32::MAX as usize) as u32;
 
             let cached_ext = { cache.read().find_covering_extent(cursor) };
-            let (records, ext_state, ext_epoch, resp_hwm, reached_tail) = match cached_ext {
-                Some(ext) => {
-                    self.metrics
-                        .extent_cache_hits_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    match self
-                        .cluster_client
-                        .read_extent_bounded(
-                            stream_id,
-                            &ext,
-                            Offset(cursor),
-                            MAX_FETCH_ENTRIES_PER_READ,
-                            req_max_bytes,
-                        )
-                        .await
-                    {
-                        Ok((recs, hwm, tail)) => {
-                            // Detect autonomous within-epoch rollover on cached Active extent:
-                            // Primary sealed `ext` and advanced onto `ext + 1`, so `ext` returned
-                            // empty while Primary's stream HWM is strictly above `cursor`.
-                            let rollover_detected = ext.state == ExtentState::Active
-                                && recs.is_empty()
-                                && hwm.0 > cursor;
-                            if rollover_detected
-                                || (ext.state == ExtentState::Active
+            let (records, is_live_active_primary, ext_epoch, resp_hwm, reached_tail) =
+                match cached_ext {
+                    Some(ext) => {
+                        self.metrics
+                            .extent_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        match self
+                            .cluster_client
+                            .read_extent_bounded(
+                                stream_id,
+                                &ext,
+                                Offset(cursor),
+                                MAX_FETCH_ENTRIES_PER_READ,
+                                req_max_bytes,
+                            )
+                            .await
+                        {
+                            Ok((recs, hwm, tail, is_active_primary)) => {
+                                // Detect autonomous within-epoch rollover or post-seal read on a cached
+                                // Active extent: if `!is_active_primary`, evict stale `active_extent`
+                                // immediately and never trust its node-local `hwm` as authoritative.
+                                let rollover_detected = ext.state == ExtentState::Active
                                     && recs.is_empty()
-                                    && cursor > hwm.0)
-                            {
+                                    && hwm.0 > cursor;
+                                if rollover_detected
+                                    || (ext.state == ExtentState::Active
+                                        && recs.is_empty()
+                                        && cursor > hwm.0)
+                                {
+                                    cache.write().invalidate_extent(ext.extent_id);
+                                    self.seek_and_read(
+                                        stream_id,
+                                        &cache,
+                                        cursor,
+                                        req_max_bytes,
+                                        out.is_empty(),
+                                    )
+                                    .await?
+                                } else {
+                                    if ext.state == ExtentState::Active && !is_active_primary {
+                                        cache.write().invalidate_extent(ext.extent_id);
+                                    }
+                                    let live_active =
+                                        ext.state == ExtentState::Active && is_active_primary;
+                                    (recs, live_active, ext.epoch.0 as i32, hwm, tail)
+                                }
+                            }
+                            Err(_) => {
+                                // Replica died, extent flushed/evicted, or stale metadata: refresh via Seek.
                                 cache.write().invalidate_extent(ext.extent_id);
                                 self.seek_and_read(
                                     stream_id,
@@ -349,29 +370,14 @@ impl PartitionLogManager {
                                     out.is_empty(),
                                 )
                                 .await?
-                            } else {
-                                (recs, ext.state, ext.epoch.0 as i32, hwm, tail)
                             }
                         }
-                        Err(_) => {
-                            // Replica died, extent flushed/evicted, or stale metadata: refresh via Seek.
-                            cache.write().invalidate_extent(ext.extent_id);
-                            self.seek_and_read(
-                                stream_id,
-                                &cache,
-                                cursor,
-                                req_max_bytes,
-                                out.is_empty(),
-                            )
-                            .await?
-                        }
                     }
-                }
-                None => {
-                    self.seek_and_read(stream_id, &cache, cursor, req_max_bytes, out.is_empty())
-                        .await?
-                }
-            };
+                    None => {
+                        self.seek_and_read(stream_id, &cache, cursor, req_max_bytes, out.is_empty())
+                            .await?
+                    }
+                };
 
             // KB2-004: Keep cached leader_epoch monotonic so historical extent reads never lower it.
             let batch_epoch = if ext_epoch > 0 {
@@ -380,7 +386,7 @@ impl PartitionLogManager {
             } else {
                 max_observed_epoch
             };
-            if ext_state == ExtentState::Active {
+            if is_live_active_primary {
                 authoritative_hwm = Some(resp_hwm.0);
             }
 
@@ -457,16 +463,7 @@ impl PartitionLogManager {
         cursor: u64,
         req_max_bytes: u32,
         is_first_hop: bool,
-    ) -> Result<
-        (
-            Vec<common::types::StreamRecord>,
-            ExtentState,
-            i32,
-            Offset,
-            bool,
-        ),
-        BrokerError,
-    > {
+    ) -> Result<(Vec<common::types::StreamRecord>, bool, i32, Offset, bool), BrokerError> {
         self.metrics
             .extent_cache_misses_total
             .fetch_add(1, Ordering::Relaxed);
@@ -478,7 +475,7 @@ impl PartitionLogManager {
         {
             Ok(ext_info) => {
                 cache.write().record_extent(ext_info.clone());
-                let (recs, hwm, tail) = self
+                let (recs, hwm, tail, is_active_primary) = self
                     .cluster_client
                     .read_extent_bounded(
                         stream_id,
@@ -488,7 +485,11 @@ impl PartitionLogManager {
                         req_max_bytes,
                     )
                     .await?;
-                Ok((recs, ext_info.state, ext_info.epoch.0 as i32, hwm, tail))
+                if ext_info.state == ExtentState::Active && !is_active_primary {
+                    cache.write().invalidate_extent(ext_info.extent_id);
+                }
+                let live_active = ext_info.state == ExtentState::Active && is_active_primary;
+                Ok((recs, live_active, ext_info.epoch.0 as i32, hwm, tail))
             }
             Err(StorageError::InvalidOffset { .. }) => {
                 let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
@@ -497,7 +498,7 @@ impl PartitionLogManager {
                 if cursor == hwm && cursor >= trim {
                     return Ok((
                         Vec::new(),
-                        ExtentState::Active,
+                        true,
                         cache.read().leader_epoch.max(1),
                         Offset(hwm),
                         true,
@@ -506,7 +507,7 @@ impl PartitionLogManager {
                 if !is_first_hop {
                     return Ok((
                         Vec::new(),
-                        ExtentState::Active,
+                        true,
                         cache.read().leader_epoch.max(1),
                         Offset(hwm),
                         true,

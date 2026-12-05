@@ -2126,6 +2126,11 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
         default_replication_factor: 1,
         default_storage_class: 1,
         frame_read_timeout_ms: 350,
+        // Tight 8 KiB in-flight request budget (`< 16 * 3.1 KiB = ~50 KiB`) exercises
+        // `in_flight_byte_sem` exhaustion on a single pipelined socket to verify that
+        // waiting for permits never blocks `in_flight.next()` from draining & releasing permits!
+        max_in_flight_request_bytes: 8 * 1024,
+        max_request_bytes: 8 * 1024,
         ..Default::default()
     })
     .await
@@ -2212,10 +2217,152 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
     }
     writer_task.await.unwrap();
 
-    // 2. Slowloris partial-frame timeout: send 50 MiB length prefix + 16 bytes and stall (`KBC-007`).
+    // 2. Single-socket burst exceeding `max_in_flight_request_bytes` (8 KiB budget vs 8 * ~3.2 KiB = ~26 KiB
+    //    written in one burst BEFORE reading any response): verifies `pending_frame` + `tokio::select!`
+    //    semaphore acquisition never blocks `in_flight.next()` from draining & releasing permits!
+    {
+        let burst_reqs = 8i32;
+        let mut burst_stream = TcpStream::connect(&addr).await.unwrap();
+        burst_stream.set_nodelay(true).unwrap();
+        let req_hdr_ver = ApiKey::Produce.request_header_version(9);
+        let payload = "b".repeat(3000);
+        let mut all_frames = BytesMut::new();
+        for i in 0..burst_reqs {
+            let batch = encode_batch(&[(2000 + i as i64, "k", &payload)], Compression::None);
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("pipelined-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(9)
+                .with_correlation_id(200 + i)
+                .with_client_id(Some(StrBytes::from_static_str("burst-writer")));
+            let mut frame = BytesMut::new();
+            frame.put_u32(0);
+            hdr.encode(&mut frame, req_hdr_ver).unwrap();
+            req.encode(&mut frame, 9).unwrap();
+            let flen = (frame.len() - 4) as u32;
+            frame[0..4].copy_from_slice(&flen.to_be_bytes());
+            all_frames.extend_from_slice(&frame);
+        }
+        burst_stream.write_all(&all_frames).await.unwrap();
+        burst_stream.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for i in 0..burst_reqs {
+                let mut lbuf = [0u8; 4];
+                burst_stream.read_exact(&mut lbuf).await.unwrap();
+                let rlen = u32::from_be_bytes(lbuf) as usize;
+                let mut body = BytesMut::zeroed(rlen);
+                burst_stream.read_exact(&mut body).await.unwrap();
+                let mut rbuf = body.freeze();
+                let rhdr = ResponseHeader::decode(&mut rbuf, resp_hdr_ver).unwrap();
+                assert_eq!(rhdr.correlation_id, 200 + i);
+                let presp = ProduceResponse::decode(&mut rbuf, 9).unwrap();
+                assert_eq!(presp.responses[0].partition_responses[0].error_code, 0);
+            }
+        })
+        .await
+        .expect("byte-budget backpressured burst must drain without self-deadlock");
+    }
+
+    // 3. Pipeline > MAX_IN_FLIGHT_PER_CONN (34 frames) behind a 600ms long-poll Fetch (> 350ms
+    //    frame_read_timeout_ms): verifies server-side pipeline backpressure pauses the Slowloris
+    //    timer instead of falsely disconnecting a healthy client!
+    {
+        let mut bp_stream = TcpStream::connect(&addr).await.unwrap();
+        bp_stream.set_nodelay(true).unwrap();
+        let mut buf = BytesMut::new();
+
+        // Frame #0: long-poll Fetch waiting 600ms (> 350ms frame_read_timeout_ms) for unreachable min_bytes.
+        let f_hdr = RequestHeader::default()
+            .with_request_api_key(ApiKey::Fetch as i16)
+            .with_request_api_version(12)
+            .with_correlation_id(300)
+            .with_client_id(Some(StrBytes::from_static_str("bp-client")));
+        let f_req = FetchRequest::default()
+            .with_max_wait_ms(600)
+            .with_min_bytes(1024 * 1024)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("pipelined-topic")))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(24) // at current HWM -> waits full 600ms
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ]);
+        let mut f_frame = BytesMut::new();
+        f_frame.put_u32(0);
+        f_hdr
+            .encode(&mut f_frame, ApiKey::Fetch.request_header_version(12))
+            .unwrap();
+        f_req.encode(&mut f_frame, 12).unwrap();
+        let flen = (f_frame.len() - 4) as u32;
+        f_frame[0..4].copy_from_slice(&flen.to_be_bytes());
+        buf.extend_from_slice(&f_frame);
+
+        // Frames #1..=33: 33 ApiVersions requests buffered right behind Frame #0 (total = 34 > 32).
+        for idx in 1..=33i32 {
+            let av_hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::ApiVersions as i16)
+                .with_request_api_version(3)
+                .with_correlation_id(300 + idx)
+                .with_client_id(Some(StrBytes::from_static_str("bp-client")));
+            let mut av_frame = BytesMut::new();
+            av_frame.put_u32(0);
+            av_hdr
+                .encode(&mut av_frame, ApiKey::ApiVersions.request_header_version(3))
+                .unwrap();
+            ApiVersionsRequest::default()
+                .encode(&mut av_frame, 3)
+                .unwrap();
+            let alen = (av_frame.len() - 4) as u32;
+            av_frame[0..4].copy_from_slice(&alen.to_be_bytes());
+            buf.extend_from_slice(&av_frame);
+        }
+        bp_stream.write_all(&buf).await.unwrap();
+        bp_stream.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Read Fetch response (corr=300) + 33 ApiVersions responses (corr=301..=333).
+            for expected_corr in 300..=333i32 {
+                let mut lbuf = [0u8; 4];
+                bp_stream.read_exact(&mut lbuf).await.unwrap();
+                let rlen = u32::from_be_bytes(lbuf) as usize;
+                let mut body = BytesMut::zeroed(rlen);
+                bp_stream.read_exact(&mut body).await.unwrap();
+                let mut rbuf = body.freeze();
+                let hdr_ver = if expected_corr == 300 {
+                    ApiKey::Fetch.response_header_version(12)
+                } else {
+                    0
+                };
+                let rhdr = ResponseHeader::decode(&mut rbuf, hdr_ver).unwrap();
+                assert_eq!(rhdr.correlation_id, expected_corr);
+            }
+        })
+        .await
+        .expect("backpressured complete frames must not trigger false Slowloris timeout");
+    }
+
+    // 4. Genuine Slowloris partial-frame timeout: send 4 KiB length prefix (<= 8 KiB max_request_bytes)
+    //    + 16 bytes and stall -> must close after ~350ms `frame_read_timeout_ms` (`KBC-007`).
+    let slow_t0 = Instant::now();
     let mut slow = TcpStream::connect(&addr).await.unwrap();
     let mut slow_bytes = BytesMut::new();
-    slow_bytes.put_u32(50 * 1024 * 1024);
+    slow_bytes.put_u32(4 * 1024);
     slow_bytes.extend_from_slice(&[0u8; 16]);
     slow.write_all(&slow_bytes).await.unwrap();
     slow.flush().await.unwrap();
@@ -2223,6 +2370,10 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
     let closed = tokio::time::timeout(Duration::from_secs(3), slow.read(&mut probe))
         .await
         .expect("broker must close slowloris connection on partial frame read timeout");
+    assert!(
+        slow_t0.elapsed() >= Duration::from_millis(250),
+        "slowloris close must come from partial-frame timer (~350ms), not frame-size rejection"
+    );
     assert!(
         matches!(closed, Ok(0) | Err(_)),
         "expected EOF/reset from slowloris timeout, got {closed:?}"
@@ -2400,8 +2551,39 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
     }
 
-    // 4. Broker 1 (with stale active_extent + stale route pointing at alive old Primary) must NOT
-    //    stall at offset 5 on Fetch(5) or freeze at 5 on ListOffsets(-1) (`KBC-002`)!
+    // 4. Broker 1 (with stale active_extent + stale route pointing at alive old Primary) must:
+    //    (a) publish live HWM (10, NOT 5!) even on a non-empty byte-capped Fetch(0) served from
+    //        the newly-sealed Epoch 1 extent,
+    //    (b) NOT stall at offset 5 on Fetch(5), and
+    //    (c) NOT freeze at 5 on ListOffsets(-1) (`KBC-002`)!
+    let capped_stale_fetch: FetchResponse = b1
+        .call(
+            ApiKey::Fetch,
+            12,
+            &FetchRequest::default()
+                .with_max_wait_ms(0)
+                .with_min_bytes(0)
+                .with_max_bytes(10)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("migrate-topic")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(10),
+                        ]),
+                ]),
+        )
+        .await;
+    let capped_pd = &capped_stale_fetch.responses[0].partitions[0];
+    assert_eq!(capped_pd.error_code, 0);
+    assert_eq!(
+        capped_pd.high_watermark, 10,
+        "byte-capped Fetch on newly-sealed cached Active extent must publish live HWM (10), not old Primary's (5)"
+    );
+    assert!(!capped_pd.records.as_ref().unwrap().is_empty());
+
     let lo_after: ListOffsetsResponse = b1
         .call(
             ApiKey::ListOffsets,
