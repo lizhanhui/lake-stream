@@ -98,7 +98,10 @@ pub(crate) struct AppendJob {
     pub entry_count: u32,
     /// Single-entry logical `offset_span` (ignored when `entry_count > 0`).
     pub offset_span: u32,
-    /// Single-entry timestamp (`0` = `LogAppendTime`, `> 0` = `CreateTime`; ignored when `entry_count > 0`).
+    /// Single-entry client-supplied timestamp in Unix epoch milliseconds
+    /// (ignored when `entry_count > 0`). Interpretation is governed by the
+    /// stream's `TimestampType` (`LogAppendTime` overwrites with Primary clock;
+    /// `CreateTime` preserves verbatim, including `0`).
     pub timestamp_ms: u64,
     pub payload: Bytes,
     /// Channel back to the client connection for sending response frames.

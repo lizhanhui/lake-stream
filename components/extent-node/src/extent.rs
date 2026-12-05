@@ -380,14 +380,35 @@ impl SparseExtentIndex {
 
     /// Find the first span `k` in `first_span..=last_span` whose per-span max
     /// `time_index[k] >= target_ts`.
+    ///
+    /// - When `monotonic` is `true` (all `LogAppendTime` extents and monotonic
+    ///   `CreateTime` extents), per-span maxima are guaranteed non-decreasing so
+    ///   binary search runs in `O(log S)` (`<= 16` steps even on 256 MiB extents).
+    /// - When `monotonic` is `false` (out-of-order `CreateTime`), falls back to
+    ///   a linear walk over `first_span..=last_span`.
     #[inline]
     fn first_span_ge_timestamp(
         &self,
         first_span: usize,
         last_span: usize,
         target_ts: u64,
+        monotonic: bool,
     ) -> Option<usize> {
-        (first_span..=last_span).find(|&k| self.time_entry(k) >= target_ts)
+        if monotonic {
+            let mut lo = first_span;
+            let mut hi = last_span + 1;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.time_entry(mid) < target_ts {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo <= last_span).then_some(lo)
+        } else {
+            (first_span..=last_span).find(|&k| self.time_entry(k) >= target_ts)
+        }
     }
 }
 
@@ -456,8 +477,8 @@ pub struct Extent {
     /// True as long as every committed entry's timestamp was monotonically non-decreasing.
     ts_monotonic: AtomicBool,
 
-    /// 4 KiB byte-sparse dual index mapping logical offsets and prefix-max timestamps
-    /// to arena byte positions.
+    /// 4 KiB byte-sparse dual index mapping logical offsets and per-span maximum
+    /// timestamps to arena byte positions.
     index: SparseExtentIndex,
 
     /// Bitmap of extent lifecycle flags (AtomicU16).
@@ -1688,10 +1709,11 @@ impl Extent {
         let last_span = self.index.floor_span(last_rel, idx_len)?;
 
         let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
+        let monotonic = self.ts_monotonic.load(Ordering::Acquire);
         let mut span_idx = first_span;
         while let Some(candidate_span) = self
             .index
-            .first_span_ge_timestamp(span_idx, last_span, target_ts)
+            .first_span_ge_timestamp(span_idx, last_span, target_ts, monotonic)
         {
             let (anchor_rel, anchor_bp) = self.index.offset_entry(candidate_span);
             let mut pos = anchor_bp as usize;

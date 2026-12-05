@@ -22,6 +22,10 @@ The unit of replication and the unit of S3 flush. A stream is composed of an ord
 - **S3** (0, default): Sealed extents are uploaded to S3 by the Primary. Eviction from memory only after the extent is flushed (uploaded). Data is durable in S3.
 - **Memory** (1): Sealed extents are NOT uploaded to S3. Eviction happens when the `cache_extents` limit is reached — oldest sealed extents are dropped from memory. Data is lost after eviction (acceptable for ephemeral/transient workloads).
 
+**Timestamp Type** — Each stream has an immutable `timestamp_type` policy set at creation time (mirroring Kafka's `message.timestamp.type`):
+- **LogAppendTime** (0, default): Primary always stamps monotonic server time (`max(unix_now_ms(), stream.last_timestamp_ms)`, seeded across epochs from `MAX(extent.max_timestamp)`), overwriting any client-supplied value.
+- **CreateTime** (1): Primary stores client-supplied timestamps verbatim (including Unix epoch `0` and out-of-order values) with zero header rewrites on batch ingest.
+
 ### Seal-and-New
 
 When a trigger fires (size threshold, time interval, node failure, or **extent full**):
@@ -44,7 +48,7 @@ For **client timeout or failure recovery**: the `SEAL_STREAM_MANAGER` opcode (0x
 1. **Stream Epoch**: Each stream has an epoch. Within an epoch, the replica set (Primary + Secondaries) is fixed. SM only bumps the epoch on failure recovery or rebalancing.
 
 2. **Autonomous Creation & Quorum-Gated Lifecycle**: When the Primary's active extent fills up, the **stream-level leader** (pipelined group commit) handles the hot-path transition inline (~20 µs):
-   - Seals the current extent locally (atomic `limit` store) and sends `ForwardChecksum` inline on the FIFO downstream channel
+   - Seals the current extent locally (atomic `limit_offset` store) and sends `ForwardChecksum` inline on the FIFO downstream channel
    - Immediately creates a successor extent with the next sequential ID (same replica set, same epoch) and retries the triggering append — **the client never sees an error and hot writes never stall**
    - Secondaries create the within-epoch successor via `ForwardInitExtent` ahead of the successor's first `ForwardBatch`
    - Registers a `PendingSealBarrier` in `AckQueue`: once write quorum (`Primary + RF/2 Secondaries`) covers `[start_offset, end_offset)` (immediate for `RF = 1`), the Primary marks `FLAG_QUORUM_SEALED` and sends an ACKed `UpdateExtentSealed` RPC (with explicit `start_offset`) to SM; only upon receiving `UpdateExtentAck { epoch_active: true }` does it mark `FLAG_SM_SEAL_ACKED` and enqueue the extent to `s3_flusher`
@@ -177,7 +181,7 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 
 **Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, zero-split in-place metadata decoding, and zero-copy scatter-gather (`writev`) bulk payload transmission.
 
-- **Write-path batching**: `AppendBatch` / `AppendBatchAck` carry contiguous arena-formatted records (`[len: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
+- **Write-path batching**: `AppendBatch` / `AppendBatchAck` carry contiguous universal 16-byte-framed entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and `append_entries()`, and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`, which dispatches coalesced waiter timestamps via `AppendBatchAck.timestamp_type`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
 - **Management & operational RPCs**: `DescribeStream` (`0x30`), `DescribeExtent` (`0x32`), `Seek` (`0x34`), `SeekTimestamp` (`0x36`), `DescribeNode` (`0x38`), `IsolateNode` (`0x3A`), and `UnisolateNode` (`0x3C`) provide full stream/extent/node inspection and scheduled node isolation over the same TCP listener.
 
 [Frame Format](frame-format.md) specifies the exact wire layout, FlatBuffers schema (`components/rpc/flatbuffers/protocol.fbs`), and per-opcode message variants.
@@ -211,7 +215,7 @@ lake-stream/                           (Workspace root)
     │
     ├── common/                        -- Base types, config, errors (sqlx, serde, toml, nix)
     │   └── src/lib.rs
-    │       ├── types.rs               -- StreamId, ExtentId, Offset, Opcode, ErrorCode, NodeState, ExtentState
+    │       ├── types.rs               -- StreamId, ExtentId, Offset, Opcode, ErrorCode, StorageClass, TimestampType, NodeState, ExtentState
     │       ├── config.rs              -- ExtentNodeConfig, StreamManagerConfig
     │       ├── errors.rs              -- Error types and conversions
     │       └── hasher.rs              -- IdentityBuildHasher for StreamId maps
@@ -234,32 +238,36 @@ lake-stream/                           (Workspace root)
     ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client)
     │   └── src/
     │       ├── lib.rs                 -- run(): Extent Node bootstrap, heartbeat to Stream Manager
-    │       ├── extent.rs              -- Extent: in-memory buffer + state machine (Active/Sealed/Flushed)
+    │       ├── extent.rs              -- Extent: in-memory buffer + SparseExtentIndex + state machine (Active/Sealed/Flushed)
     │       ├── stream.rs              -- Stream: ordered extent list, active extent tracking, seal-and-new
+    │       ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /metrics server
     │       ├── store/                 -- ExtentNodeStore: split into focused submodules
     │       │   ├── mod.rs             -- ExtentNodeStore struct, construction, accessors, RequestHandler dispatch
     │       │   ├── types.rs           -- ExtentUpdate, ReplicaInfo, AppendJob
     │       │   ├── append.rs          -- Write/append path, pipelined group commit, seal_and_create
-    │       │   ├── forward.rs         -- Replication receive: Forward, ForwardInitExtent, ForwardChecksum, ForwardFlushed
+    │       │   ├── forward.rs         -- Replication receive: Forward, ForwardBatch, ForwardInitExtent, ForwardChecksum, ForwardFlushed
     │       │   ├── register.rs        -- RegisterExtent handler (SM → EN)
-    │       │   ├── read.rs            -- Read (hot memory + S3 cold fallback) and QueryOffset handlers
+    │       │   ├── read.rs            -- Read (hot memory + S3 cold fallback), QueryOffset, and LookupTimestamp handlers
     │       │   ├── seal.rs            -- Seal, ReportExtents, FlushExtent, build_seal_predecessor_payload
+    │       │   ├── shutdown.rs        -- SIGTERM self-isolation, quorum-safe local seal, and S3 flush drain
     │       │   └── tests.rs           -- Unit tests for store operations
     │       ├── stream_manager_client.rs -- StreamManagerClient: RAII heartbeat + ordered request-response UpdateExtent* RPCs (with UpdateExtentAck retry & shutdown barrier)
     │       ├── downstream.rs          -- DownstreamPool: sharded per-node-addr TCP for broadcast forwarding & off-lock PendingSealBarrier completion
     │       ├── ack_queue.rs           -- AckQueue: per-stream quorum tracking (lives on Stream via OnceLock), PendingAck, PendingSealBarrier, timeout expiry
     │       ├── s3.rs                  -- S3Client: aws-sdk-s3 wrapper with range reads and multipart upload
-    │       ├── s3_codec.rs            -- S3 extent file codec: chunk-compressed encode/decode with sparse index
+    │       ├── s3_codec.rs            -- S3 extent file codec (v4 SST): byte-targeted Data Blocks + dual sparse indices + 128B footer
     │       ├── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
-    │       └── s3_reader.rs           -- S3 cold reader: range requests + bounded concurrent LRU header/chunk cache
+    │       └── s3_reader.rs           -- S3 cold reader: range requests + bounded concurrent LRU footer/block cache
     │
     └── stream-manager/                -- Stream Manager library (depends: common, rpc, server, client)
         └── src/
             ├── lib.rs                 -- run(): Stream Manager bootstrap, accept connections
             ├── store.rs               -- StreamManagerStore: request handler, seal_extent_node, notify_extent
+            ├── isolate.rs             -- Graceful node isolation (Planned/Panic), evacuation, and drain-safety checks
             ├── metadata.rs            -- MySQL metadata operations (sqlx): streams, extents, replicas, nodes
+            ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /cluster/drain-safe, /metrics
             ├── allocator.rs           -- Extent placement: primary-balanced load scoring + hierarchical (AZ -> placement group -> host) replica spreading
-            └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection
+            └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection, drain evacuation, and RF re-expansion
 ```
 
 **Dependency Graph**:
@@ -375,16 +383,17 @@ Entries are self-contained: a reader can walk forward from any byte position by 
 ```
 Extent Arena (pre-allocated contiguous buffer, configurable size):
 
-  ┌─────────────────────────────────────────────────────────────┐
-  │  [len|payload][len|payload][len|payload][   free space   ]  │
-  │  ^                                     ^                    │
-  │  0                               write_cursor               │
-  └─────────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  [len|ts|span|payload][len|ts|span|payload][...][   free space   ]  │
+  │  ^                                         ^                        │
+  │  0                                   write_cursor                   │
+  └─────────────────────────────────────────────────────────────────────┘
 
-  write_cursor    : AtomicU64 — byte offset of next free slot
-  record_count    : AtomicU64 — number of records (sequence counter)
-  committed_seq   : AtomicU64 — all records with seq < committed_seq are readable
-  committed_bytes : AtomicU64 — byte position up to which all records are fully written
+  write_cursor     : AtomicU64 — byte offset of next free slot
+  entry_count      : AtomicU64 — number of stored entries (<= logical offset span)
+  committed_offset : AtomicU64 — exclusive logical end offset (start_offset + sum(offset_span))
+  committed_bytes  : AtomicU64 — byte position up to which all entries are fully written
+  limit_offset     : AtomicU64 — sealed exclusive logical end offset (LIMIT_OPEN = u64::MAX)
 
 Stream-level (not per-extent):
   in_flight       : AtomicU64 — leader election counter (0 = idle)
@@ -396,7 +405,7 @@ Stream-level (not per-extent):
 ```
 Writer A arrives at stream: in_flight.fetch_add(1) → prev=0 → LEADER
   ├─ try_append_active(payload_A)
-  │   ├─ append_inner on active extent → OK
+  │   ├─ append_entry on active extent → OK
   │   └─ return (AppendResult, extent_id)
   ├─ broadcast Forward (if RF≥2) or send AppendAck (if RF=1)
   ├─ in_flight.fetch_sub(1) → remaining=3 → drain batch
@@ -426,9 +435,9 @@ Detailed steps:
 
 1. **Stream-level leader election**: `stream.in_flight.fetch_add(1, Acquire)`. If `prev == 0`, the thread is the **active writer** for the entire stream (fast path). If `prev > 0`, an active writer exists — push `AppendJob` to the stream's channel and return immediately (slow path).
 
-2. **Single-writer append** (`try_append_active` → `append_inner`): The leader uses plain `load`/`store` on `write_cursor` and `record_count` (no `fetch_add`). Same memcpy as before. Direct `store` of `committed_bytes`, index entry, and `committed_seq` — no spin-wait needed since there's only one writer.
+2. **Single-writer append** (`try_append_active` → `append_entry` / `append_entries_batch`): The leader uses plain `load`/`store` on `write_cursor` and `entry_count` (no `fetch_add`). Direct `store` of `committed_bytes`, timestamp bounds, `SparseExtentIndex` entries, and `committed_offset` (Release) — no spin-wait needed since there's only one writer.
 
-3. **Extent-full transition** (inline, within leader's turn): If `append_inner` returns `ExtentFull`, the leader drops the shared RwLock ref, acquires an exclusive ref, calls `seal_and_create_next()`, re-acquires shared ref, retries. All within the same leader turn — no re-election, no race. Followers queued during the transition are processed on the new extent.
+3. **Extent-full transition** (inline, within leader's turn): If `append_entry` returns `ExtentFull`, the leader drops the shared RwLock ref, acquires an exclusive ref, calls `seal_and_create_next()`, re-acquires shared ref, retries. All within the same leader turn — no re-election, no race. Followers queued during the transition are processed on the new extent.
 
 4. **Replication / ACK**: After append, the leader checks `ReplicaInfo`:
    - **RF=1 / standalone / no replica**: Send immediate `AppendAck` via `response_tx`.
@@ -463,7 +472,7 @@ Each extent maintains a compact, heap-allocated, lock-free **4 KiB byte-sparse d
 2. Walk at most **4 KiB** of contiguous arena headers (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) to find the floor-aligned containing entry `(base_offset, byte_pos)` where `base_offset <= offset < base_offset + offset_span`.
 3. Slice up to `max_entries` entries strictly below `max_offset` and `max_bytes`, returning zero-copy `Bytes` slices with `ReadResp.base_offset = base_offset`.
 
-**Timestamp lookup (`lookup_timestamp_in_range`):** Locate `[first_span..=last_span]` via `offset_index`, walk per-span max `time_index[first_span..=last_span]` skipping spans with `time_index[k] < target_ts` without touching arena bytes, and linearly scan only the qualifying 4 KiB span(s) bounded by `[lo_offset, readable_end)` (at most 2 spans / `<= 8 KiB` even when `lo_offset` lands mid-span under out-of-order `CreateTime`) — exact for both `LogAppendTime` and out-of-order `CreateTime`.
+**Timestamp lookup (`lookup_timestamp_in_range`):** Locate `[first_span..=last_span]` via `offset_index`; when `ts_monotonic` is `true` (all `LogAppendTime` and monotonic `CreateTime` extents), binary-search per-span max `time_index[first_span..=last_span]` in `O(log S)` (`<= 16` steps), otherwise walk `time_index[first_span..=last_span]` linearly skipping spans with `time_index[k] < target_ts` without touching arena bytes; then linearly scan only the qualifying 4 KiB span(s) bounded by `[lo_offset, readable_end)` (at most 2 spans / `<= 8 KiB` even when `lo_offset` lands mid-span under out-of-order `CreateTime`).
 
 #### Adaptive Extent Capacity
 
@@ -479,7 +488,7 @@ See [adaptive-capacity.md](adaptive-capacity.md) for the full scaling model, dec
 
 #### Seal
 
-Sealing sets `limit` atomically. On explicit SM `SealExtentNodePrepare`, the store layer waits for `in_flight == 0` (leader has finished draining), reads the final `record_count`, and defers S3 flush until Phase 2 `SealExtentNodeCommit` delivers SM's authoritative offset.
+Sealing sets `limit_offset` atomically. On explicit SM `SealExtentNodePrepare`, the store layer waits for `in_flight == 0` (leader has finished draining), reads the final `committed_offset`, and defers S3 flush until Phase 2 `SealExtentNodeCommit` delivers SM's authoritative offset.
 
 On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`), local rollover remains non-blocking (~20 µs) so hot writes proceed immediately onto the successor extent; however, emitting `UpdateExtentSealed` to Stream Manager and enqueuing the sealed extent to `s3_flusher` are gated off the hot path by `AckQueue`'s `PendingSealBarrier` until write quorum (`Primary + RF/2 Secondaries`) covers `[start_offset, end_offset)` and SM returns `UpdateExtentAck { epoch_active: true }`. Consequently, every autonomously `Sealed` or `Flushed` extent recorded in MySQL is guaranteed by quorum intersection to exist on surviving Secondaries. When the Primary is unavailable during recovery, Stream Manager derives the recoverable seal offset from Secondary responses using intersecting quorum order statistics.
 
@@ -487,13 +496,13 @@ On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`),
 
 | Property | Guarantee |
 |----------|----------|
-| Offset uniqueness | Single writer assigns sequences via plain `load`/`store` — no contention |
-| No overlap | Single writer advances `write_cursor` — each record occupies a disjoint region |
-| Read consistency | `committed_bytes` advances in-order; readers see a gap-free prefix |
+| Offset uniqueness | Single writer assigns contiguous logical offset ranges via plain `load`/`store` — no contention |
+| No overlap | Single writer advances `write_cursor` — each entry occupies a disjoint region |
+| Read consistency | `committed_bytes` and `committed_offset` advance in-order; readers see a gap-free prefix |
 | Zero-copy reads | `Bytes::slice` into the arena buffer; no allocation or copy |
-| S3 flush | Sealed extent records encoded into chunk-compressed S3 format; uploaded by Primary (normal) or SM-delegated secondary (DR) |
+| S3 flush | Sealed extent entries encoded into byte-targeted v4 SST format; uploaded by Primary (normal) or SM-delegated secondary (DR) |
 | No mutex on hot path | Leader election uses a single `fetch_add`; followers push to unbounded channel |
-| O(1) random read | Internal extent index resolves offset→byte_pos; no sequential walk needed |
+| Fast random read | 4 KiB byte-sparse `SparseExtentIndex` resolves floor-aligned `offset → byte_pos` in `O(log S)` + `<= 4 KiB` walk (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) |
 | Scalable under contention | Followers delegate to leader, eliminating cache-line bouncing |
 
 ### Failure Handling
@@ -552,9 +561,9 @@ Extent data is stored in S3 using a chunk-compressed format designed for random-
 
 The key uses offset ranges (not extent IDs) to support future compaction of small extents into merged objects.
 
-**Canonical vs partial key**: The **canonical key** uses the SM-authoritative `(start_offset, end_offset)` from the extent metadata — this is the key that SM and readers expect. A **partial key** uses the replica's actual local `(start_offset, min(end_offset, local_count))` when the replica has fewer records than the canonical end_offset (e.g., a secondary that didn't receive all forwards before seal). Only canonical uploads (where local count >= SM end_offset) trigger `UpdateExtentFlushed` notification to SM. Partial uploads are stored for data recovery but do not transition the extent to Flushed.
+**Canonical vs partial key**: The **canonical key** uses the SM-authoritative `(start_offset, end_offset)` from the extent metadata — this is the key that SM and readers expect. A **partial key** uses the replica's actual local `(start_offset, min(end_offset, local_end_offset))` when the replica has fewer offsets than the canonical `end_offset` (e.g., a secondary that didn't receive all forwards before seal). Only canonical uploads (where `local_end_offset >= end_offset`) trigger `UpdateExtentFlushed` notification to SM. Partial uploads are stored for data recovery but do not transition the extent to Flushed.
 
-**`encode_extent_range`**: Encodes records in the range `[start, min(end_offset, local_count))` — the replica writes what it has, never padding or fabricating missing records.
+**`encode_extent_range`**: Encodes entries in `[start_offset, min(end_offset, local_end_offset))` — the replica writes what it has, never padding or fabricating missing entries.
 
 ```
 <beginning_of_file> (byte 0)
@@ -570,7 +579,7 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │    uncompressed: B × [rel_offset: u32 BE][block_offset: u64 BE]          │
 │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 │  Time Index Block (sparse .timeindex):                                   │
-│    uncompressed: B × [max_timestamp_ms: u64 BE]                          │
+│    uncompressed: B × [block_max_timestamp_ms: u64 BE]                    │
 │    stored:       [entries][compression: u8][crc32: u32 BE]               │
 │  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
 ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes, v4) ────────────┤
@@ -655,20 +664,26 @@ No data is lost because all durable state lives in MySQL. The failover window (d
 ### Offset & Timestamp Translation
 
 ```
-read(stream, offset=1050, count=10)
+read(stream, offset=1050, max_entries=10)
   -> Find extent where start_offset <= 1050 < end_offset
-  -> local_offset = 1050 - start_offset
-  -> Read StreamRecord { offset, timestamp_ms, payload } from extent (memory or S3)
+  -> Floor-align to containing entry (base_offset <= 1050 < base_offset + offset_span)
+  -> Read StreamRecord { offset, offset_span, timestamp_ms, payload } from extent (memory or S3)
 
 lookup_timestamp(stream, target_ts)
   -> Fast path (cached Primary EN, 1 RTT, 0 MySQL/S3):
        EN LookupTimestamp(stream, target_ts, extent_id=None)
        If target_ts > evicted_max_timestamp_ms (MQTT hot/idle SUBSCRIBE):
-         binary-search in-memory extents up to quorum frontier -> { offset, matched_timestamp_ms }
+         scan in-memory extents up to quorum frontier using per-span max time_index (<= 2 spans / <= 8 KiB) -> { offset, matched_timestamp_ms }
   -> Historical / cold fallback:
-       SM SeekTimestamp(stream, target_ts) -> earliest Sealed/Flushed extent with max_timestamp >= target_ts
-       If target_ts <= extent.first_timestamp: return (start_offset, first_timestamp) immediately (0 EN/S3)
-       Else EN LookupTimestamp(stream, target_ts, extent_id, s3_key) -> binary search RAM or S3 v4 SST footer + TimeIndexBlock + single Data Block
+       SM SeekTimestamp(stream, target_ts) inside one REPEATABLE READ consistent snapshot
+         -> earliest retained Sealed/Flushed extent with max_timestamp >= target_ts (or Active fallback)
+       If Sealed/Flushed and target_ts <= extent.first_timestamp (and start_offset >= trim_offset):
+         return (start_offset, first_timestamp) immediately (0 EN/S3)
+       Else if Sealed/Flushed:
+         EN LookupTimestamp(stream, target_ts, extent_id, s3_key)
+           -> per-span max RAM scan or S3 v4 SST footer + per-block max TimeIndexBlock (<= 1 Data Block GET when block-aligned/monotonic, <= 2 mid-block out-of-order)
+       Else (Active fallback):
+         Primary EN LookupTimestamp with min_offset = max(trim_offset, active.start_offset)
 ```
 
 See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete timestamp specification.
@@ -718,7 +733,7 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 | Object storage API | S3-compatible | Widest ecosystem (AWS, MinIO, Ceph, Alibaba OSS S3-compat) |
 | Replication protocol | Broadcast replication with quorum ACK | O(1) hop latency (vs O(N) for chain), tolerates minority failures, simple parallel fan-out |
 | Durability before S3 | Pure in-memory N-way (typically 2-way) | Low latency; single-node failure tolerated; S3 flush bounds risk |
-| Stream concurrency | Stream-level pipelined group commit with leader election, lock-free arena with internal compressed index for O(1) reads | Single active writer per stream eliminates cache-line bouncing; extent-full transition is inline (no re-election); followers delegate via channel; batch drain amortizes cost; no mutex on hot path |
+| Stream concurrency | Stream-level pipelined group commit with leader election, lock-free arena with 4 KiB byte-sparse dual index (`SparseExtentIndex`) for floor-aligned variable-stride reads & timestamp lookups | Single active writer per stream eliminates cache-line bouncing; extent-full transition is inline (no re-election); followers delegate via channel; batch drain amortizes cost; no mutex on hot path |
 | Stream Manager metadata store | MySQL (sqlx) | Reuses existing infra; metadata ops are infrequent (per-extent, not per-message) |
 | Consistency model | Seal-and-new (WAS) | Separates consistency (sealed extent) from availability (new extent) |
 | Seal-and-new readiness | SM eagerly registers Primary + all Secondaries in parallel via `RegisterExtent` (1 RTT) before `primary_ready = 1`; `ForwardInitExtent` is within-epoch rollover only | Guarantees full replica RAM membership before writes start; eliminates `has_primary_state` and absent-stream `Ok(start_offset)` fabrication; skips `ForwardInitExtent` on the first write of each epoch |

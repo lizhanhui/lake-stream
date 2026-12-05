@@ -4015,10 +4015,7 @@ impl MetadataStore {
             return Ok(false);
         }
 
-        // Preserve existing Sealed timestamps if caller passed (0, 0) (e.g. legacy
-        // flush metadata without timestamps), while still allowing legitimate
-        // CreateTime extents with first_timestamp = 0 and max_timestamp > 0.
-        let has_nonzero_ts = first_timestamp_ms > 0 || max_timestamp_ms > 0;
+        let is_non_empty = end_offset > start_offset;
         let committed_flushed = match extent_state {
             ExtentState::Sealed => {
                 sqlx::query(
@@ -4029,9 +4026,9 @@ impl MetadataStore {
                 )
                 .bind(ExtentState::Flushed.as_u8())
                 .bind(s3_key)
-                .bind(has_nonzero_ts)
+                .bind(is_non_empty)
                 .bind(first_timestamp_ms)
-                .bind(has_nonzero_ts)
+                .bind(is_non_empty)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
                 .bind(extent_id.0 as i64)
@@ -4053,14 +4050,14 @@ impl MetadataStore {
             ExtentState::Flushed => {
                 sqlx::query(
                     "UPDATE extent SET s3_key = IFNULL(s3_key, ?), flushed_at = IFNULL(flushed_at, NOW(3)), \
-                        first_timestamp = IF(max_timestamp = 0 AND ?, ?, first_timestamp), \
-                        max_timestamp = IF(max_timestamp = 0 AND ?, ?, max_timestamp) \
+                        first_timestamp = IF(?, ?, first_timestamp), \
+                        max_timestamp = IF(?, ?, max_timestamp) \
                      WHERE stream_id = ? AND extent_id = ? AND state = ?",
                 )
                 .bind(s3_key)
-                .bind(has_nonzero_ts)
+                .bind(is_non_empty)
                 .bind(first_timestamp_ms)
-                .bind(has_nonzero_ts)
+                .bind(is_non_empty)
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
                 .bind(extent_id.0 as i64)

@@ -109,7 +109,7 @@ Update [`components/extent-node/src/s3_codec.rs`](../../components/extent-node/s
 
 - Cleanly organize `S3ExtentFooter` fields in place with explicit `offset_span: u32` (`end_offset - start_offset`) and `entry_count: u32` (replacing `record_count` + padding, no awkward reserved-byte hacks).
 - Validate `start_offset + offset_span == end_offset`, `entry_count <= offset_span`, and `1 <= block_count <= entry_count` when non-empty.
-- `OffsetIndexBlock` (`[rel_offset: u32 BE][block_offset: u64 BE]`) and `TimeIndexBlock` (`[max_timestamp_ms: u64 BE]`) stay unchanged; `encode_with_block_size` walks 16-byte entry headers, summing `offset_span` for `rel_offset` and tracking true `(min_timestamp_ms, running_max_ts)`.
+- `OffsetIndexBlock` (`[rel_offset: u32 BE][block_offset: u64 BE]`) and `TimeIndexBlock` (`[block_max_timestamp_ms: u64 BE]`) keep their compact fixed-width encoding; `encode_with_block_size` walks 16-byte entry headers, summing `offset_span` for `rel_offset` and tracking `first_ts_seen`, per-block `block_max_ts`, and `extent_max_ts`.
 - `CachedRecord` stores `(rel_offset: u32, offset_span: u32, timestamp_ms: u64, payload: Bytes)`.
 - `read_extent_by_key` accepts `(max_entries, max_offset, max_bytes)`, floor-aligns within the first Data Block via `partition_point(|r| r.rel_offset <= start_rel_offset) - 1`, and stops strictly before `max_offset` or `max_bytes`.
 - `encode_block_into` already auto-bypasses compression when `compressed.len() >= raw.len()`, so pre-compressed Kafka `RecordBatch`es avoid double compression automatically.
