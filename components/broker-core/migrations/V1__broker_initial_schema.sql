@@ -12,16 +12,17 @@ CREATE TABLE broker_node (
 );
 
 CREATE TABLE broker_topic (
-    topic_id           BINARY(16) PRIMARY KEY,
-    topic_name         VARCHAR(249) NOT NULL UNIQUE,
-    num_partitions     INT NOT NULL,
-    replication_factor SMALLINT NOT NULL DEFAULT 2,
-    storage_class      TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    timestamp_type     TINYINT UNSIGNED NOT NULL DEFAULT 1,
-    retention_ms       BIGINT NOT NULL DEFAULT 604800000,
-    max_message_bytes  INT NOT NULL DEFAULT 1048588,
-    state              TINYINT UNSIGNED NOT NULL DEFAULT 1,
-    created_at         DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    topic_id                BINARY(16) PRIMARY KEY,
+    topic_name              VARCHAR(249) NOT NULL UNIQUE,
+    num_partitions          INT NOT NULL,
+    replication_factor      SMALLINT NOT NULL DEFAULT 2,
+    storage_class           TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    timestamp_type          TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    retention_ms            BIGINT NOT NULL DEFAULT 604800000,
+    max_message_bytes       INT NOT NULL DEFAULT 1048588,
+    mqtt_partition_strategy TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    state                   TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    created_at              DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     INDEX idx_topic_state (state)
 );
 
@@ -39,6 +40,7 @@ CREATE TABLE broker_binding (
     topic_filter     VARCHAR(512) NOT NULL,
     destination_type TINYINT UNSIGNED NOT NULL DEFAULT 1,
     destination_id   BINARY(16) NOT NULL,
+    is_default       TINYINT(1) NOT NULL DEFAULT 0,
     created_at       DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     UNIQUE KEY uq_binding (topic_filter(255), destination_type, destination_id),
     INDEX idx_dest (destination_type, destination_id)

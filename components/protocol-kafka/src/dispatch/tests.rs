@@ -103,3 +103,53 @@ fn init_producer_id_and_produce_wire_versions_round_trip() {
         }
     }
 }
+
+#[test]
+fn alter_and_incremental_alter_configs_wire_round_trip() {
+    use kafka_protocol::messages::alter_configs_request::{
+        AlterConfigsResource as LegacyRes, AlterableConfig as LegacyCfg,
+    };
+    use kafka_protocol::messages::incremental_alter_configs_request::{
+        AlterConfigsResource as IncRes, AlterableConfig as IncCfg,
+    };
+    use kafka_protocol::protocol::{Encodable, StrBytes};
+
+    for v in 0..=2i16 {
+        let req = AlterConfigsRequest::default()
+            .with_validate_only(false)
+            .with_resources(vec![
+                LegacyRes::default()
+                    .with_resource_type(2)
+                    .with_resource_name(StrBytes::from_static_str("iot.home"))
+                    .with_configs(vec![
+                        LegacyCfg::default()
+                            .with_name(StrBytes::from_static_str("mqtt.bindings"))
+                            .with_value(Some(StrBytes::from_static_str("home/+/temp,garage/#"))),
+                    ]),
+            ]);
+        let mut buf = bytes::BytesMut::new();
+        req.encode(&mut buf, v).unwrap();
+        let dec = AlterConfigsRequest::decode(&mut buf.freeze(), v).unwrap();
+        assert_eq!(dec.resources[0].resource_name.as_str(), "iot.home");
+    }
+
+    for v in 0..=1i16 {
+        let req = IncrementalAlterConfigsRequest::default()
+            .with_validate_only(false)
+            .with_resources(vec![
+                IncRes::default()
+                    .with_resource_type(2)
+                    .with_resource_name(StrBytes::from_static_str("iot.home"))
+                    .with_configs(vec![
+                        IncCfg::default()
+                            .with_name(StrBytes::from_static_str("mqtt.bindings"))
+                            .with_config_operation(2) // APPEND
+                            .with_value(Some(StrBytes::from_static_str("garage/#"))),
+                    ]),
+            ]);
+        let mut buf = bytes::BytesMut::new();
+        req.encode(&mut buf, v).unwrap();
+        let dec = IncrementalAlterConfigsRequest::decode(&mut buf.freeze(), v).unwrap();
+        assert_eq!(dec.resources[0].configs[0].config_operation, 2);
+    }
+}

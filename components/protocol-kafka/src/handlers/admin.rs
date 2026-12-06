@@ -2,7 +2,13 @@ use std::sync::Arc;
 
 use broker_core::BrokerContext;
 use broker_core::catalog::CreateTopicSpec;
+use broker_core::mesh::MeshMsg;
+use broker_core::routing::{
+    MqttPartitionStrategy, format_mqtt_bindings_csv, kafka_topic_to_routing_filter,
+    parse_mqtt_bindings_csv,
+};
 use common::types::TimestampType;
+use kafka_protocol::messages::alter_configs_response::AlterConfigsResourceResponse as LegacyAlterResourceResponse;
 use kafka_protocol::messages::create_topics_response::{
     CreatableTopicConfigs, CreatableTopicResult,
 };
@@ -10,9 +16,11 @@ use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::describe_configs_response::{
     DescribeConfigsResourceResult, DescribeConfigsResult,
 };
+use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse as IncAlterResourceResponse;
 use kafka_protocol::messages::{
-    CreateTopicsRequest, CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse,
-    DescribeConfigsRequest, DescribeConfigsResponse, TopicName,
+    AlterConfigsRequest, AlterConfigsResponse, CreateTopicsRequest, CreateTopicsResponse,
+    DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse,
+    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use uuid::Uuid;
@@ -21,6 +29,18 @@ use crate::error_codes;
 
 const RESOURCE_TYPE_TOPIC: i8 = 2;
 const RESOURCE_TYPE_BROKER: i8 = 4;
+
+/// Dynamic Kafka topic config key for exchange-like MQTT subscription filters (comma-separated).
+pub const CONFIG_MQTT_BINDINGS: &str = "mqtt.bindings";
+/// Read-only Kafka topic config key displaying the automatic 1:1 MQTT routing filter.
+pub const CONFIG_MQTT_DEFAULT_BINDING: &str = "mqtt.default.binding";
+/// Dynamic Kafka topic config key controlling MQTT -> Kafka partition key (`topic` | `client_id` | `round_robin`).
+pub const CONFIG_MQTT_PARTITION_KEY: &str = "mqtt.partition.key";
+
+const OP_SET: i8 = 0;
+const OP_DELETE: i8 = 1;
+const OP_APPEND: i8 = 2;
+const OP_SUBTRACT: i8 = 3;
 
 pub async fn handle_create_topics(
     ctx: &Arc<BrokerContext>,
@@ -45,6 +65,8 @@ pub async fn handle_create_topics(
         let mut timestamp_type = ctx.config.default_timestamp_type_enum();
         let mut retention_ms = ctx.config.default_retention_ms;
         let mut max_message_bytes = ctx.config.max_message_bytes;
+        let mut mqtt_partition_strategy = MqttPartitionStrategy::Topic;
+        let mut mqtt_bindings: Vec<String> = Vec::new();
         let mut config_error: Option<(i16, String)> = None;
 
         for cfg in &topic.configs {
@@ -101,6 +123,20 @@ pub async fn handle_create_topics(
                     ));
                     break;
                 }
+                CONFIG_MQTT_BINDINGS => match parse_mqtt_bindings_csv(val) {
+                    Ok(parsed) => mqtt_bindings = parsed,
+                    Err(e) => {
+                        config_error = Some((error_codes::INVALID_CONFIG, e.to_string()));
+                        break;
+                    }
+                },
+                CONFIG_MQTT_PARTITION_KEY => match MqttPartitionStrategy::from_config_str(val) {
+                    Ok(strat) => mqtt_partition_strategy = strat,
+                    Err(e) => {
+                        config_error = Some((error_codes::INVALID_CONFIG, e.to_string()));
+                        break;
+                    }
+                },
                 _ => {}
             }
         }
@@ -161,6 +197,8 @@ pub async fn handle_create_topics(
             timestamp_type,
             retention_ms,
             max_message_bytes,
+            mqtt_partition_strategy,
+            mqtt_bindings: mqtt_bindings.clone(),
             validate_only: req.validate_only,
         };
 
@@ -197,6 +235,18 @@ pub async fn handle_create_topics(
                                 info.max_message_bytes.to_string(),
                             )))
                             .with_config_source(5),
+                        CreatableTopicConfigs::default()
+                            .with_name(StrBytes::from_static_str(CONFIG_MQTT_BINDINGS))
+                            .with_value(Some(StrBytes::from_string(format_mqtt_bindings_csv(
+                                &mqtt_bindings,
+                            ))))
+                            .with_config_source(1),
+                        CreatableTopicConfigs::default()
+                            .with_name(StrBytes::from_static_str(CONFIG_MQTT_PARTITION_KEY))
+                            .with_value(Some(StrBytes::from_static_str(
+                                info.mqtt_partition_strategy.as_config_str(),
+                            )))
+                            .with_config_source(1),
                     ];
                     r = r
                         .with_num_partitions(info.num_partitions)
@@ -322,6 +372,11 @@ pub async fn handle_describe_configs(
                         TimestampType::CreateTime => "CreateTime",
                         TimestampType::LogAppendTime => "LogAppendTime",
                     };
+                    let exchange_filters = ctx
+                        .bindings
+                        .list_exchange_filters(info.topic_id)
+                        .await
+                        .unwrap_or_default();
                     let entries = vec![
                         ("cleanup.policy", "delete".to_string(), true),
                         ("message.timestamp.type", ts_str.to_string(), false),
@@ -329,6 +384,21 @@ pub async fn handle_describe_configs(
                         (
                             "max.message.bytes",
                             info.max_message_bytes.to_string(),
+                            false,
+                        ),
+                        (
+                            CONFIG_MQTT_DEFAULT_BINDING,
+                            kafka_topic_to_routing_filter(&info.name),
+                            true,
+                        ),
+                        (
+                            CONFIG_MQTT_BINDINGS,
+                            format_mqtt_bindings_csv(&exchange_filters),
+                            false,
+                        ),
+                        (
+                            CONFIG_MQTT_PARTITION_KEY,
+                            info.mqtt_partition_strategy.as_config_str().to_string(),
                             false,
                         ),
                     ];
@@ -416,6 +486,225 @@ pub async fn handle_describe_configs(
     DescribeConfigsResponse::default()
         .with_throttle_time_ms(0)
         .with_results(results)
+}
+
+enum PlannedTopicAlter {
+    SetBindings(Vec<String>),
+    AppendBindings(Vec<String>),
+    SubtractBindings(Vec<String>),
+    ClearBindings,
+    SetPartitionStrategy(MqttPartitionStrategy),
+}
+
+/// Handle Kafka `AlterConfigs` (`ApiKey 33`, `v0..v2`) for topic-level `mqtt.bindings` and
+/// `mqtt.partition.key` configuration updates.
+pub async fn handle_alter_configs(
+    ctx: &Arc<BrokerContext>,
+    _api_version: i16,
+    req: AlterConfigsRequest,
+) -> AlterConfigsResponse {
+    let mut responses = Vec::with_capacity(req.resources.len());
+
+    for resource in req.resources {
+        let rtype = resource.resource_type;
+        let rname = resource.resource_name.to_string();
+        let pairs: Vec<(String, i8, Option<String>)> = resource
+            .configs
+            .into_iter()
+            .map(|c| (c.name.to_string(), OP_SET, c.value.map(|v| v.to_string())))
+            .collect();
+
+        let (code, err_msg) =
+            apply_topic_config_ops(ctx, rtype, &rname, &pairs, req.validate_only).await;
+        responses.push(
+            LegacyAlterResourceResponse::default()
+                .with_error_code(code)
+                .with_error_message(err_msg.map(StrBytes::from_string))
+                .with_resource_type(rtype)
+                .with_resource_name(StrBytes::from_string(rname)),
+        );
+    }
+
+    AlterConfigsResponse::default()
+        .with_throttle_time_ms(0)
+        .with_responses(responses)
+}
+
+/// Handle Kafka `IncrementalAlterConfigs` (`ApiKey 44`, `v0..v1`) supporting `SET`, `DELETE`,
+/// `APPEND`, and `SUBTRACT` operations on `mqtt.bindings` and `SET`/`DELETE` on `mqtt.partition.key`.
+pub async fn handle_incremental_alter_configs(
+    ctx: &Arc<BrokerContext>,
+    _api_version: i16,
+    req: IncrementalAlterConfigsRequest,
+) -> IncrementalAlterConfigsResponse {
+    let mut responses = Vec::with_capacity(req.resources.len());
+
+    for resource in req.resources {
+        let rtype = resource.resource_type;
+        let rname = resource.resource_name.to_string();
+        let pairs: Vec<(String, i8, Option<String>)> = resource
+            .configs
+            .into_iter()
+            .map(|c| {
+                (
+                    c.name.to_string(),
+                    c.config_operation,
+                    c.value.map(|v| v.to_string()),
+                )
+            })
+            .collect();
+
+        let (code, err_msg) =
+            apply_topic_config_ops(ctx, rtype, &rname, &pairs, req.validate_only).await;
+        responses.push(
+            IncAlterResourceResponse::default()
+                .with_error_code(code)
+                .with_error_message(err_msg.map(StrBytes::from_string))
+                .with_resource_type(rtype)
+                .with_resource_name(StrBytes::from_string(rname)),
+        );
+    }
+
+    IncrementalAlterConfigsResponse::default()
+        .with_throttle_time_ms(0)
+        .with_responses(responses)
+}
+
+async fn apply_topic_config_ops(
+    ctx: &Arc<BrokerContext>,
+    resource_type: i8,
+    resource_name: &str,
+    configs: &[(String, i8, Option<String>)],
+    validate_only: bool,
+) -> (i16, Option<String>) {
+    if resource_type != RESOURCE_TYPE_TOPIC {
+        return (
+            error_codes::INVALID_REQUEST,
+            Some(format!(
+                "alter configs is only supported for TOPIC resources (got type={resource_type})"
+            )),
+        );
+    }
+
+    let topic = match ctx.catalog.get_topic_fresh(resource_name).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                error_codes::UNKNOWN_TOPIC_OR_PARTITION,
+                Some(format!("unknown topic '{resource_name}'")),
+            );
+        }
+        Err(e) => {
+            return (
+                error_codes::broker_error_to_kafka_code(&e),
+                Some(e.to_string()),
+            );
+        }
+    };
+
+    // Validate all config mutations before persisting any change.
+    let mut planned = Vec::with_capacity(configs.len());
+    for (key, op, val_opt) in configs {
+        let val = val_opt.as_deref().unwrap_or("");
+        match key.as_str() {
+            CONFIG_MQTT_BINDINGS => match *op {
+                OP_SET => match parse_mqtt_bindings_csv(val) {
+                    Ok(filters) => planned.push(PlannedTopicAlter::SetBindings(filters)),
+                    Err(e) => return (error_codes::INVALID_CONFIG, Some(e.to_string())),
+                },
+                OP_DELETE => planned.push(PlannedTopicAlter::ClearBindings),
+                OP_APPEND => match parse_mqtt_bindings_csv(val) {
+                    Ok(filters) => planned.push(PlannedTopicAlter::AppendBindings(filters)),
+                    Err(e) => return (error_codes::INVALID_CONFIG, Some(e.to_string())),
+                },
+                OP_SUBTRACT => match parse_mqtt_bindings_csv(val) {
+                    Ok(filters) => planned.push(PlannedTopicAlter::SubtractBindings(filters)),
+                    Err(e) => return (error_codes::INVALID_CONFIG, Some(e.to_string())),
+                },
+                other => {
+                    return (
+                        error_codes::INVALID_REQUEST,
+                        Some(format!("unsupported config_operation {other} for {key}")),
+                    );
+                }
+            },
+            CONFIG_MQTT_PARTITION_KEY => match *op {
+                OP_SET => match MqttPartitionStrategy::from_config_str(val) {
+                    Ok(s) => planned.push(PlannedTopicAlter::SetPartitionStrategy(s)),
+                    Err(e) => return (error_codes::INVALID_CONFIG, Some(e.to_string())),
+                },
+                OP_DELETE => {
+                    planned.push(PlannedTopicAlter::SetPartitionStrategy(
+                        MqttPartitionStrategy::Topic,
+                    ));
+                }
+                other => {
+                    return (
+                        error_codes::INVALID_CONFIG,
+                        Some(format!(
+                            "operation {other} is not supported for scalar config {key}"
+                        )),
+                    );
+                }
+            },
+            other => {
+                return (
+                    error_codes::INVALID_CONFIG,
+                    Some(format!(
+                        "unsupported or read-only topic config '{other}' (supported dynamic configs: {CONFIG_MQTT_BINDINGS}, {CONFIG_MQTT_PARTITION_KEY})"
+                    )),
+                );
+            }
+        }
+    }
+
+    if validate_only {
+        return (error_codes::NONE, None);
+    }
+
+    let mut mutated_bindings = false;
+    for action in planned {
+        let res = match action {
+            PlannedTopicAlter::SetBindings(filters) => {
+                mutated_bindings = true;
+                ctx.bindings
+                    .set_exchange_bindings(topic.topic_id, &filters)
+                    .await
+            }
+            PlannedTopicAlter::AppendBindings(filters) => {
+                mutated_bindings = true;
+                ctx.bindings
+                    .append_exchange_bindings(topic.topic_id, &filters)
+                    .await
+            }
+            PlannedTopicAlter::SubtractBindings(filters) => {
+                mutated_bindings = true;
+                ctx.bindings
+                    .subtract_exchange_bindings(topic.topic_id, &filters)
+                    .await
+            }
+            PlannedTopicAlter::ClearBindings => {
+                mutated_bindings = true;
+                ctx.bindings.clear_exchange_bindings(topic.topic_id).await
+            }
+            PlannedTopicAlter::SetPartitionStrategy(strategy) => {
+                ctx.catalog
+                    .update_mqtt_partition_strategy(topic.topic_id, strategy)
+                    .await
+            }
+        };
+        if let Err(e) = res {
+            return (
+                error_codes::broker_error_to_kafka_code(&e),
+                Some(e.to_string()),
+            );
+        }
+    }
+
+    if mutated_bindings {
+        ctx.mesh.broadcast_peers(&MeshMsg::BindingInvalidate);
+    }
+    (error_codes::NONE, None)
 }
 
 fn build_config_entries(

@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 use broker_core::BrokerContext;
 use bytes::Bytes;
 use kafka_protocol::messages::{
-    ApiKey, CreateTopicsRequest, DeleteTopicsRequest, DescribeConfigsRequest,
+    AlterConfigsRequest, ApiKey, CreateTopicsRequest, DeleteTopicsRequest, DescribeConfigsRequest,
     DescribeGroupsRequest, FetchRequest, FindCoordinatorRequest, HeartbeatRequest,
-    InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest, ListGroupsRequest,
-    ListOffsetsRequest, MetadataRequest, OffsetCommitRequest, OffsetFetchRequest, ProduceRequest,
-    RequestHeader, SyncGroupRequest,
+    IncrementalAlterConfigsRequest, InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest,
+    ListGroupsRequest, ListOffsetsRequest, MetadataRequest, OffsetCommitRequest,
+    OffsetFetchRequest, ProduceRequest, RequestHeader, SyncGroupRequest,
 };
 use kafka_protocol::protocol::Decodable;
 use log::warn;
@@ -54,6 +54,8 @@ pub const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DeleteTopics, 1, 6),
     (ApiKey::InitProducerId, 0, 5),
     (ApiKey::DescribeConfigs, 1, 4),
+    (ApiKey::AlterConfigs, 0, 2),
+    (ApiKey::IncrementalAlterConfigs, 0, 1),
 ];
 
 fn api_key_label(api_key: ApiKey) -> &'static str {
@@ -76,6 +78,8 @@ fn api_key_label(api_key: ApiKey) -> &'static str {
         ApiKey::DeleteTopics => "DeleteTopics",
         ApiKey::InitProducerId => "InitProducerId",
         ApiKey::DescribeConfigs => "DescribeConfigs",
+        ApiKey::AlterConfigs => "AlterConfigs",
+        ApiKey::IncrementalAlterConfigs => "IncrementalAlterConfigs",
         _ => "Other",
     }
 }
@@ -206,6 +210,44 @@ pub async fn dispatch_request(
             let resp = admin::handle_describe_configs(ctx, api_version, req).await;
             let code = resp
                 .results
+                .iter()
+                .map(|r| r.error_code)
+                .find(|&c| c != 0)
+                .unwrap_or(0);
+            (
+                Some(encode_kafka_response(
+                    correlation_id,
+                    resp_hdr_ver,
+                    api_version,
+                    &resp,
+                )?),
+                code,
+            )
+        }
+        ApiKey::AlterConfigs => {
+            let req = AlterConfigsRequest::decode(&mut raw, api_version)?;
+            let resp = admin::handle_alter_configs(ctx, api_version, req).await;
+            let code = resp
+                .responses
+                .iter()
+                .map(|r| r.error_code)
+                .find(|&c| c != 0)
+                .unwrap_or(0);
+            (
+                Some(encode_kafka_response(
+                    correlation_id,
+                    resp_hdr_ver,
+                    api_version,
+                    &resp,
+                )?),
+                code,
+            )
+        }
+        ApiKey::IncrementalAlterConfigs => {
+            let req = IncrementalAlterConfigsRequest::decode(&mut raw, api_version)?;
+            let resp = admin::handle_incremental_alter_configs(ctx, api_version, req).await;
+            let code = resp
+                .responses
                 .iter()
                 .map(|r| r.error_code)
                 .find(|&c| c != 0)

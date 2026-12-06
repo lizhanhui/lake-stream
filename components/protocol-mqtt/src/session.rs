@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
+use broker_core::publish::MqttPublishInput;
+use broker_core::record_batch::MqttRecordMeta;
+use bytes::Bytes;
 use common::types::StreamId;
 use log::{debug, warn};
 use parking_lot::Mutex;
@@ -89,6 +92,13 @@ pub struct MqttRuntime {
     pub ks: MqttKeyspace,
 }
 
+pub(super) struct Qos0ForwardJob {
+    pub(super) topic: String,
+    pub(super) payload: Bytes,
+    pub(super) meta: MqttRecordMeta,
+    pub(super) retain: bool,
+}
+
 pub(super) struct SessionState {
     pub(super) client_id: String,
     pub(super) version: ProtocolVersion,
@@ -110,6 +120,9 @@ pub(super) struct SessionState {
     pub(super) known_filters: HashMap<String, DurableSub>,
     /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
     pub(super) deferred_outbound: VecDeque<SessionDelivery>,
+    /// Ordered per-session QoS 0 forward queue so QoS 0 Kafka/Mesh publishes pipeline cleanly
+    /// without stalling the TCP read loop on per-packet quorum RTTs.
+    pub(super) qos0_tx: mpsc::Sender<Qos0ForwardJob>,
 }
 
 impl SessionState {
@@ -298,6 +311,39 @@ pub async fn serve_mqtt_connection(
     }
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
+    let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
+    let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
+    let qos0_rt = rt.clone();
+    let qos0_worker = tokio::spawn(async move {
+        while let Some(job) = qos0_rx.recv().await {
+            let topic_for_ret = job.topic.clone();
+            let payload_for_ret = job.payload.clone();
+            let meta_for_ret = job.meta.clone();
+            match qos0_rt
+                .ctx
+                .publish_router
+                .publish_mqtt(MqttPublishInput {
+                    topic: job.topic,
+                    payload: job.payload,
+                    meta: job.meta,
+                })
+                .await
+            {
+                Ok(_) => {
+                    if job.retain
+                        && let Err(e) = qos0_rt
+                            .retained
+                            .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
+                            .await
+                    {
+                        warn!("mqtt QoS 0 retained put failed on '{topic_for_ret}': {e}");
+                    }
+                }
+                Err(e) => warn!("mqtt QoS 0 pipelined publish failed: {e}"),
+            }
+        }
+    });
+
     let peer_receive_maximum = connect.receive_maximum.unwrap_or(65_535).max(1) as usize;
     let mut state = SessionState {
         client_id: client_id.clone(),
@@ -316,6 +362,7 @@ pub async fn serve_mqtt_connection(
         inbound_topic_aliases: HashMap::new(),
         known_filters: HashMap::new(),
         deferred_outbound: VecDeque::new(),
+        qos0_tx,
     };
 
     if lease_res.session_present
@@ -449,18 +496,25 @@ pub async fn serve_mqtt_connection(
         }
     }
 
+    // Drain already-queued pipelined QoS 0 publishes cleanly (bounded 2s) before finishing teardown.
+    let client_id_owned = state.client_id.clone();
+    let session_epoch_val = state.session_epoch;
+    let session_expiry_val = state.session_expiry_secs;
     if !taken_over {
         flush_pending_cursors(&rt, &mut state).await;
     }
-    rt.local_subs.unsubscribe_all(&state.client_id);
+    drop(state);
+    let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
+
+    rt.local_subs.unsubscribe_all(&client_id_owned);
     rt.active_sessions
-        .unregister(&state.client_id, state.session_epoch);
+        .unregister(&client_id_owned, session_epoch_val);
     if !taken_over {
         cleanup_disconnect(
             &rt,
-            &state.client_id,
-            state.session_epoch,
-            state.session_expiry_secs,
+            &client_id_owned,
+            session_epoch_val,
+            session_expiry_val,
             clean_disconnect,
         )
         .await;

@@ -3537,6 +3537,7 @@ dependencies = [
  "futures-util",
  "kafka-protocol",
  "log",
+ "serde",
  "tokio",
  "uuid",
 ]

@@ -16,8 +16,12 @@ use crate::errors::{
     BrokerError, DatabaseSnafu, InvalidConfigSnafu, InvalidTopicSnafu, TopicAlreadyExistsSnafu,
     UnknownTopicIdSnafu, UnknownTopicSnafu,
 };
+use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::metadata::BrokerMetadataStore;
-use crate::routing::{BindingStore, DestinationType, kafka_topic_to_routing_filter};
+use crate::routing::{
+    BindingStore, DestinationType, MqttPartitionStrategy, kafka_topic_to_routing_filter,
+    parse_exchange_filter,
+};
 
 const TOPIC_STATE_ACTIVE: u8 = 1;
 const TOPIC_STATE_DELETING: u8 = 2;
@@ -41,6 +45,7 @@ pub struct TopicInfo {
     pub timestamp_type: TimestampType,
     pub retention_ms: i64,
     pub max_message_bytes: i32,
+    pub mqtt_partition_strategy: MqttPartitionStrategy,
     pub partitions: Vec<PartitionMeta>,
 }
 
@@ -72,6 +77,8 @@ pub struct CreateTopicSpec {
     pub timestamp_type: TimestampType,
     pub retention_ms: i64,
     pub max_message_bytes: i32,
+    pub mqtt_partition_strategy: MqttPartitionStrategy,
+    pub mqtt_bindings: Vec<String>,
     pub validate_only: bool,
 }
 
@@ -86,6 +93,7 @@ pub struct TopicCatalog {
     store: BrokerMetadataStore,
     cluster_client: Arc<ClusterClient>,
     bindings: Arc<BindingStore>,
+    mesh: Arc<BrokerMesh>,
     config: BrokerConfig,
     cache: RwLock<CatalogCache>,
 }
@@ -95,12 +103,14 @@ impl TopicCatalog {
         store: BrokerMetadataStore,
         cluster_client: Arc<ClusterClient>,
         bindings: Arc<BindingStore>,
+        mesh: Arc<BrokerMesh>,
         config: BrokerConfig,
     ) -> Self {
         Self {
             store,
             cluster_client,
             bindings,
+            mesh,
             config,
             cache: RwLock::new(CatalogCache::default()),
         }
@@ -164,6 +174,11 @@ impl TopicCatalog {
             }
             .fail();
         }
+        let validated_exchange_filters: Vec<String> = spec
+            .mqtt_bindings
+            .iter()
+            .map(|f| parse_exchange_filter(f).map(|tf| tf.as_str().to_string()))
+            .collect::<Result<_, _>>()?;
 
         // Fast-path existence check before allocating LakeStream streams.
         let existing = sqlx::query("SELECT 1 FROM broker_topic WHERE topic_name = ?")
@@ -188,6 +203,7 @@ impl TopicCatalog {
                 timestamp_type: spec.timestamp_type,
                 retention_ms: spec.retention_ms,
                 max_message_bytes: spec.max_message_bytes,
+                mqtt_partition_strategy: spec.mqtt_partition_strategy,
                 partitions: Vec::new(),
             }));
         }
@@ -232,8 +248,8 @@ impl TopicCatalog {
 
             let insert_topic = sqlx::query(
                 "INSERT INTO broker_topic
-                 (topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, state)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy, state)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(topic_id.as_bytes().as_slice())
             .bind(&spec.name)
@@ -243,6 +259,7 @@ impl TopicCatalog {
             .bind(spec.timestamp_type.as_u8())
             .bind(spec.retention_ms)
             .bind(spec.max_message_bytes)
+            .bind(spec.mqtt_partition_strategy as u8)
             .bind(TOPIC_STATE_ACTIVE)
             .execute(&mut *tx)
             .await;
@@ -281,8 +298,8 @@ impl TopicCatalog {
 
             let routing_filter = kafka_topic_to_routing_filter(&spec.name);
             sqlx::query(
-                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id)
-                 VALUES (?, ?, ?)",
+                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
+                 VALUES (?, ?, ?, 1)",
             )
             .bind(&routing_filter)
             .bind(DestinationType::Stream as u8)
@@ -292,6 +309,24 @@ impl TopicCatalog {
             .context(DatabaseSnafu {
                 message: "insert default broker_binding",
             })?;
+
+            for ex_filter in &validated_exchange_filters {
+                if ex_filter == &routing_filter {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
+                     VALUES (?, ?, ?, 0)",
+                )
+                .bind(ex_filter)
+                .bind(DestinationType::Stream as u8)
+                .bind(topic_id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "insert initial exchange broker_binding",
+                })?;
+            }
 
             tx.commit().await.context(DatabaseSnafu {
                 message: "commit create_topic tx",
@@ -314,10 +349,12 @@ impl TopicCatalog {
             timestamp_type: spec.timestamp_type,
             retention_ms: spec.retention_ms,
             max_message_bytes: spec.max_message_bytes,
+            mqtt_partition_strategy: spec.mqtt_partition_strategy,
             partitions: created_partitions,
         });
         self.insert_cache(info.clone());
         let _ = self.bindings.reload().await;
+        self.mesh.broadcast_peers(&MeshMsg::BindingInvalidate);
         info!(
             "created topic '{}' (id={}, partitions={}, rf={})",
             info.name, info.topic_id, info.num_partitions, info.replication_factor
@@ -347,6 +384,8 @@ impl TopicCatalog {
             timestamp_type: self.config.default_timestamp_type_enum(),
             retention_ms: self.config.default_retention_ms,
             max_message_bytes: self.config.max_message_bytes,
+            mqtt_partition_strategy: MqttPartitionStrategy::Topic,
+            mqtt_bindings: Vec::new(),
             validate_only: false,
         };
         match self.create_topic(spec).await {
@@ -459,7 +498,27 @@ impl TopicCatalog {
 
         self.evict_cache(&info.name, info.topic_id);
         let _ = self.bindings.reload().await;
+        self.mesh.broadcast_peers(&MeshMsg::BindingInvalidate);
         info!("deleted topic '{}' (id={})", info.name, info.topic_id);
+        Ok(())
+    }
+
+    /// Update the `mqtt.partition.key` strategy for `topic_id` and broadcast invalidation to peers.
+    pub async fn update_mqtt_partition_strategy(
+        &self,
+        topic_id: Uuid,
+        strategy: MqttPartitionStrategy,
+    ) -> Result<(), BrokerError> {
+        sqlx::query("UPDATE broker_topic SET mqtt_partition_strategy = ? WHERE topic_id = ?")
+            .bind(strategy as u8)
+            .bind(topic_id.as_bytes().as_slice())
+            .execute(self.store.pool())
+            .await
+            .context(DatabaseSnafu {
+                message: "update broker_topic mqtt_partition_strategy",
+            })?;
+        self.invalidate_id(topic_id);
+        self.mesh.broadcast_peers(&MeshMsg::BindingInvalidate);
         Ok(())
     }
 
@@ -543,7 +602,7 @@ impl TopicCatalog {
     /// List all active topics from MySQL (refreshes local cache).
     pub async fn list_topics(&self) -> Result<Vec<Arc<TopicInfo>>, BrokerError> {
         let topic_rows = sqlx::query(
-            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy
              FROM broker_topic
              WHERE state = ?
              ORDER BY topic_name ASC",
@@ -600,6 +659,10 @@ impl TopicCatalog {
                     .unwrap_or(TimestampType::CreateTime),
                 retention_ms: tr.get("retention_ms"),
                 max_message_bytes: tr.get("max_message_bytes"),
+                mqtt_partition_strategy: MqttPartitionStrategy::from_u8(
+                    tr.get::<u8, _>("mqtt_partition_strategy"),
+                )
+                .unwrap_or(MqttPartitionStrategy::Topic),
                 partitions,
             });
             self.insert_cache(info.clone());
@@ -626,11 +689,11 @@ impl TopicCatalog {
         include_deleting: bool,
     ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
         let query = if include_deleting {
-            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy
              FROM broker_topic
              WHERE topic_name = ? AND state IN (?, ?)"
         } else {
-            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy
              FROM broker_topic
              WHERE topic_name = ? AND state = ?"
         };
@@ -674,6 +737,10 @@ impl TopicCatalog {
                 .unwrap_or(TimestampType::CreateTime),
             retention_ms: tr.get("retention_ms"),
             max_message_bytes: tr.get("max_message_bytes"),
+            mqtt_partition_strategy: MqttPartitionStrategy::from_u8(
+                tr.get::<u8, _>("mqtt_partition_strategy"),
+            )
+            .unwrap_or(MqttPartitionStrategy::Topic),
             partitions,
         })))
     }
@@ -698,11 +765,11 @@ impl TopicCatalog {
         include_deleting: bool,
     ) -> Result<Option<Arc<TopicInfo>>, BrokerError> {
         let query = if include_deleting {
-            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy
              FROM broker_topic
              WHERE topic_id = ? AND state IN (?, ?)"
         } else {
-            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes
+            "SELECT topic_id, topic_name, num_partitions, replication_factor, storage_class, timestamp_type, retention_ms, max_message_bytes, mqtt_partition_strategy
              FROM broker_topic
              WHERE topic_id = ? AND state = ?"
         };
@@ -739,6 +806,10 @@ impl TopicCatalog {
                 .unwrap_or(TimestampType::CreateTime),
             retention_ms: tr.get("retention_ms"),
             max_message_bytes: tr.get("max_message_bytes"),
+            mqtt_partition_strategy: MqttPartitionStrategy::from_u8(
+                tr.get::<u8, _>("mqtt_partition_strategy"),
+            )
+            .unwrap_or(MqttPartitionStrategy::Topic),
             partitions,
         })))
     }
@@ -785,6 +856,12 @@ impl TopicCatalog {
         if let Some((info, _)) = guard.by_id.remove(&topic_id) {
             guard.by_name.remove(&info.name);
         }
+    }
+
+    pub fn invalidate_all(&self) {
+        let mut guard = self.cache.write();
+        guard.by_name.clear();
+        guard.by_id.clear();
     }
 
     fn evict_cache(&self, name: &str, topic_id: Uuid) {

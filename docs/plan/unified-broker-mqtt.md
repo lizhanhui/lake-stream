@@ -219,12 +219,13 @@ When an MQTT client sends `PUBLISH(topic, qos, retain, payload, props)`:
 1. **Retained Handling (`retain == true`)**:
    - Empty payload deletes the retained entry in `KvStore`; non-empty payload upserts `RetainedMeta` (+ `64 KiB` chunks if `> 64 KiB`) and broadcasts `MeshMsg::RetainedChanged { topic, deleted }`.
 2. **Partition & Canonical Home Resolution (Zero Duplicate Delivery)**:
+   - See [`mqtt-exchange-forwarding-kafka.md`](mqtt-exchange-forwarding-kafka.md) for the full exchange-forwarding, dynamic Kafka topic config (`mqtt.bindings`, `mqtt.partition.key` via `CreateTopics` / `AlterConfigs` / `IncrementalAlterConfigs` / `DescribeConfigs`), pipelined QoS 0 forwarding, `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, and `lsctl binding` CLI specification.
    - Match `topic` against `BindingStore` for `DestinationType::Stream`:
-     - **Partition Selection**: When appending an MQTT publish to a multi-partition Kafka `TopicInfo`, choose `partition = murmur2(topic.as_bytes()) % num_partitions` so all messages on the same concrete MQTT topic land in the same partition, preserving strict per-topic ordering (`[MQTT-4.6.0-6]`).
-     - **Single Canonical Home Rule**:
-       - If `topic` matches a **1:1 default Kafka stream** (i.e. `binding.filter.as_str() == topic`), that partition stream is the message's canonical durable home; `AdaptiveTrieGeneralization` is skipped.
+     - **Partition Selection**: Controlled per Kafka topic via `mqtt.partition.key` (`topic` default using `murmur2(topic) % num_partitions`, `client_id`, or `round_robin`).
+     - **Single Canonical Home Rule & Per-Topic Deduplication**:
+       - If `topic` matches a **1:1 default Kafka stream** (`is_default = 1`, `binding.filter.as_str() == topic`), that partition stream is the message's canonical durable home; `AdaptiveTrieGeneralization` is skipped.
        - Otherwise, for `qos >= 1`, `AdaptiveTrieGeneralization` resolves/provisions the single canonical stream `atg/{route_hash:016x}` and appends there.
-       - Any *additional* wildcard-bound Kafka streams in `BindingStore` (e.g., `sensor.telemetry` bound to `sensors/#`) also receive a `RecordBatch v2` append carrying header `("__ls_copy", b"1")` (plus `("__ls_topic", topic)`). Kafka consumers read all bound records natively, while MQTT `StreamTailer` skips entries tagged with `__ls_copy == 1` so overlapping bindings never cause duplicate MQTT delivery.
+       - Any *additional* exchange-bound Kafka streams (`is_default = 0`) in `BindingStore` (deduplicated per target `topic_id`, appended concurrently via `join_all`) also receive a `RecordBatch v2` append carrying header `("__ls_copy", b"1")` (plus `("__ls_topic", topic)`). Kafka consumers read all bound records natively with `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, while MQTT `StreamTailer` skips entries tagged with `__ls_copy == 1` so overlapping bindings never cause duplicate MQTT delivery.
 3. **QoS Execution Semantics**:
    - **QoS 0 (`AtMostOnce`)**:
      - If bound to Kafka stream(s), append `CanonicalMessage` `RecordBatch v2`.

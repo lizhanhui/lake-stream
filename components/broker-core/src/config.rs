@@ -21,6 +21,7 @@ pub const DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
 pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: u64 = 50;
 pub const DEFAULT_MQTT_MAX_PACKET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_MQTT_RECEIVE_MAXIMUM: u16 = 65_535;
+pub const DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT: usize = 1024;
 pub const DEFAULT_ATG_MIN_EXTENT_CAPACITY: u32 = 256 * 1024; // 256 KiB
 pub const DEFAULT_ATG_MAX_EXTENT_CAPACITY: u32 = 16 * 1024 * 1024; // 16 MiB
 
@@ -112,6 +113,8 @@ pub struct BrokerConfig {
     /// clients supplying username/password are still rejected with `Not Authorized` until an
     /// authenticator is configured).
     pub mqtt_allow_anonymous: bool,
+    /// Per-connection bounded FIFO queue depth for pipelined QoS 0 MQTT -> Kafka forwarding.
+    pub mqtt_qos0_max_in_flight: usize,
     /// Per-depth cardinality thresholds for `AdaptiveTrieGeneralization` (`[100, 10]` default).
     pub atg_generalize_thresholds: Vec<u32>,
     /// Minimum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
@@ -178,6 +181,7 @@ impl Default for BrokerConfig {
             mqtt_max_packet_bytes: DEFAULT_MQTT_MAX_PACKET_BYTES,
             mqtt_default_receive_maximum: DEFAULT_MQTT_RECEIVE_MAXIMUM,
             mqtt_allow_anonymous: true,
+            mqtt_qos0_max_in_flight: DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT,
             atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,

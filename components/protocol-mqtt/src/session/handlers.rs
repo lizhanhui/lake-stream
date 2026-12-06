@@ -17,7 +17,7 @@ use crate::keys::{CursorState, DurableSub, InflightIn, InflightOut, InflightStep
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
-use super::{MqttRuntime, SessionState};
+use super::{MqttRuntime, Qos0ForwardJob, SessionState};
 
 pub(super) enum InboundAction {
     Continue,
@@ -94,30 +94,19 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
 
             match p.qos {
                 QoS::AtMostOnce => {
-                    let topic_for_ret = p.topic.clone();
-                    let payload_for_ret = p.payload.clone();
-                    let meta_for_ret = meta.clone();
-                    match rt
-                        .ctx
-                        .publish_router
-                        .publish_mqtt(MqttPublishInput {
+                    // Enqueue onto the per-session ordered QoS 0 pipeline (bounded backpressure).
+                    if state
+                        .qos0_tx
+                        .send(Qos0ForwardJob {
                             topic: p.topic,
                             payload: p.payload,
                             meta,
+                            retain: p.retain,
                         })
                         .await
+                        .is_err()
                     {
-                        Ok(_) => {
-                            if p.retain
-                                && let Err(e) = rt
-                                    .retained
-                                    .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
-                                    .await
-                            {
-                                warn!("mqtt retained put failed on '{topic_for_ret}': {e}");
-                            }
-                        }
-                        Err(e) => warn!("mqtt QoS 0 publish failed: {e}"),
+                        return InboundAction::CloseAbrupt;
                     }
                 }
                 QoS::AtLeastOnce => {

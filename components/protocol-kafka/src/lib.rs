@@ -1,5 +1,6 @@
 //! Stateless Kafka wire protocol server for LakeStream's unified broker.
 
+pub mod admin_client;
 pub mod codec;
 pub mod dispatch;
 pub mod error_codes;

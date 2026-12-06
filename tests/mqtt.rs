@@ -14,3 +14,6 @@ mod unified_and_failover;
 
 #[path = "mqtt/review_regressions.rs"]
 mod review_regressions;
+
+#[path = "mqtt/exchange_forwarding.rs"]
+mod exchange_forwarding;
