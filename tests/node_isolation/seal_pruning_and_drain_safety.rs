@@ -201,7 +201,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 /// `Flushed` tails).
 #[tokio::test]
 #[serial]
-async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
+async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
     let sm_cfg = StreamManagerConfig::default();
     let mysql_url = sm_cfg.mysql_url();
     let meta = support::clean_database(&mysql_url).await;

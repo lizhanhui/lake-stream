@@ -635,9 +635,10 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     sm.stop().await;
 }
 
+/// G1 & G2 regression: cold reads steer away from Draining nodes, Dead nodes report zero active/unflushed counts, and unisolate rejects addr conflicts.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn g1_g2_cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conflict() {
+async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conflict() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {

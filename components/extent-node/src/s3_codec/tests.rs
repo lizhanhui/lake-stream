@@ -713,8 +713,9 @@ fn decode_data_block_records_exact_rejects_count_mismatch() {
     assert!(err.to_string().contains("offset_span mismatch"), "{err}");
 }
 
+/// CRB-004 regression: `ExtentFlushSnapshot::from_extent` floor-aligns an `end_offset` straddling a multi-offset entry.
 #[test]
-fn crb_004_snapshot_floor_aligns_straddling_end_offset() {
+fn snapshot_floor_aligns_straddling_end_offset() {
     // Multi-offset extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
     let ext = Extent::with_capacity(ExtentId(20), Offset(0), 4096, Epoch(1));
     ext.append_entry(Bytes::from_static(b"batch-a"), 10, 1000)

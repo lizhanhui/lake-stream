@@ -15,9 +15,10 @@ use tokio::time::sleep;
 use crate::helpers::{make_en_cfg, wait_nodes_registered};
 use crate::support;
 
+/// C2 regression: degraded RF=5 stream is never fenced by `isolate_node` or heartbeat drain sweeps when Alive peers fall below RF quorum.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn c2_degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
+async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
@@ -344,7 +345,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
 ///   replicas without placing any replica on the `Draining` node.
 #[tokio::test]
 #[serial]
-async fn iso2_concurrent_rf3_panic_secondary_and_iso6_reexpand_while_draining() {
+async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,

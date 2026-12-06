@@ -252,7 +252,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
 /// still guaranteeing progress (`emitted == 0`) when the first entry alone exceeds `max_bytes`.
 #[tokio::test]
 #[serial]
-async fn crb_001_read_bytes_respects_max_bytes_across_extents() {
+async fn read_bytes_respects_max_bytes_across_extents() {
     support::init_logging("warn");
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),

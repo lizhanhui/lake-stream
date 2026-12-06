@@ -645,8 +645,9 @@ fn append_entries_batch_mixed_spans_and_timestamps() {
     assert!(recs_lat.iter().all(|r| r.timestamp_ms == 9999));
 }
 
+/// RB-001 regression: out-of-order `CreateTime` lookup across 4 KiB sparse spans with anchor-aligned `min_offset`.
 #[test]
-fn rb_001_out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
+fn out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
     // RB-001 regression: 256-byte entries (~16 per 4 KiB span), offset_span=1.
     // Span 0 starts with high CreateTime ts=5000 (which used to inflate a prefix-max
     // time_index across all subsequent spans), span 1 has only ts=1000, and span 2
@@ -698,8 +699,9 @@ fn rb_001_out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
     );
 }
 
+/// CRB-004 regression: `timestamp_bounds_up_to` clamps cleanly when `end_offset` straddles a multi-offset entry.
 #[test]
-fn crb_004_timestamp_bounds_up_to_straddling_multi_offset_entry() {
+fn timestamp_bounds_up_to_straddling_multi_offset_entry() {
     // Non-monotonic extent: Entry 0 [0..10) ts=5000, Entry 1 [10..20) ts=1000.
     let ext_ooo = Extent::with_capacity(ExtentId(11), Offset(0), 4096, Epoch(1));
     ext_ooo

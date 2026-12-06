@@ -270,9 +270,10 @@ async fn staleness_scan_triggers_dr_flush() {
 
 // ─── Test 9: RF=1 staleness scan rescues stranded sealed extent (CARBON-005) ─
 
+/// CARBON-005 regression: StreamManager staleness scan rescues stranded RF=1 sealed S3 extents.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
+async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     support::init_logging("info");
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
@@ -358,7 +359,7 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
 
     en.stop().await;
     sm.stop().await;
-    info!("[test] carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent: PASSED");
+    info!("[test] rf1_staleness_scan_rescues_stranded_sealed_extent: PASSED");
 }
 
 /// CARBON-016: When a Sealed S3 extent cannot reach canonical `Flushed` because
@@ -369,7 +370,7 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
 ///    per-extent backoff, and escalates `unrecoverable_sealed_extents_count()`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_016_unrecoverable_sealed_extent_partial_dedup_and_escalation() {
+async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     support::init_logging("info");
 
     let (profile, bucket, namespace, path_style) = s3_test_config();

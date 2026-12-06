@@ -195,9 +195,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
     sm.stop().await;
 }
 
+/// C1 regression: RF=1 `SIGTERM` shutdown promotes `FLAG_SEAL_FLUSH_PENDING` when Phase 2 Commit never arrives, preserving all S3 data.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn c1_rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
+async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
@@ -286,9 +287,10 @@ async fn c1_rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     sm.stop().await;
 }
 
+/// R2-2 & R2-5 regression: older RF=1 epoch still flushes on stop after Epoch(2) registration, and concurrent isolations never wedge degraded RF=5 streams.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concurrent_isolation() {
+async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isolation() {
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {

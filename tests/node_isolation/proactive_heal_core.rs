@@ -407,7 +407,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
 ///   (`1s -> 2s -> 4s`) instead of firing on every 500ms tick.
 #[tokio::test]
 #[serial]
-async fn h2_heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
+async fn heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
     let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stub_sm_addr = stub_listener.local_addr().unwrap().to_string();
     let stale_heal_count = Arc::new(AtomicU64::new(0));

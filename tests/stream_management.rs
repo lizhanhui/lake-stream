@@ -361,7 +361,7 @@ async fn create_stream_rejects_rf_zero() {
 /// re-elected Primary in a newer epoch (e.g. Epoch(3)).
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_011_initial_epoch_zombie_writer_fenced_when_primary_reelected() {
+async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
     support::init_logging("warn");
 
     let cfg = sm_config();
@@ -442,7 +442,7 @@ async fn carbon_011_initial_epoch_zombie_writer_fenced_when_primary_reelected() 
 /// continuing to return `Offset(0)` for an existing empty stream.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_014_sm_query_offset_returns_unknown_stream_for_missing_stream() {
+async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
     support::init_logging("warn");
 
     let cfg = sm_config();
@@ -488,7 +488,7 @@ async fn carbon_014_sm_query_offset_returns_unknown_stream_for_missing_stream() 
 /// with `InvalidOffset`, and scopes `describe_stream_extents(count=1)` cleanly.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_015_metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
+async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
     support::init_logging("warn");
 
     let cfg = sm_config();
@@ -697,7 +697,7 @@ async fn carbon_015_metadata_retention_gc_contiguous_trim_memory_sealed_and_seek
 /// and `/readyz` on its existing `health_port`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_015_sm_metrics_and_health_http_scrape() {
+async fn sm_metrics_and_health_http_scrape() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     support::init_logging("warn");
