@@ -44,6 +44,7 @@ pub struct NodeMetricLabels {
 pub struct ExtentNodeMetrics {
     pub primary_appends_total: AtomicU64,
     pub primary_append_bytes_total: AtomicU64,
+    pub idempotent_duplicates_total: AtomicU64,
     pub secondary_appends_total: AtomicU64,
     pub secondary_append_bytes_total: AtomicU64,
     pub reads_memory_total: AtomicU64,
@@ -95,6 +96,7 @@ pub struct ResourceMetricsSnapshot {
     // ── Throughput & Health Counters ──
     pub primary_appends_total: u64,
     pub primary_append_bytes_total: u64,
+    pub idempotent_duplicates_total: u64,
     pub secondary_appends_total: u64,
     pub secondary_append_bytes_total: u64,
     pub reads_memory_total: u64,
@@ -450,6 +452,11 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         "en_read_bytes_total",
         "Monotonic payload bytes served by read requests.",
         s.read_bytes_total
+    );
+    counter_u64!(
+        "en_idempotent_duplicates_total",
+        "Monotonic count of deduplicated idempotent producer retry appends.",
+        s.idempotent_duplicates_total
     );
     counter_u64!(
         "en_downstream_dropped_frames_total",
@@ -1061,6 +1068,12 @@ pub fn init_otlp_metrics(
         |s| s.read_bytes_total
     );
     obs_u64_counter!(
+        "en_idempotent_duplicates_total",
+        "Monotonic deduplicated idempotent producer retry appends",
+        "1",
+        |s| s.idempotent_duplicates_total
+    );
+    obs_u64_counter!(
         "en_downstream_dropped_frames_total",
         "Dropped downstream replication frames",
         "1",
@@ -1189,6 +1202,7 @@ mod tests {
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         );
@@ -1203,6 +1217,7 @@ mod tests {
                             epoch: Epoch(0),
                             offset_span: 1,
                             timestamp_ms: 0,
+                            sequence: common::types::EntrySequence::NONE,
                         },
                         Some(Bytes::from_static(b"hello-metrics")),
                     ),

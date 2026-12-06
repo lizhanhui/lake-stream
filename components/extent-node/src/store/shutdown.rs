@@ -19,6 +19,7 @@ use crate::store::{ExtentNodeStore, ExtentUpdate};
 use crate::stream::SealOutcome;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sealed_only_update(
     stream_id: StreamId,
     sealed_extent_id: ExtentId,
@@ -27,6 +28,7 @@ fn sealed_only_update(
     first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     epoch: Epoch,
+    producer_state: Option<bytes::Bytes>,
 ) -> ExtentUpdate {
     ExtentUpdate::Sealed {
         stream_id,
@@ -38,6 +40,7 @@ fn sealed_only_update(
         new_extent_id: ExtentId(0),
         new_extent_capacity: 0,
         epoch,
+        producer_state,
     }
 }
 
@@ -94,6 +97,11 @@ impl ExtentNodeStore {
             let promoted =
                 stream.promote_pending_seal_flushes_for_shutdown(current_epoch_standalone);
             for (eid, start_offset, end_offset, min_ts, max_ts, ext_epoch) in promoted {
+                let ps = stream.encode_producer_state_snapshot(
+                    Some(end_offset),
+                    crate::producer_state::unix_now_ms(),
+                    self.producer_id_expiration_ms,
+                );
                 updates.push(sealed_only_update(
                     *stream_id,
                     eid,
@@ -102,6 +110,7 @@ impl ExtentNodeStore {
                     min_ts,
                     max_ts,
                     ext_epoch,
+                    ps,
                 ));
             }
         }
@@ -160,7 +169,7 @@ impl ExtentNodeStore {
                 ..
             } = outcome
             {
-                if let Some(stream) = self.streams.pin().get(&stream_id) {
+                let ps = if let Some(stream) = self.streams.pin().get(&stream_id) {
                     stream.mark_extent_quorum_sealed(sealed_extent_id);
                     // Authorize local S3 upload unconditionally (P1-1) so Step 6
                     // always uploads acknowledged data even if SM is unreachable or
@@ -170,7 +179,14 @@ impl ExtentNodeStore {
                     if self.update_tx.is_none() {
                         stream.mark_extent_sm_seal_acked(sealed_extent_id);
                     }
-                }
+                    stream.encode_producer_state_snapshot(
+                        Some(end_offset),
+                        crate::producer_state::unix_now_ms(),
+                        self.producer_id_expiration_ms,
+                    )
+                } else {
+                    None
+                };
                 updates.push(sealed_only_update(
                     stream_id,
                     sealed_extent_id,
@@ -179,6 +195,7 @@ impl ExtentNodeStore {
                     first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
+                    ps,
                 ));
             }
         }
@@ -344,6 +361,13 @@ impl ExtentNodeStore {
                     // Send finalized CRC32 to secondaries while downstream is still open.
                     self.send_forward_checksum(stream_id, sealed_extent_id);
                 }
+                let ps = self.streams.pin().get(&stream_id).and_then(|s| {
+                    s.encode_producer_state_snapshot(
+                        Some(end_offset),
+                        crate::producer_state::unix_now_ms(),
+                        self.producer_id_expiration_ms,
+                    )
+                });
                 updates.push(sealed_only_update(
                     stream_id,
                     sealed_extent_id,
@@ -352,6 +376,7 @@ impl ExtentNodeStore {
                     first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
+                    ps,
                 ));
             }
         }

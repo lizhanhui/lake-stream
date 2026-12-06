@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use common::types::{Epoch, ExtentId, ROLE_PRIMARY, StreamId};
+use common::types::{EntrySequence, Epoch, ExtentId, ROLE_PRIMARY, StreamId};
 use tokio::sync::mpsc::Sender;
 
 use rpc::frame::Frame;
@@ -20,6 +20,7 @@ pub enum ExtentUpdate {
         new_extent_id: ExtentId,
         new_extent_capacity: u32,
         epoch: Epoch,
+        producer_state: Option<Bytes>,
     },
     /// Periodic progress report for an active extent (observability).
     Progress {
@@ -103,6 +104,10 @@ pub(crate) struct AppendJob {
     /// stream's `TimestampType` (`LogAppendTime` overwrites with Primary clock;
     /// `CreateTime` preserves verbatim, including `0`).
     pub timestamp_ms: u64,
+    /// Single-entry idempotent producer sequence metadata (used when `entry_count == 0`).
+    pub sequence: EntrySequence,
+    /// Per-entry idempotent producer sequence metadata (used when `entry_count > 0`).
+    pub sequences: Vec<EntrySequence>,
     pub payload: Bytes,
     /// Channel back to the client connection for sending response frames.
     /// `None` in test mode (no client connection).

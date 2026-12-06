@@ -590,6 +590,10 @@ pub struct Stream {
 
     /// Shared node-level atomic arena capacity budget.
     arena_budget: Arc<ArenaBudget>,
+
+    /// Per-stream idempotent producer sequence/epoch state table (5-batch dedup ring).
+    /// Lives outside `inner`'s RwLock so Primary appends never contend with concurrent reads.
+    producer_state: parking_lot::Mutex<crate::producer_state::ProducerStateTable>,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -649,6 +653,9 @@ impl Stream {
             last_timestamp_ms: AtomicU64::new(0),
             timestamp_type: AtomicU8::new(TimestampType::LogAppendTime.as_u8()),
             arena_budget,
+            producer_state: parking_lot::Mutex::new(
+                crate::producer_state::ProducerStateTable::new(),
+            ),
         }
     }
 
@@ -800,6 +807,146 @@ impl Stream {
         let mut inner = self.inner.write();
         inner.evicted_max_timestamp_ms = inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
         inner.trim_offset = inner.trim_offset.max(trim_offset);
+    }
+
+    /// Return the current SM-propagated `trim_offset` floor for this stream.
+    #[inline]
+    pub fn trim_offset(&self) -> u64 {
+        self.inner.read().trim_offset
+    }
+
+    /// Check a single entry's idempotent producer sequence without mutating state.
+    pub fn check_producer_sequence(
+        &self,
+        seq: common::types::EntrySequence,
+        offset_span: u32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> crate::producer_state::SequenceCheck {
+        if !seq.is_enabled() {
+            return crate::producer_state::SequenceCheck::NonIdempotent;
+        }
+        self.producer_state
+            .lock()
+            .check_entry(seq, offset_span, now_ms, expiration_ms)
+    }
+
+    /// Atomically pre-validate all entries in a multi-entry `AppendBatch` without mutating state.
+    pub fn plan_producer_batch(
+        &self,
+        items: &[(u32, common::types::EntrySequence)],
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Result<crate::producer_state::BatchSequencePlan, (common::types::ErrorCode, String)> {
+        if items.is_empty() || items.iter().all(|(_, s)| !s.is_enabled()) {
+            return Ok(crate::producer_state::BatchSequencePlan::AllNew);
+        }
+        self.producer_state
+            .lock()
+            .plan_batch(items, now_ms, expiration_ms)
+    }
+
+    /// Record a committed (or replicated) single entry into this stream's `ProducerStateTable`.
+    pub fn record_producer_committed(
+        &self,
+        seq: common::types::EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if !seq.is_enabled() {
+            return;
+        }
+        self.producer_state.lock().record_committed(
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        );
+    }
+
+    /// Record a committed (or replicated) batch of 16-byte-framed entries into `ProducerStateTable`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_producer_batch_committed(
+        &self,
+        sequences: &[common::types::EntrySequence],
+        base_offset: u64,
+        raw_payload: &[u8],
+        entry_count: u32,
+        ts_type: TimestampType,
+        log_append_ts: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if sequences.is_empty()
+            || sequences.len() != entry_count as usize
+            || sequences.iter().all(|s| !s.is_enabled())
+        {
+            return;
+        }
+        let mut tbl = self.producer_state.lock();
+        let mut pos = 0usize;
+        let mut cur_offset = base_offset;
+        for &seq in sequences {
+            if pos + crate::extent::ENTRY_HEADER_SIZE > raw_payload.len() {
+                break;
+            }
+            let (len, entry_ts, span) = crate::extent::decode_entry_header(&raw_payload[pos..]);
+            pos += crate::extent::ENTRY_HEADER_SIZE;
+            if pos + len > raw_payload.len() {
+                break;
+            }
+            pos += len;
+            let effective_ts = match ts_type {
+                TimestampType::LogAppendTime => log_append_ts,
+                TimestampType::CreateTime => entry_ts,
+            };
+            if seq.is_enabled() {
+                tbl.record_committed(seq, cur_offset, span, effective_ts, now_ms, expiration_ms);
+            }
+            cur_offset = cur_offset.saturating_add(span as u64);
+        }
+    }
+
+    /// Truncate uncommitted producer state entries above `committed_end_offset` (fallback seal).
+    pub fn truncate_producer_state(&self, committed_end_offset: u64) {
+        self.producer_state
+            .lock()
+            .truncate_from_offset(committed_end_offset);
+    }
+
+    /// Hydrate `ProducerStateTable` from an SM-provided `RegisterExtent` snapshot blob.
+    pub fn load_producer_state_snapshot(&self, blob: Option<&[u8]>) {
+        let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
+            return;
+        };
+        match crate::producer_state::ProducerStateTable::decode_snapshot(bytes) {
+            Ok(table) => {
+                *self.producer_state.lock() = table;
+            }
+            Err(e) => {
+                log::warn!(
+                    "failed to decode producer_state snapshot for stream {}: {e}",
+                    self.id
+                );
+            }
+        }
+    }
+
+    /// Encode a snapshot of this stream's `ProducerStateTable` (optionally clamped at `max_end_offset`).
+    pub fn encode_producer_state_snapshot(
+        &self,
+        max_end_offset: Option<u64>,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Option<Bytes> {
+        self.producer_state
+            .lock()
+            .encode_snapshot(max_end_offset, now_ms, expiration_ms)
     }
 
     /// Return the stream-level in_flight counter (for pipelined group commit).

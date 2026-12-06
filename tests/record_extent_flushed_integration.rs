@@ -89,7 +89,7 @@ async fn record_extent_flushed_ordering_variants() {
     let new_ext1 = ExtentId(e1.0 + 1);
     assert!(
         store
-            .record_extent_sealed(s1, ep1, e1, 0, 1000, 1000, 2000, new_ext1)
+            .record_extent_sealed(s1, ep1, e1, 0, 1000, 1000, 2000, new_ext1, None)
             .await
             .expect("sealed s1")
     );
@@ -120,7 +120,7 @@ async fn record_extent_flushed_ordering_variants() {
     let (s1b, e1b, ep1b) = setup_stream_with_active_extent(&store, "scenario1b").await;
     assert!(
         store
-            .record_extent_sealed(s1b, ep1b, e1b, 0, 500, 0, 0, ExtentId(0))
+            .record_extent_sealed(s1b, ep1b, e1b, 0, 500, 0, 0, ExtentId(0), None)
             .await
             .expect("SealedOnly s1b")
     );
@@ -131,7 +131,7 @@ async fn record_extent_flushed_ordering_variants() {
     // Stale epoch seal returns Ok(false).
     assert!(
         !store
-            .record_extent_sealed(s1b, Epoch(99), e1b, 0, 500, 0, 0, ExtentId(0))
+            .record_extent_sealed(s1b, Epoch(99), e1b, 0, 500, 0, 0, ExtentId(0), None)
             .await
             .expect("stale seal returns Ok(false)")
     );
@@ -157,7 +157,7 @@ async fn record_extent_flushed_ordering_variants() {
 
     assert!(
         store
-            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2)
+            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2, None)
             .await
             .expect("sealed s2")
     );
@@ -174,7 +174,7 @@ async fn record_extent_flushed_ordering_variants() {
     // Late duplicate record_extent_sealed must NOT regress Flushed back to Sealed.
     assert!(
         store
-            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2)
+            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2, None)
             .await
             .expect("idempotent duplicate seal")
     );
@@ -184,7 +184,7 @@ async fn record_extent_flushed_ordering_variants() {
     let (s3, e3, ep3) = setup_stream_with_active_extent(&store, "scenario3").await;
     assert!(
         store
-            .record_extent_sealed(s3, ep3, e3, 0, 512, 0, 0, ExtentId(e3.0 + 1))
+            .record_extent_sealed(s3, ep3, e3, 0, 512, 0, 0, ExtentId(e3.0 + 1), None)
             .await
             .expect("seal s3")
     );
@@ -212,7 +212,7 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 4: flushed_with_wrong_epoch — stale notification skipped ───
     let (s4, e4, ep4) = setup_stream_with_active_extent(&store, "scenario4").await;
     store
-        .record_extent_sealed(s4, ep4, e4, 0, 777, 0, 0, ExtentId(e4.0 + 1))
+        .record_extent_sealed(s4, ep4, e4, 0, 777, 0, 0, ExtentId(e4.0 + 1), None)
         .await
         .expect("seal s4");
     let wrong_epoch = Epoch(99);
@@ -234,7 +234,7 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 5: truncated / wider / mismatched-start flush rejected ─────
     let (s5, e5, ep5) = setup_stream_with_active_extent(&store, "scenario5").await;
     store
-        .record_extent_sealed(s5, ep5, e5, 0, 1000, 0, 0, ExtentId(e5.0 + 1))
+        .record_extent_sealed(s5, ep5, e5, 0, 1000, 0, 0, ExtentId(e5.0 + 1), None)
         .await
         .expect("seal s5 at 1000");
 
@@ -407,6 +407,7 @@ async fn record_extent_flushed_ordering_variants() {
                 (e8_1, 0, 1000, ExtentState::Sealed, 1000, 1999),
                 (e8_2, 1000, 1500, ExtentState::Sealed, 2000, 2500),
             ],
+            None,
         )
         .await
         .expect("reconciled epoch seal");
@@ -461,6 +462,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:3".to_string(), 1),
             ],
             &[],
+            None,
         )
         .await
         .expect("seal 0-record extent");
@@ -486,13 +488,13 @@ async fn record_extent_flushed_ordering_variants() {
     let e10_3 = ExtentId(e10_1.0 + 2);
     assert!(
         store
-            .record_extent_sealed(s10, ep10, e10_1, 0, 1000, 0, 0, e10_2)
+            .record_extent_sealed(s10, ep10, e10_1, 0, 1000, 0, 0, e10_2, None)
             .await
             .unwrap()
     );
     assert!(
         store
-            .record_extent_sealed(s10, ep10, e10_2, 1000, 2000, 0, 0, e10_3)
+            .record_extent_sealed(s10, ep10, e10_2, 1000, 2000, 0, 0, e10_3, None)
             .await
             .unwrap()
     );
@@ -544,7 +546,7 @@ async fn record_extent_flushed_ordering_variants() {
     // Primary seals E1 at [0, 100) and opens E2 [100, 100); progress advances E2 to 150.
     assert!(
         store
-            .record_extent_sealed(s11, Epoch(0), e11_1, 0, 100, 0, 0, e11_2)
+            .record_extent_sealed(s11, Epoch(0), e11_1, 0, 100, 0, 0, e11_2, None)
             .await
             .unwrap()
     );
@@ -567,6 +569,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:3".to_string(), 1),
             ],
             &[],
+            None,
         )
         .await
         .expect("fallback seal on s11");
@@ -643,7 +646,7 @@ async fn record_extent_flushed_ordering_variants() {
         setup_stream_with_active_extent(&store, "scenario12-rf1-stale").await;
     assert!(
         store
-            .record_extent_sealed(s12_rf1, ep12, e12_1, 0, 42, 0, 0, ExtentId(0))
+            .record_extent_sealed(s12_rf1, ep12, e12_1, 0, 42, 0, 0, ExtentId(0), None)
             .await
             .unwrap()
     );
@@ -674,7 +677,17 @@ async fn record_extent_flushed_ordering_variants() {
     let (sealed_sid, sealed_eid, sealed_ep) = batch_streams[269];
     assert!(
         store
-            .record_extent_sealed(sealed_sid, sealed_ep, sealed_eid, 0, 10, 0, 0, ExtentId(0))
+            .record_extent_sealed(
+                sealed_sid,
+                sealed_ep,
+                sealed_eid,
+                0,
+                10,
+                0,
+                0,
+                ExtentId(0),
+                None
+            )
             .await
             .unwrap()
     );

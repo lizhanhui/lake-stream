@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary,
-    HealReplicaAction, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode,
-    StorageClass, StreamConfig, StreamId, TimestampType,
+    EntrySequence, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry,
+    ExtentSummary, HealReplicaAction, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics,
+    Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -37,6 +37,8 @@ pub enum VariableHeader {
         /// - `LogAppendTime`: ignored/overwritten by the Primary's monotonic clock.
         /// - `CreateTime`: stored verbatim (including `0` and out-of-order values).
         timestamp_ms: u64,
+        /// Optional idempotent producer sequence metadata (`EntrySequence::NONE` when disabled).
+        sequence: EntrySequence,
     },
     AppendAck {
         request_id: u32,
@@ -46,6 +48,7 @@ pub enum VariableHeader {
         offset: Offset,
         offset_span: u32,
         timestamp_ms: u64,
+        trim_offset: u64,
     },
     AppendAckError {
         request_id: u32,
@@ -53,6 +56,7 @@ pub enum VariableHeader {
         epoch: Epoch,
         extent_id: ExtentId,
         error_code: ErrorCode,
+        trim_offset: u64,
     },
     /// Batched append frame whose bulk payload contains `entry_count` contiguous
     /// universally framed entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`).
@@ -61,6 +65,9 @@ pub enum VariableHeader {
         stream_id: StreamId,
         epoch: Epoch,
         entry_count: u32,
+        /// Optional per-entry idempotent producer sequence metadata (empty when all entries are
+        /// non-idempotent; `len == entry_count` when any entry has `producer_id >= 0`).
+        sequences: Vec<EntrySequence>,
     },
     /// Batch append acknowledgement returning the first assigned offset (`base_offset`),
     /// total `entry_count`, total logical `offset_span`, and the Primary-assigned `timestamp_ms`.
@@ -74,6 +81,7 @@ pub enum VariableHeader {
         offset_span: u32,
         timestamp_ms: u64,
         timestamp_type: TimestampType,
+        trim_offset: u64,
     },
     Read {
         request_id: u32,
@@ -144,6 +152,8 @@ pub enum VariableHeader {
         predecessors: Vec<ExtentSummary>,
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
+        /// Optional encoded `ProducerStateTable` snapshot at `end_offset`.
+        producer_state: Option<Bytes>,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -288,6 +298,8 @@ pub enum VariableHeader {
         timestamp_floor_ms: u64,
         /// Current stream `trim_offset` floor from retention GC.
         trim_offset: u64,
+        /// Optional encoded `ProducerStateTable` snapshot carried across epoch transitions.
+        producer_state: Option<Bytes>,
     },
     RegisterExtentAck {
         request_id: u32,
@@ -321,6 +333,8 @@ pub enum VariableHeader {
         new_extent_capacity: u32,
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
+        /// Optional encoded `ProducerStateTable` snapshot checkpointed on autonomous rollover.
+        producer_state: Option<Bytes>,
     },
     /// Active extent progress report (UpdateExtent, flag=0x04).
     /// Request-response periodic update of current offset for observability.
@@ -394,6 +408,7 @@ pub enum VariableHeader {
         byte_pos: u64,
         offset_span: u32,
         timestamp_ms: u64,
+        sequence: EntrySequence,
     },
     /// Batched primary→secondary replication frame whose bulk payload is a single
     /// contiguous zero-copy arena slice
@@ -407,6 +422,7 @@ pub enum VariableHeader {
         start_byte_pos: u64,
         entry_count: u32,
         offset_span: u32,
+        sequences: Vec<EntrySequence>,
     },
     /// Init-extent notification (Forward, flag=0x01). No payload, no response.
     /// Sent once by primary when it starts using a new extent,

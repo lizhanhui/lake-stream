@@ -265,6 +265,7 @@ impl StreamManagerStore {
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
+            producer_state,
         } = self
             .resolve_committed_offset(
                 stream_id,
@@ -286,6 +287,7 @@ impl StreamManagerStore {
                 first_timestamp_ms,
                 max_timestamp_ms,
                 &reconciled_extents,
+                producer_state.as_deref(),
             )
             .await?
         else {

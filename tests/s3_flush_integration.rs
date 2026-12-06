@@ -1365,6 +1365,7 @@ async fn carbon_005_rf1_staleness_scan_rescues_stranded_sealed_extent() {
             0,
             0,
             common::types::ExtentId(0),
+            None,
         )
         .await
         .unwrap()
@@ -1664,6 +1665,7 @@ async fn carbon_016_unrecoverable_sealed_extent_partial_dedup_and_escalation() {
             0,
             0,
             common::types::ExtentId(0),
+            None,
         )
         .await
         .unwrap();

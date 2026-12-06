@@ -286,7 +286,7 @@ impl ExtentNodeStore {
     /// Returns a cumulative Watermark with the contiguous committed offset,
     /// or None if the forward cannot be processed (bad frame, unknown stream, etc.).
     pub(crate) fn handle_forward(&self, frame: Frame) -> Option<Frame> {
-        let (stream_id, extent_id, epoch, offset, byte_pos, offset_span, timestamp_ms) =
+        let (stream_id, extent_id, epoch, offset, byte_pos, offset_span, timestamp_ms, sequence) =
             match &frame.variable_header {
                 VariableHeader::Forward {
                     stream_id,
@@ -296,6 +296,7 @@ impl ExtentNodeStore {
                     byte_pos,
                     offset_span,
                     timestamp_ms,
+                    sequence,
                 } => (
                     *stream_id,
                     *extent_id,
@@ -304,6 +305,7 @@ impl ExtentNodeStore {
                     *byte_pos,
                     *offset_span,
                     *timestamp_ms,
+                    *sequence,
                 ),
                 _ => return None,
             };
@@ -362,6 +364,16 @@ impl ExtentNodeStore {
             timestamp_ms,
             frame.payload.clone().unwrap_or_default(),
         );
+        if replicate_result.is_ok() && sequence.is_enabled() {
+            stream.record_producer_committed(
+                sequence,
+                offset.0,
+                offset_span,
+                timestamp_ms,
+                crate::producer_state::unix_now_ms(),
+                self.producer_id_expiration_ms,
+            );
+        }
 
         self.finish_forward(
             stream,
@@ -512,6 +524,8 @@ impl ExtentNodeStore {
         type ForwardEntry<'a> = (Offset, u64, u32, u64, &'a [u8]);
         let mut records: smallvec::SmallVec<[ForwardEntry<'_>; 32]> =
             smallvec::SmallVec::with_capacity(frames.len());
+        let mut seqs: smallvec::SmallVec<[(common::types::EntrySequence, u64, u32, u64); 32]> =
+            smallvec::SmallVec::new();
         for frame in frames {
             match &frame.variable_header {
                 VariableHeader::Forward {
@@ -522,9 +536,13 @@ impl ExtentNodeStore {
                     byte_pos,
                     offset_span,
                     timestamp_ms,
+                    sequence,
                 } if *s == stream_id && *e == extent_id && *ep == epoch => {
                     let payload = frame.payload.as_deref().unwrap_or(&[]);
                     records.push((*offset, *byte_pos, *offset_span, *timestamp_ms, payload));
+                    if sequence.is_enabled() {
+                        seqs.push((*sequence, offset.0, *offset_span, *timestamp_ms));
+                    }
                 }
                 _ => {
                     self.quarantine_forwarding(stream_id, epoch);
@@ -535,6 +553,19 @@ impl ExtentNodeStore {
 
         match stream.replicate_batch(extent_id, epoch, &records) {
             Ok(Some(res)) => {
+                if !seqs.is_empty() {
+                    let now_ms = crate::producer_state::unix_now_ms();
+                    for (seq, off, span, ts) in seqs {
+                        stream.record_producer_committed(
+                            seq,
+                            off,
+                            span,
+                            ts,
+                            now_ms,
+                            self.producer_id_expiration_ms,
+                        );
+                    }
+                }
                 self.append_count
                     .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.bytes_written
@@ -608,6 +639,7 @@ impl ExtentNodeStore {
             start_byte_pos,
             entry_count,
             expected_offset_span,
+            sequences,
         ) = match &frame.variable_header {
             VariableHeader::ForwardBatch {
                 stream_id,
@@ -617,6 +649,7 @@ impl ExtentNodeStore {
                 start_byte_pos,
                 entry_count,
                 offset_span,
+                sequences,
             } => (
                 *stream_id,
                 *extent_id,
@@ -625,6 +658,7 @@ impl ExtentNodeStore {
                 *start_byte_pos,
                 *entry_count,
                 *offset_span,
+                sequences.clone(),
             ),
             _ => return None,
         };
@@ -681,6 +715,20 @@ impl ExtentNodeStore {
             raw_entries,
         ) {
             Ok(Some(res)) => {
+                if !sequences.is_empty() {
+                    // `raw_entries` already carries Primary's finalized entry timestamps in its
+                    // 16-byte headers, so `TimestampType::CreateTime` reads each entry's exact ts.
+                    stream.record_producer_batch_committed(
+                        &sequences,
+                        start_offset.0,
+                        raw_entries,
+                        entry_count,
+                        common::types::TimestampType::CreateTime,
+                        0,
+                        crate::producer_state::unix_now_ms(),
+                        self.producer_id_expiration_ms,
+                    );
+                }
                 self.append_count
                     .fetch_add(res.entry_count as u64, Ordering::Relaxed);
                 self.bytes_written

@@ -1,9 +1,10 @@
 # Example configuration for stateless `lake-broker` (Unified Multi-Protocol Broker — Kafka MVP)
 # All fields are optional; omitted fields fall back to defaults.
 #
-# MVP client compatibility notes:
-# - Idempotent / transactional producers (`InitProducerId`) are deferred to Phase 2;
-#   configure Kafka 3.0+/4.x producers with `enable.idempotence=false`.
+# Client compatibility notes:
+# - Idempotent producers (`InitProducerId` v0..v5, `enable.idempotence=true`) work
+#   out-of-the-box with default Kafka 3.0+/4.x Java SDKs (multi-partition transactions
+#   with non-null `transactional.id` remain unsupported).
 # - Retention is governed cluster-wide by StreamManager `metadata_retention_secs`
 #   and S3 bucket lifecycle policies (per-topic `retention.ms` overrides are rejected).
 

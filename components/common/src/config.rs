@@ -98,6 +98,10 @@ pub const DEFAULT_METADATA_GC_INTERVAL_SECS: u64 = 60;
 /// Default maximum number of expired extent rows pruned per StreamManager GC pass.
 pub const DEFAULT_METADATA_GC_BATCH_SIZE: u32 = 1000;
 
+/// Default expiration window (ms) for idle per-stream idempotent producer state (7 days,
+/// matching Apache Kafka's `producer.id.expiration.ms`).
+pub const DEFAULT_PRODUCER_ID_EXPIRATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -269,6 +273,9 @@ pub struct ExtentNodeConfig {
 
     /// Interval (seconds) between OTLP metrics exports. Defaults to 5s.
     pub metrics_export_interval_secs: u64,
+
+    /// Expiration window (ms) for idle per-stream idempotent producer state. Defaults to 7 days.
+    pub producer_id_expiration_ms: u64,
 }
 
 impl Default for ExtentNodeConfig {
@@ -311,6 +318,7 @@ impl Default for ExtentNodeConfig {
             metrics_port: 0,
             otlp_metrics_endpoint: String::new(),
             metrics_export_interval_secs: DEFAULT_METRICS_EXPORT_INTERVAL_SECS,
+            producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
         }
     }
 }

@@ -7,13 +7,14 @@ use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
     EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, InvalidOffsetSnafu,
-    NetworkSnafu, NotPrimarySnafu, StorageError, UnknownStreamSnafu,
+    InvalidProducerEpochSnafu, NetworkSnafu, NotPrimarySnafu, OutOfOrderSequenceSnafu,
+    StorageError, UnknownProducerIdSnafu, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{
-    ENTRY_HEADER_SIZE, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState,
-    IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass,
-    StreamId, StreamRecord, TimestampLookupResult, TimestampType,
+    ENTRY_HEADER_SIZE, EntrySequence, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy,
+    ExtentState, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode,
+    StorageClass, StreamId, StreamRecord, TimestampLookupResult, TimestampType,
 };
 use futures_util::StreamExt;
 use log::warn;
@@ -44,6 +45,8 @@ pub struct AppendResult {
     /// The extent the entry was written to (server-assigned, for diagnostics).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
+    /// Inline stream `trim_offset` observed on the Primary.
+    pub trim_offset: u64,
 }
 
 /// Input item for [`StreamClient::append_entries`] and [`ClusterClient::append_entries`].
@@ -58,6 +61,8 @@ pub struct AppendEntryInput {
     /// - [`TimestampType::LogAppendTime`]: ignored/overwritten by the Primary's monotonic clock.
     /// - [`TimestampType::CreateTime`]: stored verbatim (including `0` and out-of-order values).
     pub timestamp_ms: u64,
+    /// Optional idempotent producer sequence metadata (`None` for non-idempotent writes).
+    pub sequence: Option<EntrySequence>,
 }
 
 /// Result of a successful batch append: first assigned logical offset (`base_offset`),
@@ -71,6 +76,8 @@ pub struct AppendBatchResult {
     pub timestamp_ms: u64,
     pub extent_id: ExtentId,
     pub epoch: Epoch,
+    /// Inline stream `trim_offset` observed on the Primary.
+    pub trim_offset: u64,
 }
 
 /// Response from StreamManager `SeekTimestamp` (`0x36`).
@@ -255,10 +262,12 @@ impl StreamClient {
                     stream_id,
                     epoch,
                     offset_span,
+                    sequence,
                     ..
                 } = drained[idx].variable_header
                     && drained[idx].flags() == 0
                     && offset_span >= 1
+                    && !sequence.is_enabled()
                 {
                     let mut end = idx + 1;
                     let mut total_bytes =
@@ -269,12 +278,14 @@ impl StreamClient {
                             stream_id: s2,
                             epoch: e2,
                             offset_span: sp2,
+                            sequence: seq2,
                             ..
                         } = drained[end].variable_header
                             && drained[end].flags() == 0
                             && s2 == stream_id
                             && e2 == epoch
                             && sp2 >= 1
+                            && !seq2.is_enabled()
                         {
                             let entry_bytes = ENTRY_HEADER_SIZE
                                 + drained[end].payload.as_ref().map_or(0, Bytes::len);
@@ -357,6 +368,7 @@ impl StreamClient {
                                     stream_id,
                                     epoch,
                                     entry_count: count,
+                                    sequences: Vec::new(),
                                 },
                                 Some(packed.freeze()),
                             ));
@@ -431,15 +443,17 @@ impl StreamClient {
                                 base_offset,
                                 timestamp_ms,
                                 timestamp_type,
+                                trim_offset,
                                 ..
                             } => {
-                                let (sid, ep, eid, mut cur_offset, batch_ts, ts_type) = (
+                                let (sid, ep, eid, mut cur_offset, batch_ts, ts_type, trim) = (
                                     *stream_id,
                                     *epoch,
                                     *extent_id,
                                     base_offset.0,
                                     *timestamp_ms,
                                     *timestamp_type,
+                                    *trim_offset,
                                 );
                                 for (orig_req_id, span, req_ts, tx) in waiters {
                                     let effective_ts = match ts_type {
@@ -455,6 +469,7 @@ impl StreamClient {
                                             offset: Offset(cur_offset),
                                             offset_span: span,
                                             timestamp_ms: effective_ts,
+                                            trim_offset: trim,
                                         },
                                         None,
                                     );
@@ -497,8 +512,13 @@ impl StreamClient {
     }
 
     /// Send a request frame and wait for the corresponding response.
-    /// Supports pipelining: multiple send_request calls can be in flight concurrently.
-    async fn send_request(&self, frame: Frame) -> Result<Frame, StorageError> {
+    /// Enqueue a request frame onto `write_tx` and register its response waiter without
+    /// waiting for the peer's reply yet, allowing callers to release an enqueue ordering
+    /// gate before awaiting the network RTT.
+    async fn enqueue_request(
+        &self,
+        frame: Frame,
+    ) -> Result<(u32, oneshot::Receiver<Result<Frame, StorageError>>), StorageError> {
         let request_id = frame.request_id();
         let (tx, rx) = oneshot::channel();
 
@@ -525,6 +545,14 @@ impl StreamClient {
             .build());
         }
 
+        Ok((request_id, rx))
+    }
+
+    async fn await_enqueued_response(
+        &self,
+        request_id: u32,
+        rx: oneshot::Receiver<Result<Frame, StorageError>>,
+    ) -> Result<Frame, StorageError> {
         // Wait for response with timeout.
         match tokio::time::timeout(self.request_timeout, rx).await {
             Ok(Ok(result)) => result,
@@ -554,6 +582,12 @@ impl StreamClient {
                 .build())
             }
         }
+    }
+
+    /// Supports pipelining: multiple send_request calls can be in flight concurrently.
+    async fn send_request(&self, frame: Frame) -> Result<Frame, StorageError> {
+        let (request_id, rx) = self.enqueue_request(frame).await?;
+        self.await_enqueued_response(request_id, rx).await
     }
 
     /// Send a raw frame and return the response. Used by StreamManager to communicate with ExtentNodes.
@@ -609,6 +643,24 @@ impl StreamClient {
             Some(ErrorCode::NotPrimary) => NotPrimarySnafu {
                 stream_id: resp.stream_id(),
                 epoch: resp.epoch(),
+            }
+            .build(),
+            Some(ErrorCode::OutOfOrderSequence) => OutOfOrderSequenceSnafu {
+                stream_id: resp.stream_id(),
+                trim_offset: resp.trim_offset(),
+                message: msg,
+            }
+            .build(),
+            Some(ErrorCode::InvalidProducerEpoch) => InvalidProducerEpochSnafu {
+                stream_id: resp.stream_id(),
+                trim_offset: resp.trim_offset(),
+                message: msg,
+            }
+            .build(),
+            Some(ErrorCode::UnknownProducerId) => UnknownProducerIdSnafu {
+                stream_id: resp.stream_id(),
+                trim_offset: resp.trim_offset(),
+                message: msg,
             }
             .build(),
             _ => InternalSnafu { message: msg }.build(),
@@ -722,6 +774,7 @@ impl StreamClient {
                 epoch,
                 offset_span,
                 timestamp_ms,
+                sequence: EntrySequence::NONE,
             },
             Some(payload),
         );
@@ -735,6 +788,7 @@ impl StreamClient {
                 offset,
                 offset_span,
                 timestamp_ms,
+                trim_offset,
                 ..
             } => Ok(AppendResult {
                 offset: *offset,
@@ -742,6 +796,7 @@ impl StreamClient {
                 timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
+                trim_offset: *trim_offset,
             }),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected AppendAck, got {:?}", other.opcode()),
@@ -776,17 +831,37 @@ impl StreamClient {
             packed.put_u32(1); // offset_span = 1
             packed.extend_from_slice(p);
         }
-        self.send_packed_append_batch(stream_id, epoch, payloads.len() as u32, packed.freeze())
-            .await
+        self.send_packed_append_batch(
+            stream_id,
+            epoch,
+            payloads.len() as u32,
+            Vec::new(),
+            packed.freeze(),
+            None,
+        )
+        .await
     }
 
-    /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps)
-    /// in a single universally framed `AppendBatch` RPC.
+    /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps and
+    /// idempotent producer sequences) in a single universally framed `AppendBatch` RPC.
     pub async fn append_entries(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         entries: &[AppendEntryInput],
+    ) -> Result<AppendBatchResult, StorageError> {
+        self.append_entries_with_gate(stream_id, epoch, entries, None)
+            .await
+    }
+
+    /// Like [`Self::append_entries`], but notifies `on_enqueued` immediately after the
+    /// `AppendBatch` frame is pushed onto the FIFO TCP writer channel (before awaiting ACK).
+    pub async fn append_entries_with_gate(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entries: &[AppendEntryInput],
+        on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
         if entries.is_empty() {
             return Err(InvalidFrameSnafu {
@@ -802,6 +877,7 @@ impl StreamClient {
         })?;
         let mut total_bytes = 0usize;
         let mut total_span = 0u32;
+        let mut any_seq = false;
         for (idx, e) in entries.iter().enumerate() {
             if e.offset_span == 0 {
                 return Err(InvalidFrameSnafu {
@@ -830,16 +906,34 @@ impl StreamClient {
                     }
                     .build()
                 })?;
+            if e.sequence.is_some_and(EntrySequence::is_enabled) {
+                any_seq = true;
+            }
         }
         let mut packed = BytesMut::with_capacity(total_bytes);
+        let sequences = if any_seq {
+            entries
+                .iter()
+                .map(|e| e.sequence.unwrap_or(EntrySequence::NONE))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for e in entries {
             packed.put_u32(e.payload.len() as u32);
             packed.put_u64(e.timestamp_ms);
             packed.put_u32(e.offset_span);
             packed.extend_from_slice(&e.payload);
         }
-        self.send_packed_append_batch(stream_id, epoch, entry_count, packed.freeze())
-            .await
+        self.send_packed_append_batch(
+            stream_id,
+            epoch,
+            entry_count,
+            sequences,
+            packed.freeze(),
+            on_enqueued,
+        )
+        .await
     }
 
     async fn send_packed_append_batch(
@@ -847,7 +941,9 @@ impl StreamClient {
         stream_id: StreamId,
         epoch: Epoch,
         entry_count: u32,
+        sequences: Vec<EntrySequence>,
         packed_payload: Bytes,
+        on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
         let req = Frame::new(
             VariableHeader::AppendBatch {
@@ -855,10 +951,15 @@ impl StreamClient {
                 stream_id,
                 epoch,
                 entry_count,
+                sequences,
             },
             Some(packed_payload),
         );
-        let resp = self.send_request(req).await?;
+        let (request_id, rx) = self.enqueue_request(req).await?;
+        if let Some(gate) = on_enqueued {
+            let _ = gate.send(());
+        }
+        let resp = self.await_enqueued_response(request_id, rx).await?;
         Self::check_error(&resp)?;
 
         match &resp.variable_header {
@@ -869,6 +970,7 @@ impl StreamClient {
                 entry_count,
                 offset_span,
                 timestamp_ms,
+                trim_offset,
                 ..
             } => Ok(AppendBatchResult {
                 base_offset: *base_offset,
@@ -877,6 +979,7 @@ impl StreamClient {
                 timestamp_ms: *timestamp_ms,
                 extent_id: *extent_id,
                 epoch: *epoch,
+                trim_offset: *trim_offset,
             }),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected AppendBatchAck, got {:?}", other.opcode()),
@@ -2268,6 +2371,20 @@ impl ClusterClient {
         stream_id: StreamId,
         entries: &[AppendEntryInput],
     ) -> Result<AppendBatchResult, StorageError> {
+        self.append_entries_with_gate(stream_id, entries, None)
+            .await
+    }
+
+    /// Append a batch of variable-stride entries to `stream_id`, notifying `on_enqueued`
+    /// immediately after the first attempt's `AppendBatch` frame enters `StreamClient`'s FIFO
+    /// TCP writer channel (so pipelined Kafka `ProduceRequest`s preserve strict arrival order
+    /// without waiting for quorum ACKs).
+    pub async fn append_entries_with_gate(
+        &self,
+        stream_id: StreamId,
+        entries: &[AppendEntryInput],
+        mut on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendBatchResult, StorageError> {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         let mut skip_next_backoff = false;
@@ -2293,7 +2410,10 @@ impl ClusterClient {
                 }
             };
 
-            match en.append_entries(stream_id, route.epoch, entries).await {
+            match en
+                .append_entries_with_gate(stream_id, route.epoch, entries, on_enqueued.take())
+                .await
+            {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
                     skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;

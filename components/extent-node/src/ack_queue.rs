@@ -41,6 +41,9 @@ pub struct PendingAck {
     pub response_tx: Sender<Frame>,
     /// The highest logical offset assigned to this append (`base_offset + offset_span - 1`).
     pub assigned_offset: u64,
+    /// Optional explicit `base_offset` override (used when an idempotent batch had already-committed
+    /// duplicate prefix entries whose original `base_offset` precedes the newly appended suffix).
+    pub override_base_offset: Option<u64>,
     /// `0` for single-entry `AppendAck`; `>= 1` for `AppendBatchAck`.
     pub entry_count: u32,
     /// Total logical offset span covered by this append (`>= 1`).
@@ -50,6 +53,8 @@ pub struct PendingAck {
     /// Stream timestamp policy (echoed in `AppendBatchAck` so coalesced clients
     /// preserve verbatim `CreateTime` values including `0`).
     pub timestamp_type: TimestampType,
+    /// Stream `trim_offset` echoed inline in `AppendAck` / `AppendBatchAck`.
+    pub trim_offset: u64,
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
@@ -481,9 +486,10 @@ impl AckQueueInner {
                 break;
             }
             let ack = self.pending.pop_front().unwrap();
-            let base_offset = ack
-                .assigned_offset
-                .saturating_sub(ack.offset_span.saturating_sub(1) as u64);
+            let base_offset = ack.override_base_offset.unwrap_or_else(|| {
+                ack.assigned_offset
+                    .saturating_sub(ack.offset_span.saturating_sub(1) as u64)
+            });
             let frame = if ack.entry_count > 0 {
                 Frame::new(
                     VariableHeader::AppendBatchAck {
@@ -496,6 +502,7 @@ impl AckQueueInner {
                         offset_span: ack.offset_span,
                         timestamp_ms: ack.timestamp_ms,
                         timestamp_type: ack.timestamp_type,
+                        trim_offset: ack.trim_offset,
                     },
                     None,
                 )
@@ -509,6 +516,7 @@ impl AckQueueInner {
                         offset: Offset(base_offset),
                         offset_span: ack.offset_span,
                         timestamp_ms: ack.timestamp_ms,
+                        trim_offset: ack.trim_offset,
                     },
                     None,
                 )

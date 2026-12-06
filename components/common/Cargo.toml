@@ -6,6 +6,8 @@ rust-version = { workspace = true }
 
 [dependencies]
 bytes = { workspace = true }
+crc32fast = { workspace = true }
+smallvec = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 sqlx = { workspace = true }

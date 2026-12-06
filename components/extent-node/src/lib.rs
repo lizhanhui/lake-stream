@@ -2,6 +2,7 @@ pub mod ack_queue;
 pub mod downstream;
 pub mod extent;
 pub mod metrics;
+pub mod producer_state;
 pub mod s3;
 pub mod s3_codec;
 pub mod s3_flusher;
@@ -104,6 +105,7 @@ impl ExtentNode {
             .set_idle_shrink_threshold(Duration::from_secs(config.idle_shrink_threshold_secs));
         store_inner.set_flush_interval(Duration::from_secs(config.flush_interval_secs));
         store_inner.set_flushed_cache_ttl(Duration::from_secs(config.flushed_cache_ttl_secs));
+        store_inner.set_producer_id_expiration_ms(config.producer_id_expiration_ms);
 
         // Wire up the extent update channel for autonomous extent creation
         // and periodic progress reporting. The receiver is passed to

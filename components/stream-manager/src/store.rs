@@ -72,6 +72,7 @@ struct SealPrepareReply {
     first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     predecessors: Vec<common::types::ExtentSummary>,
+    producer_state: Option<Bytes>,
 }
 
 /// Authoritative result of sealing `(stream_id, epoch)` across Primary / Secondary quorum.
@@ -91,6 +92,8 @@ pub struct SealResolution {
     /// Replica addresses that timed out or errored during Phase 1 `SealExtentNodePrepare`,
     /// excluded when picking the replacement epoch's replica set.
     pub failed_addrs: Vec<String>,
+    /// Truncated `ProducerStateTable` snapshot at `end_offset` for `Epoch + 1` handoff.
+    pub producer_state: Option<Bytes>,
 }
 
 /// Classification of a `register_epoch_replicas` failure against authoritative
@@ -282,6 +285,7 @@ async fn seal_extent_node_pooled(
             predecessors,
             first_timestamp_ms,
             max_timestamp_ms,
+            producer_state,
             ..
         } => Ok(SealPrepareReply {
             extent_id,
@@ -290,6 +294,7 @@ async fn seal_extent_node_pooled(
             first_timestamp_ms,
             max_timestamp_ms,
             predecessors,
+            producer_state,
         }),
         other => Err(InternalSnafu {
             message: format!(
@@ -616,12 +621,17 @@ impl StreamManagerStore {
         start_offset: u64,
         replicas: &[(String, u8)],
     ) -> Result<(), StorageError> {
-        let (timestamp_floor_ms, trim_offset) = if start_offset > 0 {
-            self.store
-                .get_stream_timestamp_floor_and_trim(config.stream_id)
-                .await?
+        let (timestamp_floor_ms, trim_offset, producer_state) = if start_offset > 0 {
+            let (ts_floor, trim, ps) = self
+                .store
+                .get_stream_epoch_bootstrap(config.stream_id)
+                .await?;
+            let clamped_ps = ps.as_deref().and_then(|b| {
+                common::producer_state::truncate_producer_state_blob(b, start_offset)
+            });
+            (ts_floor, trim, clamped_ps)
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         let secondary_addrs: Vec<String> = replicas
             .iter()
@@ -640,6 +650,7 @@ impl StreamManagerStore {
                 } else {
                     Vec::new()
                 };
+                let producer_state = producer_state.clone();
                 async move {
                     let result = tokio::time::timeout(Duration::from_millis(1000), async {
                         let resp = pool
@@ -655,6 +666,7 @@ impl StreamManagerStore {
                                         replica_addrs,
                                         timestamp_floor_ms,
                                         trim_offset,
+                                        producer_state,
                                     },
                                     None,
                                 ),
@@ -1246,6 +1258,9 @@ impl StreamManagerStore {
                     )
                 })
                 .collect();
+            let producer_state = reply.producer_state.as_deref().and_then(|b| {
+                common::producer_state::truncate_producer_state_blob(b, reply.end_offset)
+            });
             SealResolution {
                 sealed_extent_id: reply.extent_id,
                 sealed_start_offset: reply.start_offset,
@@ -1255,6 +1270,7 @@ impl StreamManagerStore {
                 primary_lost_state: false,
                 reconciled_extents,
                 failed_addrs: Vec::new(),
+                producer_state,
             }
         };
 
@@ -1328,6 +1344,7 @@ impl StreamManagerStore {
         let seal_results = future::join_all(seal_futures).await;
 
         let mut secondary_resps: Vec<(ExtentId, u64, u64, u64, u64)> = Vec::new();
+        let mut secondary_ps_candidates: Vec<(u64, Bytes)> = Vec::new();
         let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
             std::collections::BTreeMap::new();
 
@@ -1345,6 +1362,11 @@ impl StreamManagerStore {
                         reply.first_timestamp_ms,
                         reply.max_timestamp_ms,
                     ));
+                    if let Some(ref ps) = reply.producer_state
+                        && !ps.is_empty()
+                    {
+                        secondary_ps_candidates.push((reply.end_offset, ps.clone()));
+                    }
                     for p in &reply.predecessors {
                         merged_preds
                             .entry(p.extent_id.0)
@@ -1458,6 +1480,14 @@ impl StreamManagerStore {
             }
         };
 
+        let producer_state = secondary_ps_candidates
+            .into_iter()
+            .filter(|(eo, _)| *eo >= committed)
+            .max_by_key(|(eo, _)| *eo)
+            .and_then(|(_, ps)| {
+                common::producer_state::truncate_producer_state_blob(&ps, committed)
+            });
+
         info!(
             "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: \
              committed={committed} (primary_lost_state={primary_lost_state})",
@@ -1472,6 +1502,7 @@ impl StreamManagerStore {
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
+            producer_state,
         })
     }
 
@@ -2921,6 +2952,7 @@ impl StreamManagerStore {
             primary_lost_state,
             reconciled_extents,
             failed_addrs,
+            producer_state,
         } = if can_reopen_from_metadata {
             info!(
                 "Epoch seal: stream {} epoch {} has no active or unflushed Sealed extents (tail extent {} state={:?}, end_offset={}, first_ts={}, max_ts={}); reopening directly from durable metadata",
@@ -2936,7 +2968,7 @@ impl StreamManagerStore {
             // earlier extent's timestamp when `active.max_timestamp_ms == 0`, which is
             // a legitimate `CreateTime == 0` extent). Cross-epoch `timestamp_floor_ms`
             // seeding is computed independently by `register_epoch_replicas` via
-            // `get_stream_timestamp_floor_and_trim`.
+            // `get_stream_epoch_bootstrap`.
             SealResolution {
                 sealed_extent_id: active.extent_id,
                 sealed_start_offset: active.start_offset,
@@ -2946,6 +2978,7 @@ impl StreamManagerStore {
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),
+                producer_state: None,
             }
         } else {
             self.resolve_committed_offset(
@@ -3059,6 +3092,7 @@ impl StreamManagerStore {
                 max_timestamp_ms,
                 &new_replicas,
                 &reconciled_extents,
+                producer_state.as_deref(),
             )
             .await?;
 
@@ -3735,6 +3769,7 @@ impl StreamManagerStore {
                 new_extent_capacity: _,
                 first_timestamp_ms,
                 max_timestamp_ms,
+                producer_state,
             } => {
                 info!(
                     "UpdateExtentSealed: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
@@ -3751,6 +3786,7 @@ impl StreamManagerStore {
                         *first_timestamp_ms,
                         *max_timestamp_ms,
                         *new_extent_id,
+                        producer_state.as_deref(),
                     )
                     .await
                 {

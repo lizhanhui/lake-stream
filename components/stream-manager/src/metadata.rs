@@ -782,6 +782,7 @@ impl MetadataStore {
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: Option<&[u8]>,
     ) -> Result<EpochSealResult, StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
@@ -792,6 +793,7 @@ impl MetadataStore {
             max_timestamp_ms,
             nodes,
             reconciled_extents,
+            producer_state,
             false,
         )
         .await
@@ -822,6 +824,7 @@ impl MetadataStore {
             0,
             nodes,
             &[],
+            None,
             true,
         )
         .await
@@ -889,6 +892,7 @@ impl MetadataStore {
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: Option<&[u8]>,
         require_unready: bool,
     ) -> Result<EpochSealResult, StorageError> {
         if nodes.is_empty() {
@@ -1006,6 +1010,21 @@ impl MetadataStore {
                 reconciled_extents,
             )
             .await?;
+
+        // Persist the truncated producer_state snapshot atomically with the epoch seal
+        // so Epoch + 1 replicas receive exact committed idempotent producer state.
+        if let Some(blob) = producer_state {
+            let truncated =
+                common::producer_state::truncate_producer_state_blob(blob, effective_end_offset);
+            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
+                .bind(truncated.as_deref())
+                .bind(stream_id.0)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "update stream producer_state on epoch bump",
+                })?;
+        }
 
         // Step 4: Lock and increment stream_sequence atomically.
         sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ? FOR UPDATE")
@@ -1897,15 +1916,15 @@ impl MetadataStore {
         Ok(None)
     }
 
-    /// Return `(timestamp_floor_ms, trim_offset)` for a stream so newly registered
-    /// epoch replicas inherit a monotonic `LogAppendTime` floor across failovers
-    /// and the current retention GC `trim_offset`.
-    pub async fn get_stream_timestamp_floor_and_trim(
+    /// Return `(timestamp_floor_ms, trim_offset, producer_state)` for a stream so newly
+    /// registered epoch replicas inherit a monotonic `LogAppendTime` floor, retention GC
+    /// `trim_offset`, and committed idempotent `ProducerStateTable` snapshot across failovers.
+    pub async fn get_stream_epoch_bootstrap(
         &self,
         stream_id: StreamId,
-    ) -> Result<(u64, u64), StorageError> {
+    ) -> Result<(u64, u64, Option<bytes::Bytes>), StorageError> {
         let row = sqlx::query(
-            "SELECT s.trim_offset, \
+            "SELECT s.trim_offset, s.producer_state, \
                     (SELECT MAX(e.max_timestamp) FROM extent e \
                      WHERE e.stream_id = s.stream_id AND e.state IN (?, ?)) AS ts_floor \
              FROM stream s WHERE s.stream_id = ?",
@@ -1916,16 +1935,31 @@ impl MetadataStore {
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_stream_timestamp_floor_and_trim",
+            message: "get_stream_epoch_bootstrap",
         })?;
         match row {
             Some(r) => {
                 let trim_offset = r.get::<u64, _>("trim_offset");
                 let ts_floor = r.get::<Option<u64>, _>("ts_floor").unwrap_or(0);
-                Ok((ts_floor, trim_offset))
+                let producer_state = r
+                    .get::<Option<Vec<u8>>, _>("producer_state")
+                    .filter(|v| !v.is_empty())
+                    .map(bytes::Bytes::from);
+                Ok((ts_floor, trim_offset, producer_state))
             }
-            None => Ok((0, 0)),
+            None => Ok((0, 0, None)),
         }
+    }
+
+    /// Return `(timestamp_floor_ms, trim_offset)` for a stream so newly registered
+    /// epoch replicas inherit a monotonic `LogAppendTime` floor across failovers
+    /// and the current retention GC `trim_offset`.
+    pub async fn get_stream_timestamp_floor_and_trim(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u64, u64), StorageError> {
+        let (ts_floor, trim_offset, _) = self.get_stream_epoch_bootstrap(stream_id).await?;
+        Ok((ts_floor, trim_offset))
     }
 
     /// Resolve a target millisecond timestamp against StreamManager metadata.
@@ -3346,6 +3380,7 @@ impl MetadataStore {
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         new_extent_id: ExtentId,
+        producer_state: Option<&[u8]>,
     ) -> Result<bool, StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "acquire connection",
@@ -3443,6 +3478,19 @@ impl MetadataStore {
             })?;
         }
 
+        if let Some(blob) = producer_state
+            && !blob.is_empty()
+        {
+            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
+                .bind(blob)
+                .bind(stream_id.0)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "checkpoint stream producer_state on UpdateExtentSealed",
+                })?;
+        }
+
         tx.commit()
             .await
             .context(DatabaseSnafu { message: "commit" })?;
@@ -3468,6 +3516,7 @@ impl MetadataStore {
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: Option<&[u8]>,
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "seal_epoch_only acquire connection",
@@ -3509,6 +3558,19 @@ impl MetadataStore {
                 reconciled_extents,
             )
             .await?;
+
+        if let Some(blob) = producer_state {
+            let truncated =
+                common::producer_state::truncate_producer_state_blob(blob, effective_end_offset);
+            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
+                .bind(truncated.as_deref())
+                .bind(stream_id.0)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "update stream producer_state on seal_epoch_only",
+                })?;
+        }
 
         tx.commit().await.context(DatabaseSnafu {
             message: "seal_epoch_only commit",

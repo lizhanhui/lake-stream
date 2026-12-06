@@ -30,7 +30,7 @@ mod tests {
     use super::*;
     use crate::frame::VariableHeader;
     use bytes::Bytes;
-    use common::types::{Epoch, ExtentId, StreamId};
+    use common::types::{EntrySequence, Epoch, ExtentId, StreamId};
 
     #[test]
     fn codec_round_trip() {
@@ -42,6 +42,7 @@ mod tests {
                 epoch: Epoch(0),
                 offset_span: 1,
                 timestamp_ms: 0,
+                sequence: EntrySequence::NONE,
             },
             Some(Bytes::from_static(b"test payload")),
         );
@@ -67,6 +68,11 @@ mod tests {
                 byte_pos: 42,
                 offset_span: 10,
                 timestamp_ms: 1_764_580_000_001,
+                sequence: EntrySequence {
+                    producer_id: 1001,
+                    producer_epoch: 2,
+                    base_sequence: 7,
+                },
             },
             Some(Bytes::from_static(b"replicated payload")),
         );

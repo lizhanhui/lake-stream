@@ -22,10 +22,77 @@ const OFF_ATTRIBUTES: usize = 21;
 const OFF_LAST_OFFSET_DELTA: usize = 23;
 const OFF_FIRST_TIMESTAMP: usize = 27;
 const OFF_MAX_TIMESTAMP: usize = 35;
+const OFF_PRODUCER_ID: usize = 43;
+const OFF_PRODUCER_EPOCH: usize = 51;
+const OFF_BASE_SEQUENCE: usize = 53;
 const OFF_RECORDS_COUNT: usize = 57;
+
+/// Sentinel `producer_id` indicating a non-idempotent `RecordBatch v2`.
+pub const NO_PRODUCER_ID: i64 = -1;
+/// Sentinel `producer_epoch` indicating a non-idempotent `RecordBatch v2`.
+pub const NO_PRODUCER_EPOCH: i16 = -1;
+/// Sentinel `base_sequence` indicating a non-idempotent `RecordBatch v2`.
+pub const NO_SEQUENCE: i32 = -1;
 
 const ATTR_TIMESTAMP_TYPE_BIT: u16 = 1 << 3;
 const ATTR_COMPRESSION_MASK: u16 = 0x07;
+
+/// Advance a non-negative Kafka producer sequence number by `increment`, wrapping modulo
+/// `2^31` (`i32::MAX -> 0`) identically to Apache Kafka's `DefaultRecordBatch.incrementSequence`.
+#[inline]
+pub const fn increment_sequence(sequence: i32, increment: i32) -> i32 {
+    debug_assert!(sequence >= 0 && increment >= 0);
+    (((sequence as u64) + (increment as u64)) & 0x7FFF_FFFF) as i32
+}
+
+/// Compact producer header fields extracted from a stored `RecordBatch v2` without decompression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchProducerHeader {
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub base_sequence: i32,
+    pub last_sequence: i32,
+    pub last_offset_delta: i32,
+}
+
+/// Extract idempotent producer metadata from a stored `RecordBatch v2` slice (`producer_id >= 0`).
+/// Returns `None` for non-idempotent batches (`producer_id < 0`) or malformed headers.
+#[inline]
+pub fn extract_record_batch_producer_header(raw: &[u8]) -> Option<BatchProducerHeader> {
+    if raw.len() < RECORD_BATCH_V2_HEADER_LEN || (raw[OFF_MAGIC] as i8) != 2 {
+        return None;
+    }
+    let producer_id =
+        i64::from_be_bytes(raw[OFF_PRODUCER_ID..OFF_PRODUCER_ID + 8].try_into().ok()?);
+    if producer_id < 0 {
+        return None;
+    }
+    let producer_epoch = i16::from_be_bytes(
+        raw[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2]
+            .try_into()
+            .ok()?,
+    );
+    let base_sequence = i32::from_be_bytes(
+        raw[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4]
+            .try_into()
+            .ok()?,
+    );
+    let last_offset_delta = i32::from_be_bytes(
+        raw[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
+            .try_into()
+            .ok()?,
+    );
+    if producer_epoch < 0 || base_sequence < 0 || last_offset_delta < 0 {
+        return None;
+    }
+    Some(BatchProducerHeader {
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        last_sequence: increment_sequence(base_sequence, last_offset_delta),
+        last_offset_delta,
+    })
+}
 
 /// Zero-decompression validated Kafka `RecordBatch` v2 slice ready for LakeStream append.
 #[derive(Debug, Clone)]
@@ -38,6 +105,31 @@ pub struct ValidatedRecordBatch {
     pub timestamp_ms: u64,
     /// Number of records declared in the batch header.
     pub record_count: u32,
+    /// Producer ID (`-1` for non-idempotent batches, `>= 0` for idempotent batches).
+    pub producer_id: i64,
+    /// Producer epoch (`-1` for non-idempotent batches, `>= 0` for idempotent batches).
+    pub producer_epoch: i16,
+    /// Base sequence number (`>= 0` when `producer_id >= 0`).
+    pub base_sequence: i32,
+    /// Last offset delta (`>= 0`).
+    pub last_offset_delta: i32,
+}
+
+impl ValidatedRecordBatch {
+    #[inline]
+    pub const fn is_idempotent(&self) -> bool {
+        self.producer_id >= 0
+    }
+
+    /// Inclusive last sequence number for an idempotent batch (`increment_sequence(base_sequence, last_offset_delta)`).
+    #[inline]
+    pub const fn last_sequence(&self) -> i32 {
+        if self.producer_id >= 0 && self.base_sequence >= 0 && self.last_offset_delta >= 0 {
+            increment_sequence(self.base_sequence, self.last_offset_delta)
+        } else {
+            NO_SEQUENCE
+        }
+    }
 }
 
 /// Validate one or more concatenated Kafka `RecordBatch` v2 frames **without decompressing**.
@@ -181,6 +273,55 @@ pub fn parse_and_validate_record_batches(
             .fail();
         }
 
+        let producer_id = i64::from_be_bytes(
+            slice[OFF_PRODUCER_ID..OFF_PRODUCER_ID + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let producer_epoch = i16::from_be_bytes(
+            slice[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2]
+                .try_into()
+                .unwrap(),
+        );
+        let base_sequence = i32::from_be_bytes(
+            slice[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if producer_id < NO_PRODUCER_ID {
+            return InvalidRecordBatchSnafu {
+                message: format!("invalid negative producerId {producer_id} (< -1)"),
+            }
+            .fail();
+        }
+        if producer_id >= 0 {
+            if producer_epoch < 0 {
+                return InvalidRecordBatchSnafu {
+                    message: format!(
+                        "invalid negative producerEpoch {producer_epoch} for producerId {producer_id}"
+                    ),
+                }
+                .fail();
+            }
+            if base_sequence < 0 {
+                return InvalidRecordBatchSnafu {
+                    message: format!(
+                        "invalid negative baseSequence {base_sequence} for producerId {producer_id}"
+                    ),
+                }
+                .fail();
+            }
+            if last_offset_delta != record_count - 1 {
+                return InvalidRecordBatchSnafu {
+                    message: format!(
+                        "idempotent RecordBatch lastOffsetDelta ({last_offset_delta}) != recordsCount - 1 ({})",
+                        record_count - 1
+                    ),
+                }
+                .fail();
+            }
+        }
+
         let max_ts = i64::from_be_bytes(
             slice[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
                 .try_into()
@@ -211,6 +352,10 @@ pub fn parse_and_validate_record_batches(
             offset_span,
             timestamp_ms: chosen_ts,
             record_count: record_count as u32,
+            producer_id,
+            producer_epoch,
+            base_sequence,
+            last_offset_delta,
         });
         pos += batch_total_len;
     }
@@ -486,5 +631,75 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, 55);
         assert_eq!(decoded[0].1, msg);
+    }
+
+    #[test]
+    fn validates_idempotent_producer_headers_and_rejects_malformed() {
+        // Valid idempotent batch (pid=1000, epoch=2, base_seq=7, 3 records).
+        let records: Vec<Record> = (0..3i64)
+            .map(|i| Record {
+                transactional: false,
+                control: false,
+                delete_horizon: false,
+                partition_leader_epoch: 0,
+                producer_id: 1000,
+                producer_epoch: 2,
+                timestamp_type: KafkaTimestampType::Creation,
+                offset: i,
+                sequence: 7 + i as i32,
+                timestamp: 1_700_000_000_000 + i,
+                key: Some(Bytes::from("k")),
+                value: Some(Bytes::from("v")),
+                headers: IndexMap::new(),
+            })
+            .collect();
+        let mut buf = BytesMut::new();
+        RecordBatchEncoder::encode(
+            &mut buf,
+            &records,
+            &RecordEncodeOptions {
+                version: 2,
+                compression: Compression::Lz4,
+            },
+        )
+        .unwrap();
+        let valid = buf.freeze();
+
+        let parsed = parse_and_validate_record_batches(valid.clone(), 1024 * 1024).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].is_idempotent());
+        assert_eq!(parsed[0].producer_id, 1000);
+        assert_eq!(parsed[0].producer_epoch, 2);
+        assert_eq!(parsed[0].base_sequence, 7);
+        assert_eq!(parsed[0].last_sequence(), 9);
+        assert_eq!(parsed[0].offset_span, 3);
+
+        // Helper to mutate header bytes and recompute CRC32C.
+        let mutate = |f: fn(&mut [u8])| -> Bytes {
+            let mut m = BytesMut::from(&valid[..]);
+            f(&mut m);
+            let crc = crc32c::crc32c(&m[OFF_ATTRIBUTES..]);
+            m[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc.to_be_bytes());
+            m.freeze()
+        };
+
+        // Negative producer_epoch with producer_id >= 0 -> rejected.
+        let bad_epoch = mutate(|m| {
+            m[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2].copy_from_slice(&(-1i16).to_be_bytes());
+        });
+        assert!(parse_and_validate_record_batches(bad_epoch, 1024 * 1024).is_err());
+
+        // Negative base_sequence with producer_id >= 0 -> rejected.
+        let bad_seq = mutate(|m| {
+            m[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4].copy_from_slice(&(-1i32).to_be_bytes());
+        });
+        assert!(parse_and_validate_record_batches(bad_seq, 1024 * 1024).is_err());
+
+        // lastOffsetDelta != recordCount - 1 for idempotent batch -> rejected.
+        let bad_delta = mutate(|m| {
+            m[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
+                .copy_from_slice(&(5i32).to_be_bytes());
+        });
+        assert!(parse_and_validate_record_batches(bad_delta, 1024 * 1024).is_err());
     }
 }

@@ -105,6 +105,16 @@ enum ErrorCode : ushort {
     InternalError = 4,
     EpochStale = 5,
     NotPrimary = 6,
+    OutOfOrderSequence = 7,
+    InvalidProducerEpoch = 8,
+    UnknownProducerId = 9,
+}
+
+struct EntrySequenceMeta {
+    producer_id: int64;
+    producer_epoch: short;
+    pad: ushort;
+    base_sequence: int32;
 }
 
 struct ExtentPolicy {
@@ -123,6 +133,9 @@ table Append {
     epoch: uint32;
     offset_span: uint32 = 1;
     timestamp_ms: uint64 = 0;
+    producer_id: int64 = -1;
+    producer_epoch: short = -1;
+    base_sequence: int32 = -1;
 }
 
 table AppendAck {
@@ -133,6 +146,7 @@ table AppendAck {
     offset: uint64;
     offset_span: uint32 = 1;
     timestamp_ms: uint64 = 0;
+    trim_offset: uint64 = 0;
 }
 
 table AppendAckError {
@@ -141,6 +155,7 @@ table AppendAckError {
     epoch: uint32;
     extent_id: uint32;
     error_code: ErrorCode = InternalError;
+    trim_offset: uint64 = 0;
 }
 
 table AppendBatch {
@@ -148,6 +163,7 @@ table AppendBatch {
     stream_id: uint32;
     epoch: uint32;
     entry_count: uint32;
+    sequences: [EntrySequenceMeta];
 }
 
 table AppendBatchAck {
@@ -160,6 +176,7 @@ table AppendBatchAck {
     offset_span: uint32;
     timestamp_ms: uint64 = 0;
     timestamp_type: TimestampType = LogAppendTime;
+    trim_offset: uint64 = 0;
 }
 
 table Read {
@@ -245,6 +262,9 @@ table Forward {
     byte_pos: uint64;
     offset_span: uint32 = 1;
     timestamp_ms: uint64 = 0;
+    producer_id: int64 = -1;
+    producer_epoch: short = -1;
+    base_sequence: int32 = -1;
 }
 
 table ForwardBatch {
@@ -255,6 +275,7 @@ table ForwardBatch {
     start_byte_pos: uint64;
     entry_count: uint32;
     offset_span: uint32;
+    sequences: [EntrySequenceMeta];
 }
 
 table ForwardInitExtent {
@@ -340,6 +361,7 @@ table SealExtentNodeResp {
     predecessors: [ExtentSummary];
     first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
+    producer_state: [ubyte];
 }
 
 table SealExtentNodeRespError {
@@ -469,6 +491,7 @@ table RegisterExtent {
     replica_addrs: [string];
     timestamp_floor_ms: uint64 = 0;
     trim_offset: uint64 = 0;
+    producer_state: [ubyte];
 }
 
 table RegisterExtentAck {
@@ -495,6 +518,7 @@ table UpdateExtentSealed {
     new_extent_capacity: uint32;
     first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
+    producer_state: [ubyte];
 }
 
 table UpdateExtentProgress {

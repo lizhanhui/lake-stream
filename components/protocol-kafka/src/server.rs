@@ -10,11 +10,11 @@ use futures_util::Future;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use log::{debug, info, warn};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::{DecodedItem, KafkaFrameReader, write_kafka_frame};
-use crate::dispatch::dispatch_request;
+use crate::dispatch::{ProduceEnqueueGate, dispatch_request};
 
 /// Maximum concurrent pipelined requests in flight per Kafka TCP connection.
 const MAX_IN_FLIGHT_PER_CONN: usize = 32;
@@ -201,6 +201,7 @@ async fn serve_connection(
     let mut read_eof = *shutdown_rx.borrow();
     let mut allow_forward = true;
     let mut fetch_rotation: usize = 0;
+    let mut prev_produce_gate: Option<oneshot::Receiver<()>> = None;
 
     let mut enqueue_admitted = |raw: Bytes,
                                 byte_permit: OwnedSemaphorePermit,
@@ -208,17 +209,28 @@ async fn serve_connection(
                                 allow_fwd: bool| {
         let req_ctx = ctx.clone();
         let host = client_host.clone();
-        let is_fetch = raw.len() >= 2 && i16::from_be_bytes([raw[0], raw[1]]) == 1;
-        let rotation = if is_fetch {
+        let api_key_peek = if raw.len() >= 2 {
+            Some(i16::from_be_bytes([raw[0], raw[1]]))
+        } else {
+            None
+        };
+        let rotation = if api_key_peek == Some(1) {
             let r = fetch_rotation;
             fetch_rotation = fetch_rotation.wrapping_add(1);
             r
         } else {
             0
         };
+        let produce_gate = if api_key_peek == Some(0) {
+            let (release, next_wait) = oneshot::channel();
+            let wait = prev_produce_gate.replace(next_wait);
+            Some(ProduceEnqueueGate { wait, release })
+        } else {
+            None
+        };
         let fut: InFlightFuture = Box::pin(async move {
             let _permit = byte_permit;
-            dispatch_request(&req_ctx, raw, &host, allow_fwd, rotation).await
+            dispatch_request(&req_ctx, raw, &host, allow_fwd, rotation, produce_gate).await
         });
         in_flight.push_back(fut);
     };

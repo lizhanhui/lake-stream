@@ -45,6 +45,7 @@ pub struct BrokerMetrics {
     pub produce_requests_total: AtomicU64,
     pub produce_batches_total: AtomicU64,
     pub produce_bytes_total: AtomicU64,
+    pub init_producer_id_total: AtomicU64,
     pub fetch_requests_total: AtomicU64,
     pub fetch_bytes_total: AtomicU64,
     pub fetch_long_poll_wakeups_total: AtomicU64,
@@ -114,6 +115,12 @@ impl BrokerMetrics {
             out,
             "lake_broker_produce_bytes_total {}",
             self.produce_bytes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_init_producer_id_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_init_producer_id_total {}",
+            self.init_producer_id_total.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "# TYPE lake_broker_fetch_requests_total counter");
         let _ = writeln!(

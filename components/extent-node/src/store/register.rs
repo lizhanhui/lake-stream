@@ -14,35 +14,45 @@ impl ExtentNodeStore {
     ///
     /// Creates the stream locally (with the StreamManager-assigned stream_id) and stores replica info.
     pub(crate) fn handle_register_extent(&self, frame: Frame) -> Frame {
-        let (extent_id, role, start_offset, config, replica_addrs, timestamp_floor_ms, trim_offset) =
-            match &frame.variable_header {
-                VariableHeader::RegisterExtent {
-                    extent_id,
-                    role,
-                    start_offset,
-                    config,
-                    replica_addrs,
-                    timestamp_floor_ms,
-                    trim_offset,
-                    ..
-                } => (
-                    *extent_id,
-                    *role,
-                    *start_offset,
-                    *config,
-                    replica_addrs.clone(),
-                    *timestamp_floor_ms,
-                    *trim_offset,
-                ),
-                _ => {
-                    return Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        "invalid RegisterExtent frame",
-                        ExtentId(0),
-                    );
-                }
-            };
+        let (
+            extent_id,
+            role,
+            start_offset,
+            config,
+            replica_addrs,
+            timestamp_floor_ms,
+            trim_offset,
+            producer_state,
+        ) = match &frame.variable_header {
+            VariableHeader::RegisterExtent {
+                extent_id,
+                role,
+                start_offset,
+                config,
+                replica_addrs,
+                timestamp_floor_ms,
+                trim_offset,
+                producer_state,
+                ..
+            } => (
+                *extent_id,
+                *role,
+                *start_offset,
+                *config,
+                replica_addrs.clone(),
+                *timestamp_floor_ms,
+                *trim_offset,
+                producer_state.clone(),
+            ),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    "invalid RegisterExtent frame",
+                    ExtentId(0),
+                );
+            }
+        };
 
         let stream_id = config.stream_id;
         let epoch = config.epoch;
@@ -128,6 +138,11 @@ impl ExtentNodeStore {
         // Hard node-level memory budget is enforced atomically inside
         // `Stream::try_register_extent_if_absent` AFTER eligible eviction and
         // pool recycling (OPEN-001).
+        let existed_at_same_epoch = self
+            .replicas
+            .pin()
+            .get(&stream_id)
+            .is_some_and(|existing| existing.epoch == epoch);
         let stream_existed = self.streams.pin().contains_key(&stream_id);
         self.try_create_stream(
             stream_id,
@@ -178,6 +193,11 @@ impl ExtentNodeStore {
                 }
             }
             stream.apply_epoch_metadata(timestamp_floor_ms, trim_offset);
+            // Hydrate ProducerStateTable on initial creation or epoch transition without
+            // clobbering live state on an idempotent same-epoch RegisterExtent retry.
+            if !existed_at_same_epoch {
+                stream.load_producer_state_snapshot(producer_state.as_deref());
+            }
         }
 
         let role_name = if role == ROLE_PRIMARY {

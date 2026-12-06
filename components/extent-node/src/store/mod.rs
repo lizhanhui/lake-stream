@@ -17,7 +17,8 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use common::config::{
-    DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_FLUSHED_CACHE_TTL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
+    DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_FLUSHED_CACHE_TTL_SECS,
+    DEFAULT_IDLE_SHRINK_THRESHOLD_SECS, DEFAULT_PRODUCER_ID_EXPIRATION_MS,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
@@ -123,6 +124,8 @@ pub struct ExtentNodeStore {
     pub(crate) flush_interval: Duration,
     /// Memory TTL for retaining flushed S3 extents on idle streams (`0` = disabled).
     pub(crate) flushed_cache_ttl: Duration,
+    /// Expiration window (ms) for idle per-stream idempotent producer state (`0` = disabled).
+    pub(crate) producer_id_expiration_ms: u64,
     /// Set during graceful shutdown right before draining pending Phase 2 commits
     /// and closing TCP ingress so no late `SealExtentNodePrepare` can fence an
     /// epoch whose Phase 2 `SealExtentNodeCommit` can no longer arrive.
@@ -157,6 +160,7 @@ impl ExtentNodeStore {
             idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
             flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
+            producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
             rejecting_seal_prepare: AtomicBool::new(false),
             active_seal_prepares: AtomicU64::new(0),
         }
@@ -176,6 +180,16 @@ impl ExtentNodeStore {
     /// Configure the idle-shrink threshold duration.
     pub fn set_idle_shrink_threshold(&mut self, threshold: Duration) {
         self.idle_shrink_threshold = threshold;
+    }
+
+    /// Configure the idle expiration window (ms) for per-stream idempotent producer state.
+    pub fn set_producer_id_expiration_ms(&mut self, ms: u64) {
+        self.producer_id_expiration_ms = ms;
+    }
+
+    #[inline]
+    pub fn producer_id_expiration_ms(&self) -> u64 {
+        self.producer_id_expiration_ms
     }
 
     /// Configure the time-based S3 flush interval (`Duration::ZERO` disables it).
@@ -561,6 +575,10 @@ impl ExtentNodeStore {
                 .metrics
                 .primary_append_bytes_total
                 .load(Ordering::Relaxed),
+            idempotent_duplicates_total: self
+                .metrics
+                .idempotent_duplicates_total
+                .load(Ordering::Relaxed),
             secondary_appends_total: self.metrics.secondary_appends_total.load(Ordering::Relaxed),
             secondary_append_bytes_total: self
                 .metrics
@@ -694,6 +712,11 @@ impl ExtentNodeStore {
                     max_timestamp_ms,
                 ) in stream.unacked_quorum_sealed_extents(epoch)
                 {
+                    let producer_state = stream.encode_producer_state_snapshot(
+                        Some(end_offset),
+                        crate::producer_state::unix_now_ms(),
+                        self.producer_id_expiration_ms,
+                    );
                     if update_tx
                         .try_send(ExtentUpdate::Sealed {
                             stream_id: *stream_id,
@@ -705,6 +728,7 @@ impl ExtentNodeStore {
                             new_extent_id,
                             new_extent_capacity,
                             epoch,
+                            producer_state,
                         })
                         .is_err()
                     {

@@ -211,6 +211,11 @@ impl ExtentNodeStore {
                             "replica state missing for epoch",
                         );
                     };
+                let producer_state = stream.encode_producer_state_snapshot(
+                    Some(end_offset),
+                    crate::producer_state::unix_now_ms(),
+                    self.producer_id_expiration_ms,
+                );
                 let _ = stream;
                 let predecessors =
                     self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
@@ -225,6 +230,7 @@ impl ExtentNodeStore {
                         predecessors,
                         first_timestamp_ms,
                         max_timestamp_ms,
+                        producer_state,
                     },
                     None,
                 );
@@ -238,6 +244,11 @@ impl ExtentNodeStore {
                     .with_extent(sealed_extent_id, |ext| ext.timestamp_bounds())
                     .flatten()
                     .unwrap_or((0, 0));
+                let producer_state = stream.encode_producer_state_snapshot(
+                    Some(end_offset),
+                    crate::producer_state::unix_now_ms(),
+                    self.producer_id_expiration_ms,
+                );
                 // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
                 // authoritative committed `end_offset` so local uncommitted records
                 // beyond quorum are never flushed to S3 under a mismatched key.
@@ -276,6 +287,7 @@ impl ExtentNodeStore {
                         predecessors,
                         first_timestamp_ms,
                         max_timestamp_ms,
+                        producer_state,
                     },
                     None,
                 )
@@ -299,6 +311,11 @@ impl ExtentNodeStore {
                         (e.start_offset.0, e.timestamp_bounds().unwrap_or((0, 0)))
                     })
                     .unwrap_or((req_start_offset, (0, 0)));
+                let producer_state = stream.encode_producer_state_snapshot(
+                    Some(end_offset),
+                    crate::producer_state::unix_now_ms(),
+                    self.producer_id_expiration_ms,
+                );
                 let _ = stream;
                 info!(
                     "extent {} for stream {} already sealed, returning end_offset={end_offset} idempotently",
@@ -319,6 +336,7 @@ impl ExtentNodeStore {
                         predecessors,
                         first_timestamp_ms,
                         max_timestamp_ms,
+                        producer_state,
                     },
                     None,
                 )
@@ -683,13 +701,17 @@ impl ExtentNodeStore {
         };
 
         // Explicit SM seal commit must cancel any deferred backpressure successor
-        // so this sealed epoch can never auto-resume, and discard any unquorumed
-        // autonomous rollover extents beyond SM's authoritative `extent_id`.
+        // so this sealed epoch can never auto-resume, discard any unquorumed
+        // autonomous rollover extents beyond SM's authoritative `extent_id`, and
+        // truncate uncommitted producer state entries above `end_offset`.
         stream.clear_deferred_successor();
         if stream.epoch() == epoch {
             stream.deactivate_ack_queue();
         }
         stream.prune_superseded_extents_in_epoch(epoch, extent_id);
+        if stream.epoch().0 <= epoch.0 {
+            stream.truncate_producer_state(end_offset);
+        }
 
         let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;

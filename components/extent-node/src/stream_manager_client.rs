@@ -1137,6 +1137,7 @@ impl StreamManagerClient {
                 new_extent_id,
                 new_extent_capacity,
                 epoch,
+                producer_state,
             } => (
                 Frame::new(
                     VariableHeader::UpdateExtentSealed {
@@ -1150,6 +1151,7 @@ impl StreamManagerClient {
                         new_extent_capacity: *new_extent_capacity,
                         first_timestamp_ms: *first_timestamp_ms,
                         max_timestamp_ms: *max_timestamp_ms,
+                        producer_state: producer_state.clone(),
                     },
                     None,
                 ),

@@ -100,6 +100,7 @@ async fn register_extent_with_timestamp_type(
                 replica_addrs: replica_addrs.iter().map(|s| (*s).to_string()).collect(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -517,11 +518,13 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
                     payload: Bytes::from_static(b"batch-ct"),
                     offset_span: 25,
                     timestamp_ms: 4000,
+                    sequence: None,
                 },
                 client::AppendEntryInput {
                     payload: Bytes::from_static(b"batch-ct-zero"),
                     offset_span: 5,
                     timestamp_ms: 0,
+                    sequence: None,
                 },
             ],
         )
@@ -714,11 +717,13 @@ async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
                     payload: Bytes::from_static(b"lat-b0"),
                     offset_span: 2,
                     timestamp_ms: bogus_client_ts,
+                    sequence: None,
                 },
                 client::AppendEntryInput {
                     payload: Bytes::from_static(b"lat-b1"),
                     offset_span: 3,
                     timestamp_ms: bogus_client_ts + 1,
+                    sequence: None,
                 },
             ],
         )

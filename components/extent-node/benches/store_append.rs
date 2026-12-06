@@ -56,6 +56,7 @@ async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_i
                     replica_addrs: Vec::new(),
                     timestamp_floor_ms: 0,
                     trim_offset: 0,
+                    producer_state: None,
                 },
                 None,
             ),
@@ -92,6 +93,7 @@ fn bench_store_append_single(c: &mut Criterion) {
                         epoch: Epoch(0),
                         offset_span: 1,
                         timestamp_ms: 0,
+                        sequence: common::types::EntrySequence::NONE,
                     },
                     Some(payload.clone()),
                 );
@@ -161,6 +163,7 @@ fn bench_store_append_concurrent(c: &mut Criterion) {
                                                     epoch: Epoch(0),
                                                     offset_span: 1,
                                                     timestamp_ms: 0,
+                                                    sequence: common::types::EntrySequence::NONE,
                                                 },
                                                 Some(p.clone()),
                                             );

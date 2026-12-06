@@ -9,11 +9,11 @@ mod tests;
 
 use bytes::Bytes;
 use common::types::{
-    Epoch, ExtentId, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_FLUSHED, FLAG_EXTENT_PROGRESS,
-    FLAG_EXTENT_SEALED, FLAG_FORWARD_APPEND, FLAG_FORWARD_CHECKSUM, FLAG_FORWARD_FLUSHED,
-    FLAG_FORWARD_FLUSHED_ACK, FLAG_FORWARD_INIT_EXTENT, FLAG_RESPONSE, FLAG_RESPONSE_ERROR,
-    FLAG_SEAL_COMMIT, FLAG_SEAL_COMMIT_RESP, FLAG_SYSTEM_TICK, Offset, Opcode, PROTOCOL_VERSION,
-    StreamId,
+    EntrySequence, Epoch, ExtentId, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_FLUSHED,
+    FLAG_EXTENT_PROGRESS, FLAG_EXTENT_SEALED, FLAG_FORWARD_APPEND, FLAG_FORWARD_CHECKSUM,
+    FLAG_FORWARD_FLUSHED, FLAG_FORWARD_FLUSHED_ACK, FLAG_FORWARD_INIT_EXTENT, FLAG_RESPONSE,
+    FLAG_RESPONSE_ERROR, FLAG_SEAL_COMMIT, FLAG_SEAL_COMMIT_RESP, FLAG_SYSTEM_TICK, Offset, Opcode,
+    PROTOCOL_VERSION, StreamId,
 };
 
 pub use header::{FixedHeader, VariableHeader};
@@ -117,6 +117,7 @@ impl Frame {
                 epoch,
                 offset_span: 1,
                 timestamp_ms: 0,
+                sequence: EntrySequence::NONE,
             },
             payload: None,
             error_message: None,
@@ -416,6 +417,16 @@ impl Frame {
             | VariableHeader::AppendBatchAck { offset_span, .. }
             | VariableHeader::Forward { offset_span, .. }
             | VariableHeader::ForwardBatch { offset_span, .. } => *offset_span,
+            _ => 0,
+        }
+    }
+
+    /// Get the inline `trim_offset` carried by `AppendAck` / `AppendBatchAck` / `AppendAckError`.
+    pub fn trim_offset(&self) -> u64 {
+        match &self.variable_header {
+            VariableHeader::AppendAck { trim_offset, .. }
+            | VariableHeader::AppendBatchAck { trim_offset, .. }
+            | VariableHeader::AppendAckError { trim_offset, .. } => *trim_offset,
             _ => 0,
         }
     }

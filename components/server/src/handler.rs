@@ -558,6 +558,7 @@ mod tests {
                 epoch: Epoch(3),
                 offset_span: 1,
                 timestamp_ms: 0,
+                sequence: common::types::EntrySequence::NONE,
             },
             None,
         );
@@ -568,6 +569,7 @@ mod tests {
                 epoch: Epoch(4),
                 offset_span: 1,
                 timestamp_ms: 0,
+                sequence: common::types::EntrySequence::NONE,
             },
             None,
         );

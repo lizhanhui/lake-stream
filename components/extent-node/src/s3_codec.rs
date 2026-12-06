@@ -721,9 +721,16 @@ pub struct ExtentFlushSnapshot {
     pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub data: Bytes,
+    /// Optional encoded `ProducerStateTable` snapshot stored in the SST v4 Meta Block.
+    pub producer_state: Option<Bytes>,
 }
 
 impl ExtentFlushSnapshot {
+    /// Attach an encoded `ProducerStateTable` snapshot to be written into the SST v4 Meta Block.
+    pub fn with_producer_state(mut self, producer_state: Option<Bytes>) -> Self {
+        self.producer_state = producer_state.filter(|b| !b.is_empty());
+        self
+    }
     /// Capture an O(1) zero-copy snapshot of `[extent.start_offset, min(end_offset, readable_end))`.
     pub fn from_extent(stream_id: StreamId, extent: &Extent, end_offset: u64) -> Self {
         let start_offset = extent.start_offset.0;
@@ -796,6 +803,7 @@ impl ExtentFlushSnapshot {
             first_timestamp_ms,
             max_timestamp_ms,
             data,
+            producer_state: None,
         }
     }
 
@@ -972,6 +980,22 @@ impl ExtentFlushSnapshot {
         let time_index_offset = out.len() as u64;
         let time_index_size = encode_block_into(&mut out, &raw_time_idx, time_idx_comp);
 
+        // Optional Meta Block: encoded `ProducerStateTable` snapshot at extent end.
+        let meta_block_handle = if let Some(ref ps) = self.producer_state
+            && !ps.is_empty()
+        {
+            let meta_comp = if ps.len() >= MIN_COMPRESS_INDEX_BYTES {
+                compression
+            } else {
+                Compression::None
+            };
+            let meta_offset = out.len() as u64;
+            let meta_size = encode_block_into(&mut out, ps, meta_comp);
+            BlockHandle::new(meta_offset, meta_size)
+        } else {
+            BlockHandle::default()
+        };
+
         let file_size = (out.len() + S3_EXTENT_FOOTER_SIZE) as u64;
         let actual_offset_span = rel_offset;
         let actual_end_offset = self.start_offset + actual_offset_span as u64;
@@ -992,7 +1016,7 @@ impl ExtentFlushSnapshot {
             target_block_size: target_block_size as u32,
             offset_index_handle: BlockHandle::new(offset_index_offset, offset_index_size),
             time_index_handle: BlockHandle::new(time_index_offset, time_index_size),
-            meta_block_handle: BlockHandle::default(),
+            meta_block_handle,
             default_compression: compression,
             checksum_type: S3_CHECKSUM_CRC32,
             flags: 0,

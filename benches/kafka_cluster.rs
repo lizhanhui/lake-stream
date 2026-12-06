@@ -703,8 +703,9 @@ fn build_producer(
         "client.id".into(),
         format!("lake-stream-kafka-bench-p{producer_id}"),
     );
-    // Required for `lake-broker` MVP (InitProducerId / idempotence deferred to Phase 2).
-    props.insert("enable.idempotence".into(), "false".into());
+    // Kafka requires max.in.flight.requests.per.connection <= 5 and acks=all for idempotence.
+    let enable_idempotence = cfg.max_in_flight_reqs <= 5 && (cfg.acks == "all" || cfg.acks == "-1");
+    props.insert("enable.idempotence".into(), enable_idempotence.to_string());
     props.insert("acks".into(), cfg.acks.clone());
     props.insert("compression.type".into(), cfg.compression.clone());
     props.insert("batch.size".into(), cfg.batch_bytes.to_string());
