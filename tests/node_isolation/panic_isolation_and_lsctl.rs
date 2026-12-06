@@ -544,7 +544,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
 ///    MUST NOT undo the skip (`DrainEvacuation` leaves `Epoch(1)` intact).
 #[tokio::test]
 #[serial]
-async fn iso5_heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait_succeeds() {
+async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait_succeeds() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,

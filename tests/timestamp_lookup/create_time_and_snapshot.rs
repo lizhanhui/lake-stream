@@ -248,7 +248,7 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
 /// which would cause `active_min_offset` clamping to skip matching records in Extent 1.
 #[tokio::test]
 #[serial]
-async fn rb_002_seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
+async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
     support::init_logging("warn");
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
@@ -350,7 +350,7 @@ async fn rb_002_seek_timestamp_consistent_snapshot_across_concurrent_rollover() 
 /// rather than overwriting it with an earlier extent's timestamp (`5000`).
 #[tokio::test]
 #[serial]
-async fn crb_002_memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
+async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
     support::init_logging("warn");
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),

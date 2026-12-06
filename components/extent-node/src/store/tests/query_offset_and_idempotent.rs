@@ -1,7 +1,8 @@
 use super::*;
 
+/// R2-2 regression: shutdown flush promotion still recovers an older RF=1 epoch after a newer `RegisterExtent` arrives.
 #[tokio::test]
-async fn r2_2_shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_extent() {
+async fn shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_extent() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, _flush_rx) = tokio::sync::mpsc::channel(8);
     let (update_tx, _update_rx) = tokio::sync::mpsc::channel(8);
@@ -141,8 +142,9 @@ async fn r2_2_shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_e
     );
 }
 
+/// R2-3 & R2-4 regression: shutdown awaits backpressure on tiny update/flush queues instead of dropping notifications.
 #[tokio::test]
-async fn r2_3_and_r2_4_shutdown_delivers_updates_and_flushes_with_backpressure_on_tiny_queues() {
+async fn shutdown_delivers_updates_and_flushes_with_backpressure_on_tiny_queues() {
     let mut store = ExtentNodeStore::new();
     // Deliberately tiny capacity-1 channels to prove awaited backpressure never drops!
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);
@@ -260,8 +262,9 @@ async fn r2_3_and_r2_4_shutdown_delivers_updates_and_flushes_with_backpressure_o
     assert_eq!(flush_consumer.await.unwrap(), 4);
 }
 
+/// CRB-003 regression: `AppendBatch` rejects an oversized entry atomically without partial commit or extent rollover.
 #[tokio::test]
-async fn crb_003_append_batch_rejects_oversized_entry_without_partial_commit_or_rollover() {
+async fn append_batch_rejects_oversized_entry_without_partial_commit_or_rollover() {
     use crate::extent::encode_entry_header;
 
     let store = ExtentNodeStore::new();

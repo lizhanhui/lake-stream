@@ -594,8 +594,9 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     );
 }
 
+/// RB-001 S3 regression: out-of-order `CreateTime` timestamp lookup with block-aligned `min_offset` bounds S3 fetches.
 #[tokio::test]
-async fn rb_001_s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() {
+async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() {
     // RB-001 S3 regression: 10 x 256-byte entries, timestamps [5000, 1000 x7, 3000, 1000],
     // encoded with block_size = 512 -> 5 blocks with anchors [0, 2, 4, 6, 8] and per-block
     // max time_index = [5000, 1000, 1000, 1000, 3000].

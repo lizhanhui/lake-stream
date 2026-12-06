@@ -284,8 +284,9 @@ async fn forward_flushed_returns_ack_frame() {
     ));
 }
 
+/// CARBON-001 regression: extent progress/report respects write quorum and Phase 2 commit prunes superseded extents.
 #[tokio::test]
-async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superseded() {
+async fn progress_and_report_respect_quorum_and_commit_prunes_superseded() {
     let mut store = ExtentNodeStore::new();
     store.set_max_memory_bytes(64 * 1024);
     let store = Arc::new(store);
@@ -486,8 +487,9 @@ async fn carbon_001_progress_and_report_respect_quorum_and_commit_prunes_superse
     }
 }
 
+/// CARBON-002 regression: incomplete sealed and quarantined active Secondary reads return an error so clients fail over.
 #[tokio::test]
-async fn carbon_002_incomplete_sealed_and_quarantined_active_secondary_reads_error() {
+async fn incomplete_sealed_and_quarantined_active_secondary_reads_error() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(733);
     let extent_id = ExtentId(1);

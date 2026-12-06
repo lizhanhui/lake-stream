@@ -115,9 +115,10 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
 
 // ─── Test 8: Graceful stop disconnects immediately (<1s) while slow S3 upload drains RF=1 active extent (CARBON-004) ─
 
+/// CARBON-004 regression: graceful `ExtentNode::stop()` disconnects immediately (<1s) while flushing RF=1 active S3 extents.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent() {
+async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent() {
     support::init_logging("info");
     let (profile, bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
@@ -359,16 +360,15 @@ async fn carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active
     en2.stop().await;
     en3.stop().await;
     sm.stop().await;
-    info!(
-        "[test] carbon_004_graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent: PASSED"
-    );
+    info!("[test] graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent: PASSED");
 }
 
 // ─── Test 10: Rolling restart across 3 ExtentNodes gated by /readyz (CARBON-009) ─
 
+/// CARBON-009 regression: 3-node rolling restart gated by `/readyz` preserves 100% of RF=2 S3 writes.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
+async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -563,6 +563,6 @@ async fn carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     }
     sm.stop().await;
     info!(
-        "[test] carbon_009_rolling_restart_readyz_gate_preserves_all_rf2_s3_writes: PASSED ({next_expected} records verified)"
+        "[test] rolling_restart_readyz_gate_preserves_all_rf2_s3_writes: PASSED ({next_expected} records verified)"
     );
 }

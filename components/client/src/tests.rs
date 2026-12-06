@@ -34,7 +34,7 @@ fn maps_not_primary_response_to_domain_error() {
 /// into `PendingWaiter::Coalesced` and subsequently time out on an unresponsive
 /// server, `inner.pending` must be cleaned up instead of leaking entries forever.
 #[tokio::test]
-async fn carbon_014_coalesced_append_timeout_cleans_pending_map() {
+async fn coalesced_append_timeout_cleans_pending_map() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 

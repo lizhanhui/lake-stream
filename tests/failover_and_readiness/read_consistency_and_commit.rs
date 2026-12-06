@@ -20,9 +20,10 @@ use tokio_util::codec::Framed;
 
 use crate::support;
 
+/// ISSUE5-001 regression: `ClusterClient::read` clamps lowered extents before Phase 2 Commit and heartbeat checker retries pending commits.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
+async fn clamped_reads_and_retried_phase2_commit() {
     // End-to-end regression test for ISSUE5-001:
     // 1. Old Primary EN1 holds unacknowledged tail records 4..10 on E1 [0, 10)
     //    (Phase 2 Commit not yet delivered); DB lowered E1 to [0, 4) with
@@ -251,9 +252,10 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
     en2.stop().await;
 }
 
+/// CARBON-002 regression: `ClusterClient::read` skips quarantined and lagging Secondaries across RF=2 and RF=3.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
+async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     // End-to-end regression test for CARBON-002:
     // 1. RF=2 hedged read (`hedge_delay = 5ms`): slow Primary (`40ms` read delay) holds
     //    records 0..8 while Secondary S1 holds only 0..3 (both unquarantined-lagging and
