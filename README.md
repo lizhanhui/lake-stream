@@ -62,12 +62,13 @@ A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u3
 
 ### Stateless Unified Broker & Kafka Protocol (`lake-broker`)
 
-Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** implementing the **Apache Kafka TCP wire protocol** directly on top of the replicated in-memory + S3 storage engine (see [docs/plan/unified-broker-kafka-mvp.md](docs/plan/unified-broker-kafka-mvp.md)):
+Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** implementing the **Apache Kafka TCP wire protocol** directly on top of the replicated in-memory + S3 storage engine (see [docs/plan/unified-broker-kafka-mvp.md](docs/plan/unified-broker-kafka-mvp.md) and [docs/plan/kafka-idempotent-producer.md](docs/plan/kafka-idempotent-producer.md)):
 
-- **Kafka wire APIs (`protocol-kafka`):** `Produce` (v3–v12, `acks=-1/0/1`, idempotent 5-batch sequence/epoch deduplication on Primary `ExtentNode`), `InitProducerId` (v0–v5), `Fetch` (v4–v13, long-polling via local `PartitionNotifier` + KIP-74 byte budgeting), `ListOffsets` (v1–v9, `EARLIEST`/`LATEST`/timestamp), `Metadata` (v0–v12, including stateless VIP/NLB mode), `ApiVersions` (v0–v4, KIP-511), Admin (`CreateTopics`, `DeleteTopics`, `DescribeConfigs`), and Classic Consumer Groups (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups` with MySQL persistence & automatic coordinator failover).
-- **Zero-decompression `RecordBatch` v2 pass-through (`broker-core`):** Validates `magic == 2` and hardware-accelerated `CRC32C` without decompressing (`none`, `gzip`, `snappy`, `lz4`, `zstd`), stores each Kafka `RecordBatch` as a single variable-stride Lake Stream entry (`offset_span = lastOffsetDelta + 1`), and patches only `baseOffset`/`leaderEpoch` (plus `maxTimestamp` under `LogAppendTime`) on `Fetch`.
-- **Hot-tail caching & stateless horizontal scaling:** Per-partition `PartitionExtentCache` serves hot `Fetch` requests directly from `ExtentNode`s with zero `StreamManager`/MySQL round-trips; any `lake-broker` instance can serve any partition, with internal pod-to-pod RPC forwarding for consumer-group coordinator ownership in VIP deployments.
-- **Standard Kafka client compatibility:** Verified end-to-end with stock Apache Kafka Java SDK (`3.7` / `4.x` default idempotent `KafkaProducer`) and `confluent-kafka` (`AdminClient`, idempotent `KafkaProducer`, `KafkaConsumer`).
+- **Kafka wire APIs (`protocol-kafka`):** `Produce` (v3–v12, `acks=-1/0/1`), `InitProducerId` (v0–v5), `Fetch` (v4–v13, long-polling via local `PartitionNotifier` + KIP-74 byte budgeting), `ListOffsets` (v1–v9, `EARLIEST`/`LATEST`/timestamp), `Metadata` (v0–v12, including stateless VIP/NLB mode), `ApiVersions` (v0–v4, KIP-511), Admin (`CreateTopics`, `DeleteTopics`, `DescribeConfigs`), and Classic Consumer Groups (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups` with MySQL persistence & automatic coordinator failover).
+- **Native Idempotent Producer Support (Kafka 3.0+/4.x out-of-the-box):** Stateless brokers allocate globally monotonic `producer_id`s in 1,000-ID MySQL blocks (`broker_producer_id_block`) and enforce per-connection FIFO enqueue ordering (`ProduceEnqueueGate`) without sacrificing 1-RTT pipelining. Per-stream 5-batch sequence/epoch deduplication (`ProducerStateTable`, modulo-`2^31` `i32::MAX -> 0` wraparound, KIP-360 client epoch bumps with multi-epoch fallback-seal rollback, and quorum-gated duplicate ACKs under `RF >= 2`) executes natively on the Primary `ExtentNode` and transfers cleanly across `Seal-and-New` failovers via `stream.producer_state` and `RegisterExtent` — keeping `lake-broker` 100% stateless with zero steady-state throughput/latency overhead.
+- **Zero-decompression `RecordBatch` v2 pass-through (`broker-core`):** Validates `magic == 2`, producer headers, and hardware-accelerated `CRC32C` without decompressing (`none`, `gzip`, `snappy`, `lz4`, `zstd`), stores each Kafka `RecordBatch` as a single variable-stride Lake Stream entry (`offset_span = lastOffsetDelta + 1`), and patches only `baseOffset`/`leaderEpoch` (plus `maxTimestamp` under `LogAppendTime`) on `Fetch`.
+- **Hot-tail caching & stateless horizontal scaling:** Per-partition `PartitionExtentCache` serves hot `Fetch` requests directly from `ExtentNode`s with zero `StreamManager`/MySQL round-trips; any `lake-broker` instance can serve any partition (including idempotent `Produce` with zero broker-to-broker forwarding), with internal pod-to-pod RPC forwarding for consumer-group coordinator ownership in VIP deployments.
+- **Standard Kafka client compatibility:** Verified end-to-end with unmodified stock Apache Kafka Java SDK (`3.7.1`, `4.3.1`, and `4.4.0` default `KafkaProducer` with `enable.idempotence=true`) and `confluent-kafka` (`AdminClient`, default idempotent `KafkaProducer`, `KafkaConsumer`).
 
 ## Architecture
 
@@ -86,7 +87,7 @@ Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** imple
   └──────────┘
 ```
 
-- **Kafka Client -> `lake-broker` (`:9092`)**: Standard Kafka TCP protocol (`Produce`, `Fetch`, `ListOffsets`, `Metadata`, `Admin`, Classic Consumer Groups); stateless brokers translate partitions to Lake Stream `StreamId`s and pass `RecordBatch` v2 frames straight through without decompression.
+- **Kafka Client -> `lake-broker` (`:9092`)**: Standard Kafka TCP protocol (`InitProducerId`, `Produce`, `Fetch`, `ListOffsets`, `Metadata`, `Admin`, Classic Consumer Groups); stateless brokers translate partitions to Lake Stream `StreamId`s and pass `RecordBatch` v2 frames straight through without decompression.
 - **Client / `lake-broker` -> Stream Manager (`:9800`)**: Metadata operations (create/describe streams, seal extents).
 - **Client / `lake-broker` -> Extent Node (`:9801`)**: Data operations (append, read).
 - **Stream Manager -> Extent Node**: Extent allocation, seal commands, heartbeat monitoring.
@@ -214,18 +215,18 @@ lake-stream/
 │   ├── lake-broker.rs              # Stateless Unified Broker (Kafka TCP protocol) binary
 │   └── lsctl.rs                    # Cluster admin & decommissioning CLI binary
 ├── components/
-│   ├── common/                     # Shared types, config, errors
+│   ├── common/                     # Shared types, config, errors, ProducerStateTable & snapshot codec
 │   ├── rpc/                        # Custom TCP wire protocol (FlatBuffers metadata, frame, codec, writev)
 │   ├── server/                     # Server infrastructure (RequestHandler, ServerBuilder)
 │   ├── client/                     # StreamClient for Extent Node & Stream Manager
-│   ├── extent-node/                # Pipelined group commit arena, stream, replication,
-│   │                               # S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
-│   ├── stream-manager/             # Metadata store, allocator, heartbeat checker
-│   ├── broker-core/                # Stateless broker catalog, RecordBatch validation/patching,
+│   ├── extent-node/                # Pipelined group commit arena, stream, native idempotent dedup,
+│   │                               # replication, S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
+│   ├── stream-manager/             # Metadata store, allocator, seal-and-new handoff, heartbeat checker
+│   ├── broker-core/                # Stateless broker catalog, ProducerIdAllocator, RecordBatch validation/patching,
 │   │                               # PartitionExtentCache, consumer group coordinator (MySQL)
-│   └── protocol-kafka/             # Kafka TCP wire codec, dispatch, Produce/Fetch/Admin/Group handlers
+│   └── protocol-kafka/             # Kafka TCP wire codec, dispatch, InitProducerId/Produce/Fetch/Admin/Group handlers
 ├── conf/                           # Example TOML configuration files (including lake-broker.toml)
-├── tests/                          # Integration tests (including Kafka MVP E2E & confluent-kafka tests)
+├── tests/                          # Integration tests (including modular Kafka E2E & confluent-kafka tests)
 ├── benches/                        # End-to-end benchmarks (native + kafka_cluster)
 ├── examples/                       # Client usage example
 └── docs/                           # Design docs, profiling, SLA, chaos-testing, and reference papers
@@ -329,7 +330,7 @@ KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 BENCH_RF=3 BENCH_MODE=both BENCH_BATCH_BY
 | 2.5 | Stateless multi-active SM with DB-based leader lease, CAS-fenced failover | Done |
 | 2b | Lock-free hot-path: papaya HashMap, AckQueue producer/consumer split, Arc\<ReplicaInfo\> | Done |
 | 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage), S3 cold reads with LRU cache | Done |
-| 4 | Unified Stateless Broker (`lake-broker`) & Kafka Protocol MVP: `Produce`/`Fetch`/`ListOffsets`/`Metadata`/`Admin`/Classic Consumer Groups over MySQL, zero-decompression `RecordBatch` v2 pass-through, `PartitionExtentCache`, VIP coordinator forwarding, `confluent-kafka` E2E & cluster benchmarks | Done |
+| 4 | Unified Stateless Broker (`lake-broker`) & Kafka Protocol: `InitProducerId` (`v0–v5`), `Produce` (`v3–v12`) with native Primary `ExtentNode` idempotent 5-batch deduplication & `Seal-and-New` state handoff, `Fetch`/`ListOffsets`/`Metadata`/`Admin`/Classic Consumer Groups over MySQL, zero-decompression `RecordBatch` v2 pass-through, `PartitionExtentCache`, VIP coordinator forwarding, stock Apache Kafka Java SDK (`3.7`/`4.x`) & `confluent-kafka` E2E verification | Done |
 
 ## Contributing
 
