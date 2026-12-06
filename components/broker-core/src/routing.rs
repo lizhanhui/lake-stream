@@ -1,10 +1,61 @@
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use parking_lot::RwLock;
 use snafu::ResultExt;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::errors::{BrokerError, DatabaseSnafu, InvalidTopicSnafu};
+use crate::errors::{BrokerError, DatabaseSnafu, InvalidConfigSnafu, InvalidTopicSnafu};
 use crate::metadata::BrokerMetadataStore;
+
+const BINDING_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Partition key & routing strategy for MQTT messages forwarded into a Kafka topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum MqttPartitionStrategy {
+    /// Default: `Record.key = concrete MQTT topic`, `partition = murmur2(topic) % num_partitions`.
+    #[default]
+    Topic = 0,
+    /// `Record.key = publisher ClientID` (falling back to topic), `partition = murmur2(key) % num_partitions`.
+    ClientId = 1,
+    /// `Record.key = concrete MQTT topic`, `partition = atomic_rr % num_partitions`.
+    RoundRobin = 2,
+}
+
+impl MqttPartitionStrategy {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Topic),
+            1 => Some(Self::ClientId),
+            2 => Some(Self::RoundRobin),
+            _ => None,
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Result<Self, BrokerError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "topic" => Ok(Self::Topic),
+            "client_id" | "clientid" => Ok(Self::ClientId),
+            "round_robin" | "roundrobin" => Ok(Self::RoundRobin),
+            other => InvalidConfigSnafu {
+                message: format!(
+                    "invalid mqtt.partition.key '{other}' (expected 'topic', 'client_id', or 'round_robin')"
+                ),
+            }
+            .fail(),
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Topic => "topic",
+            Self::ClientId => "client_id",
+            Self::RoundRobin => "round_robin",
+        }
+    }
+}
 
 /// Destination category bound to a hierarchical topic filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,7 +125,6 @@ impl TopicFilter {
         &self.levels
     }
 
-    /// Returns `true` if this filter contains no `+` or `#` wildcards.
     pub fn is_exact(&self) -> bool {
         !self.levels.iter().any(|l| l == "+" || l == "#")
     }
@@ -159,6 +209,63 @@ pub fn validate_concrete_topic(topic: &str) -> Result<(), BrokerError> {
     Ok(())
 }
 
+/// Validate one MQTT filter for a Kafka stream exchange binding, rejecting `$share/...` filters
+/// and malformed wildcards with `BrokerError::InvalidConfig`.
+pub fn parse_exchange_filter(filter: &str) -> Result<TopicFilter, BrokerError> {
+    let trimmed = filter.trim();
+    if trimmed.starts_with("$share/") || trimmed == "$share" {
+        return InvalidConfigSnafu {
+            message: format!(
+                "shared subscription filter '{trimmed}' cannot be bound to a Kafka stream"
+            ),
+        }
+        .fail();
+    }
+    if trimmed.len() > 512 {
+        return InvalidConfigSnafu {
+            message: format!("mqtt binding filter exceeds 512 bytes: '{trimmed}'"),
+        }
+        .fail();
+    }
+    TopicFilter::parse(trimmed).map_err(|e| {
+        InvalidConfigSnafu {
+            message: format!("invalid mqtt binding filter '{trimmed}': {e}"),
+        }
+        .build()
+    })
+}
+
+/// Parse a comma-separated `mqtt.bindings` configuration value into deduplicated, validated
+/// MQTT topic filter strings (supports empty string to clear all exchange bindings).
+pub fn parse_mqtt_bindings_csv(raw: &str) -> Result<Vec<String>, BrokerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let parsed = parse_exchange_filter(p)?;
+        let s = parsed.as_str().to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// Format exchange filters into a deterministic comma-separated `mqtt.bindings` value.
+pub fn format_mqtt_bindings_csv(filters: &[String]) -> String {
+    let mut sorted = filters.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    sorted.join(",")
+}
+
 /// Parse an MQTT 5.0 shared subscription filter of the form `$share/{ShareName}/{filter}`.
 pub fn parse_shared_subscription(filter: &str) -> Result<Option<(&str, &str)>, BrokerError> {
     let Some(rest) = filter.strip_prefix("$share/") else {
@@ -190,14 +297,13 @@ pub fn kafka_topic_to_routing_filter(topic_name: &str) -> String {
     }
 }
 
-/// Deterministic Kafka-compatible Murmur2 partition assignment for an MQTT topic routed to a
-/// multi-partition Kafka stream, keeping all messages for the same concrete topic ordered on one
-/// partition (`[MQTT-4.6.0-6]`).
-pub fn murmur2_topic_partition(topic: &[u8], num_partitions: i32) -> i32 {
+/// Deterministic Kafka-compatible Murmur2 partition assignment for an MQTT key routed to a
+/// multi-partition Kafka stream.
+pub fn murmur2_topic_partition(key: &[u8], num_partitions: i32) -> i32 {
     if num_partitions <= 1 {
         return 0;
     }
-    let hash = kafka_murmur2(topic) & 0x7FFF_FFFF;
+    let hash = kafka_murmur2(key) & 0x7FFF_FFFF;
     (hash % (num_partitions as u32)) as i32
 }
 
@@ -242,25 +348,48 @@ pub struct Binding {
     pub filter: TopicFilter,
     pub destination_type: DestinationType,
     pub destination_id: Uuid,
+    /// `true` for the automatic 1:1 default binding (`home/room/23 -> home.room.23`);
+    /// `false` for user-managed exchange bindings (`mqtt.bindings`).
+    pub is_default: bool,
 }
 
-/// Protocol-independent routing table backed by `broker_binding` in MySQL.
+#[derive(Default)]
+struct BindingCache {
+    bindings: Vec<Binding>,
+    loaded_at: Option<Instant>,
+}
+
+/// Protocol-independent routing table backed by `broker_binding` in MySQL with TTL + mesh sync.
 pub struct BindingStore {
     store: BrokerMetadataStore,
-    cache: RwLock<Vec<Binding>>,
+    cache: RwLock<BindingCache>,
 }
 
 impl BindingStore {
     pub fn new(store: BrokerMetadataStore) -> Self {
         Self {
             store,
-            cache: RwLock::new(Vec::new()),
+            cache: RwLock::new(BindingCache::default()),
+        }
+    }
+
+    /// Reload bindings from MySQL if the local cache has exceeded `BINDING_CACHE_TTL` (2s).
+    pub async fn ensure_fresh(&self) {
+        let needs_reload = {
+            let guard = self.cache.read();
+            guard
+                .loaded_at
+                .is_none_or(|t| t.elapsed() >= BINDING_CACHE_TTL)
+        };
+        if needs_reload {
+            let _ = self.reload().await;
         }
     }
 
     pub async fn reload(&self) -> Result<(), BrokerError> {
         let rows = sqlx::query(
-            "SELECT binding_id, topic_filter, destination_type, destination_id FROM broker_binding",
+            "SELECT binding_id, topic_filter, destination_type, destination_id, is_default
+             FROM broker_binding",
         )
         .fetch_all(self.store.pool())
         .await
@@ -274,6 +403,7 @@ impl BindingStore {
             let filter_str: String = row.get("topic_filter");
             let dest_type_raw: u8 = row.get("destination_type");
             let dest_bytes: Vec<u8> = row.get("destination_id");
+            let is_default: i8 = row.get("is_default");
             let Ok(filter) = TopicFilter::parse(&filter_str) else {
                 continue;
             };
@@ -288,9 +418,12 @@ impl BindingStore {
                 filter,
                 destination_type,
                 destination_id,
+                is_default: is_default != 0,
             });
         }
-        *self.cache.write() = loaded;
+        let mut guard = self.cache.write();
+        guard.bindings = loaded;
+        guard.loaded_at = Some(Instant::now());
         Ok(())
     }
 
@@ -300,10 +433,14 @@ impl BindingStore {
         destination_type: DestinationType,
         destination_id: Uuid,
     ) -> Result<(), BrokerError> {
-        let parsed = TopicFilter::parse(topic_filter)?;
+        let parsed = if destination_type == DestinationType::Stream {
+            parse_exchange_filter(topic_filter)?
+        } else {
+            TopicFilter::parse(topic_filter)?
+        };
         sqlx::query(
-            "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id)
-             VALUES (?, ?, ?)",
+            "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
+             VALUES (?, ?, ?, 0)",
         )
         .bind(parsed.as_str())
         .bind(destination_type as u8)
@@ -317,34 +454,214 @@ impl BindingStore {
         Ok(())
     }
 
+    /// Fetch all bindings for a Kafka stream topic directly from MySQL (fresh admin view).
+    pub async fn list_topic_bindings(&self, topic_id: Uuid) -> Result<Vec<Binding>, BrokerError> {
+        let rows = sqlx::query(
+            "SELECT binding_id, topic_filter, destination_type, destination_id, is_default
+             FROM broker_binding
+             WHERE destination_type = ? AND destination_id = ?
+             ORDER BY is_default DESC, topic_filter ASC",
+        )
+        .bind(DestinationType::Stream as u8)
+        .bind(topic_id.as_bytes().as_slice())
+        .fetch_all(self.store.pool())
+        .await
+        .context(DatabaseSnafu {
+            message: "list topic broker_binding rows",
+        })?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let filter_str: String = row.get("topic_filter");
+            let Ok(filter) = TopicFilter::parse(&filter_str) else {
+                continue;
+            };
+            out.push(Binding {
+                binding_id: row.get("binding_id"),
+                filter,
+                destination_type: DestinationType::Stream,
+                destination_id: topic_id,
+                is_default: row.get::<i8, _>("is_default") != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the sorted list of user-configured (`is_default = 0`) exchange filters for `topic_id`.
+    pub async fn list_exchange_filters(&self, topic_id: Uuid) -> Result<Vec<String>, BrokerError> {
+        let all = self.list_topic_bindings(topic_id).await?;
+        let mut filters: Vec<String> = all
+            .into_iter()
+            .filter(|b| !b.is_default)
+            .map(|b| b.filter.as_str().to_string())
+            .collect();
+        filters.sort();
+        Ok(filters)
+    }
+
+    /// Atomically replace all non-default (`is_default = 0`) exchange bindings for `topic_id`.
+    pub async fn set_exchange_bindings(
+        &self,
+        topic_id: Uuid,
+        filters: &[String],
+    ) -> Result<(), BrokerError> {
+        let validated: Vec<TopicFilter> = filters
+            .iter()
+            .map(|f| parse_exchange_filter(f))
+            .collect::<Result<_, _>>()?;
+
+        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
+            message: "begin set_exchange_bindings tx",
+        })?;
+        sqlx::query(
+            "DELETE FROM broker_binding
+             WHERE destination_type = ? AND destination_id = ? AND is_default = 0",
+        )
+        .bind(DestinationType::Stream as u8)
+        .bind(topic_id.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "clear old exchange broker_binding rows",
+        })?;
+
+        for f in &validated {
+            sqlx::query(
+                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
+                 VALUES (?, ?, ?, 0)",
+            )
+            .bind(f.as_str())
+            .bind(DestinationType::Stream as u8)
+            .bind(topic_id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "insert exchange broker_binding",
+            })?;
+        }
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit set_exchange_bindings tx",
+        })?;
+        let _ = self.reload().await;
+        Ok(())
+    }
+
+    /// Idempotently append one or more exchange filters (`is_default = 0`) to `topic_id`.
+    pub async fn append_exchange_bindings(
+        &self,
+        topic_id: Uuid,
+        filters: &[String],
+    ) -> Result<(), BrokerError> {
+        let validated: Vec<TopicFilter> = filters
+            .iter()
+            .map(|f| parse_exchange_filter(f))
+            .collect::<Result<_, _>>()?;
+        if validated.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
+            message: "begin append_exchange_bindings tx",
+        })?;
+        for f in &validated {
+            sqlx::query(
+                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
+                 VALUES (?, ?, ?, 0)",
+            )
+            .bind(f.as_str())
+            .bind(DestinationType::Stream as u8)
+            .bind(topic_id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "append exchange broker_binding",
+            })?;
+        }
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit append_exchange_bindings tx",
+        })?;
+        let _ = self.reload().await;
+        Ok(())
+    }
+
+    /// Remove the specified non-default (`is_default = 0`) exchange filters from `topic_id`.
+    pub async fn subtract_exchange_bindings(
+        &self,
+        topic_id: Uuid,
+        filters: &[String],
+    ) -> Result<(), BrokerError> {
+        let validated: Vec<TopicFilter> = filters
+            .iter()
+            .map(|f| parse_exchange_filter(f))
+            .collect::<Result<_, _>>()?;
+        if validated.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
+            message: "begin subtract_exchange_bindings tx",
+        })?;
+        for f in &validated {
+            sqlx::query(
+                "DELETE FROM broker_binding
+                 WHERE destination_type = ? AND destination_id = ? AND topic_filter = ? AND is_default = 0",
+            )
+            .bind(DestinationType::Stream as u8)
+            .bind(topic_id.as_bytes().as_slice())
+            .bind(f.as_str())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "subtract exchange broker_binding",
+            })?;
+        }
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit subtract_exchange_bindings tx",
+        })?;
+        let _ = self.reload().await;
+        Ok(())
+    }
+
+    /// Clear all non-default (`is_default = 0`) exchange bindings for `topic_id`.
+    pub async fn clear_exchange_bindings(&self, topic_id: Uuid) -> Result<(), BrokerError> {
+        self.set_exchange_bindings(topic_id, &[]).await
+    }
+
     /// Resolve all destinations whose bound filter matches `routing_topic`.
     pub fn match_destinations(&self, routing_topic: &str) -> Vec<(DestinationType, Uuid)> {
         let guard = self.cache.read();
         guard
+            .bindings
             .iter()
             .filter(|b| b.filter.matches(routing_topic))
             .map(|b| (b.destination_type, b.destination_id))
             .collect()
     }
 
-    /// Resolve all `Stream` bindings matching concrete `routing_topic`, returning
-    /// `(topic_id, is_exact_1to1)`.
+    /// Resolve all `Stream` bindings matching concrete `routing_topic`, **deduplicated per
+    /// `topic_id`** (at most one entry per target Kafka topic even when multiple overlapping
+    /// filters on that topic match), returning `(topic_id, is_exact_1to1_default)`.
     pub fn match_stream_bindings(&self, routing_topic: &str) -> Vec<(Uuid, bool)> {
         let guard = self.cache.read();
-        guard
-            .iter()
-            .filter(|b| {
-                b.destination_type == DestinationType::Stream && b.filter.matches(routing_topic)
-            })
-            .map(|b| (b.destination_id, b.filter.as_str() == routing_topic))
-            .collect()
+        let mut out: Vec<(Uuid, bool)> = Vec::new();
+        for b in &guard.bindings {
+            if b.destination_type != DestinationType::Stream || !b.filter.matches(routing_topic) {
+                continue;
+            }
+            let is_1to1 = b.is_default && b.filter.as_str() == routing_topic;
+            if let Some(slot) = out.iter_mut().find(|(tid, _)| *tid == b.destination_id) {
+                slot.1 |= is_1to1;
+            } else {
+                out.push((b.destination_id, is_1to1));
+            }
+        }
+        out
     }
 
     /// Return all `Stream` destination UUIDs whose binding filter overlaps a subscription `filter`.
     pub fn overlapping_streams(&self, filter: &TopicFilter) -> Vec<Uuid> {
         let guard = self.cache.read();
         let mut out = Vec::new();
-        for b in guard.iter() {
+        for b in &guard.bindings {
             if b.destination_type == DestinationType::Stream
                 && b.filter.overlaps(filter)
                 && !out.contains(&b.destination_id)
@@ -390,6 +707,35 @@ mod tests {
         assert!(TopicFilter::parse("sensors/#/temp").is_err());
         assert!(TopicFilter::parse("sensors/a+b/temp").is_err());
         assert!(TopicFilter::parse("").is_err());
+    }
+
+    #[test]
+    fn exchange_binding_csv_validation_and_strategy_parsing() {
+        assert_eq!(
+            parse_mqtt_bindings_csv("home/+/temp, garage/#, home/+/temp").unwrap(),
+            vec!["home/+/temp".to_string(), "garage/#".to_string()]
+        );
+        assert!(parse_mqtt_bindings_csv("").unwrap().is_empty());
+        assert!(parse_mqtt_bindings_csv("$share/g/home/#").is_err());
+        assert!(parse_mqtt_bindings_csv("home/#/bad").is_err());
+        assert_eq!(
+            format_mqtt_bindings_csv(&["z/#".into(), "a/+".into(), "z/#".into()]),
+            "a/+,z/#"
+        );
+
+        assert_eq!(
+            MqttPartitionStrategy::from_config_str("topic").unwrap(),
+            MqttPartitionStrategy::Topic
+        );
+        assert_eq!(
+            MqttPartitionStrategy::from_config_str("client_id").unwrap(),
+            MqttPartitionStrategy::ClientId
+        );
+        assert_eq!(
+            MqttPartitionStrategy::from_config_str("round_robin").unwrap(),
+            MqttPartitionStrategy::RoundRobin
+        );
+        assert!(MqttPartitionStrategy::from_config_str("unknown").is_err());
     }
 
     #[test]

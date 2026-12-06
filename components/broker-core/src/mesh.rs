@@ -41,6 +41,7 @@ const TAG_SHARED_ROUTE_UPDATE: u8 = 0x09;
 const TAG_SHARED_DELIVER: u8 = 0x0A;
 const TAG_SUB_ROUTE_SNAPSHOT_REQ: u8 = 0x0B;
 const TAG_SUB_ROUTE_SNAPSHOT: u8 = 0x0C;
+const TAG_PARTITION_HWM_ADVANCE: u8 = 0x0D;
 
 /// Typed peer-to-peer message exchanged over [`BrokerMesh`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,11 @@ pub enum MeshMsg {
         meta: MqttRecordMeta,
         stream_origin: Option<(StreamId, u64)>,
     },
+    /// Lightweight cross-broker wakeup for long-polling Kafka `Fetch` consumers (`< 1 ms`).
+    PartitionHwmAdvance {
+        stream_id: StreamId,
+        new_hwm: u64,
+    },
 }
 
 impl MeshMsg {
@@ -122,6 +128,7 @@ impl MeshMsg {
             MeshMsg::DirectPublish { .. }
                 | MeshMsg::StreamAdvance { .. }
                 | MeshMsg::SharedDeliver { .. }
+                | MeshMsg::PartitionHwmAdvance { .. }
         )
     }
 
@@ -273,6 +280,12 @@ impl MeshMsg {
                     buf.put_u64(*off);
                 }
             }
+            MeshMsg::PartitionHwmAdvance { stream_id, new_hwm } => {
+                buf.put_u8(TAG_PARTITION_HWM_ADVANCE);
+                buf.put_u8(0);
+                buf.put_u32(stream_id.0);
+                buf.put_u64(*new_hwm);
+            }
         }
         let body_len = (buf.len() - 4) as u32;
         buf[0..4].copy_from_slice(&body_len.to_be_bytes());
@@ -392,6 +405,10 @@ impl MeshMsg {
                     stream_origin,
                 })
             }
+            TAG_PARTITION_HWM_ADVANCE => Some(MeshMsg::PartitionHwmAdvance {
+                stream_id: StreamId(take_u32(&mut src)?),
+                new_hwm: take_u64(&mut src)?,
+            }),
             _ => None,
         }
     }
@@ -817,6 +834,10 @@ mod tests {
                 payload: Bytes::from_static(b"ok"),
                 meta: MqttRecordMeta::default(),
                 stream_origin: Some((StreamId(7), 99)),
+            },
+            MeshMsg::PartitionHwmAdvance {
+                stream_id: StreamId(9),
+                new_hwm: 420,
             },
         ];
 

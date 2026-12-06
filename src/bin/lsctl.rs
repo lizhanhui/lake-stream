@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use broker_core::routing::MqttPartitionStrategy;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::StreamClient;
 use common::errors::StorageError;
@@ -7,6 +8,7 @@ use common::types::{
     ExtentId, ExtentInfo, ExtentState, IsolateMode, IsolateNodeResult, NodeDetail, NodeState,
     StreamId,
 };
+use protocol_kafka::admin_client::KafkaAdminClient;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -65,6 +67,16 @@ struct Cli {
     )]
     sm_addr: String,
 
+    /// lake-broker Kafka TCP address(es) for `binding` commands, comma-separated for failover.
+    #[arg(
+        short = 'b',
+        long = "broker-addr",
+        env = "LS_BROKER_ADDR",
+        default_value = "127.0.0.1:9092",
+        global = true
+    )]
+    broker_addr: String,
+
     /// Per-RPC timeout in milliseconds.
     #[arg(long = "timeout-ms", default_value_t = 10_000, global = true)]
     timeout_ms: u64,
@@ -120,6 +132,81 @@ EXAMPLES:
   lsctl unisolate en-1
   lsctl unisolate extent-node 10.0.0.11:9801")]
     Unisolate(UnisolateArgs),
+    /// Manage MQTT-to-Kafka exchange bindings on a Kafka topic.
+    #[command(
+        visible_alias = "bind",
+        after_help = "\
+EXAMPLES:
+  lsctl --broker-addr 127.0.0.1:9092 binding list iot.home
+  lsctl binding add iot.home \"home/+/temperature\" \"garage/#\" --partition-key client_id
+  lsctl binding remove iot.home \"garage/#\"
+  lsctl binding set iot.home \"home/#\"
+  lsctl binding set iot.home --clear"
+    )]
+    Binding {
+        #[command(subcommand)]
+        action: BindingAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPartitionKey {
+    Topic,
+    #[value(name = "client_id", alias = "clientid")]
+    ClientId,
+    #[value(name = "round_robin", alias = "roundrobin")]
+    RoundRobin,
+}
+
+impl From<CliPartitionKey> for MqttPartitionStrategy {
+    fn from(k: CliPartitionKey) -> Self {
+        match k {
+            CliPartitionKey::Topic => MqttPartitionStrategy::Topic,
+            CliPartitionKey::ClientId => MqttPartitionStrategy::ClientId,
+            CliPartitionKey::RoundRobin => MqttPartitionStrategy::RoundRobin,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum BindingAction {
+    /// List default 1:1 and exchange MQTT bindings for a Kafka topic.
+    List {
+        /// Kafka topic name.
+        topic: String,
+    },
+    /// Append one or more MQTT subscription filters to a Kafka topic.
+    Add {
+        /// Kafka topic name.
+        topic: String,
+        /// MQTT topic filter(s) (supporting '+' and '#').
+        #[arg(required = true)]
+        filters: Vec<String>,
+        /// Optional MQTT -> Kafka partition key strategy.
+        #[arg(long = "partition-key", value_enum)]
+        partition_key: Option<CliPartitionKey>,
+    },
+    /// Remove one or more MQTT subscription filters from a Kafka topic.
+    Remove {
+        /// Kafka topic name.
+        topic: String,
+        /// MQTT topic filter(s) to remove.
+        #[arg(required = true)]
+        filters: Vec<String>,
+    },
+    /// Replace or clear all exchange MQTT bindings on a Kafka topic.
+    Set {
+        /// Kafka topic name.
+        topic: String,
+        /// Replacement MQTT topic filter(s).
+        filters: Vec<String>,
+        /// Clear all non-default exchange bindings on this topic.
+        #[arg(long = "clear", default_value_t = false)]
+        clear: bool,
+        /// Optional MQTT -> Kafka partition key strategy.
+        #[arg(long = "partition-key", value_enum)]
+        partition_key: Option<CliPartitionKey>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -577,7 +664,69 @@ fn is_node_fully_drained(node: &NodeDetail) -> bool {
     node.state == NodeState::Draining && node.active_primary_count == 0 && node.drain_safe
 }
 
+async fn run_binding_command(
+    broker_addr: &str,
+    timeout: Duration,
+    output: OutputFormat,
+    action: BindingAction,
+) -> Result<(), String> {
+    let addrs: Vec<String> = broker_addr
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if addrs.is_empty() {
+        return Err("--broker-addr must not be empty".to_string());
+    }
+    let mut admin = KafkaAdminClient::connect_any(&addrs, timeout).await?;
+    let topic = match action {
+        BindingAction::List { topic } => topic,
+        BindingAction::Add {
+            topic,
+            filters,
+            partition_key,
+        } => {
+            admin
+                .append_topic_bindings(&topic, &filters, partition_key.map(Into::into))
+                .await?;
+            topic
+        }
+        BindingAction::Remove { topic, filters } => {
+            admin.remove_topic_bindings(&topic, &filters).await?;
+            topic
+        }
+        BindingAction::Set {
+            topic,
+            filters,
+            clear,
+            partition_key,
+        } => {
+            admin
+                .set_topic_bindings(&topic, &filters, clear, partition_key.map(Into::into))
+                .await?;
+            topic
+        }
+    };
+    let view = admin.describe_topic_bindings(&topic).await?;
+    match output {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
+            );
+        }
+        OutputFormat::Table => print!("{}", view.format_table()),
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
+    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
+    if let Commands::Binding { action } = cli.command {
+        return run_binding_command(&cli.broker_addr, timeout, cli.output, action).await;
+    }
+
     let sm_addrs: Vec<String> = cli
         .sm_addr
         .split(',')
@@ -588,7 +737,6 @@ async fn run(cli: Cli) -> Result<(), String> {
     if sm_addrs.is_empty() {
         return Err("--sm-addr must not be empty".to_string());
     }
-    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
     let client = connect_sm(&sm_addrs, timeout).await?;
 
     match cli.command {
@@ -821,6 +969,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 OutputFormat::Table => print_node_detail(&node),
             }
         }
+        Commands::Binding { .. } => unreachable!("handled before connecting to StreamManager"),
     }
 
     Ok(())

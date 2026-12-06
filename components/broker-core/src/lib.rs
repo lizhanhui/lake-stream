@@ -128,6 +128,7 @@ impl BrokerContext {
             store.clone(),
             cluster_client.clone(),
             bindings.clone(),
+            mesh.clone(),
             config.clone(),
         ));
 
@@ -408,7 +409,11 @@ fn spawn_mesh_control_loop(
                             let _ = ctx.atg.reload_if_behind(min_epoch).await;
                         }
                         Ok(MeshMsg::BindingInvalidate) => {
+                            ctx.catalog.invalidate_all();
                             let _ = ctx.bindings.reload().await;
+                        }
+                        Ok(MeshMsg::PartitionHwmAdvance { stream_id, new_hwm }) => {
+                            ctx.log_manager.notify_offset(stream_id, new_hwm);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
