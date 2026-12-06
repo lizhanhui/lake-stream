@@ -1,0 +1,502 @@
+use bytes::Bytes;
+use common::errors::{InternalSnafu, InvalidFrameSnafu, StorageError};
+use common::types::{
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode, IsolateNodeResult,
+    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
+};
+use rpc::frame::{Frame, VariableHeader};
+
+use super::StreamClient;
+use crate::SeekTimestampResolution;
+
+impl StreamClient {
+    // ── Lifecycle operations (ExtentNode -> StreamManager) ──
+
+    /// Send Connect to StreamManager to register an ExtentNode with optional AZ and placement-group topology.
+    pub async fn connect_extent_node(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+    ) -> Result<(), StorageError> {
+        let req = Frame::new(
+            VariableHeader::Connect {
+                request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
+                addr: addr.to_string(),
+                heartbeat_interval_ms,
+                availability_zone: availability_zone.to_string(),
+                placement_group: placement_group.to_string(),
+                incarnation_id: 0,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match &resp.variable_header {
+            VariableHeader::ConnectAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected ConnectAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Send Heartbeat to StreamManager with runtime metrics.
+    pub async fn heartbeat(
+        &self,
+        node_id: &str,
+        metrics: &NodeMetrics,
+    ) -> Result<(), StorageError> {
+        let req = Frame::new(
+            VariableHeader::Heartbeat {
+                request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
+                metrics: *metrics,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match &resp.variable_header {
+            VariableHeader::HeartbeatAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected HeartbeatAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Send Disconnect to StreamManager.
+    pub async fn disconnect_extent_node(&self, node_id: &str) -> Result<(), StorageError> {
+        let req = Frame::new(
+            VariableHeader::Disconnect {
+                request_id: self.alloc_request_id(),
+                node_id: node_id.to_string(),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match &resp.variable_header {
+            VariableHeader::DisconnectAck { .. } => Ok(()),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DisconnectAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    // ── Control operations (StreamManager) ──
+
+    /// Seal a stream by epoch on the StreamManager.
+    ///
+    /// The SM looks up the active extent at this epoch, seals it via EN quorum,
+    /// bumps epoch, and allocates a new extent on the surviving (or new) replica set.
+    ///
+    /// Returns `(new_epoch, new_primary_addr)`.
+    pub async fn seal(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<(Epoch, String), StorageError> {
+        let req = Frame::new(
+            VariableHeader::SealStreamManagerRequest {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        if resp.opcode() != Opcode::SealStreamManager {
+            return Err(InternalSnafu {
+                message: format!("expected SealStreamManagerResp, got {:?}", resp.opcode()),
+            }
+            .build());
+        }
+
+        if let VariableHeader::SealStreamManagerResp {
+            new_epoch,
+            primary_addr,
+            ..
+        } = &resp.variable_header
+        {
+            let addr = String::from_utf8_lossy(primary_addr).to_string();
+            if !addr.is_empty() {
+                self.cache_primary(stream_id, &addr).await;
+            }
+            Ok((*new_epoch, addr))
+        } else {
+            Err(InternalSnafu {
+                message: "unexpected variable header in SealStreamManagerResp",
+            }
+            .build())
+        }
+    }
+
+    // ── Management operations (StreamManager) ──
+
+    /// Describe a stream's extents with replica info and node liveness.
+    ///
+    /// - `count = 0`: return all extents (latest to earliest).
+    /// - `count = 1`: return the latest (active/mutable) extent only.
+    /// - `count = N`: return at most N extents from latest to earliest.
+    pub async fn describe_stream(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeStream {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                count,
+                stream_name: None,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        let extents = match resp.variable_header {
+            VariableHeader::DescribeStreamResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                }
+                .build());
+            }
+        };
+        self.cache_primary_from_extents(stream_id, &extents).await;
+        Ok(extents)
+    }
+
+    /// Delete a stream and its metadata from StreamManager.
+    pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        let req = Frame::new(
+            VariableHeader::DeleteStream {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                s3_keys: Vec::new(),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::DeleteStreamResp { .. } => {
+                self.primary_cache.lock().await.remove(&stream_id);
+                Ok(())
+            }
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DeleteStreamResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Describe a single extent with replica info and node liveness.
+    pub async fn describe_extent(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<ExtentInfo, StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeExtent {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                extent_id,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        let extents = match resp.variable_header {
+            VariableHeader::DescribeExtentResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeExtentResp, got {:?}", other.opcode()),
+                }
+                .build());
+            }
+        };
+        extents.into_iter().next().ok_or_else(|| {
+            InternalSnafu {
+                message: "DescribeExtent response returned empty result",
+            }
+            .build()
+        })
+    }
+
+    /// Seek: resolve a logical stream offset to the extent that contains it.
+    ///
+    /// Returns the `ExtentInfo` for the extent covering `offset`, including replica
+    /// addresses so the caller knows which extent node(s) to read from.
+    pub async fn seek(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+    ) -> Result<ExtentInfo, StorageError> {
+        let req = Frame::new(
+            VariableHeader::Seek {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                offset,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        let extents = match resp.variable_header {
+            VariableHeader::SeekResp { extents, .. } => extents,
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected SeekResp, got {:?}", other.opcode()),
+                }
+                .build());
+            }
+        };
+        extents.into_iter().next().ok_or_else(|| {
+            InternalSnafu {
+                message: "Seek response returned empty result",
+            }
+            .build()
+        })
+    }
+
+    /// SeekTimestamp: resolve a target millisecond timestamp against StreamManager metadata.
+    pub async fn seek_timestamp(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+    ) -> Result<SeekTimestampResolution, StorageError> {
+        let req = Frame::new(
+            VariableHeader::SeekTimestamp {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                timestamp_ms,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::SeekTimestampResp {
+                trim_offset,
+                exact_match,
+                extents,
+                ..
+            } => Ok(SeekTimestampResolution {
+                trim_offset,
+                exact_match,
+                extents,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected SeekTimestampResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Describe one ExtentNode (by `node_id` or `addr`) or all registered nodes (`target = None`).
+    pub async fn describe_node(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Vec<NodeDetail>, StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeNode {
+                request_id: self.alloc_request_id(),
+                target: target.map(str::to_owned),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::DescribeNodeResp { nodes, .. } => Ok(nodes),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DescribeNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Isolate an ExtentNode (`Alive -> Draining`) in `IsolateMode::Planned` mode.
+    pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
+        self.isolate_node_with_mode(target, IsolateMode::Planned)
+            .await
+    }
+
+    /// Isolate an ExtentNode (`Alive -> Draining`) with an explicit [`IsolateMode`]
+    /// (`Planned` for rolling upgrades / maintenance, or `Panic` for Spot reclaim /
+    /// emergency drains with `SealedOnly` durability safety nets and peer S3 offload).
+    pub async fn isolate_node_with_mode(
+        &self,
+        target: &str,
+        mode: IsolateMode,
+    ) -> Result<IsolateNodeResult, StorageError> {
+        let req = Frame::new(
+            VariableHeader::IsolateNode {
+                request_id: self.alloc_request_id(),
+                target: target.to_owned(),
+                mode,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::IsolateNodeResp { result, .. } => Ok(result),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected IsolateNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Return a `Draining` ExtentNode back to `Alive`.
+    pub async fn unisolate_node(&self, target: &str) -> Result<NodeDetail, StorageError> {
+        let req = Frame::new(
+            VariableHeader::UnisolateNode {
+                request_id: self.alloc_request_id(),
+                target: target.to_owned(),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::UnisolateNodeResp { node, .. } => Ok(node),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected UnisolateNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Report stalled/quarantined minority Secondary replica(s) on an `RF >= 3`
+    /// stream to StreamManager for proactive epoch healing (`HealReplica`, `0x1D`).
+    pub async fn heal_replica(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        stalled_addrs: Vec<String>,
+    ) -> Result<(Epoch, common::types::HealReplicaAction), StorageError> {
+        let req = Frame::new(
+            VariableHeader::HealReplica {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+                stalled_addrs,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::HealReplicaResp {
+                new_epoch, action, ..
+            } => Ok((new_epoch, action)),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected HealReplicaResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    // ── High-level operations ──
+
+    /// Describe a stream by name, returning the resolved StreamId and extent info.
+    pub async fn describe_stream_by_name(
+        &self,
+        name: &str,
+        count: u32,
+    ) -> Result<(StreamId, Vec<ExtentInfo>), StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeStream {
+                request_id: self.alloc_request_id(),
+                stream_id: StreamId(0),
+                count,
+                stream_name: Some(Bytes::from(name.to_owned())),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        let (stream_id, extents) = match resp.variable_header {
+            VariableHeader::DescribeStreamResp {
+                stream_id, extents, ..
+            } => (stream_id, extents),
+            other => {
+                return Err(InvalidFrameSnafu {
+                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                }
+                .build());
+            }
+        };
+        self.cache_primary_from_extents(stream_id, &extents).await;
+        Ok((stream_id, extents))
+    }
+
+    /// Open a stream by name: describe if it exists, create if absent.
+    ///
+    /// The creation path exposes the same per-stream settings as `create_stream`.
+    /// Returns the `StreamId`. The primary address is cached internally and
+    /// can be retrieved via `cached_primary`.
+    pub async fn open(
+        &self,
+        stream_name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        policy: ExtentPolicy,
+    ) -> Result<StreamId, StorageError> {
+        match self.describe_stream_by_name(stream_name, 1).await {
+            Ok((stream_id, extents)) => {
+                // If the latest extent had no replicas, retry with all extents.
+                if self.cached_primary(stream_id).await.is_none() && !extents.is_empty() {
+                    self.describe_stream(stream_id, 0).await?;
+                }
+                Ok(stream_id)
+            }
+            Err(StorageError::UnknownStream { .. }) => {
+                let (stream_id, _, _, _) = self
+                    .create_stream(stream_name, replication_factor, storage_class, policy)
+                    .await?;
+                Ok(stream_id)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Get the cached primary ExtentNode address for a stream.
+    pub async fn cached_primary(&self, stream_id: StreamId) -> Option<String> {
+        self.primary_cache.lock().await.get(&stream_id).cloned()
+    }
+
+    /// Update the primary address cache for a stream.
+    pub(super) async fn cache_primary(&self, stream_id: StreamId, addr: &str) {
+        self.primary_cache
+            .lock()
+            .await
+            .insert(stream_id, addr.to_string());
+    }
+
+    /// Extract and cache the primary address from extent info.
+    ///
+    /// Prefers the active extent's primary; falls back to any extent's primary
+    /// since all extents within an epoch share the same replica set.
+    async fn cache_primary_from_extents(&self, stream_id: StreamId, extents: &[ExtentInfo]) {
+        let target = extents
+            .iter()
+            .find(|e| e.state == ExtentState::Active)
+            .or_else(|| extents.first());
+        if let Some(ext) = target
+            && let Some(primary) = ext.replicas.iter().find(|r| r.role == 0)
+        {
+            self.cache_primary(stream_id, &primary.node_addr).await;
+        }
+    }
+}

@@ -1,0 +1,593 @@
+use bytes::{BufMut, Bytes, BytesMut};
+use common::errors::{InvalidFrameSnafu, StorageError};
+use common::types::{
+    ENTRY_HEADER_SIZE, EntrySequence, Epoch, ExtentId, ExtentPolicy, Offset, StorageClass,
+    StreamId, StreamRecord, TimestampLookupResult, TimestampType,
+};
+use rpc::frame::{Frame, VariableHeader};
+use tokio::sync::oneshot;
+
+use super::StreamClient;
+use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome};
+
+impl StreamClient {
+    /// Create a new stream on the StreamManager (defaults to [`TimestampType::LogAppendTime`]).
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        self.create_stream_with_timestamp_type(
+            name,
+            replication_factor,
+            storage_class,
+            TimestampType::LogAppendTime,
+            policy,
+        )
+        .await
+    }
+
+    /// Create a new stream on the StreamManager with an explicit [`TimestampType`]
+    /// (`LogAppendTime` or Kafka-style `CreateTime`).
+    pub async fn create_stream_with_timestamp_type(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+        let req = Frame::new(
+            VariableHeader::CreateStream {
+                request_id: self.alloc_request_id(),
+                stream_name: Bytes::from(name.to_owned()),
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+
+        match &resp.variable_header {
+            VariableHeader::CreateStreamResp {
+                stream_id,
+                extent_id,
+                epoch,
+                primary_addr,
+                ..
+            } => {
+                let addr = String::from_utf8_lossy(primary_addr).to_string();
+                self.cache_primary(*stream_id, &addr).await;
+                Ok((*stream_id, *extent_id, *epoch, addr))
+            }
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected CreateStreamResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Append a stride-1 message (`offset_span = 1`, `timestamp_ms = 0`) to a stream.
+    /// Returns the assigned offset and diagnostics.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
+    /// monotonic server time). On [`TimestampType::CreateTime`] streams this persists
+    /// Unix epoch `0`; use [`Self::append_entry`] with an explicit timestamp instead.
+    ///
+    /// The `epoch` parameter identifies which replica set the client is targeting.
+    /// If the epoch is stale or this connection targets a non-Primary replica,
+    /// the server returns `EpochStale` or `NotPrimary`; the caller should
+    /// re-discover via `describe_stream`.
+    pub async fn append(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        payload: Bytes,
+    ) -> Result<AppendResult, StorageError> {
+        self.append_entry(stream_id, epoch, payload, 1, 0).await
+    }
+
+    /// Append a single entry spanning `offset_span` (`>= 1`) logical offsets.
+    ///
+    /// Timestamp behavior is governed by the stream's configured [`TimestampType`]:
+    /// - [`TimestampType::LogAppendTime`]: Primary stamps monotonic server time (ignoring `timestamp_ms`).
+    /// - [`TimestampType::CreateTime`]: Primary stores `timestamp_ms` verbatim (including `0`).
+    pub async fn append_entry(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        payload: Bytes,
+        offset_span: u32,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entry requires offset_span >= 1",
+            }
+            .build());
+        }
+        let req = Frame::new(
+            VariableHeader::Append {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+                offset_span,
+                timestamp_ms,
+                sequence: EntrySequence::NONE,
+            },
+            Some(payload),
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+
+        match &resp.variable_header {
+            VariableHeader::AppendAck {
+                extent_id,
+                epoch,
+                offset,
+                offset_span,
+                timestamp_ms,
+                trim_offset,
+                ..
+            } => Ok(AppendResult {
+                offset: *offset,
+                offset_span: *offset_span,
+                timestamp_ms: *timestamp_ms,
+                extent_id: *extent_id,
+                epoch: *epoch,
+                trim_offset: *trim_offset,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected AppendAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Append a batch of stride-1 records (`offset_span = 1`, `timestamp_ms = 0`) in a single
+    /// universally framed `AppendBatch` RPC.
+    ///
+    /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
+    /// monotonic server time on every entry). On [`TimestampType::CreateTime`] streams this
+    /// persists Unix epoch `0`; use [`Self::append_entries`] with explicit timestamps instead.
+    pub async fn append_batch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        payloads: &[Bytes],
+    ) -> Result<AppendBatchResult, StorageError> {
+        if payloads.is_empty() {
+            return Err(InvalidFrameSnafu {
+                message: "append_batch requires at least one payload",
+            }
+            .build());
+        }
+        let total_bytes: usize = payloads.iter().map(|p| ENTRY_HEADER_SIZE + p.len()).sum();
+        let mut packed = BytesMut::with_capacity(total_bytes);
+        for p in payloads {
+            packed.put_u32(p.len() as u32);
+            packed.put_u64(0); // 0: Primary stamps LogAppendTime (use append_entries for CreateTime)
+            packed.put_u32(1); // offset_span = 1
+            packed.extend_from_slice(p);
+        }
+        self.send_packed_append_batch(
+            stream_id,
+            epoch,
+            payloads.len() as u32,
+            Vec::new(),
+            packed.freeze(),
+            None,
+        )
+        .await
+    }
+
+    /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps and
+    /// idempotent producer sequences) in a single universally framed `AppendBatch` RPC.
+    pub async fn append_entries(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entries: &[AppendEntryInput],
+    ) -> Result<AppendBatchResult, StorageError> {
+        self.append_entries_with_gate(stream_id, epoch, entries, None)
+            .await
+    }
+
+    /// Like [`Self::append_entries`], but notifies `on_enqueued` immediately after the
+    /// `AppendBatch` frame is pushed onto the FIFO TCP writer channel (before awaiting ACK).
+    pub async fn append_entries_with_gate(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entries: &[AppendEntryInput],
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendBatchResult, StorageError> {
+        if entries.is_empty() {
+            return Err(InvalidFrameSnafu {
+                message: "append_entries requires at least one entry",
+            }
+            .build());
+        }
+        let entry_count = u32::try_from(entries.len()).map_err(|_| {
+            InvalidFrameSnafu {
+                message: "append_entries entry_count exceeds u32::MAX",
+            }
+            .build()
+        })?;
+        let mut total_bytes = 0usize;
+        let mut total_span = 0u32;
+        let mut any_seq = false;
+        for (idx, e) in entries.iter().enumerate() {
+            if e.offset_span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: "append_entries requires offset_span >= 1 for every entry",
+                }
+                .build());
+            }
+            if u32::try_from(e.payload.len()).is_err() {
+                return Err(InvalidFrameSnafu {
+                    message: format!("append_entries entry {idx} payload length exceeds u32::MAX"),
+                }
+                .build());
+            }
+            total_span = total_span.checked_add(e.offset_span).ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "append_entries total offset_span exceeds u32::MAX",
+                }
+                .build()
+            })?;
+            total_bytes = total_bytes
+                .checked_add(ENTRY_HEADER_SIZE)
+                .and_then(|n| n.checked_add(e.payload.len()))
+                .ok_or_else(|| {
+                    InvalidFrameSnafu {
+                        message: "append_entries total payload size overflow",
+                    }
+                    .build()
+                })?;
+            if e.sequence.is_some_and(EntrySequence::is_enabled) {
+                any_seq = true;
+            }
+        }
+        let mut packed = BytesMut::with_capacity(total_bytes);
+        let sequences = if any_seq {
+            entries
+                .iter()
+                .map(|e| e.sequence.unwrap_or(EntrySequence::NONE))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for e in entries {
+            packed.put_u32(e.payload.len() as u32);
+            packed.put_u64(e.timestamp_ms);
+            packed.put_u32(e.offset_span);
+            packed.extend_from_slice(&e.payload);
+        }
+        self.send_packed_append_batch(
+            stream_id,
+            epoch,
+            entry_count,
+            sequences,
+            packed.freeze(),
+            on_enqueued,
+        )
+        .await
+    }
+
+    async fn send_packed_append_batch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entry_count: u32,
+        sequences: Vec<EntrySequence>,
+        packed_payload: Bytes,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendBatchResult, StorageError> {
+        let req = Frame::new(
+            VariableHeader::AppendBatch {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                epoch,
+                entry_count,
+                sequences,
+            },
+            Some(packed_payload),
+        );
+        let (request_id, rx) = self.enqueue_request(req).await?;
+        if let Some(gate) = on_enqueued {
+            let _ = gate.send(());
+        }
+        let resp = self.await_enqueued_response(request_id, rx).await?;
+        Self::check_error(&resp)?;
+
+        match &resp.variable_header {
+            VariableHeader::AppendBatchAck {
+                extent_id,
+                epoch,
+                base_offset,
+                entry_count,
+                offset_span,
+                timestamp_ms,
+                trim_offset,
+                ..
+            } => Ok(AppendBatchResult {
+                base_offset: *base_offset,
+                entry_count: *entry_count,
+                offset_span: *offset_span,
+                timestamp_ms: *timestamp_ms,
+                extent_id: *extent_id,
+                epoch: *epoch,
+                trim_offset: *trim_offset,
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected AppendBatchAck, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Read up to `max_entries` entries (floor-aligned to the entry containing `offset`)
+    /// from a stream extent.
+    pub async fn read(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u16,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        self.read_bounded(stream_id, extent_id, offset, max_entries as u32, 0, 0, None)
+            .await
+    }
+
+    /// Read up to `max_entries` entries from a stream extent, optionally supplying
+    /// an authoritative `s3_key` for stateless cold S3 reads on any live ExtentNode.
+    pub async fn read_with_s3_key(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u16,
+        s3_key: Option<&str>,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        self.read_bounded(
+            stream_id,
+            extent_id,
+            offset,
+            max_entries as u32,
+            0,
+            0,
+            s3_key,
+        )
+        .await
+    }
+
+    /// Read up to `max_entries` entries bounded by optional `max_offset` (exclusive; `0` = unbounded)
+    /// and `max_bytes` (`0` = server default 32 MiB cap), floor-aligned to the containing entry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_bounded(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: u32,
+        s3_key: Option<&str>,
+    ) -> Result<Vec<StreamRecord>, StorageError> {
+        let (records, _, _) = self
+            .read_bounded_with_hwm(
+                stream_id,
+                extent_id,
+                offset,
+                max_entries,
+                max_offset,
+                max_bytes,
+                s3_key,
+            )
+            .await?;
+        Ok(records)
+    }
+
+    /// Read up to `max_entries` entries and return `(records, high_watermark, is_active_primary)` from `ReadResp`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_bounded_with_hwm(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        offset: Offset,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: u32,
+        s3_key: Option<&str>,
+    ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
+        let req = Frame::new(
+            VariableHeader::Read {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                extent_id,
+                offset,
+                max_entries,
+                max_offset,
+                max_bytes,
+                s3_key: s3_key.map(str::to_string),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+
+        let (base_offset, entry_count, high_watermark, is_active_primary) =
+            match &resp.variable_header {
+                VariableHeader::ReadResp {
+                    base_offset,
+                    entry_count,
+                    high_watermark,
+                    is_active_primary,
+                    ..
+                } => (
+                    *base_offset,
+                    *entry_count as usize,
+                    *high_watermark,
+                    *is_active_primary,
+                ),
+                other => {
+                    return Err(InvalidFrameSnafu {
+                        message: format!("expected ReadResp, got {:?}", other.opcode()),
+                    }
+                    .build());
+                }
+            };
+
+        // Decode universal 16-byte entry framing:
+        // `[u32 BE payload_len][u64 BE timestamp_ms][u32 BE offset_span][payload]` repeated.
+        let mut records = Vec::with_capacity(entry_count);
+        let raw_payload = resp.payload.unwrap_or_default();
+        let mut pos = 0usize;
+        let mut cur_offset = base_offset.0;
+        let total_len = raw_payload.len();
+
+        for idx in 0..entry_count {
+            if pos + ENTRY_HEADER_SIZE > total_len {
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "truncated ReadResp payload: expected {entry_count} entries, truncated at entry {idx} header"
+                    ),
+                }
+                .build());
+            }
+            let len = u32::from_be_bytes(raw_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            let timestamp_ms =
+                u64::from_be_bytes(raw_payload[pos + 4..pos + 12].try_into().unwrap());
+            let offset_span =
+                u32::from_be_bytes(raw_payload[pos + 12..pos + 16].try_into().unwrap());
+            if offset_span == 0 {
+                return Err(InvalidFrameSnafu {
+                    message: format!("invalid ReadResp entry {idx}: offset_span=0"),
+                }
+                .build());
+            }
+            pos += ENTRY_HEADER_SIZE;
+            if pos + len > total_len {
+                return Err(InvalidFrameSnafu {
+                    message: format!(
+                        "truncated ReadResp payload: entry {idx} declares {len} bytes, only {} remaining",
+                        total_len - pos
+                    ),
+                }
+                .build());
+            }
+            records.push(StreamRecord {
+                offset: Offset(cur_offset),
+                offset_span,
+                timestamp_ms,
+                payload: raw_payload.slice(pos..pos + len),
+            });
+            cur_offset = cur_offset.saturating_add(offset_span as u64);
+            pos += len;
+        }
+
+        if pos != total_len {
+            return Err(InvalidFrameSnafu {
+                message: format!(
+                    "malformed ReadResp payload: {} unexpected trailing byte(s) after {entry_count} entry(s)",
+                    total_len - pos
+                ),
+            }
+            .build());
+        }
+
+        Ok((records, high_watermark, is_active_primary))
+    }
+
+    /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
+    ///
+    /// - When `extent_id` is `None`: stream-scoped Primary fast path.
+    /// - When `extent_id` is `Some`: extent-scoped hot RAM or stateless S3 cold lookup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_timestamp(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        extent_id: Option<ExtentId>,
+        min_offset: u64,
+        max_offset: u64,
+        s3_key: Option<&str>,
+    ) -> Result<LookupTimestampOutcome, StorageError> {
+        let req = Frame::new(
+            VariableHeader::LookupTimestamp {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                timestamp_ms,
+                extent_id,
+                min_offset,
+                max_offset,
+                s3_key: s3_key.map(str::to_string),
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::LookupTimestampResp {
+                offset,
+                matched_timestamp_ms,
+                need_sm_fallback,
+                ..
+            } => {
+                if need_sm_fallback {
+                    Ok(LookupTimestampOutcome::NeedSmFallback)
+                } else {
+                    Ok(LookupTimestampOutcome::Resolved(TimestampLookupResult {
+                        offset,
+                        matched_timestamp_ms,
+                    }))
+                }
+            }
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected LookupTimestampResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Query the max offset (exclusive) for a stream.
+    pub async fn query_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        self.query_offset_inner(stream_id, false).await
+    }
+
+    /// Query the quorum-committed High Watermark from an ExtentNode, failing with
+    /// `StorageError::NotPrimary` if the target node is not the current unsealed Primary (`KBC-002`).
+    pub async fn query_primary_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        self.query_offset_inner(stream_id, true).await
+    }
+
+    async fn query_offset_inner(
+        &self,
+        stream_id: StreamId,
+        require_active_primary: bool,
+    ) -> Result<Offset, StorageError> {
+        let req = Frame::new(
+            VariableHeader::QueryOffset {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                require_active_primary,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match &resp.variable_header {
+            VariableHeader::QueryOffsetResp { offset, .. } => Ok(*offset),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected QueryOffsetResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+}

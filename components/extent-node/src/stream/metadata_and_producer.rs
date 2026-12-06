@@ -1,0 +1,249 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use common::types::{Epoch, TimestampType};
+use crossbeam_channel::{Receiver, Sender};
+
+use super::Stream;
+use crate::ack_queue::AckQueue;
+use crate::store::AppendJob;
+
+impl Stream {
+    /// Current epoch of this stream (lock-free atomic load).
+    pub fn epoch(&self) -> Epoch {
+        Epoch(self.epoch.load(Ordering::Acquire))
+    }
+
+    /// Update the epoch (e.g., when RegisterExtent arrives for an already lazily-created extent).
+    pub fn set_epoch(&self, epoch: Epoch) {
+        self.epoch.store(epoch.0, Ordering::Release);
+    }
+
+    /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms).
+    /// Uses atomic `fetch_max` so concurrent `raise_timestamp_floor` calls can
+    /// never be overwritten by a stale load-store pair.
+    #[inline]
+    pub fn next_timestamp_ms(&self) -> u64 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let prev = self.last_timestamp_ms.fetch_max(now_ms, Ordering::AcqRel);
+        now_ms.max(prev)
+    }
+
+    /// Monotonically raise the stream's `last_timestamp_ms` floor (safe from any thread).
+    #[inline]
+    pub fn raise_timestamp_floor(&self, floor_ms: u64) {
+        self.last_timestamp_ms.fetch_max(floor_ms, Ordering::AcqRel);
+    }
+
+    /// Current monotonic timestamp watermark on this stream.
+    #[inline]
+    pub fn last_timestamp_ms(&self) -> u64 {
+        self.last_timestamp_ms.load(Ordering::Acquire)
+    }
+
+    /// Return the per-stream timestamp assignment policy (`LogAppendTime` or `CreateTime`).
+    #[inline]
+    pub fn timestamp_type(&self) -> TimestampType {
+        TimestampType::from_u8(self.timestamp_type.load(Ordering::Acquire))
+            .unwrap_or(TimestampType::LogAppendTime)
+    }
+
+    /// Set the per-stream timestamp assignment policy (`LogAppendTime` or `CreateTime`).
+    #[inline]
+    pub fn set_timestamp_type(&self, timestamp_type: TimestampType) {
+        self.timestamp_type
+            .store(timestamp_type.as_u8(), Ordering::Release);
+    }
+
+    /// Apply SM-authoritative epoch metadata (`timestamp_floor_ms`, `trim_offset`)
+    /// propagated via `RegisterExtent`.
+    pub fn apply_epoch_metadata(&self, timestamp_floor_ms: u64, trim_offset: u64) {
+        self.raise_timestamp_floor(timestamp_floor_ms);
+        let mut inner = self.inner.write();
+        inner.evicted_max_timestamp_ms = inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
+        inner.trim_offset = inner.trim_offset.max(trim_offset);
+    }
+
+    /// Return the current SM-propagated `trim_offset` floor for this stream.
+    #[inline]
+    pub fn trim_offset(&self) -> u64 {
+        self.inner.read().trim_offset
+    }
+
+    /// Check a single entry's idempotent producer sequence without mutating state.
+    pub fn check_producer_sequence(
+        &self,
+        seq: common::types::EntrySequence,
+        offset_span: u32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> crate::producer_state::SequenceCheck {
+        if !seq.is_enabled() {
+            return crate::producer_state::SequenceCheck::NonIdempotent;
+        }
+        self.producer_state
+            .lock()
+            .check_entry(seq, offset_span, now_ms, expiration_ms)
+    }
+
+    /// Atomically pre-validate all entries in a multi-entry `AppendBatch` without mutating state.
+    pub fn plan_producer_batch(
+        &self,
+        items: &[(u32, common::types::EntrySequence)],
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Result<crate::producer_state::BatchSequencePlan, (common::types::ErrorCode, String)> {
+        if items.is_empty() || items.iter().all(|(_, s)| !s.is_enabled()) {
+            return Ok(crate::producer_state::BatchSequencePlan::AllNew);
+        }
+        self.producer_state
+            .lock()
+            .plan_batch(items, now_ms, expiration_ms)
+    }
+
+    /// Record a committed (or replicated) single entry into this stream's `ProducerStateTable`.
+    pub fn record_producer_committed(
+        &self,
+        seq: common::types::EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if !seq.is_enabled() {
+            return;
+        }
+        self.producer_state.lock().record_committed(
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        );
+    }
+
+    /// Record a committed (or replicated) batch of 16-byte-framed entries into `ProducerStateTable`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_producer_batch_committed(
+        &self,
+        sequences: &[common::types::EntrySequence],
+        base_offset: u64,
+        raw_payload: &[u8],
+        entry_count: u32,
+        ts_type: TimestampType,
+        log_append_ts: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if sequences.is_empty()
+            || sequences.len() != entry_count as usize
+            || sequences.iter().all(|s| !s.is_enabled())
+        {
+            return;
+        }
+        let mut tbl = self.producer_state.lock();
+        let mut pos = 0usize;
+        let mut cur_offset = base_offset;
+        for &seq in sequences {
+            if pos + crate::extent::ENTRY_HEADER_SIZE > raw_payload.len() {
+                break;
+            }
+            let (len, entry_ts, span) = crate::extent::decode_entry_header(&raw_payload[pos..]);
+            pos += crate::extent::ENTRY_HEADER_SIZE;
+            if pos + len > raw_payload.len() {
+                break;
+            }
+            pos += len;
+            let effective_ts = match ts_type {
+                TimestampType::LogAppendTime => log_append_ts,
+                TimestampType::CreateTime => entry_ts,
+            };
+            if seq.is_enabled() {
+                tbl.record_committed(seq, cur_offset, span, effective_ts, now_ms, expiration_ms);
+            }
+            cur_offset = cur_offset.saturating_add(span as u64);
+        }
+    }
+
+    /// Truncate uncommitted producer state entries above `committed_end_offset` (fallback seal).
+    pub fn truncate_producer_state(&self, committed_end_offset: u64) {
+        self.producer_state
+            .lock()
+            .truncate_from_offset(committed_end_offset);
+    }
+
+    /// Hydrate `ProducerStateTable` from a pre-validated snapshot (used on `RegisterExtent`).
+    pub fn set_producer_state_table(&self, table: crate::producer_state::ProducerStateTable) {
+        *self.producer_state.lock() = table;
+    }
+
+    /// Decode and hydrate `ProducerStateTable` from an SM-provided `RegisterExtent` snapshot blob,
+    /// returning `Err` on corrupt magic/version/CRC (`IDP-003`).
+    pub fn load_producer_state_snapshot(&self, blob: Option<&[u8]>) -> Result<(), String> {
+        let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        let table = crate::producer_state::ProducerStateTable::decode_snapshot(bytes)?;
+        *self.producer_state.lock() = table;
+        Ok(())
+    }
+
+    /// Encode a snapshot of this stream's `ProducerStateTable` (optionally clamped at `max_end_offset`).
+    pub fn encode_producer_state_snapshot(
+        &self,
+        max_end_offset: Option<u64>,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Option<Bytes> {
+        self.producer_state
+            .lock()
+            .encode_snapshot(max_end_offset, now_ms, expiration_ms)
+    }
+
+    /// Return the stream-level in_flight counter (for pipelined group commit).
+    pub(crate) fn in_flight(&self) -> &AtomicU64 {
+        &self.in_flight
+    }
+
+    /// Return a reference to the job sender channel.
+    pub(crate) fn job_tx(&self) -> &Sender<AppendJob> {
+        &self.job_tx
+    }
+
+    /// Return a reference to the job receiver channel.
+    pub(crate) fn job_rx(&self) -> &Receiver<AppendJob> {
+        &self.job_rx
+    }
+
+    /// Get the AckQueue for this stream (Primary only). Returns `None` on Secondaries.
+    pub(crate) fn ack_queue(&self) -> Option<&AckQueue> {
+        self.ack_queue.get()
+    }
+
+    /// Initialize the AckQueue for this stream (Primary only, idempotent).
+    /// Returns a reference to the (possibly pre-existing) AckQueue.
+    pub(crate) fn init_ack_queue(
+        &self,
+        epoch: Epoch,
+        required_acks: u32,
+        timeout: Duration,
+    ) -> &AckQueue {
+        let queue = self
+            .ack_queue
+            .get_or_init(|| AckQueue::with_timeout(required_acks, timeout));
+        queue.activate(epoch, required_acks);
+        queue
+    }
+
+    pub(crate) fn deactivate_ack_queue(&self) {
+        if let Some(queue) = self.ack_queue.get() {
+            queue.deactivate();
+        }
+    }
+}

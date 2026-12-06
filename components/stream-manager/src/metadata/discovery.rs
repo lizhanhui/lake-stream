@@ -1,0 +1,725 @@
+use std::collections::HashMap;
+
+use common::errors::{DatabaseSnafu, StorageError};
+use common::types::{
+    Epoch, ExtentId, ExtentInfo, ExtentState, NodeState, Offset, ReplicaDetail, StreamId,
+};
+use snafu::ResultExt;
+use sqlx::{Acquire, Row};
+
+use super::{MetadataStore, SeekTimestampDbResult};
+
+impl MetadataStore {
+    /// Get replicas for a (stream, epoch) with node liveness info and raw `NodeState`,
+    /// ordered by role (Primary first).
+    ///
+    /// A replica is considered alive (reachable with live RAM state) when the serving
+    /// node is `Alive` or `Draining` AND its current process `incarnation_id` matches
+    /// the incarnation recorded when this epoch was assigned (`node_incarnation == 0`
+    /// disables the check for legacy/test fixtures). An in-place ExtentNode restart on
+    /// the same IP immediately marks prior-incarnation replicas stale so proactive
+    /// failover triggers without waiting for heartbeat expiry (ISSUE3-001).
+    pub(crate) async fn get_replicas_with_node_state(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<(ReplicaDetail, NodeState)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
+                    r.node_incarnation, n.incarnation_id AS current_incarnation \
+             FROM stream_replica r \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE r.stream_id = ? AND r.epoch = ? \
+             ORDER BY r.role",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_replicas_with_liveness",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let state_val = r.get::<i8, _>("node_state") as u8;
+                let node_state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+                let replica_inc = r.get::<u64, _>("node_incarnation");
+                let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
+                let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
+                let reachable = matches!(node_state, NodeState::Alive | NodeState::Draining);
+                (
+                    ReplicaDetail {
+                        node_addr: r.get("node_addr"),
+                        role: r.get::<i8, _>("role") as u8,
+                        is_alive: reachable && incarnation_matches,
+                    },
+                    node_state,
+                )
+            })
+            .collect())
+    }
+
+    /// Get replicas for a (stream, epoch) with node liveness info, ordered by role (Primary first).
+    pub async fn get_replicas_with_liveness(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+        Ok(self
+            .get_replicas_with_node_state(stream_id, epoch)
+            .await?
+            .into_iter()
+            .map(|(detail, _)| detail)
+            .collect())
+    }
+
+    /// Describe extents for a stream with full replica info and node liveness.
+    ///
+    /// Returns extents ordered by extent_id **descending** (latest first).
+    /// - `count = 0`: return all extents.
+    /// - `count = 1`: return just the latest (typically the active/mutable) extent.
+    /// - `count = N`: return at most N extents from latest to earliest.
+    pub async fn describe_stream_extents(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
+        let extent_rows = if count == 0 {
+            sqlx::query(
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC",
+            )
+            .bind(stream_id.0)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC LIMIT ?",
+            )
+            .bind(stream_id.0)
+            .bind(count)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .context(DatabaseSnafu {
+            message: "describe_stream_extents",
+        })?;
+
+        if extent_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Collect only the distinct epochs present in `extent_rows` so
+        // `DescribeStream(count = 1)` does not scan every historical epoch in
+        // `stream_replica` (`CARBON-015`).
+        let mut unique_epochs: Vec<i32> = Vec::with_capacity(extent_rows.len());
+        for row in &extent_rows {
+            let ep = row.get::<i32, _>("epoch");
+            if !unique_epochs.contains(&ep) {
+                unique_epochs.push(ep);
+            }
+        }
+
+        let replica_rows = if unique_epochs.len() == 1 {
+            sqlx::query(
+                "SELECT r.epoch, r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
+                        r.node_incarnation, n.incarnation_id AS current_incarnation \
+                 FROM stream_replica r \
+                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+                 WHERE r.stream_id = ? AND r.epoch = ? \
+                 ORDER BY r.epoch, r.role",
+            )
+            .bind(NodeState::Alive.as_u8())
+            .bind(NodeState::Draining.as_u8())
+            .bind(stream_id.0)
+            .bind(unique_epochs[0])
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            let mut qb: sqlx::QueryBuilder<sqlx::MySql> = sqlx::QueryBuilder::new(
+                "SELECT r.epoch, r.node_addr, r.role, COALESCE(n.state, 0) AS node_state, \
+                        r.node_incarnation, n.incarnation_id AS current_incarnation \
+                 FROM stream_replica r \
+                 LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (",
+            );
+            qb.push_bind(NodeState::Alive.as_u8());
+            qb.push(", ");
+            qb.push_bind(NodeState::Draining.as_u8());
+            qb.push(") WHERE r.stream_id = ");
+            qb.push_bind(stream_id.0);
+            qb.push(" AND r.epoch IN (");
+            let mut separated = qb.separated(", ");
+            for ep in &unique_epochs {
+                separated.push_bind(*ep);
+            }
+            separated.push_unseparated(") ORDER BY r.epoch, r.role");
+            qb.build().fetch_all(&self.pool).await
+        }
+        .context(DatabaseSnafu {
+            message: "describe_stream_extents (replicas)",
+        })?;
+
+        let mut replicas_by_epoch: HashMap<Epoch, Vec<ReplicaDetail>> = HashMap::new();
+        for r in replica_rows {
+            let epoch = Epoch(r.get::<i32, _>("epoch") as u32);
+            let state_val = r.get::<i8, _>("node_state") as u8;
+            let node_state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+            let replica_inc = r.get::<u64, _>("node_incarnation");
+            let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
+            let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
+            let reachable = matches!(node_state, NodeState::Alive | NodeState::Draining);
+            replicas_by_epoch
+                .entry(epoch)
+                .or_default()
+                .push(ReplicaDetail {
+                    node_addr: r.get("node_addr"),
+                    role: r.get::<i8, _>("role") as u8,
+                    is_alive: reachable && incarnation_matches,
+                });
+        }
+
+        let mut result = Vec::with_capacity(extent_rows.len());
+        for row in extent_rows {
+            let ext = Self::map_extent_row(row);
+            let replicas = replicas_by_epoch
+                .get(&ext.epoch)
+                .cloned()
+                .unwrap_or_default();
+            result.push(ExtentInfo {
+                extent_id: ext.extent_id.0,
+                start_offset: ext.start_offset,
+                end_offset: ext.end_offset,
+                epoch: ext.epoch,
+                state: ext.state,
+                replicas,
+                s3_key: ext.s3_key,
+                first_timestamp_ms: ext.first_timestamp_ms,
+                max_timestamp_ms: ext.max_timestamp_ms,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Describe a single extent with full replica info and node liveness.
+    ///
+    /// Returns `None` if the extent does not exist.
+    pub async fn describe_extent(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<Option<ExtentInfo>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND extent_id = ? AND primary_ready = 1",
+        )
+        .bind(stream_id.0)
+        .bind(extent_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "describe_extent",
+        })?;
+
+        match row {
+            None => Ok(None),
+            Some(r) => {
+                let ext = Self::map_extent_row(r);
+                let replicas = self
+                    .get_replicas_with_liveness(stream_id, ext.epoch)
+                    .await?;
+                Ok(Some(ExtentInfo {
+                    extent_id: ext.extent_id.0,
+                    start_offset: ext.start_offset,
+                    end_offset: ext.end_offset,
+                    epoch: ext.epoch,
+                    state: ext.state,
+                    replicas,
+                    s3_key: ext.s3_key,
+                    first_timestamp_ms: ext.first_timestamp_ms,
+                    max_timestamp_ms: ext.max_timestamp_ms,
+                }))
+            }
+        }
+    }
+
+    /// Order and filter replicas for `seek_extent` / `seek_timestamp`.
+    ///
+    /// For `Flushed` extents carrying an authoritative `s3_key` (which any `Alive`
+    /// node can serve statelessly from S3):
+    /// - Strictly `Alive` nodes are always placed first so cold reads never hit a
+    ///   `Draining` node while healthy `Alive` peers exist.
+    /// - When no historical replica is strictly `Alive`, currently `Alive` cluster
+    ///   nodes are placed ahead of any historical `Draining` replicas (which are
+    ///   demoted to `is_alive = false` whenever at least one `Alive` node exists).
+    pub(super) async fn resolve_seek_replicas(
+        &self,
+        replicas_with_state: Vec<(ReplicaDetail, NodeState)>,
+        is_flushed_with_key: bool,
+    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+        if !is_flushed_with_key {
+            return Ok(replicas_with_state.into_iter().map(|(r, _)| r).collect());
+        }
+
+        let mut strictly_alive = Vec::new();
+        let mut draining = Vec::new();
+        let mut dead = Vec::new();
+        for (rep, st) in replicas_with_state {
+            if rep.is_alive && st == NodeState::Alive {
+                strictly_alive.push(rep);
+            } else if rep.is_alive && st == NodeState::Draining {
+                draining.push(rep);
+            } else {
+                dead.push(rep);
+            }
+        }
+
+        if !strictly_alive.is_empty() {
+            // Healthy strictly-Alive historical replicas exist: steer cold reads
+            // exclusively to them (demote Draining replicas so readers skip them).
+            for r in &mut draining {
+                r.is_alive = false;
+            }
+            strictly_alive.extend(draining);
+            strictly_alive.extend(dead);
+            return Ok(strictly_alive);
+        }
+
+        // No historical replica is strictly Alive (all are Dead/restarted/Draining):
+        // prefer currently Alive cluster nodes for stateless S3 cold reads.
+        let alive_nodes = self.get_alive_nodes().await?;
+        if !alive_nodes.is_empty() {
+            let mut result = Vec::with_capacity(alive_nodes.len() + draining.len() + dead.len());
+            for node in alive_nodes {
+                result.push(ReplicaDetail {
+                    node_addr: node.addr,
+                    role: 1,
+                    is_alive: true,
+                });
+            }
+            for mut r in draining {
+                if !result
+                    .iter()
+                    .any(|existing| existing.node_addr == r.node_addr)
+                {
+                    r.is_alive = false;
+                    result.push(r);
+                }
+            }
+            for r in dead {
+                if !result
+                    .iter()
+                    .any(|existing| existing.node_addr == r.node_addr)
+                {
+                    result.push(r);
+                }
+            }
+            return Ok(result);
+        }
+
+        // Last-resort fallback when literally zero Alive nodes exist in the cluster.
+        draining.extend(dead);
+        Ok(draining)
+    }
+
+    /// Seek: find the extent containing the given logical offset.
+    ///
+    /// Resolution order:
+    /// 1. Sealed/Flushed extent where `start_offset <= offset < end_offset`.
+    /// 2. Active extent where `start_offset <= offset` (active extent's `end_offset` in
+    ///    metadata equals `start_offset` until sealed, but it may contain data beyond that).
+    ///
+    /// For `Flushed` extents whose historical replicas are all dead/replaced, appends
+    /// currently alive ExtentNodes so callers can serve stateless cold reads from S3.
+    ///
+    /// Returns `None` if no extent can serve the offset (e.g., stream has no extents, or
+    /// offset is negative/invalid).
+    pub async fn seek_extent(
+        &self,
+        stream_id: StreamId,
+        offset: u64,
+    ) -> Result<Option<ExtentInfo>, StorageError> {
+        // Reject offsets below the stream's trimmed floor (`CARBON-015`).
+        let trim_row = sqlx::query("SELECT trim_offset FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "seek_extent (trim_offset)",
+            })?;
+        let Some(trim_row) = trim_row else {
+            return Ok(None);
+        };
+        let trim_offset = trim_row.get::<u64, _>("trim_offset");
+        if offset < trim_offset {
+            return Ok(None);
+        }
+
+        // Try sealed/flushed extents first: start_offset <= offset < end_offset.
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent \
+             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+               AND start_offset <= ? AND ? < end_offset \
+             ORDER BY extent_id ASC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(offset as i64)
+        .bind(offset as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_extent (sealed)",
+        })?;
+
+        if let Some(r) = row {
+            let ext = Self::map_extent_row(r);
+            let replicas_with_state = self
+                .get_replicas_with_node_state(stream_id, ext.epoch)
+                .await?;
+            let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+            let replicas = self
+                .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                .await?;
+            return Ok(Some(ExtentInfo {
+                extent_id: ext.extent_id.0,
+                start_offset: ext.start_offset,
+                end_offset: ext.end_offset,
+                epoch: ext.epoch,
+                state: ext.state,
+                replicas,
+                s3_key: ext.s3_key,
+                first_timestamp_ms: ext.first_timestamp_ms,
+                max_timestamp_ms: ext.max_timestamp_ms,
+            }));
+        }
+
+        // Fall back to the Active extent where start_offset <= offset and primary_ready = 1.
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent \
+             WHERE stream_id = ? AND state = ? AND primary_ready = 1 AND start_offset <= ? \
+             ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Active.as_u8())
+        .bind(offset as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_extent (active)",
+        })?;
+
+        if let Some(r) = row {
+            let ext = Self::map_extent_row(r);
+            let replicas = self
+                .get_replicas_with_liveness(stream_id, ext.epoch)
+                .await?;
+            return Ok(Some(ExtentInfo {
+                extent_id: ext.extent_id.0,
+                start_offset: ext.start_offset,
+                end_offset: ext.end_offset,
+                epoch: ext.epoch,
+                state: ext.state,
+                replicas,
+                s3_key: ext.s3_key,
+                first_timestamp_ms: ext.first_timestamp_ms,
+                max_timestamp_ms: ext.max_timestamp_ms,
+            }));
+        }
+
+        // EOF fallback for `SealedOnly` streams (strictly when NO `Active` extent
+        // exists, so unready `primary_ready = 0` Active successors remain hidden):
+        // when `offset` sits exactly at the latest `Sealed`/`Flushed` extent's
+        // `end_offset` (and `>= trim_offset`), return that extent so readers
+        // observe a clean empty EOF rather than `InvalidOffset`.
+        let tail_row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent \
+             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM extent a WHERE a.stream_id = ? AND a.state = ? \
+               ) \
+             ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(stream_id.0)
+        .bind(ExtentState::Active.as_u8())
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_extent (sealed tail EOF)",
+        })?;
+
+        if let Some(r) = tail_row {
+            let ext = Self::map_extent_row(r);
+            if ext.end_offset == offset {
+                let replicas_with_state = self
+                    .get_replicas_with_node_state(stream_id, ext.epoch)
+                    .await?;
+                let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+                let replicas = self
+                    .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                    .await?;
+                return Ok(Some(ExtentInfo {
+                    extent_id: ext.extent_id.0,
+                    start_offset: ext.start_offset,
+                    end_offset: ext.end_offset,
+                    epoch: ext.epoch,
+                    state: ext.state,
+                    replicas,
+                    s3_key: ext.s3_key,
+                    first_timestamp_ms: ext.first_timestamp_ms,
+                    max_timestamp_ms: ext.max_timestamp_ms,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Return `(timestamp_floor_ms, trim_offset, producer_state)` for a stream so newly
+    /// registered epoch replicas inherit a monotonic `LogAppendTime` floor, retention GC
+    /// `trim_offset`, and committed idempotent `ProducerStateTable` snapshot across failovers.
+    pub async fn get_stream_epoch_bootstrap(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u64, u64, Option<bytes::Bytes>), StorageError> {
+        let row = sqlx::query(
+            "SELECT s.trim_offset, s.producer_state, \
+                    (SELECT MAX(e.max_timestamp) FROM extent e \
+                     WHERE e.stream_id = s.stream_id AND e.state IN (?, ?)) AS ts_floor \
+             FROM stream s WHERE s.stream_id = ?",
+        )
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(stream_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_stream_epoch_bootstrap",
+        })?;
+        match row {
+            Some(r) => {
+                let trim_offset = r.get::<u64, _>("trim_offset");
+                let ts_floor = r.get::<Option<u64>, _>("ts_floor").unwrap_or(0);
+                let producer_state = r
+                    .get::<Option<Vec<u8>>, _>("producer_state")
+                    .filter(|v| !v.is_empty())
+                    .map(bytes::Bytes::from);
+                Ok((ts_floor, trim_offset, producer_state))
+            }
+            None => Ok((0, 0, None)),
+        }
+    }
+
+    /// Return `(timestamp_floor_ms, trim_offset)` for a stream so newly registered
+    /// epoch replicas inherit a monotonic `LogAppendTime` floor across failovers
+    /// and the current retention GC `trim_offset`.
+    pub async fn get_stream_timestamp_floor_and_trim(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u64, u64), StorageError> {
+        let (ts_floor, trim_offset, _) = self.get_stream_epoch_bootstrap(stream_id).await?;
+        Ok((ts_floor, trim_offset))
+    }
+
+    /// Resolve a target millisecond timestamp against StreamManager metadata.
+    ///
+    /// Returns `Ok(None)` if `stream_id` does not exist.
+    /// Otherwise returns:
+    /// 1. Earliest non-empty retained `Sealed`/`Flushed` extent with `max_timestamp >= target_ts`.
+    ///    - If `target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset`, populates
+    ///      `exact_match = Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))` so the
+    ///      client avoids any EN/S3 round-trip.
+    /// 2. Otherwise the current `Active` extent (client queries Primary EN directly).
+    /// 3. If no `Active` extent exists (e.g. `SealedOnly` backpressure or empty stream),
+    ///    returns `exact_match = Some((Offset(tail.max(trim_offset)), None))`.
+    pub async fn seek_timestamp(
+        &self,
+        stream_id: StreamId,
+        target_ts: u64,
+    ) -> Result<Option<SeekTimestampDbResult>, StorageError> {
+        self.seek_timestamp_with_hook(stream_id, target_ts, || async {})
+            .await
+    }
+
+    /// Internal/testable implementation of [`Self::seek_timestamp`] accepting an
+    /// async hook invoked between the `Sealed`/`Flushed` query and the `Active`
+    /// fallback query so integration tests can verify consistent-snapshot isolation
+    /// against a concurrent rollover (`RB-002`).
+    #[doc(hidden)]
+    pub async fn seek_timestamp_with_hook<F, Fut>(
+        &self,
+        stream_id: StreamId,
+        target_ts: u64,
+        after_sealed_query: F,
+    ) -> Result<Option<SeekTimestampDbResult>, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "seek_timestamp (acquire)",
+        })?;
+        // Force REPEATABLE READ for this single read-only transaction so all
+        // queries (trim_offset, Sealed/Flushed, Active, and tail fallback) observe
+        // one consistent MVCC snapshot even on servers defaulting to READ-COMMITTED.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *conn)
+            .await
+            .context(DatabaseSnafu {
+                message: "seek_timestamp (isolation)",
+            })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "seek_timestamp (begin)",
+        })?;
+
+        let trim_row = sqlx::query("SELECT trim_offset FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "seek_timestamp (trim_offset)",
+            })?;
+        let Some(trim_row) = trim_row else {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit missing stream)",
+            })?;
+            return Ok(None);
+        };
+        let trim_offset = trim_row.get::<u64, _>("trim_offset");
+
+        // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
+        let sealed_row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent \
+             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+               AND end_offset > start_offset AND end_offset > ? \
+               AND max_timestamp >= ? \
+             ORDER BY extent_id ASC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(trim_offset as i64)
+        .bind(target_ts)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_timestamp (sealed/flushed)",
+        })?;
+
+        if let Some(r) = sealed_row {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit sealed)",
+            })?;
+            let ext = Self::map_extent_row(r);
+            let replicas_with_state = self
+                .get_replicas_with_node_state(stream_id, ext.epoch)
+                .await?;
+            let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+            let replicas = self
+                .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                .await?;
+            let exact_match =
+                if target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset {
+                    Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))
+                } else {
+                    None
+                };
+            let info = ExtentInfo {
+                extent_id: ext.extent_id.0,
+                start_offset: ext.start_offset,
+                end_offset: ext.end_offset,
+                epoch: ext.epoch,
+                state: ext.state,
+                replicas,
+                s3_key: ext.s3_key,
+                first_timestamp_ms: ext.first_timestamp_ms,
+                max_timestamp_ms: ext.max_timestamp_ms,
+            };
+            return Ok(Some(SeekTimestampDbResult {
+                trim_offset,
+                exact_match,
+                extents: vec![info],
+            }));
+        }
+
+        after_sealed_query().await;
+
+        // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
+        let active_row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent \
+             WHERE stream_id = ? AND state = ? AND primary_ready = 1 \
+             ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Active.as_u8())
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_timestamp (active)",
+        })?;
+
+        if let Some(r) = active_row {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "seek_timestamp (commit active)",
+            })?;
+            let ext = Self::map_extent_row(r);
+            let replicas = self
+                .get_replicas_with_liveness(stream_id, ext.epoch)
+                .await?;
+            let info = ExtentInfo {
+                extent_id: ext.extent_id.0,
+                start_offset: ext.start_offset,
+                end_offset: ext.end_offset,
+                epoch: ext.epoch,
+                state: ext.state,
+                replicas,
+                s3_key: ext.s3_key,
+                first_timestamp_ms: ext.first_timestamp_ms,
+                max_timestamp_ms: ext.max_timestamp_ms,
+            };
+            return Ok(Some(SeekTimestampDbResult {
+                trim_offset,
+                exact_match: None,
+                extents: vec![info],
+            }));
+        }
+
+        // 3. No active extent (e.g. SealedOnly backpressure or empty stream): resolve tail offset.
+        let max_end: u64 = sqlx::query(
+            "SELECT COALESCE(MAX(end_offset), 0) AS max_end \
+             FROM extent WHERE stream_id = ? AND primary_ready = 1",
+        )
+        .bind(stream_id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "seek_timestamp (tail)",
+        })?
+        .try_get::<i64, _>("max_end")
+        .unwrap_or(0)
+        .max(0) as u64;
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "seek_timestamp (commit tail)",
+        })?;
+
+        Ok(Some(SeekTimestampDbResult {
+            trim_offset,
+            exact_match: Some((Offset(max_end.max(trim_offset)), None)),
+            extents: Vec::new(),
+        }))
+    }
+}
