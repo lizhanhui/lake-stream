@@ -19,9 +19,22 @@ pub const NUM_BATCHES_TO_RETAIN: usize = 5;
 /// Hard upper bound on distinct producer entries retained per stream to bound RAM.
 pub const MAX_PRODUCERS_PER_STREAM: usize = 65_536;
 
+/// Maximum uncommitted prior-epoch rollback windows retained per producer (`IDP-001`).
+const MAX_PREV_EPOCHS_PER_PRODUCER: usize = 64;
+
 /// Binary snapshot magic (`"LSPS"` = Lake Stream Producer State).
 const SNAPSHOT_MAGIC: &[u8; 4] = b"LSPS";
 const SNAPSHOT_VERSION: u8 = 1;
+
+/// Explicit MySQL persistence directive for `stream.producer_state` across seals (`IDP-002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProducerStateUpdate {
+    /// Leave the existing `stream.producer_state` column untouched (used for metadata-only
+    /// `SealedOnly` reopens and never-activated `primary_ready = 0` epoch bumps).
+    Preserve,
+    /// Atomically replace `stream.producer_state` (`Some(blob)` or `None` -> SQL `NULL`).
+    Replace(Option<Bytes>),
+}
 
 /// Advance a non-negative Kafka producer sequence number by `increment`, wrapping modulo
 /// `2^31` (`i32::MAX -> 0`) identically to Apache Kafka's `DefaultRecordBatch.incrementSequence`.
@@ -72,9 +85,10 @@ pub struct ProducerStateEntry {
     pub producer_id: i64,
     pub producer_epoch: i16,
     pub batches: SmallVec<[ProducerBatchMeta; NUM_BATCHES_TO_RETAIN]>,
-    /// Previous epoch snapshot retained while a client-bumped epoch's first batch has not yet
-    /// been sealed/truncated past, enabling exact rollback if a fallback seal discards it.
-    pub prev_epoch_state: Option<Box<(i16, SmallVec<[ProducerBatchMeta; NUM_BATCHES_TO_RETAIN]>)>>,
+    /// Stack of prior uncommitted epoch windows (oldest -> newest) retained until a batch in
+    /// the current epoch is durably committed at/below a seal offset (`IDP-001`). Empty in
+    /// steady state (zero heap allocation until a client epoch bump occurs).
+    pub prev_epochs: Vec<(i16, SmallVec<[ProducerBatchMeta; NUM_BATCHES_TO_RETAIN]>)>,
     pub last_updated_ms: u64,
 }
 
@@ -136,11 +150,12 @@ pub enum BatchSequencePlan {
         total_span: u32,
         max_timestamp_ms: u64,
     },
-    /// First `skip_count` entries are already-committed duplicates; remaining entries are new.
+    /// First `skip_count` entries are already-committed contiguous duplicates; remaining entries are new.
     PrefixDuplicate {
         skip_count: usize,
         first_base_offset: u64,
         prefix_span: u32,
+        prefix_end_offset: u64,
         prefix_max_ts: u64,
     },
 }
@@ -320,6 +335,24 @@ impl ProducerStateTable {
             return Ok(BatchSequencePlan::AllNew);
         }
 
+        // Fast path for the 99.9% single-entry Kafka ProduceRequest case: zero overlay HashMap allocation.
+        if items.len() == 1 {
+            let (offset_span, seq) = items[0];
+            return match self.check_entry(seq, offset_span, now_ms, expiration_ms) {
+                SequenceCheck::NonIdempotent
+                | SequenceCheck::AcceptNew
+                | SequenceCheck::AcceptNext
+                | SequenceCheck::AcceptEpochBump => Ok(BatchSequencePlan::AllNew),
+                SequenceCheck::Duplicate(meta) => Ok(BatchSequencePlan::AllDuplicate {
+                    first_base_offset: meta.base_offset,
+                    last_offset: meta.last_offset(),
+                    total_span: meta.offset_span,
+                    max_timestamp_ms: meta.timestamp_ms,
+                }),
+                SequenceCheck::Reject { code, message } => Err((code, message)),
+            };
+        }
+
         let mut overlay: HashMap<i64, ProducerStateEntry> = HashMap::new();
         let mut saw_new = false;
         let mut dup_count = 0usize;
@@ -352,6 +385,19 @@ impl ProducerStateTable {
                     }
                     if dup_count == 0 {
                         first_dup_base_offset = meta.base_offset;
+                    } else {
+                        // IDP-004: Multi-entry duplicate reply must represent a single contiguous
+                        // log range; reject if another producer interleaved between these batches.
+                        let expected_offset = first_dup_base_offset.saturating_add(dup_span as u64);
+                        if meta.base_offset != expected_offset {
+                            return Err((
+                                ErrorCode::OutOfOrderSequence,
+                                format!(
+                                    "non-contiguous duplicate batch in multi-entry AppendBatch: expected offset {expected_offset}, got {}",
+                                    meta.base_offset
+                                ),
+                            ));
+                        }
                     }
                     last_dup_offset = last_dup_offset.max(meta.last_offset());
                     dup_span = dup_span.saturating_add(meta.offset_span);
@@ -383,7 +429,7 @@ impl ProducerStateTable {
                                 producer_id: seq.producer_id,
                                 producer_epoch: seq.producer_epoch,
                                 batches: SmallVec::new(),
-                                prev_epoch_state: None,
+                                prev_epochs: Vec::new(),
                                 last_updated_ms: now_ms,
                             })
                     });
@@ -413,6 +459,7 @@ impl ProducerStateTable {
                 skip_count: dup_count,
                 first_base_offset: first_dup_base_offset,
                 prefix_span: dup_span,
+                prefix_end_offset: first_dup_base_offset.saturating_add(dup_span as u64),
                 prefix_max_ts: dup_max_ts,
             })
         }
@@ -431,6 +478,28 @@ impl ProducerStateTable {
         now_ms: u64,
         expiration_ms: u64,
     ) {
+        self.record_committed_with_cap(
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+            MAX_PRODUCERS_PER_STREAM,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_committed_with_cap(
+        &mut self,
+        seq: EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+        max_producers: usize,
+    ) {
         if !seq.is_enabled() || seq.producer_epoch < 0 || seq.base_sequence < 0 || offset_span == 0
         {
             return;
@@ -445,10 +514,8 @@ impl ProducerStateTable {
             timestamp_ms,
         };
 
-        if !self.entries.contains_key(&seq.producer_id)
-            && self.entries.len() >= MAX_PRODUCERS_PER_STREAM
-        {
-            self.evict_expired_or_oldest(now_ms, expiration_ms);
+        if !self.entries.contains_key(&seq.producer_id) && self.entries.len() >= max_producers {
+            self.evict_expired_or_oldest_with_cap(now_ms, expiration_ms, max_producers);
         }
 
         match self.entries.get_mut(&seq.producer_id) {
@@ -458,18 +525,22 @@ impl ProducerStateTable {
                 {
                     entry.producer_epoch = seq.producer_epoch;
                     entry.batches.clear();
-                    entry.prev_epoch_state = None;
+                    entry.prev_epochs.clear();
                     entry.push_batch(meta, now_ms);
                     return;
                 }
                 if seq.producer_epoch > entry.producer_epoch {
                     let prev_epoch = entry.producer_epoch;
                     let prev_batches = std::mem::take(&mut entry.batches);
-                    entry.prev_epoch_state = if prev_batches.is_empty() {
-                        None
-                    } else {
-                        Some(Box::new((prev_epoch, prev_batches)))
-                    };
+                    if !prev_batches.is_empty() {
+                        // IDP-001: Preserve full rollback chain across multiple uncommitted epoch
+                        // bumps; if bounded cap is hit, drop index 1 so index 0 (oldest committed
+                        // base epoch) is never lost.
+                        if entry.prev_epochs.len() >= MAX_PREV_EPOCHS_PER_PRODUCER {
+                            entry.prev_epochs.remove(1);
+                        }
+                        entry.prev_epochs.push((prev_epoch, prev_batches));
+                    }
                     entry.producer_epoch = seq.producer_epoch;
                     entry.push_batch(meta, now_ms);
                 } else if seq.producer_epoch == entry.producer_epoch {
@@ -494,7 +565,7 @@ impl ProducerStateTable {
                         producer_id: seq.producer_id,
                         producer_epoch: seq.producer_epoch,
                         batches,
-                        prev_epoch_state: None,
+                        prev_epochs: Vec::new(),
                         last_updated_ms: now_ms,
                     },
                 );
@@ -502,47 +573,49 @@ impl ProducerStateTable {
         }
     }
 
+    /// Truncate a single `ProducerStateEntry` to `committed_end_offset`, popping uncommitted
+    /// client epoch bumps from `prev_epochs` until reaching the latest surviving committed epoch
+    /// (`IDP-001`). Returns `true` iff at least one committed batch survives.
+    fn truncate_entry_to_offset(entry: &mut ProducerStateEntry, committed_end_offset: u64) -> bool {
+        entry
+            .batches
+            .retain(|b| b.end_offset() <= committed_end_offset);
+        if !entry.batches.is_empty() {
+            entry.prev_epochs.clear();
+            return true;
+        }
+        while let Some((prev_epoch, mut prev_batches)) = entry.prev_epochs.pop() {
+            prev_batches.retain(|b| b.end_offset() <= committed_end_offset);
+            if !prev_batches.is_empty() {
+                entry.producer_epoch = prev_epoch;
+                entry.batches = prev_batches;
+                entry.prev_epochs.clear();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Strip all batch entries with `end_offset > committed_end_offset` (uncommitted suffix
     /// discarded by a fallback seal), rolling back uncommitted client epoch bumps via
-    /// `prev_epoch_state` when needed.
+    /// `prev_epochs` when needed (`IDP-001`).
     pub fn truncate_from_offset(&mut self, committed_end_offset: u64) {
-        self.entries.retain(|_, entry| {
-            entry
-                .batches
-                .retain(|b| b.end_offset() <= committed_end_offset);
-            if entry.batches.is_empty() {
-                if let Some(prev) = entry.prev_epoch_state.take() {
-                    let (prev_epoch, mut prev_batches) = *prev;
-                    prev_batches.retain(|b| b.end_offset() <= committed_end_offset);
-                    if !prev_batches.is_empty() {
-                        entry.producer_epoch = prev_epoch;
-                        entry.batches = prev_batches;
-                        return true;
-                    }
-                }
-                false
-            } else {
-                // Once at least one batch of the current epoch is durably committed below
-                // `committed_end_offset`, the prior-epoch rollback slot is no longer needed.
-                if entry
-                    .batches
-                    .first()
-                    .is_some_and(|b| b.end_offset() <= committed_end_offset)
-                {
-                    entry.prev_epoch_state = None;
-                }
-                true
-            }
-        });
+        self.entries
+            .retain(|_, entry| Self::truncate_entry_to_offset(entry, committed_end_offset));
     }
 
     /// Evict expired producer entries (or the single oldest entry if still at capacity).
-    fn evict_expired_or_oldest(&mut self, now_ms: u64, expiration_ms: u64) {
+    fn evict_expired_or_oldest_with_cap(
+        &mut self,
+        now_ms: u64,
+        expiration_ms: u64,
+        max_producers: usize,
+    ) {
         if expiration_ms > 0 {
             self.entries
                 .retain(|_, e| now_ms.saturating_sub(e.last_updated_ms) <= expiration_ms);
         }
-        if self.entries.len() >= MAX_PRODUCERS_PER_STREAM
+        if self.entries.len() >= max_producers
             && let Some((&oldest_pid, _)) =
                 self.entries.iter().min_by_key(|(_, e)| e.last_updated_ms)
         {
@@ -570,24 +643,10 @@ impl ProducerStateTable {
                 continue;
             }
             let mut copy = entry.clone();
-            if let Some(limit) = max_end_offset {
-                copy.batches.retain(|b| b.end_offset() <= limit);
-                if copy.batches.is_empty() {
-                    if let Some(prev) = copy.prev_epoch_state.take() {
-                        let (prev_epoch, mut prev_batches) = *prev;
-                        prev_batches.retain(|b| b.end_offset() <= limit);
-                        if !prev_batches.is_empty() {
-                            copy.producer_epoch = prev_epoch;
-                            copy.batches = prev_batches;
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                } else {
-                    copy.prev_epoch_state = None;
-                }
+            if let Some(limit) = max_end_offset
+                && !Self::truncate_entry_to_offset(&mut copy, limit)
+            {
+                continue;
             }
             if !copy.batches.is_empty() {
                 filtered.push(copy);
@@ -613,17 +672,13 @@ impl ProducerStateTable {
             for b in &e.batches {
                 encode_batch_meta(&mut buf, b);
             }
-            match &e.prev_epoch_state {
-                Some(prev) if !prev.1.is_empty() => {
-                    buf.put_u8(1);
-                    buf.put_i16(prev.0);
-                    buf.put_u8(prev.1.len() as u8);
-                    for b in &prev.1 {
-                        encode_batch_meta(&mut buf, b);
-                    }
-                }
-                _ => {
-                    buf.put_u8(0);
+            let prev_len = e.prev_epochs.len().min(MAX_PREV_EPOCHS_PER_PRODUCER);
+            buf.put_u8(prev_len as u8);
+            for (prev_epoch, prev_batches) in e.prev_epochs.iter().take(prev_len) {
+                buf.put_i16(*prev_epoch);
+                buf.put_u8(prev_batches.len() as u8);
+                for b in prev_batches {
+                    encode_batch_meta(&mut buf, b);
                 }
             }
         }
@@ -680,8 +735,14 @@ impl ProducerStateTable {
             for _ in 0..batch_count {
                 batches.push(decode_batch_meta(data, &mut pos, payload_end)?);
             }
-            let has_prev = read_u8(data, &mut pos, payload_end)?;
-            let prev_epoch_state = if has_prev == 1 {
+            let prev_epoch_count = read_u8(data, &mut pos, payload_end)? as usize;
+            if prev_epoch_count > MAX_PREV_EPOCHS_PER_PRODUCER {
+                return Err(format!(
+                    "producer_state snapshot prev_epoch_count {prev_epoch_count} > {MAX_PREV_EPOCHS_PER_PRODUCER}"
+                ));
+            }
+            let mut prev_epochs = Vec::with_capacity(prev_epoch_count);
+            for _ in 0..prev_epoch_count {
                 let prev_epoch = read_i16(data, &mut pos, payload_end)?;
                 let prev_count = read_u8(data, &mut pos, payload_end)? as usize;
                 if prev_count > NUM_BATCHES_TO_RETAIN {
@@ -693,12 +754,8 @@ impl ProducerStateTable {
                 for _ in 0..prev_count {
                     prev_batches.push(decode_batch_meta(data, &mut pos, payload_end)?);
                 }
-                Some(Box::new((prev_epoch, prev_batches)))
-            } else if has_prev == 0 {
-                None
-            } else {
-                return Err(format!("invalid has_prev flag {has_prev}"));
-            };
+                prev_epochs.push((prev_epoch, prev_batches));
+            }
 
             entries.insert(
                 producer_id,
@@ -706,7 +763,7 @@ impl ProducerStateTable {
                     producer_id,
                     producer_epoch,
                     batches,
-                    prev_epoch_state,
+                    prev_epochs,
                     last_updated_ms,
                 },
             );
@@ -723,14 +780,18 @@ impl ProducerStateTable {
 }
 
 /// Decode a `producer_state` snapshot blob, truncate all uncommitted entries above
-/// `committed_end_offset`, and re-encode (returning `None` if empty or corrupt).
-pub fn truncate_producer_state_blob(blob: &[u8], committed_end_offset: u64) -> Option<Bytes> {
+/// `committed_end_offset`, and re-encode (`Ok(None)` when empty after truncation, `Err` on
+/// corrupt magic/version/CRC — `IDP-002`).
+pub fn truncate_producer_state_blob(
+    blob: &[u8],
+    committed_end_offset: u64,
+) -> Result<Option<Bytes>, String> {
     if blob.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut table = ProducerStateTable::decode_snapshot(blob).ok()?;
+    let mut table = ProducerStateTable::decode_snapshot(blob)?;
     table.truncate_from_offset(committed_end_offset);
-    table.encode_snapshot(None, 0, 0)
+    Ok(table.encode_snapshot(None, 0, 0))
 }
 
 #[inline]
@@ -1024,6 +1085,7 @@ mod tests {
                 skip_count: 2,
                 first_base_offset: 10,
                 prefix_span: 5,
+                prefix_end_offset: 15,
                 prefix_max_ts: 505,
             }
         );
@@ -1033,6 +1095,120 @@ mod tests {
             .plan_batch(&[(2, seq(1000, 0, 5)), (1, seq(1000, 0, 8))], 3, exp)
             .unwrap_err();
         assert_eq!(err.0, ErrorCode::OutOfOrderSequence);
+    }
+
+    #[test]
+    fn two_uncommitted_epoch_bumps_roll_back_to_committed_epoch_0() {
+        // IDP-001: Epoch 0 committed at [0, 5), Epoch 1 uncommitted at [5, 7),
+        // Epoch 2 uncommitted at [7, 9). Fallback seal at 5 must restore Epoch 0!
+        let mut tbl = ProducerStateTable::new();
+        let exp = 60_000;
+
+        tbl.record_committed(seq(1000, 0, 0), 0, 3, 100, 10, exp);
+        tbl.record_committed(seq(1000, 0, 3), 3, 2, 101, 11, exp);
+        // First uncommitted client bump (epoch 1)
+        tbl.record_committed(seq(1000, 1, 0), 5, 2, 102, 12, exp);
+        // Second uncommitted client bump (epoch 2)
+        tbl.record_committed(seq(1000, 2, 0), 7, 2, 103, 13, exp);
+
+        // Snapshot before truncation must also preserve the full rollback stack!
+        let raw_snap = tbl.encode_snapshot(None, 14, exp).unwrap();
+        let decoded = ProducerStateTable::decode_snapshot(&raw_snap).unwrap();
+        assert_eq!(decoded, tbl);
+
+        // Truncate blob at offset 5 (simulating SM fallback seal) -> restores Epoch 0!
+        let sealed_blob = truncate_producer_state_blob(&raw_snap, 5)
+            .unwrap()
+            .expect("epoch 0 must survive");
+        let restored = ProducerStateTable::decode_snapshot(&sealed_blob).unwrap();
+        assert_eq!(restored.get(1000).unwrap().producer_epoch, 0);
+        assert_eq!(restored.get(1000).unwrap().batches.len(), 2);
+        assert!(matches!(
+            restored.check_entry(seq(1000, 0, 0), 3, 15, exp),
+            SequenceCheck::Duplicate(m) if m.base_offset == 0
+        ));
+        assert!(matches!(
+            restored.check_entry(seq(1000, 0, 3), 2, 15, exp),
+            SequenceCheck::Duplicate(m) if m.base_offset == 3
+        ));
+        assert_eq!(
+            restored.check_entry(seq(1000, 0, 5), 1, 15, exp),
+            SequenceCheck::AcceptNext
+        );
+
+        // In-place truncate_from_offset(5) gives identical result.
+        tbl.truncate_from_offset(5);
+        assert_eq!(tbl, restored);
+    }
+
+    #[test]
+    fn non_contiguous_multi_entry_duplicate_batch_is_rejected() {
+        // IDP-004: Producer A writes [0..2), Producer B interleaves [2..3), Producer A writes [3..5).
+        // Retrying both Producer A batches inside one AppendBatch must NOT claim contiguous [0..4).
+        let mut tbl = ProducerStateTable::new();
+        let exp = 60_000;
+        tbl.record_committed(seq(1000, 0, 0), 0, 2, 100, 1, exp);
+        tbl.record_committed(seq(2000, 0, 0), 2, 1, 101, 2, exp);
+        tbl.record_committed(seq(1000, 0, 2), 3, 2, 102, 3, exp);
+
+        let err = tbl
+            .plan_batch(&[(2, seq(1000, 0, 0)), (2, seq(1000, 0, 2))], 4, exp)
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::OutOfOrderSequence);
+
+        // Single-entry retries of each batch individually still deduplicate cleanly!
+        assert_eq!(
+            tbl.plan_batch(&[(2, seq(1000, 0, 0))], 4, exp).unwrap(),
+            BatchSequencePlan::AllDuplicate {
+                first_base_offset: 0,
+                last_offset: 1,
+                total_span: 2,
+                max_timestamp_ms: 100,
+            }
+        );
+        assert_eq!(
+            tbl.plan_batch(&[(2, seq(1000, 0, 2))], 4, exp).unwrap(),
+            BatchSequencePlan::AllDuplicate {
+                first_base_offset: 3,
+                last_offset: 4,
+                total_span: 2,
+                max_timestamp_ms: 102,
+            }
+        );
+    }
+
+    #[test]
+    fn producer_expiration_and_capacity_eviction() {
+        // IDP-006: Idle producer entries expire after `expiration_ms`, and hitting cap evicts oldest.
+        let mut tbl = ProducerStateTable::new();
+        let exp = 1_000;
+
+        tbl.record_committed_with_cap(seq(1000, 0, 0), 0, 1, 10, 100, exp, 3);
+        tbl.record_committed_with_cap(seq(1001, 0, 0), 1, 1, 11, 200, exp, 3);
+        tbl.record_committed_with_cap(seq(1002, 0, 0), 2, 1, 12, 300, exp, 3);
+        assert_eq!(tbl.len(), 3);
+
+        // 4th distinct producer within TTL evicts oldest (pid 1000 at t=100).
+        tbl.record_committed_with_cap(seq(1003, 0, 0), 3, 1, 13, 400, exp, 3);
+        assert_eq!(tbl.len(), 3);
+        assert!(tbl.get(1000).is_none());
+        assert!(tbl.get(1001).is_some());
+
+        // After TTL elapses (t = 1500, so pid 1001..1003 are expired), pid 1001 is treated as absent:
+        // seq=1 -> UnknownProducerId, seq=0 -> AcceptNew.
+        assert!(matches!(
+            tbl.check_entry(seq(1001, 0, 1), 1, 1_500, exp),
+            SequenceCheck::Reject {
+                code: ErrorCode::UnknownProducerId,
+                ..
+            }
+        ));
+        assert_eq!(
+            tbl.check_entry(seq(1001, 0, 0), 1, 1_500, exp),
+            SequenceCheck::AcceptNew
+        );
+        // Snapshot at t=1500 omits all expired entries.
+        assert!(tbl.encode_snapshot(None, 1_500, exp).is_none());
     }
 
     #[test]
@@ -1047,15 +1223,21 @@ mod tests {
         assert_eq!(decoded, tbl);
 
         // Truncate blob at offset 5 drops producer 2000 cleanly.
-        let truncated_blob = truncate_producer_state_blob(&snap, 5).expect("still has pid 1000");
+        let truncated_blob = truncate_producer_state_blob(&snap, 5)
+            .unwrap()
+            .expect("still has pid 1000");
         let truncated = ProducerStateTable::decode_snapshot(&truncated_blob).unwrap();
         assert_eq!(truncated.len(), 1);
         assert!(truncated.get(1000).is_some());
         assert!(truncated.get(2000).is_none());
 
-        // Corrupt CRC fails decode.
+        // Truncating below all batches returns Ok(None) (distinct from corrupt Err!).
+        assert_eq!(truncate_producer_state_blob(&snap, 0).unwrap(), None);
+
+        // Corrupt CRC fails both decode and truncate_producer_state_blob (`IDP-002`).
         let mut bad = snap.to_vec();
         *bad.last_mut().unwrap() ^= 0xFF;
         assert!(ProducerStateTable::decode_snapshot(&bad).is_err());
+        assert!(truncate_producer_state_blob(&bad, 5).is_err());
     }
 }

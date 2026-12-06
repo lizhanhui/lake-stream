@@ -287,7 +287,7 @@ impl StreamManagerStore {
                 first_timestamp_ms,
                 max_timestamp_ms,
                 &reconciled_extents,
-                producer_state.as_deref(),
+                &producer_state,
             )
             .await?
         else {

@@ -143,6 +143,28 @@ impl ExtentNodeStore {
             .pin()
             .get(&stream_id)
             .is_some_and(|existing| existing.epoch == epoch);
+
+        // IDP-003: Validate & decode `producer_state` BEFORE mutating stream/replica state so
+        // a corrupt snapshot fails `RegisterExtent` cleanly instead of bringing the new epoch up
+        // with a silently wiped deduplication table.
+        let decoded_producer_state = if !existed_at_same_epoch
+            && let Some(bytes) = producer_state.as_deref().filter(|b| !b.is_empty())
+        {
+            match crate::producer_state::ProducerStateTable::decode_snapshot(bytes) {
+                Ok(table) => Some(table),
+                Err(e) => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InternalError,
+                        &format!("corrupt producer_state snapshot on RegisterExtent: {e}"),
+                        extent_id,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         let stream_existed = self.streams.pin().contains_key(&stream_id);
         self.try_create_stream(
             stream_id,
@@ -196,7 +218,7 @@ impl ExtentNodeStore {
             // Hydrate ProducerStateTable on initial creation or epoch transition without
             // clobbering live state on an idempotent same-epoch RegisterExtent retry.
             if !existed_at_same_epoch {
-                stream.load_producer_state_snapshot(producer_state.as_deref());
+                stream.set_producer_state_table(decoded_producer_state.unwrap_or_default());
             }
         }
 

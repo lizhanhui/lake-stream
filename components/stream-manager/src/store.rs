@@ -92,8 +92,8 @@ pub struct SealResolution {
     /// Replica addresses that timed out or errored during Phase 1 `SealExtentNodePrepare`,
     /// excluded when picking the replacement epoch's replica set.
     pub failed_addrs: Vec<String>,
-    /// Truncated `ProducerStateTable` snapshot at `end_offset` for `Epoch + 1` handoff.
-    pub producer_state: Option<Bytes>,
+    /// Truncated `ProducerStateTable` update directive at `end_offset` for `Epoch + 1` handoff (`IDP-002`).
+    pub producer_state: common::producer_state::ProducerStateUpdate,
 }
 
 /// Classification of a `register_epoch_replicas` failure against authoritative
@@ -626,9 +626,22 @@ impl StreamManagerStore {
                 .store
                 .get_stream_epoch_bootstrap(config.stream_id)
                 .await?;
-            let clamped_ps = ps.as_deref().and_then(|b| {
-                common::producer_state::truncate_producer_state_blob(b, start_offset)
-            });
+            let clamped_ps = match ps.as_deref() {
+                Some(b) if !b.is_empty() => {
+                    common::producer_state::truncate_producer_state_blob(b, start_offset).map_err(
+                        |e| {
+                            InternalSnafu {
+                                message: format!(
+                                    "corrupt persisted producer_state for stream {}: {e}",
+                                    config.stream_id
+                                ),
+                            }
+                            .build()
+                        },
+                    )?
+                }
+                _ => None,
+            };
             (ts_floor, trim, clamped_ps)
         } else {
             (0, 0, None)
@@ -1218,61 +1231,77 @@ impl StreamManagerStore {
             TimedOut,
         }
 
-        let build_primary_resolution = |reply: SealPrepareReply| -> SealResolution {
-            let mut merged: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
-                std::collections::BTreeMap::new();
-            for p in &reply.predecessors {
-                if p.extent_id.0 <= reply.extent_id.0 {
+        let build_primary_resolution =
+            |reply: SealPrepareReply| -> Result<SealResolution, StorageError> {
+                let mut merged: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
+                    std::collections::BTreeMap::new();
+                for p in &reply.predecessors {
+                    if p.extent_id.0 <= reply.extent_id.0 {
+                        merged.insert(
+                            p.extent_id.0,
+                            (
+                                p.start_offset,
+                                p.end_offset,
+                                p.first_timestamp_ms,
+                                p.max_timestamp_ms,
+                            ),
+                        );
+                    }
+                }
+                if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
                     merged.insert(
-                        p.extent_id.0,
+                        reply.extent_id.0,
                         (
-                            p.start_offset,
-                            p.end_offset,
-                            p.first_timestamp_ms,
-                            p.max_timestamp_ms,
+                            reply.start_offset,
+                            reply.end_offset,
+                            reply.first_timestamp_ms,
+                            reply.max_timestamp_ms,
                         ),
                     );
                 }
-            }
-            if reply.extent_id.0 > extent_id.0 || !reply.predecessors.is_empty() {
-                merged.insert(
-                    reply.extent_id.0,
-                    (
-                        reply.start_offset,
-                        reply.end_offset,
-                        reply.first_timestamp_ms,
-                        reply.max_timestamp_ms,
-                    ),
-                );
-            }
-            let reconciled_extents = merged
-                .into_iter()
-                .map(|(eid, (so, eo, min_ts, max_ts))| {
-                    (
-                        ExtentId(eid),
-                        so,
-                        eo,
-                        common::types::ExtentState::Sealed,
-                        min_ts,
-                        max_ts,
-                    )
+                let reconciled_extents = merged
+                    .into_iter()
+                    .map(|(eid, (so, eo, min_ts, max_ts))| {
+                        (
+                            ExtentId(eid),
+                            so,
+                            eo,
+                            common::types::ExtentState::Sealed,
+                            min_ts,
+                            max_ts,
+                        )
+                    })
+                    .collect();
+                // IDP-002: Distinguish corrupt blob (fail seal) vs truncated-to-empty / empty live
+                // table (Replace(None) -> clears stale MySQL checkpoint to NULL).
+                let producer_state = match reply.producer_state.as_deref() {
+                    Some(blob) if !blob.is_empty() => {
+                        let truncated =
+                            common::producer_state::truncate_producer_state_blob(blob, reply.end_offset)
+                                .map_err(|e| {
+                                    InternalSnafu {
+                                        message: format!(
+                                            "corrupt producer_state from Primary seal for stream {stream_id}: {e}"
+                                        ),
+                                    }
+                                    .build()
+                                })?;
+                        common::producer_state::ProducerStateUpdate::Replace(truncated)
+                    }
+                    _ => common::producer_state::ProducerStateUpdate::Replace(None),
+                };
+                Ok(SealResolution {
+                    sealed_extent_id: reply.extent_id,
+                    sealed_start_offset: reply.start_offset,
+                    end_offset: reply.end_offset,
+                    first_timestamp_ms: reply.first_timestamp_ms,
+                    max_timestamp_ms: reply.max_timestamp_ms,
+                    primary_lost_state: false,
+                    reconciled_extents,
+                    failed_addrs: Vec::new(),
+                    producer_state,
                 })
-                .collect();
-            let producer_state = reply.producer_state.as_deref().and_then(|b| {
-                common::producer_state::truncate_producer_state_blob(b, reply.end_offset)
-            });
-            SealResolution {
-                sealed_extent_id: reply.extent_id,
-                sealed_start_offset: reply.start_offset,
-                end_offset: reply.end_offset,
-                first_timestamp_ms: reply.first_timestamp_ms,
-                max_timestamp_ms: reply.max_timestamp_ms,
-                primary_lost_state: false,
-                reconciled_extents,
-                failed_addrs: Vec::new(),
-                producer_state,
-            }
-        };
+            };
 
         let mut failed_addrs: Vec<String> = Vec::new();
         let probe_failure = if let Some(ref addr) = primary_addr {
@@ -1294,7 +1323,7 @@ impl StreamManagerStore {
                         "Primary {addr} reports committed extent={} offset={} for stream {} (fast path)",
                         reply.extent_id, reply.end_offset, stream_id
                     );
-                    return Ok(build_primary_resolution(reply));
+                    return build_primary_resolution(reply);
                 }
                 Ok(Err(e)) => {
                     warn!(
@@ -1344,7 +1373,7 @@ impl StreamManagerStore {
         let seal_results = future::join_all(seal_futures).await;
 
         let mut secondary_resps: Vec<(ExtentId, u64, u64, u64, u64)> = Vec::new();
-        let mut secondary_ps_candidates: Vec<(u64, Bytes)> = Vec::new();
+        let mut secondary_ps_candidates: Vec<(u64, Option<Bytes>)> = Vec::new();
         let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
             std::collections::BTreeMap::new();
 
@@ -1362,11 +1391,10 @@ impl StreamManagerStore {
                         reply.first_timestamp_ms,
                         reply.max_timestamp_ms,
                     ));
-                    if let Some(ref ps) = reply.producer_state
-                        && !ps.is_empty()
-                    {
-                        secondary_ps_candidates.push((reply.end_offset, ps.clone()));
-                    }
+                    secondary_ps_candidates.push((
+                        reply.end_offset,
+                        reply.producer_state.clone().filter(|b| !b.is_empty()),
+                    ));
                     for p in &reply.predecessors {
                         merged_preds
                             .entry(p.extent_id.0)
@@ -1425,7 +1453,7 @@ impl StreamManagerStore {
                                     "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
                                     stream_id, epoch, reply.extent_id, reply.end_offset
                                 );
-                                return Ok(build_primary_resolution(reply));
+                                return build_primary_resolution(reply);
                             }
                             Err(e) => {
                                 warn!(
@@ -1480,13 +1508,30 @@ impl StreamManagerStore {
             }
         };
 
-        let producer_state = secondary_ps_candidates
+        // IDP-002: Pick the highest-offset quorum Secondary's snapshot; fail closed on corrupt
+        // blob and explicitly emit Replace(None) when empty or truncated to empty.
+        let best_sec_ps = secondary_ps_candidates
             .into_iter()
             .filter(|(eo, _)| *eo >= committed)
-            .max_by_key(|(eo, _)| *eo)
-            .and_then(|(_, ps)| {
-                common::producer_state::truncate_producer_state_blob(&ps, committed)
-            });
+            .max_by_key(|(eo, ps)| (*eo, ps.is_some()))
+            .and_then(|(_, ps)| ps);
+        let producer_state = match best_sec_ps.as_deref() {
+            Some(blob) if !blob.is_empty() => {
+                let truncated = common::producer_state::truncate_producer_state_blob(
+                    blob, committed,
+                )
+                .map_err(|e| {
+                    InternalSnafu {
+                        message: format!(
+                            "corrupt producer_state from Secondary seal for stream {stream_id}: {e}"
+                        ),
+                    }
+                    .build()
+                })?;
+                common::producer_state::ProducerStateUpdate::Replace(truncated)
+            }
+            _ => common::producer_state::ProducerStateUpdate::Replace(None),
+        };
 
         info!(
             "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: \
@@ -2978,7 +3023,7 @@ impl StreamManagerStore {
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),
-                producer_state: None,
+                producer_state: common::producer_state::ProducerStateUpdate::Preserve,
             }
         } else {
             self.resolve_committed_offset(
@@ -3092,7 +3137,7 @@ impl StreamManagerStore {
                 max_timestamp_ms,
                 &new_replicas,
                 &reconciled_extents,
-                producer_state.as_deref(),
+                &producer_state,
             )
             .await?;
 

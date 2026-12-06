@@ -83,7 +83,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             0,
             &[("127.0.0.1:1".to_string(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -148,7 +148,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             0,
             &[(en2_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -209,7 +209,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             0,
             &[(en2_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -1284,7 +1284,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
             0,
             &[(other_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -2349,7 +2349,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             0,
             &[(mock_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -2447,7 +2447,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             0,
             &[(en_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();

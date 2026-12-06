@@ -782,7 +782,7 @@ impl MetadataStore {
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: Option<&[u8]>,
+        producer_state: &common::producer_state::ProducerStateUpdate,
     ) -> Result<EpochSealResult, StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
@@ -824,7 +824,7 @@ impl MetadataStore {
             0,
             nodes,
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
             true,
         )
         .await
@@ -892,7 +892,7 @@ impl MetadataStore {
         max_timestamp_ms: u64,
         nodes: &[(String, u8)],
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: Option<&[u8]>,
+        producer_state: &common::producer_state::ProducerStateUpdate,
         require_unready: bool,
     ) -> Result<EpochSealResult, StorageError> {
         if nodes.is_empty() {
@@ -1011,11 +1011,24 @@ impl MetadataStore {
             )
             .await?;
 
-        // Persist the truncated producer_state snapshot atomically with the epoch seal
-        // so Epoch + 1 replicas receive exact committed idempotent producer state.
-        if let Some(blob) = producer_state {
-            let truncated =
-                common::producer_state::truncate_producer_state_blob(blob, effective_end_offset);
+        // IDP-002: Persist the truncated producer_state snapshot atomically with the epoch seal
+        // (binding SQL NULL when a live seal truncated all batches away, and failing closed on
+        // corrupt CRC). Only `Preserve` (metadata-only reopen / unready bump) skips the UPDATE.
+        if let common::producer_state::ProducerStateUpdate::Replace(opt_blob) = producer_state {
+            let truncated = match opt_blob.as_deref() {
+                Some(blob) if !blob.is_empty() => {
+                    common::producer_state::truncate_producer_state_blob(blob, effective_end_offset)
+                        .map_err(|e| {
+                            InternalSnafu {
+                                message: format!(
+                                    "corrupt producer_state during epoch bump for stream {stream_id}: {e}"
+                                ),
+                            }
+                            .build()
+                        })?
+                }
+                _ => None,
+            };
             sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
                 .bind(truncated.as_deref())
                 .bind(stream_id.0)
@@ -3516,7 +3529,7 @@ impl MetadataStore {
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: Option<&[u8]>,
+        producer_state: &common::producer_state::ProducerStateUpdate,
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "seal_epoch_only acquire connection",
@@ -3559,9 +3572,21 @@ impl MetadataStore {
             )
             .await?;
 
-        if let Some(blob) = producer_state {
-            let truncated =
-                common::producer_state::truncate_producer_state_blob(blob, effective_end_offset);
+        if let common::producer_state::ProducerStateUpdate::Replace(opt_blob) = producer_state {
+            let truncated = match opt_blob.as_deref() {
+                Some(blob) if !blob.is_empty() => {
+                    common::producer_state::truncate_producer_state_blob(blob, effective_end_offset)
+                        .map_err(|e| {
+                            InternalSnafu {
+                                message: format!(
+                                    "corrupt producer_state during seal_epoch_only for stream {stream_id}: {e}"
+                                ),
+                            }
+                            .build()
+                        })?
+                }
+                _ => None,
+            };
             sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
                 .bind(truncated.as_deref())
                 .bind(stream_id.0)
