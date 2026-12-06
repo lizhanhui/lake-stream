@@ -183,6 +183,7 @@ We expose exchange bindings through standard Apache Kafka topic configuration ke
 | Topic Config Key | Format / Allowed Values | Default | Mutable | Description |
 |---|---|---|---|---|
 | `mqtt.bindings` | Comma-separated MQTT filters (e.g. `"home/+/temp,garage/#"`) | `""` | Yes | Exchange-like MQTT subscription filters (`is_default = 0`) forwarded into this Kafka topic across QoS 0/1/2 |
+| `mqtt.default.binding` | MQTT filter string (e.g. `"iot/home"`) | `kafka_topic_to_routing_filter(topic)` | No (Read-Only) | Automatic 1:1 shared-stream binding (`is_default = 1`), surfaced in `DescribeConfigs` and `lsctl binding list` |
 | `mqtt.partition.key` | `"topic"` \| `"client_id"` \| `"round_robin"` | `"topic"` | Yes | Partition hash & `Record.key` policy for MQTT messages written into this topic |
 
 - **`IncrementalAlterConfigs` (`ApiKey 44`, `v0..v1`) Semantics on `mqtt.bindings`**:
@@ -206,9 +207,9 @@ kafka-configs.sh --bootstrap-server 127.0.0.1:9092 \
   --alter --add-config mqtt.bindings="[garage/#]"
 ```
 
-### 4.2 `lsctl binding` Admin CLI (`src/bin/lsctl.rs`)
+### 4.2 `lsctl binding` Admin CLI (`src/bin/lsctl.rs` & `KafkaAdminClient`)
 
-Extend [`src/bin/lsctl.rs`](../../src/bin/lsctl.rs) with `--broker-addr` (`env = "LS_BROKER_ADDR"`, default `"127.0.0.1:9092"`, comma-separated failover) and `lsctl binding` (visible alias `bind`) speaking standard Kafka `DescribeConfigs` + `IncrementalAlterConfigs` frames over TCP directly to `lake-broker` (zero MySQL credentials required on operator machines):
+[`src/bin/lsctl.rs`](../../src/bin/lsctl.rs) exposes `--broker-addr` (`env = "LS_BROKER_ADDR"`, default `"127.0.0.1:9092"`, comma-separated failover) and `lsctl binding` (visible alias `bind`), powered by the reusable `KafkaAdminClient` in [`components/protocol-kafka/src/admin_client.rs`](../../components/protocol-kafka/src/admin_client.rs) speaking standard Kafka `DescribeConfigs` + `IncrementalAlterConfigs` frames over TCP directly to `lake-broker` (zero MySQL credentials required on operator machines):
 
 ```bash
 # Inspect default 1:1 binding, exchange bindings, and mqtt.partition.key (table or -o json)

@@ -9,7 +9,7 @@ Starting in Apache Kafka 3.0+ (and across Kafka 3.x / 4.x), the stock Java `Kafk
 - `retries = Integer.MAX_VALUE`
 - `max.in.flight.requests.per.connection = 5`
 
-When a default Java `KafkaProducer` connects to a cluster, it inspects `ApiVersionsResponse` for `ApiKey::InitProducerId (22)`. Because `lake-broker` MVP ([`unified-broker-kafka-mvp.md`](unified-broker-kafka-mvp.md)) intentionally omitted `InitProducerId` from `SUPPORTED_APIS`, stock Java SDK producers fail startup immediately with `UnsupportedVersionException` instead of downgrading to non-idempotent mode.
+When a default Java `KafkaProducer` connects to a cluster, it inspects `ApiVersionsResponse` for `ApiKey::InitProducerId (22)`. Because the initial `lake-broker` milestone ([`unified-broker-kafka.md`](unified-broker-kafka.md)) initially omitted `InitProducerId` from `SUPPORTED_APIS`, stock Java SDK producers failed startup immediately with `UnsupportedVersionException` instead of downgrading to non-idempotent mode.
 
 Supporting idempotent producers end-to-end requires two capabilities working together:
 

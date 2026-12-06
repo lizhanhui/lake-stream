@@ -2,7 +2,7 @@
 
 ## 1. Motivation, Goals & Architectural Vision
 
-Following the Kafka protocol implementation in [`components/protocol-kafka`](../../components/protocol-kafka) ([`unified-broker-kafka-mvp.md`](unified-broker-kafka-mvp.md) and [`kafka-idempotent-producer.md`](kafka-idempotent-producer.md)), we extend `lake-broker` to natively support **MQTT 3.1.1 and MQTT 5.0** (`components/protocol-mqtt`) within the **same stateless unified broker process**.
+Following the Kafka protocol implementation in [`components/protocol-kafka`](../../components/protocol-kafka) ([`unified-broker-kafka.md`](unified-broker-kafka.md) and [`kafka-idempotent-producer.md`](kafka-idempotent-producer.md)), we extend `lake-broker` to natively support **MQTT 3.1.1 and MQTT 5.0** (`components/protocol-mqtt`) within the **same stateless unified broker process**.
 
 ### 1.1 Core Design Goals
 
@@ -141,7 +141,7 @@ LakeStream extents store append-only 16-byte-framed `RecordBatch v2` entries ([`
    - Every MQTT message persisted to `atg/{route_hash:016x}` is encoded via `encode_canonical_to_record_batch` ([`components/broker-core/src/record_batch.rs`](../../components/broker-core/src/record_batch.rs)) as an uncompressed single-record `RecordBatch v2`:
      - `Record.key`: Full UTF-8 topic bytes (e.g., `b"sensors/dev-42/temperature"`). Keeping the full topic inline makes every stream record self-contained and eliminates any ambiguity if two distinct trie routes ever collided in 64-bit `route_hash`.
      - `Record.value`: Raw MQTT payload bytes.
-     - `Record.headers`: Compact binary header `__ls_mqtt` encoding `(qos: u8, retain: bool, payload_format: Option<u8>, expiry_at_ms: Option<u64>, content_type, response_topic, correlation_data, user_properties)`.
+     - `Record.headers`: Compact binary header `__ls_mqtt` (`MqttRecordMeta` v2) encoding `(qos: u8, retain: bool, payload_format: Option<u8>, expiry_at_ms: Option<u64>, publisher_client_id: Option<String> /* MQTT v5 no_local */, content_type, response_topic, correlation_data, user_properties)`.
 2. **Zero-Allocation Topic Slice Peek (`peek_canonical_topic`)**:
    - In an uncompressed single-record `RecordBatch v2` (`attributes & 0x07 == 0`, `recordsCount == 1`), the sole `Record` starts at fixed offset `61` (`RECORD_BATCH_V2_HEADER_LEN`).
    - `peek_canonical_topic(raw: &[u8]) -> Option<&str>` steps over the record's 4 leading varints (`length`, `attributes`, `timestamp_delta`, `offset_delta`), reads `key_len`, and borrows `&str` directly from LakeStream's `Bytes` slice in **~15 ns with 0 heap allocations**.
@@ -175,8 +175,8 @@ In [`components/protocol-kafka/src/handlers/produce.rs`](../../components/protoc
 
 1. **Fast Zero-Subscriber Short-Circuit (~30 ns)**:
    - Compute `routing_topic = kafka_topic_to_routing_filter(&topic.name)`.
-   - Look up `interested_brokers = ctx.sub_router.match_brokers(&routing_topic)`.
-   - If `interested_brokers.is_empty()`, return `ProduceResponse` immediately — **zero decompression, zero `RecordBatch` parsing, and zero mesh traffic** for pure-Kafka workloads.
+   - Look up `interested_brokers = ctx.sub_router.match_brokers(&routing_topic)` and `shared_targets = ctx.sub_router.match_shared_targets(&routing_topic)`.
+   - If both are empty, return `ProduceResponse` immediately — **zero decompression, zero `RecordBatch` parsing, and zero mesh traffic** for pure-Kafka workloads (still emitting `PartitionHwmAdvance` for peer Kafka `Fetch` waiters).
 2. **Online Cross-Broker Notification**:
    - Emit `MeshMsg::StreamAdvance { stream_id, routing_topic, base_offset, next_offset }` asynchronously over `BrokerMesh` to each `broker_id` in `interested_brokers` (and signal local `StreamTailer` if `local_broker_id` is in the set).
 3. **Target Broker Decode & MQTT Delivery**:
@@ -217,9 +217,9 @@ sequenceDiagram
 When an MQTT client sends `PUBLISH(topic, qos, retain, payload, props)`:
 
 1. **Retained Handling (`retain == true`)**:
-   - Empty payload deletes the retained entry in `KvStore`; non-empty payload upserts `RetainedMeta` (+ `64 KiB` chunks if `> 64 KiB`) and broadcasts `MeshMsg::RetainedChanged { topic, deleted }`.
+   - Applied **after** LakeStream quorum durability succeeds for QoS 1/2 (avoiding orphaned retained state on append failure; before fan-out on QoS 0): empty payload deletes the retained entry (and any `ret/chunk/*` slices) in `KvStore`; non-empty payload upserts `RetainedMeta` (inline `<= 32 KiB`, else `64 KiB` chunks up to `256 MiB`) and broadcasts `MeshMsg::RetainedChanged { topic, deleted }`.
 2. **Partition & Canonical Home Resolution (Zero Duplicate Delivery)**:
-   - See [`mqtt-exchange-forwarding-kafka.md`](mqtt-exchange-forwarding-kafka.md) for the full exchange-forwarding, dynamic Kafka topic config (`mqtt.bindings`, `mqtt.partition.key` via `CreateTopics` / `AlterConfigs` / `IncrementalAlterConfigs` / `DescribeConfigs`), pipelined QoS 0 forwarding, `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, and `lsctl binding` CLI specification.
+   - See [`mqtt-exchange-forwarding-kafka.md`](mqtt-exchange-forwarding-kafka.md) for the full exchange-forwarding, dynamic Kafka topic config (`mqtt.bindings`, `mqtt.default.binding`, `mqtt.partition.key` via `CreateTopics` / `AlterConfigs` / `IncrementalAlterConfigs` / `DescribeConfigs`), pipelined QoS 0 forwarding, `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, and `lsctl binding` CLI specification.
    - Match `topic` against `BindingStore` for `DestinationType::Stream`:
      - **Partition Selection**: Controlled per Kafka topic via `mqtt.partition.key` (`topic` default using `murmur2(topic) % num_partitions`, `client_id`, or `round_robin`).
      - **Single Canonical Home Rule & Per-Topic Deduplication**:
@@ -228,14 +228,15 @@ When an MQTT client sends `PUBLISH(topic, qos, retain, payload, props)`:
        - Any *additional* exchange-bound Kafka streams (`is_default = 0`) in `BindingStore` (deduplicated per target `topic_id`, appended concurrently via `join_all`) also receive a `RecordBatch v2` append carrying header `("__ls_copy", b"1")` (plus `("__ls_topic", topic)`). Kafka consumers read all bound records natively with `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, while MQTT `StreamTailer` skips entries tagged with `__ls_copy == 1` so overlapping bindings never cause duplicate MQTT delivery.
 3. **QoS Execution Semantics**:
    - **QoS 0 (`AtMostOnce`)**:
-     - If bound to Kafka stream(s), append `CanonicalMessage` `RecordBatch v2`.
-     - Push `MeshMsg::DirectPublish { topic, payload, props }` in 1 hop over `BrokerMesh` to `sub_router.match_brokers(topic)` + local `LocalSubTrie`. When no Kafka stream is bound, **zero LakeStream/S3 writes occur**.
+     - Dispatched through a bounded per-session FIFO pipeline (`mqtt_qos0_max_in_flight = 1024`) + broker-wide concurrency semaphore so single-connection QoS 0 ingest stays pipelined without blocking TCP reads.
+     - If bound to Kafka stream(s), appends `CanonicalMessage` `RecordBatch v2` (waking Kafka `Fetch` locally and across `BrokerMesh`).
+     - Pushes `MeshMsg::DirectPublish { topic, qos0_payload, mqtt5_props }` in 1 hop over `BrokerMesh` to `sub_router.match_brokers(topic)` + local `LocalSubTrie` (and `$share` targets). When no Kafka stream is bound, **zero LakeStream/S3 writes occur**.
    - **QoS 1 (`AtLeastOnce`)**:
      - Append `RecordBatch v2` to canonical LakeStream stream (quorum ACK), emit `StreamAdvance` (embedding inline frame bytes when `payload.len() <= 4096` so online peers deliver immediately without an extra `ExtentNode` read RTT), then send `PUBACK(packet_id)` to the publisher.
-   - **QoS 2 (`ExactlyOnce` — MQTT v3.1.1 / v5.0 §4.3.3 Method B)**:
+   - **QoS 2 (`ExactlyOnce` — MQTT v3.1.1 / v5.0 §4.3.3 Method B, Reserve-Before-Append)**:
      - On `PUBLISH(packet_id, dup)`:
-       - Check `sess/qos2_in/{client_id}/{packet_id}` in `KvStore`. If present (retransmitted `PUBLISH` before `PUBREL`), skip appending and re-send `PUBREC(packet_id)`.
-       - Otherwise append to canonical LakeStream stream (`(stream_id, offset)`), write `sess/qos2_in/{client_id}/{packet_id} = { stream_id, offset, session_epoch }` in `KvStore`, emit `StreamAdvance`, and reply `PUBREC(packet_id)`.
+       - Transactionally reserve `sess/qos2_in/{client_id}/{packet_id}` (`Pending`) in `KvStore` **before** appending. If an existing `Committed` entry is found (retransmitted `PUBLISH` before `PUBREL`), skip appending and re-send `PUBREC(packet_id)`.
+       - Append to canonical LakeStream stream (`(stream_id, offset)`), update `sess/qos2_in/{client_id}/{packet_id}` to `Committed { stream_id, offset, session_epoch }` (cleaning up `Pending` on append error), apply `retain` if set, emit `StreamAdvance`, and reply `PUBREC(packet_id)`.
      - On `PUBREL(packet_id)`:
        - Delete `sess/qos2_in/{client_id}/{packet_id}` from `KvStore` and reply `PUBCOMP(packet_id)`.
 
@@ -257,19 +258,24 @@ Replicating `(client_id, filter)` pairs across every broker creates `O(C * B)` m
 
 ### 4.2 `BrokerMesh` Transport & Anti-Entropy Protocol
 
-Unlike Kafka Classic Group forwarding ([`components/protocol-kafka/src/forward.rs`](../../components/protocol-kafka/src/forward.rs)), which opens short-lived TCP sockets on infrequent group RPCs, MQTT requires high-rate, sub-millisecond peer-to-peer messaging. `BrokerMesh` (`components/broker-core/src/mesh.rs`) maintains **sharded persistent `TCP_NODELAY` connections** (`mesh_conns_per_peer = 2`) to every live peer in `BrokerRegistry`:
+Unlike Kafka Classic Group forwarding ([`components/protocol-kafka/src/forward.rs`](../../components/protocol-kafka/src/forward.rs)), which opens short-lived TCP sockets on infrequent group RPCs, MQTT requires high-rate, sub-millisecond peer-to-peer messaging. `BrokerMesh` (`components/broker-core/src/mesh.rs`) maintains **sharded persistent `TCP_NODELAY` connections** (`mesh_conns_per_peer = 2`) plus a **dedicated control channel** isolated from bulk data shards to every live peer in `BrokerRegistry`:
 
 - **Wire Frame**: `[frame_len: u32 BE][msg_type: u8][flags: u8][payload...]`
 - **Message Variants (`MeshMsg`)**:
   - `0x01 SubRouteDelta { broker_id, incarnation_id, seq_lo, seq_hi, added: Vec<String>, removed: Vec<String> }`
-  - `0x02 SubRouteDigest { broker_id, incarnation_id, max_seq, state_crc32 }` (sent every `5s`; peers behind or mismatched pull full snapshot from `KvStore` or peer)
+  - `0x02 SubRouteDigest { broker_id, incarnation_id, max_seq, state_crc32 }` (sent every `5s`; peers behind or CRC-mismatched pull full snapshot via `SubRouteSnapshotRequest` / `KvStore`)
   - `0x03 DirectPublish { topic, qos0_payload, mqtt5_props }` (1-hop QoS 0 push)
   - `0x04 StreamAdvance { stream_id, routing_topic, base_offset, next_offset, inline_batch: Option<Bytes> }`
   - `0x05 KickSession { client_id, new_epoch, new_broker_id, reason_code }` (cross-node ClientID takeover)
   - `0x06 AtgAdvance { min_epoch }` & `0x07 BindingInvalidate`
   - `0x08 RetainedChanged { topic, deleted: bool }`
-- **Durability & Crash Cleanup**:
-  - Each broker coalesces `0 -> 1` / `1 -> 0` route changes every `5ms` into `KvStore` under `/{cluster}/route/broker/{broker_id:08x}/{incarnation_id:016x}/{filter}` while broadcasting `SubRouteDelta` immediately (`< 0.5 ms` LAN latency).
+  - `0x09 SharedRouteUpdate { broker_id, incarnation_id, group, filter, member_count }`
+  - `0x0A SharedDeliver { group, filter, topic, qos, payload, mqtt5_props, stream_id, offset }`
+  - `0x0B SubRouteSnapshotRequest { target_broker_id }` & `0x0C SubRouteSnapshot { broker_id, incarnation_id, seq, filters, shared_counts }`
+  - `0x0D PartitionHwmAdvance { stream_id, new_hwm }` (sub-millisecond cross-broker Kafka `Fetch` wakeup)
+- **Live-Incarnation Fencing, Durability & Crash Cleanup**:
+  - `ClusterSubRouter` tracks `live_incarnations` and `retired_incarnations` (`set_live_incarnation`, `verify_live_incarnation`) so late deltas or snapshots from an evicted or restarted incarnation can never resurrect stale routing bits.
+  - Each broker coalesces `0 -> 1` / `1 -> 0` route changes every `5ms` into `KvStore` under `/{cluster}/route/broker/{broker_id:08x}/{incarnation_id:016x}/{filter}` (re-queuing failed writes for automatic retry while maintaining exact state CRC32) and broadcasts `SubRouteDelta` immediately (`< 0.5 ms` LAN latency).
   - Newly started brokers hydrate `ClusterSubRouter` from `KvStore` for all live `(broker_id, incarnation_id)` pairs in `BrokerRegistry::live_brokers()` before accepting `PUBLISH` / `Produce` traffic.
   - Whenever `BrokerRegistry` evicts an expired `(broker_id, incarnation_id)` ([`components/broker-core/src/cluster.rs`](../../components/broker-core/src/cluster.rs)), all `ClusterSubRouter` bits for that stale incarnation are cleared in RAM and garbage-collected from `KvStore`.
 
@@ -308,11 +314,11 @@ pub trait KvStore: Send + Sync + 'static {
 ```
 
 - **Implementations**:
-  1. **`TikvStore`**: Backed by `tikv-client` (`TransactionClient` for ACID optimistic/pessimistic transactions on session takeover, QoS 2 dedup, and Will firing; `RawClient` or 1PC batch writes for coalesced cursor checkpoints). TLS certificate paths and credentials are injected strictly via config/env references and redacted in `Debug` per [`AGENTS.md`](../../AGENTS.md).
+  1. **`TikvStore`**: Backed by `tikv-client 0.4` (`TransactionClient` for ACID optimistic/pessimistic transactions on session takeover, QoS 2 dedup, and Will firing, plus 1PC batch writes for coalesced cursor checkpoints). TLS certificate paths and credentials are injected strictly via config/env references and redacted in `Debug` per [`AGENTS.md`](../../AGENTS.md).
   2. **`MemoryKvStore`**: Serializable MVCC `BTreeMap` engine supporting full `scan_prefix`, `scan_range`, and conflict-checked transactions for fast unit tests and multi-broker integration tests.
-- **64 KiB Value Chunking**:
-  - MQTT allows packets up to `256 MiB`, whereas distributed KV stores perform best with values `<= 64 KiB` (avoiding TiKV Raft head-of-line stalls and maintaining direct compatibility with FoundationDB's `100 KiB` value limit if an FDB adapter is added in the future).
-  - Payloads `<= 64 KiB` are stored inline inside metadata records; payloads `> 64 KiB` allocate a `payload_id: Uuid` and write `64 KiB` slices to `.../chunk/{payload_id}/{idx:u32 BE}` in bounded batches.
+- **32 KiB Inline / 64 KiB Value Chunking (`components/kv-store/src/chunk.rs`)**:
+  - MQTT allows packets up to `256 MiB`, whereas distributed KV stores perform best with compact values (avoiding TiKV Raft head-of-line stalls and maintaining compatibility with FoundationDB's `100 KiB` value limit if an FDB adapter is added in the future).
+  - Payloads `<= 32 KiB` (`DEFAULT_INLINE_THRESHOLD = 32 * 1024`) are stored inline inside metadata records; payloads `> 32 KiB` allocate a `payload_id: Uuid` and write `64 KiB` (`CHUNK_SIZE = 64 * 1024`) slices to `.../chunk/{payload_id}/{idx:u32 BE}` in bounded batches.
 
 ### 5.2 Ordered Keyspace Layout
 
@@ -320,30 +326,31 @@ All keys begin with `/{cluster_id}/` (`\x00`-terminated cluster namespace):
 
 | Key Pattern | Value Summary | Purpose & Access Pattern |
 |---|---|---|
-| `.../ret/norm/{topic}` | `RetainedMeta` (inline `<= 64 KiB` or `payload_id + chunk_count`) | Non-`$` Retained messages; ordered `/` key layout supports prefix scans |
+| `.../ret/norm/{topic}` | `RetainedMeta` (inline `<= 32 KiB` or `payload_id + chunk_count`) | Non-`$` Retained messages; ordered `/` key layout supports paginated prefix scans |
 | `.../ret/dollar/{topic}` | `RetainedMeta` | `$`-prefixed Retained messages (`[MQTT-4.7.2-1]` root scan isolation) |
 | `.../ret/chunk/{payload_id}/{idx:u32 BE}` | Raw `<= 64 KiB` `Bytes` | Large Retained payload slices |
 | `.../sess/lease/{client_id}` | `SessionLease { session_epoch, broker_id, incarnation_id, conn_id, connected, clean_start, expiry_secs, disconnected_at_ms }` | Authoritative fencing token (`session_epoch`) & owner broker |
 | `.../sess/by_broker/{broker_id:u32 BE}/{incarnation:u64 BE}/{client_id}` | Empty (`0` bytes) | Secondary index enabling **0-heartbeat** orphan & Will sweep on broker crash |
 | `.../sess/sub/{client_id}/{filter}` | `DurableSub { max_qos, no_local, rap, retain_handling, sub_id }` | Persistent Session filter set |
-| `.../sess/cur/{client_id}/{stream_id:u64 BE}` | `CursorState { ack_offset: u64, updated_at_ms: u64 }` | Per-stream replay frontier (coalesced writes) |
-| `.../sess/inflight/{client_id}/{pkt_id:u16 BE}` | `InflightOut { step: PublishSent \| PubrelSent, stream_id, offset, qos, sub_ids }` | Unacked outbound QoS 1/2 window (max `receive_maximum`, default 65,535) |
-| `.../sess/qos2_in/{client_id}/{pkt_id:u16 BE}` | `InflightIn { stream_id, offset, session_epoch }` | Inbound QoS 2 deduplication state between `PUBREC` and `PUBREL` |
-| `.../will/data/{client_id}` | `WillRecord { session_epoch, topic, qos, retain, delay_secs, expiry_secs, props, inline_or_payload_id }` | Registered Last Will message |
+| `.../sess/cur/{client_id}/{stream_id:u64 BE}` | `CursorState { ack_offset: u64, updated_at_ms: u64 }` | Monotonic per-stream replay frontier (strict `contiguous_floor` `StreamOffsetWindow`) |
+| `.../sess/fmin/{client_id}\0{filter}\0{stream_id:u64 BE}` | `min_offset: u64` | Per-filter start floor on shared ATG streams (prevents historical bleed into newly added filters) |
+| `.../sess/inflight/{client_id}/{pkt_id:u16 BE}` | `InflightOut { step: PublishSent \| PubrelSent, stream_id, offset, qos, sub_ids }` | Unacked outbound QoS 1/2 window (bounded by `peer_receive_maximum`) |
+| `.../sess/qos2_in/{client_id}/{pkt_id:u16 BE}` | `InflightIn { state: Pending \| Committed, stream_id, offset, session_epoch }` | Reserve-before-append inbound QoS 2 deduplication state |
+| `.../will/data/{client_id}` | `WillRecord { session_epoch, topic, qos, retain, delay_secs, expiry_secs, props, inline_or_payload_id }` | Registered Last Will message (chunked via `will/chunk/{payload_id}/*` if `> 32 KiB`) |
 | `.../will/due/{fire_at_ms:u64 BE}/{client_id}` | `session_epoch: u64` | Time-ordered index for `Will Delay Interval` expiry |
-| `.../sess/exp/{expire_at_ms:u64 BE}/{client_id}` | `session_epoch: u64` | Time-ordered GC index for offline Persistent Session expiry |
+| `.../sess/exp/{expire_at_ms:u64 BE}/{client_id}` | `session_epoch: u64` | Time-ordered GC index for offline Persistent Session expiry (also publishes pending Will per MQTT 5.0 §3.1.3.2.2) |
 
 ### 5.3 Wildcard Retained Messages
 
-On `SUBSCRIBE(filter, options)` (honoring MQTT v5 `Retain Handling`: `0` = always send, `1` = send only if subscription did not previously exist, `2` = never send):
+On `SUBSCRIBE(filter, options)` (honoring MQTT v5 `Retain Handling`: `0` = always send, `1` = send only if subscription did not previously exist, `2` = never send; throttled through `peer_receive_maximum` with deferred retained queuing):
 
 1. **Exact Topic Filter (`sensors/room-1/temp`)**:
    - Single `KvStore::get(".../ret/norm/sensors/room-1/temp")` (1 RTT).
 2. **Prefix + Tail `#` Filter (`sensors/room-1/#` or `#`)**:
-   - Single ordered `KvStore::scan_prefix(".../ret/norm/sensors/room-1/")` + exact point check `"sensors/room-1"` (since `#` matches zero or more levels). Root `#` scans `ret/norm/` only, automatically excluding `ret/dollar/$SYS/...` per `[MQTT-4.7.2-1]`.
+   - Paginated ordered `scan_all_prefix(".../ret/norm/sensors/room-1/")` (unbounded pagination across arbitrarily large topic trees) + exact point check `"sensors/room-1"` (since `#` matches zero or more levels). Root `#` scans `ret/norm/` only, automatically excluding `ret/dollar/$SYS/...` per `[MQTT-4.7.2-1]`.
 3. **Single-Level `+` Wildcard Filter (`sensors/+/temp` or `+/+/status`)**:
-   - Each broker maintains a compact in-memory `RetainedTopicIndex` (topic names only, ~64 bytes/retained topic, hydrated on startup via key scan and kept synchronized via `MeshMsg::RetainedChanged`).
-   - `RetainedTopicIndex::match_filter(filter)` resolves exact matching topic keys in microseconds, followed by `KvStore::batch_get` (reassembling `ret/chunk/*` if chunked) and filtering out expired messages (`expiry_at_ms <= now_ms`, lazily deleting expired keys).
+   - Each broker maintains a compact in-memory `RetainedTopicIndex` (topic names only, ~64 bytes/retained topic, hydrated on startup via paginated `scan_all_prefix` and kept synchronized via `MeshMsg::RetainedChanged`).
+   - `RetainedTopicIndex::match_filter(filter)` resolves exact matching topic keys in microseconds, followed by `KvStore::batch_get` (reassembling `ret/chunk/*` if chunked) and filtering out expired messages (`expiry_at_ms <= now_ms`, lazily deleting expired keys + chunks).
 
 ### 5.4 Cross-Node ClientID Collision & Persistent Session Takeover
 
@@ -377,8 +384,10 @@ sequenceDiagram
 - **Abrupt Socket Close / Keep-Alive Timeout / `DISCONNECT(0x04)`**:
   - Transactionally verifies `session_epoch`.
   - Computes `effective_delay = min(will.delay_secs, session_expiry_secs)`:
-    - `effective_delay == 0`: deletes `will/data/{client_id}` and immediately publishes the Will message via `PublishRouter` (routing to both Kafka bound streams and MQTT subscribers).
-    - `effective_delay > 0`: writes `will/due/{now + effective_delay_ms}/{client_id} = session_epoch`. If the client reconnects to *any* broker before `fire_at_ms`, `CONNECT` bumps `session_epoch` and deletes the `will/due` marker.
+    - `effective_delay == 0`: **publish-before-delete** — publishes the Will message via `PublishRouter` first (routing to both Kafka bound streams and MQTT subscribers, plus Retained if `will.retain == true`), and only deletes `will/data/{client_id}` + `will/chunk/*` after publish succeeds (retrying on crash/failure).
+    - `effective_delay > 0`: writes `will/due/{now + effective_delay_ms}/{client_id} = session_epoch`. If the client reconnects to *any* broker before `fire_at_ms`, `CONNECT` bumps `session_epoch` and deletes the `will/due` marker. If the session expires first (`sess/exp`), the expiry sweeper fires any remaining pending Will per MQTT 5.0 §3.1.3.2.2 before cleaning up session state.
+- **Anonymous Access Policy (`mqtt_allow_anonymous`)**:
+  - Defaults to `mqtt_allow_anonymous = true`; when `CONNECT` supplies a `username` or `password` before external authentication is configured, `lake-broker` rejects the connection with `0x05` (v3.1.1 Not Authorized) / `0x87` (v5.0 Not Authorized) **before** acquiring a session lease or kicking any existing session, and rejects invalid MQTT 3.1.1 flag combinations (`[MQTT-3.1.2-22]`).
 - **Zero-Heartbeat Broker Crash Recovery (`SIGKILL` / Node Failure)**:
   - Idle MQTT clients do **not** send periodic lease-renewal writes to TiKV (enabling 1M+ idle IoT connections per cluster with near-zero background TiKV IOPS).
   - Instead, each broker already heartbeats a **single row** `(broker_id, incarnation_id)` in `BrokerRegistry` ([`components/broker-core/src/cluster.rs`](../../components/broker-core/src/cluster.rs)).
@@ -413,15 +422,16 @@ lake-stream/
     │       ├── sub_router.rs              -- ClusterSubRouter ($-isolated TopicFilter -> BrokerBitSet)
     │       └── publish.rs                 -- Unified PublishRouter (Canonical home + Kafka/MQTT fan-out)
     ├── protocol-kafka/                    -- Refactored: symmetric listener over shared Arc<BrokerContext> + Produce hook
-    └── protocol-mqtt/                     -- NEW: Stateless MQTT 3.1.1 & 5.0 wire server
+    └── protocol-mqtt/                     -- Stateless MQTT 3.1.1 & 5.0 wire server
         └── src/
             ├── lib.rs / server.rs         -- MqttServer accept loop, connection & byte semaphores, graceful drain
-            ├── codec/                     -- Zero-copy MQTT v3.1.1 & v5.0 packet parser / encoder + Properties
-            ├── session.rs                 -- Per-connection SessionActor, CONNECT takeover, Keep-Alive, QoS 0/1/2
-            ├── sub_trie.rs                -- LocalSubTrie + 0->1 / 1->0 refcount bridge to ClusterSubRouter
-            ├── tailer.rs                  -- Shared per-StreamId StreamTailer + offline catch-up cursor transition
-            ├── retained.rs                -- RetainedStore (KvStore + RetainedTopicIndex + wildcard matching)
-            ├── will.rs                    -- WillCoordinator (due-timer sweeper + dead-broker orphan recovery)
+            ├── codec/                     -- Zero-copy bounds-checked MQTT v3.1.1 & v5.0 codec (`mod`, `decode`, `encode`, `tests`)
+            ├── session.rs                 -- SessionActor loop, StreamOffsetWindow, pipelined QoS 0 queue, receive_maximum throttling
+            ├── session/                   -- `lifecycle.rs` (CONNECT takeover, disconnect, offline replay) & `handlers.rs` (PUBLISH/SUB/UNSUB/ACK)
+            ├── sub_trie.rs                -- LocalSubTrie + 0->1 / 1->0 refcount bridge + backpressure-aware fanout_local_reliable
+            ├── tailer.rs                  -- Per-StreamId StreamTailerManager workers + offline catch-up cursor transition
+            ├── retained.rs                -- RetainedStore (KvStore + paginated scan_all_prefix + RetainedTopicIndex)
+            ├── will.rs                    -- WillCoordinator (publish-before-delete, due-timer, session-expiry & dead-broker recovery)
             └── shared_sub.rs              -- $share/{group}/{filter} QoS 0 & rendezvous QoS 1/2 coordinator
 ```
 
@@ -517,8 +527,8 @@ tikv_pd_endpoints = ["127.0.0.1:2379"]
    - Invert `BrokerContext::start` ownership out of `KafkaServer` so `src/bin/lake-broker.rs` constructs one `Arc<BrokerContext>` (owning health/metrics, `BrokerMesh`, and `KvStore`) shared symmetrically by `KafkaServer` and `MqttServer`, and wire `PublishRouter::on_kafka_produce` into `components/protocol-kafka/src/handlers/produce.rs`.
 4. **Milestone 4 — `components/protocol-mqtt` Core Protocol & Stateful Engines**:
    - Implement MQTT 3.1.1 & 5.0 codec, `SessionActor` (`CONNECT` cross-node takeover, QoS 0/1/2 state machines, Keep-Alive), `StreamTailer` (seamless offline catch-up -> live tail transition), `RetainedStore` (exact + `+`/`#` wildcard delivery), `WillCoordinator` (immediate, delayed, and dead-broker sweep), and `$share` subscriptions.
-5. **Milestone 5 — End-to-End & Chaos Verification (`tests/mqtt_unified_integration.rs`)**:
-   - Multi-node test harness (`StreamManager` + 2 `ExtentNode`s + 2 stateless `lake-broker` pods + `MemoryKvStore` / optional TiKV container).
+5. **Milestone 5 — End-to-End & Chaos Verification (`tests/mqtt/`, run via `cargo test --test mqtt`)**:
+   - Multi-node test harness (`tests/mqtt/{helpers,unified_and_failover,review_regressions,exchange_forwarding}.rs`: `StreamManager` + 2 `ExtentNode`s + 2 stateless `lake-broker` pods + `MemoryKvStore` / optional TiKV container).
 
 ### 7.2 Verification Matrix
 
