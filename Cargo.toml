@@ -117,6 +117,8 @@ kafka-protocol = { workspace = true }
 uuid = { workspace = true }
 confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }
 rumqttc = { version = "0.25", default-features = false }
+async-trait = { workspace = true }
+parking_lot = { workspace = true }
 
 [[bench]]
 name = "concurrent_multi_stream"

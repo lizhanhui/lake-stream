@@ -11,3 +11,6 @@ mod helpers;
 
 #[path = "mqtt/unified_and_failover.rs"]
 mod unified_and_failover;
+
+#[path = "mqtt/review_regressions.rs"]
+mod review_regressions;

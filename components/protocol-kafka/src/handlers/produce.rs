@@ -356,6 +356,7 @@ async fn execute_prepared_partition(
         }
     };
 
+    let mut effective_stream_id = stream_id;
     let mut append_res = ctx
         .log_manager
         .append_record_batches_with_gate(
@@ -379,6 +380,7 @@ async fn execute_prepared_partition(
             && let Some(fresh_sid) = fresh_topic.stream_id_for_partition(partition_index)
             && fresh_sid != stream_id
         {
+            effective_stream_id = fresh_sid;
             append_res = ctx
                 .log_manager
                 .append_record_batches(fresh_sid, fresh_topic.timestamp_type, batches)
@@ -390,7 +392,7 @@ async fn execute_prepared_partition(
         Ok(res) => {
             ctx.publish_router.on_kafka_produce(
                 &topic.name,
-                stream_id,
+                effective_stream_id,
                 res.base_offset as u64,
                 res.next_offset as u64,
             );

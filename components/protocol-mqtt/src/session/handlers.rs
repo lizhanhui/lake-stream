@@ -88,20 +88,16 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                 .mqtt_publishes_in_total
                 .fetch_add(1, Ordering::Relaxed);
             let now_ms = unix_now_ms();
-            let meta = p.properties.to_record_meta(p.qos, p.retain, now_ms);
-
-            if p.retain
-                && let Err(e) = rt
-                    .retained
-                    .put_or_delete(&p.topic, p.payload.clone(), meta.clone())
-                    .await
-            {
-                warn!("mqtt retained put failed on '{}': {e}", p.topic);
-            }
+            let meta =
+                p.properties
+                    .to_record_meta(p.qos, p.retain, now_ms, Some(state.client_id.clone()));
 
             match p.qos {
                 QoS::AtMostOnce => {
-                    if let Err(e) = rt
+                    let topic_for_ret = p.topic.clone();
+                    let payload_for_ret = p.payload.clone();
+                    let meta_for_ret = meta.clone();
+                    match rt
                         .ctx
                         .publish_router
                         .publish_mqtt(MqttPublishInput {
@@ -111,11 +107,24 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                         })
                         .await
                     {
-                        warn!("mqtt QoS 0 publish failed: {e}");
+                        Ok(_) => {
+                            if p.retain
+                                && let Err(e) = rt
+                                    .retained
+                                    .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
+                                    .await
+                            {
+                                warn!("mqtt retained put failed on '{topic_for_ret}': {e}");
+                            }
+                        }
+                        Err(e) => warn!("mqtt QoS 0 publish failed: {e}"),
                     }
                 }
                 QoS::AtLeastOnce => {
                     let pid = p.packet_id.unwrap_or(1);
+                    let topic_for_ret = p.topic.clone();
+                    let payload_for_ret = p.payload.clone();
+                    let meta_for_ret = meta.clone();
                     let rc = match rt
                         .ctx
                         .publish_router
@@ -126,7 +135,19 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                         })
                         .await
                     {
-                        Ok(_) => reason::SUCCESS,
+                        Ok(_) => {
+                            if p.retain
+                                && let Err(e) = rt
+                                    .retained
+                                    .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
+                                    .await
+                            {
+                                warn!("mqtt retained put failed on '{topic_for_ret}': {e}");
+                                reason::UNSPECIFIED_ERROR
+                            } else {
+                                reason::SUCCESS
+                            }
+                        }
                         Err(e) => {
                             warn!("mqtt QoS 1 publish failed: {e}");
                             reason::UNSPECIFIED_ERROR
@@ -149,32 +170,72 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                 QoS::ExactlyOnce => {
                     let pid = p.packet_id.unwrap_or(1);
                     let q2_key = rt.ks.session_qos2_in(&state.client_id, pid);
-                    let already_stored = rt.ctx.kv.get(&q2_key).await.ok().flatten().is_some();
-                    let rc = if already_stored {
-                        reason::SUCCESS
-                    } else {
-                        match rt
-                            .ctx
-                            .publish_router
-                            .publish_mqtt(MqttPublishInput {
-                                topic: p.topic,
-                                payload: p.payload,
-                                meta,
-                            })
-                            .await
-                        {
-                            Ok(outcome) => {
-                                let marker = InflightIn {
-                                    stream_id: outcome.canonical_stream_id.unwrap_or(StreamId(0)),
-                                    offset: outcome.canonical_offset.unwrap_or(0),
-                                    session_epoch: state.session_epoch,
-                                };
-                                let _ = rt.ctx.kv.put(q2_key, marker.encode()).await;
-                                reason::SUCCESS
-                            }
-                            Err(e) => {
-                                warn!("mqtt QoS 2 publish failed: {e}");
+                    // MQTT-009: Check dedup marker with explicit error propagation, and reserve
+                    // the dedup marker BEFORE appending so a failed KV write never causes a
+                    // duplicate LakeStream append on retry.
+                    let rc = match rt.ctx.kv.get(&q2_key).await {
+                        Err(e) => {
+                            warn!("mqtt QoS 2 dedup get failed for '{}': {e}", state.client_id);
+                            reason::UNSPECIFIED_ERROR
+                        }
+                        Ok(Some(_)) => reason::SUCCESS,
+                        Ok(None) => {
+                            let pending_marker = InflightIn {
+                                stream_id: StreamId(0),
+                                offset: 0,
+                                session_epoch: state.session_epoch,
+                            };
+                            if let Err(e) =
+                                rt.ctx.kv.put(q2_key.clone(), pending_marker.encode()).await
+                            {
+                                warn!("mqtt QoS 2 dedup marker put failed: {e}");
                                 reason::UNSPECIFIED_ERROR
+                            } else {
+                                let topic_for_ret = p.topic.clone();
+                                let payload_for_ret = p.payload.clone();
+                                let meta_for_ret = meta.clone();
+                                match rt
+                                    .ctx
+                                    .publish_router
+                                    .publish_mqtt(MqttPublishInput {
+                                        topic: p.topic,
+                                        payload: p.payload,
+                                        meta,
+                                    })
+                                    .await
+                                {
+                                    Ok(outcome) => {
+                                        let final_marker = InflightIn {
+                                            stream_id: outcome
+                                                .canonical_stream_id
+                                                .unwrap_or(StreamId(0)),
+                                            offset: outcome.canonical_offset.unwrap_or(0),
+                                            session_epoch: state.session_epoch,
+                                        };
+                                        let _ = rt.ctx.kv.put(q2_key, final_marker.encode()).await;
+                                        if p.retain
+                                            && let Err(e) = rt
+                                                .retained
+                                                .put_or_delete(
+                                                    &topic_for_ret,
+                                                    payload_for_ret,
+                                                    meta_for_ret,
+                                                )
+                                                .await
+                                        {
+                                            warn!(
+                                                "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
+                                            );
+                                        }
+                                        reason::SUCCESS
+                                    }
+                                    Err(e) => {
+                                        // Roll back pending dedup marker because append did not succeed.
+                                        let _ = rt.ctx.kv.delete(&q2_key).await;
+                                        warn!("mqtt QoS 2 publish failed: {e}");
+                                        reason::UNSPECIFIED_ERROR
+                                    }
+                                }
                             }
                         }
                     };
@@ -196,16 +257,7 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubAck(a) => {
-            if let Some(inf) = state.inflight_out.remove(&a.packet_id) {
-                let _ = rt
-                    .ctx
-                    .kv
-                    .delete(&rt.ks.session_inflight(&state.client_id, a.packet_id))
-                    .await;
-                if let Some(sid) = inf.stream_id {
-                    record_cursor_advance(rt, state, sid, inf.offset + 1).await;
-                }
-            }
+            complete_outbound_ack(rt, state, a.packet_id).await;
             InboundAction::Continue
         }
         Packet::PubRec(a) => {
@@ -262,16 +314,7 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubComp(a) => {
-            if let Some(inf) = state.inflight_out.remove(&a.packet_id) {
-                let _ = rt
-                    .ctx
-                    .kv
-                    .delete(&rt.ks.session_inflight(&state.client_id, a.packet_id))
-                    .await;
-                if let Some(sid) = inf.stream_id {
-                    record_cursor_advance(rt, state, sid, inf.offset + 1).await;
-                }
-            }
+            complete_outbound_ack(rt, state, a.packet_id).await;
             InboundAction::Continue
         }
         Packet::Subscribe(sub_pkt) => {
@@ -296,6 +339,35 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packet_id: u16) {
+    if let Some((group, filter, sid, off)) = state.inflight_share_meta.remove(&packet_id) {
+        let now_ms = unix_now_ms();
+        let share_key = rt.ks.share_cursor(&group, &filter, sid);
+        let _ = rt
+            .ctx
+            .kv
+            .put(
+                share_key,
+                CursorState {
+                    ack_offset: off + 1,
+                    updated_at_ms: now_ms,
+                }
+                .encode(),
+            )
+            .await;
+    }
+    if let Some(inf) = state.inflight_out.remove(&packet_id) {
+        let _ = rt
+            .ctx
+            .kv
+            .delete(&rt.ks.session_inflight(&state.client_id, packet_id))
+            .await;
+        if let Some(sid) = inf.stream_id {
+            record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+        }
+    }
+}
+
 async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
@@ -308,6 +380,7 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
         .mqtt_subscribes_total
         .fetch_add(pkt.filters.len() as u64, Ordering::Relaxed);
 
+    let now_ms = unix_now_ms();
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
     let mut retained_to_send = Vec::new();
     let mut kv_ops = Vec::new();
@@ -336,12 +409,14 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
             }
         };
 
+        let existing_sub = state.known_filters.get(&f.filter).copied();
         let dsub = DurableSub {
             max_qos: f.max_qos as u8,
             no_local: f.no_local,
             retain_as_published: f.retain_as_published,
             retain_handling: f.retain_handling,
             sub_id: pkt.subscription_identifier,
+            subscribed_at_ms: existing_sub.map(|e| e.subscribed_at_ms).unwrap_or(now_ms),
         };
         let existed = state.known_filters.insert(f.filter.clone(), dsub).is_some();
 
@@ -364,6 +439,9 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
                 key: rt.ks.session_sub(&state.client_id, &f.filter),
                 value: dsub.encode(),
             });
+            // MQTT-010: Seed current HWM ONLY for streams that do NOT already have a cursor for
+            // this client, so adding a second filter on a shared ATG stream NEVER overwrites or
+            // rewinds an older filter's ack frontier!
             if !existed
                 && !is_shared
                 && let Ok(parsed) = TopicFilter::parse(&f.filter)
@@ -373,18 +451,39 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
                     .resolve_streams_for_filter(&parsed)
                     .await
             {
-                let now_ms = unix_now_ms();
                 for (sid, _) in streams {
+                    let cur_key = rt.ks.session_cursor(&state.client_id, sid);
+                    let already_tracked = state.known_cursors.contains_key(&sid)
+                        || rt.ctx.kv.get(&cur_key).await.ok().flatten().is_some();
                     if let Ok((_, hwm)) = rt.ctx.log_manager.partition_bounds(sid).await {
-                        let cur_key = rt.ks.session_cursor(&state.client_id, sid);
-                        kv_ops.push(KvWriteOp::Put {
-                            key: cur_key,
-                            value: CursorState {
-                                ack_offset: hwm.max(0) as u64,
-                                updated_at_ms: now_ms,
-                            }
-                            .encode(),
-                        });
+                        let initial_off = hwm.max(0) as u64;
+                        if already_tracked {
+                            // Stream is shared with an existing filter: leave shared cursor intact
+                            // and record an exact offset floor for this new filter only!
+                            kv_ops.push(KvWriteOp::Put {
+                                key: rt.ks.session_filter_floor(&state.client_id, &f.filter, sid),
+                                value: CursorState {
+                                    ack_offset: initial_off,
+                                    updated_at_ms: now_ms,
+                                }
+                                .encode(),
+                            });
+                        } else {
+                            state.known_cursors.insert(sid, initial_off);
+                            state
+                                .delivered_offsets
+                                .entry(sid)
+                                .or_default()
+                                .set_floor(initial_off);
+                            kv_ops.push(KvWriteOp::Put {
+                                key: cur_key,
+                                value: CursorState {
+                                    ack_offset: initial_off,
+                                    updated_at_ms: now_ms,
+                                }
+                                .encode(),
+                            });
+                        }
                     }
                 }
             }
@@ -429,49 +528,27 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
     )
     .await?;
 
-    let now_ms = unix_now_ms();
+    // Deliver retained messages immediately while respecting peer_receive_maximum; defer any
+    // excess QoS 1/2 retained messages onto `state.deferred_outbound` until PUBACK/PUBCOMP arrives.
     for (item, granted_qos, sub_ids) in retained_to_send {
-        let Some(mut props) = PublishProperties::from_record_meta(&item.meta, now_ms) else {
-            continue;
-        };
-        props.subscription_identifiers = sub_ids;
-        let pkt_id = if granted_qos != QoS::AtMostOnce {
-            let pid = state.alloc_packet_id();
-            let inf = InflightOut {
-                step: InflightStep::PublishSent,
-                qos: granted_qos as u8,
-                retain: true,
-                stream_id: None,
-                offset: 0,
-                topic: item.topic.clone(),
-                payload: item.payload.clone(),
-            };
-            if state.session_expiry_secs > 0 {
-                let _ = rt
-                    .ctx
-                    .kv
-                    .put(rt.ks.session_inflight(&state.client_id, pid), inf.encode())
-                    .await;
-            }
-            state.inflight_out.insert(pid, inf);
-            Some(pid)
-        } else {
-            None
-        };
-        let pub_pkt = Packet::Publish(PublishPacket {
-            dup: false,
-            qos: granted_qos,
-            retain: true,
+        let mut meta = item.meta;
+        meta.retain = true;
+        let delivery = SessionDelivery {
             topic: item.topic,
-            packet_id: pkt_id,
             payload: item.payload,
-            properties: props,
-        });
-        write_packet(writer, state.version, &pub_pkt).await?;
-        rt.ctx
-            .metrics
-            .mqtt_publishes_out_total
-            .fetch_add(1, Ordering::Relaxed);
+            meta,
+            granted_qos,
+            retain_as_published: true,
+            sub_ids,
+            stream_origin: None,
+            share_group: None,
+            publisher_client_id: None,
+        };
+        if granted_qos != QoS::AtMostOnce && !state.can_send_outbound_qos() {
+            state.deferred_outbound.push_back(delivery);
+        } else {
+            send_outbound_delivery(rt, state, writer, delivery).await?;
+        }
     }
 
     Ok(())
@@ -522,7 +599,7 @@ pub(super) async fn send_outbound_delivery<W: tokio::io::AsyncWrite + Unpin>(
             .delivered_offsets
             .entry(sid)
             .or_default()
-            .mark_if_unseen(off)
+            .mark_delivered(off)
     {
         return Ok(());
     }
@@ -545,12 +622,19 @@ pub(super) async fn send_outbound_delivery<W: tokio::io::AsyncWrite + Unpin>(
             topic: delivery.topic.clone(),
             payload: delivery.payload.clone(),
         };
-        if state.session_expiry_secs > 0 {
+        if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
             let _ = rt
                 .ctx
                 .kv
                 .put(rt.ks.session_inflight(&state.client_id, pid), inf.encode())
                 .await;
+        }
+        if let (Some((group, filter)), Some((sid, off))) =
+            (delivery.share_group, delivery.stream_origin)
+        {
+            state
+                .inflight_share_meta
+                .insert(pid, (group, filter, sid, off));
         }
         state.inflight_out.insert(pid, inf);
         Some(pid)

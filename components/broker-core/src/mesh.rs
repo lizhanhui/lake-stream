@@ -1,8 +1,8 @@
 //! Persistent `TCP_NODELAY` peer-to-peer `BrokerMesh` for stateless cluster coordination.
 //!
-//! Carries sub-millisecond `SubRouteDelta`, `DirectPublish` (QoS 0), `StreamAdvance` (QoS 1/2
-//! and Kafka -> MQTT wakeups), `KickSession` (cross-node ClientID takeover), `AtgAdvance`,
-//! `BindingInvalidate`, `RetainedChanged`, and `$share` control/delivery frames.
+//! Uses a dedicated control channel per peer (isolated from bulk `DirectPublish` traffic) so
+//! subscription route deltas, snapshot resyncs, `KickSession`, and `AtgAdvance` frames are never
+//! starved by QoS 0 data bursts.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,8 +23,9 @@ use crate::cluster::BrokerRegistry;
 use crate::errors::BrokerError;
 use crate::record_batch::MqttRecordMeta;
 
-const MESH_CONNS_PER_PEER: usize = 2;
-const MESH_SEND_QUEUE_CAP: usize = 4096;
+const MESH_DATA_CONNS_PER_PEER: usize = 2;
+const MESH_DATA_QUEUE_CAP: usize = 4096;
+const MESH_CONTROL_QUEUE_CAP: usize = 8192;
 const MAX_MESH_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -38,6 +39,8 @@ const TAG_BINDING_INVALIDATE: u8 = 0x07;
 const TAG_RETAINED_CHANGED: u8 = 0x08;
 const TAG_SHARED_ROUTE_UPDATE: u8 = 0x09;
 const TAG_SHARED_DELIVER: u8 = 0x0A;
+const TAG_SUB_ROUTE_SNAPSHOT_REQ: u8 = 0x0B;
+const TAG_SUB_ROUTE_SNAPSHOT: u8 = 0x0C;
 
 /// Typed peer-to-peer message exchanged over [`BrokerMesh`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,17 @@ pub enum MeshMsg {
         seq: u64,
         crc32: u32,
     },
+    SubRouteSnapshotRequest {
+        requester_broker_id: i32,
+        target_broker_id: i32,
+        target_incarnation_id: u64,
+    },
+    SubRouteSnapshot {
+        broker_id: i32,
+        incarnation_id: u64,
+        seq: u64,
+        filters: Vec<String>,
+    },
     DirectPublish {
         topic: String,
         payload: Bytes,
@@ -65,7 +79,6 @@ pub enum MeshMsg {
         routing_topic: String,
         base_offset: u64,
         next_offset: u64,
-        /// Optional inline `RecordBatch v2` frame for small (`<= 4 KiB`) single-message publishes.
         inline_batch: Option<Bytes>,
     },
     KickSession {
@@ -95,10 +108,23 @@ pub enum MeshMsg {
         topic: String,
         payload: Bytes,
         meta: MqttRecordMeta,
+        stream_origin: Option<(StreamId, u64)>,
     },
 }
 
 impl MeshMsg {
+    /// Returns `true` if this message should travel over the dedicated control channel rather
+    /// than the bulk data shards.
+    #[inline]
+    pub fn is_control(&self) -> bool {
+        !matches!(
+            self,
+            MeshMsg::DirectPublish { .. }
+                | MeshMsg::StreamAdvance { .. }
+                | MeshMsg::SharedDeliver { .. }
+        )
+    }
+
     /// Encode a framed wire message: `[frame_len: u32 BE][msg_type: u8][flags: u8][body...]`.
     pub fn encode_framed(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(64);
@@ -131,6 +157,30 @@ impl MeshMsg {
                 buf.put_u64(*incarnation_id);
                 buf.put_u64(*seq);
                 buf.put_u32(*crc32);
+            }
+            MeshMsg::SubRouteSnapshotRequest {
+                requester_broker_id,
+                target_broker_id,
+                target_incarnation_id,
+            } => {
+                buf.put_u8(TAG_SUB_ROUTE_SNAPSHOT_REQ);
+                buf.put_u8(0);
+                buf.put_i32(*requester_broker_id);
+                buf.put_i32(*target_broker_id);
+                buf.put_u64(*target_incarnation_id);
+            }
+            MeshMsg::SubRouteSnapshot {
+                broker_id,
+                incarnation_id,
+                seq,
+                filters,
+            } => {
+                buf.put_u8(TAG_SUB_ROUTE_SNAPSHOT);
+                buf.put_u8(0);
+                buf.put_i32(*broker_id);
+                buf.put_u64(*incarnation_id);
+                buf.put_u64(*seq);
+                put_string_vec(&mut buf, filters);
             }
             MeshMsg::DirectPublish {
                 topic,
@@ -208,15 +258,20 @@ impl MeshMsg {
                 topic,
                 payload,
                 meta,
+                stream_origin,
             } => {
                 buf.put_u8(TAG_SHARED_DELIVER);
-                buf.put_u8(0);
+                buf.put_u8(u8::from(stream_origin.is_some()));
                 put_str_u16(&mut buf, share_group);
                 put_str_u16(&mut buf, filter);
                 put_str_u16(&mut buf, topic);
                 put_bytes_u32(&mut buf, payload);
                 let meta_bytes = meta.encode();
                 put_bytes_u32(&mut buf, &meta_bytes);
+                if let Some((sid, off)) = stream_origin {
+                    buf.put_u32(sid.0);
+                    buf.put_u64(*off);
+                }
             }
         }
         let body_len = (buf.len() - 4) as u32;
@@ -252,6 +307,17 @@ impl MeshMsg {
                 incarnation_id: take_u64(&mut src)?,
                 seq: take_u64(&mut src)?,
                 crc32: take_u32(&mut src)?,
+            }),
+            TAG_SUB_ROUTE_SNAPSHOT_REQ => Some(MeshMsg::SubRouteSnapshotRequest {
+                requester_broker_id: take_i32(&mut src)?,
+                target_broker_id: take_i32(&mut src)?,
+                target_incarnation_id: take_u64(&mut src)?,
+            }),
+            TAG_SUB_ROUTE_SNAPSHOT => Some(MeshMsg::SubRouteSnapshot {
+                broker_id: take_i32(&mut src)?,
+                incarnation_id: take_u64(&mut src)?,
+                seq: take_u64(&mut src)?,
+                filters: take_string_vec(&mut src)?,
             }),
             TAG_DIRECT_PUBLISH => {
                 let topic = take_str_u16(&mut src)?;
@@ -310,12 +376,20 @@ impl MeshMsg {
                 let payload = take_bytes_u32(&mut src)?;
                 let meta_raw = take_bytes_u32(&mut src)?;
                 let meta = MqttRecordMeta::decode(&meta_raw)?;
+                let stream_origin = if flags != 0 {
+                    let sid = StreamId(take_u32(&mut src)?);
+                    let off = take_u64(&mut src)?;
+                    Some((sid, off))
+                } else {
+                    None
+                };
                 Some(MeshMsg::SharedDeliver {
                     share_group,
                     filter,
                     topic,
                     payload,
                     meta,
+                    stream_origin,
                 })
             }
             _ => None,
@@ -325,82 +399,106 @@ impl MeshMsg {
 
 struct PeerSenderPool {
     addr: String,
-    shards: Vec<mpsc::Sender<Bytes>>,
+    control_tx: mpsc::Sender<Bytes>,
+    data_shards: Vec<mpsc::Sender<Bytes>>,
     rr: AtomicUsize,
 }
 
 impl PeerSenderPool {
     fn spawn(addr: String, shutdown_rx: watch::Receiver<bool>) -> Self {
-        let mut shards = Vec::with_capacity(MESH_CONNS_PER_PEER);
-        for _ in 0..MESH_CONNS_PER_PEER {
-            let (tx, mut rx) = mpsc::channel::<Bytes>(MESH_SEND_QUEUE_CAP);
-            let peer_addr = addr.clone();
-            let mut sd = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let mut stream: Option<TcpStream> = None;
-                loop {
-                    let frame = tokio::select! {
-                        maybe = rx.recv() => match maybe {
-                            Some(f) => f,
-                            None => break,
-                        },
-                        _ = sd.changed() => {
-                            if *sd.borrow() {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    if stream.is_none() {
-                        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer_addr))
-                            .await
-                        {
-                            Ok(Ok(s)) => {
-                                let _ = s.set_nodelay(true);
-                                stream = Some(s);
-                            }
-                            Ok(Err(e)) => {
-                                debug!("mesh connect to {peer_addr} failed: {e}");
-                                continue;
-                            }
-                            Err(_) => {
-                                debug!("mesh connect to {peer_addr} timed out");
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(ref mut s) = stream
-                        && let Err(e) = s.write_all(&frame).await
-                    {
-                        debug!("mesh write to {peer_addr} failed: {e}");
-                        stream = None;
-                        // Retry once on a fresh TCP connection so transient peer restarts don't drop control frames.
-                        if let Ok(Ok(mut fresh)) =
-                            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer_addr))
-                                .await
-                        {
-                            let _ = fresh.set_nodelay(true);
-                            if fresh.write_all(&frame).await.is_ok() {
-                                stream = Some(fresh);
-                            }
-                        }
-                    }
-                }
-            });
-            shards.push(tx);
+        let control_tx =
+            spawn_peer_writer(addr.clone(), MESH_CONTROL_QUEUE_CAP, shutdown_rx.clone());
+        let mut data_shards = Vec::with_capacity(MESH_DATA_CONNS_PER_PEER);
+        for _ in 0..MESH_DATA_CONNS_PER_PEER {
+            data_shards.push(spawn_peer_writer(
+                addr.clone(),
+                MESH_DATA_QUEUE_CAP,
+                shutdown_rx.clone(),
+            ));
         }
-        let _ = shutdown_rx.borrow();
         Self {
             addr,
-            shards,
+            control_tx,
+            data_shards,
             rr: AtomicUsize::new(0),
         }
     }
 
-    fn try_send(&self, frame: Bytes) {
-        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.shards.len();
-        let _ = self.shards[idx].try_send(frame);
+    fn send(&self, frame: Bytes, is_control: bool) {
+        if is_control {
+            if let Err(mpsc::error::TrySendError::Full(f)) = self.control_tx.try_send(frame) {
+                // Control channel saturated: spawn async send so route deltas / kicks aren't dropped.
+                let tx = self.control_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(f).await;
+                });
+            }
+        } else {
+            let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.data_shards.len();
+            if let Err(mpsc::error::TrySendError::Full(f)) = self.data_shards[idx].try_send(frame) {
+                let tx = self.data_shards[idx].clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(f)).await;
+                });
+            }
+        }
     }
+}
+
+fn spawn_peer_writer(
+    peer_addr: String,
+    cap: usize,
+    mut sd: watch::Receiver<bool>,
+) -> mpsc::Sender<Bytes> {
+    let (tx, mut rx) = mpsc::channel::<Bytes>(cap);
+    tokio::spawn(async move {
+        let mut stream: Option<TcpStream> = None;
+        loop {
+            let frame = tokio::select! {
+                maybe = rx.recv() => match maybe {
+                    Some(f) => f,
+                    None => break,
+                },
+                _ = sd.changed() => {
+                    if *sd.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if stream.is_none() {
+                match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer_addr)).await {
+                    Ok(Ok(s)) => {
+                        let _ = s.set_nodelay(true);
+                        stream = Some(s);
+                    }
+                    Ok(Err(e)) => {
+                        debug!("mesh connect to {peer_addr} failed: {e}");
+                        continue;
+                    }
+                    Err(_) => {
+                        debug!("mesh connect to {peer_addr} timed out");
+                        continue;
+                    }
+                }
+            }
+            if let Some(ref mut s) = stream
+                && let Err(e) = s.write_all(&frame).await
+            {
+                debug!("mesh write to {peer_addr} failed: {e}");
+                stream = None;
+                if let Ok(Ok(mut fresh)) =
+                    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer_addr)).await
+                {
+                    let _ = fresh.set_nodelay(true);
+                    if fresh.write_all(&frame).await.is_ok() {
+                        stream = Some(fresh);
+                    }
+                }
+            }
+        }
+    });
+    tx
 }
 
 /// Persistent TCP peer mesh owned by [`crate::BrokerContext`].
@@ -414,7 +512,6 @@ pub struct BrokerMesh {
 }
 
 impl BrokerMesh {
-    /// Start the `BrokerMesh` TCP accept loop on an already-bound `listener`.
     pub fn start(
         listener: TcpListener,
         registry: Arc<BrokerRegistry>,
@@ -468,17 +565,14 @@ impl BrokerMesh {
         self.local_addr
     }
 
-    /// Subscribe to inbound [`MeshMsg`] frames delivered from peer brokers (or self-published).
     pub fn subscribe(&self) -> broadcast::Receiver<MeshMsg> {
         self.inbound_tx.subscribe()
     }
 
-    /// Deliver a [`MeshMsg`] directly to local subscribers (bypassing TCP loopback).
     pub fn dispatch_local(&self, msg: MeshMsg) {
         let _ = self.inbound_tx.send(msg);
     }
 
-    /// Send `msg` to a specific `broker_id` (if it is the local broker, dispatches in-process).
     pub fn send_to_broker(&self, broker_id: i32, msg: &MeshMsg) {
         if broker_id == self.registry.local().broker_id {
             let _ = self.inbound_tx.send(msg.clone());
@@ -491,13 +585,13 @@ impl BrokerMesh {
             return;
         };
         let frame = msg.encode_framed();
-        self.send_frame_to_addr(broker_id, addr, frame);
+        self.send_frame_to_addr(broker_id, addr, frame, msg.is_control());
     }
 
-    /// Broadcast `msg` to all live peer brokers (excluding self).
     pub fn broadcast_peers(&self, msg: &MeshMsg) {
         let local_id = self.registry.local().broker_id;
         let peers = self.registry.live_brokers();
+        let is_control = msg.is_control();
         let mut encoded: Option<Bytes> = None;
         for peer in peers {
             if peer.broker_id == local_id {
@@ -507,16 +601,15 @@ impl BrokerMesh {
                 continue;
             };
             let frame = encoded.get_or_insert_with(|| msg.encode_framed()).clone();
-            self.send_frame_to_addr(peer.broker_id, addr, frame);
+            self.send_frame_to_addr(peer.broker_id, addr, frame, is_control);
         }
     }
 
-    /// Drop cached TCP senders for a dead or restarted broker.
     pub fn evict_peer(&self, broker_id: i32) {
         self.peers.lock().remove(&broker_id);
     }
 
-    fn send_frame_to_addr(&self, broker_id: i32, addr: String, frame: Bytes) {
+    fn send_frame_to_addr(&self, broker_id: i32, addr: String, frame: Bytes, is_control: bool) {
         let mut guard = self.peers.lock();
         let needs_replace = guard.get(&broker_id).is_none_or(|p| p.addr != addr);
         if needs_replace {
@@ -524,7 +617,7 @@ impl BrokerMesh {
             guard.insert(broker_id, pool);
         }
         if let Some(pool) = guard.get(&broker_id) {
-            pool.try_send(frame);
+            pool.send(frame, is_control);
         }
     }
 
@@ -670,12 +763,24 @@ mod tests {
                 seq: 7,
                 crc32: 0xDEAD_BEEF,
             },
+            MeshMsg::SubRouteSnapshotRequest {
+                requester_broker_id: 1,
+                target_broker_id: 2,
+                target_incarnation_id: 99,
+            },
+            MeshMsg::SubRouteSnapshot {
+                broker_id: 2,
+                incarnation_id: 99,
+                seq: 8,
+                filters: vec!["a/#".into(), "b/+".into()],
+            },
             MeshMsg::DirectPublish {
                 topic: "sensors/f1/temp".into(),
                 payload: Bytes::from_static(b"22.5"),
                 meta: MqttRecordMeta {
                     qos: 0,
                     retain: false,
+                    publisher_client_id: Some("pub-1".into()),
                     ..Default::default()
                 },
             },
@@ -711,6 +816,7 @@ mod tests {
                 topic: "jobs/1".into(),
                 payload: Bytes::from_static(b"ok"),
                 meta: MqttRecordMeta::default(),
+                stream_origin: Some((StreamId(7), 99)),
             },
         ];
 

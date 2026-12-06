@@ -75,6 +75,7 @@ pub mod reason {
     pub const IMPLEMENTATION_SPECIFIC_ERROR: u8 = 0x83;
     pub const UNSUPPORTED_PROTOCOL_VERSION: u8 = 0x84;
     pub const CLIENT_IDENTIFIER_NOT_VALID: u8 = 0x85;
+    pub const NOT_AUTHORIZED: u8 = 0x87;
     pub const KEEP_ALIVE_TIMEOUT: u8 = 0x8D;
     pub const SESSION_TAKEN_OVER: u8 = 0x8E;
     pub const TOPIC_FILTER_INVALID: u8 = 0x8F;
@@ -223,7 +224,13 @@ pub struct PublishProperties {
 }
 
 impl PublishProperties {
-    pub fn to_record_meta(&self, qos: QoS, retain: bool, now_ms: u64) -> MqttRecordMeta {
+    pub fn to_record_meta(
+        &self,
+        qos: QoS,
+        retain: bool,
+        now_ms: u64,
+        publisher_client_id: Option<String>,
+    ) -> MqttRecordMeta {
         let expiry_at_ms = self
             .message_expiry_interval
             .map(|secs| now_ms.saturating_add((secs as u64).saturating_mul(1000)));
@@ -236,6 +243,7 @@ impl PublishProperties {
             response_topic: self.response_topic.clone(),
             correlation_data: self.correlation_data.clone(),
             user_properties: self.user_properties.clone(),
+            publisher_client_id,
         }
     }
 

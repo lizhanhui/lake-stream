@@ -1,4 +1,4 @@
-//! Session lease acquisition, persistent session restore, coalesced cursor flush, and disconnect teardown.
+//! Session lease acquisition, persistent session restore, monotonic cursor flush, and disconnect teardown.
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +10,7 @@ use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use bytes::Bytes;
 use common::types::StreamId;
 use kv_store::KvWriteOp;
-use kv_store::chunk::put_chunked_payload;
+use kv_store::chunk::{PayloadRef, delete_chunked_payload, put_chunked_payload};
 use tokio::sync::mpsc;
 
 use crate::codec::{
@@ -19,6 +19,7 @@ use crate::codec::{
 use crate::keys::{
     CursorState, DurableSub, InflightOut, InflightStep, MqttKeyspace, SessionLease, WillRecord,
 };
+use crate::retained::scan_all_prefix;
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 use crate::tailer::replay_stream_for_session;
 use crate::will::purge_session_keys;
@@ -40,14 +41,11 @@ pub(super) async fn acquire_session_lease(
 ) -> Result<LeaseAcquireResult, BrokerError> {
     let local = rt.ctx.registry.local();
     let now_ms = unix_now_ms();
+    let will_chunk_prefix = rt.ks.will_chunk_prefix();
 
     let prepared_will = if let Some(ref w) = connect.will {
-        let payload_ref = put_chunked_payload(
-            rt.ctx.kv.as_ref(),
-            &rt.ks.will_chunk_prefix(),
-            w.payload.clone(),
-        )
-        .await?;
+        let payload_ref =
+            put_chunked_payload(rt.ctx.kv.as_ref(), &will_chunk_prefix, w.payload.clone()).await?;
         let expiry_at_ms = w
             .message_expiry_interval_secs
             .map(|s| now_ms.saturating_add((s as u64) * 1000));
@@ -60,97 +58,130 @@ pub(super) async fn acquire_session_lease(
             response_topic: w.response_topic.clone(),
             correlation_data: w.correlation_data.clone(),
             user_properties: w.user_properties.clone(),
+            publisher_client_id: Some(client_id.to_string()),
         };
         Some((w.delay_interval_secs, w.topic.clone(), meta, payload_ref))
     } else {
         None
     };
 
-    for _attempt in 0..8 {
-        let mut txn = rt.ctx.kv.begin_txn().await?;
-        let lease_key = rt.ks.session_lease(client_id);
-        let old_lease = txn
-            .get(&lease_key)
-            .await?
-            .and_then(|raw| SessionLease::decode(&raw));
+    let res: Result<(LeaseAcquireResult, Option<PayloadRef>), BrokerError> = async {
+        for _attempt in 0..8 {
+            let mut txn = rt.ctx.kv.begin_txn().await?;
+            let lease_key = rt.ks.session_lease(client_id);
+            let old_lease = txn
+                .get(&lease_key)
+                .await?
+                .and_then(|raw| SessionLease::decode(&raw));
 
-        let (new_epoch, previous_live_owner, prev_disconnected_at, session_present) =
-            match old_lease {
-                Some(old) => {
-                    let old_idx =
-                        rt.ks
-                            .session_by_broker(old.broker_id, old.incarnation_id, client_id);
-                    txn.delete(&old_idx).await?;
-                    let live_owner = old.connected.then_some((old.broker_id, old.session_epoch));
-                    let expired = !old.connected
-                        && old.expiry_secs < u32::MAX
-                        && old.disconnected_at_ms > 0
-                        && now_ms.saturating_sub(old.disconnected_at_ms)
-                            >= (old.expiry_secs as u64) * 1000;
-                    let present =
-                        !connect.clean_start && !expired && (old.connected || old.expiry_secs > 0);
-                    (
-                        old.session_epoch + 1,
-                        live_owner,
-                        old.disconnected_at_ms,
-                        present,
-                    )
-                }
-                None => (1, None, now_ms, false),
-            };
+            let (new_epoch, previous_live_owner, prev_disconnected_at, session_present) =
+                match old_lease {
+                    Some(old) => {
+                        let old_idx =
+                            rt.ks
+                                .session_by_broker(old.broker_id, old.incarnation_id, client_id);
+                        txn.delete(&old_idx).await?;
+                        let live_owner =
+                            old.connected.then_some((old.broker_id, old.session_epoch));
+                        let expired = !old.connected
+                            && old.expiry_secs < u32::MAX
+                            && old.disconnected_at_ms > 0
+                            && now_ms.saturating_sub(old.disconnected_at_ms)
+                                >= (old.expiry_secs as u64) * 1000;
+                        let present = !connect.clean_start
+                            && !expired
+                            && (old.connected || old.expiry_secs > 0);
+                        (
+                            old.session_epoch + 1,
+                            live_owner,
+                            old.disconnected_at_ms,
+                            present,
+                        )
+                    }
+                    None => (1, None, now_ms, false),
+                };
 
-        let new_lease = SessionLease {
-            session_epoch: new_epoch,
-            broker_id: local.broker_id,
-            incarnation_id: local.incarnation_id,
-            conn_id,
-            connected: true,
-            expiry_secs: connect.session_expiry_interval,
-            disconnected_at_ms: 0,
-        };
-        txn.put(lease_key, new_lease.encode()).await?;
-        txn.put(
-            rt.ks
-                .session_by_broker(local.broker_id, local.incarnation_id, client_id),
-            Bytes::new(),
-        )
-        .await?;
-
-        let will_key = rt.ks.will_data(client_id);
-        if let Some((delay_secs, ref topic, ref meta, ref payload_ref)) = prepared_will {
-            let will_rec = WillRecord {
+            let new_lease = SessionLease {
                 session_epoch: new_epoch,
-                delay_secs,
-                topic: topic.clone(),
-                meta: meta.clone(),
-                payload_ref: payload_ref.clone(),
+                broker_id: local.broker_id,
+                incarnation_id: local.incarnation_id,
+                conn_id,
+                connected: true,
+                expiry_secs: connect.session_expiry_interval,
+                disconnected_at_ms: 0,
             };
-            txn.put(will_key, will_rec.encode()).await?;
-        } else {
-            txn.delete(&will_key).await?;
-        }
+            txn.put(lease_key, new_lease.encode()).await?;
+            txn.put(
+                rt.ks
+                    .session_by_broker(local.broker_id, local.incarnation_id, client_id),
+                Bytes::new(),
+            )
+            .await?;
 
-        match txn.commit().await {
-            Ok(()) => {
-                if !session_present {
-                    purge_non_will_session_state(&rt.ctx, &rt.ks, client_id).await?;
-                }
-                return Ok(LeaseAcquireResult {
+            // Capture any previous chunked Will ref so we delete its old chunks after commit.
+            let will_key = rt.ks.will_data(client_id);
+            let old_will_ref = txn
+                .get(&will_key)
+                .await?
+                .and_then(|raw| WillRecord::decode(&raw))
+                .map(|w| w.payload_ref);
+
+            if let Some((delay_secs, ref topic, ref meta, ref payload_ref)) = prepared_will {
+                let will_rec = WillRecord {
                     session_epoch: new_epoch,
-                    session_present,
-                    previous_live_owner,
-                    previous_disconnected_at_ms: prev_disconnected_at,
-                });
+                    delay_secs,
+                    topic: topic.clone(),
+                    meta: meta.clone(),
+                    payload_ref: payload_ref.clone(),
+                };
+                txn.put(will_key, will_rec.encode()).await?;
+            } else {
+                txn.delete(&will_key).await?;
             }
-            Err(e) if e.is_conflict() => continue,
-            Err(e) => return Err(e.into()),
+
+            match txn.commit().await {
+                Ok(()) => {
+                    if !session_present {
+                        purge_non_will_session_state(&rt.ctx, &rt.ks, client_id).await?;
+                    }
+                    return Ok((
+                        LeaseAcquireResult {
+                            session_epoch: new_epoch,
+                            session_present,
+                            previous_live_owner,
+                            previous_disconnected_at_ms: prev_disconnected_at,
+                        },
+                        old_will_ref,
+                    ));
+                }
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        broker_core::errors::InternalSnafu {
+            message: format!("session lease conflict retries exhausted for '{client_id}'"),
+        }
+        .fail()
+    }
+    .await;
+
+    match res {
+        Ok((lease_res, old_will_ref)) => {
+            if let Some(prev_ref) = old_will_ref {
+                let _ =
+                    delete_chunked_payload(rt.ctx.kv.as_ref(), &will_chunk_prefix, &prev_ref).await;
+            }
+            Ok(lease_res)
+        }
+        Err(e) => {
+            // Lease transaction failed: clean up any newly written Will chunks to avoid orphans.
+            if let Some((_, _, _, ref new_ref)) = prepared_will {
+                let _ =
+                    delete_chunked_payload(rt.ctx.kv.as_ref(), &will_chunk_prefix, new_ref).await;
+            }
+            Err(e)
         }
     }
-
-    broker_core::errors::InternalSnafu {
-        message: format!("session lease conflict retries exhausted for '{client_id}'"),
-    }
-    .fail()
 }
 
 async fn purge_non_will_session_state(
@@ -162,10 +193,11 @@ async fn purge_non_will_session_state(
     for prefix in [
         ks.session_sub_prefix(client_id),
         ks.session_cursor_prefix(client_id),
+        ks.session_filter_floor_prefix(client_id),
         ks.session_inflight_prefix(client_id),
         ks.session_qos2_in_prefix(client_id),
     ] {
-        let pairs = ctx.kv.scan_prefix(&prefix, 65_536).await?;
+        let pairs = scan_all_prefix(ctx.kv.as_ref(), &prefix, 1024).await?;
         for (k, _) in pairs {
             ops.push(KvWriteOp::Delete { key: k.to_vec() });
         }
@@ -185,13 +217,14 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
 ) -> Result<(), BrokerError> {
     let cur_prefix = rt.ks.session_cursor_prefix(&state.client_id);
     let mut saved_cursors: HashMap<StreamId, u64> = HashMap::new();
-    for (k, v) in rt.ctx.kv.scan_prefix(&cur_prefix, 65_536).await? {
+    for (k, v) in scan_all_prefix(rt.ctx.kv.as_ref(), &cur_prefix, 1024).await? {
         if let Some(rest) = k.strip_prefix(cur_prefix.as_slice())
             && rest.len() == 4
             && let Some(cs) = CursorState::decode(&v)
         {
             let sid = StreamId(u32::from_be_bytes(rest.try_into().unwrap()));
             saved_cursors.insert(sid, cs.ack_offset);
+            state.known_cursors.insert(sid, cs.ack_offset);
             state
                 .delivered_offsets
                 .entry(sid)
@@ -201,7 +234,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     }
 
     let inf_prefix = rt.ks.session_inflight_prefix(&state.client_id);
-    for (k, v) in rt.ctx.kv.scan_prefix(&inf_prefix, 65_536).await? {
+    for (k, v) in scan_all_prefix(rt.ctx.kv.as_ref(), &inf_prefix, 1024).await? {
         if let Some(rest) = k.strip_prefix(inf_prefix.as_slice())
             && rest.len() == 2
             && let Some(inf) = InflightOut::decode(&v)
@@ -228,7 +261,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                     .delivered_offsets
                     .entry(sid)
                     .or_default()
-                    .mark_if_unseen(inf.offset);
+                    .mark_delivered(inf.offset);
             }
             state.inflight_out.insert(pkt_id, inf);
             if pkt_id >= state.next_packet_id {
@@ -238,7 +271,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     }
 
     let sub_prefix = rt.ks.session_sub_prefix(&state.client_id);
-    let sub_pairs = rt.ctx.kv.scan_prefix(&sub_prefix, 65_536).await?;
+    let sub_pairs = scan_all_prefix(rt.ctx.kv.as_ref(), &sub_prefix, 1024).await?;
     let mut catchup_tasks = Vec::new();
     for (k, v) in sub_pairs {
         let Some(rest) = k.strip_prefix(sub_prefix.as_slice()) else {
@@ -284,7 +317,20 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         let max_qos = QoS::from_u8(dsub.max_qos).unwrap_or(QoS::AtLeastOnce);
         let sub_ids: Vec<u32> = dsub.sub_id.into_iter().collect();
         for (sid, fallback_topic) in streams {
-            let from_offset = if let Some(&cur) = saved_cursors.get(&sid) {
+            let filter_floor = rt
+                .ctx
+                .kv
+                .get(
+                    &rt.ks
+                        .session_filter_floor(&state.client_id, filter.as_str(), sid),
+                )
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| CursorState::decode(&v))
+                .map(|cs| cs.ack_offset)
+                .unwrap_or(0);
+            let base_offset = if let Some(&cur) = saved_cursors.get(&sid) {
                 cur
             } else if disconnected_at_ms > 0 {
                 match rt
@@ -299,8 +345,9 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             } else {
                 0
             };
+            let from_offset = base_offset.max(filter_floor);
 
-            let end_cursor = replay_stream_for_session(
+            let _ = replay_stream_for_session(
                 &rt.ctx,
                 sid,
                 fallback_topic.as_deref(),
@@ -312,15 +359,13 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                 delivery_tx,
             )
             .await;
-            if end_cursor > from_offset {
-                saved_cursors.insert(sid, end_cursor);
-            }
         }
     }
 
     Ok(())
 }
 
+/// Record a monotonic per-stream cursor advance (never rewinding below `known_cursors[sid]`).
 pub(super) async fn record_cursor_advance(
     rt: &MqttRuntime,
     state: &mut SessionState,
@@ -330,7 +375,11 @@ pub(super) async fn record_cursor_advance(
     if state.session_expiry_secs == 0 {
         return;
     }
-    let entry = state.pending_cursors.entry(stream_id).or_insert(0);
+    let known = state.known_cursors.get(&stream_id).copied().unwrap_or(0);
+    if next_offset <= known {
+        return;
+    }
+    let entry = state.pending_cursors.entry(stream_id).or_insert(known);
     if next_offset > *entry {
         *entry = next_offset;
         state.pending_cursor_acks += 1;
@@ -355,18 +404,25 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
     }
 
     let now_ms = unix_now_ms();
-    let ops: Vec<KvWriteOp> = drained
-        .into_iter()
-        .map(|(sid, ack_offset)| KvWriteOp::Put {
+    let mut ops = Vec::with_capacity(drained.len());
+    for (sid, ack_offset) in drained {
+        let known = state.known_cursors.get(&sid).copied().unwrap_or(0);
+        if ack_offset <= known {
+            continue;
+        }
+        state.known_cursors.insert(sid, ack_offset);
+        ops.push(KvWriteOp::Put {
             key: rt.ks.session_cursor(&state.client_id, sid),
             value: CursorState {
                 ack_offset,
                 updated_at_ms: now_ms,
             }
             .encode(),
-        })
-        .collect();
-    let _ = rt.ctx.kv.write_batch(ops).await;
+        });
+    }
+    if !ops.is_empty() {
+        let _ = rt.ctx.kv.write_batch(ops).await;
+    }
 }
 
 pub(super) async fn cleanup_disconnect(
@@ -378,7 +434,8 @@ pub(super) async fn cleanup_disconnect(
 ) {
     let local = rt.ctx.registry.local();
     let now_ms = unix_now_ms();
-    let mut should_fire_will_now = false;
+    let mut immediate_will_due_key: Option<Vec<u8>> = None;
+    let mut old_will_ref_to_delete: Option<PayloadRef> = None;
 
     for _attempt in 0..5 {
         let Ok(mut txn) = rt.ctx.kv.begin_txn().await else {
@@ -404,23 +461,31 @@ pub(super) async fn cleanup_disconnect(
         let _ = txn.delete(&idx_key).await;
 
         let will_key = rt.ks.will_data(client_id);
+        immediate_will_due_key = None;
+        old_will_ref_to_delete = None;
+
         if clean_disconnect {
+            if let Ok(Some(will_raw)) = txn.get(&will_key).await
+                && let Some(will) = WillRecord::decode(&will_raw)
+            {
+                old_will_ref_to_delete = Some(will.payload_ref);
+            }
             let _ = txn.delete(&will_key).await;
         } else if let Ok(Some(will_raw)) = txn.get(&will_key).await
             && let Some(will) = WillRecord::decode(&will_raw)
             && will.session_epoch == session_epoch
         {
             let effective_delay = will.delay_secs.min(session_expiry_secs);
+            let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
+            let due_key = rt.ks.will_due(fire_at, client_id);
+            let _ = txn
+                .put(
+                    due_key.clone(),
+                    Bytes::copy_from_slice(&session_epoch.to_be_bytes()),
+                )
+                .await;
             if effective_delay == 0 {
-                should_fire_will_now = true;
-            } else {
-                let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
-                let _ = txn
-                    .put(
-                        rt.ks.will_due(fire_at, client_id),
-                        Bytes::copy_from_slice(&session_epoch.to_be_bytes()),
-                    )
-                    .await;
+                immediate_will_due_key = Some(due_key);
             }
         }
 
@@ -446,14 +511,29 @@ pub(super) async fn cleanup_disconnect(
         }
     }
 
-    if should_fire_will_now {
-        let _ = rt
-            .will_coord
-            .fire_will_if_epoch_matches(client_id, session_epoch)
-            .await;
+    if let Some(prev_ref) = old_will_ref_to_delete {
+        let _ =
+            delete_chunked_payload(rt.ctx.kv.as_ref(), &rt.ks.will_chunk_prefix(), &prev_ref).await;
     }
 
-    if session_expiry_secs == 0 {
+    let mut will_pending = false;
+    if let Some(due_key) = immediate_will_due_key {
+        match rt
+            .will_coord
+            .fire_will_if_epoch_matches(client_id, session_epoch)
+            .await
+        {
+            Ok(_) => {
+                let _ = rt.ctx.kv.delete(&due_key).await;
+            }
+            Err(_) => {
+                // Leave `will/data` + `will/due` intact for controller sweeper retry!
+                will_pending = true;
+            }
+        }
+    }
+
+    if session_expiry_secs == 0 && !will_pending {
         let _ = purge_session_keys(&rt.ctx, &rt.ks, client_id).await;
     }
 }

@@ -13,11 +13,14 @@ use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use bytes::Bytes;
 use common::types::StreamId;
 use kv_store::KvWriteOp;
+use log::warn;
 use parking_lot::RwLock;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::QoS;
+
+const RELIABLE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outbound delivery pushed to one local `SessionActor`.
 #[derive(Debug, Clone)]
@@ -29,6 +32,7 @@ pub struct SessionDelivery {
     pub retain_as_published: bool,
     pub sub_ids: Vec<u32>,
     pub stream_origin: Option<(StreamId, u64)>,
+    pub share_group: Option<(String, String)>,
     pub publisher_client_id: Option<String>,
 }
 
@@ -132,8 +136,6 @@ impl LocalTrieNode {
     }
 }
 
-/// Merged match per local `client_id` (MQTT 5.0 §3.3.4: overlapping subscriptions deliver one
-/// message at maximum granted QoS, carrying all matching `SubscriptionIdentifier`s).
 pub struct MatchedLocalSub {
     pub sub: LocalSubscriber,
     pub max_qos: QoS,
@@ -182,13 +184,9 @@ struct SharedGroupEntry {
 struct LocalSubState {
     standard_root: LocalTrieNode,
     dollar_root: LocalTrieNode,
-    /// `filter -> local subscriber count` (for 0->1 and 1->0 aggregation to ClusterSubRouter).
     refcounts: HashMap<String, u32>,
-    /// `client_id -> set of raw filter strings` (for fast cleanup on disconnect).
     by_client: HashMap<String, Vec<String>>,
-    /// `(share_group, inner_filter) -> local members`.
     shared_groups: HashMap<(String, String), SharedGroupEntry>,
-    /// Pending route delta awaiting 5ms batch persistence to KvStore.
     pending_kv_adds: Vec<String>,
     pending_kv_removes: Vec<String>,
 }
@@ -209,7 +207,6 @@ impl LocalSubTrie {
         })
     }
 
-    /// Spawn the `5ms` KV checkpoint batcher and `5s` anti-entropy `SubRouteDigest` broadcaster.
     pub fn spawn_background(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -227,15 +224,7 @@ impl LocalSubTrie {
                         me.flush_kv_route_deltas().await;
                     }
                     _ = digest_tick.tick() => {
-                        let local = me.ctx.registry.local();
-                        let crc32 = me.ctx.sub_router.broker_route_digest(local.broker_id, local.incarnation_id);
-                        let seq = me.route_seq.load(Ordering::Relaxed);
-                        me.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDigest {
-                            broker_id: local.broker_id,
-                            incarnation_id: local.incarnation_id,
-                            seq,
-                            crc32,
-                        });
+                        me.broadcast_route_digest();
                     }
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -248,7 +237,25 @@ impl LocalSubTrie {
         })
     }
 
-    async fn flush_kv_route_deltas(&self) {
+    /// Broadcast this broker's current authoritative route CRC32 digest to peers.
+    pub fn broadcast_route_digest(&self) {
+        let local = self.ctx.registry.local();
+        let crc32 = self
+            .ctx
+            .sub_router
+            .broker_route_digest(local.broker_id, local.incarnation_id);
+        let seq = self.route_seq.load(Ordering::Relaxed);
+        self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDigest {
+            broker_id: local.broker_id,
+            incarnation_id: local.incarnation_id,
+            seq,
+            crc32,
+        });
+    }
+
+    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to `KvStore`, re-queuing on transient
+    /// failure so lost KV checkpoints are retried on the next tick instead of discarded.
+    pub async fn flush_kv_route_deltas(&self) {
         let (adds, removes) = {
             let mut st = self.state.write();
             if st.pending_kv_adds.is_empty() && st.pending_kv_removes.is_empty() {
@@ -264,7 +271,7 @@ impl LocalSubTrie {
             .ctx
             .broker_route_kv_prefix(local.broker_id, local.incarnation_id);
         let mut ops = Vec::with_capacity(adds.len() + removes.len());
-        for f in adds {
+        for f in &adds {
             let mut k = prefix.clone();
             k.extend_from_slice(f.as_bytes());
             ops.push(KvWriteOp::Put {
@@ -272,15 +279,31 @@ impl LocalSubTrie {
                 value: Bytes::new(),
             });
         }
-        for f in removes {
+        for f in &removes {
             let mut k = prefix.clone();
             k.extend_from_slice(f.as_bytes());
             ops.push(KvWriteOp::Delete { key: k });
         }
-        let _ = self.ctx.kv.write_batch(ops).await;
+        if let Err(e) = self.ctx.kv.write_batch(ops).await {
+            warn!(
+                "failed to flush {} MQTT sub route delta(s) to KvStore (will retry): {e}",
+                adds.len() + removes.len()
+            );
+            let mut st = self.state.write();
+            // Re-queue only filters whose current in-memory refcount still agrees with the op.
+            for f in adds {
+                if st.refcounts.contains_key(&f) && !st.pending_kv_adds.contains(&f) {
+                    st.pending_kv_adds.push(f);
+                }
+            }
+            for f in removes {
+                if !st.refcounts.contains_key(&f) && !st.pending_kv_removes.contains(&f) {
+                    st.pending_kv_removes.push(f);
+                }
+            }
+        }
     }
 
-    /// Add or update a local subscription (handles both normal filters and `$share/{group}/{filter}`).
     pub fn subscribe(
         &self,
         raw_filter: &str,
@@ -312,6 +335,9 @@ impl LocalSubTrie {
                 }
                 new_count
             };
+            self.ctx
+                .sub_router
+                .set_live_incarnation(local.broker_id, local.incarnation_id);
             self.ctx.sub_router.update_shared_weight(
                 local.broker_id,
                 local.incarnation_id,
@@ -360,6 +386,9 @@ impl LocalSubTrie {
             let added = vec![raw_filter.to_string()];
             self.ctx
                 .sub_router
+                .set_live_incarnation(local.broker_id, local.incarnation_id);
+            self.ctx
+                .sub_router
                 .apply_delta(local.broker_id, local.incarnation_id, &added, &[]);
             let seq = self.route_seq.fetch_add(1, Ordering::AcqRel) + 1;
             self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDelta {
@@ -373,7 +402,6 @@ impl LocalSubTrie {
         Ok(())
     }
 
-    /// Remove one filter for `client_id`. Returns `true` if the subscription existed.
     pub fn unsubscribe(&self, client_id: &str, raw_filter: &str) -> bool {
         let local = self.ctx.registry.local();
         if let Ok(Some((group, inner))) = parse_shared_subscription(raw_filter) {
@@ -469,14 +497,12 @@ impl LocalSubTrie {
         existed
     }
 
-    /// Remove all local in-memory subscriptions for `client_id` (on socket disconnect or takeover).
     pub fn unsubscribe_all(&self, client_id: &str) {
         let filters: Vec<String> = {
             let mut st = self.state.write();
             st.by_client.remove(client_id).unwrap_or_default()
         };
         for f in filters {
-            // Re-insert briefly into by_client? No — unsubscribe removes directly if we remove cleanly.
             self.remove_filter_entry_unchecked(client_id, &f);
         }
     }
@@ -553,28 +579,15 @@ impl LocalSubTrie {
         }
     }
 
-    /// Deliver a matching publish to every local subscriber on this broker.
-    pub fn fanout_local(
+    /// Best-effort non-blocking fan-out for QoS 0 (`DirectPublish`).
+    pub fn fanout_local_qos0(
         &self,
         topic: &str,
         payload: Bytes,
         meta: &MqttRecordMeta,
-        stream_origin: Option<(StreamId, u64)>,
         publisher_client_id: Option<&str>,
     ) {
-        if topic.is_empty() {
-            return;
-        }
-        let segments: Vec<&str> = topic.split('/').collect();
-        let mut matched: HashMap<String, MatchedLocalSub> = HashMap::new();
-        {
-            let st = self.state.read();
-            if topic.starts_with('$') {
-                st.dollar_root.match_segments(&segments, 0, &mut matched);
-            } else {
-                st.standard_root.match_segments(&segments, 0, &mut matched);
-            }
-        }
+        let matched = self.collect_matched(topic);
         if matched.is_empty() {
             return;
         }
@@ -592,23 +605,103 @@ impl LocalSubTrie {
                 granted_qos: m.max_qos.min_qos(msg_qos),
                 retain_as_published: m.retain_as_published,
                 sub_ids: m.sub_ids,
-                stream_origin,
+                stream_origin: None,
+                share_group: None,
                 publisher_client_id: publisher_client_id.map(str::to_string),
             };
             let _ = m.sub.tx.try_send(delivery);
         }
     }
 
-    /// Deliver one shared-subscription message to a single local group member via round-robin.
-    pub fn deliver_shared_local(
+    /// Backpressure-aware reliable fan-out for durable QoS 1/2 stream entries.
+    ///
+    /// Returns `true` if every active matching QoS 1/2 subscriber accepted the delivery (either
+    /// immediately or after awaiting channel capacity), so the caller marks the offset seen ONLY
+    /// AFTER delivery is queued (never dropping QoS 1/2 on a full channel!).
+    pub async fn fanout_local_reliable(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        meta: &MqttRecordMeta,
+        stream_origin: Option<(StreamId, u64)>,
+        publisher_client_id: Option<&str>,
+    ) -> bool {
+        let matched = self.collect_matched(topic);
+        if matched.is_empty() {
+            return true;
+        }
+        let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
+        let mut all_delivered = true;
+        let mut backpressured = Vec::new();
+
+        for (_, m) in matched {
+            if m.all_no_local
+                && publisher_client_id.is_some_and(|pub_cid| pub_cid == m.sub.client_id)
+            {
+                continue;
+            }
+            let granted = m.max_qos.min_qos(msg_qos);
+            let delivery = SessionDelivery {
+                topic: topic.to_string(),
+                payload: payload.clone(),
+                meta: meta.clone(),
+                granted_qos: granted,
+                retain_as_published: m.retain_as_published,
+                sub_ids: m.sub_ids,
+                stream_origin,
+                share_group: None,
+                publisher_client_id: publisher_client_id.map(str::to_string),
+            };
+            match m.sub.tx.try_send(delivery) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(d)) => {
+                    if granted != QoS::AtMostOnce {
+                        backpressured.push((m.sub.tx, d));
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+
+        for (tx, delivery) in backpressured {
+            match tokio::time::timeout(RELIABLE_DELIVERY_TIMEOUT, tx.send(delivery)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_closed)) => {}
+                Err(_timeout) => {
+                    all_delivered = false;
+                }
+            }
+        }
+        all_delivered
+    }
+
+    fn collect_matched(&self, topic: &str) -> HashMap<String, MatchedLocalSub> {
+        let mut matched = HashMap::new();
+        if topic.is_empty() {
+            return matched;
+        }
+        let segments: Vec<&str> = topic.split('/').collect();
+        let st = self.state.read();
+        if topic.starts_with('$') {
+            st.dollar_root.match_segments(&segments, 0, &mut matched);
+        } else {
+            st.standard_root.match_segments(&segments, 0, &mut matched);
+        }
+        matched
+    }
+
+    /// Deliver one shared-subscription message to a single local group member via round-robin,
+    /// applying backpressure for QoS 1/2 and failing over to another local member if a socket closed.
+    pub async fn deliver_shared_local(
         &self,
         share_group: &str,
         filter: &str,
         topic: &str,
         payload: Bytes,
         meta: &MqttRecordMeta,
+        stream_origin: Option<(StreamId, u64)>,
     ) {
-        let chosen = {
+        let candidates: Vec<LocalSubscriber> = {
             let mut st = self.state.write();
             let key = (share_group.to_string(), filter.to_string());
             let Some(entry) = st.shared_groups.get_mut(&key) else {
@@ -617,21 +710,38 @@ impl LocalSubTrie {
             if entry.members.is_empty() {
                 return;
             }
-            let idx = entry.rr_cursor % entry.members.len();
+            let n = entry.members.len();
+            let start = entry.rr_cursor % n;
             entry.rr_cursor = entry.rr_cursor.wrapping_add(1);
-            entry.members[idx].clone()
+            (0..n)
+                .map(|i| entry.members[(start + i) % n].clone())
+                .collect()
         };
+
         let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
-        let delivery = SessionDelivery {
-            topic: topic.to_string(),
-            payload,
-            meta: meta.clone(),
-            granted_qos: chosen.max_qos.min_qos(msg_qos),
-            retain_as_published: chosen.retain_as_published,
-            sub_ids: chosen.sub_id.into_iter().collect(),
-            stream_origin: None,
-            publisher_client_id: None,
-        };
-        let _ = chosen.tx.try_send(delivery);
+        for chosen in candidates {
+            let granted = chosen.max_qos.min_qos(msg_qos);
+            let delivery = SessionDelivery {
+                topic: topic.to_string(),
+                payload: payload.clone(),
+                meta: meta.clone(),
+                granted_qos: granted,
+                retain_as_published: chosen.retain_as_published,
+                sub_ids: chosen.sub_id.into_iter().collect(),
+                stream_origin,
+                share_group: Some((share_group.to_string(), filter.to_string())),
+                publisher_client_id: meta.publisher_client_id.clone(),
+            };
+            if granted == QoS::AtMostOnce {
+                if chosen.tx.try_send(delivery).is_ok() {
+                    return;
+                }
+            } else if tokio::time::timeout(RELIABLE_DELIVERY_TIMEOUT, chosen.tx.send(delivery))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                return;
+            }
+        }
     }
 }

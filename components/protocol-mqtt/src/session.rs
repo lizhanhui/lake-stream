@@ -3,7 +3,7 @@
 mod handlers;
 mod lifecycle;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +33,7 @@ use self::lifecycle::{
     acquire_session_lease, cleanup_disconnect, flush_pending_cursors, restore_persistent_session,
 };
 
-const DELIVERY_CHANNEL_CAP: usize = 2048;
+pub const DELIVERY_CHANNEL_CAP: usize = 2048;
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const CURSOR_FLUSH_BATCH_COUNT: usize = 64;
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,13 +95,21 @@ pub(super) struct SessionState {
     pub(super) session_epoch: u64,
     pub(super) session_expiry_secs: u32,
     pub(super) keep_alive_secs: u16,
+    /// Client-advertised MQTT v5 `Receive Maximum` (max unacked QoS 1/2 outbound packets).
+    pub(super) peer_receive_maximum: usize,
     pub(super) next_packet_id: u16,
     pub(super) inflight_out: HashMap<u16, InflightOut>,
+    /// Shared-subscription group metadata for currently inflight outbound packet IDs.
+    pub(super) inflight_share_meta: HashMap<u16, (String, String, StreamId, u64)>,
+    /// Highest monotonically persisted or seeded cursor per stream (prevents rewinding).
+    pub(super) known_cursors: HashMap<StreamId, u64>,
     pub(super) pending_cursors: HashMap<StreamId, u64>,
     pub(super) pending_cursor_acks: usize,
     pub(super) delivered_offsets: HashMap<StreamId, StreamOffsetWindow>,
     pub(super) inbound_topic_aliases: HashMap<u16, String>,
     pub(super) known_filters: HashMap<String, DurableSub>,
+    /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
+    pub(super) deferred_outbound: VecDeque<SessionDelivery>,
 }
 
 impl SessionState {
@@ -114,6 +122,11 @@ impl SessionState {
             }
         }
         1
+    }
+
+    #[inline]
+    pub(super) fn can_send_outbound_qos(&self) -> bool {
+        self.inflight_out.len() < self.peer_receive_maximum
     }
 }
 
@@ -147,6 +160,34 @@ pub async fn serve_mqtt_connection(
     };
 
     let version = connect.version;
+
+    // MQTT-005: Until an authenticator is configured, reject clients supplying credentials
+    // (or any client when `mqtt_allow_anonymous = false`) with Not Authorized BEFORE acquiring
+    // a session lease so clients never silently connect unauthenticated.
+    let has_credentials = connect.username.is_some() || connect.password.is_some();
+    if has_credentials || !rt.ctx.config.mqtt_allow_anonymous {
+        let rc = if version == ProtocolVersion::V5 {
+            reason::NOT_AUTHORIZED
+        } else {
+            0x05 // MQTT 3.1.1: Connection Refused, not authorized
+        };
+        let _ = write_packet(
+            &mut writer,
+            version,
+            &Packet::ConnAck(ConnAckPacket {
+                session_present: false,
+                reason_code: rc,
+                ..Default::default()
+            }),
+        )
+        .await;
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+
     let assigned_client_id = if connect.client_id.is_empty() {
         if version == ProtocolVersion::V311 && !connect.clean_start {
             let _ = write_packet(
@@ -257,19 +298,24 @@ pub async fn serve_mqtt_connection(
     }
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
+    let peer_receive_maximum = connect.receive_maximum.unwrap_or(65_535).max(1) as usize;
     let mut state = SessionState {
         client_id: client_id.clone(),
         version,
         session_epoch,
         session_expiry_secs: connect.session_expiry_interval,
         keep_alive_secs: connect.keep_alive,
+        peer_receive_maximum,
         next_packet_id: 1,
         inflight_out: HashMap::new(),
+        inflight_share_meta: HashMap::new(),
+        known_cursors: HashMap::new(),
         pending_cursors: HashMap::new(),
         pending_cursor_acks: 0,
         delivered_offsets: HashMap::new(),
         inbound_topic_aliases: HashMap::new(),
         known_filters: HashMap::new(),
+        deferred_outbound: VecDeque::new(),
     };
 
     if lease_res.session_present
@@ -298,6 +344,18 @@ pub async fn serve_mqtt_connection(
     let mut taken_over = false;
 
     'conn: loop {
+        // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
+        while state.can_send_outbound_qos()
+            && let Some(delivery) = state.deferred_outbound.pop_front()
+        {
+            if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
+                .await
+                .is_err()
+            {
+                break 'conn;
+            }
+        }
+
         while let Some(pkt) = match frame_reader.try_decode(Some(version)) {
             Ok(p) => p,
             Err(e) => {
@@ -314,6 +372,17 @@ pub async fn serve_mqtt_connection(
                 }
                 InboundAction::CloseAbrupt => break 'conn,
             }
+            // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP freed quota.
+            while state.can_send_outbound_qos()
+                && let Some(delivery) = state.deferred_outbound.pop_front()
+            {
+                if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
+                    .await
+                    .is_err()
+                {
+                    break 'conn;
+                }
+            }
         }
 
         let ka_sleep = async {
@@ -323,6 +392,8 @@ pub async fn serve_mqtt_connection(
                 std::future::pending::<()>().await;
             }
         };
+
+        let can_recv_delivery = state.can_send_outbound_qos() && state.deferred_outbound.is_empty();
 
         tokio::select! {
             read_res = frame_reader.read_more(&mut reader) => {
@@ -335,7 +406,7 @@ pub async fn serve_mqtt_connection(
                     }
                 }
             }
-            Some(delivery) = delivery_rx.recv() => {
+            Some(delivery) = delivery_rx.recv(), if can_recv_delivery => {
                 if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
                     break 'conn;
                 }

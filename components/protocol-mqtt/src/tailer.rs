@@ -24,77 +24,89 @@ use crate::retained::RetainedStore;
 use crate::session::ActiveSessions;
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 
-const OFFSET_WINDOW_SPAN: u64 = 8_192;
+const OFFSET_WINDOW_MAX_SPARSE: usize = 16_384;
+const STREAM_WORKER_QUEUE_CAP: usize = 2048;
 
-/// Bounded per-stream offset deduplication window.
+/// Bounded per-stream offset deduplication window that NEVER advances `contiguous_floor` over
+/// undelivered offsets.
 ///
 /// Handles out-of-order `StreamAdvance` notifications when multiple stateless brokers append
-/// concurrently to the same generalized `AdaptiveTrieGeneralization` stream: offsets within
-/// `[max_seen - OFFSET_WINDOW_SPAN, max_seen]` are deduplicated individually via a `BTreeSet`
-/// rather than a single monotonic scalar, so an in-process Broker B advance at offset `N+1`
-/// never drops a peer Broker A advance at offset `N` arriving milliseconds later over TCP.
+/// concurrently to the same generalized `AdaptiveTrieGeneralization` stream: even if Broker A's
+/// offset `N + 9000` arrives before Broker B's offset `N`, `contiguous_floor` stays below `N`
+/// until `N` is actually delivered.
 #[derive(Debug, Default)]
 pub struct StreamOffsetWindow {
-    /// Strict floor below which all offsets are known-delivered (e.g., offline catch-up cursor).
-    floor: u64,
-    max_seen: u64,
+    /// Strict contiguous prefix below which every offset has been delivered.
+    contiguous_floor: u64,
+    /// Sparse set of individually delivered offsets `>= contiguous_floor`.
     seen: BTreeSet<u64>,
 }
 
 impl StreamOffsetWindow {
     /// Advance the strict contiguous floor (used when seeding from a durable catch-up cursor).
     pub fn set_floor(&mut self, floor: u64) {
-        if floor > self.floor {
-            self.floor = floor;
+        if floor > self.contiguous_floor {
+            self.contiguous_floor = floor;
             self.seen.retain(|&o| o >= floor);
-        }
-        if floor > self.max_seen {
-            self.max_seen = floor;
+            self.compact_contiguous();
         }
     }
 
-    /// Record `offset` if not previously observed. Returns `true` if `offset` is new (should be
-    /// delivered), or `false` if it was already delivered.
-    pub fn mark_if_unseen(&mut self, offset: u64) -> bool {
-        if offset < self.floor {
+    /// Returns `true` if `offset` has already been delivered.
+    pub fn contains(&self, offset: u64) -> bool {
+        offset < self.contiguous_floor || self.seen.contains(&offset)
+    }
+
+    /// Mark `offset` as delivered. Returns `true` if it was unseen, `false` if duplicate.
+    pub fn mark_delivered(&mut self, offset: u64) -> bool {
+        if offset < self.contiguous_floor {
             return false;
         }
         if !self.seen.insert(offset) {
             return false;
         }
-        if offset > self.max_seen {
-            self.max_seen = offset;
-            let new_floor = self.max_seen.saturating_sub(OFFSET_WINDOW_SPAN);
-            if new_floor > self.floor {
-                self.floor = new_floor;
-                self.seen.retain(|&o| o >= self.floor);
-            }
+        self.compact_contiguous();
+        // Guard memory strictly against pathological sparse gaps without sliding floor over live gaps:
+        // drop only the oldest sparse entry if `seen` exceeds `OFFSET_WINDOW_MAX_SPARSE`.
+        while self.seen.len() > OFFSET_WINDOW_MAX_SPARSE {
+            let _ = self.seen.pop_first();
         }
         true
     }
 
-    /// Returns `true` if every offset in `[base_offset, next_offset)` has already been seen.
+    /// Returns `true` if every offset in `[base_offset, next_offset)` is already marked delivered.
     pub fn range_all_seen(&self, base_offset: u64, next_offset: u64) -> bool {
-        if next_offset <= base_offset {
+        if next_offset <= base_offset || next_offset <= self.contiguous_floor {
             return true;
         }
-        if next_offset <= self.floor {
-            return true;
+        (base_offset..next_offset).all(|o| self.contains(o))
+    }
+
+    fn compact_contiguous(&mut self) {
+        while self.seen.remove(&self.contiguous_floor) {
+            self.contiguous_floor += 1;
         }
-        (base_offset..next_offset).all(|o| o < self.floor || self.seen.contains(&o))
     }
 }
 
+struct StreamAdvanceWork {
+    stream_id: StreamId,
+    routing_topic: String,
+    base_offset: u64,
+    next_offset: u64,
+    inline_batch: Option<Bytes>,
+}
+
 /// Dispatches inbound `BrokerMesh` messages (`DirectPublish`, `StreamAdvance`, `SharedDeliver`,
-/// `KickSession`, `RetainedChanged`) to local MQTT sessions and shared per-stream readers.
+/// `KickSession`, `RetainedChanged`) to local MQTT sessions and per-`StreamId` worker tasks so
+/// slow subscribers on one stream apply backpressure without blocking control messages or other streams.
 pub struct StreamTailerManager {
     ctx: Arc<BrokerContext>,
     local_subs: Arc<LocalSubTrie>,
     retained: Arc<RetainedStore>,
     active_sessions: Arc<ActiveSessions>,
-    /// Bounded per-stream delivered offset windows preventing duplicates while tolerating
-    /// cross-broker out-of-order `StreamAdvance` arrivals.
     stream_windows: Mutex<HashMap<StreamId, StreamOffsetWindow>>,
+    stream_workers: Mutex<HashMap<StreamId, mpsc::Sender<StreamAdvanceWork>>>,
 }
 
 impl StreamTailerManager {
@@ -110,10 +122,10 @@ impl StreamTailerManager {
             retained,
             active_sessions,
             stream_windows: Mutex::new(HashMap::new()),
+            stream_workers: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Spawn the background loop receiving all inbound [`MeshMsg`] frames on this broker.
     pub fn spawn_mesh_dispatcher(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -126,7 +138,8 @@ impl StreamTailerManager {
                     res = rx.recv() => {
                         match res {
                             Ok(MeshMsg::DirectPublish { topic, payload, meta }) => {
-                                me.local_subs.fanout_local(&topic, payload, &meta, None, None);
+                                let pub_cid = meta.publisher_client_id.as_deref();
+                                me.local_subs.fanout_local_qos0(&topic, payload, &meta, pub_cid);
                             }
                             Ok(MeshMsg::StreamAdvance {
                                 stream_id,
@@ -135,14 +148,16 @@ impl StreamTailerManager {
                                 next_offset,
                                 inline_batch,
                             }) => {
-                                me.handle_stream_advance(
-                                    stream_id,
-                                    routing_topic,
-                                    base_offset,
-                                    next_offset,
-                                    inline_batch,
-                                )
-                                .await;
+                                me.enqueue_stream_advance(
+                                    StreamAdvanceWork {
+                                        stream_id,
+                                        routing_topic,
+                                        base_offset,
+                                        next_offset,
+                                        inline_batch,
+                                    },
+                                    shutdown_rx.clone(),
+                                );
                             }
                             Ok(MeshMsg::SharedDeliver {
                                 share_group,
@@ -150,14 +165,20 @@ impl StreamTailerManager {
                                 topic,
                                 payload,
                                 meta,
+                                stream_origin,
                             }) => {
-                                me.local_subs.deliver_shared_local(
-                                    &share_group,
-                                    &filter,
-                                    &topic,
-                                    payload,
-                                    &meta,
-                                );
+                                let subs = me.local_subs.clone();
+                                tokio::spawn(async move {
+                                    subs.deliver_shared_local(
+                                        &share_group,
+                                        &filter,
+                                        &topic,
+                                        payload,
+                                        &meta,
+                                        stream_origin,
+                                    )
+                                    .await;
+                                });
                             }
                             Ok(MeshMsg::KickSession {
                                 client_id,
@@ -185,17 +206,61 @@ impl StreamTailerManager {
                     }
                 }
             }
+            me.stream_workers.lock().clear();
         })
     }
 
-    async fn handle_stream_advance(
-        &self,
-        stream_id: StreamId,
-        routing_topic: String,
-        base_offset: u64,
-        next_offset: u64,
-        inline_batch: Option<Bytes>,
+    fn enqueue_stream_advance(
+        self: &Arc<Self>,
+        work: StreamAdvanceWork,
+        shutdown_rx: watch::Receiver<bool>,
     ) {
+        let tx = {
+            let mut workers = self.stream_workers.lock();
+            if let Some(existing) = workers.get(&work.stream_id)
+                && !existing.is_closed()
+            {
+                existing.clone()
+            } else {
+                let (tx, mut rx) = mpsc::channel::<StreamAdvanceWork>(STREAM_WORKER_QUEUE_CAP);
+                let me = self.clone();
+                let mut sd = shutdown_rx;
+                tokio::spawn(async move {
+                    loop {
+                        let item = tokio::select! {
+                            maybe = rx.recv() => match maybe {
+                                Some(w) => w,
+                                None => break,
+                            },
+                            _ = sd.changed() => {
+                                if *sd.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        me.handle_stream_advance(item).await;
+                    }
+                });
+                workers.insert(work.stream_id, tx.clone());
+                tx
+            }
+        };
+        if let Err(mpsc::error::TrySendError::Full(w)) = tx.try_send(work) {
+            tokio::spawn(async move {
+                let _ = tx.send(w).await;
+            });
+        }
+    }
+
+    async fn handle_stream_advance(&self, work: StreamAdvanceWork) {
+        let StreamAdvanceWork {
+            stream_id,
+            routing_topic,
+            base_offset,
+            next_offset,
+            inline_batch,
+        } = work;
         if next_offset <= base_offset {
             return;
         }
@@ -208,15 +273,14 @@ impl StreamTailerManager {
             }
         }
 
-        // Fast path: inline single-record batch from MQTT QoS 1/2 publisher (saves 1 EN read RTT).
         if next_offset == base_offset + 1
             && let Some(raw) = inline_batch
         {
-            self.fanout_record_batch(stream_id, base_offset, &routing_topic, raw);
+            self.fanout_record_batch(stream_id, base_offset, &routing_topic, raw)
+                .await;
             return;
         }
 
-        // Stream read path: fetch once from Primary ExtentNode (0 MySQL on cache hit).
         let mut cursor = base_offset;
         for _ in 0..16 {
             if cursor >= next_offset {
@@ -238,7 +302,8 @@ impl StreamTailerManager {
                         if rec_next <= cursor {
                             continue;
                         }
-                        self.fanout_record_batch(stream_id, rec_base, &routing_topic, rec.payload);
+                        self.fanout_record_batch(stream_id, rec_base, &routing_topic, rec.payload)
+                            .await;
                         cursor = rec_next;
                         if cursor >= next_offset {
                             break;
@@ -256,7 +321,7 @@ impl StreamTailerManager {
         }
     }
 
-    fn fanout_record_batch(
+    async fn fanout_record_batch(
         &self,
         stream_id: StreamId,
         batch_base_offset: u64,
@@ -272,24 +337,44 @@ impl StreamTailerManager {
                 continue;
             }
             let abs_offset = batch_base_offset.saturating_add(rel_off.max(0) as u64);
-            let is_new = {
-                let mut map = self.stream_windows.lock();
-                map.entry(stream_id).or_default().mark_if_unseen(abs_offset)
+            let already_seen = {
+                let map = self.stream_windows.lock();
+                map.get(&stream_id).is_some_and(|w| w.contains(abs_offset))
             };
-            if !is_new {
+            if already_seen {
                 continue;
             }
+
             let (topic, payload, meta) = canonical_to_mqtt(msg, fallback_routing_topic);
             if meta.expiry_at_ms.is_some_and(|exp| exp <= now_ms) {
+                self.stream_windows
+                    .lock()
+                    .entry(stream_id)
+                    .or_default()
+                    .mark_delivered(abs_offset);
                 continue;
             }
-            self.local_subs.fanout_local(
-                &topic,
-                payload,
-                &meta,
-                Some((stream_id, abs_offset)),
-                None,
-            );
+
+            let pub_cid = meta.publisher_client_id.clone();
+            let delivered = self
+                .local_subs
+                .fanout_local_reliable(
+                    &topic,
+                    payload,
+                    &meta,
+                    Some((stream_id, abs_offset)),
+                    pub_cid.as_deref(),
+                )
+                .await;
+
+            // Mark seen ONLY AFTER all matching live QoS 1/2 subscribers accepted the delivery.
+            if delivered {
+                self.stream_windows
+                    .lock()
+                    .entry(stream_id)
+                    .or_default()
+                    .mark_delivered(abs_offset);
+            }
         }
     }
 }
@@ -330,7 +415,6 @@ pub async fn replay_stream_for_session(
             if rec_next <= cursor {
                 continue;
             }
-            // Fast zero-allocation topic peek on uncompressed single-record ATG streams.
             if fallback_routing_topic.is_none()
                 && let Some(peeked) = peek_canonical_topic(&rec.payload)
                 && !filter.matches(peeked)
@@ -356,6 +440,7 @@ pub async fn replay_stream_for_session(
                         continue;
                     }
                     let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::ExactlyOnce);
+                    let pub_cid = meta.publisher_client_id.clone();
                     let delivery = SessionDelivery {
                         topic,
                         payload,
@@ -364,7 +449,8 @@ pub async fn replay_stream_for_session(
                         retain_as_published,
                         sub_ids: sub_ids.to_vec(),
                         stream_origin: Some((stream_id, abs_offset)),
-                        publisher_client_id: None,
+                        share_group: None,
+                        publisher_client_id: pub_cid,
                     };
                     if tx.send(delivery).await.is_err() {
                         return cursor;
@@ -421,7 +507,6 @@ fn canonical_to_mqtt(
 
     let is_native_mqtt = parsed_meta.is_some();
     let mut meta = parsed_meta.unwrap_or_else(|| MqttRecordMeta {
-        // Kafka-produced records are quorum-committed in LakeStream -> eligible up to QoS 2.
         qos: QoS::ExactlyOnce as u8,
         retain: false,
         ..Default::default()
@@ -458,4 +543,19 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_window_does_not_skip_undelivered_gap_on_large_out_of_order_jump() {
+        let mut w = StreamOffsetWindow::default();
+        // Offset N+9000 arrives before offset N -> N must NOT be skipped!
+        assert!(w.mark_delivered(9_050));
+        assert!(!w.contains(50));
+        assert!(w.mark_delivered(50));
+        assert!(!w.mark_delivered(50)); // duplicate rejected
+    }
 }

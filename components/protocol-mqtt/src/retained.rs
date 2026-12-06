@@ -1,5 +1,5 @@
 //! Stateless Retained message store backed by `KvStore` (with 64 KiB chunking) and an in-memory
-//! `RetainedTopicIndex` for fast `+` wildcard matching.
+//! `RetainedTopicIndex` for fast `+` wildcard matching, using paginated scans with no hard cutoff.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,9 +12,13 @@ use broker_core::record_batch::MqttRecordMeta;
 use broker_core::routing::TopicFilter;
 use bytes::Bytes;
 use kv_store::chunk::{delete_chunked_payload, load_chunked_payload, put_chunked_payload};
+use kv_store::{KvError, KvPair, KvStore, prefix_end_key};
 use parking_lot::RwLock;
 
 use crate::keys::{MqttKeyspace, RetainedMeta};
+
+const RETAINED_SCAN_PAGE_SIZE: u32 = 1024;
+const RETAINED_BATCH_GET_SIZE: usize = 512;
 
 /// One resolved retained message ready for delivery to a subscribing MQTT client.
 #[derive(Debug, Clone)]
@@ -24,7 +28,34 @@ pub struct ResolvedRetained {
     pub meta: MqttRecordMeta,
 }
 
-/// Manages Retained messages in `KvStore` with exact, `#` prefix scan, and `+` wildcard lookup.
+/// Paginated lexicographic prefix scan over `kv` with no upper count cutoff.
+pub async fn scan_all_prefix(
+    kv: &dyn KvStore,
+    prefix: &[u8],
+    page_size: u32,
+) -> Result<Vec<KvPair>, KvError> {
+    let end = prefix_end_key(prefix).unwrap_or_default();
+    let page = page_size.max(1);
+    let mut start = prefix.to_vec();
+    let mut all = Vec::new();
+    loop {
+        let batch = kv.scan_range(&start, &end, page).await?;
+        let count = batch.len();
+        if count == 0 {
+            break;
+        }
+        let mut next_start = batch.last().unwrap().0.to_vec();
+        next_start.push(0);
+        all.extend(batch);
+        if count < page as usize {
+            break;
+        }
+        start = next_start;
+    }
+    Ok(all)
+}
+
+/// Manages Retained messages in `KvStore` with exact, `#` paginated prefix scan, and `+` wildcard lookup.
 pub struct RetainedStore {
     ctx: Arc<BrokerContext>,
     ks: MqttKeyspace,
@@ -42,14 +73,16 @@ impl RetainedStore {
         })
     }
 
-    /// Hydrate `RetainedTopicIndex` from existing KV keys on broker startup.
+    /// Hydrate `RetainedTopicIndex` from all existing KV keys on broker startup (paginated).
     pub async fn hydrate_index(&self) {
         let mut topics = BTreeSet::new();
         for prefix in [
             self.ks.retained_norm_prefix(),
             self.ks.retained_dollar_prefix(),
         ] {
-            if let Ok(pairs) = self.ctx.kv.scan_prefix(&prefix, 100_000).await {
+            if let Ok(pairs) =
+                scan_all_prefix(self.ctx.kv.as_ref(), &prefix, RETAINED_SCAN_PAGE_SIZE).await
+            {
                 for (k, _) in pairs {
                     if let Some(rest) = k.strip_prefix(prefix.as_slice())
                         && let Ok(topic) = std::str::from_utf8(rest)
@@ -82,17 +115,19 @@ impl RetainedStore {
         let key = self.ks.retained_key(topic);
         let chunk_prefix = self.ks.retained_chunk_prefix();
 
-        // Clean up any previous chunked payload on overwrite/delete.
-        if let Some(old_raw) = self.ctx.kv.get(&key).await?
-            && let Some(old_meta) = RetainedMeta::decode(&old_raw)
-        {
-            let _ =
-                delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &old_meta.payload_ref)
-                    .await;
-        }
+        let old_ref = self
+            .ctx
+            .kv
+            .get(&key)
+            .await?
+            .and_then(|raw| RetainedMeta::decode(&raw))
+            .map(|m| m.payload_ref);
 
         if payload.is_empty() {
             self.ctx.kv.delete(&key).await?;
+            if let Some(prev) = old_ref {
+                let _ = delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &prev).await;
+            }
             self.apply_index_change(topic, true);
             self.ctx.mesh.broadcast_peers(&MeshMsg::RetainedChanged {
                 topic: topic.to_string(),
@@ -105,9 +140,15 @@ impl RetainedStore {
         let record = RetainedMeta {
             timestamp_ms: unix_now_ms(),
             meta,
-            payload_ref,
+            payload_ref: payload_ref.clone(),
         };
-        self.ctx.kv.put(key, record.encode()).await?;
+        if let Err(e) = self.ctx.kv.put(key, record.encode()).await {
+            let _ = delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &payload_ref).await;
+            return Err(e.into());
+        }
+        if let Some(prev) = old_ref {
+            let _ = delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &prev).await;
+        }
         self.apply_index_change(topic, false);
         self.ctx.mesh.broadcast_peers(&MeshMsg::RetainedChanged {
             topic: topic.to_string(),
@@ -117,7 +158,7 @@ impl RetainedStore {
     }
 
     /// Query all non-expired retained messages matching `filter` (`exact`, `#`, or `+` wildcards),
-    /// enforcing `[MQTT-4.7.2-1]` `$`-prefix isolation and reassembling chunked payloads.
+    /// enforcing `[MQTT-4.7.2-1]` `$`-prefix isolation, paginated scanning, and chunk reassembly.
     pub async fn query(&self, filter: &TopicFilter) -> Result<Vec<ResolvedRetained>, BrokerError> {
         let now_ms = unix_now_ms();
         let raw_entries: Vec<(String, Bytes)> = if filter.is_exact() {
@@ -139,7 +180,6 @@ impl RetainedStore {
                 continue;
             };
             if rec.meta.expiry_at_ms.is_some_and(|exp_ms| exp_ms <= now_ms) {
-                // Lazy expiry pruning.
                 let _ = self.ctx.kv.delete(&self.ks.retained_key(&topic)).await;
                 let _ =
                     delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &rec.payload_ref)
@@ -165,9 +205,9 @@ impl RetainedStore {
         let raw = filter.as_str();
         let mut results = Vec::new();
         if raw == "#" {
-            // Root `#` scans `ret/norm/` ONLY, automatically excluding `$SYS/...` ([MQTT-4.7.2-1]).
             let prefix = self.ks.retained_norm_prefix();
-            let pairs = self.ctx.kv.scan_prefix(&prefix, 10_000).await?;
+            let pairs =
+                scan_all_prefix(self.ctx.kv.as_ref(), &prefix, RETAINED_SCAN_PAGE_SIZE).await?;
             for (k, v) in pairs {
                 if let Some(rest) = k.strip_prefix(prefix.as_slice())
                     && let Ok(topic) = std::str::from_utf8(rest)
@@ -178,7 +218,6 @@ impl RetainedStore {
             return Ok(results);
         }
 
-        // e.g. "sensors/f1/#" -> exact "sensors/f1" + prefix "sensors/f1/"
         let parent = raw.strip_suffix("/#").unwrap_or("");
         if !parent.is_empty() {
             if let Some(v) = self.ctx.kv.get(&self.ks.retained_key(parent)).await? {
@@ -190,7 +229,9 @@ impl RetainedStore {
             } else {
                 self.ks.retained_norm_prefix()
             };
-            let pairs = self.ctx.kv.scan_prefix(&scan_prefix, 10_000).await?;
+            let pairs =
+                scan_all_prefix(self.ctx.kv.as_ref(), &scan_prefix, RETAINED_SCAN_PAGE_SIZE)
+                    .await?;
             for (k, v) in pairs {
                 if let Some(rest) = k.strip_prefix(root_prefix.as_slice())
                     && let Ok(topic) = std::str::from_utf8(rest)
@@ -215,13 +256,13 @@ impl RetainedStore {
                 .collect()
         };
         if matched_topics.is_empty() {
-            // Fallback full scan if index wasn't hydrated yet (e.g., peer published before sync).
             let prefix = if filter.as_str().starts_with('$') {
                 self.ks.retained_dollar_prefix()
             } else {
                 self.ks.retained_norm_prefix()
             };
-            let pairs = self.ctx.kv.scan_prefix(&prefix, 10_000).await?;
+            let pairs =
+                scan_all_prefix(self.ctx.kv.as_ref(), &prefix, RETAINED_SCAN_PAGE_SIZE).await?;
             let mut out = Vec::new();
             for (k, v) in pairs {
                 if let Some(rest) = k.strip_prefix(prefix.as_slice())
@@ -235,22 +276,21 @@ impl RetainedStore {
             return Ok(out);
         }
 
-        let keys: Vec<Vec<u8>> = matched_topics
-            .iter()
-            .map(|t| self.ks.retained_key(t))
-            .collect();
         let norm_prefix = self.ks.retained_norm_prefix();
         let dollar_prefix = self.ks.retained_dollar_prefix();
-        let pairs = self.ctx.kv.batch_get(&keys).await?;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            let topic_bytes = k
-                .strip_prefix(norm_prefix.as_slice())
-                .or_else(|| k.strip_prefix(dollar_prefix.as_slice()));
-            if let Some(tb) = topic_bytes
-                && let Ok(t) = std::str::from_utf8(tb)
-            {
-                out.push((t.to_string(), v));
+        let mut out = Vec::with_capacity(matched_topics.len());
+        for chunk in matched_topics.chunks(RETAINED_BATCH_GET_SIZE) {
+            let keys: Vec<Vec<u8>> = chunk.iter().map(|t| self.ks.retained_key(t)).collect();
+            let pairs = self.ctx.kv.batch_get(&keys).await?;
+            for (k, v) in pairs {
+                let topic_bytes = k
+                    .strip_prefix(norm_prefix.as_slice())
+                    .or_else(|| k.strip_prefix(dollar_prefix.as_slice()));
+                if let Some(tb) = topic_bytes
+                    && let Ok(t) = std::str::from_utf8(tb)
+                {
+                    out.push((t.to_string(), v));
+                }
             }
         }
         Ok(out)
@@ -270,4 +310,31 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kv_store::KvWriteOp;
+    use kv_store::memory::MemoryKvStore;
+
+    #[tokio::test]
+    async fn paginated_prefix_scan_returns_all_keys_beyond_page_cap() {
+        let kv = MemoryKvStore::new();
+        let total = 2_500usize;
+        let ops: Vec<KvWriteOp> = (0..total)
+            .map(|i| KvWriteOp::Put {
+                key: format!("ret/norm/t/{i:05}").into_bytes(),
+                value: Bytes::from_static(b"v"),
+            })
+            .collect();
+        kv.write_batch(ops).await.unwrap();
+        // Also insert an out-of-prefix key to verify upper bound isolation.
+        kv.put(b"ret/other/x".to_vec(), Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+
+        let scanned = scan_all_prefix(&kv, b"ret/norm/", 128).await.unwrap();
+        assert_eq!(scanned.len(), total);
+    }
 }

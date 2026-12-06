@@ -2,7 +2,8 @@
 //!
 //! Replicates only `TopicFilter -> BrokerSet` (aggregated per broker via local `0 -> 1` and
 //! `1 -> 0` refcount transitions, never per client) plus shared subscription weights
-//! (`$share/{group}/{filter}`). Enforces `[MQTT-4.7.2-1]` `$`-prefix isolation.
+//! (`$share/{group}/{filter}`). Enforces `[MQTT-4.7.2-1]` `$`-prefix isolation and strictly
+//! fences stale broker incarnations against overwriting live route sets.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,11 +16,27 @@ use crate::routing::TopicFilter;
 /// Compact set of broker IDs matching a topic filter (inline for typical clusters).
 pub type BrokerIdList = SmallVec<[i32; 8]>;
 
+const MAX_RETIRED_INCARNATIONS: usize = 4096;
+
+/// Compute the deterministic CRC32 digest over a slice of topic filter strings.
+pub fn compute_filters_crc32(filters: &[String]) -> u32 {
+    if filters.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<&str> = filters.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut hasher = crc32fast::Hasher::new();
+    for f in sorted {
+        hasher.update(f.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize()
+}
+
 #[derive(Default)]
 struct SubTrieNode {
-    /// Brokers subscribed to the filter terminating at this exact node.
     exact_brokers: HashSet<i32>,
-    /// Brokers subscribed to `#` terminating at this node.
     hash_brokers: HashSet<i32>,
     children: HashMap<String, SubTrieNode>,
     plus_child: Option<Box<SubTrieNode>>,
@@ -48,7 +65,6 @@ impl SubTrieNode {
             .insert(levels, idx + 1, broker_id);
     }
 
-    /// Remove `broker_id` from `levels[idx..]`. Returns `true` if this node is now completely empty.
     fn remove(&mut self, levels: &[String], idx: usize, broker_id: i32) -> bool {
         if idx >= levels.len() {
             self.exact_brokers.remove(&broker_id);
@@ -109,11 +125,9 @@ impl SubTrieNode {
 struct RouterState {
     standard_root: SubTrieNode,
     dollar_root: SubTrieNode,
-    /// Per `(broker_id, incarnation_id)` set of currently active topic filters.
     by_broker: HashMap<(i32, u64), HashSet<String>>,
-    /// Per `broker_id` active incarnation (prevents stale incarnations from clobbering newer ones).
-    latest_incarnation: HashMap<i32, u64>,
-    /// Shared subscription member counts: `(share_group, inner_filter) -> ((broker_id, incarnation) -> weight)`.
+    live_incarnation: HashMap<i32, u64>,
+    retired_incarnations: HashSet<(i32, u64)>,
     shared_weights: HashMap<(String, String), BTreeMap<(i32, u64), u32>>,
 }
 
@@ -126,20 +140,41 @@ impl RouterState {
         }
     }
 
+    fn is_incarnation_allowed(&self, broker_id: i32, incarnation_id: u64) -> bool {
+        if self
+            .retired_incarnations
+            .contains(&(broker_id, incarnation_id))
+        {
+            return false;
+        }
+        match self.live_incarnation.get(&broker_id) {
+            Some(&cur) => cur == incarnation_id,
+            None => true,
+        }
+    }
+
+    fn adopt_live_incarnation(&mut self, broker_id: i32, incarnation_id: u64) {
+        if let Some(&old_inc) = self.live_incarnation.get(&broker_id) {
+            if old_inc == incarnation_id {
+                return;
+            }
+            self.purge_broker_incarnation(broker_id, old_inc);
+        }
+        self.retired_incarnations
+            .remove(&(broker_id, incarnation_id));
+        self.live_incarnation.insert(broker_id, incarnation_id);
+    }
+
     fn add_filter(&mut self, broker_id: i32, incarnation_id: u64, filter_str: &str) {
+        if !self.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
         let Ok(parsed) = TopicFilter::parse(filter_str) else {
             return;
         };
-        if self
-            .latest_incarnation
-            .get(&broker_id)
-            .is_some_and(|&inc| inc != incarnation_id)
-        {
-            // Clear stale incarnation before adopting the new one.
-            let stale_inc = self.latest_incarnation[&broker_id];
-            self.purge_broker_incarnation(broker_id, stale_inc);
-        }
-        self.latest_incarnation.insert(broker_id, incarnation_id);
+        self.live_incarnation
+            .entry(broker_id)
+            .or_insert(incarnation_id);
 
         let entry = self
             .by_broker
@@ -151,6 +186,9 @@ impl RouterState {
     }
 
     fn remove_filter(&mut self, broker_id: i32, incarnation_id: u64, filter_str: &str) {
+        if !self.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
         let Ok(parsed) = TopicFilter::parse(filter_str) else {
             return;
         };
@@ -177,12 +215,17 @@ impl RouterState {
             }
         }
         if self
-            .latest_incarnation
+            .live_incarnation
             .get(&broker_id)
             .is_some_and(|&inc| inc == incarnation_id)
         {
-            self.latest_incarnation.remove(&broker_id);
+            self.live_incarnation.remove(&broker_id);
         }
+        if self.retired_incarnations.len() >= MAX_RETIRED_INCARNATIONS {
+            self.retired_incarnations.clear();
+        }
+        self.retired_incarnations
+            .insert((broker_id, incarnation_id));
         self.shared_weights.retain(|_, brokers| {
             brokers.remove(&(broker_id, incarnation_id));
             !brokers.is_empty()
@@ -210,7 +253,12 @@ impl ClusterSubRouter {
         }
     }
 
-    /// Apply a delta of added and removed topic filters for `(broker_id, incarnation_id)`.
+    pub fn set_live_incarnation(&self, broker_id: i32, incarnation_id: u64) {
+        self.state
+            .write()
+            .adopt_live_incarnation(broker_id, incarnation_id);
+    }
+
     pub fn apply_delta(
         &self,
         broker_id: i32,
@@ -219,6 +267,9 @@ impl ClusterSubRouter {
         removed: &[String],
     ) {
         let mut guard = self.state.write();
+        if !guard.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
         for f in added {
             guard.add_filter(broker_id, incarnation_id, f);
         }
@@ -227,25 +278,35 @@ impl ClusterSubRouter {
         }
     }
 
-    /// Replace all routes for `(broker_id, incarnation_id)` with `filters` (used during startup
-    /// hydration or anti-entropy reconciliation).
     pub fn replace_broker_routes(&self, broker_id: i32, incarnation_id: u64, filters: &[String]) {
         let mut guard = self.state.write();
-        guard.purge_broker_incarnation(broker_id, incarnation_id);
+        if !guard.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
+        if let Some(old_filters) = guard.by_broker.remove(&(broker_id, incarnation_id)) {
+            for f in old_filters {
+                if let Ok(parsed) = TopicFilter::parse(&f) {
+                    guard
+                        .root_mut(&parsed)
+                        .remove(parsed.levels(), 0, broker_id);
+                }
+            }
+        }
+        guard
+            .live_incarnation
+            .entry(broker_id)
+            .or_insert(incarnation_id);
         for f in filters {
             guard.add_filter(broker_id, incarnation_id, f);
         }
     }
 
-    /// Purge all routes owned by an expired or restarted `(broker_id, incarnation_id)`.
     pub fn remove_broker_incarnation(&self, broker_id: i32, incarnation_id: u64) {
         self.state
             .write()
             .purge_broker_incarnation(broker_id, incarnation_id);
     }
 
-    /// Fast hot-path lookup returning all `broker_id`s with at least one matching subscriber
-    /// for concrete `topic` (enforcing `[MQTT-4.7.2-1]` `$` root isolation).
     pub fn match_brokers(&self, topic: &str) -> BrokerIdList {
         let mut out = BrokerIdList::new();
         if topic.is_empty() {
@@ -261,7 +322,6 @@ impl ClusterSubRouter {
         out
     }
 
-    /// Update active local member weight for a `$share/{group}/{filter}` subscription on a broker.
     pub fn update_shared_weight(
         &self,
         broker_id: i32,
@@ -271,6 +331,13 @@ impl ClusterSubRouter {
         local_members: u32,
     ) {
         let mut guard = self.state.write();
+        if !guard.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
+        guard
+            .live_incarnation
+            .entry(broker_id)
+            .or_insert(incarnation_id);
         let key = (share_group.to_string(), inner_filter.to_string());
         if local_members == 0 {
             if let Some(map) = guard.shared_weights.get_mut(&key) {
@@ -288,9 +355,6 @@ impl ClusterSubRouter {
         }
     }
 
-    /// Return all `(share_group, inner_filter, chosen_broker_id)` targets for QoS 0 shared
-    /// subscriptions whose `inner_filter` matches `topic`, choosing one broker per group via
-    /// weighted round-robin.
     pub fn match_shared_targets(&self, topic: &str) -> Vec<(String, String, i32)> {
         let guard = self.state.read();
         if guard.shared_weights.is_empty() {
@@ -321,21 +385,18 @@ impl ClusterSubRouter {
         out
     }
 
-    /// Compute a deterministic CRC32 digest over the active filter set for `(broker_id, incarnation_id)`
-    /// for 5-second anti-entropy verification.
-    pub fn broker_route_digest(&self, broker_id: i32, incarnation_id: u64) -> u32 {
+    pub fn broker_filters_snapshot(&self, broker_id: i32, incarnation_id: u64) -> Vec<String> {
         let guard = self.state.read();
-        let Some(filters) = guard.by_broker.get(&(broker_id, incarnation_id)) else {
-            return 0;
-        };
-        let mut sorted: Vec<&str> = filters.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        let mut hasher = crc32fast::Hasher::new();
-        for f in sorted {
-            hasher.update(f.as_bytes());
-            hasher.update(&[0]);
-        }
-        hasher.finalize()
+        guard
+            .by_broker
+            .get(&(broker_id, incarnation_id))
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn broker_route_digest(&self, broker_id: i32, incarnation_id: u64) -> u32 {
+        let filters = self.broker_filters_snapshot(broker_id, incarnation_id);
+        compute_filters_crc32(&filters)
     }
 }
 
@@ -346,6 +407,8 @@ mod tests {
     #[test]
     fn broker_aggregation_wildcards_dollar_isolation_and_purge() {
         let router = ClusterSubRouter::new();
+        router.set_live_incarnation(1, 100);
+        router.set_live_incarnation(2, 200);
         router.apply_delta(
             1,
             100,
@@ -363,19 +426,42 @@ mod tests {
         matched.sort_unstable();
         assert_eq!(matched.as_slice(), &[1, 2]);
 
-        // `$SYS` must never match broker 1's `#`
         let sys_matched = router.match_brokers("$SYS/broker/uptime");
         assert_eq!(sys_matched.as_slice(), &[2]);
 
-        // Purging broker 1 removes all its wildcard bits cleanly
         router.remove_broker_incarnation(1, 100);
         assert_eq!(router.match_brokers("sensors/room-1/temp").as_slice(), &[2]);
         assert!(router.match_brokers("other/topic").is_empty());
     }
 
     #[test]
+    fn stale_incarnation_delta_and_replace_ignored() {
+        let router = ClusterSubRouter::new();
+        router.set_live_incarnation(2, 99_999);
+        router.apply_delta(2, 99_999, &["old/#".to_string()], &[]);
+        assert_eq!(router.match_brokers("old/a").as_slice(), &[2]);
+
+        // New live incarnation has smaller numeric value than the previous one.
+        router.set_live_incarnation(2, 42);
+        router.apply_delta(2, 42, &["live/#".to_string()], &[]);
+        assert!(router.match_brokers("old/a").is_empty());
+        assert_eq!(router.match_brokers("live/x").as_slice(), &[2]);
+
+        // Late TCP delta & replace for stale incarnation must not wipe live routes.
+        router.apply_delta(2, 99_999, &["stale/#".to_string()], &["live/#".to_string()]);
+        router.replace_broker_routes(2, 99_999, &["stale/#".to_string()]);
+        router.apply_delta(2, 55_555, &["other/#".to_string()], &[]);
+
+        assert_eq!(router.match_brokers("live/x").as_slice(), &[2]);
+        assert!(router.match_brokers("stale/x").is_empty());
+        assert!(router.match_brokers("other/x").is_empty());
+    }
+
+    #[test]
     fn shared_subscription_weighted_broker_selection() {
         let router = ClusterSubRouter::new();
+        router.set_live_incarnation(1, 10);
+        router.set_live_incarnation(2, 20);
         router.update_shared_weight(1, 10, "workers", "jobs/#", 1);
         router.update_shared_weight(2, 20, "workers", "jobs/#", 3);
 
