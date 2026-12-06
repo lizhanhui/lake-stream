@@ -286,3 +286,24 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
   - Failover & VIP tests: idempotent retries across **broker pod crash**, **VIP (`advertise_vip`) connection switching across pods**, and **Primary `ExtentNode` isolation/crash (`Seal-and-New` to a fresh 3rd `ExtentNode`)** with zero duplicates and gap-free offsets.
 - **Stock Apache Kafka Java SDK Verification**:
   - Run a standalone Java test client using unmodified `org.apache.kafka:kafka-clients` (`3.7.1` and `4.3.1`/`4.4.0`) configured **only** with `bootstrap.servers` + serializers against a live `lake-broker` + `StreamManager` + `ExtentNode` cluster, verifying multi-batch pipelined `KafkaProducer.send` + `KafkaConsumer.poll` works out-of-the-box.
+
+---
+
+## 6. Performance & Latency Impact
+
+### Steady-State Running (Produce & Fetch)
+- **Fetch path**: **Zero overhead** (`0` extra bytes in `ENTRY_HEADER_SIZE = 16`, no `ProducerStateTable` access, zero-decompression `RecordBatch v2` header patching unchanged).
+- **Produce path (`lake-broker` + `ExtentNode`)**:
+  - **0 extra network RTTs**: `InitProducerId` allocates in memory from 1,000-ID MySQL blocks; `ProduceEnqueueGate` releases immediately after pushing onto `StreamClient::write_tx` (before awaiting quorum ACKs), preserving full 1-RTT replication pipelining.
+  - **Sub-microsecond CPU & minimal wire overhead**: `lake-broker` inspects 14 bytes already in L1 cache during the 61-byte header validation; Primary `ExtentNode` acquires an uncontended `parking_lot::Mutex` (already single-writer serialized via `stream.in_flight` and outside `StreamInner`'s `RwLock`) to validate/update the inline 5-batch `SmallVec` ring (~50–150 ns/batch), plus 16 bytes per batch in FlatBuffers `AppendBatch.sequences` / `ForwardBatch.sequences`.
+  - **Client-side concurrency note**: Apache Kafka's client specification caps `max.in.flight.requests.per.connection <= 5` when `enable.idempotence=true` (compared to `16` in non-idempotent micro-benchmarks). Under normal batching (`batch.size >= 16 KiB` or `linger.ms >= 1`) or multiple producers this has negligible effect; only a single unbatched `linger.ms=0` producer over higher-RTT links observes reduced client-side pipelining depth (`5` vs. `16`).
+  - **Future micro-optimization**: `ProducerStateTable::plan_batch` currently allocates a small overlay `HashMap` even when `entry_count == 1`; fast-pathing single-entry batches directly to `check_entry` would eliminate that allocation completely.
+
+### Autonomous Extent Rollover (`ExtentFull`)
+- **0 ms added to the write hot path**: `producer_state` is encoded and checkpointed asynchronously inside `UpdateExtentSealed` after quorum drain (`PendingSealBarrier`), reusing the existing `FOR UPDATE` MySQL transaction.
+
+### `Seal-and-New` Failover
+- **0 extra MySQL transactions and 0 extra `RegisterExtent` queries**:
+  - `bump_epoch_and_seal_allocate` executes one additional `UPDATE stream SET producer_state = ? WHERE stream_id = ?` inside the **existing** `FOR UPDATE` transaction.
+  - `register_epoch_replicas` reads `s.producer_state` in the **existing** `get_stream_epoch_bootstrap` `SELECT` alongside `s.trim_offset` and transmits it inline in the parallel `RegisterExtent` RPCs.
+- **Expected failover latency impact**: For typical partition workloads (tens to hundreds of active producers, ~60–160 bytes each -> a few KiB blob), failover adds **sub-millisecond to a few milliseconds** depending on underlying MySQL latency. Only partitions accumulating thousands of concurrently active producers (bounded by `MAX_PRODUCERS_PER_STREAM = 65,536`, up to a multi-MB `MEDIUMBLOB` in the worst case) incur proportionally larger MySQL and `RegisterExtent` transfer time.
