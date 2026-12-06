@@ -37,8 +37,8 @@ For **client timeout or failure recovery**: the `SEAL_STREAM_MANAGER` opcode (0x
 **Client Seal (`SealStreamManagerRequest`)**:
 1. Client sends `Seal(stream_id, epoch)` to Stream Manager (client seals by epoch, not `extent_id`).
 2. **Phase 1 (Prepare)**: Stream Manager looks up the active extent (falling back to `get_latest_extent_at_epoch` if an autonomous `SealedOnly` backpressure seal already sealed the epoch's tail without creating a successor) and replica set for that epoch, then sends a single bounded `SealExtentNodePrepare` to the Primary (`100ms` timeout for `RF >= 2`). Because every replica is eagerly registered via `RegisterExtent` when the epoch is established, an absent or in-place restarted ExtentNode returns `SealExtentNodeRespError(UnknownStream)` instead of fabricating `Ok(start_offset)` (while still fencing `epoch` in `sealed_epochs`). If the Primary replies `Ok`, its sealed extent and local append frontier are authoritative (Primary defers S3 flush until Phase 2 Commit). Otherwise (timeout or RPC error on `RF >= 2`), SM falls back to sealing **Secondaries only**, requiring a strict intersecting seal quorum of `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` (`RF=2 → 1`, `RF=3 → 2`, `RF=5 → 3`). If Secondary quorum is unavailable and Phase 1 failed only due to the `100ms` probe timeout, SM retries the Primary once with the full RPC timeout. Any replica address that timed out or errored in Phase 1 is recorded in `SealResolution::failed_addrs` and excluded by `Allocator::pick_nodes_excluding` when selecting the replacement replica set (when `>= quorum` other alive nodes exist), preventing frozen or partitioned nodes from being picked before heartbeat expiry.
-3. **Atomic Epoch Bump & Reconciliation**: Stream Manager executes a single MySQL transaction (`bump_epoch_and_seal_allocate`) fenced with `SELECT epoch ... FOR UPDATE`: clamps `end_offset` against `prior_epoch_floor` and any already-`Flushed` extent in `expected_epoch`, atomically upserts reconciled autonomous predecessor extents, prunes non-`Flushed` superseded extents above the resolved seal point, seals and clamps remaining extents (`commit_pending = 1` on the sealed tail), marks 0-record sealed extents `Flushed`, allocates the successor extent (`primary_ready = 0`), and snapshots each replica's current `incarnation_id` into `stream_replica.node_incarnation` (so in-place restarts on the same IP/pod are detected immediately before heartbeat expiry).
-4. **Phase 2 (Commit), DR Flush & Eager Replica Readiness**: Immediately after MySQL commits, SM broadcasts `SealExtentNodeCommit` (returning `SealExtentNodeCommitResp`) to old replicas and — if Primary lost state or died on an S3 stream (not on a mere 100ms timeout against a live Primary) — triggers immediate DR `FlushExtent` for all sealed extents of the old epoch. SM then dispatches `RegisterExtent` concurrently (`join_all`, 1 RTT) to the new **Primary (`role = 0`) and all Secondaries (`role = 1..rf-1`)**, **waits for all replica ACKs**, and only then flips `primary_ready = 1` (hiding unready successors from `DescribeStream`/`DescribeExtent`/`Seek` and repairing any interrupted registration on stale-seal retries, SM startup, or leader ticks).
+3. **Atomic Epoch Bump & Reconciliation**: Stream Manager executes a single MySQL transaction (`bump_epoch_and_seal_allocate`) fenced with `SELECT epoch ... FOR UPDATE`: clamps `end_offset` against `prior_epoch_floor` and any already-`Flushed` extent in `expected_epoch`, atomically upserts reconciled autonomous predecessor extents, prunes non-`Flushed` superseded extents above the resolved seal point, seals and clamps remaining extents (`commit_pending = 1` on the sealed tail), marks 0-record sealed extents `Flushed`, atomically persists the truncated `stream.producer_state` snapshot (`ProducerStateUpdate::{Preserve, Replace}`), allocates the successor extent (`primary_ready = 0`), and snapshots each replica's current `incarnation_id` into `stream_replica.node_incarnation` (so in-place restarts on the same IP/pod are detected immediately before heartbeat expiry).
+4. **Phase 2 (Commit), DR Flush & Eager Replica Readiness**: Immediately after MySQL commits, SM broadcasts `SealExtentNodeCommit` (returning `SealExtentNodeCommitResp`, also truncating uncommitted `ProducerStateTable` entries above `end_offset`) to old replicas and — if Primary lost state or died on an S3 stream (not on a mere 100ms timeout against a live Primary) — triggers immediate DR `FlushExtent` for all sealed extents of the old epoch. SM then dispatches `RegisterExtent` (carrying `timestamp_floor_ms`, `trim_offset`, and the truncated `producer_state` snapshot) concurrently (`join_all`, 1 RTT) to the new **Primary (`role = 0`) and all Secondaries (`role = 1..rf-1`)**, **waits for all replica ACKs**, and only then flips `primary_ready = 1` (hiding unready successors from `DescribeStream`/`DescribeExtent`/`Seek` and repairing any interrupted registration on stale-seal retries, SM startup, or leader ticks).
 5. Stream Manager responds to the client with the validated `(new_epoch, primary_addr)` pair. Writes resume immediately.
 
 **Why SM eagerly registers all replicas (`Primary + Secondaries`) before `primary_ready = 1`**: Dispatching `RegisterExtent` to Primary (`role = 0`, carrying `secondary_addrs`) and all Secondaries (`role >= 1`, empty `replica_addrs`) in parallel costs the same single cold-path RTT as Primary-only registration, guarantees 100% of rows in `stream_replica` hold live RAM state before any client writes, clears `FLAG_INIT_FORWARD` on the initial epoch extent (skipping `ForwardInitExtent` on the first write), and makes an absent stream/epoch on `SealExtentNodePrepare` unambiguously prove volatile restart/data loss. `ForwardInitExtent` is restricted strictly to within-epoch autonomous rollovers (`extent_id + 1`) on already-registered Secondaries and never creates streams or initializes new epochs.
@@ -175,13 +175,14 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 | **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
 | **S3 Flusher** | Rust | Background task on Primary Extent Node. Enqueues autonomous uploads only after quorum drain (`PendingSealBarrier`) and SM `UpdateExtentAck { epoch_active: true }` (or SM-directed `SealExtentNodeCommit` / DR `FlushExtent`). Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects), retrying indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded) and draining queued flushes deterministically on `SIGTERM` within `shutdown_flush_timeout_secs`. Notifies SM via ACKed `UpdateExtentFlushed` RPC (SM enforces strict `Sealed → Flushed` and delivers ACKed `ForwardFlushed` to alive replicas). |
 | **S3 Reader** | Rust | Statelessly fetches flushed extents from S3 via range reads (`s3_key`) with an O(1) bounded `lru::LruCache`. |
+| **Unified Broker (`lake-broker`)** | Rust | Stateless Kafka-compatible TCP protocol tier (`broker-core` + `protocol-kafka`) serving `InitProducerId`, `Produce`, `Fetch`, `ListOffsets`, `Metadata`, Admin, and Classic Consumer Groups over LakeStream streams with zero-decompression `RecordBatch v2` pass-through. |
 | **Admin CLI (`lsctl`)** | Rust | Cluster inspection and scheduled node decommissioning CLI (`describe extent-node/stream/extent`, `isolate [--wait]`, `unisolate`) speaking the native FlatBuffers RPC protocol to Stream Manager. |
 
 ### Custom TCP Wire Protocol
 
 **Length-Field + FlatBuffers Metadata + Optional Binary Bulk Payload** format (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) for evolvable schemas, verifier-backed safety, zero-split in-place metadata decoding, and zero-copy scatter-gather (`writev`) bulk payload transmission.
 
-- **Write-path batching**: `AppendBatch` / `AppendBatchAck` carry contiguous universal 16-byte-framed entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and `append_entries()`, and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`, which dispatches coalesced waiter timestamps via `AppendBatchAck.timestamp_type`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
+- **Write-path batching & optional idempotent sequence metadata**: `AppendBatch` / `AppendBatchAck` carry contiguous universal 16-byte-framed entries (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`) between client and Primary (exposed via `append_batch()` and `append_entries()`, and also used automatically via zero-linger auto-coalescing in `StreamClient::writer_task`, which dispatches coalesced waiter timestamps via `AppendBatchAck.timestamp_type`). Optional FlatBuffers `EntrySequenceMeta` (`producer_id`, `producer_epoch`, `base_sequence`) on `Append`/`AppendBatch`/`Forward`/`ForwardBatch` carries protocol-agnostic idempotent sequence metadata (0 wire bytes when omitted) without altering the 16-byte arena/S3 entry format, while `Append*Ack*` carries inline `trim_offset` and typed sequence error codes (`OutOfOrderSequence = 7`, `InvalidProducerEpoch = 8`, `UnknownProducerId = 9`). Primary replicates to Secondaries via `ForwardBatch`, zero-copy slicing directly from its `Arc<ArenaBuffer>` so both Primary and Secondary perform a single contiguous `memcpy` + single SIMD CRC32 per batch and Secondary returns a single cumulative `Watermark`.
 - **Management & operational RPCs**: `DescribeStream` (`0x30`), `DescribeExtent` (`0x32`), `Seek` (`0x34`), `SeekTimestamp` (`0x36`), `DescribeNode` (`0x38`), `IsolateNode` (`0x3A`), and `UnisolateNode` (`0x3C`) provide full stream/extent/node inspection and scheduled node isolation over the same TCP listener.
 
 [Frame Format](frame-format.md) specifies the exact wire layout, FlatBuffers schema (`components/rpc/flatbuffers/protocol.fbs`), and per-opcode message variants.
@@ -206,6 +207,7 @@ lake-stream/                           (Workspace root)
 │   └── bin/
 │       ├── extent-node.rs             -- Binary: Extent Node process (depends on extent-node crate)
 │       ├── stream-manager.rs          -- Binary: Stream Manager process (depends on stream-manager crate)
+│       ├── lake-broker.rs             -- Binary: Stateless Unified Broker (Kafka TCP protocol)
 │       └── lsctl.rs                   -- Binary: Admin CLI (describe extent-node/stream/extent, isolate, unisolate)
 │
 └── components/                        (All library crates, shared across the workspace)
@@ -213,9 +215,10 @@ lake-stream/                           (Workspace root)
     ├── snafu-virtstack/               -- GreptimeDB-style StackError + virtual stack trace formatting
     ├── snafu-virtstack-macro/         -- #[stack_trace_debug] proc macro for snafu errors
     │
-    ├── common/                        -- Base types, config, errors (sqlx, serde, toml, nix)
+    ├── common/                        -- Base types, config, errors, producer_state (sqlx, serde, toml, nix)
     │   └── src/lib.rs
-    │       ├── types.rs               -- StreamId, ExtentId, Offset, Opcode, ErrorCode, StorageClass, TimestampType, NodeState, ExtentState
+    │       ├── types.rs               -- StreamId, ExtentId, Offset, EntrySequence, Opcode, ErrorCode, StorageClass, TimestampType, NodeState, ExtentState
+    │       ├── producer_state.rs      -- Shared ProducerStateTable (5-batch ring, multi-epoch rollback, CRC32 snapshot codec)
     │       ├── config.rs              -- ExtentNodeConfig, StreamManagerConfig
     │       ├── errors.rs              -- Error types and conversions
     │       └── hasher.rs              -- IdentityBuildHasher for StreamId maps
@@ -259,15 +262,18 @@ lake-stream/                           (Workspace root)
     │       ├── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
     │       └── s3_reader.rs           -- S3 cold reader: range requests + bounded concurrent LRU footer/block cache
     │
-    └── stream-manager/                -- Stream Manager library (depends: common, rpc, server, client)
-        └── src/
-            ├── lib.rs                 -- run(): Stream Manager bootstrap, accept connections
-            ├── store.rs               -- StreamManagerStore: request handler, seal_extent_node, notify_extent
-            ├── isolate.rs             -- Graceful node isolation (Planned/Panic), evacuation, and drain-safety checks
-            ├── metadata.rs            -- MySQL metadata operations (sqlx): streams, extents, replicas, nodes
-            ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /cluster/drain-safe, /metrics
-            ├── allocator.rs           -- Extent placement: primary-balanced load scoring + hierarchical (AZ -> placement group -> host) replica spreading
-            └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection, drain evacuation, and RF re-expansion
+    ├── stream-manager/                -- Stream Manager library (depends: common, rpc, server, client)
+    │   └── src/
+    │       ├── lib.rs                 -- run(): Stream Manager bootstrap, accept connections
+    │       ├── store.rs               -- StreamManagerStore: request handler, seal_extent_node, notify_extent
+    │       ├── isolate.rs             -- Graceful node isolation (Planned/Panic), evacuation, and drain-safety checks
+    │       ├── metadata.rs            -- MySQL metadata operations (sqlx): streams (incl. producer_state), extents, replicas, nodes
+    │       ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /cluster/drain-safe, /metrics
+    │       ├── allocator.rs           -- Extent placement: primary-balanced load scoring + hierarchical (AZ -> placement group -> host) replica spreading
+    │       └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection, drain evacuation, and RF re-expansion
+    │
+    ├── broker-core/                   -- Stateless unified broker core (catalog, ProducerIdAllocator, RecordBatch v2, PartitionExtentCache, GroupCoordinator)
+    └── protocol-kafka/                -- Kafka TCP wire protocol server (InitProducerId, Produce/ProduceEnqueueGate, Fetch, ListOffsets, Metadata, Admin, Groups)
 ```
 
 **Dependency Graph**:
@@ -581,7 +587,7 @@ The key uses offset ranges (not extent IDs) to support future compaction of smal
 │  Time Index Block (sparse .timeindex):                                   │
 │    uncompressed: B × [block_max_timestamp_ms: u64 BE]                    │
 │    stored:       [entries][compression: u8][crc32: u32 BE]               │
-│  Optional Meta Block (reserved; present when meta_block_handle.size > 0) │
+│  Optional Meta Block (encoded ProducerStateTable snapshot when meta_block_handle.size > 0) │
 ├─ Fixed Footer [file_size - 128 .. file_size) (128 bytes, v4) ────────────┤
 │  stream_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms,│
 │  file_size, data_size, offset_span, entry_count, block_count,            │
@@ -723,6 +729,13 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 - Post-flush memory eviction
 - Integration tests with PGSTY Silo (S3-compatible) container
 
+### Phase 4: Stateless Unified Broker (`lake-broker`) & Kafka Idempotent Producers
+- Stateless `lake-broker` (`components/broker-core`, `components/protocol-kafka`, `src/bin/lake-broker.rs`) implementing the Apache Kafka TCP wire protocol (`ApiVersions` v0–v4, `Metadata` v0–v12, `InitProducerId` v0–v5, `Produce` v3–v12, `Fetch` v4–v13, `ListOffsets` v1–v9, `CreateTopics`/`DeleteTopics`/`DescribeConfigs`, and Classic Consumer Groups with MySQL persistence and 1-hop VIP coordinator forwarding).
+- **Native Primary `ExtentNode` Idempotent Producer Deduplication** (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)):
+  - `ProducerIdAllocator` (`broker_producer_id_block` in MySQL) dispenses monotonic `producer_id >= 1000` in amortized 1,000-ID blocks on any stateless broker pod; `ProduceEnqueueGate` preserves per-connection TCP arrival order onto `StreamClient`'s FIFO writer without blocking 1-RTT pipelining.
+  - Each `Stream` holds a `ProducerStateTable` (`components/common/src/producer_state.rs`, protected by its own uncontended `parking_lot::Mutex` outside `StreamInner`'s `RwLock`) retaining 5 recent batches per producer (`NUM_BATCHES_TO_RETAIN = 5`), modulo-`2^31` sequence wraparound (`i32::MAX -> 0`), KIP-360 client-side epoch bumps with a multi-epoch `prev_epochs` rollback stack, idle TTL + bounded cap eviction, and quorum-gated duplicate ACKs in `AckQueue` under `RF >= 2`.
+  - Secondaries replicate sequence entries in lockstep via `Forward`/`ForwardBatch`; `SealExtentNodeResp` and `UpdateExtentSealed` persist CRC32-protected `ProducerStateTable` snapshots to `stream.producer_state` (`ProducerStateUpdate::{Preserve, Replace}` fails closed on corrupt blobs and clears stale blobs on truncate-to-empty), `RegisterExtent` validates and hydrates all `Epoch + 1` replicas atomically, and S3 v4 SST `meta_block_handle` stores the extent-end snapshot (`decode_producer_state_meta_block`).
+
 ## Key Design Decisions
 
 | Decision | Choice | Rationale |
@@ -738,3 +751,4 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 | Consistency model | Seal-and-new (WAS) | Separates consistency (sealed extent) from availability (new extent) |
 | Seal-and-new readiness | SM eagerly registers Primary + all Secondaries in parallel via `RegisterExtent` (1 RTT) before `primary_ready = 1`; `ForwardInitExtent` is within-epoch rollover only | Guarantees full replica RAM membership before writes start; eliminates `has_primary_state` and absent-stream `Ok(start_offset)` fabrication; skips `ForwardInitExtent` on the first write of each epoch |
 | Autonomous lifecycle ordering | Local ~10 µs rollover + off-path `PendingSealBarrier` quorum gate + ACKed `UpdateExtentSealed` / `UpdateExtentFlushed` / `ForwardFlushed` RPCs | Keeps append hot path untouched while guaranteeing every `Sealed`/`Flushed` MySQL row exists on a write quorum and enforces strict `Active → Sealed → Flushed` state transitions (see [docs/plan/structural-simplication.md](plan/structural-simplication.md) and [docs/arch-comparison.md](arch-comparison.md)) |
+| Idempotent producer deduplication | Native Primary `ExtentNode` `ProducerStateTable` (5-batch ring + `EntrySequenceMeta` in FlatBuffers) + `Seal-and-New` MySQL/`RegisterExtent` handoff | Keeps `lake-broker` 100% stateless (zero VIP `Produce` forwarding or broker-failover seals), preserves 1-RTT pipelining and universal 16-byte arena/S3 framing, and adds zero steady-state latency overhead (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)) |
