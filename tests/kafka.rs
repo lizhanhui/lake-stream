@@ -1,0 +1,13 @@
+#[path = "kafka/consumer_groups.rs"]
+mod consumer_groups;
+#[path = "kafka/helpers.rs"]
+mod helpers;
+#[path = "kafka/idempotent_producer.rs"]
+mod idempotent_producer;
+#[path = "kafka/protocol_and_fencing.rs"]
+mod protocol_and_fencing;
+#[path = "kafka/storage_and_transport.rs"]
+mod storage_and_transport;
+#[path = "kafka/streaming_and_codecs.rs"]
+mod streaming_and_codecs;
+mod support;
