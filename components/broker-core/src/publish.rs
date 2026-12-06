@@ -235,6 +235,7 @@ impl PublishRouter {
 
         // 4. Route `$share/{group}/{filter}` deliveries (1 target broker per matching share group).
         let shared_targets = self.sub_router.match_shared_targets(&input.topic);
+        let shared_origin = canonical_stream_id.zip(canonical_offset);
         for (share_group, filter, target_broker) in shared_targets {
             let msg = MeshMsg::SharedDeliver {
                 share_group,
@@ -242,6 +243,7 @@ impl PublishRouter {
                 topic: input.topic.clone(),
                 payload: input.payload.clone(),
                 meta: input.meta.clone(),
+                stream_origin: shared_origin,
             };
             self.mesh.send_to_broker(target_broker, &msg);
         }

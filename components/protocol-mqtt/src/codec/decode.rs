@@ -251,6 +251,12 @@ fn decode_connect(body: Bytes) -> Result<ConnectPacket, MqttCodecError> {
     let will_retain = (connect_flags & 0x20) != 0;
     let password_flag = (connect_flags & 0x40) != 0;
     let username_flag = (connect_flags & 0x80) != 0;
+    // [MQTT-3.1.2-22]: In MQTT 3.1.1, if the User Name Flag is 0, the Password Flag MUST be 0.
+    if version == ProtocolVersion::V311 && password_flag && !username_flag {
+        return Err(MqttCodecError::Malformed(
+            "v3.1.1 password flag set without username flag",
+        ));
+    }
 
     let will_qos = if will_flag {
         QoS::from_u8(will_qos_raw).ok_or(MqttCodecError::Malformed("invalid will QoS"))?

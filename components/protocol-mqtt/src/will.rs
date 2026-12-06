@@ -1,10 +1,12 @@
 //! Stateless Last Will & Testament (`WillCoordinator`) and offline Persistent Session GC.
 //!
-//! Handles:
-//! - Immediate Will publishing on abrupt disconnect (`delay == 0`) via `PublishRouter` + `RetainedStore`
-//! - Delayed Will scheduling (`will/due/{fire_at_ms}/{client_id}`) fenced by `session_epoch`
-//! - Zero-heartbeat dead-broker orphan recovery by scanning `sess/by_broker/{dead_broker}/{dead_inc}/`
-//! - Expired offline Persistent Session garbage collection (`sess/exp/{expire_at_ms}/{client_id}`)
+//! Guarantees crash-safe at-least-once Will delivery:
+//! - `will/data/{client_id}`, `will/chunk/*`, and `will/due/*` are deleted ONLY AFTER
+//!   `PublishRouter::publish_mqtt` (and `RetainedStore` if `retain = true`) succeed, fenced by
+//!   `session_epoch`.
+//! - Expired offline sessions publish any pending unpublished Will before purging session keys
+//!   (MQTT 5.0 §3.1.3.2.2).
+//! - Zero-heartbeat dead-broker orphan sweep recovers sessions from `sess/by_broker`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,13 +15,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use broker_core::BrokerContext;
 use broker_core::errors::BrokerError;
 use broker_core::publish::MqttPublishInput;
+use bytes::Bytes;
 use kv_store::chunk::{delete_chunked_payload, load_chunked_payload};
 use log::{debug, info, warn};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::keys::{MqttKeyspace, SessionLease, WillRecord};
-use crate::retained::RetainedStore;
+use crate::retained::{RetainedStore, scan_all_prefix};
 
 /// Coordinates Will message firing, delayed-Will timers, dead-broker orphan sweeps, and session expiry.
 pub struct WillCoordinator {
@@ -34,15 +37,12 @@ impl WillCoordinator {
         Arc::new(Self { ctx, retained, ks })
     }
 
-    /// Spawn background controller timer loop (delayed Wills + session expiry) and dead-broker
-    /// orphan sweep listener.
     pub fn spawn_background(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::with_capacity(2);
 
-        // 1. Periodic timer sweeper (250ms tick on controller broker).
         let me = self.clone();
         let mut sd1 = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
@@ -65,7 +65,6 @@ impl WillCoordinator {
             }
         }));
 
-        // 2. Dead-broker orphan sweep (reacts immediately when BrokerRegistry expires a peer).
         let me2 = self.clone();
         handles.push(tokio::spawn(async move {
             let mut expired_rx = me2.ctx.registry.subscribe_expired();
@@ -88,84 +87,93 @@ impl WillCoordinator {
         handles
     }
 
-    /// Publish a Will message if `client_id` is still at `expected_epoch`, deleting `will/data`
-    /// atomically inside a fenced `KvTransaction`.
+    /// Publish a Will message if `client_id` is still at `expected_epoch`, keeping `will/data`
+    /// and its chunks intact until `publish_mqtt` succeeds so failures are safely retried.
     pub async fn fire_will_if_epoch_matches(
         &self,
         client_id: &str,
         expected_epoch: u64,
     ) -> Result<bool, BrokerError> {
+        let lease_key = self.ks.session_lease(client_id);
+        let will_key = self.ks.will_data(client_id);
+
+        let Some(lease_raw) = self.ctx.kv.get(&lease_key).await? else {
+            return Ok(false);
+        };
+        let Some(lease) = SessionLease::decode(&lease_raw) else {
+            return Ok(false);
+        };
+        if lease.session_epoch != expected_epoch {
+            return Ok(false);
+        }
+
+        let Some(will_raw) = self.ctx.kv.get(&will_key).await? else {
+            return Ok(false);
+        };
+        let Some(will) = WillRecord::decode(&will_raw) else {
+            let _ = self.ctx.kv.delete(&will_key).await;
+            return Ok(false);
+        };
+        if will.session_epoch != expected_epoch {
+            return Ok(false);
+        }
+
+        // 1. Load payload and publish BEFORE deleting will/data or chunks (crash-safe at-least-once).
+        let chunk_prefix = self.ks.will_chunk_prefix();
+        let payload =
+            load_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &will.payload_ref).await?;
+
+        self.ctx
+            .publish_router
+            .publish_mqtt(MqttPublishInput {
+                topic: will.topic.clone(),
+                payload: payload.clone(),
+                meta: will.meta.clone(),
+            })
+            .await?;
+
+        if will.meta.retain {
+            self.retained
+                .put_or_delete(&will.topic, payload, will.meta.clone())
+                .await?;
+        }
+
+        // 2. Fenced delete of `will/data/{client_id}` inside a transaction verifying epoch match.
+        let mut deleted_will = false;
         for _attempt in 0..5 {
             let mut txn = self.ctx.kv.begin_txn().await?;
-            let lease_key = self.ks.session_lease(client_id);
-            let Some(lease_raw) = txn.get(&lease_key).await? else {
+            let current_will = txn
+                .get(&will_key)
+                .await?
+                .and_then(|raw| WillRecord::decode(&raw));
+            let Some(cw) = current_will else {
                 let _ = txn.rollback().await;
-                return Ok(false);
+                break;
             };
-            let Some(lease) = SessionLease::decode(&lease_raw) else {
+            if cw.session_epoch != expected_epoch {
                 let _ = txn.rollback().await;
-                return Ok(false);
-            };
-            if lease.session_epoch != expected_epoch {
-                let _ = txn.rollback().await;
-                return Ok(false);
+                break;
             }
-
-            let will_key = self.ks.will_data(client_id);
-            let Some(will_raw) = txn.get(&will_key).await? else {
-                let _ = txn.rollback().await;
-                return Ok(false);
-            };
-            let Some(will) = WillRecord::decode(&will_raw) else {
-                txn.delete(&will_key).await?;
-                let _ = txn.commit().await;
-                return Ok(false);
-            };
-            if will.session_epoch != expected_epoch {
-                let _ = txn.rollback().await;
-                return Ok(false);
-            }
-
             txn.delete(&will_key).await?;
             match txn.commit().await {
                 Ok(()) => {
-                    self.dispatch_will_record(will).await?;
-                    return Ok(true);
+                    deleted_will = true;
+                    break;
                 }
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(false)
-    }
 
-    async fn dispatch_will_record(&self, will: WillRecord) -> Result<(), BrokerError> {
-        let chunk_prefix = self.ks.will_chunk_prefix();
-        let payload =
-            load_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &will.payload_ref).await?;
-        let _ =
-            delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &will.payload_ref).await;
-
-        if will.meta.retain {
-            let _ = self
-                .retained
-                .put_or_delete(&will.topic, payload.clone(), will.meta.clone())
+        if deleted_will {
+            let _ = delete_chunked_payload(self.ctx.kv.as_ref(), &chunk_prefix, &will.payload_ref)
                 .await;
         }
-        let _ = self
-            .ctx
-            .publish_router
-            .publish_mqtt(MqttPublishInput {
-                topic: will.topic,
-                payload,
-                meta: will.meta,
-            })
-            .await?;
         self.ctx
             .metrics
             .mqtt_wills_fired_total
             .fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 
     /// Trigger dead-broker orphan sweep for `(dead_broker_id, dead_incarnation)`.
@@ -173,7 +181,7 @@ impl WillCoordinator {
         let prefix = self
             .ks
             .session_by_broker_prefix(dead_broker_id, dead_incarnation);
-        let Ok(pairs) = self.ctx.kv.scan_prefix(&prefix, 65_536).await else {
+        let Ok(pairs) = scan_all_prefix(self.ctx.kv.as_ref(), &prefix, 1024).await else {
             return;
         };
         if pairs.is_empty() {
@@ -227,7 +235,6 @@ impl WillCoordinator {
                 return Ok(());
             };
 
-            // Client already reconnected elsewhere — just prune the stale secondary index entry.
             if lease.broker_id != dead_broker_id || lease.incarnation_id != dead_incarnation {
                 txn.delete(&idx_key).await?;
                 let _ = txn.commit().await;
@@ -242,19 +249,20 @@ impl WillCoordinator {
                 .and_then(|raw| WillRecord::decode(&raw))
                 .filter(|w| w.session_epoch == epoch);
 
-            let mut fire_now: Option<WillRecord> = None;
+            let mut fire_immediately_due_key: Option<Vec<u8>> = None;
             if let Some(will) = will_opt {
                 let effective_delay = will.delay_secs.min(lease.expiry_secs);
+                let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
+                let due_key = self.ks.will_due(fire_at, client_id);
+                // Always persist `will/due` atomically; if immediate publish fails, the timer
+                // sweeper retries until delivery succeeds (never deleting `will/data` early!).
+                txn.put(
+                    due_key.clone(),
+                    Bytes::copy_from_slice(&epoch.to_be_bytes()),
+                )
+                .await?;
                 if effective_delay == 0 {
-                    txn.delete(&will_key).await?;
-                    fire_now = Some(will);
-                } else {
-                    let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
-                    txn.put(
-                        self.ks.will_due(fire_at, client_id),
-                        bytes::Bytes::copy_from_slice(&epoch.to_be_bytes()),
-                    )
-                    .await?;
+                    fire_immediately_due_key = Some(due_key);
                 }
             }
 
@@ -262,17 +270,16 @@ impl WillCoordinator {
             lease.connected = false;
             lease.disconnected_at_ms = now_ms;
             if lease.expiry_secs == 0 {
-                // Schedule immediate GC of ephemeral session keys.
                 txn.put(
                     self.ks.session_exp(now_ms, client_id),
-                    bytes::Bytes::copy_from_slice(&epoch.to_be_bytes()),
+                    Bytes::copy_from_slice(&epoch.to_be_bytes()),
                 )
                 .await?;
             } else if lease.expiry_secs < u32::MAX {
                 let exp_at = now_ms.saturating_add((lease.expiry_secs as u64) * 1000);
                 txn.put(
                     self.ks.session_exp(exp_at, client_id),
-                    bytes::Bytes::copy_from_slice(&epoch.to_be_bytes()),
+                    Bytes::copy_from_slice(&epoch.to_be_bytes()),
                 )
                 .await?;
             }
@@ -280,8 +287,13 @@ impl WillCoordinator {
 
             match txn.commit().await {
                 Ok(()) => {
-                    if let Some(will) = fire_now {
-                        let _ = self.dispatch_will_record(will).await;
+                    if let Some(due_key) = fire_immediately_due_key
+                        && self
+                            .fire_will_if_epoch_matches(client_id, epoch)
+                            .await
+                            .is_ok()
+                    {
+                        let _ = self.ctx.kv.delete(&due_key).await;
                     }
                     return Ok(());
                 }
@@ -292,7 +304,7 @@ impl WillCoordinator {
         Ok(())
     }
 
-    async fn sweep_due_wills(&self) {
+    pub async fn sweep_due_wills(&self) {
         let now_ms = unix_now_ms();
         let start = self.ks.will_due_prefix();
         let end = self.ks.will_due_bound(now_ms);
@@ -305,7 +317,6 @@ impl WillCoordinator {
                 continue;
             }
             let expected_epoch = u64::from_be_bytes(val[..8].try_into().unwrap());
-            // Key layout: `{prefix}{ts:8B}/{client_id}`
             let Some(rest) = due_key.strip_prefix(start.as_slice()) else {
                 continue;
             };
@@ -317,10 +328,19 @@ impl WillCoordinator {
                 let _ = self.ctx.kv.delete(&due_key).await;
                 continue;
             };
-            let _ = self
+            // Delete `due_key` ONLY when fire succeeds (or epoch is already superseded); retain
+            // `due_key` on transient publish/storage error so the next tick retries!
+            match self
                 .fire_will_if_epoch_matches(client_id, expected_epoch)
-                .await;
-            let _ = self.ctx.kv.delete(&due_key).await;
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.ctx.kv.delete(&due_key).await;
+                }
+                Err(e) => {
+                    warn!("will fire for '{client_id}' failed (will retry): {e}");
+                }
+            }
         }
     }
 
@@ -332,8 +352,8 @@ impl WillCoordinator {
             return;
         };
         for (exp_key, val) in pairs {
-            let _ = self.ctx.kv.delete(&exp_key).await;
             if val.len() < 8 {
+                let _ = self.ctx.kv.delete(&exp_key).await;
                 continue;
             }
             let expected_epoch = u64::from_be_bytes(val[..8].try_into().unwrap());
@@ -341,9 +361,11 @@ impl WillCoordinator {
                 continue;
             };
             if rest.len() <= 9 {
+                let _ = self.ctx.kv.delete(&exp_key).await;
                 continue;
             }
             let Ok(client_id) = std::str::from_utf8(&rest[9..]) else {
+                let _ = self.ctx.kv.delete(&exp_key).await;
                 continue;
             };
             if let Ok(Some(lease_raw)) = self.ctx.kv.get(&self.ks.session_lease(client_id)).await
@@ -351,11 +373,20 @@ impl WillCoordinator {
                 && lease.session_epoch == expected_epoch
                 && !lease.connected
             {
+                // MQTT 5.0 §3.1.3.2.2: publish any pending Will at session expiry before GC!
+                if let Err(e) = self
+                    .fire_will_if_epoch_matches(client_id, expected_epoch)
+                    .await
+                {
+                    warn!("session expiry will fire for '{client_id}' failed (deferring GC): {e}");
+                    continue;
+                }
                 debug!(
                     "garbage-collecting expired MQTT session '{client_id}' (epoch={expected_epoch})"
                 );
                 let _ = purge_session_keys(&self.ctx, &self.ks, client_id).await;
             }
+            let _ = self.ctx.kv.delete(&exp_key).await;
         }
     }
 }
@@ -371,10 +402,11 @@ pub async fn purge_session_keys(
     for prefix in [
         ks.session_sub_prefix(client_id),
         ks.session_cursor_prefix(client_id),
+        ks.session_filter_floor_prefix(client_id),
         ks.session_inflight_prefix(client_id),
         ks.session_qos2_in_prefix(client_id),
     ] {
-        let pairs = ctx.kv.scan_prefix(&prefix, 65_536).await?;
+        let pairs = scan_all_prefix(ctx.kv.as_ref(), &prefix, 1024).await?;
         for (k, _) in pairs {
             ops.push(kv_store::KvWriteOp::Delete { key: k.to_vec() });
         }

@@ -42,7 +42,7 @@ use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
 use crate::routing::BindingStore;
 use crate::storage::PartitionLogManager;
-use crate::sub_router::ClusterSubRouter;
+use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
 
 /// Shared protocol-agnostic runtime context for a stateless `lake-broker` node.
 ///
@@ -260,6 +260,7 @@ async fn hydrate_sub_routes(
 ) {
     let cluster = registry.cluster_id();
     for peer in registry.live_brokers() {
+        sub_router.set_live_incarnation(peer.broker_id, peer.incarnation_id);
         let prefix = broker_route_prefix(cluster, peer.broker_id, peer.incarnation_id);
         match kv.scan_prefix(&prefix, 65_536).await {
             Ok(pairs) => {
@@ -285,6 +286,31 @@ async fn hydrate_sub_routes(
     }
 }
 
+async fn verify_live_incarnation(ctx: &BrokerContext, broker_id: i32, incarnation_id: u64) -> bool {
+    if ctx
+        .registry
+        .find_broker(broker_id)
+        .is_some_and(|b| b.incarnation_id == incarnation_id)
+    {
+        ctx.sub_router
+            .set_live_incarnation(broker_id, incarnation_id);
+        return true;
+    }
+    // Peer may have freshly started/restarted before our periodic heartbeat refresh.
+    let _ = ctx.registry.refresh_now().await;
+    if ctx
+        .registry
+        .find_broker(broker_id)
+        .is_some_and(|b| b.incarnation_id == incarnation_id)
+    {
+        ctx.sub_router
+            .set_live_incarnation(broker_id, incarnation_id);
+        true
+    } else {
+        false
+    }
+}
+
 fn spawn_mesh_control_loop(
     ctx: Arc<BrokerContext>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -296,13 +322,18 @@ fn spawn_mesh_control_loop(
                 res = rx.recv() => {
                     match res {
                         Ok(MeshMsg::SubRouteDelta { broker_id, incarnation_id, added, removed, .. }) => {
-                            ctx.sub_router.apply_delta(broker_id, incarnation_id, &added, &removed);
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.sub_router.apply_delta(broker_id, incarnation_id, &added, &removed);
+                            }
                         }
                         Ok(MeshMsg::SubRouteDigest { broker_id, incarnation_id, crc32, .. }) => {
+                            if !verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                continue;
+                            }
                             let local_crc = ctx.sub_router.broker_route_digest(broker_id, incarnation_id);
                             if local_crc != crc32 {
                                 let prefix = ctx.broker_route_kv_prefix(broker_id, incarnation_id);
-                                if let Ok(pairs) = ctx.kv.scan_prefix(&prefix, 65_536).await {
+                                let kv_matched = if let Ok(pairs) = ctx.kv.scan_prefix(&prefix, 65_536).await {
                                     let filters: Vec<String> = pairs
                                         .into_iter()
                                         .filter_map(|(k, _)| {
@@ -311,12 +342,67 @@ fn spawn_mesh_control_loop(
                                                 .map(str::to_string)
                                         })
                                         .collect();
-                                    ctx.sub_router.replace_broker_routes(broker_id, incarnation_id, &filters);
+                                    if compute_filters_crc32(&filters) == crc32 {
+                                        ctx.sub_router.replace_broker_routes(broker_id, incarnation_id, &filters);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                // If KV is lagging or a checkpoint failed, request the authoritative
+                                // RAM snapshot directly from the owning broker instead of installing stale KV!
+                                if !kv_matched {
+                                    ctx.mesh.send_to_broker(
+                                        broker_id,
+                                        &MeshMsg::SubRouteSnapshotRequest {
+                                            requester_broker_id: ctx.registry.local().broker_id,
+                                            target_broker_id: broker_id,
+                                            target_incarnation_id: incarnation_id,
+                                        },
+                                    );
                                 }
                             }
                         }
+                        Ok(MeshMsg::SubRouteSnapshotRequest {
+                            requester_broker_id,
+                            target_broker_id,
+                            target_incarnation_id,
+                        }) => {
+                            let local = ctx.registry.local();
+                            if target_broker_id == local.broker_id
+                                && target_incarnation_id == local.incarnation_id
+                            {
+                                let filters = ctx
+                                    .sub_router
+                                    .broker_filters_snapshot(local.broker_id, local.incarnation_id);
+                                ctx.mesh.send_to_broker(
+                                    requester_broker_id,
+                                    &MeshMsg::SubRouteSnapshot {
+                                        broker_id: local.broker_id,
+                                        incarnation_id: local.incarnation_id,
+                                        seq: 0,
+                                        filters,
+                                    },
+                                );
+                            }
+                        }
+                        Ok(MeshMsg::SubRouteSnapshot {
+                            broker_id,
+                            incarnation_id,
+                            filters,
+                            ..
+                        }) => {
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.sub_router
+                                    .replace_broker_routes(broker_id, incarnation_id, &filters);
+                            }
+                        }
                         Ok(MeshMsg::SharedRouteUpdate { broker_id, incarnation_id, share_group, filter, local_members }) => {
-                            ctx.sub_router.update_shared_weight(broker_id, incarnation_id, &share_group, &filter, local_members);
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.sub_router.update_shared_weight(broker_id, incarnation_id, &share_group, &filter, local_members);
+                            }
                         }
                         Ok(MeshMsg::AtgAdvance { min_epoch }) => {
                             let _ = ctx.atg.reload_if_behind(min_epoch).await;

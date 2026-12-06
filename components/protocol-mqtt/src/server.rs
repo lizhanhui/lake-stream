@@ -27,6 +27,7 @@ pub struct MqttServer {
     addr: SocketAddr,
     ctx: Arc<BrokerContext>,
     owns_context: bool,
+    local_subs: Arc<LocalSubTrie>,
     will_coord: Arc<WillCoordinator>,
     shutdown_tx: watch::Sender<bool>,
     drain_notify: Arc<Notify>,
@@ -86,7 +87,7 @@ impl MqttServer {
         let runtime = Arc::new(MqttRuntime {
             ks: MqttKeyspace::new(&ctx.config.cluster_id),
             ctx: ctx.clone(),
-            local_subs,
+            local_subs: local_subs.clone(),
             retained,
             will_coord: will_coord.clone(),
             active_sessions,
@@ -140,6 +141,7 @@ impl MqttServer {
             addr,
             ctx,
             owns_context: false,
+            local_subs,
             will_coord,
             shutdown_tx,
             drain_notify,
@@ -154,6 +156,10 @@ impl MqttServer {
 
     pub fn context(&self) -> &Arc<BrokerContext> {
         &self.ctx
+    }
+
+    pub fn local_subs(&self) -> &Arc<LocalSubTrie> {
+        &self.local_subs
     }
 
     pub fn will_coordinator(&self) -> &Arc<WillCoordinator> {

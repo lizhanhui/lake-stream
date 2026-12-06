@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::{CorruptDataSnafu, InvalidArgumentSnafu, KvError, KvStore, KvWriteOp};
 
-/// Payloads up to 64 KiB are stored inline in metadata values.
-pub const DEFAULT_INLINE_THRESHOLD: usize = 64 * 1024;
+/// Payloads up to 32 KiB are stored inline in metadata values; larger payloads (including
+/// 33–64 KiB MQTT Will payloads and up to 256 MiB Retained payloads) are stored in 64 KiB chunks.
+pub const DEFAULT_INLINE_THRESHOLD: usize = 32 * 1024;
 /// Chunk slice size for payloads exceeding [`DEFAULT_INLINE_THRESHOLD`].
 pub const CHUNK_SIZE: usize = 64 * 1024;
 /// Maximum MQTT payload length (256 MiB).

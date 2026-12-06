@@ -432,12 +432,14 @@ pub struct MqttRecordMeta {
     pub response_topic: Option<String>,
     pub correlation_data: Option<Bytes>,
     pub user_properties: Vec<(String, String)>,
+    /// Publishing MQTT ClientID (used to enforce MQTT v5 `no_local` across brokers).
+    pub publisher_client_id: Option<String>,
 }
 
 impl MqttRecordMeta {
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(32);
-        buf.put_u8(1); // version = 1
+        buf.put_u8(2); // version = 2 (adds optional trailing publisher_client_id)
         let mut flags = self.qos & 0x03;
         if self.retain {
             flags |= 1 << 2;
@@ -488,13 +490,21 @@ impl MqttRecordMeta {
             buf.put_u16(vlen as u16);
             buf.extend_from_slice(&v.as_bytes()[..vlen]);
         }
+        if let Some(ref pub_cid) = self.publisher_client_id {
+            let len = pub_cid.len().min(u16::MAX as usize);
+            buf.put_u16(len as u16);
+            buf.extend_from_slice(&pub_cid.as_bytes()[..len]);
+        } else {
+            buf.put_u16(0);
+        }
         buf.freeze()
     }
 
     pub fn decode(mut src: &[u8]) -> Option<Self> {
-        if src.len() < 2 || src[0] != 1 {
+        if src.len() < 2 || (src[0] != 1 && src[0] != 2) {
             return None;
         }
+        let version = src[0];
         let flags = src[1];
         src = &src[2..];
         let qos = flags & 0x03;
@@ -552,6 +562,12 @@ impl MqttRecordMeta {
             let v = read_u16_string(&mut src)?;
             user_properties.push((k, v));
         }
+        let publisher_client_id = if version >= 2 && src.len() >= 2 {
+            let cid = read_u16_string(&mut src)?;
+            if cid.is_empty() { None } else { Some(cid) }
+        } else {
+            None
+        };
         Some(Self {
             qos,
             retain,
@@ -561,6 +577,7 @@ impl MqttRecordMeta {
             response_topic,
             correlation_data,
             user_properties,
+            publisher_client_id,
         })
     }
 }
@@ -871,6 +888,7 @@ mod tests {
             response_topic: Some("reply/dev-42".to_string()),
             correlation_data: Some(Bytes::from_static(b"corr-9")),
             user_properties: vec![("env".to_string(), "prod".to_string())],
+            publisher_client_id: Some("pub-client-1".to_string()),
         };
         let encoded_meta = meta.encode();
         assert_eq!(MqttRecordMeta::decode(&encoded_meta), Some(meta));

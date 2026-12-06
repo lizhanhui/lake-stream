@@ -69,6 +69,8 @@ group_initial_rebalance_delay_ms = 50
 # MQTT & AdaptiveTrieGeneralization (ATG) stream density controls.
 mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
 mqtt_default_receive_maximum = 65535
+# Anonymous MQTT mode (clients sending username/password are rejected until auth is configured).
+mqtt_allow_anonymous = true
 atg_generalize_thresholds = [100, 10]
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB

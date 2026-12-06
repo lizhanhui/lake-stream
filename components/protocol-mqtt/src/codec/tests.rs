@@ -194,4 +194,15 @@ fn malformed_and_truncated_frames_never_panic() {
     reader.buf.extend_from_slice(&[0x30, 0xFF, 0x04]); // rem_len = 639 > 256
     let err = reader.try_decode(Some(ProtocolVersion::V5)).unwrap_err();
     assert!(matches!(err, MqttCodecError::PacketTooLarge { .. }));
+
+    // MQTT 3.1.1 [MQTT-3.1.2-22]: password flag set (0x40) with username flag clear (0x00) -> rejected
+    let bad_v311_connect = Bytes::from_static(&[
+        0x10, 0x0E, // CONNECT, rem_len = 14
+        0x00, 0x04, b'M', b'Q', b'T', b'T', // protocol name
+        0x04, // level 4 (v3.1.1)
+        0x42, // clean_session=1, password=1, username=0 (INVALID!)
+        0x00, 0x1E, // keep_alive=30
+        0x00, 0x02, b'c', b'1',
+    ]);
+    assert!(decode_frame(bad_v311_connect, 2, None).is_err());
 }

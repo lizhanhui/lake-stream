@@ -53,13 +53,22 @@ pub(crate) struct UnifiedTestCluster {
     pub(crate) sm: StreamManager,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) brokers: Vec<Option<UnifiedBrokerNode>>,
-    pub(crate) kv: Arc<MemoryKvStore>,
+    pub(crate) kv: Arc<dyn KvStore>,
     pub(crate) mysql_url: String,
     pub(crate) sm_addr: String,
 }
 
 impl UnifiedTestCluster {
     pub(crate) async fn start(num_brokers: usize, atg_thresholds: Vec<u32>) -> Self {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        Self::start_with_kv(num_brokers, atg_thresholds, kv).await
+    }
+
+    pub(crate) async fn start_with_kv(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        kv: Arc<dyn KvStore>,
+    ) -> Self {
         support::init_logging("warn");
         let sm_cfg = StreamManagerConfig {
             bind_ip: "127.0.0.1".into(),
@@ -92,8 +101,6 @@ impl UnifiedTestCluster {
         }
         support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
-        let kv = Arc::new(MemoryKvStore::new());
-        let kv_dyn: Arc<dyn KvStore> = kv.clone();
         let mut brokers = Vec::with_capacity(num_brokers);
 
         for idx in 1..=num_brokers {
@@ -120,7 +127,7 @@ impl UnifiedTestCluster {
                 atg_generalize_thresholds: atg_thresholds.clone(),
                 ..Default::default()
             };
-            let ctx = BrokerContext::start_with_kv(cfg, ports, kv_dyn.clone())
+            let ctx = BrokerContext::start_with_kv(cfg, ports, kv.clone())
                 .await
                 .expect("start BrokerContext");
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())

@@ -103,6 +103,23 @@ impl MqttKeyspace {
         k
     }
 
+    pub fn session_filter_floor_prefix(&self, client_id: &str) -> Vec<u8> {
+        self.key(&[b"sess/fmin/", client_id.as_bytes(), b"\0"])
+    }
+
+    pub fn session_filter_floor(
+        &self,
+        client_id: &str,
+        filter: &str,
+        stream_id: StreamId,
+    ) -> Vec<u8> {
+        let mut k = self.session_filter_floor_prefix(client_id);
+        k.extend_from_slice(filter.as_bytes());
+        k.push(0);
+        k.extend_from_slice(&stream_id.0.to_be_bytes());
+        k
+    }
+
     pub fn session_inflight_prefix(&self, client_id: &str) -> Vec<u8> {
         self.key(&[b"sess/inflight/", client_id.as_bytes(), b"\0"])
     }
@@ -153,6 +170,17 @@ impl MqttKeyspace {
     pub fn session_exp(&self, expire_at_ms: u64, client_id: &str) -> Vec<u8> {
         let ts = expire_at_ms.to_be_bytes();
         self.key(&[b"sess/exp/", &ts, b"/", client_id.as_bytes()])
+    }
+
+    pub fn share_cursor(&self, share_group: &str, filter: &str, stream_id: StreamId) -> Vec<u8> {
+        self.key(&[
+            b"share/",
+            share_group.as_bytes(),
+            b"\0",
+            filter.as_bytes(),
+            b"\0",
+            &stream_id.0.to_be_bytes(),
+        ])
     }
 }
 
@@ -206,12 +234,15 @@ pub struct DurableSub {
     pub retain_as_published: bool,
     pub retain_handling: u8,
     pub sub_id: Option<u32>,
+    /// Server timestamp (ms) when this filter was subscribed, preventing a newly added filter
+    /// on a shared ATG stream from replaying historical records predating the subscription.
+    pub subscribed_at_ms: u64,
 }
 
 impl DurableSub {
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(8);
-        buf.put_u8(1);
+        let mut buf = BytesMut::with_capacity(16);
+        buf.put_u8(2);
         let mut flags = self.max_qos & 0x03;
         if self.no_local {
             flags |= 1 << 2;
@@ -227,21 +258,31 @@ impl DurableSub {
         if let Some(id) = self.sub_id {
             buf.put_u32(id);
         }
+        buf.put_u64(self.subscribed_at_ms);
         buf.freeze()
     }
 
-    pub fn decode(src: &[u8]) -> Option<Self> {
-        if src.len() < 2 || src[0] != 1 {
+    pub fn decode(mut src: &[u8]) -> Option<Self> {
+        if src.len() < 2 || (src[0] != 1 && src[0] != 2) {
             return None;
         }
+        let version = src[0];
         let flags = src[1];
+        src = &src[2..];
         let sub_id = if (flags & (1 << 6)) != 0 {
-            if src.len() < 6 {
+            if src.len() < 4 {
                 return None;
             }
-            Some(u32::from_be_bytes(src[2..6].try_into().ok()?))
+            let id = u32::from_be_bytes(src[..4].try_into().ok()?);
+            src = &src[4..];
+            Some(id)
         } else {
             None
+        };
+        let subscribed_at_ms = if version >= 2 && src.len() >= 8 {
+            u64::from_be_bytes(src[..8].try_into().ok()?)
+        } else {
+            0
         };
         Some(Self {
             max_qos: flags & 0x03,
@@ -249,6 +290,7 @@ impl DurableSub {
             retain_as_published: (flags & (1 << 3)) != 0,
             retain_handling: (flags >> 4) & 0x03,
             sub_id,
+            subscribed_at_ms,
         })
     }
 }

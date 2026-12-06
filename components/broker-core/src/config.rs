@@ -108,6 +108,10 @@ pub struct BrokerConfig {
     pub mqtt_max_packet_bytes: usize,
     /// Default MQTT v5 `Receive Maximum` advertised in `CONNACK`.
     pub mqtt_default_receive_maximum: u16,
+    /// Allow anonymous MQTT `CONNECT` (when `true`, clients without credentials are accepted;
+    /// clients supplying username/password are still rejected with `Not Authorized` until an
+    /// authenticator is configured).
+    pub mqtt_allow_anonymous: bool,
     /// Per-depth cardinality thresholds for `AdaptiveTrieGeneralization` (`[100, 10]` default).
     pub atg_generalize_thresholds: Vec<u32>,
     /// Minimum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
@@ -173,6 +177,7 @@ impl Default for BrokerConfig {
             group_initial_rebalance_delay_ms: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
             mqtt_max_packet_bytes: DEFAULT_MQTT_MAX_PACKET_BYTES,
             mqtt_default_receive_maximum: DEFAULT_MQTT_RECEIVE_MAXIMUM,
+            mqtt_allow_anonymous: true,
             atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,
