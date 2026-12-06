@@ -65,7 +65,7 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         .await;
         ens.push(en);
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
     let mut brokers = Vec::new();
     for idx in 1..=2 {
@@ -550,7 +550,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         ..Default::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
     let mut brokers: Vec<Option<KafkaServer>> = Vec::new();
     for idx in 1..=2 {

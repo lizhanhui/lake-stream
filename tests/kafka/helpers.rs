@@ -62,7 +62,7 @@ impl TestCluster {
         }
 
         // Wait for both ExtentNodes to register with StreamManager.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
         let mut brokers = Vec::with_capacity(num_brokers);
         for idx in 1..=num_brokers {

@@ -90,7 +90,7 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         ..Default::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
     let broker = KafkaServer::start(BrokerConfig {
         broker_id: 1,
@@ -436,7 +436,7 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
         ..Default::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
     let broker = KafkaServer::start(BrokerConfig {
         broker_id: 1,
@@ -741,7 +741,7 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         .await;
         ens.push(en);
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
     let mut brokers = Vec::new();
     for idx in 1..=2 {

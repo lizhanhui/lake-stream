@@ -297,7 +297,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
         ..Default::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
     let mut brokers = Vec::new();
     for _ in 0..2 {

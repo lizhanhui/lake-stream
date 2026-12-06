@@ -83,3 +83,22 @@ pub async fn poll_leader_is(store: &MetadataStore, expected: &str, timeout: Dura
         sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// Poll [`MetadataStore`] until at least `expected_count` ExtentNodes are registered as `Alive`.
+pub async fn poll_alive_nodes(store: &MetadataStore, expected_count: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(nodes) = store.get_alive_nodes().await
+            && nodes.len() >= expected_count
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let count = store.get_alive_nodes().await.map(|n| n.len()).unwrap_or(0);
+            panic!(
+                "timed out waiting for {expected_count} alive ExtentNodes (only {count} registered)"
+            );
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}

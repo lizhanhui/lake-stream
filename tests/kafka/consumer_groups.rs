@@ -501,7 +501,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
         ..Default::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
     let mut brokers = Vec::new();
     for _ in 0..2 {
