@@ -919,22 +919,20 @@ impl Stream {
             .truncate_from_offset(committed_end_offset);
     }
 
-    /// Hydrate `ProducerStateTable` from an SM-provided `RegisterExtent` snapshot blob.
-    pub fn load_producer_state_snapshot(&self, blob: Option<&[u8]>) {
+    /// Hydrate `ProducerStateTable` from a pre-validated snapshot (used on `RegisterExtent`).
+    pub fn set_producer_state_table(&self, table: crate::producer_state::ProducerStateTable) {
+        *self.producer_state.lock() = table;
+    }
+
+    /// Decode and hydrate `ProducerStateTable` from an SM-provided `RegisterExtent` snapshot blob,
+    /// returning `Err` on corrupt magic/version/CRC (`IDP-003`).
+    pub fn load_producer_state_snapshot(&self, blob: Option<&[u8]>) -> Result<(), String> {
         let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
-            return;
+            return Ok(());
         };
-        match crate::producer_state::ProducerStateTable::decode_snapshot(bytes) {
-            Ok(table) => {
-                *self.producer_state.lock() = table;
-            }
-            Err(e) => {
-                log::warn!(
-                    "failed to decode producer_state snapshot for stream {}: {e}",
-                    self.id
-                );
-            }
-        }
+        let table = crate::producer_state::ProducerStateTable::decode_snapshot(bytes)?;
+        *self.producer_state.lock() = table;
+        Ok(())
     }
 
     /// Encode a snapshot of this stream's `ProducerStateTable` (optionally clamped at `max_end_offset`).

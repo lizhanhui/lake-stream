@@ -267,8 +267,8 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
    - Added `broker_producer_id_block` in `components/broker-core/migrations/V1__broker_initial_schema.sql`, `ProducerIdAllocator`, `RecordBatch v2` producer header validation, `InitProducerId` (`v0..v5`), `Produce` (`v3..v12`) error & `log_start_offset` handling, `CreateTopicsResponse` `config_source = 5`, per-connection `ProduceEnqueueGate`, metrics, and docs/config updates.
 6. **End-to-End Verification & Stock Java SDK Validation** — Done:
    - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean.
-   - `cargo test --workspace --lib`: **277** unit tests passing.
-   - `cargo test --test kafka_integration`: **10/10** integration tests passing.
+   - `cargo test --workspace --lib`: **283** unit tests passing.
+   - `cargo test --test kafka_integration`: **11/11** integration tests passing.
    - Verified unmodified stock Apache Kafka Java SDK `org.apache.kafka:kafka-clients` **`3.7.1`**, **`4.3.1`**, and **`4.4.0`** with default `KafkaProducer` configuration (`bootstrap.servers` + String serializers only) against a live `stream-manager` + 2 `extent-node` (`RF=2`) + `lake-broker` cluster.
 
 ---
@@ -297,7 +297,7 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
   - **0 extra network RTTs**: `InitProducerId` allocates in memory from 1,000-ID MySQL blocks; `ProduceEnqueueGate` releases immediately after pushing onto `StreamClient::write_tx` (before awaiting quorum ACKs), preserving full 1-RTT replication pipelining.
   - **Sub-microsecond CPU & minimal wire overhead**: `lake-broker` inspects 14 bytes already in L1 cache during the 61-byte header validation; Primary `ExtentNode` acquires an uncontended `parking_lot::Mutex` (already single-writer serialized via `stream.in_flight` and outside `StreamInner`'s `RwLock`) to validate/update the inline 5-batch `SmallVec` ring (~50–150 ns/batch), plus 16 bytes per batch in FlatBuffers `AppendBatch.sequences` / `ForwardBatch.sequences`.
   - **Client-side concurrency note**: Apache Kafka's client specification caps `max.in.flight.requests.per.connection <= 5` when `enable.idempotence=true` (compared to `16` in non-idempotent micro-benchmarks). Under normal batching (`batch.size >= 16 KiB` or `linger.ms >= 1`) or multiple producers this has negligible effect; only a single unbatched `linger.ms=0` producer over higher-RTT links observes reduced client-side pipelining depth (`5` vs. `16`).
-  - **Future micro-optimization**: `ProducerStateTable::plan_batch` currently allocates a small overlay `HashMap` even when `entry_count == 1`; fast-pathing single-entry batches directly to `check_entry` would eliminate that allocation completely.
+  - **Single-entry fast path**: `ProducerStateTable::plan_batch` fast-paths single-entry batches (`items.len() == 1`, the standard Kafka `Produce` case) directly to `check_entry` with zero overlay `HashMap` allocation.
 
 ### Autonomous Extent Rollover (`ExtentFull`)
 - **0 ms added to the write hot path**: `producer_state` is encoded and checkpointed asynchronously inside `UpdateExtentSealed` after quorum drain (`PendingSealBarrier`), reusing the existing `FOR UPDATE` MySQL transaction.

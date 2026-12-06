@@ -924,8 +924,31 @@ impl ExtentNodeStore {
                     skip_count,
                     first_base_offset,
                     prefix_span,
+                    prefix_end_offset,
                     prefix_max_ts,
                 }) => {
+                    // IDP-004: Ensure the newly appended suffix will sit immediately adjacent to
+                    // the duplicate prefix so AppendBatchAck's `[base_offset, base_offset+span)`
+                    // never spans across another producer's interleaved records.
+                    let current_tail = stream.max_offset().0;
+                    if current_tail != prefix_end_offset {
+                        let err = Frame::append_ack_error_with_trim(
+                            request_id,
+                            stream_id,
+                            epoch,
+                            ExtentId(0),
+                            ErrorCode::OutOfOrderSequence,
+                            trim_offset,
+                            &format!(
+                                "non-contiguous prefix-duplicate AppendBatch: prefix ended at {prefix_end_offset}, stream tail at {current_tail}"
+                            ),
+                        );
+                        if let Some(ref tx) = response_tx {
+                            let _ = tx.try_send(err);
+                            return (None, false);
+                        }
+                        return (Some(err), false);
+                    }
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -1357,9 +1380,30 @@ impl ExtentNodeStore {
                 Ok(BatchSequencePlan::PrefixDuplicate {
                     skip_count: sc,
                     first_base_offset,
+                    prefix_end_offset,
                     prefix_max_ts,
                     ..
                 }) => {
+                    // IDP-004: Reject non-contiguous prefix-duplicate split batch before writing.
+                    let current_tail = stream.max_offset().0;
+                    if current_tail != prefix_end_offset {
+                        let err = Frame::append_ack_error_with_trim(
+                            request_id,
+                            stream_id,
+                            epoch,
+                            ExtentId(0),
+                            ErrorCode::OutOfOrderSequence,
+                            trim_offset,
+                            &format!(
+                                "non-contiguous prefix-duplicate split AppendBatch: prefix ended at {prefix_end_offset}, stream tail at {current_tail}"
+                            ),
+                        );
+                        if let Some(tx) = response_tx {
+                            let _ = tx.try_send(err);
+                            return None;
+                        }
+                        return Some(err);
+                    }
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -1499,12 +1543,20 @@ impl ExtentNodeStore {
                         }
                     }
                     Err(e) => {
+                        let (code, eid) = match &e {
+                            StorageError::ExtentSealed { extent_id, .. } => {
+                                (ErrorCode::ExtentSealed, *extent_id)
+                            }
+                            StorageError::NotPrimary { .. } => (ErrorCode::NotPrimary, ExtentId(0)),
+                            StorageError::EpochStale { .. } => (ErrorCode::EpochStale, ExtentId(0)),
+                            _ => (ErrorCode::InternalError, ExtentId(0)),
+                        };
                         let err = Frame::append_ack_error(
                             request_id,
                             stream_id,
                             epoch,
-                            ExtentId(0),
-                            ErrorCode::InternalError,
+                            eid,
+                            code,
                             &e.to_string(),
                         );
                         if let Some(tx) = response_tx {

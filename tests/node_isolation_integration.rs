@@ -1061,7 +1061,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
             0,
             &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -1166,7 +1166,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
         0,
         &[(new_primary_addr.clone(), 0)],
         &[],
-        None,
+        &common::producer_state::ProducerStateUpdate::Preserve,
     )
     .await
     .unwrap();
@@ -1623,7 +1623,7 @@ async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concu
             0,
             &[(en1_addr.clone(), 0)],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -2493,7 +2493,16 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 
     // Secondary fallback resolves Extent(1) at 80: superseded Extent(2) must be pruned.
     let res = meta
-        .seal_epoch_only(sid, ep1, eid1, 80, 1000, 1800, &[], None)
+        .seal_epoch_only(
+            sid,
+            ep1,
+            eid1,
+            80,
+            1000,
+            1800,
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -2544,7 +2553,16 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     .unwrap();
 
     let (eff_eid, eff_end) = meta
-        .seal_epoch_only(sid, ep1, eid1, 80, 0, 0, &[], None)
+        .seal_epoch_only(
+            sid,
+            ep1,
+            eid1,
+            80,
+            0,
+            0,
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -2636,7 +2654,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41001".to_string(), 1),
             ],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();
@@ -2693,10 +2711,19 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             .await
             .unwrap()
     );
-    meta.seal_epoch_only(sid2, ep1, ExtentId(2), 80, 0, 0, &[], None)
-        .await
-        .unwrap()
-        .unwrap();
+    meta.seal_epoch_only(
+        sid2,
+        ep1,
+        ExtentId(2),
+        80,
+        0,
+        0,
+        &[],
+        &common::producer_state::ProducerStateUpdate::Preserve,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let seal_res2 = meta
         .bump_epoch_and_seal_allocate(
             sid2,
@@ -2710,7 +2737,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41001".to_string(), 1),
             ],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .unwrap();

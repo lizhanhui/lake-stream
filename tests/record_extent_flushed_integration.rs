@@ -407,7 +407,7 @@ async fn record_extent_flushed_ordering_variants() {
                 (e8_1, 0, 1000, ExtentState::Sealed, 1000, 1999),
                 (e8_2, 1000, 1500, ExtentState::Sealed, 2000, 2500),
             ],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .expect("reconciled epoch seal");
@@ -462,7 +462,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:3".to_string(), 1),
             ],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .expect("seal 0-record extent");
@@ -569,7 +569,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:3".to_string(), 1),
             ],
             &[],
-            None,
+            &common::producer_state::ProducerStateUpdate::Preserve,
         )
         .await
         .expect("fallback seal on s11");

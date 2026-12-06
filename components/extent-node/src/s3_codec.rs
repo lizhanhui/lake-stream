@@ -1189,6 +1189,25 @@ pub fn decode_time_index(
     Ok(timestamps)
 }
 
+/// Decode and validate the optional SST v4 Meta Block (`meta_block_handle`) carrying a
+/// `ProducerStateTable` snapshot truncated at `footer.end_offset` (`IDP-005`).
+///
+/// Returns `Ok(None)` when the extent has no meta block (`meta_block_handle.size == 0`),
+/// and `Err(CodecError::CorruptData)` if the block trailer or `ProducerStateTable` CRC fails.
+pub fn decode_producer_state_meta_block(
+    footer: &S3ExtentFooter,
+    stored_meta_block: &[u8],
+) -> Result<Option<crate::producer_state::ProducerStateTable>, CodecError> {
+    if footer.meta_block_handle.size == 0 {
+        return Ok(None);
+    }
+    let raw = decode_block(stored_meta_block, DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES)?;
+    let mut table = crate::producer_state::ProducerStateTable::decode_snapshot(&raw)
+        .map_err(|message| CorruptDataSnafu { message }.build())?;
+    table.truncate_from_offset(footer.end_offset);
+    Ok(Some(table))
+}
+
 /// Compute the byte range `(start, end_exclusive)` within the S3 object for Data Block `block_idx`.
 pub fn data_block_byte_range(
     footer: &S3ExtentFooter,
@@ -2148,5 +2167,64 @@ mod tests {
             (empty_snap.first_timestamp_ms, empty_snap.max_timestamp_ms),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn meta_block_producer_state_round_trip_and_crc_validation() {
+        use common::types::EntrySequence;
+
+        let ext = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(1));
+        ext.append_entry(Bytes::from_static(b"rec-0"), 3, 1000)
+            .unwrap();
+        ext.append_entry(Bytes::from_static(b"rec-1"), 2, 2000)
+            .unwrap();
+        ext.seal(None);
+
+        let mut tbl = crate::producer_state::ProducerStateTable::new();
+        tbl.record_committed(
+            EntrySequence {
+                producer_id: 1000,
+                producer_epoch: 0,
+                base_sequence: 0,
+            },
+            0,
+            3,
+            1000,
+            50,
+            0,
+        );
+        tbl.record_committed(
+            EntrySequence {
+                producer_id: 1000,
+                producer_epoch: 0,
+                base_sequence: 3,
+            },
+            3,
+            2,
+            2000,
+            51,
+            0,
+        );
+        let ps_bytes = tbl.encode_snapshot(Some(5), 55, 0).unwrap();
+
+        for comp in [Compression::None, Compression::Lz4, Compression::Zstd] {
+            let encoded = ExtentFlushSnapshot::from_extent(StreamId(9), &ext, 5)
+                .with_producer_state(Some(ps_bytes.clone()))
+                .encode(comp);
+            let footer = S3ExtentFooter::decode(&encoded).unwrap();
+            assert!(footer.meta_block_handle.size > 0);
+            let meta_start = footer.meta_block_handle.offset as usize;
+            let meta_end = meta_start + footer.meta_block_handle.size as usize;
+            let decoded_tbl =
+                decode_producer_state_meta_block(&footer, &encoded[meta_start..meta_end])
+                    .unwrap()
+                    .expect("meta block must decode");
+            assert_eq!(decoded_tbl, tbl);
+
+            // Flipping a byte inside the meta block fails CRC validation cleanly.
+            let mut corrupt = encoded[meta_start..meta_end].to_vec();
+            corrupt[0] ^= 0xFF;
+            assert!(decode_producer_state_meta_block(&footer, &corrupt).is_err());
+        }
     }
 }

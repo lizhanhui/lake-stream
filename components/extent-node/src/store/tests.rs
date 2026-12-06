@@ -7772,3 +7772,202 @@ async fn idempotent_rf2_duplicate_ack_gates_on_quorum_watermark() {
     assert_eq!(ack2.request_id(), 11);
     assert_eq!(ack2.offset(), Offset(0));
 }
+
+#[tokio::test]
+async fn register_extent_rejects_corrupt_producer_state_snapshot() {
+    use common::types::EntrySequence;
+
+    // Build a valid snapshot, then corrupt its CRC byte (`IDP-003`).
+    let mut tbl = crate::producer_state::ProducerStateTable::new();
+    tbl.record_committed(
+        EntrySequence {
+            producer_id: 1000,
+            producer_epoch: 0,
+            base_sequence: 0,
+        },
+        0,
+        2,
+        1000,
+        100,
+        0,
+    );
+    let mut bad_blob = tbl.encode_snapshot(None, 100, 0).unwrap().to_vec();
+    *bad_blob.last_mut().unwrap() ^= 0xFF;
+
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(779);
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(2),
+                    role: 0,
+                    start_offset: Offset(2),
+                    config: StreamConfig {
+                        stream_id,
+                        replication_factor: 1,
+                        epoch: Epoch(2),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: common::types::TimestampType::CreateTime,
+                        policy: ExtentPolicy {
+                            cache: 4,
+                            min_capacity: 64 * 1024,
+                            max_capacity: 64 * 1024,
+                            scale_factor: 2,
+                            enable_extent_pool: false,
+                        },
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 1000,
+                    trim_offset: 0,
+                    producer_state: Some(Bytes::from(bad_blob)),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error_code(), ErrorCode::InternalError as u16);
+    assert!(
+        store.replicas.pin().get(&stream_id).is_none(),
+        "failed RegisterExtent must not publish ReplicaInfo"
+    );
+    assert!(
+        store.streams.pin().get(&stream_id).is_none(),
+        "failed RegisterExtent must not leave half-initialized Stream"
+    );
+}
+
+#[tokio::test]
+async fn idempotent_non_contiguous_prefix_duplicate_batch_is_rejected() {
+    use common::types::EntrySequence;
+
+    // IDP-004: Producer A writes [0..2), Producer B writes [2..3). A multi-entry AppendBatch
+    // carrying [A.seq=0 (dup at 0..2), A.seq=2 (new)] would span across Producer B's offset 2
+    // and must be rejected with OutOfOrderSequence (0 bytes written).
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(780);
+    store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: StreamConfig {
+                        stream_id,
+                        replication_factor: 1,
+                        epoch: Epoch(1),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: common::types::TimestampType::CreateTime,
+                        policy: ExtentPolicy {
+                            cache: 4,
+                            min_capacity: 64 * 1024,
+                            max_capacity: 64 * 1024,
+                            scale_factor: 2,
+                            enable_extent_pool: false,
+                        },
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await;
+
+    // Producer A: offset [0..2)
+    let r_a = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::AppendBatch {
+                    request_id: 2,
+                    stream_id,
+                    epoch: Epoch(1),
+                    entry_count: 1,
+                    sequences: vec![EntrySequence {
+                        producer_id: 1000,
+                        producer_epoch: 0,
+                        base_sequence: 0,
+                    }],
+                },
+                Some(pack_test_batch_entries(&[(b"a0", 1000, 2)])),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!r_a.is_error_response());
+    assert_eq!(r_a.offset(), Offset(0));
+
+    // Producer B: offset [2..3)
+    let r_b = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::AppendBatch {
+                    request_id: 3,
+                    stream_id,
+                    epoch: Epoch(1),
+                    entry_count: 1,
+                    sequences: vec![EntrySequence {
+                        producer_id: 2000,
+                        producer_epoch: 0,
+                        base_sequence: 0,
+                    }],
+                },
+                Some(pack_test_batch_entries(&[(b"b0", 1005, 1)])),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!r_b.is_error_response());
+    assert_eq!(r_b.offset(), Offset(2));
+
+    // Multi-entry [A.seq=0 (dup), A.seq=2 (new)] is non-contiguous across B -> rejected with 0 bytes written!
+    let r_non_contig = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::AppendBatch {
+                    request_id: 4,
+                    stream_id,
+                    epoch: Epoch(1),
+                    entry_count: 2,
+                    sequences: vec![
+                        EntrySequence {
+                            producer_id: 1000,
+                            producer_epoch: 0,
+                            base_sequence: 0,
+                        },
+                        EntrySequence {
+                            producer_id: 1000,
+                            producer_epoch: 0,
+                            base_sequence: 2,
+                        },
+                    ],
+                },
+                Some(pack_test_batch_entries(&[
+                    (b"a0", 1000, 2),
+                    (b"a1", 1010, 2),
+                ])),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_non_contig.error_code(),
+        ErrorCode::OutOfOrderSequence as u16
+    );
+    assert_eq!(
+        store.streams.pin().get(&stream_id).unwrap().max_offset(),
+        Offset(3)
+    );
+}
