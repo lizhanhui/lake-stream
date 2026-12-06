@@ -13,6 +13,7 @@ use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::publish::MqttPublishInput;
 use broker_core::record_batch::MqttRecordMeta;
+use broker_core::security::{AuditEvent, AuditOutcome, AuthCredentials, Principal, ProtocolKind};
 use bytes::Bytes;
 use common::types::StreamId;
 use log::{debug, warn};
@@ -101,6 +102,8 @@ pub(super) struct Qos0ForwardJob {
 
 pub(super) struct SessionState {
     pub(super) client_id: String,
+    pub(super) principal: Principal,
+    pub(super) peer_host: String,
     pub(super) version: ProtocolVersion,
     pub(super) session_epoch: u64,
     pub(super) session_expiry_secs: u32,
@@ -174,32 +177,62 @@ pub async fn serve_mqtt_connection(
 
     let version = connect.version;
 
-    // MQTT-005: Until an authenticator is configured, reject clients supplying credentials
-    // (or any client when `mqtt_allow_anonymous = false`) with Not Authorized BEFORE acquiring
-    // a session lease so clients never silently connect unauthenticated.
-    let has_credentials = connect.username.is_some() || connect.password.is_some();
-    if has_credentials || !rt.ctx.config.mqtt_allow_anonymous {
-        let rc = if version == ProtocolVersion::V5 {
-            reason::NOT_AUTHORIZED
-        } else {
-            0x05 // MQTT 3.1.1: Connection Refused, not authorized
-        };
-        let _ = write_packet(
-            &mut writer,
-            version,
-            &Packet::ConnAck(ConnAckPacket {
-                session_present: false,
-                reason_code: rc,
-                ..Default::default()
-            }),
-        )
-        .await;
-        rt.ctx
-            .metrics
-            .mqtt_active_connections
-            .fetch_sub(1, Ordering::AcqRel);
-        return;
-    }
+    // Authenticate via shared `broker-core` SecurityServices BEFORE acquiring any session lease
+    // or kicking any existing client with the same ClientID.
+    let peer_host = peer_addr.ip().to_string();
+    let creds = if connect.username.is_some() || connect.password.is_some() {
+        AuthCredentials::UserPassword {
+            username: connect.username.clone().unwrap_or_default(),
+            password: connect
+                .password
+                .as_ref()
+                .map(|b| b.to_vec())
+                .unwrap_or_default(),
+        }
+    } else {
+        AuthCredentials::Anonymous
+    };
+    let principal = match rt
+        .ctx
+        .security
+        .authenticator
+        .authenticate(ProtocolKind::Mqtt, &creds, &peer_host)
+        .await
+    {
+        Ok(p) => p,
+        Err(_) => {
+            let rc = if version == ProtocolVersion::V5 {
+                reason::NOT_AUTHORIZED
+            } else {
+                0x05 // MQTT 3.1.1: Connection Refused, not authorized
+            };
+            rt.ctx.security.audit.record(AuditEvent::now(
+                ProtocolKind::Mqtt,
+                Principal::anonymous(),
+                peer_host,
+                connect.client_id.clone(),
+                "CONNECT",
+                "cluster",
+                AuditOutcome::Denied,
+                rc as i16,
+            ));
+            let _ = write_packet(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: rc,
+                    ..Default::default()
+                }),
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+    };
 
     let assigned_client_id = if connect.client_id.is_empty() {
         if version == ProtocolVersion::V311 && !connect.clean_start {
@@ -347,6 +380,8 @@ pub async fn serve_mqtt_connection(
     let peer_receive_maximum = connect.receive_maximum.unwrap_or(65_535).max(1) as usize;
     let mut state = SessionState {
         client_id: client_id.clone(),
+        principal,
+        peer_host,
         version,
         session_epoch,
         session_expiry_secs: connect.session_expiry_interval,

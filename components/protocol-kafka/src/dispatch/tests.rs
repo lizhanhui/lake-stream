@@ -1,5 +1,9 @@
 use super::*;
-use kafka_protocol::messages::{ApiVersionsResponse, ResponseHeader};
+use crate::codec::encode_kafka_response;
+use kafka_protocol::messages::{
+    AlterConfigsRequest, ApiKey, ApiVersionsResponse, IncrementalAlterConfigsRequest,
+    InitProducerIdRequest, ResponseHeader,
+};
 use kafka_protocol::protocol::Decodable;
 
 #[test]

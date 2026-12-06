@@ -69,6 +69,24 @@ impl UnifiedTestCluster {
         atg_thresholds: Vec<u32>,
         kv: Arc<dyn KvStore>,
     ) -> Self {
+        Self::start_with_options(num_brokers, atg_thresholds, kv, None).await
+    }
+
+    pub(crate) async fn start_with_security(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        security: Arc<broker_core::security::SecurityServices>,
+    ) -> Self {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        Self::start_with_options(num_brokers, atg_thresholds, kv, Some(security)).await
+    }
+
+    pub(crate) async fn start_with_options(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        kv: Arc<dyn KvStore>,
+        security: Option<Arc<broker_core::security::SecurityServices>>,
+    ) -> Self {
         support::init_logging("warn");
         let sm_cfg = StreamManagerConfig {
             bind_ip: "127.0.0.1".into(),
@@ -127,9 +145,16 @@ impl UnifiedTestCluster {
                 atg_generalize_thresholds: atg_thresholds.clone(),
                 ..Default::default()
             };
-            let ctx = BrokerContext::start_with_kv(cfg, ports, kv.clone())
-                .await
-                .expect("start BrokerContext");
+            let ctx = BrokerContext::start_with_options(
+                cfg,
+                ports,
+                broker_core::BrokerStartOptions {
+                    kv: Some(kv.clone()),
+                    security: security.clone(),
+                },
+            )
+            .await
+            .expect("start BrokerContext");
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())
                 .expect("start KafkaServer");
             let mqtt = MqttServer::start_with_context(mqtt_listener, ctx.clone())

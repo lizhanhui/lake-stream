@@ -12,9 +12,11 @@ use log::{debug, info, warn};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
+use tower::ServiceExt;
 
 use crate::codec::{DecodedItem, KafkaFrameReader, write_kafka_frame};
-use crate::dispatch::{ProduceEnqueueGate, dispatch_request};
+use crate::envelope::{DecodeError, ProduceEnqueueGate, api_key_label, decode_kafka_request};
+use crate::middleware::{KafkaService, build_kafka_service};
 
 /// Maximum concurrent pipelined requests in flight per Kafka TCP connection.
 const MAX_IN_FLIGHT_PER_CONN: usize = 32;
@@ -81,6 +83,7 @@ impl KafkaServer {
 
         let accept_ctx = ctx.clone();
         let accept_notify = drain_notify.clone();
+        let kafka_service = build_kafka_service(ctx.clone());
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -93,6 +96,7 @@ impl KafkaServer {
                                     continue;
                                 };
                                 let conn_ctx = accept_ctx.clone();
+                                let conn_svc = kafka_service.clone();
                                 let conn_shutdown = shutdown_rx.clone();
                                 let conn_notify = accept_notify.clone();
                                 let byte_sem = in_flight_byte_semaphore.clone();
@@ -102,6 +106,7 @@ impl KafkaServer {
                                         stream,
                                         peer_addr,
                                         conn_ctx,
+                                        conn_svc,
                                         conn_shutdown,
                                         conn_notify,
                                         byte_sem,
@@ -176,10 +181,12 @@ type InFlightFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Bytes>>>
 /// Serve one Kafka client TCP connection using a cancellation-safe [`KafkaFrameReader`]
 /// (`KBC-001`), incremental read buffer + partial-frame timeout + in-flight byte budget
 /// (`KBC-007`), and strict FIFO response ordering (`FuturesOrdered`).
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     ctx: Arc<BrokerContext>,
+    service: KafkaService,
     mut shutdown_rx: watch::Receiver<bool>,
     drain_notify: Arc<Notify>,
     in_flight_byte_sem: Arc<Semaphore>,
@@ -207,6 +214,7 @@ async fn serve_connection(
                                 in_flight: &mut FuturesOrdered<InFlightFuture>,
                                 allow_fwd: bool| {
         let req_ctx = ctx.clone();
+        let req_svc = service.clone();
         let host = client_host.clone();
         let api_key_peek = if raw.len() >= 2 {
             Some(i16::from_be_bytes([raw[0], raw[1]]))
@@ -229,7 +237,29 @@ async fn serve_connection(
         };
         let fut: InFlightFuture = Box::pin(async move {
             let _permit = byte_permit;
-            dispatch_request(&req_ctx, raw, &host, allow_fwd, rotation, produce_gate).await
+            let decoded = match decode_kafka_request(raw, host, allow_fwd, rotation, produce_gate) {
+                Ok(req) => req,
+                Err(DecodeError::UnsupportedVersion {
+                    api_key,
+                    api_version,
+                }) => {
+                    req_ctx
+                        .metrics
+                        .kafka_requests_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    req_ctx.metrics.record_kafka_request(
+                        api_key_label(api_key),
+                        crate::error_codes::UNSUPPORTED_VERSION,
+                        Duration::ZERO,
+                    );
+                    anyhow::bail!(
+                        "unsupported kafka version for {api_key:?}: v{api_version} (not in SUPPORTED_APIS)"
+                    );
+                }
+                Err(DecodeError::Malformed(e)) => return Err(e),
+            };
+            let resp = req_svc.oneshot(decoded).await?;
+            resp.into_wire_bytes()
         });
         in_flight.push_back(fut);
     };

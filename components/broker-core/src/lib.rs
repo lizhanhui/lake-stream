@@ -13,6 +13,7 @@ pub mod producer;
 pub mod publish;
 pub mod record_batch;
 pub mod routing;
+pub mod security;
 pub mod storage;
 pub mod sub_router;
 
@@ -41,8 +42,19 @@ use crate::metrics::BrokerMetrics;
 use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
 use crate::routing::BindingStore;
+use crate::security::SecurityServices;
 use crate::storage::PartitionLogManager;
 use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
+
+/// Optional dependency overrides passed to [`BrokerContext::start_with_options`].
+#[derive(Default)]
+pub struct BrokerStartOptions {
+    /// Custom [`KvStore`] backend (e.g., shared [`MemoryKvStore`] in multi-broker tests).
+    pub kv: Option<Arc<dyn KvStore>>,
+    /// Custom [`SecurityServices`] bundle (AuthN, AuthZ, Audit). Defaults to
+    /// [`SecurityServices::from_config`].
+    pub security: Option<Arc<SecurityServices>>,
+}
 
 /// Shared protocol-agnostic runtime context for a stateless `lake-broker` node.
 ///
@@ -50,11 +62,12 @@ use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
 /// hold `Arc<BrokerContext>` symmetrically to share the topic catalog, routing bindings,
 /// `AdaptiveTrieGeneralization`, LakeStream partition log manager, `BrokerMesh`,
 /// `ClusterSubRouter`, `PublishRouter`, external `KvStore`, consumer group coordinator,
-/// and cluster membership.
+/// security/audit services, and cluster membership.
 pub struct BrokerContext {
     pub config: BrokerConfig,
     pub store: BrokerMetadataStore,
     pub kv: Arc<dyn KvStore>,
+    pub security: Arc<SecurityServices>,
     pub registry: Arc<BrokerRegistry>,
     pub mesh: Arc<BrokerMesh>,
     pub catalog: Arc<TopicCatalog>,
@@ -78,17 +91,23 @@ impl BrokerContext {
         config: BrokerConfig,
         bound_ports: BoundBrokerPorts,
     ) -> Result<Arc<Self>, BrokerError> {
-        let kv = build_kv_store(&config).await?;
-        Self::start_with_kv(config, bound_ports, kv).await
+        Self::start_with_options(config, bound_ports, BrokerStartOptions::default()).await
     }
 
-    /// Start [`BrokerContext`] with an explicitly supplied [`KvStore`] instance (useful for
-    /// hermetic multi-broker integration tests sharing one in-memory [`MemoryKvStore`]).
-    pub async fn start_with_kv(
+    /// Start [`BrokerContext`] with explicit [`BrokerStartOptions`] (custom `KvStore` and/or
+    /// `SecurityServices`).
+    pub async fn start_with_options(
         config: BrokerConfig,
         mut bound_ports: BoundBrokerPorts,
-        kv: Arc<dyn KvStore>,
+        options: BrokerStartOptions,
     ) -> Result<Arc<Self>, BrokerError> {
+        let kv = match options.kv {
+            Some(kv) => kv,
+            None => build_kv_store(&config).await?,
+        };
+        let security = options
+            .security
+            .unwrap_or_else(|| SecurityServices::from_config(&config));
         let store =
             BrokerMetadataStore::connect(&config.mysql_url(), config.mysql_max_connections).await?;
         store.migrate().await?;
@@ -166,6 +185,7 @@ impl BrokerContext {
             config: config.clone(),
             store,
             kv,
+            security,
             registry,
             mesh,
             catalog,

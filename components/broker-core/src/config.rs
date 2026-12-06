@@ -109,10 +109,13 @@ pub struct BrokerConfig {
     pub mqtt_max_packet_bytes: usize,
     /// Default MQTT v5 `Receive Maximum` advertised in `CONNACK`.
     pub mqtt_default_receive_maximum: u16,
-    /// Allow anonymous MQTT `CONNECT` (when `true`, clients without credentials are accepted;
-    /// clients supplying username/password are still rejected with `Not Authorized` until an
-    /// authenticator is configured).
-    pub mqtt_allow_anonymous: bool,
+    /// Allow anonymous connections across Kafka and MQTT listeners when no external user
+    /// authenticator is configured (explicit credentials are still rejected until a user
+    /// authenticator is installed).
+    pub allow_anonymous: bool,
+    /// Emit structured audit logs (`target: "lake_broker::audit"`) for administrative mutations
+    /// and authentication/authorization denials.
+    pub audit_log_enabled: bool,
     /// Per-connection bounded FIFO queue depth for pipelined QoS 0 MQTT -> Kafka forwarding.
     pub mqtt_qos0_max_in_flight: usize,
     /// Per-depth cardinality thresholds for `AdaptiveTrieGeneralization` (`[100, 10]` default).
@@ -180,7 +183,8 @@ impl Default for BrokerConfig {
             group_initial_rebalance_delay_ms: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
             mqtt_max_packet_bytes: DEFAULT_MQTT_MAX_PACKET_BYTES,
             mqtt_default_receive_maximum: DEFAULT_MQTT_RECEIVE_MAXIMUM,
-            mqtt_allow_anonymous: true,
+            allow_anonymous: true,
+            audit_log_enabled: true,
             mqtt_qos0_max_in_flight: DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT,
             atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,

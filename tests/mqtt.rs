@@ -17,3 +17,6 @@ mod review_regressions;
 
 #[path = "mqtt/exchange_forwarding.rs"]
 mod exchange_forwarding;
+
+#[path = "mqtt/security_and_audit.rs"]
+mod security_and_audit;
