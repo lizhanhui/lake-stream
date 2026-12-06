@@ -83,6 +83,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             0,
             &[("127.0.0.1:1".to_string(), 0)],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -138,7 +139,17 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     let en2_addr = en2.addr().to_string();
     let res2 = meta
-        .bump_epoch_and_seal_allocate(s2, Epoch(1), e2, 2, 0, 0, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s2,
+            Epoch(1),
+            e2,
+            2,
+            0,
+            0,
+            &[(en2_addr.clone(), 0)],
+            &[],
+            None,
+        )
         .await
         .unwrap();
     let new_e2 = match res2 {
@@ -189,7 +200,17 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .unwrap();
 
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, 0, 0, &[(en2_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s3,
+            Epoch(1),
+            e3,
+            1,
+            0,
+            0,
+            &[(en2_addr.clone(), 0)],
+            &[],
+            None,
+        )
         .await
         .unwrap();
     let new_e3 = match res3 {
@@ -719,6 +740,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -855,6 +877,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                                     predecessors: Vec::new(),
                                     first_timestamp_ms: 0,
                                     max_timestamp_ms: 0,
+                                    producer_state: None,
                                 },
                                 None,
                             );
@@ -1000,6 +1023,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -1020,6 +1044,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     byte_pos,
                     offset_span: 1,
                     timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
                 },
                 Some(p),
             ))
@@ -1111,6 +1136,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -1131,6 +1157,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                     byte_pos: bp,
                     offset_span: 1,
                     timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
                 },
                 Some(p),
             ))
@@ -1257,6 +1284,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
             0,
             &[(other_addr.clone(), 0)],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -1286,6 +1314,7 @@ async fn issue5_001_clamped_reads_and_retried_phase2_commit() {
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -1482,7 +1511,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     // before Secondaries ever received E2.
     let e2_k = common::types::ExtentId(e1_k.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, 0, 0, e2_k)
+        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, 0, 0, e2_k, None)
             .await
             .unwrap()
     );
@@ -1548,7 +1577,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     }
     let e2_r = common::types::ExtentId(e1_r.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, 0, 0, e2_r)
+        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, 0, 0, e2_r, None)
             .await
             .unwrap()
     );
@@ -1629,6 +1658,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                                     }],
                                     first_timestamp_ms: 0,
                                     max_timestamp_ms: 0,
+                                    producer_state: None,
                                 },
                                 None,
                             );
@@ -1707,6 +1737,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -1726,6 +1757,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
                     byte_pos: bp,
                     offset_span: 1,
                     timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
                 },
                 Some(p),
             ))
@@ -1738,7 +1770,7 @@ async fn carbon_001_fallback_seal_prunes_phantom_successor_across_killed_restart
     // Record E1 [0, 3) Sealed + E2 [3, 8) Active (progress) in MySQL before slow-Primary fallback seal.
     let e2_s = common::types::ExtentId(e1_s.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_slow, Epoch(0), e1_s, 0, 3, 0, 0, e2_s)
+        meta.record_extent_sealed(s_slow, Epoch(0), e1_s, 0, 3, 0, 0, e2_s, None)
             .await
             .unwrap()
     );
@@ -1898,6 +1930,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                                     predecessors: Vec::new(),
                                     first_timestamp_ms: 1000,
                                     max_timestamp_ms: 1007,
+                                    producer_state: None,
                                 },
                                 None,
                             );
@@ -1976,6 +2009,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                 replica_addrs: Vec::new(),
                 timestamp_floor_ms: 0,
                 trim_offset: 0,
+                producer_state: None,
             },
             None,
         ))
@@ -1996,6 +2030,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     byte_pos: bp,
                     offset_span: 1,
                     timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
                 },
                 Some(p),
             ))
@@ -2029,6 +2064,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                 byte_pos: bp,
                 offset_span: 1,
                 timestamp_ms: 1005,
+                sequence: common::types::EntrySequence::NONE,
             },
             Some(Bytes::from_static(b"gap")),
         ))
@@ -2095,6 +2131,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     replica_addrs: Vec::new(),
                     timestamp_floor_ms: 0,
                     trim_offset: 0,
+                    producer_state: None,
                 },
                 None,
             ))
@@ -2119,6 +2156,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         byte_pos: bp_rf3,
                         offset_span: 1,
                         timestamp_ms: 1000 + i,
+                        sequence: common::types::EntrySequence::NONE,
                     },
                     Some(p.clone()),
                 ))
@@ -2136,6 +2174,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                         byte_pos: bp_rf3,
                         offset_span: 1,
                         timestamp_ms: 1004,
+                        sequence: common::types::EntrySequence::NONE,
                     },
                     Some(p.clone()),
                 ))
@@ -2152,6 +2191,7 @@ async fn carbon_002_cluster_read_skips_quarantined_and_lagging_secondaries_rf2_a
                     byte_pos: bp_rf3,
                     offset_span: 1,
                     timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
                 },
                 Some(p),
             ))
@@ -2300,7 +2340,17 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         .await
         .unwrap();
     let res1 = meta
-        .bump_epoch_and_seal_allocate(s1, Epoch(1), e1, 0, 0, 0, &[(mock_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            0,
+            0,
+            0,
+            &[(mock_addr.clone(), 0)],
+            &[],
+            None,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -2388,7 +2438,17 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         .unwrap();
     // Create an unready Epoch(2) pointing at `en_addr` WITHOUT registering Epoch(2) on `en`.
     let res3 = meta
-        .bump_epoch_and_seal_allocate(s3, Epoch(1), e3, 1, 0, 0, &[(en_addr.clone(), 0)], &[])
+        .bump_epoch_and_seal_allocate(
+            s3,
+            Epoch(1),
+            e3,
+            1,
+            0,
+            0,
+            &[(en_addr.clone(), 0)],
+            &[],
+            None,
+        )
         .await
         .unwrap();
     let e3_unready = match res3 {

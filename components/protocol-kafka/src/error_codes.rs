@@ -20,7 +20,27 @@ pub const INVALID_PARTITIONS: i16 = 37;
 pub const INVALID_REPLICATION_FACTOR: i16 = 38;
 pub const INVALID_CONFIG: i16 = 40;
 pub const INVALID_REQUEST: i16 = 42;
+pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+pub const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
+pub const INVALID_PRODUCER_EPOCH: i16 = 47;
+pub const UNKNOWN_PRODUCER_ID: i16 = 59;
+pub const PRODUCER_FENCED: i16 = 90;
 pub const UNKNOWN_TOPIC_ID: i16 = 100;
+
+/// Extract inline `trim_offset` carried by a sequence-validation [`StorageError`] so
+/// `ProduceResponse.log_start_offset` is always populated (`>= 0`) on sequence errors.
+pub fn broker_error_trim_offset(err: &BrokerError) -> Option<i64> {
+    match err {
+        BrokerError::Storage {
+            source:
+                StorageError::OutOfOrderSequence { trim_offset, .. }
+                | StorageError::InvalidProducerEpoch { trim_offset, .. }
+                | StorageError::UnknownProducerId { trim_offset, .. },
+            ..
+        } => Some(*trim_offset as i64),
+        _ => None,
+    }
+}
 
 /// Map a [`BrokerError`] to the corresponding Kafka wire error code (`KBC-005`).
 ///
@@ -46,6 +66,9 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             StorageError::NotPrimary { .. }
             | StorageError::ExtentSealed { .. }
             | StorageError::EpochStale { .. } => NOT_LEADER_OR_FOLLOWER,
+            StorageError::OutOfOrderSequence { .. } => OUT_OF_ORDER_SEQUENCE_NUMBER,
+            StorageError::InvalidProducerEpoch { .. } => INVALID_PRODUCER_EPOCH,
+            StorageError::UnknownProducerId { .. } => UNKNOWN_PRODUCER_ID,
             StorageError::Network { .. } | StorageError::Io { .. } => REQUEST_TIMED_OUT,
             _ => UNKNOWN_SERVER_ERROR,
         },
@@ -60,7 +83,8 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
 mod tests {
     use super::*;
     use common::errors::{
-        EpochStaleSnafu, ExtentSealedSnafu, NetworkSnafu, NotPrimarySnafu, UnknownStreamSnafu,
+        EpochStaleSnafu, ExtentSealedSnafu, InvalidProducerEpochSnafu, NetworkSnafu,
+        NotPrimarySnafu, OutOfOrderSequenceSnafu, UnknownProducerIdSnafu, UnknownStreamSnafu,
     };
 
     use common::types::{Epoch, ExtentId, StreamId};
@@ -111,5 +135,40 @@ mod tests {
             )),
             REQUEST_TIMED_OUT
         );
+        let ooo = BrokerError::from(
+            OutOfOrderSequenceSnafu {
+                stream_id: StreamId(1),
+                trim_offset: 7u64,
+                message: "gap",
+            }
+            .build(),
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&ooo),
+            OUT_OF_ORDER_SEQUENCE_NUMBER
+        );
+        assert_eq!(broker_error_trim_offset(&ooo), Some(7));
+
+        let bad_ep = BrokerError::from(
+            InvalidProducerEpochSnafu {
+                stream_id: StreamId(1),
+                trim_offset: 9u64,
+                message: "stale",
+            }
+            .build(),
+        );
+        assert_eq!(broker_error_to_kafka_code(&bad_ep), INVALID_PRODUCER_EPOCH);
+        assert_eq!(broker_error_trim_offset(&bad_ep), Some(9));
+
+        let unk = BrokerError::from(
+            UnknownProducerIdSnafu {
+                stream_id: StreamId(1),
+                trim_offset: 12u64,
+                message: "unknown",
+            }
+            .build(),
+        );
+        assert_eq!(broker_error_to_kafka_code(&unk), UNKNOWN_PRODUCER_ID);
+        assert_eq!(broker_error_trim_offset(&unk), Some(12));
     }
 }

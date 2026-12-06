@@ -1059,6 +1059,7 @@ async fn rb_002_seek_timestamp_consistent_snapshot_across_concurrent_rollover() 
                     3500,
                     3500,
                     common::types::ExtentId(2),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1248,6 +1249,7 @@ async fn crb_002_memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
             5000,
             5000,
             common::types::ExtentId(2),
+            None,
         )
         .await
         .unwrap()
@@ -1262,6 +1264,7 @@ async fn crb_002_memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
             0,
             0,
             common::types::ExtentId(0),
+            None,
         )
         .await
         .unwrap()

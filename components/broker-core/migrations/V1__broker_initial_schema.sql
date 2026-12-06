@@ -79,3 +79,10 @@ CREATE TABLE broker_committed_offset (
     PRIMARY KEY (group_id, topic_id, partition_idx),
     INDEX idx_bco_topic (topic_id)
 );
+
+CREATE TABLE broker_producer_id_block (
+    id               TINYINT UNSIGNED PRIMARY KEY,
+    next_producer_id BIGINT NOT NULL
+);
+
+INSERT INTO broker_producer_id_block (id, next_producer_id) VALUES (1, 1000);

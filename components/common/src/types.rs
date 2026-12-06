@@ -626,6 +626,34 @@ pub struct ReplicaDetail {
     pub is_alive: bool,
 }
 
+/// Optional idempotent producer sequence metadata attached to an `Append`/`AppendBatch`/
+/// `Forward`/`ForwardBatch` entry (`producer_id == -1` denotes a non-idempotent write).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntrySequence {
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub base_sequence: i32,
+}
+
+impl EntrySequence {
+    pub const NONE: Self = Self {
+        producer_id: -1,
+        producer_epoch: -1,
+        base_sequence: -1,
+    };
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        self.producer_id >= 0
+    }
+}
+
+impl Default for EntrySequence {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// Error codes sent in Error response frames.
 ///
 /// Note: `ExtentFull` (formerly 5) was removed from the wire protocol — in the
@@ -642,6 +670,9 @@ pub enum ErrorCode {
     InternalError = 4,
     EpochStale = 5,
     NotPrimary = 6,
+    OutOfOrderSequence = 7,
+    InvalidProducerEpoch = 8,
+    UnknownProducerId = 9,
 }
 
 impl ErrorCode {
@@ -654,6 +685,9 @@ impl ErrorCode {
             4 => Some(ErrorCode::InternalError),
             5 => Some(ErrorCode::EpochStale),
             6 => Some(ErrorCode::NotPrimary),
+            7 => Some(ErrorCode::OutOfOrderSequence),
+            8 => Some(ErrorCode::InvalidProducerEpoch),
+            9 => Some(ErrorCode::UnknownProducerId),
             _ => None,
         }
     }

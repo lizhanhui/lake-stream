@@ -1,11 +1,11 @@
 use bytes::{Buf, Bytes, BytesMut};
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
-    ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK, FRAME_LENGTH_FIELD_LEN,
-    HealReplicaAction, IsolateMode, IsolateNodeResult, METADATA_LENGTH_FIELD_LEN, NodeDetail,
-    NodeMetrics, NodeState, Offset, PROTOCOL_VERSION, ReplicaDetail, StorageClass, StreamConfig,
-    StreamId, TimestampType,
+    EntrySequence, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry,
+    ExtentState, ExtentSummary, FLAG_RESPONSE, FLAG_RESPONSE_ERROR, FLAG_SYSTEM_TICK,
+    FRAME_LENGTH_FIELD_LEN, HealReplicaAction, IsolateMode, IsolateNodeResult,
+    METADATA_LENGTH_FIELD_LEN, NodeDetail, NodeMetrics, NodeState, Offset, PROTOCOL_VERSION,
+    ReplicaDetail, StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 use super::{FixedHeader, Frame, MAX_FRAME_BODY_LEN, VariableHeader};
@@ -179,6 +179,27 @@ fn from_fb_policy(p: Option<&fb::ExtentPolicy>) -> ExtentPolicy {
     }
 }
 
+fn from_fb_sequences(
+    vec: Option<flatbuffers::Vector<'_, fb::EntrySequenceMeta>>,
+) -> Vec<EntrySequence> {
+    match vec {
+        Some(v) => v
+            .iter()
+            .map(|s| EntrySequence {
+                producer_id: s.producer_id(),
+                producer_epoch: s.producer_epoch(),
+                base_sequence: s.base_sequence(),
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn from_fb_bytes(vec: Option<flatbuffers::Vector<'_, u8>>) -> Option<Bytes> {
+    vec.filter(|v| !v.is_empty())
+        .map(|v| Bytes::copy_from_slice(v.bytes()))
+}
+
 impl Frame {
     /// Decode a length-field FlatBuffers frame from `src`:
     ///
@@ -325,6 +346,11 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
+                    sequence: EntrySequence {
+                        producer_id: m.producer_id(),
+                        producer_epoch: m.producer_epoch(),
+                        base_sequence: m.base_sequence(),
+                    },
                 }
             }
             fb::Message::AppendAck => {
@@ -337,6 +363,7 @@ impl Frame {
                     offset: Offset(m.offset()),
                     offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
+                    trim_offset: m.trim_offset(),
                 }
             }
             fb::Message::AppendAckError => {
@@ -347,6 +374,7 @@ impl Frame {
                     epoch: Epoch(m.epoch()),
                     extent_id: ExtentId(m.extent_id()),
                     error_code: from_fb_error_code(m.error_code())?,
+                    trim_offset: m.trim_offset(),
                 }
             }
             fb::Message::AppendBatch => {
@@ -356,6 +384,7 @@ impl Frame {
                     stream_id: StreamId(m.stream_id()),
                     epoch: Epoch(m.epoch()),
                     entry_count: m.entry_count(),
+                    sequences: from_fb_sequences(m.sequences()),
                 }
             }
             fb::Message::AppendBatchAck => {
@@ -370,6 +399,7 @@ impl Frame {
                     offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
                     timestamp_type: from_fb_timestamp_type(m.timestamp_type())?,
+                    trim_offset: m.trim_offset(),
                 }
             }
             fb::Message::Read => {
@@ -468,6 +498,7 @@ impl Frame {
                     predecessors: from_fb_extent_summaries(m.predecessors()),
                     first_timestamp_ms: m.first_timestamp_ms(),
                     max_timestamp_ms: m.max_timestamp_ms(),
+                    producer_state: from_fb_bytes(m.producer_state()),
                 }
             }
             fb::Message::SealExtentNodeRespError => {
@@ -687,6 +718,7 @@ impl Frame {
                     replica_addrs,
                     timestamp_floor_ms: m.timestamp_floor_ms(),
                     trim_offset: m.trim_offset(),
+                    producer_state: from_fb_bytes(m.producer_state()),
                 }
             }
             fb::Message::RegisterExtentAck => {
@@ -730,6 +762,7 @@ impl Frame {
                     new_extent_capacity: m.new_extent_capacity(),
                     first_timestamp_ms: m.first_timestamp_ms(),
                     max_timestamp_ms: m.max_timestamp_ms(),
+                    producer_state: from_fb_bytes(m.producer_state()),
                 }
             }
             fb::Message::UpdateExtentProgress => {
@@ -836,6 +869,11 @@ impl Frame {
                     byte_pos: m.byte_pos(),
                     offset_span: m.offset_span(),
                     timestamp_ms: m.timestamp_ms(),
+                    sequence: EntrySequence {
+                        producer_id: m.producer_id(),
+                        producer_epoch: m.producer_epoch(),
+                        base_sequence: m.base_sequence(),
+                    },
                 }
             }
             fb::Message::ForwardBatch => {
@@ -848,6 +886,7 @@ impl Frame {
                     start_byte_pos: m.start_byte_pos(),
                     entry_count: m.entry_count(),
                     offset_span: m.offset_span(),
+                    sequences: from_fb_sequences(m.sequences()),
                 }
             }
             fb::Message::ForwardInitExtent => {

@@ -366,7 +366,18 @@ async fn flush<U: S3Uploader>(
         match stream.with_extent(req.extent_id, |ext| {
             ExtentFlushSnapshot::from_extent(req.stream_id, ext, req.end_offset)
         }) {
-            Some(snapshot) => snapshot,
+            Some(snapshot) => {
+                let ps = if snapshot.offset_span > 0 {
+                    stream.encode_producer_state_snapshot(
+                        Some(snapshot.actual_end_offset),
+                        crate::producer_state::unix_now_ms(),
+                        store.producer_id_expiration_ms(),
+                    )
+                } else {
+                    None
+                };
+                snapshot.with_producer_state(ps)
+            }
             None => {
                 warn!(
                     "flush: extent {} not found on stream {}, may have been evicted",

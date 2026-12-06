@@ -11,6 +11,7 @@ CREATE TABLE stream (
     timestamp_type       TINYINT UNSIGNED NOT NULL DEFAULT 0,
     epoch                INT NOT NULL DEFAULT 1,
     trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    producer_state       MEDIUMBLOB NULL,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
 );

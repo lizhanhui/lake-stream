@@ -11,6 +11,20 @@ impl Frame {
         error_code: ErrorCode,
         message: &str,
     ) -> Frame {
+        Self::append_ack_error_with_trim(
+            request_id, stream_id, epoch, extent_id, error_code, 0, message,
+        )
+    }
+
+    pub fn append_ack_error_with_trim(
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        error_code: ErrorCode,
+        trim_offset: u64,
+        message: &str,
+    ) -> Frame {
         Frame::with_error_message(
             VariableHeader::AppendAckError {
                 request_id,
@@ -18,6 +32,7 @@ impl Frame {
                 epoch,
                 extent_id,
                 error_code,
+                trim_offset,
             },
             message,
         )

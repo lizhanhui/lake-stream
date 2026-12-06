@@ -181,18 +181,22 @@ pub async fn handle_create_topics(
                     let cfgs = vec![
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("cleanup.policy"))
-                            .with_value(Some(StrBytes::from_static_str("delete"))),
+                            .with_value(Some(StrBytes::from_static_str("delete")))
+                            .with_config_source(5),
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("message.timestamp.type"))
-                            .with_value(Some(StrBytes::from_static_str(ts_str))),
+                            .with_value(Some(StrBytes::from_static_str(ts_str)))
+                            .with_config_source(5),
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("retention.ms"))
-                            .with_value(Some(StrBytes::from_string(info.retention_ms.to_string()))),
+                            .with_value(Some(StrBytes::from_string(info.retention_ms.to_string())))
+                            .with_config_source(5),
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("max.message.bytes"))
                             .with_value(Some(StrBytes::from_string(
                                 info.max_message_bytes.to_string(),
-                            ))),
+                            )))
+                            .with_config_source(5),
                     ];
                     r = r
                         .with_num_partitions(info.num_partitions)

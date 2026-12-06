@@ -6,9 +6,9 @@ use bytes::{Bytes, BytesMut};
 use client::{AppendEntryInput, ClusterClient};
 use common::errors::StorageError;
 use common::hasher::IdentityBuildHasher;
-use common::types::{ExtentInfo, ExtentState, Offset, StreamId, TimestampType};
+use common::types::{EntrySequence, ExtentInfo, ExtentState, Offset, StreamId, TimestampType};
 use parking_lot::RwLock;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::errors::{BrokerError, OffsetOutOfRangeSnafu};
 use crate::metrics::BrokerMetrics;
@@ -207,12 +207,32 @@ impl PartitionLogManager {
         timestamp_type: TimestampType,
         batches: Vec<ValidatedRecordBatch>,
     ) -> Result<AppendPartitionResult, BrokerError> {
+        self.append_record_batches_with_gate(stream_id, timestamp_type, batches, None)
+            .await
+    }
+
+    /// Append one or more validated `RecordBatch v2` frames to `stream_id`, notifying
+    /// `on_enqueued` immediately after the `AppendBatch` frame enters `StreamClient`'s FIFO
+    /// writer channel so pipelined Kafka `ProduceRequest`s preserve TCP arrival order.
+    #[fastrace::trace(name = "broker.append_record_batches_with_gate")]
+    pub async fn append_record_batches_with_gate(
+        &self,
+        stream_id: StreamId,
+        timestamp_type: TimestampType,
+        batches: Vec<ValidatedRecordBatch>,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendPartitionResult, BrokerError> {
         let batch_count = batches.len() as u64;
         let total_bytes: u64 = batches.iter().map(|b| b.raw.len() as u64).sum();
 
         let entries: Vec<AppendEntryInput> = batches
             .into_iter()
             .map(|b| AppendEntryInput {
+                sequence: b.is_idempotent().then_some(EntrySequence {
+                    producer_id: b.producer_id,
+                    producer_epoch: b.producer_epoch,
+                    base_sequence: b.base_sequence,
+                }),
                 payload: b.raw,
                 offset_span: b.offset_span,
                 timestamp_ms: b.timestamp_ms,
@@ -221,7 +241,7 @@ impl PartitionLogManager {
 
         let res = self
             .cluster_client
-            .append_entries(stream_id, &entries)
+            .append_entries_with_gate(stream_id, &entries, on_enqueued)
             .await?;
         let base_offset = res.base_offset.0;
         let next_offset = base_offset.saturating_add(res.offset_span as u64);
@@ -232,12 +252,18 @@ impl PartitionLogManager {
             if res.epoch.0 > 0 {
                 state.leader_epoch = state.leader_epoch.max(res.epoch.0 as i32);
             }
-            state.high_watermark = next_offset;
+            if next_offset > state.high_watermark {
+                state.high_watermark = next_offset;
+            }
+            if res.trim_offset > state.trim_offset {
+                state.trim_offset = res.trim_offset;
+            }
         }
-        let log_start_offset = self
+        let cached_trim = self
             .get_or_refresh_trim_offset(stream_id)
             .await
             .unwrap_or_else(|_| cache.read().trim_offset);
+        let log_start_offset = cached_trim.max(res.trim_offset);
 
         self.notify_offset(stream_id, next_offset);
         self.metrics

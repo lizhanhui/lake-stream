@@ -7,6 +7,7 @@ pub mod coordinator;
 pub mod errors;
 pub mod metadata;
 pub mod metrics;
+pub mod producer;
 pub mod record_batch;
 pub mod routing;
 pub mod storage;
@@ -23,6 +24,7 @@ use crate::coordinator::GroupCoordinator;
 use crate::errors::BrokerError;
 use crate::metadata::BrokerMetadataStore;
 use crate::metrics::BrokerMetrics;
+use crate::producer::ProducerIdAllocator;
 use crate::routing::BindingStore;
 use crate::storage::PartitionLogManager;
 
@@ -39,6 +41,7 @@ pub struct BrokerContext {
     pub bindings: Arc<BindingStore>,
     pub log_manager: Arc<PartitionLogManager>,
     pub coordinator: Arc<GroupCoordinator>,
+    pub producer_ids: Arc<ProducerIdAllocator>,
     pub metrics: Arc<BrokerMetrics>,
 }
 
@@ -91,6 +94,7 @@ impl BrokerContext {
             catalog.clone(),
             config.clone(),
         );
+        let producer_ids = Arc::new(ProducerIdAllocator::new(store.clone()));
 
         Ok(Arc::new(Self {
             config,
@@ -100,6 +104,7 @@ impl BrokerContext {
             bindings,
             log_manager,
             coordinator,
+            producer_ids,
             metrics,
         }))
     }

@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{
-    Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId, TimestampType,
+    EntrySequence, Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StorageClass, StreamId,
+    TimestampType,
 };
 use fastant::Instant;
 use log::{debug, info, warn};
@@ -14,6 +15,7 @@ use tokio::sync::mpsc::Sender;
 
 use super::{AppendJob, ExtentNodeStore, ExtentUpdate};
 use crate::ack_queue::{PendingAck, PendingSealBarrier};
+use crate::producer_state::{BatchSequencePlan, SequenceCheck, unix_now_ms};
 use crate::stream::{SealOutcome, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
@@ -40,16 +42,26 @@ impl ExtentNodeStore {
         let stream_id = frame.stream_id();
         let client_epoch = frame.epoch();
 
-        let (batch_entry_count, single_offset_span, single_timestamp_ms) =
-            match frame.variable_header {
-                VariableHeader::AppendBatch { entry_count, .. } => (entry_count, 0, 0),
-                VariableHeader::Append {
-                    offset_span,
-                    timestamp_ms,
-                    ..
-                } => (0, offset_span, timestamp_ms),
-                _ => (0, 1, 0),
-            };
+        let (
+            batch_entry_count,
+            single_offset_span,
+            single_timestamp_ms,
+            single_sequence,
+            batch_sequences,
+        ) = match &frame.variable_header {
+            VariableHeader::AppendBatch {
+                entry_count,
+                sequences,
+                ..
+            } => (*entry_count, 0, 0, EntrySequence::NONE, sequences.clone()),
+            VariableHeader::Append {
+                offset_span,
+                timestamp_ms,
+                sequence,
+                ..
+            } => (0, *offset_span, *timestamp_ms, *sequence, Vec::new()),
+            _ => (0, 1, 0, EntrySequence::NONE, Vec::new()),
+        };
 
         // ── Validation + leader election + own append (scoped pin guard) ──
         let (
@@ -131,6 +143,8 @@ impl ExtentNodeStore {
                     entry_count: batch_entry_count,
                     offset_span: single_offset_span,
                     timestamp_ms: single_timestamp_ms,
+                    sequence: single_sequence,
+                    sequences: batch_sequences,
                     payload: frame.payload.clone().unwrap_or_default(),
                     response_tx: response_tx.cloned(),
                 };
@@ -171,6 +185,7 @@ impl ExtentNodeStore {
                         stream_id,
                         epoch,
                         batch_entry_count,
+                        &batch_sequences,
                         payload.clone(),
                         response_tx.cloned(),
                     )
@@ -182,6 +197,7 @@ impl ExtentNodeStore {
                         epoch,
                         single_offset_span,
                         single_timestamp_ms,
+                        single_sequence,
                         payload.clone(),
                         response_tx.cloned(),
                     )
@@ -282,6 +298,7 @@ impl ExtentNodeStore {
                                 stream_id,
                                 epoch,
                                 batch_entry_count,
+                                &batch_sequences,
                                 payload.clone(),
                                 response_tx.cloned(),
                             )
@@ -293,6 +310,7 @@ impl ExtentNodeStore {
                                 epoch,
                                 single_offset_span,
                                 single_timestamp_ms,
+                                single_sequence,
                                 payload.clone(),
                                 response_tx.cloned(),
                             )
@@ -312,6 +330,7 @@ impl ExtentNodeStore {
                         stream_id,
                         epoch,
                         batch_entry_count,
+                        &batch_sequences,
                         &payload,
                         response_tx,
                         &mut extra_seals,
@@ -388,6 +407,7 @@ impl ExtentNodeStore {
         epoch: Epoch,
         offset_span: u32,
         req_timestamp_ms: u64,
+        sequence: EntrySequence,
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
@@ -429,6 +449,100 @@ impl ExtentNodeStore {
             }
         };
 
+        let ts_type = stream.timestamp_type();
+        let trim_offset = stream.trim_offset();
+        let now_ms = if sequence.is_enabled() {
+            unix_now_ms()
+        } else {
+            0
+        };
+
+        // Inline idempotent producer sequence check before touching the active extent.
+        if sequence.is_enabled() {
+            match stream.check_producer_sequence(
+                sequence,
+                offset_span,
+                now_ms,
+                self.producer_id_expiration_ms,
+            ) {
+                SequenceCheck::Reject { code, message } => {
+                    let err = Frame::append_ack_error_with_trim(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        code,
+                        trim_offset,
+                        &message,
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
+                }
+                SequenceCheck::Duplicate(meta) => {
+                    self.metrics
+                        .idempotent_duplicates_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let dup_extent_id = stream.active_extent_id().unwrap_or(replica.extent_id);
+                    let last_offset = meta.last_offset();
+                    let already_quorum = replica.is_standalone()
+                        || stream.quorum_committed_offset(epoch, false).0 > last_offset;
+                    if already_quorum || response_tx.is_none() {
+                        let ack = Frame::new(
+                            VariableHeader::AppendAck {
+                                request_id,
+                                stream_id,
+                                epoch,
+                                extent_id: dup_extent_id,
+                                offset: Offset(meta.base_offset),
+                                offset_span: meta.offset_span,
+                                timestamp_ms: meta.timestamp_ms,
+                                trim_offset,
+                            },
+                            None,
+                        );
+                        if let Some(tx) = response_tx {
+                            let _ = tx.try_send(ack);
+                            return (None, false);
+                        }
+                        return (Some(ack), false);
+                    }
+                    if let Some(ref resp_tx) = response_tx {
+                        let aq = stream.init_ack_queue(
+                            epoch,
+                            replica.required_secondary_acks(),
+                            self.replication_timeout,
+                        );
+                        aq.enqueue(PendingAck {
+                            request_id,
+                            stream_id,
+                            response_tx: resp_tx.clone(),
+                            assigned_offset: last_offset,
+                            override_base_offset: Some(meta.base_offset),
+                            entry_count: 0,
+                            offset_span: meta.offset_span,
+                            timestamp_ms: meta.timestamp_ms,
+                            timestamp_type: ts_type,
+                            trim_offset,
+                            extent_id: dup_extent_id,
+                            epoch,
+                            created_at: Instant::now(),
+                        });
+                        let mut inner = aq.lock_inner();
+                        inner.receive_pending();
+                        inner.drain_quorum();
+                    }
+                    return (None, false);
+                }
+                SequenceCheck::NonIdempotent
+                | SequenceCheck::AcceptNew
+                | SequenceCheck::AcceptNext
+                | SequenceCheck::AcceptEpochBump => {}
+            }
+        }
+
         let payload_len = payload.len();
         let (_, max_cap, _) = stream.capacity_bounds();
         if max_cap > 0
@@ -449,7 +563,6 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
         let payload_for_forward = payload.clone();
-        let ts_type = stream.timestamp_type();
         let timestamp_ms = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => {
@@ -511,6 +624,18 @@ impl ExtentNodeStore {
         let offset = append_result.offset;
         let last_offset = offset.0 + (append_result.offset_span - 1) as u64;
 
+        // Commit into ProducerStateTable ONLY AFTER active extent append succeeds.
+        if sequence.is_enabled() {
+            stream.record_producer_committed(
+                sequence,
+                offset.0,
+                append_result.offset_span,
+                append_result.timestamp_ms,
+                now_ms,
+                self.producer_id_expiration_ms,
+            );
+        }
+
         // Update metrics counters.
         self.append_count.fetch_add(1, Ordering::Relaxed);
         self.bytes_written
@@ -532,6 +657,7 @@ impl ExtentNodeStore {
                     offset,
                     offset_span: append_result.offset_span,
                     timestamp_ms: append_result.timestamp_ms,
+                    trim_offset,
                 },
                 None,
             );
@@ -555,10 +681,12 @@ impl ExtentNodeStore {
                     stream_id,
                     response_tx: resp_tx.clone(),
                     assigned_offset: last_offset,
+                    override_base_offset: None,
                     entry_count: 0,
                     offset_span: append_result.offset_span,
                     timestamp_ms: append_result.timestamp_ms,
                     timestamp_type: ts_type,
+                    trim_offset,
                     extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -575,6 +703,7 @@ impl ExtentNodeStore {
                         byte_pos: append_result.byte_pos,
                         offset_span: append_result.offset_span,
                         timestamp_ms: append_result.timestamp_ms,
+                        sequence,
                     },
                     Some(payload_for_forward),
                 );
@@ -596,6 +725,7 @@ impl ExtentNodeStore {
         stream_id: StreamId,
         epoch: Epoch,
         entry_count: u32,
+        sequences: &[EntrySequence],
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
@@ -607,6 +737,24 @@ impl ExtentNodeStore {
                 ExtentId(0),
                 ErrorCode::InternalError,
                 "AppendBatch requires entry_count > 0",
+            );
+            if let Some(ref tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
+        if !sequences.is_empty() && sequences.len() != entry_count as usize {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::InternalError,
+                &format!(
+                    "AppendBatch sequences length ({}) != entry_count ({entry_count})",
+                    sequences.len()
+                ),
             );
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(err);
@@ -661,18 +809,153 @@ impl ExtentNodeStore {
         };
 
         let ts_type = stream.timestamp_type();
+        let trim_offset = stream.trim_offset();
+        let is_standalone = replica.is_standalone();
+        let has_idempotent_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
+        let now_ms = if has_idempotent_seqs {
+            unix_now_ms()
+        } else {
+            0
+        };
+
+        // Atomic pre-validation of all idempotent entries in the batch before mutating extent/state.
+        let mut eff_payload = raw_payload;
+        let mut eff_entry_count = entry_count;
+        let mut eff_total_span = total_span;
+        let mut eff_client_max_ts = client_max_ts;
+        let mut eff_sequences: &[EntrySequence] = sequences;
+        let mut prefix_override: Option<(u64, u32, u64)> = None;
+
+        if has_idempotent_seqs {
+            let mut items: SmallVec<[(u32, EntrySequence); 16]> =
+                SmallVec::with_capacity(entry_count as usize);
+            let mut byte_offsets: SmallVec<[usize; 16]> =
+                SmallVec::with_capacity(entry_count as usize);
+            let mut entry_timestamps: SmallVec<[u64; 16]> =
+                SmallVec::with_capacity(entry_count as usize);
+            let mut pos = 0usize;
+            for &seq in sequences {
+                byte_offsets.push(pos);
+                let (len, ts, span) = crate::extent::decode_entry_header(&eff_payload[pos..]);
+                items.push((span, seq));
+                entry_timestamps.push(ts);
+                pos += crate::extent::ENTRY_HEADER_SIZE + len;
+            }
+
+            match stream.plan_producer_batch(&items, now_ms, self.producer_id_expiration_ms) {
+                Err((code, msg)) => {
+                    let err = Frame::append_ack_error_with_trim(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        code,
+                        trim_offset,
+                        &msg,
+                    );
+                    if let Some(ref tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
+                }
+                Ok(BatchSequencePlan::AllDuplicate {
+                    first_base_offset,
+                    last_offset,
+                    total_span: dup_span,
+                    max_timestamp_ms,
+                }) => {
+                    self.metrics
+                        .idempotent_duplicates_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let dup_extent_id = stream.active_extent_id().unwrap_or(replica.extent_id);
+                    let already_quorum = is_standalone
+                        || stream.quorum_committed_offset(epoch, false).0 > last_offset;
+                    if already_quorum || response_tx.is_none() {
+                        let ack = Frame::new(
+                            VariableHeader::AppendBatchAck {
+                                request_id,
+                                stream_id,
+                                epoch,
+                                extent_id: dup_extent_id,
+                                base_offset: Offset(first_base_offset),
+                                entry_count,
+                                offset_span: dup_span,
+                                timestamp_ms: max_timestamp_ms,
+                                timestamp_type: ts_type,
+                                trim_offset,
+                            },
+                            None,
+                        );
+                        if let Some(ref tx) = response_tx {
+                            let _ = tx.try_send(ack);
+                            return (None, false);
+                        }
+                        return (Some(ack), false);
+                    }
+                    if let Some(ref resp_tx) = response_tx {
+                        let aq = stream.init_ack_queue(
+                            epoch,
+                            replica.required_secondary_acks(),
+                            self.replication_timeout,
+                        );
+                        aq.enqueue(PendingAck {
+                            request_id,
+                            stream_id,
+                            response_tx: resp_tx.clone(),
+                            assigned_offset: last_offset,
+                            override_base_offset: Some(first_base_offset),
+                            entry_count,
+                            offset_span: dup_span,
+                            timestamp_ms: max_timestamp_ms,
+                            timestamp_type: ts_type,
+                            trim_offset,
+                            extent_id: dup_extent_id,
+                            epoch,
+                            created_at: Instant::now(),
+                        });
+                        let mut inner = aq.lock_inner();
+                        inner.receive_pending();
+                        inner.drain_quorum();
+                    }
+                    return (None, false);
+                }
+                Ok(BatchSequencePlan::PrefixDuplicate {
+                    skip_count,
+                    first_base_offset,
+                    prefix_span,
+                    prefix_max_ts,
+                }) => {
+                    self.metrics
+                        .idempotent_duplicates_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let split_byte = byte_offsets[skip_count];
+                    eff_payload = eff_payload.slice(split_byte..);
+                    eff_sequences = &sequences[skip_count..];
+                    eff_entry_count = entry_count - skip_count as u32;
+                    eff_total_span = total_span - prefix_span;
+                    eff_client_max_ts = entry_timestamps[skip_count..]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0);
+                    prefix_override = Some((first_base_offset, prefix_span, prefix_max_ts));
+                }
+                Ok(BatchSequencePlan::AllNew) => {}
+            }
+        }
+
         let log_append_ts = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => 0,
         };
-        let is_standalone = replica.is_standalone();
         let append_res = stream.with_active_extent(|ext| {
             let eid = ext.id;
             match ext.append_entries_batch_prevalidated(
-                &raw_payload,
-                entry_count,
-                total_span,
-                client_max_ts,
+                &eff_payload,
+                eff_entry_count,
+                eff_total_span,
+                eff_client_max_ts,
                 ts_type,
                 log_append_ts,
             ) {
@@ -697,10 +980,10 @@ impl ExtentNodeStore {
                     && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
                         let eid = ext.id;
                         match ext.append_entries_batch_prevalidated(
-                            &raw_payload,
-                            entry_count,
-                            total_span,
-                            client_max_ts,
+                            &eff_payload,
+                            eff_entry_count,
+                            eff_total_span,
+                            eff_client_max_ts,
                             ts_type,
                             log_append_ts,
                         ) {
@@ -752,23 +1035,52 @@ impl ExtentNodeStore {
 
         stream.raise_timestamp_floor(batch_result.max_timestamp_ms);
 
-        let payload_bytes = raw_payload
+        // Commit newly appended entries into ProducerStateTable ONLY AFTER extent write succeeds.
+        if has_idempotent_seqs {
+            stream.record_producer_batch_committed(
+                eff_sequences,
+                batch_result.base_offset.0,
+                &eff_payload,
+                eff_entry_count,
+                ts_type,
+                log_append_ts,
+                now_ms,
+                self.producer_id_expiration_ms,
+            );
+        }
+
+        let payload_bytes = eff_payload
             .len()
-            .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * entry_count as usize)
+            .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * eff_entry_count as usize)
             as u64;
         self.append_count
-            .fetch_add(entry_count as u64, Ordering::Relaxed);
+            .fetch_add(eff_entry_count as u64, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(payload_bytes, Ordering::Relaxed);
         self.metrics
             .primary_appends_total
-            .fetch_add(entry_count as u64, Ordering::Relaxed);
+            .fetch_add(eff_entry_count as u64, Ordering::Relaxed);
         self.metrics
             .primary_append_bytes_total
             .fetch_add(payload_bytes, Ordering::Relaxed);
 
         let base_offset = batch_result.base_offset;
         let last_offset = base_offset.0 + (batch_result.offset_span - 1) as u64;
+        let (ack_base_offset, ack_offset_span, ack_timestamp_ms, override_base) =
+            match prefix_override {
+                Some((first_base, prefix_span, prefix_ts)) => (
+                    Offset(first_base),
+                    prefix_span.saturating_add(batch_result.offset_span),
+                    prefix_ts.max(batch_result.max_timestamp_ms),
+                    Some(first_base),
+                ),
+                None => (
+                    base_offset,
+                    batch_result.offset_span,
+                    batch_result.max_timestamp_ms,
+                    None,
+                ),
+            };
 
         if is_standalone {
             let ack = Frame::new(
@@ -777,11 +1089,12 @@ impl ExtentNodeStore {
                     stream_id,
                     epoch,
                     extent_id,
-                    base_offset,
-                    entry_count: batch_result.entry_count,
-                    offset_span: batch_result.offset_span,
-                    timestamp_ms: batch_result.max_timestamp_ms,
+                    base_offset: ack_base_offset,
+                    entry_count,
+                    offset_span: ack_offset_span,
+                    timestamp_ms: ack_timestamp_ms,
                     timestamp_type: ts_type,
+                    trim_offset,
                 },
                 None,
             );
@@ -803,10 +1116,12 @@ impl ExtentNodeStore {
                     stream_id,
                     response_tx: resp_tx.clone(),
                     assigned_offset: last_offset,
-                    entry_count: batch_result.entry_count,
-                    offset_span: batch_result.offset_span,
-                    timestamp_ms: batch_result.max_timestamp_ms,
+                    override_base_offset: override_base,
+                    entry_count,
+                    offset_span: ack_offset_span,
+                    timestamp_ms: ack_timestamp_ms,
                     timestamp_type: ts_type,
+                    trim_offset,
                     extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -822,6 +1137,11 @@ impl ExtentNodeStore {
                     start_byte_pos: batch_result.byte_pos,
                     entry_count: batch_result.entry_count,
                     offset_span: batch_result.offset_span,
+                    sequences: if has_idempotent_seqs {
+                        eff_sequences.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 },
                 arena_slice,
             );
@@ -841,15 +1161,16 @@ impl ExtentNodeStore {
         stream_id: StreamId,
         epoch: Epoch,
         entry_count: u32,
+        sequences: &[EntrySequence],
         raw_payload: &Bytes,
         response_tx: Option<&Sender<Frame>>,
         extra_seals: &mut SmallVec<[SealOutcome; 2]>,
     ) -> Option<Frame> {
-        let mut entries: SmallVec<[(Bytes, u64, u32); 32]> =
+        let mut entries: SmallVec<[(Bytes, u64, u32, EntrySequence); 32]> =
             SmallVec::with_capacity(entry_count as usize);
         let mut pos = 0usize;
         let mut total_offset_span = 0u32;
-        for _ in 0..entry_count {
+        for idx in 0..entry_count as usize {
             if pos + crate::extent::ENTRY_HEADER_SIZE > raw_payload.len() {
                 let err = Frame::append_ack_error(
                     request_id,
@@ -915,14 +1236,12 @@ impl ExtentNodeStore {
                 }
                 return Some(err);
             }
-            entries.push((raw_payload.slice(pos..pos + len), ts, span));
+            let seq = sequences.get(idx).copied().unwrap_or(EntrySequence::NONE);
+            entries.push((raw_payload.slice(pos..pos + len), ts, span, seq));
             pos += len;
         }
 
-        let mut base_offset: Option<Offset> = None;
-        let mut last_offset = Offset(0);
-        let mut last_extent_id = ExtentId(0);
-        let (ts_type, log_append_ts) = {
+        let (ts_type, log_append_ts, trim_offset) = {
             let guard = self.streams.pin();
             guard
                 .get(&stream_id)
@@ -932,13 +1251,130 @@ impl ExtentNodeStore {
                         TimestampType::LogAppendTime => s.next_timestamp_ms(),
                         TimestampType::CreateTime => 0,
                     };
-                    (tt, ts)
+                    (tt, ts, s.trim_offset())
                 })
-                .unwrap_or((TimestampType::LogAppendTime, 0))
+                .unwrap_or((TimestampType::LogAppendTime, 0, 0))
         };
-        let mut max_ts = 0u64;
 
-        for (rec, req_ts, span) in entries {
+        let has_idempotent_seqs = entries.iter().any(|(_, _, _, s)| s.is_enabled());
+        let now_ms = if has_idempotent_seqs {
+            unix_now_ms()
+        } else {
+            0
+        };
+        let mut base_offset: Option<Offset> = None;
+        let mut max_ts = 0u64;
+        let mut skip_count = 0usize;
+
+        if has_idempotent_seqs {
+            let items: SmallVec<[(u32, EntrySequence); 32]> =
+                entries.iter().map(|(_, _, sp, sq)| (*sp, *sq)).collect();
+            let guard = self.streams.pin();
+            let stream = guard.get(&stream_id)?;
+            match stream.plan_producer_batch(&items, now_ms, self.producer_id_expiration_ms) {
+                Err((code, msg)) => {
+                    let err = Frame::append_ack_error_with_trim(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        code,
+                        trim_offset,
+                        &msg,
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return None;
+                    }
+                    return Some(err);
+                }
+                Ok(BatchSequencePlan::AllDuplicate {
+                    first_base_offset,
+                    last_offset,
+                    total_span: dup_span,
+                    max_timestamp_ms,
+                }) => {
+                    self.metrics
+                        .idempotent_duplicates_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let dup_extent_id = stream.active_extent_id().unwrap_or(ExtentId(0));
+                    let standalone = self
+                        .primary_replica_at(stream_id, epoch)
+                        .is_none_or(|r| r.is_standalone());
+                    let already_quorum =
+                        standalone || stream.quorum_committed_offset(epoch, false).0 > last_offset;
+                    if already_quorum || response_tx.is_none() {
+                        let ack = Frame::new(
+                            VariableHeader::AppendBatchAck {
+                                request_id,
+                                stream_id,
+                                epoch,
+                                extent_id: dup_extent_id,
+                                base_offset: Offset(first_base_offset),
+                                entry_count,
+                                offset_span: dup_span,
+                                timestamp_ms: max_timestamp_ms,
+                                timestamp_type: ts_type,
+                                trim_offset,
+                            },
+                            None,
+                        );
+                        if let Some(tx) = response_tx {
+                            let _ = tx.try_send(ack);
+                            return None;
+                        }
+                        return Some(ack);
+                    }
+                    if let Some(resp_tx) = response_tx
+                        && let Some(replica) = self.primary_replica_at(stream_id, epoch)
+                    {
+                        let aq = stream.init_ack_queue(
+                            epoch,
+                            replica.required_secondary_acks(),
+                            self.replication_timeout,
+                        );
+                        aq.enqueue(PendingAck {
+                            request_id,
+                            stream_id,
+                            response_tx: resp_tx.clone(),
+                            assigned_offset: last_offset,
+                            override_base_offset: Some(first_base_offset),
+                            entry_count,
+                            offset_span: dup_span,
+                            timestamp_ms: max_timestamp_ms,
+                            timestamp_type: ts_type,
+                            trim_offset,
+                            extent_id: dup_extent_id,
+                            epoch,
+                            created_at: Instant::now(),
+                        });
+                        let mut inner = aq.lock_inner();
+                        inner.receive_pending();
+                        inner.drain_quorum();
+                    }
+                    return None;
+                }
+                Ok(BatchSequencePlan::PrefixDuplicate {
+                    skip_count: sc,
+                    first_base_offset,
+                    prefix_max_ts,
+                    ..
+                }) => {
+                    self.metrics
+                        .idempotent_duplicates_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    skip_count = sc;
+                    base_offset = Some(Offset(first_base_offset));
+                    max_ts = prefix_max_ts;
+                }
+                Ok(BatchSequencePlan::AllNew) => {}
+            }
+        }
+
+        let mut last_offset = Offset(0);
+        let mut last_extent_id = ExtentId(0);
+
+        for (rec, req_ts, span, seq) in entries.into_iter().skip(skip_count) {
             let mut retried_after_seal = false;
             loop {
                 let step = {
@@ -969,6 +1405,16 @@ impl ExtentNodeStore {
                     let rec_for_fwd = rec.clone();
                     match stream.try_append_active(rec.clone(), span, effective_ts) {
                         Ok((res, eid)) => {
+                            if seq.is_enabled() {
+                                stream.record_producer_committed(
+                                    seq,
+                                    res.offset.0,
+                                    res.offset_span,
+                                    res.timestamp_ms,
+                                    now_ms,
+                                    self.producer_id_expiration_ms,
+                                );
+                            }
                             max_ts = max_ts.max(res.timestamp_ms);
                             self.append_count.fetch_add(1, Ordering::Relaxed);
                             self.bytes_written
@@ -989,6 +1435,7 @@ impl ExtentNodeStore {
                                         byte_pos: res.byte_pos,
                                         offset_span: res.offset_span,
                                         timestamp_ms: res.timestamp_ms,
+                                        sequence: seq,
                                     },
                                     Some(rec_for_fwd),
                                 );
@@ -1114,6 +1561,7 @@ impl ExtentNodeStore {
                     offset_span: total_offset_span,
                     timestamp_ms: max_ts,
                     timestamp_type: ts_type,
+                    trim_offset,
                 },
                 None,
             );
@@ -1135,10 +1583,12 @@ impl ExtentNodeStore {
                     stream_id,
                     response_tx: resp_tx.clone(),
                     assigned_offset: last_offset.0,
+                    override_base_offset: (skip_count > 0).then_some(base_offset.0),
                     entry_count,
                     offset_span: total_offset_span,
                     timestamp_ms: max_ts,
                     timestamp_type: ts_type,
+                    trim_offset,
                     extent_id: last_extent_id,
                     epoch,
                     created_at: Instant::now(),
@@ -1222,6 +1672,7 @@ impl ExtentNodeStore {
                                 job.stream_id,
                                 job.epoch,
                                 job.entry_count,
+                                &job.sequences,
                                 job.payload.clone(),
                                 job.response_tx.clone(),
                             )
@@ -1233,6 +1684,7 @@ impl ExtentNodeStore {
                                 job.epoch,
                                 job.offset_span,
                                 job.timestamp_ms,
+                                job.sequence,
                                 job.payload.clone(),
                                 job.response_tx.clone(),
                             )
@@ -1279,6 +1731,7 @@ impl ExtentNodeStore {
                             job.stream_id,
                             job.epoch,
                             job.entry_count,
+                            &job.sequences,
                             &job.payload,
                             job.response_tx.as_ref(),
                             &mut extra,
@@ -1483,6 +1936,11 @@ impl ExtentNodeStore {
                 })
                 .unwrap_or(false);
             if !attached_to_barrier && let Some(ref tx) = self.update_tx {
+                let producer_state = stream.encode_producer_state_snapshot(
+                    Some(n.end_offset),
+                    unix_now_ms(),
+                    self.producer_id_expiration_ms,
+                );
                 let _ = tx.try_send(ExtentUpdate::Sealed {
                     stream_id,
                     sealed_extent_id: n.sealed_extent_id,
@@ -1493,6 +1951,7 @@ impl ExtentNodeStore {
                     new_extent_id: n.new_extent_id,
                     new_extent_capacity: n.new_extent_capacity,
                     epoch: n.epoch,
+                    producer_state,
                 });
             }
             true
@@ -1604,6 +2063,11 @@ impl ExtentNodeStore {
         stream.mark_extent_quorum_sealed(barrier.sealed_extent_id);
 
         if let Some(ref tx) = self.update_tx {
+            let producer_state = stream.encode_producer_state_snapshot(
+                Some(barrier.end_offset),
+                unix_now_ms(),
+                self.producer_id_expiration_ms,
+            );
             let _ = tx.try_send(ExtentUpdate::Sealed {
                 stream_id: barrier.stream_id,
                 sealed_extent_id: barrier.sealed_extent_id,
@@ -1614,6 +2078,7 @@ impl ExtentNodeStore {
                 new_extent_id: barrier.new_extent_id.unwrap_or(ExtentId(0)),
                 new_extent_capacity: barrier.new_extent_capacity,
                 epoch: barrier.epoch,
+                producer_state,
             });
         } else {
             // Standalone store without SM: mark SM-acked and enqueue S3 flush directly.
@@ -1779,11 +2244,13 @@ impl ExtentNodeStore {
             timestamp_ms: u64,
             payload_len: usize,
             extent_id: ExtentId,
+            sequence: EntrySequence,
         }
         struct FailedFrame {
             request_id: u32,
             offset_span: u32,
             timestamp_ms: u64,
+            sequence: EntrySequence,
             payload: Bytes,
         }
 
@@ -1863,13 +2330,14 @@ impl ExtentNodeStore {
             if prev > 0 {
                 // SLOW PATH: active writer exists. Push all as AppendJobs.
                 for frame in frames {
-                    let (offset_span, timestamp_ms) = match frame.variable_header {
+                    let (offset_span, timestamp_ms, sequence) = match frame.variable_header {
                         VariableHeader::Append {
                             offset_span,
                             timestamp_ms,
+                            sequence,
                             ..
-                        } => (offset_span, timestamp_ms),
-                        _ => (1, 0),
+                        } => (offset_span, timestamp_ms, sequence),
+                        _ => (1, 0, EntrySequence::NONE),
                     };
                     let job = AppendJob {
                         request_id: frame.request_id(),
@@ -1878,6 +2346,8 @@ impl ExtentNodeStore {
                         entry_count: 0,
                         offset_span,
                         timestamp_ms,
+                        sequence,
+                        sequences: Vec::new(),
                         payload: frame.payload.clone().unwrap_or_default(),
                         response_tx: response_tx.cloned(),
                     };
@@ -1892,23 +2362,33 @@ impl ExtentNodeStore {
             }
             let (_, max_cap, _) = stream.capacity_bounds();
             let ts_type = stream.timestamp_type();
+            let trim_offset = stream.trim_offset();
             let log_append_ts = match ts_type {
                 TimestampType::LogAppendTime => stream.next_timestamp_ms(),
                 TimestampType::CreateTime => 0,
             };
+            let any_seq_enabled = frames.iter().any(|f| {
+                matches!(
+                    f.variable_header,
+                    VariableHeader::Append { sequence, .. } if sequence.is_enabled()
+                )
+            });
+            let now_ms = if any_seq_enabled { unix_now_ms() } else { 0 };
+            let primary_ri = self.primary_replica_at(stream_id, epoch);
             let mut batch_arena_slice: Option<Bytes> = None;
             let mut batch_total_span = 0u32;
             let active_res = stream.with_active_extent(|extent| {
                 let eid = extent.id;
                 for frame in frames {
                     let request_id = frame.request_id();
-                    let (offset_span, req_ts) = match frame.variable_header {
+                    let (offset_span, req_ts, sequence) = match frame.variable_header {
                         VariableHeader::Append {
                             offset_span,
                             timestamp_ms,
+                            sequence,
                             ..
-                        } => (offset_span, timestamp_ms),
-                        _ => (1, 0),
+                        } => (offset_span, timestamp_ms, sequence),
+                        _ => (1, 0, EntrySequence::NONE),
                     };
                     let payload = frame.payload.clone().unwrap_or_default();
                     let payload_len = payload.len();
@@ -1918,9 +2398,98 @@ impl ExtentNodeStore {
                             request_id,
                             offset_span,
                             timestamp_ms: req_ts,
+                            sequence,
                             payload,
                         });
                         continue;
+                    }
+
+                    if sequence.is_enabled() {
+                        match stream.check_producer_sequence(
+                            sequence,
+                            offset_span,
+                            now_ms,
+                            self.producer_id_expiration_ms,
+                        ) {
+                            SequenceCheck::Reject { code, message } => {
+                                let err = Frame::append_ack_error_with_trim(
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    code,
+                                    trim_offset,
+                                    &message,
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                } else {
+                                    responses.push(err);
+                                }
+                                continue;
+                            }
+                            SequenceCheck::Duplicate(meta) => {
+                                self.metrics
+                                    .idempotent_duplicates_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let last_off = meta.last_offset();
+                                let standalone =
+                                    primary_ri.as_ref().is_none_or(|r| r.is_standalone());
+                                let already_quorum = standalone
+                                    || stream.quorum_committed_offset(epoch, false).0 > last_off;
+                                if already_quorum || response_tx.is_none() {
+                                    let ack = Frame::new(
+                                        VariableHeader::AppendAck {
+                                            request_id,
+                                            stream_id,
+                                            epoch,
+                                            extent_id: eid,
+                                            offset: Offset(meta.base_offset),
+                                            offset_span: meta.offset_span,
+                                            timestamp_ms: meta.timestamp_ms,
+                                            trim_offset,
+                                        },
+                                        None,
+                                    );
+                                    if let Some(tx) = response_tx {
+                                        let _ = tx.try_send(ack);
+                                    } else {
+                                        responses.push(ack);
+                                    }
+                                } else if let (Some(resp_tx), Some(ri)) =
+                                    (response_tx, primary_ri.as_ref())
+                                {
+                                    let aq = stream.init_ack_queue(
+                                        epoch,
+                                        ri.required_secondary_acks(),
+                                        self.replication_timeout,
+                                    );
+                                    aq.enqueue(PendingAck {
+                                        request_id,
+                                        stream_id,
+                                        response_tx: resp_tx.clone(),
+                                        assigned_offset: last_off,
+                                        override_base_offset: Some(meta.base_offset),
+                                        entry_count: 0,
+                                        offset_span: meta.offset_span,
+                                        timestamp_ms: meta.timestamp_ms,
+                                        timestamp_type: ts_type,
+                                        trim_offset,
+                                        extent_id: eid,
+                                        epoch,
+                                        created_at: Instant::now(),
+                                    });
+                                    let mut inner = aq.lock_inner();
+                                    inner.receive_pending();
+                                    inner.drain_quorum();
+                                }
+                                continue;
+                            }
+                            SequenceCheck::NonIdempotent
+                            | SequenceCheck::AcceptNew
+                            | SequenceCheck::AcceptNext
+                            | SequenceCheck::AcceptEpochBump => {}
+                        }
                     }
 
                     if max_cap > 0
@@ -1953,6 +2522,16 @@ impl ExtentNodeStore {
 
                     match extent.append_entry(payload.clone(), offset_span, effective_ts) {
                         Ok(result) => {
+                            if sequence.is_enabled() {
+                                stream.record_producer_committed(
+                                    sequence,
+                                    result.offset.0,
+                                    result.offset_span,
+                                    result.timestamp_ms,
+                                    now_ms,
+                                    self.producer_id_expiration_ms,
+                                );
+                            }
                             batch_total_span = batch_total_span.saturating_add(result.offset_span);
                             entries.push(BatchEntry {
                                 request_id,
@@ -1962,6 +2541,7 @@ impl ExtentNodeStore {
                                 timestamp_ms: result.timestamp_ms,
                                 payload_len,
                                 extent_id: eid,
+                                sequence,
                             });
                         }
                         Err(StorageError::ExtentSealed { extent_id, .. }) => {
@@ -1985,6 +2565,7 @@ impl ExtentNodeStore {
                                 request_id,
                                 offset_span,
                                 timestamp_ms: req_ts,
+                                sequence,
                                 payload,
                             });
                         }
@@ -2077,6 +2658,7 @@ impl ExtentNodeStore {
                                         offset: entry.offset,
                                         offset_span: entry.offset_span,
                                         timestamp_ms: entry.timestamp_ms,
+                                        trim_offset,
                                     },
                                     None,
                                 );
@@ -2101,10 +2683,12 @@ impl ExtentNodeStore {
                                         response_tx: resp_tx.clone(),
                                         assigned_offset: entry.offset.0
                                             + (entry.offset_span - 1) as u64,
+                                        override_base_offset: None,
                                         entry_count: 0,
                                         offset_span: entry.offset_span,
                                         timestamp_ms: entry.timestamp_ms,
                                         timestamp_type: ts_type,
+                                        trim_offset,
                                         extent_id: entry.extent_id,
                                         epoch,
                                         created_at: now,
@@ -2112,6 +2696,11 @@ impl ExtentNodeStore {
                                 }
                             }
                             let batch_extent_id = entries[0].extent_id;
+                            let fwd_seqs = if entries.iter().any(|e| e.sequence.is_enabled()) {
+                                entries.iter().map(|e| e.sequence).collect()
+                            } else {
+                                Vec::new()
+                            };
                             let forward_batch = Frame::new(
                                 VariableHeader::ForwardBatch {
                                     stream_id,
@@ -2121,6 +2710,7 @@ impl ExtentNodeStore {
                                     start_byte_pos: entries[0].byte_pos,
                                     entry_count: entries.len() as u32,
                                     offset_span: batch_total_span,
+                                    sequences: fwd_seqs,
                                 },
                                 batch_arena_slice,
                             );
@@ -2222,6 +2812,7 @@ impl ExtentNodeStore {
                             epoch,
                             ff.offset_span,
                             ff.timestamp_ms,
+                            ff.sequence,
                             ff.payload.clone(),
                             response_tx.cloned(),
                         );

@@ -7,22 +7,36 @@ use bytes::Bytes;
 use kafka_protocol::messages::{
     ApiKey, CreateTopicsRequest, DeleteTopicsRequest, DescribeConfigsRequest,
     DescribeGroupsRequest, FetchRequest, FindCoordinatorRequest, HeartbeatRequest,
-    JoinGroupRequest, LeaveGroupRequest, ListGroupsRequest, ListOffsetsRequest, MetadataRequest,
-    OffsetCommitRequest, OffsetFetchRequest, ProduceRequest, RequestHeader, SyncGroupRequest,
+    InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest, ListGroupsRequest,
+    ListOffsetsRequest, MetadataRequest, OffsetCommitRequest, OffsetFetchRequest, ProduceRequest,
+    RequestHeader, SyncGroupRequest,
 };
 use kafka_protocol::protocol::Decodable;
 use log::warn;
+use tokio::sync::oneshot;
 
 use crate::codec::encode_kafka_response;
-use crate::handlers::{admin, api_versions, fetch, groups, list_offsets, metadata, produce};
+use crate::handlers::{
+    admin, api_versions, fetch, groups, init_producer_id, list_offsets, metadata, produce,
+};
 
-/// Complete list of Kafka API keys & version ranges advertised by `lake-broker` MVP (`KB-006`).
+/// Per-connection enqueue ordering gate for pipelined `ProduceRequest`s.
 ///
-/// Explicitly omits `InitProducerId` / transactional APIs until Phase 2 adds durable
-/// producer sequence deduplication (producers must configure `enable.idempotence=false`).
-/// Caps `Produce` at v9 and `Fetch` at v13 to match the exact fields implemented and tested.
+/// Ensures pipelined idempotent batches (`max.in.flight.requests.per.connection = 5`) enter
+/// `StreamClient`'s FIFO writer channel in exact TCP arrival order even across cold
+/// `TopicCatalog` refreshes, releasing immediately before awaiting quorum ACKs.
+pub struct ProduceEnqueueGate {
+    pub wait: Option<oneshot::Receiver<()>>,
+    pub release: oneshot::Sender<()>,
+}
+
+/// Complete list of Kafka API keys & version ranges advertised by `lake-broker`.
+///
+/// Includes `InitProducerId` (v0..v5) for out-of-the-box Kafka 3.0+/4.x idempotent producers
+/// backed by native Primary `ExtentNode` sequence/epoch deduplication. Caps `Produce` at v12
+/// (v13 switches to `topic_id`) and `Fetch` at v13 to match implemented fields.
 pub const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
-    (ApiKey::Produce, 3, 9),
+    (ApiKey::Produce, 3, 12),
     (ApiKey::Fetch, 4, 13),
     (ApiKey::ListOffsets, 1, 9),
     (ApiKey::Metadata, 0, 12),
@@ -38,6 +52,7 @@ pub const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::ApiVersions, 0, 4),
     (ApiKey::CreateTopics, 2, 7),
     (ApiKey::DeleteTopics, 1, 6),
+    (ApiKey::InitProducerId, 0, 5),
     (ApiKey::DescribeConfigs, 1, 4),
 ];
 
@@ -59,6 +74,7 @@ fn api_key_label(api_key: ApiKey) -> &'static str {
         ApiKey::ApiVersions => "ApiVersions",
         ApiKey::CreateTopics => "CreateTopics",
         ApiKey::DeleteTopics => "DeleteTopics",
+        ApiKey::InitProducerId => "InitProducerId",
         ApiKey::DescribeConfigs => "DescribeConfigs",
         _ => "Other",
     }
@@ -74,6 +90,7 @@ pub async fn dispatch_request(
     client_host: &str,
     allow_forward: bool,
     fetch_rotation: usize,
+    produce_gate: Option<ProduceEnqueueGate>,
 ) -> anyhow::Result<Option<Bytes>> {
     let started = Instant::now();
     ctx.metrics
@@ -203,9 +220,23 @@ pub async fn dispatch_request(
                 code,
             )
         }
+        ApiKey::InitProducerId => {
+            let req = InitProducerIdRequest::decode(&mut raw, api_version)?;
+            let resp = init_producer_id::handle_init_producer_id(ctx, api_version, req).await;
+            let code = resp.error_code;
+            (
+                Some(encode_kafka_response(
+                    correlation_id,
+                    resp_hdr_ver,
+                    api_version,
+                    &resp,
+                )?),
+                code,
+            )
+        }
         ApiKey::Produce => {
             let req = ProduceRequest::decode(&mut raw, api_version)?;
-            match produce::handle_produce(ctx, api_version, req).await {
+            match produce::handle_produce(ctx, api_version, req, produce_gate).await {
                 Some(resp) => {
                     let code = resp
                         .responses
@@ -909,6 +940,84 @@ mod tests {
             for v in min_v..=max_v {
                 let _ = key.request_header_version(v);
                 let _ = key.response_header_version(v);
+            }
+        }
+    }
+
+    #[test]
+    fn init_producer_id_and_produce_wire_versions_round_trip() {
+        use kafka_protocol::messages::{
+            InitProducerIdResponse, ProduceResponse, ProducerId, TopicName,
+            produce_response::{PartitionProduceResponse, TopicProduceResponse},
+        };
+        use kafka_protocol::protocol::{Encodable, StrBytes};
+
+        for v in 0..=5i16 {
+            let req = InitProducerIdRequest::default()
+                .with_transactional_id(None)
+                .with_transaction_timeout_ms(i32::MAX);
+            let mut req_buf = bytes::BytesMut::new();
+            req.encode(&mut req_buf, v).unwrap();
+            let decoded_req = InitProducerIdRequest::decode(&mut req_buf.freeze(), v).unwrap();
+            assert_eq!(decoded_req.transactional_id, None);
+
+            let resp = InitProducerIdResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(0)
+                .with_producer_id(ProducerId(1000))
+                .with_producer_epoch(0);
+            let framed = encode_kafka_response(
+                11,
+                ApiKey::InitProducerId.response_header_version(v),
+                v,
+                &resp,
+            )
+            .unwrap();
+            let mut body = framed.slice(4..);
+            let hdr = ResponseHeader::decode(
+                &mut body,
+                ApiKey::InitProducerId.response_header_version(v),
+            )
+            .unwrap();
+            assert_eq!(hdr.correlation_id, 11);
+            let decoded = InitProducerIdResponse::decode(&mut body, v).unwrap();
+            assert_eq!(decoded.producer_id, ProducerId(1000));
+            assert_eq!(decoded.producer_epoch, 0);
+        }
+
+        for v in 3..=12i16 {
+            let mut pr = PartitionProduceResponse::default()
+                .with_index(0)
+                .with_error_code(crate::error_codes::UNKNOWN_PRODUCER_ID)
+                .with_base_offset(-1)
+                .with_log_append_time_ms(-1);
+            if v >= 5 {
+                pr = pr.with_log_start_offset(42);
+            }
+            let resp = ProduceResponse::default()
+                .with_throttle_time_ms(0)
+                .with_responses(vec![
+                    TopicProduceResponse::default()
+                        .with_name(TopicName(StrBytes::from_static_str("t")))
+                        .with_partition_responses(vec![pr]),
+                ]);
+            let framed =
+                encode_kafka_response(22, ApiKey::Produce.response_header_version(v), v, &resp)
+                    .unwrap();
+            let mut body = framed.slice(4..);
+            let hdr = ResponseHeader::decode(&mut body, ApiKey::Produce.response_header_version(v))
+                .unwrap();
+            assert_eq!(hdr.correlation_id, 22);
+            let decoded = ProduceResponse::decode(&mut body, v).unwrap();
+            assert_eq!(
+                decoded.responses[0].partition_responses[0].error_code,
+                crate::error_codes::UNKNOWN_PRODUCER_ID
+            );
+            if v >= 5 {
+                assert_eq!(
+                    decoded.responses[0].partition_responses[0].log_start_offset,
+                    42
+                );
             }
         }
     }

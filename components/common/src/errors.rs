@@ -75,6 +75,33 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
+    #[snafu(display("out of order sequence on stream {stream_id}: {message}"))]
+    OutOfOrderSequence {
+        stream_id: StreamId,
+        trim_offset: u64,
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("invalid producer epoch on stream {stream_id}: {message}"))]
+    InvalidProducerEpoch {
+        stream_id: StreamId,
+        trim_offset: u64,
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("unknown producer id on stream {stream_id}: {message}"))]
+    UnknownProducerId {
+        stream_id: StreamId,
+        trim_offset: u64,
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display(
         "replication gap: extent {extent_id}, expected offset {expected_offset}, received {received_offset}"
     ))]

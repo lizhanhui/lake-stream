@@ -34,6 +34,7 @@ fn sample_append_frame() -> Frame {
             epoch: Epoch(0),
             offset_span: 1,
             timestamp_ms: 0,
+            sequence: common::types::EntrySequence::NONE,
         },
         Some(Bytes::from_static(b"hello world")),
     )
@@ -253,6 +254,7 @@ fn append_ack_round_trip() {
             offset: Offset(42),
             offset_span: 500,
             timestamp_ms: 1_764_580_000_123,
+            trim_offset: 12,
         },
         None,
     );
@@ -263,6 +265,7 @@ fn append_ack_round_trip() {
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.offset(), Offset(42));
     assert_eq!(decoded.offset_span(), 500);
+    assert_eq!(decoded.trim_offset(), 12);
     assert_eq!(decoded.stream_id(), StreamId(1));
     assert_eq!(decoded.epoch(), Epoch(3));
     assert_eq!(decoded.extent_id(), ExtentId(2));
@@ -337,12 +340,30 @@ fn read_with_s3_key_round_trip() {
 
 #[test]
 fn append_batch_and_forward_batch_round_trip() {
+    let seqs = vec![
+        common::types::EntrySequence {
+            producer_id: 1000,
+            producer_epoch: 0,
+            base_sequence: 0,
+        },
+        common::types::EntrySequence {
+            producer_id: 1000,
+            producer_epoch: 0,
+            base_sequence: 1,
+        },
+        common::types::EntrySequence {
+            producer_id: 1000,
+            producer_epoch: 0,
+            base_sequence: 2,
+        },
+    ];
     let batch_req = Frame::new(
         VariableHeader::AppendBatch {
             request_id: 77,
             stream_id: StreamId(5),
             epoch: Epoch(2),
             entry_count: 3,
+            sequences: seqs.clone(),
         },
         Some(Bytes::from_static(
             b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
@@ -360,6 +381,10 @@ fn append_batch_and_forward_batch_round_trip() {
         decoded.payload.as_deref(),
         Some(&b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c"[..])
     );
+    assert!(matches!(
+        &decoded.variable_header,
+        VariableHeader::AppendBatch { sequences, .. } if sequences == &seqs
+    ));
 
     let batch_ack = Frame::new(
         VariableHeader::AppendBatchAck {
@@ -372,6 +397,7 @@ fn append_batch_and_forward_batch_round_trip() {
             offset_span: 511,
             timestamp_ms: 1_764_580_000_456,
             timestamp_type: TimestampType::CreateTime,
+            trim_offset: 25,
         },
         None,
     );
@@ -384,12 +410,14 @@ fn append_batch_and_forward_batch_round_trip() {
     assert_eq!(decoded.offset(), Offset(100));
     assert_eq!(decoded.count(), 3);
     assert_eq!(decoded.offset_span(), 511);
+    assert_eq!(decoded.trim_offset(), 25);
     assert!(matches!(
         decoded.variable_header,
         VariableHeader::AppendBatchAck {
             entry_count: 3,
             offset_span: 511,
             timestamp_ms: 1_764_580_000_456,
+            trim_offset: 25,
             ..
         }
     ));
@@ -403,6 +431,7 @@ fn append_batch_and_forward_batch_round_trip() {
             start_byte_pos: 512,
             entry_count: 3,
             offset_span: 511,
+            sequences: seqs.clone(),
         },
         Some(Bytes::from_static(
             b"\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x01c",
@@ -418,6 +447,30 @@ fn append_batch_and_forward_batch_round_trip() {
     assert_eq!(decoded.offset(), Offset(100));
     assert_eq!(decoded.count(), 3);
     assert_eq!(decoded.offset_span(), 511);
+    assert!(matches!(
+        &decoded.variable_header,
+        VariableHeader::ForwardBatch { sequences, .. } if sequences == &seqs
+    ));
+
+    // Also verify sequence ErrorCode + inline trim_offset on AppendAckError.
+    let seq_err = Frame::append_ack_error_with_trim(
+        88,
+        StreamId(5),
+        Epoch(2),
+        ExtentId(9),
+        ErrorCode::UnknownProducerId,
+        42,
+        "unknown pid",
+    );
+    buf.clear();
+    seq_err.encode(&mut buf);
+    let decoded_err = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(
+        decoded_err.error_code(),
+        ErrorCode::UnknownProducerId as u16
+    );
+    assert_eq!(decoded_err.trim_offset(), 42);
+    assert_eq!(decoded_err.error_message(), "unknown pid");
 }
 
 #[test]
@@ -568,6 +621,7 @@ fn seal_extent_node_resp_round_trip() {
             predecessors: preds.clone(),
             first_timestamp_ms: 2_001,
             max_timestamp_ms: 3_000,
+            producer_state: Some(Bytes::from_static(b"LSPS-snap")),
         },
         None,
     );
@@ -1001,6 +1055,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             new_extent_capacity: 16 * 1024 * 1024,
             first_timestamp_ms: 5_000,
             max_timestamp_ms: 9_000,
+            producer_state: Some(Bytes::from_static(b"LSPS-sealed")),
         },
         None,
     );
@@ -1023,7 +1078,9 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             new_extent_capacity,
             first_timestamp_ms,
             max_timestamp_ms,
+            producer_state,
         } => {
+            assert_eq!(producer_state, Some(Bytes::from_static(b"LSPS-sealed")));
             assert_eq!(request_id, 101);
             assert_eq!(stream_id, StreamId(42));
             assert_eq!(epoch, Epoch(3));
@@ -1133,6 +1190,7 @@ fn register_extent_round_trip() {
             replica_addrs: vec!["127.0.0.1:9802".to_string()],
             timestamp_floor_ms: 1_764_580_000_000,
             trim_offset: 500,
+            producer_state: Some(Bytes::from_static(b"LSPS-reg")),
         },
         None,
     );
@@ -1153,7 +1211,9 @@ fn register_extent_round_trip() {
             replica_addrs,
             timestamp_floor_ms,
             trim_offset,
+            producer_state,
         } => {
+            assert_eq!(producer_state.as_deref(), Some(&b"LSPS-reg"[..]));
             assert_eq!(*request_id, 9);
             assert_eq!(*extent_id, ExtentId(7));
             assert_eq!(*role, 0);
@@ -1251,6 +1311,7 @@ fn length_field_framing_preserves_raw_binary_bulk_payload_and_system_tick() {
             epoch: Epoch(2),
             offset_span: 10,
             timestamp_ms: 1_764_580_000_789,
+            sequence: common::types::EntrySequence::NONE,
         },
         Some(raw_binary.clone()),
     );

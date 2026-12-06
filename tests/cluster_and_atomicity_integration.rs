@@ -150,6 +150,7 @@ async fn cluster_client_and_sm_atomicity() {
             1_000,
             2_000,
             ExtentId(11),
+            None,
         )
         .await
         .unwrap()

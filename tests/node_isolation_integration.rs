@@ -1061,6 +1061,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
             0,
             &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -1165,6 +1166,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
         0,
         &[(new_primary_addr.clone(), 0)],
         &[],
+        None,
     )
     .await
     .unwrap();
@@ -1621,6 +1623,7 @@ async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concu
             0,
             &[(en1_addr.clone(), 0)],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -1645,6 +1648,7 @@ async fn r2_2_older_rf1_epoch_flushes_on_stop_after_e2_registered_and_r2_5_concu
             replica_addrs: vec![],
             timestamp_floor_ms: 0,
             trim_offset: 0,
+            producer_state: None,
         },
         None,
     );
@@ -2460,7 +2464,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 
     // Simulate autonomous rollover: Extent(1) [0, 100) Sealed (unflushed),
     // Extent(2) [100, 120) Active (progress-updated).
-    meta.record_extent_sealed(sid, ep1, eid1, 0, 100, 1000, 2000, ExtentId(2))
+    meta.record_extent_sealed(sid, ep1, eid1, 0, 100, 1000, 2000, ExtentId(2), None)
         .await
         .unwrap();
     meta.record_extent_progress(sid, ep1, ExtentId(2), 120)
@@ -2489,7 +2493,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 
     // Secondary fallback resolves Extent(1) at 80: superseded Extent(2) must be pruned.
     let res = meta
-        .seal_epoch_only(sid, ep1, eid1, 80, 1000, 1800, &[])
+        .seal_epoch_only(sid, ep1, eid1, 80, 1000, 1800, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -2513,9 +2517,19 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     meta.record_extent_flushed(sid, ep1, eid1, 0, 80, Some("ns/1/0_80.dat"), 1000, 1800)
         .await
         .unwrap();
-    meta.record_extent_sealed(sid, ep1, ExtentId(2), 80, 200, 1801, 3000, ExtentId(0))
-        .await
-        .unwrap();
+    meta.record_extent_sealed(
+        sid,
+        ep1,
+        ExtentId(2),
+        80,
+        200,
+        1801,
+        3000,
+        ExtentId(0),
+        None,
+    )
+    .await
+    .unwrap();
     meta.record_extent_flushed(
         sid,
         ep1,
@@ -2530,7 +2544,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     .unwrap();
 
     let (eff_eid, eff_end) = meta
-        .seal_epoch_only(sid, ep1, eid1, 80, 0, 0, &[])
+        .seal_epoch_only(sid, ep1, eid1, 80, 0, 0, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -2600,7 +2614,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
         .await
         .unwrap();
     meta.mark_extent_primary_ready(sid1, eid1).await.unwrap();
-    meta.record_extent_sealed(sid1, ep1, eid1, 0, 80, 1000, 1800, ExtentId(0))
+    meta.record_extent_sealed(sid1, ep1, eid1, 0, 80, 1000, 1800, ExtentId(0), None)
         .await
         .unwrap();
     assert!(
@@ -2622,6 +2636,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41001".to_string(), 1),
             ],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -2670,7 +2685,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
         .await
         .unwrap();
     meta.mark_extent_primary_ready(sid2, e2_1).await.unwrap();
-    meta.record_extent_sealed(sid2, ep1, e2_1, 0, 80, 1000, 1800, ExtentId(2))
+    meta.record_extent_sealed(sid2, ep1, e2_1, 0, 80, 1000, 1800, ExtentId(2), None)
         .await
         .unwrap();
     assert!(
@@ -2678,7 +2693,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             .await
             .unwrap()
     );
-    meta.seal_epoch_only(sid2, ep1, ExtentId(2), 80, 0, 0, &[])
+    meta.seal_epoch_only(sid2, ep1, ExtentId(2), 80, 0, 0, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -2695,6 +2710,7 @@ async fn iso4_seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41001".to_string(), 1),
             ],
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -3018,9 +3034,19 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     // Simulate an autonomous rollover leaving Extent(1) [0, 1) Sealed (unflushed)
     // and Extent(2) [1, 1) Active at Epoch(1) — just like a hot S3 stream whose
     // Primary is still uploading Extent(1) while a Secondary drains.
-    meta.record_extent_sealed(sid_s3, Epoch(1), ExtentId(1), 0, 1, 1000, 1000, ExtentId(2))
-        .await
-        .unwrap();
+    meta.record_extent_sealed(
+        sid_s3,
+        Epoch(1),
+        ExtentId(1),
+        0,
+        1,
+        1000,
+        1000,
+        ExtentId(2),
+        None,
+    )
+    .await
+    .unwrap();
 
     let secondary_id = [
         ("m1-en-1", en1.addr().to_string()),
@@ -3141,6 +3167,7 @@ async fn quarantine_secondary_via_gap(
             byte_pos: 99_999,
             offset_span: 1,
             timestamp_ms: 1_000,
+            sequence: common::types::EntrySequence::NONE,
         },
         Some(Bytes::from_static(b"quarantine-gap")),
     );
@@ -3637,6 +3664,7 @@ async fn h2_heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() 
                     replica_addrs: vec![],
                     timestamp_floor_ms: 0,
                     trim_offset: 0,
+                    producer_state: None,
                 },
                 None,
             ),
@@ -3658,6 +3686,7 @@ async fn h2_heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() 
                     replica_addrs: vec![s1_addr.clone(), dead_s2_addr.clone()],
                     timestamp_floor_ms: 0,
                     trim_offset: 0,
+                    producer_state: None,
                 },
                 None,
             ),
