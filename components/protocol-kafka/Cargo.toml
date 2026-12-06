@@ -14,5 +14,8 @@ futures-util = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
 kafka-protocol = { workspace = true }
+tower = { workspace = true }
+tower-layer = { workspace = true }
+tower-service = { workspace = true }
 common = { path = "../common" }
 broker-core = { path = "../broker-core" }

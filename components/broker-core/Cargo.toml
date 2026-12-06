@@ -28,6 +28,7 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 sha2 = { workspace = true }
 smallvec = { workspace = true }
+tower-service = { workspace = true }
 crc32fast = { workspace = true }
 crc32c = { workspace = true }
 uuid = { workspace = true }

@@ -1,0 +1,335 @@
+//! Protocol-agnostic authentication, authorization, and audit primitives shared across
+//! `protocol-kafka` (`tower` middleware) and `protocol-mqtt` (`SessionActor` boundaries).
+
+pub mod providers;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::BrokerConfig;
+use crate::routing::kafka_topic_to_routing_filter;
+
+pub use providers::{
+    AclEffect, AclRule, AllowAllAuthorizer, AllowAnonymousAuthenticator, LogAuditSink,
+    MemoryAuditSink, NoopAuditSink, StaticAclAuthorizer, StaticUserAuthenticator,
+};
+
+/// Origin protocol of an authenticated connection or request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolKind {
+    Kafka,
+    Mqtt,
+}
+
+impl fmt::Display for ProtocolKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kafka => f.write_str("kafka"),
+            Self::Mqtt => f.write_str("mqtt"),
+        }
+    }
+}
+
+/// Principal category attached to every authenticated session or request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrincipalKind {
+    Anonymous,
+    User,
+    Service,
+}
+
+/// Authenticated identity carried through protocol middleware and handlers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Principal {
+    pub kind: PrincipalKind,
+    pub name: String,
+}
+
+impl Principal {
+    pub fn anonymous() -> Self {
+        Self {
+            kind: PrincipalKind::Anonymous,
+            name: "anonymous".to_string(),
+        }
+    }
+
+    pub fn user(name: impl Into<String>) -> Self {
+        Self {
+            kind: PrincipalKind::User,
+            name: name.into(),
+        }
+    }
+
+    pub fn service(name: impl Into<String>) -> Self {
+        Self {
+            kind: PrincipalKind::Service,
+            name: name.into(),
+        }
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.kind == PrincipalKind::Anonymous
+    }
+}
+
+impl fmt::Display for Principal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            PrincipalKind::Anonymous => f.write_str("anonymous"),
+            PrincipalKind::User => write!(f, "user:{}", self.name),
+            PrincipalKind::Service => write!(f, "service:{}", self.name),
+        }
+    }
+}
+
+/// Credentials presented during connection authentication.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthCredentials {
+    Anonymous,
+    UserPassword { username: String, password: Vec<u8> },
+}
+
+impl fmt::Debug for AuthCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("AuthCredentials::Anonymous"),
+            Self::UserPassword { username, .. } => f
+                .debug_struct("AuthCredentials::UserPassword")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Authentication failure reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    AnonymousNotAllowed,
+    InvalidCredentials,
+    Internal(String),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AnonymousNotAllowed => f.write_str("anonymous access is disabled"),
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::Internal(msg) => write!(f, "authentication error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// Canonical resource target for cross-protocol ACL evaluation.
+///
+/// Kafka dot-delimited topic names (`home.room.23`) and MQTT slash-delimited topic names
+/// (`home/room/23`) normalize into the same `AclResource::Topic("home/room/23")` namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AclResource {
+    Topic(String),
+    TopicFilter(String),
+    Group(String),
+    Cluster,
+}
+
+impl AclResource {
+    /// Construct a canonical topic ACL resource from a Kafka topic name (`a.b.c` -> `a/b/c`).
+    pub fn kafka_topic(name: &str) -> Self {
+        Self::Topic(kafka_topic_to_routing_filter(name))
+    }
+
+    /// Construct a canonical topic ACL resource from a concrete MQTT topic (`a/b/c`).
+    pub fn mqtt_topic(name: &str) -> Self {
+        Self::Topic(name.to_string())
+    }
+
+    pub fn mqtt_filter(filter: &str) -> Self {
+        Self::TopicFilter(filter.to_string())
+    }
+
+    pub fn group(group_id: &str) -> Self {
+        Self::Group(group_id.to_string())
+    }
+}
+
+impl fmt::Display for AclResource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Topic(t) => write!(f, "topic:{t}"),
+            Self::TopicFilter(tf) => write!(f, "filter:{tf}"),
+            Self::Group(g) => write!(f, "group:{g}"),
+            Self::Cluster => f.write_str("cluster"),
+        }
+    }
+}
+
+/// Operation checked by an [`Authorizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AclOperation {
+    Read,
+    Write,
+    Create,
+    Delete,
+    Alter,
+    AlterConfigs,
+    Describe,
+    DescribeConfigs,
+    All,
+}
+
+impl fmt::Display for AclOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Alter => "alter",
+            Self::AlterConfigs => "alter_configs",
+            Self::Describe => "describe",
+            Self::DescribeConfigs => "describe_configs",
+            Self::All => "all",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Result of an authorization check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthzDecision {
+    Allow,
+    Deny { reason: String },
+}
+
+impl AuthzDecision {
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self::Deny {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Outcome recorded on an [`AuditEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Allowed,
+    Denied,
+    Error,
+}
+
+impl fmt::Display for AuditOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allowed => f.write_str("allowed"),
+            Self::Denied => f.write_str("denied"),
+            Self::Error => f.write_str("error"),
+        }
+    }
+}
+
+/// Structured audit log record emitted for security-relevant and administrative actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub timestamp_ms: u64,
+    pub protocol: ProtocolKind,
+    pub principal: Principal,
+    pub client_host: String,
+    pub client_id: String,
+    pub action: String,
+    pub resource: String,
+    pub outcome: AuditOutcome,
+    pub error_code: i16,
+}
+
+impl AuditEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn now(
+        protocol: ProtocolKind,
+        principal: Principal,
+        client_host: impl Into<String>,
+        client_id: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        outcome: AuditOutcome,
+        error_code: i16,
+    ) -> Self {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self {
+            timestamp_ms,
+            protocol,
+            principal,
+            client_host: client_host.into(),
+            client_id: client_id.into(),
+            action: action.into(),
+            resource: resource.into(),
+            outcome,
+            error_code,
+        }
+    }
+}
+
+/// Pluggable authentication provider shared by Kafka and MQTT listeners.
+#[async_trait::async_trait]
+pub trait Authenticator: Send + Sync + 'static {
+    async fn authenticate(
+        &self,
+        protocol: ProtocolKind,
+        creds: &AuthCredentials,
+        client_host: &str,
+    ) -> Result<Principal, AuthError>;
+}
+
+/// Pluggable authorization provider shared by Kafka and MQTT listeners.
+#[async_trait::async_trait]
+pub trait Authorizer: Send + Sync + 'static {
+    async fn authorize(
+        &self,
+        principal: &Principal,
+        op: AclOperation,
+        resource: &AclResource,
+    ) -> AuthzDecision;
+}
+
+/// Non-blocking structured audit sink shared by Kafka and MQTT listeners.
+pub trait AuditSink: Send + Sync + 'static {
+    fn record(&self, event: AuditEvent);
+}
+
+/// Bundle of shared AuthN, AuthZ, and Audit services hosted on [`crate::BrokerContext`].
+pub struct SecurityServices {
+    pub authenticator: Arc<dyn Authenticator>,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub audit: Arc<dyn AuditSink>,
+}
+
+impl SecurityServices {
+    pub fn new(
+        authenticator: Arc<dyn Authenticator>,
+        authorizer: Arc<dyn Authorizer>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            authenticator,
+            authorizer,
+            audit,
+        })
+    }
+
+    pub fn from_config(config: &BrokerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            authenticator: Arc::new(AllowAnonymousAuthenticator::new(config.allow_anonymous)),
+            authorizer: Arc::new(AllowAllAuthorizer),
+            audit: Arc::new(LogAuditSink::new(config.audit_log_enabled)),
+        })
+    }
+}

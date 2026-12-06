@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use broker_core::publish::MqttPublishInput;
 use broker_core::routing::{TopicFilter, parse_shared_subscription, validate_concrete_topic};
+use broker_core::security::{AclOperation, AclResource, AuditEvent, AuditOutcome, ProtocolKind};
 use common::types::StreamId;
 use kv_store::KvWriteOp;
 use log::warn;
@@ -79,6 +80,48 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                         Packet::PubRec(ack)
                     };
                     let _ = write_packet(writer, state.version, &resp).await;
+                }
+                return InboundAction::Continue;
+            }
+
+            if !rt
+                .ctx
+                .security
+                .authorizer
+                .authorize(
+                    &state.principal,
+                    AclOperation::Write,
+                    &AclResource::mqtt_topic(&p.topic),
+                )
+                .await
+                .is_allowed()
+            {
+                rt.ctx.security.audit.record(AuditEvent::now(
+                    ProtocolKind::Mqtt,
+                    state.principal.clone(),
+                    state.peer_host.clone(),
+                    state.client_id.clone(),
+                    "PUBLISH",
+                    format!("topic:{}", p.topic),
+                    AuditOutcome::Denied,
+                    reason::NOT_AUTHORIZED as i16,
+                ));
+                if let Some(pid) = p.packet_id {
+                    if state.version == ProtocolVersion::V5 {
+                        let ack = AckPacket {
+                            packet_id: pid,
+                            reason_code: reason::NOT_AUTHORIZED,
+                        };
+                        let resp = if p.qos == QoS::AtLeastOnce {
+                            Packet::PubAck(ack)
+                        } else {
+                            Packet::PubRec(ack)
+                        };
+                        let _ = write_packet(writer, state.version, &resp).await;
+                    } else {
+                        // MQTT 3.1.1 PUBACK/PUBREC has no reason code; disconnect unauthorized publisher.
+                        return InboundAction::CloseAbrupt;
+                    }
                 }
                 return InboundAction::Continue;
             }
@@ -397,6 +440,37 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
                 continue;
             }
         };
+
+        if !rt
+            .ctx
+            .security
+            .authorizer
+            .authorize(
+                &state.principal,
+                AclOperation::Read,
+                &AclResource::mqtt_filter(&f.filter),
+            )
+            .await
+            .is_allowed()
+        {
+            let rc = if state.version == ProtocolVersion::V5 {
+                reason::NOT_AUTHORIZED
+            } else {
+                0x80
+            };
+            rt.ctx.security.audit.record(AuditEvent::now(
+                ProtocolKind::Mqtt,
+                state.principal.clone(),
+                state.peer_host.clone(),
+                state.client_id.clone(),
+                "SUBSCRIBE",
+                format!("filter:{}", f.filter),
+                AuditOutcome::Denied,
+                rc as i16,
+            ));
+            reason_codes.push(rc);
+            continue;
+        }
 
         let existing_sub = state.known_filters.get(&f.filter).copied();
         let dsub = DurableSub {

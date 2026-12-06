@@ -70,8 +70,9 @@ group_initial_rebalance_delay_ms = 50
 mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
 mqtt_default_receive_maximum = 65535
 mqtt_qos0_max_in_flight = 1024
-# Anonymous MQTT mode (clients sending username/password are rejected until auth is configured).
-mqtt_allow_anonymous = true
+# Unified AuthN / Audit policy (clients sending credentials are rejected until a user authenticator is installed).
+allow_anonymous = true
+audit_log_enabled = true
 atg_generalize_thresholds = [100, 10]
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
