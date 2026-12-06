@@ -1,0 +1,413 @@
+use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use common::types::{
+    Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass, StreamId, TimestampType,
+};
+use snafu::ResultExt;
+use sqlx::{Acquire, Row};
+
+use super::{MetadataStore, StreamRow};
+
+impl MetadataStore {
+    // ── Stream operations ──
+
+    /// Atomically create a stream, initialize its sequence row, allocate its initial
+    /// extent (extent_id = 1), and insert its initial replica set in a single MySQL
+    /// transaction.
+    ///
+    /// If any step fails, the entire transaction rolls back so the unique stream
+    /// name is never left orphaned without a usable initial extent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_initial_extent(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+    ) -> Result<(StreamId, ExtentId), StorageError> {
+        if nodes.is_empty() {
+            return InternalSnafu {
+                message: "create_stream_with_initial_extent: empty node list",
+            }
+            .fail();
+        }
+
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin transaction",
+        })?;
+
+        let result = sqlx::query(
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(name)
+        .bind(replication_factor)
+        .bind(policy.min_capacity as i32)
+        .bind(policy.max_capacity as i32)
+        .bind(policy.cache)
+        .bind(policy.scale_factor)
+        .bind(u8::from(policy.enable_extent_pool))
+        .bind(storage_class.as_u8())
+        .bind(timestamp_type.as_u8())
+        .bind(epoch.0 as i32)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu { message: "create_stream" })?;
+
+        let stream_id = StreamId(result.last_insert_id() as u32);
+        let initial_extent_id = ExtentId(1);
+
+        sqlx::query("INSERT INTO stream_sequence (stream_id, next_extent_id) VALUES (?, 1)")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "init stream_sequence",
+            })?;
+
+        sqlx::query(
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) VALUES (?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(stream_id.0)
+        .bind(initial_extent_id.0 as i64)
+        .bind(start_offset as i64)
+        .bind(start_offset as i64)
+        .bind(ExtentState::Active.as_u8())
+        .bind(epoch.0 as i32)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "insert initial extent",
+        })?;
+
+        for (addr, role) in nodes {
+            sqlx::query(
+                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
+                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state = ? LIMIT 1), 0))",
+            )
+            .bind(stream_id.0)
+            .bind(epoch.0 as i32)
+            .bind(addr)
+            .bind(*role)
+            .bind(addr)
+            .bind(NodeState::Alive.as_u8())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "insert initial stream_replica",
+            })?;
+        }
+
+        tx.commit()
+            .await
+            .context(DatabaseSnafu { message: "commit" })?;
+
+        Ok((stream_id, initial_extent_id))
+    }
+
+    /// Delete a stream and all of its associated metadata in a single transaction.
+    /// Used as compensating cleanup if initial Primary registration fails during
+    /// `CreateStream`, so the stream name is not left reserved without a live Primary.
+    pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin transaction",
+        })?;
+
+        sqlx::query("DELETE FROM stream_replica WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete stream_replica",
+            })?;
+        sqlx::query("DELETE FROM extent WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete extent",
+            })?;
+        sqlx::query("DELETE FROM stream_sequence WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete stream_sequence",
+            })?;
+        sqlx::query("DELETE FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete stream",
+            })?;
+
+        tx.commit()
+            .await
+            .context(DatabaseSnafu { message: "commit" })?;
+        Ok(())
+    }
+
+    /// Get a stream by ID.
+    pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_id = ?",
+        )
+        .bind(id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu { message: "get_stream" })?;
+
+        Ok(row.map(|r| StreamRow {
+            stream_id: StreamId(r.get::<u32, _>("stream_id")),
+            stream_name: r.get("stream_name"),
+            replication_factor: r.get::<u8, _>("replication_factor"),
+            min_extent_capacity: r.get::<i32, _>("min_extent_capacity") as u32,
+            max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
+            cache_extents: r.get::<u16, _>("cache_extents"),
+            extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
+            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
+            storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
+                .unwrap_or(StorageClass::S3),
+            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
+                .unwrap_or(TimestampType::LogAppendTime),
+            trim_offset: r.get::<u64, _>("trim_offset"),
+        }))
+    }
+
+    /// Get a stream by name.
+    pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_stream_by_name",
+        })?;
+
+        Ok(row.map(|r| StreamRow {
+            stream_id: StreamId(r.get::<u32, _>("stream_id")),
+            stream_name: r.get("stream_name"),
+            replication_factor: r.get::<u8, _>("replication_factor"),
+            min_extent_capacity: r.get::<i32, _>("min_extent_capacity") as u32,
+            max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
+            cache_extents: r.get::<u16, _>("cache_extents"),
+            extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
+            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
+            storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
+                .unwrap_or(StorageClass::S3),
+            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
+                .unwrap_or(TimestampType::LogAppendTime),
+            trim_offset: r.get::<u64, _>("trim_offset"),
+        }))
+    }
+
+    /// Get all streams that have at least one active extent.
+    /// Used during SM startup reconciliation to discover streams that may have
+    /// extents created autonomously by ENs during SM downtime.
+    pub async fn get_streams_with_active_extents(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        Ok(self
+            .get_streams_with_active_extents_and_rf()
+            .await?
+            .into_iter()
+            .map(|(sid, ep, _)| (sid, ep))
+            .collect())
+    }
+
+    /// Get all streams that have at least one active extent, along with each
+    /// stream's configured `replication_factor` in a single query (`R2-7`).
+    pub async fn get_streams_with_active_extents_and_rf(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT e.stream_id, s.epoch, s.replication_factor \
+             FROM extent e \
+             INNER JOIN stream s ON e.stream_id = s.stream_id \
+             WHERE e.state = ?",
+        )
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_streams_with_active_extents_and_rf",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                    r.get::<u8, _>("replication_factor"),
+                )
+            })
+            .collect())
+    }
+
+    /// Get all streams that currently have NO `Active` extent (e.g., after a
+    /// graceful `SIGTERM` `SealedOnly` flush on `N = 2, RF = 2` or backpressure
+    /// seal), along with whether any unflushed `Sealed` S3 extent still exists
+    /// on the stream (`has_sealed_s3`).
+    pub async fn get_streams_without_active_extent(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch, u8, bool)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT s.stream_id, s.epoch, s.replication_factor, \
+                    (s.storage_class = 0 AND EXISTS ( \
+                        SELECT 1 FROM extent es \
+                        WHERE es.stream_id = s.stream_id AND es.state = ? \
+                    )) AS has_sealed_s3 \
+             FROM stream s \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM extent e \
+                 WHERE e.stream_id = s.stream_id AND e.state = ? \
+             ) \
+             ORDER BY s.stream_id ASC",
+        )
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_streams_without_active_extent",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    StreamId(r.get::<u32, _>("stream_id")),
+                    Epoch(r.get::<i32, _>("epoch") as u32),
+                    r.get::<u8, _>("replication_factor"),
+                    r.get::<i64, _>("has_sealed_s3") != 0,
+                )
+            })
+            .collect())
+    }
+
+    /// Returns `true` if `stream_id` has any unflushed `Sealed` extent at `epoch`.
+    pub async fn has_unflushed_sealed_extents_at_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        let row = sqlx::query(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM extent \
+                 WHERE stream_id = ? AND epoch = ? AND state = ? \
+             ) AS has_sealed",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "has_unflushed_sealed_extents_at_epoch",
+        })?;
+        Ok(row.get::<i64, _>("has_sealed") != 0)
+    }
+
+    /// Return the maximum recorded `max_timestamp` across `Sealed`/`Flushed`
+    /// extents of `stream_id` at or before `epoch` so reopening an empty
+    /// `Flushed` tail extent preserves cross-epoch timestamp monotonicity.
+    pub async fn get_max_timestamp_at_or_before_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<u64, StorageError> {
+        let row = sqlx::query(
+            "SELECT MAX(max_timestamp) AS max_ts \
+             FROM extent \
+             WHERE stream_id = ? AND epoch <= ? AND state IN (?, ?)",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_max_timestamp_at_or_before_epoch",
+        })?;
+        Ok(row
+            .try_get::<Option<u64>, _>("max_ts")
+            .ok()
+            .flatten()
+            .unwrap_or(0))
+    }
+
+    /// Get the replication factor for a stream.
+    pub async fn get_stream_replication_factor(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<u8, StorageError> {
+        let row = sqlx::query("SELECT replication_factor FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_one(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "get_stream_replication_factor",
+            })?;
+
+        Ok(row.get::<u8, _>("replication_factor"))
+    }
+
+    /// Get the cache_extents (max extents to retain in memory) for a stream.
+    pub async fn get_stream_cache_extents(&self, stream_id: StreamId) -> Result<u16, StorageError> {
+        let row = sqlx::query("SELECT cache_extents FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_one(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "get_stream_cache_extents",
+            })?;
+
+        Ok(row.get::<u16, _>("cache_extents"))
+    }
+
+    /// Get the min and max extent capacity bounds for a stream.
+    pub async fn get_stream_capacity_bounds(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u32, u32), StorageError> {
+        let row = sqlx::query(
+            "SELECT min_extent_capacity, max_extent_capacity FROM stream WHERE stream_id = ?",
+        )
+        .bind(stream_id.0)
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_stream_capacity_bounds",
+        })?;
+
+        let min = row.get::<i32, _>("min_extent_capacity") as u32;
+        let max = row.get::<i32, _>("max_extent_capacity") as u32;
+        Ok((min, max))
+    }
+
+    /// Get the extent growth factor for a stream.
+    pub async fn get_stream_growth_factor(&self, stream_id: StreamId) -> Result<u8, StorageError> {
+        let row = sqlx::query("SELECT extent_growth_factor FROM stream WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_one(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "get_stream_growth_factor",
+            })?;
+
+        Ok(row.get::<u8, _>("extent_growth_factor"))
+    }
+}

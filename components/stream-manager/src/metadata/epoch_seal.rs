@@ -1,0 +1,703 @@
+use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
+use snafu::ResultExt;
+use sqlx::{Acquire, Row};
+
+use super::{EpochSealResult, ExtentRow, MetadataStore, StaleExtentRow, StreamReplicaRow};
+
+impl MetadataStore {
+    // ── Extent operations ──
+
+    /// Atomically fence the expected stream epoch, bump it by 1, reconcile any
+    /// autonomous predecessor/sealed extents, seal the target extent (plus any
+    /// other active extent at `expected_epoch`), allocate a successor extent at
+    /// `new_epoch`, and insert its replica set in a single MySQL transaction.
+    ///
+    /// Performing reconciliation inside this transaction guarantees that a DB
+    /// failure rolls back the epoch bump rather than leaving permanent metadata
+    /// gaps (ISSUE3-002).
+    ///
+    /// If another caller already advanced `stream.epoch` past `expected_epoch`,
+    /// no rows are modified and `EpochSealResult::EpochAlreadyAdvanced` is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_epoch_and_seal_allocate(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+    ) -> Result<EpochSealResult, StorageError> {
+        self.bump_epoch_and_seal_allocate_inner(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            nodes,
+            reconciled_extents,
+            producer_state,
+            false,
+        )
+        .await
+    }
+
+    /// Atomically replace a never-activated (`primary_ready = 0`) epoch with a
+    /// fresh successor epoch at `start_offset`.
+    ///
+    /// Checks `primary_ready = 0` under `FOR UPDATE` after locking the `stream`
+    /// row (same lock order as `mark_extent_primary_ready_if_current`). If another
+    /// SM already flipped `primary_ready = 1` concurrently, returns
+    /// `EpochSealResult::ExtentAlreadyReady` without modifying any rows so no
+    /// acknowledged writes on `expected_epoch` can ever be truncated.
+    pub async fn bump_epoch_if_unready(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+    ) -> Result<EpochSealResult, StorageError> {
+        self.bump_epoch_and_seal_allocate_inner(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            start_offset,
+            0,
+            0,
+            nodes,
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+            true,
+        )
+        .await
+    }
+
+    /// Upsert one reconciled autonomous predecessor/sealed extent inside an open
+    /// MySQL transaction without ever regressing `Flushed -> Sealed`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn upsert_reconciled_extent_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        context_msg: &'static str,
+    ) -> Result<(), StorageError> {
+        let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
+            (first_timestamp_ms, max_timestamp_ms)
+        } else {
+            (0, 0)
+        };
+        sqlx::query(
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
+             ON DUPLICATE KEY UPDATE \
+               start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
+               end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
+               first_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), first_timestamp, VALUES(first_timestamp)), \
+               max_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), max_timestamp, VALUES(max_timestamp)), \
+               sealed_at = IF(state = ?, IFNULL(sealed_at, NOW(3)), sealed_at), \
+               state = IF(state = ?, VALUES(state), state)",
+        )
+        .bind(stream_id.0)
+        .bind(extent_id.0 as i64)
+        .bind(start_offset as i64)
+        .bind(end_offset as i64)
+        .bind(eff_min_ts)
+        .bind(eff_max_ts)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(expected_epoch.0 as i32)
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Active.as_u8())
+        .execute(&mut **tx)
+        .await
+        .context(DatabaseSnafu {
+            message: context_msg,
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn bump_epoch_and_seal_allocate_inner(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+        require_unready: bool,
+    ) -> Result<EpochSealResult, StorageError> {
+        if nodes.is_empty() {
+            return InternalSnafu {
+                message: "bump_epoch_and_seal_allocate: empty node list",
+            }
+            .fail();
+        }
+
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin transaction",
+        })?;
+
+        // Step 1: Lock the stream row and fence on the observed epoch.
+        let stream_row =
+            sqlx::query("SELECT epoch, trim_offset FROM stream WHERE stream_id = ? FOR UPDATE")
+                .bind(stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "lock stream for epoch seal",
+                })?;
+
+        let stream_row = stream_row.ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {} not found", stream_id),
+            }
+            .build()
+        })?;
+
+        let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
+        let trim_offset = stream_row.get::<u64, _>("trim_offset");
+        if current_epoch != expected_epoch {
+            // Another caller already bumped the epoch — return the current epoch's primary.
+            let replica = sqlx::query(
+                "SELECT node_addr FROM stream_replica \
+                 WHERE stream_id = ? AND epoch = ? AND role = 0",
+            )
+            .bind(stream_id.0)
+            .bind(current_epoch.0 as i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "find current epoch primary",
+            })?;
+
+            let primary_addr = replica
+                .map(|r| r.get::<String, _>("node_addr"))
+                .unwrap_or_default();
+
+            tx.commit()
+                .await
+                .context(DatabaseSnafu { message: "commit" })?;
+
+            return Ok(EpochSealResult::EpochAlreadyAdvanced {
+                current_epoch,
+                primary_addr,
+            });
+        }
+
+        if require_unready {
+            let ready: Option<u8> = sqlx::query(
+                "SELECT primary_ready FROM extent WHERE stream_id = ? AND extent_id = ? FOR UPDATE",
+            )
+            .bind(stream_id.0)
+            .bind(extent_id.0 as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "check extent primary_ready inside unready epoch seal tx",
+            })?
+            .and_then(|r| r.try_get::<u8, _>("primary_ready").ok());
+
+            if ready != Some(0) {
+                tx.commit()
+                    .await
+                    .context(DatabaseSnafu { message: "commit" })?;
+                return Ok(EpochSealResult::ExtentAlreadyReady);
+            }
+        }
+
+        let new_epoch = Epoch(expected_epoch.0 + 1);
+
+        // Step 2: Advance stream epoch within the same transaction.
+        let bump_res = sqlx::query("UPDATE stream SET epoch = ? WHERE stream_id = ? AND epoch = ?")
+            .bind(new_epoch.0 as i32)
+            .bind(stream_id.0)
+            .bind(expected_epoch.0 as i32)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "bump stream epoch",
+            })?;
+
+        if bump_res.rows_affected() == 0 {
+            return InternalSnafu {
+                message: "epoch CAS failed inside transaction",
+            }
+            .fail();
+        }
+
+        let (effective_sealed_eid, effective_end_offset, max_reconciled_eid) =
+            Self::seal_epoch_extents_tx(
+                &mut tx,
+                stream_id,
+                expected_epoch,
+                trim_offset,
+                extent_id,
+                end_offset,
+                first_timestamp_ms,
+                max_timestamp_ms,
+                reconciled_extents,
+            )
+            .await?;
+
+        // IDP-002: Persist the truncated producer_state snapshot atomically with the epoch seal
+        // (binding SQL NULL when a live seal truncated all batches away, and failing closed on
+        // corrupt CRC). Only `Preserve` (metadata-only reopen / unready bump) skips the UPDATE.
+        if let common::producer_state::ProducerStateUpdate::Replace(opt_blob) = producer_state {
+            let truncated = match opt_blob.as_deref() {
+                Some(blob) if !blob.is_empty() => {
+                    common::producer_state::truncate_producer_state_blob(blob, effective_end_offset)
+                        .map_err(|e| {
+                            InternalSnafu {
+                                message: format!(
+                                    "corrupt producer_state during epoch bump for stream {stream_id}: {e}"
+                                ),
+                            }
+                            .build()
+                        })?
+                }
+                _ => None,
+            };
+            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
+                .bind(truncated.as_deref())
+                .bind(stream_id.0)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "update stream producer_state on epoch bump",
+                })?;
+        }
+
+        // Step 4: Lock and increment stream_sequence atomically.
+        sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ? FOR UPDATE")
+            .bind(stream_id.0)
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "lock stream_sequence",
+            })?;
+
+        sqlx::query(
+            "UPDATE stream_sequence SET next_extent_id = GREATEST(next_extent_id, ?) + 1 WHERE stream_id = ?",
+        )
+        .bind(max_reconciled_eid as i64)
+        .bind(stream_id.0)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "increment stream_sequence",
+        })?;
+
+        let seq_row = sqlx::query("SELECT next_extent_id FROM stream_sequence WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "read stream_sequence",
+            })?;
+
+        let new_extent_id = ExtentId(seq_row.get::<i64, _>("next_extent_id") as u32);
+        let new_start_offset = effective_end_offset;
+
+        // Step 5: Insert the new Active extent at new_epoch with primary_ready = 0.
+        // Client discovery (DescribeStream/DescribeExtent/Seek) hides unready
+        // extents until Primary RegisterExtent succeeds and flips primary_ready = 1.
+        sqlx::query(
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) VALUES (?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(stream_id.0)
+        .bind(new_extent_id.0 as i64)
+        .bind(new_start_offset as i64)
+        .bind(new_start_offset as i64)
+        .bind(ExtentState::Active.as_u8())
+        .bind(new_epoch.0 as i32)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "insert successor extent",
+        })?;
+
+        // Step 6: Insert stream_replica rows for (stream_id, new_epoch), snapshotting
+        // each node's current process incarnation_id for in-place restart detection.
+        // Match both `Alive` and `Draining` so pre-picked candidates that concurrently
+        // started draining during Phase 1 (R2-5) still snapshot their live incarnation.
+        for (addr, role) in nodes {
+            sqlx::query(
+                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
+                 VALUES (?, ?, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state IN (?, ?) LIMIT 1), 0))",
+            )
+            .bind(stream_id.0)
+            .bind(new_epoch.0 as i32)
+            .bind(addr)
+            .bind(*role)
+            .bind(addr)
+            .bind(NodeState::Alive.as_u8())
+            .bind(NodeState::Draining.as_u8())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "insert successor stream_replica",
+            })?;
+        }
+
+        tx.commit()
+            .await
+            .context(DatabaseSnafu { message: "commit" })?;
+
+        Ok(EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            effective_sealed_extent_id: effective_sealed_eid,
+            effective_end_offset,
+        })
+    }
+
+    /// Mark an extent as ready on its Primary after `RegisterExtent` succeeds.
+    pub async fn mark_extent_primary_ready(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE extent SET primary_ready = 1 WHERE stream_id = ? AND extent_id = ?")
+            .bind(stream_id.0)
+            .bind(extent_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "mark_extent_primary_ready",
+            })?;
+        Ok(())
+    }
+
+    /// Atomically mark `extent_id` ready (`primary_ready = 1`) only if the stream
+    /// is still at `expected_epoch`.
+    ///
+    /// Locks `stream FOR UPDATE` before updating `extent`, matching the lock order
+    /// of `bump_epoch_and_seal_allocate_inner` and linearizing readiness publication
+    /// against `bump_epoch_if_unready`.
+    ///
+    /// Returns `Ok(true)` if the stream was still at `expected_epoch` (and
+    /// `primary_ready` is now `1`), or `Ok(false)` if the stream already advanced.
+    pub async fn mark_extent_primary_ready_if_current(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection for mark_extent_primary_ready_if_current",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin tx for mark_extent_primary_ready_if_current",
+        })?;
+
+        let row = sqlx::query("SELECT epoch FROM stream WHERE stream_id = ? FOR UPDATE")
+            .bind(stream_id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "lock stream for mark_extent_primary_ready_if_current",
+            })?;
+
+        let Some(row) = row else {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit mark_extent_primary_ready_if_current",
+            })?;
+            return Ok(false);
+        };
+
+        let current_epoch = Epoch(row.get::<i32, _>("epoch") as u32);
+        if current_epoch != expected_epoch {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit mark_extent_primary_ready_if_current",
+            })?;
+            return Ok(false);
+        }
+
+        sqlx::query("UPDATE extent SET primary_ready = 1 WHERE stream_id = ? AND extent_id = ?")
+            .bind(stream_id.0)
+            .bind(extent_id.0 as i64)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "mark_extent_primary_ready_if_current update",
+            })?;
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit mark_extent_primary_ready_if_current",
+        })?;
+        Ok(true)
+    }
+
+    /// Return all extents whose Phase 2 `SealExtentNodeCommit` has not yet been
+    /// acknowledged by all live replicas of their epoch (ISSUE5-001).
+    pub async fn get_commit_pending_extents(&self) -> Result<Vec<StaleExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT stream_id, extent_id, epoch, start_offset, end_offset \
+             FROM extent WHERE commit_pending = 1 \
+             ORDER BY stream_id, extent_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_commit_pending_extents",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| StaleExtentRow {
+                stream_id: StreamId(r.get::<u32, _>("stream_id")),
+                extent_id: ExtentId(r.get::<i64, _>("extent_id") as u32),
+                epoch: Epoch(r.get::<i32, _>("epoch") as u32),
+                start_offset: r.get::<i64, _>("start_offset") as u64,
+                end_offset: r.get::<i64, _>("end_offset") as u64,
+            })
+            .collect())
+    }
+
+    /// Clear `commit_pending` once all live replicas of an extent's epoch have
+    /// acknowledged Phase 2 `SealExtentNodeCommit` (ISSUE5-001).
+    pub async fn clear_extent_commit_pending(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE extent SET commit_pending = 0 WHERE stream_id = ? AND extent_id = ?")
+            .bind(stream_id.0)
+            .bind(extent_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "clear_extent_commit_pending",
+            })?;
+        Ok(())
+    }
+
+    /// Return all active extents whose Primary has not yet acknowledged `RegisterExtent`.
+    pub async fn get_unready_active_extents(&self) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE state = ? AND primary_ready = 0 \
+             ORDER BY stream_id, extent_id",
+        )
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_unready_active_extents",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Return all `Sealed` (not yet `Flushed`) extents belonging to `(stream_id, epoch)`,
+    /// ordered by `extent_id` ascending. Used for immediate DR flush when a Primary
+    /// dies or restarts in-place and loses all in-memory extents of the sealed epoch.
+    pub async fn get_sealed_extents_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? AND state = ? \
+             ORDER BY extent_id ASC",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_sealed_extents_for_epoch",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Return the latest sealed extent belonging to `(stream_id, epoch)`, if any.
+    pub async fn get_latest_sealed_extent_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? AND state IN (?, ?) \
+             ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Flushed.as_u8())
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_latest_sealed_extent_for_epoch",
+        })?;
+
+        Ok(row.map(Self::map_extent_row))
+    }
+
+    /// Get the active extent for a stream (there should be at most one).
+    pub async fn get_active_extent(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND state = ? ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(ExtentState::Active.as_u8())
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_active_extent",
+        })?;
+
+        Ok(row.map(Self::map_extent_row))
+    }
+
+    /// Get the latest extent belonging to `(stream_id, epoch)` regardless of state.
+    ///
+    /// Used as a fallback during epoch seal when an autonomous `SealedOnly`
+    /// backpressure seal transitioned the epoch's last extent to `Sealed`
+    /// without allocating a within-epoch successor.
+    pub async fn get_latest_extent_at_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        let row = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? AND epoch = ? ORDER BY extent_id DESC LIMIT 1",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .fetch_optional(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_latest_extent_at_epoch",
+        })?;
+
+        Ok(row.map(Self::map_extent_row))
+    }
+
+    /// Get all extents for a stream, ordered by extent_id.
+    pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+             FROM extent WHERE stream_id = ? ORDER BY extent_id",
+        )
+        .bind(stream_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_extents",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Get all active extents that have a replica on the given node address.
+    pub async fn get_active_extents_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<ExtentRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT e.extent_id, e.stream_id, e.start_offset, e.end_offset, e.first_timestamp, e.max_timestamp, e.state, e.epoch, e.s3_key, e.primary_ready \
+             FROM extent e \
+             INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
+             WHERE r.node_addr = ? AND e.state = ?",
+        )
+        .bind(node_addr)
+        .bind(ExtentState::Active.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_active_extents_on_node",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_extent_row).collect())
+    }
+
+    /// Get all replicas for a (stream, epoch) pair, ordered by role.
+    pub async fn get_replicas(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<StreamReplicaRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT stream_id, epoch, node_addr, role \
+             FROM stream_replica \
+             WHERE stream_id = ? AND epoch = ? ORDER BY role",
+        )
+        .bind(stream_id.0)
+        .bind(epoch.0 as i32)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_replicas",
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| StreamReplicaRow {
+                stream_id: StreamId(r.get::<u32, _>("stream_id")),
+                epoch: Epoch(r.get::<i32, _>("epoch") as u32),
+                node_addr: r.get("node_addr"),
+                role: r.get::<i8, _>("role") as u8,
+            })
+            .collect())
+    }
+
+    /// Map a sqlx Row to an ExtentRow.
+    pub(super) fn map_extent_row(r: sqlx::mysql::MySqlRow) -> ExtentRow {
+        let state_val = r.get::<i8, _>("state") as u8;
+        let s3_key = r
+            .try_get::<Option<String>, _>("s3_key")
+            .ok()
+            .flatten()
+            .filter(|k| !k.is_empty());
+        let primary_ready = r
+            .try_get::<u8, _>("primary_ready")
+            .map(|v| v != 0)
+            .unwrap_or(true);
+        let first_timestamp_ms = r.try_get::<u64, _>("first_timestamp").unwrap_or(0);
+        let max_timestamp_ms = r.try_get::<u64, _>("max_timestamp").unwrap_or(0);
+        ExtentRow {
+            extent_id: ExtentId(r.get::<i64, _>("extent_id") as u32),
+            stream_id: StreamId(r.get::<u32, _>("stream_id")),
+            start_offset: r.get::<i64, _>("start_offset") as u64,
+            end_offset: r.get::<i64, _>("end_offset") as u64,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            state: ExtentState::from_u8(state_val).unwrap_or(ExtentState::Unspecified),
+            epoch: Epoch(r.get::<i32, _>("epoch") as u32),
+            s3_key,
+            primary_ready,
+        }
+    }
+
+    // ── Management API queries ──
+}
