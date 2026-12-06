@@ -3007,18 +3007,51 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
             .call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_a_rejoin)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let b_and_other = tokio::join!(
-        c_static_b.call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_b_replace),
-        c_other.call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_other_req),
-    );
-    let a_resp = a_task.await.unwrap();
+    // Wait deterministically until Static A's rejoin has transitioned the group into
+    // PreparingRebalance (parked awaiting `c_other`), avoiding sleep-based race conditions.
+    let prep_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let dg: DescribeGroupsResponse = cli
+            .call(
+                ApiKey::DescribeGroups,
+                5,
+                &DescribeGroupsRequest::default()
+                    .with_groups(vec![GroupId(StrBytes::from_static_str(fence_gid))]),
+            )
+            .await;
+        if dg
+            .groups
+            .first()
+            .is_some_and(|g| g.group_state.as_str() == "PreparingRebalance")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < prep_deadline,
+            "timed out waiting for group '{fence_gid}' to enter PreparingRebalance"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Spawn Static B's replacement BEFORE `c_other` rejoins, and wait for Static A to be
+    // fenced first so `c_other` cannot race ahead and complete Static A's rebalance with code 0.
+    let b_task = tokio::spawn(async move {
+        c_static_b
+            .call::<_, JoinGroupResponse>(ApiKey::JoinGroup, 7, &j_b_replace)
+            .await
+    });
+    let a_resp = tokio::time::timeout(Duration::from_secs(5), a_task)
+        .await
+        .expect("Static A waiter must be fenced promptly upon Static B rejoin")
+        .unwrap();
     assert_eq!(
         a_resp.error_code, 82,
         "KBC-004: displaced static waiter must receive FENCED_INSTANCE_ID (82)"
     );
-    assert_eq!(b_and_other.0.error_code, 0);
-    assert_eq!(b_and_other.1.error_code, 0);
+    let other_resp: JoinGroupResponse = c_other.call(ApiKey::JoinGroup, 7, &j_other_req).await;
+    let b_resp = b_task.await.unwrap();
+    assert_eq!(b_resp.error_code, 0);
+    assert_eq!(other_resp.error_code, 0);
 
     // 6. KBC-006: VIP batched multi-group OffsetFetch (v8) and DescribeGroups (v5) spanning BOTH pods!
     let mut g_on_0 = None;
