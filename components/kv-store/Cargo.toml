@@ -1,0 +1,21 @@
+[package]
+name = "kv-store"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[features]
+default = ["tikv"]
+tikv = ["dep:tikv-client"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+parking_lot = { workspace = true }
+snafu = { workspace = true }
+snafu-virtstack = { path = "../snafu-virtstack" }
+uuid = { workspace = true }
+tikv-client = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

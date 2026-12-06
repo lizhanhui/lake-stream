@@ -2,6 +2,8 @@ CREATE TABLE broker_node (
     broker_id      INT PRIMARY KEY,
     host           VARCHAR(256) NOT NULL,
     kafka_port     SMALLINT UNSIGNED NOT NULL DEFAULT 9092,
+    mqtt_port      SMALLINT UNSIGNED NOT NULL DEFAULT 1883,
+    mesh_port      SMALLINT UNSIGNED NOT NULL DEFAULT 9093,
     rack           VARCHAR(128) NOT NULL DEFAULT '',
     incarnation_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
     last_heartbeat DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -86,3 +88,29 @@ CREATE TABLE broker_producer_id_block (
 );
 
 INSERT INTO broker_producer_id_block (id, next_producer_id) VALUES (1, 1000);
+
+CREATE TABLE broker_atg_node (
+    node_id             BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    namespace_root      TINYINT UNSIGNED NOT NULL,
+    depth               SMALLINT UNSIGNED NOT NULL,
+    exact_child_count   INT UNSIGNED NOT NULL DEFAULT 0,
+    is_generalized      TINYINT(1) NOT NULL DEFAULT 0,
+    updated_at          DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+);
+
+CREATE TABLE broker_atg_branch (
+    atg_epoch       BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    parent_node_id  BIGINT UNSIGNED NOT NULL,
+    branch_kind     TINYINT UNSIGNED NOT NULL,
+    segment         VARBINARY(512) NOT NULL,
+    child_node_id   BIGINT UNSIGNED NOT NULL,
+    UNIQUE KEY uk_atg_branch (parent_node_id, branch_kind, segment),
+    KEY idx_atg_epoch (atg_epoch)
+);
+
+CREATE TABLE broker_atg_stream (
+    route_hash      BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    stream_id       INT UNSIGNED NOT NULL UNIQUE,
+    route_pattern   VARCHAR(512) NOT NULL DEFAULT '',
+    created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+);

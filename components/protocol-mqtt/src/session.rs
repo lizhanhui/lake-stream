@@ -1,0 +1,427 @@
+//! Stateless per-connection MQTT `SessionActor` and cross-node takeover registry (`ActiveSessions`).
+
+mod handlers;
+mod lifecycle;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use broker_core::BrokerContext;
+use broker_core::mesh::MeshMsg;
+use common::types::StreamId;
+use log::{debug, warn};
+use parking_lot::Mutex;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+use crate::codec::{
+    ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader, Packet,
+    ProtocolVersion, reason, write_packet,
+};
+use crate::keys::{DurableSub, InflightOut, MqttKeyspace};
+use crate::retained::RetainedStore;
+use crate::sub_trie::{LocalSubTrie, SessionDelivery};
+use crate::tailer::StreamOffsetWindow;
+use crate::will::WillCoordinator;
+
+use self::handlers::{InboundAction, handle_inbound_packet, send_outbound_delivery};
+use self::lifecycle::{
+    acquire_session_lease, cleanup_disconnect, flush_pending_cursors, restore_persistent_session,
+};
+
+const DELIVERY_CHANNEL_CAP: usize = 2048;
+const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const CURSOR_FLUSH_BATCH_COUNT: usize = 64;
+const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Monotonic connection ID generator local to this broker process.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Local active connection registry enabling immediate `KickSession` on ClientID collision.
+#[derive(Default)]
+pub struct ActiveSessions {
+    entries: Mutex<HashMap<String, (u64 /* session_epoch */, oneshot::Sender<u8>)>>,
+}
+
+impl ActiveSessions {
+    pub fn register(&self, client_id: String, session_epoch: u64) -> oneshot::Receiver<u8> {
+        let (tx, rx) = oneshot::channel();
+        let old = self.entries.lock().insert(client_id, (session_epoch, tx));
+        if let Some((old_epoch, old_tx)) = old
+            && old_epoch < session_epoch
+        {
+            let _ = old_tx.send(reason::SESSION_TAKEN_OVER);
+        }
+        rx
+    }
+
+    pub fn unregister(&self, client_id: &str, session_epoch: u64) {
+        let mut guard = self.entries.lock();
+        if guard
+            .get(client_id)
+            .is_some_and(|(ep, _)| *ep == session_epoch)
+        {
+            guard.remove(client_id);
+        }
+    }
+
+    pub fn kick_if_older(&self, client_id: &str, new_epoch: u64, reason_code: u8) {
+        let mut guard = self.entries.lock();
+        if guard.get(client_id).is_some_and(|(ep, _)| *ep < new_epoch)
+            && let Some((_, tx)) = guard.remove(client_id)
+        {
+            let _ = tx.send(reason_code);
+        }
+    }
+}
+
+/// Shared runtime services passed into each connection handler.
+pub struct MqttRuntime {
+    pub ctx: Arc<BrokerContext>,
+    pub local_subs: Arc<LocalSubTrie>,
+    pub retained: Arc<RetainedStore>,
+    pub will_coord: Arc<WillCoordinator>,
+    pub active_sessions: Arc<ActiveSessions>,
+    pub ks: MqttKeyspace,
+}
+
+pub(super) struct SessionState {
+    pub(super) client_id: String,
+    pub(super) version: ProtocolVersion,
+    pub(super) session_epoch: u64,
+    pub(super) session_expiry_secs: u32,
+    pub(super) keep_alive_secs: u16,
+    pub(super) next_packet_id: u16,
+    pub(super) inflight_out: HashMap<u16, InflightOut>,
+    pub(super) pending_cursors: HashMap<StreamId, u64>,
+    pub(super) pending_cursor_acks: usize,
+    pub(super) delivered_offsets: HashMap<StreamId, StreamOffsetWindow>,
+    pub(super) inbound_topic_aliases: HashMap<u16, String>,
+    pub(super) known_filters: HashMap<String, DurableSub>,
+}
+
+impl SessionState {
+    pub(super) fn alloc_packet_id(&mut self) -> u16 {
+        for _ in 0..u16::MAX {
+            let pid = self.next_packet_id;
+            self.next_packet_id = if pid == u16::MAX { 1 } else { pid + 1 };
+            if !self.inflight_out.contains_key(&pid) {
+                return pid;
+            }
+        }
+        1
+    }
+}
+
+/// Serve one MQTT TCP connection from `CONNECT` handshake through graceful/abrupt disconnect.
+pub async fn serve_mqtt_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    rt: Arc<MqttRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    rt.ctx
+        .metrics
+        .mqtt_active_connections
+        .fetch_add(1, Ordering::AcqRel);
+
+    let max_packet_bytes = rt.ctx.config.mqtt_max_packet_bytes.max(1024);
+    let (mut reader, mut writer) = stream.into_split();
+    let mut frame_reader = MqttFrameReader::new(max_packet_bytes);
+
+    let connect = match read_initial_connect(&mut reader, &mut frame_reader).await {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("mqtt {peer_addr} handshake failed: {e}");
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+    };
+
+    let version = connect.version;
+    let assigned_client_id = if connect.client_id.is_empty() {
+        if version == ProtocolVersion::V311 && !connect.clean_start {
+            let _ = write_packet(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: 0x02,
+                    ..Default::default()
+                }),
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        Some(format!("ls-{}", Uuid::new_v4().simple()))
+    } else {
+        None
+    };
+    let client_id = assigned_client_id
+        .clone()
+        .unwrap_or_else(|| connect.client_id.clone());
+
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let lease_res = match acquire_session_lease(&rt, &client_id, conn_id, &connect).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("mqtt {peer_addr} session lease txn failed for '{client_id}': {e}");
+            let _ = write_packet(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: if version == ProtocolVersion::V5 {
+                        reason::UNSPECIFIED_ERROR
+                    } else {
+                        0x03
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+    };
+
+    let session_epoch = lease_res.session_epoch;
+    let mut kick_rx = rt
+        .active_sessions
+        .register(client_id.clone(), session_epoch);
+
+    if let Some((old_broker_id, _old_epoch)) = lease_res.previous_live_owner {
+        rt.ctx
+            .metrics
+            .mqtt_session_takeovers_total
+            .fetch_add(1, Ordering::Relaxed);
+        if old_broker_id != rt.ctx.registry.local().broker_id {
+            rt.ctx.mesh.send_to_broker(
+                old_broker_id,
+                &MeshMsg::KickSession {
+                    client_id: client_id.clone(),
+                    new_epoch: session_epoch,
+                    new_broker_id: rt.ctx.registry.local().broker_id,
+                    reason_code: reason::SESSION_TAKEN_OVER,
+                },
+            );
+        }
+    }
+
+    let connack = ConnAckPacket {
+        session_present: lease_res.session_present,
+        reason_code: reason::SUCCESS,
+        assigned_client_id,
+        session_expiry_interval: None,
+        receive_maximum: Some(rt.ctx.config.mqtt_default_receive_maximum),
+        maximum_packet_size: Some(max_packet_bytes.min(u32::MAX as usize) as u32),
+        topic_alias_maximum: Some(64),
+        retain_available: true,
+        wildcard_subscription_available: true,
+        subscription_identifiers_available: true,
+        shared_subscription_available: true,
+    };
+    if write_packet(&mut writer, version, &Packet::ConnAck(connack))
+        .await
+        .is_err()
+    {
+        cleanup_disconnect(
+            &rt,
+            &client_id,
+            session_epoch,
+            connect.session_expiry_interval,
+            false,
+        )
+        .await;
+        rt.active_sessions.unregister(&client_id, session_epoch);
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+
+    let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
+    let mut state = SessionState {
+        client_id: client_id.clone(),
+        version,
+        session_epoch,
+        session_expiry_secs: connect.session_expiry_interval,
+        keep_alive_secs: connect.keep_alive,
+        next_packet_id: 1,
+        inflight_out: HashMap::new(),
+        pending_cursors: HashMap::new(),
+        pending_cursor_acks: 0,
+        delivered_offsets: HashMap::new(),
+        inbound_topic_aliases: HashMap::new(),
+        known_filters: HashMap::new(),
+    };
+
+    if lease_res.session_present
+        && let Err(e) = restore_persistent_session(
+            &rt,
+            &mut state,
+            &mut writer,
+            &delivery_tx,
+            lease_res.previous_disconnected_at_ms,
+        )
+        .await
+    {
+        debug!("mqtt restore session '{client_id}' failed: {e}");
+    }
+
+    let keep_alive_timeout = if state.keep_alive_secs > 0 {
+        Some(Duration::from_millis((state.keep_alive_secs as u64) * 1500))
+    } else {
+        None
+    };
+    let mut last_rx = tokio::time::Instant::now();
+    let mut cursor_tick = tokio::time::interval(CURSOR_FLUSH_INTERVAL);
+    cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut clean_disconnect = false;
+    let mut taken_over = false;
+
+    'conn: loop {
+        while let Some(pkt) = match frame_reader.try_decode(Some(version)) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!("mqtt {peer_addr} decode error: {e}");
+                break 'conn;
+            }
+        } {
+            last_rx = tokio::time::Instant::now();
+            match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
+                InboundAction::Continue => {}
+                InboundAction::GracefulDisconnect { fire_will } => {
+                    clean_disconnect = !fire_will;
+                    break 'conn;
+                }
+                InboundAction::CloseAbrupt => break 'conn,
+            }
+        }
+
+        let ka_sleep = async {
+            if let Some(ka) = keep_alive_timeout {
+                tokio::time::sleep_until(last_rx + ka).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            read_res = frame_reader.read_more(&mut reader) => {
+                match read_res {
+                    Ok(0) => break 'conn,
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!("mqtt {peer_addr} read error: {e}");
+                        break 'conn;
+                    }
+                }
+            }
+            Some(delivery) = delivery_rx.recv() => {
+                if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
+                    break 'conn;
+                }
+            }
+            _ = cursor_tick.tick() => {
+                flush_pending_cursors(&rt, &mut state).await;
+            }
+            _ = ka_sleep => {
+                debug!("mqtt {peer_addr} client '{}' keep-alive expired", state.client_id);
+                if version == ProtocolVersion::V5 {
+                    let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
+                        reason_code: reason::KEEP_ALIVE_TIMEOUT,
+                        session_expiry_interval: None,
+                    })).await;
+                }
+                break 'conn;
+            }
+            kick_res = &mut kick_rx => {
+                taken_over = true;
+                let rc = kick_res.unwrap_or(reason::SESSION_TAKEN_OVER);
+                if version == ProtocolVersion::V5 {
+                    let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
+                        reason_code: rc,
+                        session_expiry_interval: None,
+                    })).await;
+                }
+                break 'conn;
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    if version == ProtocolVersion::V5 {
+                        let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
+                            reason_code: reason::SERVER_SHUTTING_DOWN,
+                            session_expiry_interval: None,
+                        })).await;
+                    }
+                    break 'conn;
+                }
+            }
+        }
+    }
+
+    if !taken_over {
+        flush_pending_cursors(&rt, &mut state).await;
+    }
+    rt.local_subs.unsubscribe_all(&state.client_id);
+    rt.active_sessions
+        .unregister(&state.client_id, state.session_epoch);
+    if !taken_over {
+        cleanup_disconnect(
+            &rt,
+            &state.client_id,
+            state.session_epoch,
+            state.session_expiry_secs,
+            clean_disconnect,
+        )
+        .await;
+    }
+    rt.ctx
+        .metrics
+        .mqtt_active_connections
+        .fetch_sub(1, Ordering::AcqRel);
+}
+
+async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    frame_reader: &mut MqttFrameReader,
+) -> Result<ConnectPacket, MqttCodecError> {
+    let deadline = tokio::time::Instant::now() + CONNECT_HANDSHAKE_TIMEOUT;
+    loop {
+        if let Some(pkt) = frame_reader.try_decode(None)? {
+            return match pkt {
+                Packet::Connect(c) => Ok(c),
+                _ => Err(MqttCodecError::Malformed("first packet must be CONNECT")),
+            };
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(MqttCodecError::Io("CONNECT handshake timeout".into()));
+        }
+        let n = tokio::time::timeout(rem, frame_reader.read_more(reader))
+            .await
+            .map_err(|_| MqttCodecError::Io("CONNECT handshake timeout".into()))?
+            .map_err(|e| MqttCodecError::Io(e.to_string()))?;
+        if n == 0 {
+            return Err(MqttCodecError::Io("EOF before CONNECT".into()));
+        }
+    }
+}

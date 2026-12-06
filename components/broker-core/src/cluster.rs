@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,10 +7,11 @@ use log::{error, info, warn};
 use parking_lot::RwLock;
 use snafu::ResultExt;
 use sqlx::Row;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::config::BoundBrokerPorts;
 use crate::errors::{BrokerError, DatabaseSnafu};
 use crate::metadata::BrokerMetadataStore;
 
@@ -22,13 +24,33 @@ pub struct BrokerNodeInfo {
     pub broker_id: i32,
     pub host: String,
     pub kafka_port: u16,
+    pub mqtt_port: u16,
+    pub mesh_port: u16,
     pub rack: String,
     pub incarnation_id: u64,
 }
 
+impl BrokerNodeInfo {
+    pub fn mesh_addr(&self) -> Option<String> {
+        if self.mesh_port == 0 {
+            None
+        } else {
+            Some(format!("{}:{}", self.host, self.mesh_port))
+        }
+    }
+}
+
+/// Event emitted by [`BrokerRegistry`] whenever a previously live `(broker_id, incarnation_id)`
+/// disappears from the live broker set (crash, heartbeat TTL expiry, restart, or graceful stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredBrokerEvent {
+    pub broker_id: i32,
+    pub incarnation_id: u64,
+}
+
 /// Manages `broker_node` registration, heartbeats, live cluster membership,
-/// incarnation fencing (`KB-003`), and deterministic rendezvous hashing for
-/// partition & group soft-affinity.
+/// incarnation fencing (`KB-003`), expired-node notifications, and deterministic rendezvous
+/// hashing for partition & group soft-affinity.
 pub struct BrokerRegistry {
     store: BrokerMetadataStore,
     local: BrokerNodeInfo,
@@ -36,6 +58,7 @@ pub struct BrokerRegistry {
     broker_ttl: Duration,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
     registered_alive: Arc<AtomicBool>,
+    expired_tx: broadcast::Sender<ExpiredBrokerEvent>,
     shutdown_tx: watch::Sender<bool>,
     bg_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
@@ -50,7 +73,7 @@ impl BrokerRegistry {
         cluster_id: String,
         configured_broker_id: i32,
         advertise_host: String,
-        advertise_kafka_port: u16,
+        ports: BoundBrokerPorts,
         rack: String,
         heartbeat_interval: Duration,
         broker_ttl: Duration,
@@ -61,27 +84,23 @@ impl BrokerRegistry {
                 &store,
                 configured_broker_id,
                 &advertise_host,
-                advertise_kafka_port,
+                ports,
                 &rack,
                 incarnation_id,
             )
             .await?;
             configured_broker_id
         } else {
-            allocate_and_register_broker_node(
-                &store,
-                &advertise_host,
-                advertise_kafka_port,
-                &rack,
-                incarnation_id,
-            )
-            .await?
+            allocate_and_register_broker_node(&store, &advertise_host, ports, &rack, incarnation_id)
+                .await?
         };
 
         let local = BrokerNodeInfo {
             broker_id,
             host: advertise_host,
-            kafka_port: advertise_kafka_port,
+            kafka_port: ports.kafka_port,
+            mqtt_port: ports.mqtt_port,
+            mesh_port: ports.mesh_port,
             rack,
             incarnation_id,
         };
@@ -92,6 +111,7 @@ impl BrokerRegistry {
             .any(|b| b.broker_id == local.broker_id && b.incarnation_id == local.incarnation_id);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (expired_tx, _) = broadcast::channel(256);
         let live = Arc::new(RwLock::new(initial_live));
         let registered_alive = Arc::new(AtomicBool::new(initially_present));
 
@@ -102,6 +122,7 @@ impl BrokerRegistry {
             broker_ttl,
             live: live.clone(),
             registered_alive: registered_alive.clone(),
+            expired_tx: expired_tx.clone(),
             shutdown_tx,
             bg_task: parking_lot::Mutex::new(None),
         });
@@ -110,6 +131,7 @@ impl BrokerRegistry {
         let bg_local = local.clone();
         let bg_live = live;
         let bg_alive = registered_alive;
+        let bg_expired = expired_tx;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -120,7 +142,6 @@ impl BrokerRegistry {
                         match update_broker_heartbeat(&bg_store, bg_local.broker_id, bg_local.incarnation_id).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                // KB-003: Our incarnation was replaced or expired; fence immediately.
                                 if bg_alive.swap(false, Ordering::AcqRel) {
                                     error!(
                                         "broker {} incarnation {} heartbeat matched 0 rows (fenced); stepping down as coordinator",
@@ -134,14 +155,15 @@ impl BrokerRegistry {
                         }
                         match fetch_live_brokers(&bg_store, broker_ttl).await {
                             Ok(nodes) => {
-                                // Never forcefully re-insert ourselves if MySQL does not show our
-                                // exact (broker_id, incarnation_id) as alive (`KB-003`).
                                 let still_present = nodes.iter().any(|b| {
                                     b.broker_id == bg_local.broker_id
                                         && b.incarnation_id == bg_local.incarnation_id
                                 });
                                 bg_alive.store(still_present, Ordering::Release);
-                                *bg_live.write() = nodes;
+                                let expired = replace_live_and_diff(&bg_live, nodes);
+                                for ev in expired {
+                                    let _ = bg_expired.send(ev);
+                                }
                             }
                             Err(e) => {
                                 warn!("broker {} topology refresh failed: {e}", bg_local.broker_id);
@@ -159,8 +181,13 @@ impl BrokerRegistry {
         *registry.bg_task.lock() = Some(handle);
 
         info!(
-            "registered lake-broker id={} at {}:{} (incarnation={})",
-            local.broker_id, local.host, local.kafka_port, local.incarnation_id
+            "registered lake-broker id={} at {} (kafka={}, mqtt={}, mesh={}, incarnation={})",
+            local.broker_id,
+            local.host,
+            local.kafka_port,
+            local.mqtt_port,
+            local.mesh_port,
+            local.incarnation_id
         );
         Ok(registry)
     }
@@ -171,6 +198,11 @@ impl BrokerRegistry {
 
     pub fn cluster_id(&self) -> &str {
         &self.cluster_id
+    }
+
+    /// Subscribe to peer expiration events (for `ClusterSubRouter`, `BrokerMesh`, and `WillCoordinator`).
+    pub fn subscribe_expired(&self) -> broadcast::Receiver<ExpiredBrokerEvent> {
+        self.expired_tx.subscribe()
     }
 
     /// True iff this broker's exact `(broker_id, incarnation_id)` is currently alive in MySQL (`KB-003`, `KB-005`).
@@ -186,12 +218,23 @@ impl BrokerRegistry {
         });
         self.registered_alive
             .store(still_present, Ordering::Release);
-        *self.live.write() = nodes.clone();
+        let expired = replace_live_and_diff(&self.live, nodes.clone());
+        for ev in expired {
+            let _ = self.expired_tx.send(ev);
+        }
         Ok(nodes)
     }
 
     pub fn live_brokers(&self) -> Vec<BrokerNodeInfo> {
         self.live.read().clone()
+    }
+
+    pub fn find_broker(&self, broker_id: i32) -> Option<BrokerNodeInfo> {
+        self.live
+            .read()
+            .iter()
+            .find(|b| b.broker_id == broker_id)
+            .cloned()
     }
 
     /// Controller ID advertised in `MetadataResponse` (lowest live broker_id).
@@ -201,6 +244,11 @@ impl BrokerRegistry {
             .first()
             .map(|b| b.broker_id)
             .unwrap_or(self.local.broker_id)
+    }
+
+    /// True iff this broker is currently the lowest-ID live controller broker.
+    pub fn is_controller(&self) -> bool {
+        self.is_registered_alive() && self.controller_id() == self.local.broker_id
     }
 
     /// Deterministic rendezvous-hash soft-affinity owner for `(topic_id, partition)`.
@@ -261,6 +309,27 @@ impl BrokerRegistry {
     }
 }
 
+fn replace_live_and_diff(
+    live: &RwLock<Vec<BrokerNodeInfo>>,
+    next: Vec<BrokerNodeInfo>,
+) -> Vec<ExpiredBrokerEvent> {
+    let next_set: HashSet<(i32, u64)> = next
+        .iter()
+        .map(|b| (b.broker_id, b.incarnation_id))
+        .collect();
+    let mut guard = live.write();
+    let expired: Vec<ExpiredBrokerEvent> = guard
+        .iter()
+        .filter(|old| !next_set.contains(&(old.broker_id, old.incarnation_id)))
+        .map(|old| ExpiredBrokerEvent {
+            broker_id: old.broker_id,
+            incarnation_id: old.incarnation_id,
+        })
+        .collect();
+    *guard = next;
+    expired
+}
+
 /// Deterministic 64-bit HRW score combining `key` and `broker_id` (FNV-1a + SplitMix64 finalizer).
 #[inline]
 pub fn rendezvous_score(key: &[u8], broker_id: i32) -> u64 {
@@ -273,7 +342,6 @@ pub fn rendezvous_score(key: &[u8], broker_id: i32) -> u64 {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    // SplitMix64 avalanche for uniform distribution across small broker_id values.
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58476d1ce4e5b9);
     h ^= h >> 27;
@@ -294,16 +362,18 @@ async fn upsert_broker_node(
     store: &BrokerMetadataStore,
     broker_id: i32,
     host: &str,
-    kafka_port: u16,
+    ports: BoundBrokerPorts,
     rack: &str,
     incarnation_id: u64,
 ) -> Result<(), BrokerError> {
     sqlx::query(
-        "INSERT INTO broker_node (broker_id, host, kafka_port, rack, incarnation_id, last_heartbeat, state)
-         VALUES (?, ?, ?, ?, ?, NOW(3), ?)
+        "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id, last_heartbeat, state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3), ?)
          ON DUPLICATE KEY UPDATE
            host = VALUES(host),
            kafka_port = VALUES(kafka_port),
+           mqtt_port = VALUES(mqtt_port),
+           mesh_port = VALUES(mesh_port),
            rack = VALUES(rack),
            incarnation_id = VALUES(incarnation_id),
            last_heartbeat = NOW(3),
@@ -311,7 +381,9 @@ async fn upsert_broker_node(
     )
     .bind(broker_id)
     .bind(host)
-    .bind(kafka_port)
+    .bind(ports.kafka_port)
+    .bind(ports.mqtt_port)
+    .bind(ports.mesh_port)
     .bind(rack)
     .bind(incarnation_id)
     .bind(BROKER_STATE_ALIVE)
@@ -326,7 +398,7 @@ async fn upsert_broker_node(
 async fn allocate_and_register_broker_node(
     store: &BrokerMetadataStore,
     host: &str,
-    kafka_port: u16,
+    ports: BoundBrokerPorts,
     rack: &str,
     incarnation_id: u64,
 ) -> Result<i32, BrokerError> {
@@ -341,12 +413,14 @@ async fn allocate_and_register_broker_node(
         let broker_id = candidate.max(1) as i32;
 
         let res = sqlx::query(
-            "INSERT INTO broker_node (broker_id, host, kafka_port, rack, incarnation_id, last_heartbeat, state)
-             VALUES (?, ?, ?, ?, ?, NOW(3), ?)",
+            "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id, last_heartbeat, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3), ?)",
         )
         .bind(broker_id)
         .bind(host)
-        .bind(kafka_port)
+        .bind(ports.kafka_port)
+        .bind(ports.mqtt_port)
+        .bind(ports.mesh_port)
         .bind(rack)
         .bind(incarnation_id)
         .bind(BROKER_STATE_ALIVE)
@@ -369,7 +443,6 @@ async fn allocate_and_register_broker_node(
     .fail()
 }
 
-/// Returns `Ok(true)` iff our `(broker_id, incarnation_id)` row was still live and refreshed (`KB-003`).
 async fn update_broker_heartbeat(
     store: &BrokerMetadataStore,
     broker_id: i32,
@@ -397,7 +470,7 @@ async fn fetch_live_brokers(
 ) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
     let ttl_micros = broker_ttl.as_micros().min(i64::MAX as u128) as i64;
     let rows = sqlx::query(
-        "SELECT broker_id, host, kafka_port, rack, incarnation_id
+        "SELECT broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id
          FROM broker_node
          WHERE state = ? AND last_heartbeat >= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)
          ORDER BY broker_id ASC",
@@ -416,6 +489,8 @@ async fn fetch_live_brokers(
             broker_id: r.get("broker_id"),
             host: r.get("host"),
             kafka_port: r.get::<u16, _>("kafka_port"),
+            mqtt_port: r.get::<u16, _>("mqtt_port"),
+            mesh_port: r.get::<u16, _>("mesh_port"),
             rack: r.get("rack"),
             incarnation_id: r.get("incarnation_id"),
         })
@@ -438,7 +513,6 @@ mod tests {
                 .max_by_key(|&id| (rendezvous_score(key.as_bytes(), id), id))
                 .unwrap();
             counts[(winner - 1) as usize] += 1;
-            // Deterministic across calls
             let winner2 = brokers
                 .iter()
                 .copied()
@@ -446,7 +520,6 @@ mod tests {
                 .unwrap();
             assert_eq!(winner, winner2);
         }
-        // Each broker should get a reasonable share (~100 +/- 40)
         for c in counts {
             assert!(c > 60 && c < 140, "imbalanced counts: {counts:?}");
         }

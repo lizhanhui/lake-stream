@@ -574,6 +574,93 @@ impl PartitionLogManager {
         Ok(trim)
     }
 
+    /// Read raw LakeStream [`common::types::StreamRecord`] entries starting at `from_offset`
+    /// using the shared `PartitionExtentCache` (0 SM/MySQL calls on hot tail).
+    ///
+    /// Used by `protocol-mqtt`'s `StreamTailer` so each entry can be topic-peeked via
+    /// [`crate::record_batch::peek_canonical_topic`] before decoding `RecordBatch v2` payloads.
+    pub async fn read_raw_entries(
+        &self,
+        stream_id: StreamId,
+        from_offset: u64,
+        max_entries: u32,
+        max_bytes: u32,
+    ) -> Result<(Vec<common::types::StreamRecord>, u64 /* hwm */), BrokerError> {
+        let cache = self.get_or_init_cache(stream_id);
+        let cached_ext = { cache.read().find_covering_extent(from_offset) };
+        let (records, is_live_active, resp_hwm) = match cached_ext {
+            Some(ext) => {
+                self.metrics
+                    .extent_cache_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                match self
+                    .cluster_client
+                    .read_extent_bounded(
+                        stream_id,
+                        &ext,
+                        Offset(from_offset),
+                        max_entries.max(1),
+                        max_bytes.max(1),
+                    )
+                    .await
+                {
+                    Ok((recs, hwm, _tail, is_active_primary)) => {
+                        let rollover = ext.state == ExtentState::Active
+                            && recs.is_empty()
+                            && (hwm.0 > from_offset || from_offset > hwm.0);
+                        if rollover {
+                            cache.write().invalidate_extent(ext.extent_id);
+                            let (r, live, _, h, _) = self
+                                .seek_and_read(
+                                    stream_id,
+                                    &cache,
+                                    from_offset,
+                                    max_bytes.max(1),
+                                    true,
+                                )
+                                .await?;
+                            (r, live, h)
+                        } else {
+                            if ext.state == ExtentState::Active && !is_active_primary {
+                                cache.write().invalidate_extent(ext.extent_id);
+                            }
+                            (
+                                recs,
+                                ext.state == ExtentState::Active && is_active_primary,
+                                hwm,
+                            )
+                        }
+                    }
+                    Err(_) => {
+                        cache.write().invalidate_extent(ext.extent_id);
+                        let (r, live, _, h, _) = self
+                            .seek_and_read(stream_id, &cache, from_offset, max_bytes.max(1), true)
+                            .await?;
+                        (r, live, h)
+                    }
+                }
+            }
+            None => {
+                let (r, live, _, h, _) = self
+                    .seek_and_read(stream_id, &cache, from_offset, max_bytes.max(1), true)
+                    .await?;
+                (r, live, h)
+            }
+        };
+
+        let hwm = if is_live_active {
+            resp_hwm.0
+        } else {
+            self.cluster_client
+                .query_primary_offset(stream_id)
+                .await
+                .map(|o| o.0)
+                .unwrap_or(resp_hwm.0)
+        };
+        cache.write().high_watermark = hwm;
+        Ok((records, hwm))
+    }
+
     /// Kafka `ListOffsets` resolution:
     /// - `-2` (`EARLIEST`): returns `(trim_offset, -1)`
     /// - `-1` (`LATEST`): returns `(quorum_high_watermark, -1)`

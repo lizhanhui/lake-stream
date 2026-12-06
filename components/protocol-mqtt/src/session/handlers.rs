@@ -1,0 +1,579 @@
+//! Inbound packet handlers (PUBLISH, QoS 1/2 ACKs, SUBSCRIBE, UNSUBSCRIBE) and outbound delivery.
+
+use std::sync::atomic::Ordering;
+
+use broker_core::publish::MqttPublishInput;
+use broker_core::routing::{TopicFilter, parse_shared_subscription, validate_concrete_topic};
+use common::types::StreamId;
+use kv_store::KvWriteOp;
+use log::warn;
+use tokio::sync::mpsc;
+
+use crate::codec::{
+    AckPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, SubAckPacket,
+    SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason, write_packet,
+};
+use crate::keys::{CursorState, DurableSub, InflightIn, InflightOut, InflightStep};
+use crate::sub_trie::{LocalSubscriber, SessionDelivery};
+
+use super::lifecycle::{record_cursor_advance, unix_now_ms};
+use super::{MqttRuntime, SessionState};
+
+pub(super) enum InboundAction {
+    Continue,
+    GracefulDisconnect { fire_will: bool },
+    CloseAbrupt,
+}
+
+pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    delivery_tx: &mpsc::Sender<SessionDelivery>,
+    pkt: Packet,
+) -> InboundAction {
+    match pkt {
+        Packet::PingReq => {
+            if write_packet(writer, state.version, &Packet::PingResp)
+                .await
+                .is_err()
+            {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Packet::Disconnect(d) => {
+            if let Some(new_exp) = d.session_expiry_interval
+                && !(state.session_expiry_secs == 0 && new_exp > 0)
+            {
+                state.session_expiry_secs = new_exp;
+            }
+            InboundAction::GracefulDisconnect {
+                fire_will: d.reason_code == reason::DISCONNECT_WITH_WILL,
+            }
+        }
+        Packet::Publish(mut p) => {
+            if state.version == ProtocolVersion::V5
+                && let Some(alias) = p.properties.topic_alias
+            {
+                if alias == 0 {
+                    return InboundAction::CloseAbrupt;
+                }
+                if !p.topic.is_empty() {
+                    state.inbound_topic_aliases.insert(alias, p.topic.clone());
+                } else if let Some(mapped) = state.inbound_topic_aliases.get(&alias) {
+                    p.topic = mapped.clone();
+                } else {
+                    return InboundAction::CloseAbrupt;
+                }
+            }
+            if validate_concrete_topic(&p.topic).is_err() {
+                if let Some(pid) = p.packet_id {
+                    let ack = AckPacket {
+                        packet_id: pid,
+                        reason_code: reason::TOPIC_NAME_INVALID,
+                    };
+                    let resp = if p.qos == QoS::AtLeastOnce {
+                        Packet::PubAck(ack)
+                    } else {
+                        Packet::PubRec(ack)
+                    };
+                    let _ = write_packet(writer, state.version, &resp).await;
+                }
+                return InboundAction::Continue;
+            }
+
+            rt.ctx
+                .metrics
+                .mqtt_publishes_in_total
+                .fetch_add(1, Ordering::Relaxed);
+            let now_ms = unix_now_ms();
+            let meta = p.properties.to_record_meta(p.qos, p.retain, now_ms);
+
+            if p.retain
+                && let Err(e) = rt
+                    .retained
+                    .put_or_delete(&p.topic, p.payload.clone(), meta.clone())
+                    .await
+            {
+                warn!("mqtt retained put failed on '{}': {e}", p.topic);
+            }
+
+            match p.qos {
+                QoS::AtMostOnce => {
+                    if let Err(e) = rt
+                        .ctx
+                        .publish_router
+                        .publish_mqtt(MqttPublishInput {
+                            topic: p.topic,
+                            payload: p.payload,
+                            meta,
+                        })
+                        .await
+                    {
+                        warn!("mqtt QoS 0 publish failed: {e}");
+                    }
+                }
+                QoS::AtLeastOnce => {
+                    let pid = p.packet_id.unwrap_or(1);
+                    let rc = match rt
+                        .ctx
+                        .publish_router
+                        .publish_mqtt(MqttPublishInput {
+                            topic: p.topic,
+                            payload: p.payload,
+                            meta,
+                        })
+                        .await
+                    {
+                        Ok(_) => reason::SUCCESS,
+                        Err(e) => {
+                            warn!("mqtt QoS 1 publish failed: {e}");
+                            reason::UNSPECIFIED_ERROR
+                        }
+                    };
+                    if write_packet(
+                        writer,
+                        state.version,
+                        &Packet::PubAck(AckPacket {
+                            packet_id: pid,
+                            reason_code: rc,
+                        }),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return InboundAction::CloseAbrupt;
+                    }
+                }
+                QoS::ExactlyOnce => {
+                    let pid = p.packet_id.unwrap_or(1);
+                    let q2_key = rt.ks.session_qos2_in(&state.client_id, pid);
+                    let already_stored = rt.ctx.kv.get(&q2_key).await.ok().flatten().is_some();
+                    let rc = if already_stored {
+                        reason::SUCCESS
+                    } else {
+                        match rt
+                            .ctx
+                            .publish_router
+                            .publish_mqtt(MqttPublishInput {
+                                topic: p.topic,
+                                payload: p.payload,
+                                meta,
+                            })
+                            .await
+                        {
+                            Ok(outcome) => {
+                                let marker = InflightIn {
+                                    stream_id: outcome.canonical_stream_id.unwrap_or(StreamId(0)),
+                                    offset: outcome.canonical_offset.unwrap_or(0),
+                                    session_epoch: state.session_epoch,
+                                };
+                                let _ = rt.ctx.kv.put(q2_key, marker.encode()).await;
+                                reason::SUCCESS
+                            }
+                            Err(e) => {
+                                warn!("mqtt QoS 2 publish failed: {e}");
+                                reason::UNSPECIFIED_ERROR
+                            }
+                        }
+                    };
+                    if write_packet(
+                        writer,
+                        state.version,
+                        &Packet::PubRec(AckPacket {
+                            packet_id: pid,
+                            reason_code: rc,
+                        }),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return InboundAction::CloseAbrupt;
+                    }
+                }
+            }
+            InboundAction::Continue
+        }
+        Packet::PubAck(a) => {
+            if let Some(inf) = state.inflight_out.remove(&a.packet_id) {
+                let _ = rt
+                    .ctx
+                    .kv
+                    .delete(&rt.ks.session_inflight(&state.client_id, a.packet_id))
+                    .await;
+                if let Some(sid) = inf.stream_id {
+                    record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+                }
+            }
+            InboundAction::Continue
+        }
+        Packet::PubRec(a) => {
+            if let Some(inf) = state.inflight_out.get_mut(&a.packet_id) {
+                inf.step = InflightStep::PubrelSent;
+                let _ = rt
+                    .ctx
+                    .kv
+                    .put(
+                        rt.ks.session_inflight(&state.client_id, a.packet_id),
+                        inf.encode(),
+                    )
+                    .await;
+            }
+            if write_packet(
+                writer,
+                state.version,
+                &Packet::PubRel(AckPacket {
+                    packet_id: a.packet_id,
+                    reason_code: reason::SUCCESS,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Packet::PubRel(a) => {
+            let q2_key = rt.ks.session_qos2_in(&state.client_id, a.packet_id);
+            let existed = rt.ctx.kv.get(&q2_key).await.ok().flatten().is_some();
+            if existed {
+                let _ = rt.ctx.kv.delete(&q2_key).await;
+            }
+            let rc = if existed || state.version == ProtocolVersion::V311 {
+                reason::SUCCESS
+            } else {
+                reason::PACKET_IDENTIFIER_NOT_FOUND
+            };
+            if write_packet(
+                writer,
+                state.version,
+                &Packet::PubComp(AckPacket {
+                    packet_id: a.packet_id,
+                    reason_code: rc,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Packet::PubComp(a) => {
+            if let Some(inf) = state.inflight_out.remove(&a.packet_id) {
+                let _ = rt
+                    .ctx
+                    .kv
+                    .delete(&rt.ks.session_inflight(&state.client_id, a.packet_id))
+                    .await;
+                if let Some(sid) = inf.stream_id {
+                    record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+                }
+            }
+            InboundAction::Continue
+        }
+        Packet::Subscribe(sub_pkt) => {
+            if handle_subscribe(rt, state, writer, delivery_tx, sub_pkt)
+                .await
+                .is_err()
+            {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Packet::Unsubscribe(unsub_pkt) => {
+            if handle_unsubscribe(rt, state, writer, unsub_pkt)
+                .await
+                .is_err()
+            {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        _ => InboundAction::CloseAbrupt,
+    }
+}
+
+async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    delivery_tx: &mpsc::Sender<SessionDelivery>,
+    pkt: SubscribePacket,
+) -> Result<(), std::io::Error> {
+    rt.ctx
+        .metrics
+        .mqtt_subscribes_total
+        .fetch_add(pkt.filters.len() as u64, Ordering::Relaxed);
+
+    let mut reason_codes = Vec::with_capacity(pkt.filters.len());
+    let mut retained_to_send = Vec::new();
+    let mut kv_ops = Vec::new();
+
+    for f in pkt.filters {
+        let is_shared = match parse_shared_subscription(&f.filter) {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                if TopicFilter::parse(&f.filter).is_err() {
+                    reason_codes.push(if state.version == ProtocolVersion::V5 {
+                        reason::TOPIC_FILTER_INVALID
+                    } else {
+                        0x80
+                    });
+                    continue;
+                }
+                false
+            }
+            Err(_) => {
+                reason_codes.push(if state.version == ProtocolVersion::V5 {
+                    reason::TOPIC_FILTER_INVALID
+                } else {
+                    0x80
+                });
+                continue;
+            }
+        };
+
+        let dsub = DurableSub {
+            max_qos: f.max_qos as u8,
+            no_local: f.no_local,
+            retain_as_published: f.retain_as_published,
+            retain_handling: f.retain_handling,
+            sub_id: pkt.subscription_identifier,
+        };
+        let existed = state.known_filters.insert(f.filter.clone(), dsub).is_some();
+
+        let local_sub = LocalSubscriber {
+            client_id: state.client_id.clone(),
+            session_epoch: state.session_epoch,
+            max_qos: f.max_qos,
+            no_local: f.no_local,
+            retain_as_published: f.retain_as_published,
+            sub_id: pkt.subscription_identifier,
+            tx: delivery_tx.clone(),
+        };
+        if rt.local_subs.subscribe(&f.filter, local_sub).is_err() {
+            reason_codes.push(0x80);
+            continue;
+        }
+
+        if state.session_expiry_secs > 0 {
+            kv_ops.push(KvWriteOp::Put {
+                key: rt.ks.session_sub(&state.client_id, &f.filter),
+                value: dsub.encode(),
+            });
+            if !existed
+                && !is_shared
+                && let Ok(parsed) = TopicFilter::parse(&f.filter)
+                && let Ok(streams) = rt
+                    .ctx
+                    .publish_router
+                    .resolve_streams_for_filter(&parsed)
+                    .await
+            {
+                let now_ms = unix_now_ms();
+                for (sid, _) in streams {
+                    if let Ok((_, hwm)) = rt.ctx.log_manager.partition_bounds(sid).await {
+                        let cur_key = rt.ks.session_cursor(&state.client_id, sid);
+                        kv_ops.push(KvWriteOp::Put {
+                            key: cur_key,
+                            value: CursorState {
+                                ack_offset: hwm.max(0) as u64,
+                                updated_at_ms: now_ms,
+                            }
+                            .encode(),
+                        });
+                    }
+                }
+            }
+        }
+
+        reason_codes.push(f.max_qos as u8);
+
+        let send_retained = !is_shared
+            && match f.retain_handling {
+                0 => true,
+                1 => !existed,
+                _ => false,
+            };
+        if send_retained
+            && let Ok(parsed) = TopicFilter::parse(&f.filter)
+            && let Ok(items) = rt.retained.query(&parsed).await
+        {
+            for item in items {
+                let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
+                retained_to_send.push((
+                    item,
+                    f.max_qos.min_qos(msg_qos),
+                    pkt.subscription_identifier
+                        .into_iter()
+                        .collect::<Vec<u32>>(),
+                ));
+            }
+        }
+    }
+
+    if !kv_ops.is_empty() {
+        let _ = rt.ctx.kv.write_batch(kv_ops).await;
+    }
+
+    write_packet(
+        writer,
+        state.version,
+        &Packet::SubAck(SubAckPacket {
+            packet_id: pkt.packet_id,
+            reason_codes,
+        }),
+    )
+    .await?;
+
+    let now_ms = unix_now_ms();
+    for (item, granted_qos, sub_ids) in retained_to_send {
+        let Some(mut props) = PublishProperties::from_record_meta(&item.meta, now_ms) else {
+            continue;
+        };
+        props.subscription_identifiers = sub_ids;
+        let pkt_id = if granted_qos != QoS::AtMostOnce {
+            let pid = state.alloc_packet_id();
+            let inf = InflightOut {
+                step: InflightStep::PublishSent,
+                qos: granted_qos as u8,
+                retain: true,
+                stream_id: None,
+                offset: 0,
+                topic: item.topic.clone(),
+                payload: item.payload.clone(),
+            };
+            if state.session_expiry_secs > 0 {
+                let _ = rt
+                    .ctx
+                    .kv
+                    .put(rt.ks.session_inflight(&state.client_id, pid), inf.encode())
+                    .await;
+            }
+            state.inflight_out.insert(pid, inf);
+            Some(pid)
+        } else {
+            None
+        };
+        let pub_pkt = Packet::Publish(PublishPacket {
+            dup: false,
+            qos: granted_qos,
+            retain: true,
+            topic: item.topic,
+            packet_id: pkt_id,
+            payload: item.payload,
+            properties: props,
+        });
+        write_packet(writer, state.version, &pub_pkt).await?;
+        rt.ctx
+            .metrics
+            .mqtt_publishes_out_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
+async fn handle_unsubscribe<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    pkt: UnsubscribePacket,
+) -> Result<(), std::io::Error> {
+    let mut reason_codes = Vec::with_capacity(pkt.filters.len());
+    let mut kv_ops = Vec::new();
+    for f in pkt.filters {
+        let existed_local = rt.local_subs.unsubscribe(&state.client_id, &f);
+        let existed_known = state.known_filters.remove(&f).is_some();
+        if existed_local || existed_known {
+            kv_ops.push(KvWriteOp::Delete {
+                key: rt.ks.session_sub(&state.client_id, &f),
+            });
+            reason_codes.push(reason::SUCCESS);
+        } else {
+            reason_codes.push(reason::NO_SUBSCRIPTION_EXISTED);
+        }
+    }
+    if !kv_ops.is_empty() {
+        let _ = rt.ctx.kv.write_batch(kv_ops).await;
+    }
+    write_packet(
+        writer,
+        state.version,
+        &Packet::UnsubAck(UnsubAckPacket {
+            packet_id: pkt.packet_id,
+            reason_codes,
+        }),
+    )
+    .await
+}
+
+pub(super) async fn send_outbound_delivery<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    delivery: SessionDelivery,
+) -> Result<(), std::io::Error> {
+    if let Some((sid, off)) = delivery.stream_origin
+        && !state
+            .delivered_offsets
+            .entry(sid)
+            .or_default()
+            .mark_if_unseen(off)
+    {
+        return Ok(());
+    }
+
+    let now_ms = unix_now_ms();
+    let Some(mut props) = PublishProperties::from_record_meta(&delivery.meta, now_ms) else {
+        return Ok(());
+    };
+    props.subscription_identifiers = delivery.sub_ids;
+
+    let retain_flag = delivery.retain_as_published && delivery.meta.retain;
+    let pkt_id = if delivery.granted_qos != QoS::AtMostOnce {
+        let pid = state.alloc_packet_id();
+        let inf = InflightOut {
+            step: InflightStep::PublishSent,
+            qos: delivery.granted_qos as u8,
+            retain: retain_flag,
+            stream_id: delivery.stream_origin.map(|(s, _)| s),
+            offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
+            topic: delivery.topic.clone(),
+            payload: delivery.payload.clone(),
+        };
+        if state.session_expiry_secs > 0 {
+            let _ = rt
+                .ctx
+                .kv
+                .put(rt.ks.session_inflight(&state.client_id, pid), inf.encode())
+                .await;
+        }
+        state.inflight_out.insert(pid, inf);
+        Some(pid)
+    } else {
+        if let Some((sid, off)) = delivery.stream_origin {
+            record_cursor_advance(rt, state, sid, off + 1).await;
+        }
+        None
+    };
+
+    let pkt = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: delivery.granted_qos,
+        retain: retain_flag,
+        topic: delivery.topic,
+        packet_id: pkt_id,
+        payload: delivery.payload,
+        properties: props,
+    });
+    write_packet(writer, state.version, &pkt).await?;
+    rt.ctx
+        .metrics
+        .mqtt_publishes_out_total
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}

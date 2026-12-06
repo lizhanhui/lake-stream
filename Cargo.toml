@@ -9,8 +9,10 @@ members = [
     "components/server",
     "components/extent-node",
     "components/stream-manager",
+    "components/kv-store",
     "components/broker-core",
     "components/protocol-kafka",
+    "components/protocol-mqtt",
 ]
 
 [workspace.dependencies]
@@ -53,6 +55,10 @@ flatbuffers = "25.2.10"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "gzip", "snappy", "lz4", "zstd"] }
 crc32c = "0.6"
 uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+arc-swap = "1.9"
+sha2 = "0.11"
+tikv-client = { version = "0.4", default-features = false }
 
 [workspace.package]
 version = "0.19.0"
@@ -86,6 +92,8 @@ client = { path = "components/client" }
 rpc = { path = "components/rpc" }
 broker-core = { path = "components/broker-core" }
 protocol-kafka = { path = "components/protocol-kafka" }
+protocol-mqtt = { path = "components/protocol-mqtt" }
+kv-store = { path = "components/kv-store" }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }
@@ -108,6 +116,7 @@ crc32c = { workspace = true }
 kafka-protocol = { workspace = true }
 uuid = { workspace = true }
 confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }
+rumqttc = { version = "0.25", default-features = false }
 
 [[bench]]
 name = "concurrent_multi_stream"

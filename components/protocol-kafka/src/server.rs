@@ -25,54 +25,54 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct KafkaServer {
     addr: SocketAddr,
     ctx: Arc<BrokerContext>,
+    owns_context: bool,
     shutdown_tx: watch::Sender<bool>,
     drain_notify: Arc<Notify>,
     accept_task: Option<JoinHandle<()>>,
-    health_task: Option<JoinHandle<()>>,
 }
 
 impl KafkaServer {
-    /// Bind the Kafka TCP listener, start [`BrokerContext`] using the actual bound port,
-    /// optionally launch the `/healthz` + `/readyz` + `/metrics` HTTP server, and begin
-    /// accepting Kafka client connections.
+    /// Standalone convenience bootstrap: binds the Kafka TCP listener, starts a dedicated
+    /// [`BrokerContext`] (which owns `BrokerMesh`, `KvStore`, and `/healthz` + `/metrics`),
+    /// and begins accepting Kafka client connections.
     pub async fn start(
         config: broker_core::config::BrokerConfig,
     ) -> Result<Self, broker_core::errors::BrokerError> {
         let listener = TcpListener::bind(&config.kafka_bind_addr()).await?;
+        let bound_kafka_port = listener.local_addr()?.port();
+        let ctx = BrokerContext::start(
+            config,
+            broker_core::config::BoundBrokerPorts {
+                kafka_port: bound_kafka_port,
+                mqtt_port: 0,
+                mesh_port: 0,
+            },
+        )
+        .await?;
+        let mut srv = Self::start_with_context(listener, ctx)?;
+        srv.owns_context = true;
+        Ok(srv)
+    }
+
+    /// Start the Kafka TCP protocol listener over a shared [`BrokerContext`] owned by the caller
+    /// (used by unified multi-protocol `lake-broker` running Kafka + MQTT symmetrically).
+    pub fn start_with_context(
+        listener: TcpListener,
+        ctx: Arc<BrokerContext>,
+    ) -> Result<Self, broker_core::errors::BrokerError> {
         let addr = listener.local_addr()?;
-        let health_port = config.health_port;
-        let bind_ip = config.bind_ip.clone();
-        let max_connections = config.max_connections.max(1);
-        let max_in_flight_kib = config
+        let max_connections = ctx.config.max_connections.max(1);
+        let max_in_flight_kib = ctx
+            .config
             .max_in_flight_request_bytes
-            .max(config.max_request_bytes)
+            .max(ctx.config.max_request_bytes)
             .div_ceil(1024)
             .min(u32::MAX as usize);
 
-        let ctx = BrokerContext::start(config, addr.port()).await?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let drain_notify = Arc::new(Notify::new());
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
         let in_flight_byte_semaphore = Arc::new(Semaphore::new(max_in_flight_kib));
-
-        let health_task = if health_port > 0 {
-            let health_addr = format!("{bind_ip}:{health_port}");
-            match broker_core::metrics::spawn_health_server(
-                &health_addr,
-                ctx.clone(),
-                shutdown_rx.clone(),
-            )
-            .await
-            {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    warn!("failed to bind broker health server on {health_addr}: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
 
         info!(
             "lake-broker Kafka TCP server listening on {addr} (broker_id={}, max_connections={max_connections})",
@@ -127,10 +127,10 @@ impl KafkaServer {
         Ok(Self {
             addr,
             ctx,
+            owns_context: false,
             shutdown_tx,
             drain_notify,
             accept_task: Some(accept_task),
-            health_task,
         })
     }
 
@@ -145,7 +145,7 @@ impl KafkaServer {
     /// Gracefully shut down (`KB-005`):
     /// 1. Stop accepting new TCP connections.
     /// 2. Drain already-admitted in-flight requests across active connections (bounded by 5s).
-    /// 3. Stop coordinator sweepers and deregister broker node in MySQL.
+    /// 3. If this server owns [`BrokerContext`], stop coordinator sweepers and deregister node.
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(h) = self.accept_task.take() {
@@ -165,10 +165,9 @@ impl KafkaServer {
             let _ = tokio::time::timeout(remaining, self.drain_notify.notified()).await;
         }
 
-        if let Some(h) = self.health_task.take() {
-            let _ = h.await;
+        if self.owns_context {
+            self.ctx.stop().await;
         }
-        self.ctx.stop().await;
     }
 }
 

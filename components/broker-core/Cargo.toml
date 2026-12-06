@@ -4,6 +4,10 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+default = ["tikv"]
+tikv = ["kv-store/tikv"]
+
 [dependencies]
 tokio = { workspace = true }
 bytes = { workspace = true }
@@ -20,9 +24,15 @@ mysql_async = { workspace = true }
 futures-util = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+smallvec = { workspace = true }
+crc32fast = { workspace = true }
 crc32c = { workspace = true }
 uuid = { workspace = true }
 urlencoding = "2"
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 client = { path = "../client" }
+kv-store = { path = "../kv-store" }

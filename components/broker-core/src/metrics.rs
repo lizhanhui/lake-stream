@@ -51,6 +51,12 @@ pub struct BrokerMetrics {
     pub fetch_long_poll_wakeups_total: AtomicU64,
     pub extent_cache_hits_total: AtomicU64,
     pub extent_cache_misses_total: AtomicU64,
+    pub mqtt_active_connections: AtomicU64,
+    pub mqtt_publishes_in_total: AtomicU64,
+    pub mqtt_publishes_out_total: AtomicU64,
+    pub mqtt_subscribes_total: AtomicU64,
+    pub mqtt_session_takeovers_total: AtomicU64,
+    pub mqtt_wills_fired_total: AtomicU64,
     by_api_error: Mutex<HashMap<(&'static str, i16), u64>>,
     latency_by_api: Mutex<HashMap<&'static str, LatencyHistogram>>,
 }
@@ -154,6 +160,45 @@ impl BrokerMetrics {
             out,
             "lake_broker_extent_cache_misses_total {}",
             self.extent_cache_misses_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_active_connections gauge");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_active_connections {}",
+            self.mqtt_active_connections.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_publishes_in_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_publishes_in_total {}",
+            self.mqtt_publishes_in_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_publishes_out_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_publishes_out_total {}",
+            self.mqtt_publishes_out_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_subscribes_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_subscribes_total {}",
+            self.mqtt_subscribes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_mqtt_session_takeovers_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_session_takeovers_total {}",
+            self.mqtt_session_takeovers_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_wills_fired_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_wills_fired_total {}",
+            self.mqtt_wills_fired_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(out, "# TYPE lake_broker_kafka_api_responses_total counter");
