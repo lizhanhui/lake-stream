@@ -1,0 +1,18 @@
+[package]
+name = "protocol-mqtt"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+tokio = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+uuid = { workspace = true }
+snafu = { workspace = true }
+snafu-virtstack = { path = "../snafu-virtstack" }
+common = { path = "../common" }
+kv-store = { path = "../kv-store" }
+broker-core = { path = "../broker-core" }

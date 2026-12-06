@@ -14,9 +14,11 @@ broker_id = 0
 # Logical Kafka cluster ID advertised in MetadataResponse.
 cluster_id = "lake-stream-cluster"
 
-# Local bind IP and Kafka TCP listener port.
+# Local bind IP and protocol TCP listener ports (0 disables a listener).
 bind_ip = "0.0.0.0"
 kafka_port = 9092
+mqtt_port = 1883
+mesh_port = 9093
 
 # Optional advertised host/port for clients (and internal pod-to-pod forwarding in VIP mode).
 # advertise_host = "127.0.0.1"
@@ -63,3 +65,20 @@ max_message_bytes = 1048588
 group_min_session_timeout_ms = 6000
 group_max_session_timeout_ms = 1800000
 group_initial_rebalance_delay_ms = 50
+
+# MQTT & AdaptiveTrieGeneralization (ATG) stream density controls.
+mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
+mqtt_default_receive_maximum = 65535
+atg_generalize_thresholds = [100, 10]
+atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
+atg_max_extent_capacity = 16777216      # 16 MiB
+
+# External Distributed KV Store for MQTT Sessions, Retained, Will & Sub Routes
+# ("memory" for single-node dev/CI, "tikv" for production stateless clusters).
+kv_backend = "memory"
+tikv_pd_endpoints = ["127.0.0.1:2379"]
+tikv_timeout_ms = 5000
+# Optional TiKV mTLS paths (inject via Kubernetes Secret mounts, never hardcode keys):
+# tikv_ca_path = "/etc/lake-broker/tls/ca.pem"
+# tikv_cert_path = "/etc/lake-broker/tls/cert.pem"
+# tikv_key_path = "/etc/lake-broker/tls/key.pem"

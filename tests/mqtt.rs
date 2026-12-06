@@ -1,0 +1,13 @@
+//! Unified multi-protocol MQTT 3.1.1 / 5.0 + Kafka integration tests.
+//!
+//! Spins up an in-process LakeStream cluster (`StreamManager` + 2 `ExtentNode`s with `RF=2`)
+//! and 2 stateless unified `lake-broker` pods (Kafka + MQTT + `BrokerMesh` sharing one `KvStore`),
+//! exercising real `rumqttc` v3.1.1 / v5.0 clients alongside Kafka `Produce` / `Fetch` clients.
+
+mod support;
+
+#[path = "mqtt/helpers.rs"]
+mod helpers;
+
+#[path = "mqtt/unified_and_failover.rs"]
+mod unified_and_failover;

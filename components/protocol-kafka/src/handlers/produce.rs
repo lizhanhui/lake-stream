@@ -388,6 +388,12 @@ async fn execute_prepared_partition(
 
     match append_res {
         Ok(res) => {
+            ctx.publish_router.on_kafka_produce(
+                &topic.name,
+                stream_id,
+                res.base_offset as u64,
+                res.next_offset as u64,
+            );
             let mut pr = PartitionProduceResponse::default()
                 .with_index(partition_index)
                 .with_error_code(error_codes::NONE)

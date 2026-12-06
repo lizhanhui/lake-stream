@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use common::types::TimestampType;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::protocol::StrBytes;
@@ -412,6 +412,235 @@ pub fn patch_record_batch_for_fetch(
     Ok(())
 }
 
+/// Reserved Record header carrying compact MQTT metadata on canonical batches.
+pub const MQTT_META_HEADER_KEY: &str = "__ls_mqtt";
+/// Reserved Record header tagging secondary wildcard-bound Kafka copies so MQTT `StreamTailer`
+/// skips them and avoids duplicate delivery on overlapping bindings.
+pub const COPY_HEADER_KEY: &str = "__ls_copy";
+/// Reserved Record header preserving the original MQTT routing topic when appended into a
+/// wildcard-bound Kafka stream.
+pub const TOPIC_HEADER_KEY: &str = "__ls_topic";
+
+/// Compact MQTT metadata carried inside `Record.headers["__ls_mqtt"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MqttRecordMeta {
+    pub qos: u8,
+    pub retain: bool,
+    pub payload_format_indicator: Option<u8>,
+    pub expiry_at_ms: Option<u64>,
+    pub content_type: Option<String>,
+    pub response_topic: Option<String>,
+    pub correlation_data: Option<Bytes>,
+    pub user_properties: Vec<(String, String)>,
+}
+
+impl MqttRecordMeta {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(32);
+        buf.put_u8(1); // version = 1
+        let mut flags = self.qos & 0x03;
+        if self.retain {
+            flags |= 1 << 2;
+        }
+        if self.payload_format_indicator.is_some() {
+            flags |= 1 << 3;
+        }
+        if self.expiry_at_ms.is_some() {
+            flags |= 1 << 4;
+        }
+        if self.content_type.is_some() {
+            flags |= 1 << 5;
+        }
+        if self.response_topic.is_some() {
+            flags |= 1 << 6;
+        }
+        if self.correlation_data.is_some() {
+            flags |= 1 << 7;
+        }
+        buf.put_u8(flags);
+        if let Some(pfi) = self.payload_format_indicator {
+            buf.put_u8(pfi);
+        }
+        if let Some(exp) = self.expiry_at_ms {
+            buf.put_u64(exp);
+        }
+        if let Some(ref ct) = self.content_type {
+            let len = ct.len().min(u16::MAX as usize);
+            buf.put_u16(len as u16);
+            buf.extend_from_slice(&ct.as_bytes()[..len]);
+        }
+        if let Some(ref rt) = self.response_topic {
+            let len = rt.len().min(u16::MAX as usize);
+            buf.put_u16(len as u16);
+            buf.extend_from_slice(&rt.as_bytes()[..len]);
+        }
+        if let Some(ref cd) = self.correlation_data {
+            buf.put_u32(cd.len() as u32);
+            buf.extend_from_slice(cd);
+        }
+        let prop_count = self.user_properties.len().min(u16::MAX as usize);
+        buf.put_u16(prop_count as u16);
+        for (k, v) in self.user_properties.iter().take(prop_count) {
+            let klen = k.len().min(u16::MAX as usize);
+            buf.put_u16(klen as u16);
+            buf.extend_from_slice(&k.as_bytes()[..klen]);
+            let vlen = v.len().min(u16::MAX as usize);
+            buf.put_u16(vlen as u16);
+            buf.extend_from_slice(&v.as_bytes()[..vlen]);
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(mut src: &[u8]) -> Option<Self> {
+        if src.len() < 2 || src[0] != 1 {
+            return None;
+        }
+        let flags = src[1];
+        src = &src[2..];
+        let qos = flags & 0x03;
+        let retain = (flags & (1 << 2)) != 0;
+        let payload_format_indicator = if (flags & (1 << 3)) != 0 {
+            let v = *src.first()?;
+            src = &src[1..];
+            Some(v)
+        } else {
+            None
+        };
+        let expiry_at_ms = if (flags & (1 << 4)) != 0 {
+            if src.len() < 8 {
+                return None;
+            }
+            let v = u64::from_be_bytes(src[..8].try_into().ok()?);
+            src = &src[8..];
+            Some(v)
+        } else {
+            None
+        };
+        let content_type = if (flags & (1 << 5)) != 0 {
+            Some(read_u16_string(&mut src)?)
+        } else {
+            None
+        };
+        let response_topic = if (flags & (1 << 6)) != 0 {
+            Some(read_u16_string(&mut src)?)
+        } else {
+            None
+        };
+        let correlation_data = if (flags & (1 << 7)) != 0 {
+            if src.len() < 4 {
+                return None;
+            }
+            let len = u32::from_be_bytes(src[..4].try_into().ok()?) as usize;
+            src = &src[4..];
+            if src.len() < len {
+                return None;
+            }
+            let b = Bytes::copy_from_slice(&src[..len]);
+            src = &src[len..];
+            Some(b)
+        } else {
+            None
+        };
+        if src.len() < 2 {
+            return None;
+        }
+        let prop_count = u16::from_be_bytes(src[..2].try_into().ok()?) as usize;
+        src = &src[2..];
+        let mut user_properties = Vec::with_capacity(prop_count);
+        for _ in 0..prop_count {
+            let k = read_u16_string(&mut src)?;
+            let v = read_u16_string(&mut src)?;
+            user_properties.push((k, v));
+        }
+        Some(Self {
+            qos,
+            retain,
+            payload_format_indicator,
+            expiry_at_ms,
+            content_type,
+            response_topic,
+            correlation_data,
+            user_properties,
+        })
+    }
+}
+
+fn read_u16_string(src: &mut &[u8]) -> Option<String> {
+    if src.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes(src[..2].try_into().ok()?) as usize;
+    *src = &src[2..];
+    if src.len() < len {
+        return None;
+    }
+    let s = std::str::from_utf8(&src[..len]).ok()?.to_string();
+    *src = &src[len..];
+    Some(s)
+}
+
+/// Zero-allocation topic peek directly into an uncompressed single-record `RecordBatch v2`.
+///
+/// For `AdaptiveTrieGeneralization` streams where each MQTT message is stored as a single-record
+/// uncompressed `CanonicalMessage` with `key = full_topic_utf8`, this borrows `&str` directly
+/// past the 61-byte batch header (~15 ns, 0 allocations) so non-matching wildcard entries can be
+/// skipped before full record decoding.
+#[inline]
+pub fn peek_canonical_topic(raw: &[u8]) -> Option<&str> {
+    if raw.len() <= RECORD_BATCH_V2_HEADER_LEN || (raw[OFF_MAGIC] as i8) != 2 {
+        return None;
+    }
+    let attrs = u16::from_be_bytes(raw[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].try_into().ok()?);
+    if (attrs & ATTR_COMPRESSION_MASK) != 0 {
+        return None;
+    }
+    let count = i32::from_be_bytes(
+        raw[OFF_RECORDS_COUNT..OFF_RECORDS_COUNT + 4]
+            .try_into()
+            .ok()?,
+    );
+    if count != 1 {
+        return None;
+    }
+
+    let mut pos = RECORD_BATCH_V2_HEADER_LEN;
+    let _rec_len = decode_zigzag_varint(raw, &mut pos)?;
+    if pos >= raw.len() {
+        return None;
+    }
+    pos += 1; // record attributes (i8)
+    let _ts_delta = decode_zigzag_varint(raw, &mut pos)?;
+    let _off_delta = decode_zigzag_varint(raw, &mut pos)?;
+    let key_len = decode_zigzag_varint(raw, &mut pos)?;
+    if key_len <= 0 {
+        return None;
+    }
+    let key_len = key_len as usize;
+    if pos + key_len > raw.len() {
+        return None;
+    }
+    std::str::from_utf8(&raw[pos..pos + key_len]).ok()
+}
+
+#[inline]
+fn decode_zigzag_varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut raw: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        raw |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    Some(((raw >> 1) as i64) ^ -((raw & 1) as i64))
+}
+
 /// Protocol-agnostic message envelope for cross-protocol interoperability
 /// (e.g., future MQTT / AMQP 0-9-1 / Core NATS producers & consumers reading/writing
 /// the same LakeStream partitions stored as `RecordBatch v2`).
@@ -631,6 +860,20 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, 55);
         assert_eq!(decoded[0].1, msg);
+        assert_eq!(peek_canonical_topic(&batch), Some("dev-42"));
+
+        let meta = MqttRecordMeta {
+            qos: 1,
+            retain: true,
+            payload_format_indicator: Some(1),
+            expiry_at_ms: Some(1_900_000_000_000),
+            content_type: Some("application/json".to_string()),
+            response_topic: Some("reply/dev-42".to_string()),
+            correlation_data: Some(Bytes::from_static(b"corr-9")),
+            user_properties: vec![("env".to_string(), "prod".to_string())],
+        };
+        let encoded_meta = meta.encode();
+        assert_eq!(MqttRecordMeta::decode(&encoded_meta), Some(meta));
     }
 
     #[test]
