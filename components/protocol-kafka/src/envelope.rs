@@ -2,6 +2,8 @@
 //! version negotiation (`SUPPORTED_APIS`), and wire decode/encode helpers cleanly
 //! separated from middleware and protocol handlers.
 
+use std::sync::Arc;
+
 use broker_core::security::Principal;
 use bytes::Bytes;
 use kafka_protocol::messages::{
@@ -16,7 +18,7 @@ use kafka_protocol::messages::{
     OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
     ProduceRequest, ProduceResponse, RequestHeader, SyncGroupRequest, SyncGroupResponse,
 };
-use kafka_protocol::protocol::Decodable;
+use kafka_protocol::protocol::{Decodable, StrBytes};
 use tokio::sync::oneshot;
 
 use crate::codec::encode_kafka_response;
@@ -87,13 +89,16 @@ pub fn api_key_label(api_key: ApiKey) -> &'static str {
 }
 
 /// Decoded Kafka request passed through the `tower` middleware pipeline.
+///
+/// Uses zero-copy [`StrBytes`] for `client_id` and connection-shared `Arc<str>` for
+/// `client_host` so passing metadata through middleware allocates zero bytes.
 pub struct KafkaRequest {
     pub api_key: ApiKey,
     pub api_version: i16,
     pub correlation_id: i32,
     pub resp_hdr_ver: i16,
-    pub client_id: String,
-    pub client_host: String,
+    pub client_id: Option<StrBytes>,
+    pub client_host: Arc<str>,
     pub principal: Principal,
     pub allow_forward: bool,
     pub fetch_rotation: usize,
@@ -103,8 +108,14 @@ pub struct KafkaRequest {
 }
 
 impl KafkaRequest {
+    #[inline]
     pub fn api_label(&self) -> &'static str {
         api_key_label(self.api_key)
+    }
+
+    #[inline]
+    pub fn client_id_str(&self) -> &str {
+        self.client_id.as_deref().unwrap_or("")
     }
 }
 
@@ -382,7 +393,7 @@ impl From<anyhow::Error> for DecodeError {
 /// against [`SUPPORTED_APIS`] before decoding `RequestHeader` for all other APIs.
 pub fn decode_kafka_request(
     mut raw: Bytes,
-    client_host: String,
+    client_host: Arc<str>,
     allow_forward: bool,
     fetch_rotation: usize,
     produce_gate: Option<ProduceEnqueueGate>,
@@ -409,7 +420,7 @@ pub fn decode_kafka_request(
             api_version,
             correlation_id: correlation_id_peek,
             resp_hdr_ver: 0,
-            client_id: String::new(),
+            client_id: None,
             client_host,
             principal: Principal::anonymous(),
             allow_forward,
@@ -436,11 +447,7 @@ pub fn decode_kafka_request(
     let resp_hdr_ver = api_key.response_header_version(api_version);
     let header = RequestHeader::decode(&mut raw, req_hdr_ver)?;
     let correlation_id = header.correlation_id;
-    let client_id = header
-        .client_id
-        .as_ref()
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_default();
+    let client_id = header.client_id;
 
     let body = match api_key {
         ApiKey::Metadata => {

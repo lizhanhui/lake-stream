@@ -196,7 +196,7 @@ async fn serve_connection(
     ctx.metrics
         .active_connections
         .fetch_add(1, Ordering::AcqRel);
-    let client_host = peer_addr.ip().to_string();
+    let client_host: Arc<str> = Arc::from(peer_addr.ip().to_string());
     let max_request_bytes = ctx.config.max_request_bytes;
     let frame_read_timeout = Duration::from_millis(ctx.config.frame_read_timeout_ms);
 

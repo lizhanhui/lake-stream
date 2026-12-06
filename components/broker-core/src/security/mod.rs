@@ -3,6 +3,7 @@
 
 pub mod providers;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,34 +41,39 @@ pub enum PrincipalKind {
 }
 
 /// Authenticated identity carried through protocol middleware and handlers.
+///
+/// Uses `Cow<'static, str>` so `Principal::anonymous()` and its clones perform **zero** heap
+/// allocations on the hot path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal {
     pub kind: PrincipalKind,
-    pub name: String,
+    pub name: Cow<'static, str>,
 }
 
 impl Principal {
-    pub fn anonymous() -> Self {
+    #[inline]
+    pub const fn anonymous() -> Self {
         Self {
             kind: PrincipalKind::Anonymous,
-            name: "anonymous".to_string(),
+            name: Cow::Borrowed("anonymous"),
         }
     }
 
-    pub fn user(name: impl Into<String>) -> Self {
+    pub fn user(name: impl Into<Cow<'static, str>>) -> Self {
         Self {
             kind: PrincipalKind::User,
             name: name.into(),
         }
     }
 
-    pub fn service(name: impl Into<String>) -> Self {
+    pub fn service(name: impl Into<Cow<'static, str>>) -> Self {
         Self {
             kind: PrincipalKind::Service,
             name: name.into(),
         }
     }
 
+    #[inline]
     pub fn is_anonymous(&self) -> bool {
         self.kind == PrincipalKind::Anonymous
     }
@@ -281,6 +287,13 @@ impl AuditEvent {
 /// Pluggable authentication provider shared by Kafka and MQTT listeners.
 #[async_trait::async_trait]
 pub trait Authenticator: Send + Sync + 'static {
+    /// Zero-allocation fast-path hint: returns `true` when [`AuthCredentials::Anonymous`] is
+    /// unconditionally accepted as [`Principal::anonymous()`] without async I/O.
+    #[inline]
+    fn allows_anonymous_fast(&self) -> bool {
+        false
+    }
+
     async fn authenticate(
         &self,
         protocol: ProtocolKind,
@@ -292,6 +305,13 @@ pub trait Authenticator: Send + Sync + 'static {
 /// Pluggable authorization provider shared by Kafka and MQTT listeners.
 #[async_trait::async_trait]
 pub trait Authorizer: Send + Sync + 'static {
+    /// Zero-allocation fast-path hint: returns `true` when every `(principal, op, resource)` is
+    /// unconditionally allowed, letting middleware skip ACL traversal and future boxing.
+    #[inline]
+    fn is_allow_all(&self) -> bool {
+        false
+    }
+
     async fn authorize(
         &self,
         principal: &Principal,
@@ -302,6 +322,12 @@ pub trait Authorizer: Send + Sync + 'static {
 
 /// Non-blocking structured audit sink shared by Kafka and MQTT listeners.
 pub trait AuditSink: Send + Sync + 'static {
+    /// Returns `false` when audit recording is disabled so callers can skip formatting work.
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     fn record(&self, event: AuditEvent);
 }
 

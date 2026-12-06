@@ -15,6 +15,7 @@ use kafka_protocol::messages::{
     OffsetFetchResponse,
 };
 use kafka_protocol::protocol::StrBytes;
+use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -89,6 +90,43 @@ fn single_group_forward_target(req: &KafkaRequest) -> Option<(&str, Duration)> {
     }
 }
 
+#[inline]
+fn is_group_forwardable(req: &KafkaRequest) -> bool {
+    matches!(
+        req.body,
+        KafkaRequestBody::JoinGroup(_)
+            | KafkaRequestBody::SyncGroup(_)
+            | KafkaRequestBody::Heartbeat(_)
+            | KafkaRequestBody::LeaveGroup(_)
+            | KafkaRequestBody::OffsetCommit(_)
+            | KafkaRequestBody::OffsetFetch(_)
+            | KafkaRequestBody::DescribeGroups(_)
+    )
+}
+
+pin_project! {
+    #[project = GroupForwardFutureProj]
+    pub enum GroupForwardFuture<F> {
+        PassThrough { #[pin] fut: F },
+        Async { #[pin] fut: Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>> },
+    }
+}
+
+impl<F> Future for GroupForwardFuture<F>
+where
+    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+{
+    type Output = Result<KafkaResponse, anyhow::Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            GroupForwardFutureProj::PassThrough { fut } => fut.poll(cx),
+            GroupForwardFutureProj::Async { fut } => fut.poll(cx),
+        }
+    }
+}
+
 impl<S> Service<KafkaRequest> for GroupForwardService<S>
 where
     S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
@@ -99,18 +137,29 @@ where
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Future = GroupForwardFuture<S::Future>;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
+    #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
+        if !req.allow_forward
+            || self.ctx.config.advertise_vip.is_none()
+            || !is_group_forwardable(&req)
+        {
+            return GroupForwardFuture::PassThrough {
+                fut: self.inner.call(req),
+            };
+        }
+
         let ctx = self.ctx.clone();
         let mut inner = self.inner.clone();
 
-        Box::pin(async move {
-            if req.allow_forward && ctx.config.advertise_vip.is_some() {
+        GroupForwardFuture::Async {
+            fut: Box::pin(async move {
                 // Multi-group VIP fan-out for batched OffsetFetch (v8+) and DescribeGroups.
                 match &req.body {
                     KafkaRequestBody::OffsetFetch(r)
@@ -127,7 +176,7 @@ where
                             &ctx,
                             api_version,
                             correlation_id,
-                            &client_id,
+                            client_id.as_deref().unwrap_or(""),
                             of_req,
                         )
                         .await;
@@ -150,7 +199,7 @@ where
                             &ctx,
                             api_version,
                             correlation_id,
-                            &client_id,
+                            client_id.as_deref().unwrap_or(""),
                             dg_req,
                         )
                         .await;
@@ -182,10 +231,10 @@ where
                 {
                     return Ok(KafkaResponse::pre_framed(&req, framed, error_code));
                 }
-            }
 
-            inner.call(req).await
-        })
+                inner.call(req).await
+            }),
+        }
     }
 }
 

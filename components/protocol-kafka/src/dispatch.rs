@@ -168,9 +168,14 @@ impl Service<KafkaRequest> for KafkaRouterService {
                     ))
                 }
                 KafkaRequestBody::JoinGroup(r) => {
-                    let resp =
-                        groups::handle_join_group(&ctx, api_version, &client_id, &client_host, r)
-                            .await;
+                    let resp = groups::handle_join_group(
+                        &ctx,
+                        api_version,
+                        client_id.as_deref().unwrap_or(""),
+                        &client_host,
+                        r,
+                    )
+                    .await;
                     Ok(KafkaResponse::with_version(
                         correlation_id,
                         resp_hdr_ver,
