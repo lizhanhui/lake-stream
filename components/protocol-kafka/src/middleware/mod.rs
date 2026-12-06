@@ -1,4 +1,4 @@
-//! Composable `tower` middleware stack for `protocol-kafka`.
+//! Composable zero-allocation hot-path `tower` middleware stack for `protocol-kafka`.
 
 pub mod audit;
 mod auth_deny;
@@ -12,27 +12,31 @@ use std::sync::Arc;
 
 use broker_core::BrokerContext;
 use tower::ServiceBuilder;
-use tower::util::BoxCloneSyncService;
 
 use crate::dispatch::KafkaRouterService;
-use crate::envelope::{KafkaRequest, KafkaResponse};
 
-pub use audit::AuditLayer;
-pub use authn::AuthnLayer;
-pub use authz::AuthzLayer;
-pub use group_forward::GroupForwardLayer;
-pub use metrics::MetricsLayer;
-pub use trace::TraceLayer;
+pub use audit::{AuditLayer, AuditService};
+pub use authn::{AuthnLayer, AuthnService};
+pub use authz::{AuthzLayer, AuthzService};
+pub use group_forward::{GroupForwardLayer, GroupForwardService};
+pub use metrics::{MetricsLayer, MetricsService};
+pub use trace::{TraceLayer, TraceService};
 
-/// Type-erased, cheaply cloneable (`Send + Sync + Clone`) Kafka request service built from
-/// composable `tower` layers.
-pub type KafkaService = BoxCloneSyncService<KafkaRequest, KafkaResponse, anyhow::Error>;
+/// Concrete unboxed (`Clone + Send + Sync`) Kafka middleware stack.
+///
+/// Avoiding `BoxCloneSyncService` eliminates `clone_box()` and outer future boxing on every
+/// incoming request while keeping the stack trivially cloneable via `Arc` refcounts.
+pub type KafkaService = TraceService<
+    MetricsService<
+        AuthnService<AuditService<AuthzService<GroupForwardService<KafkaRouterService>>>>,
+    >,
+>;
 
 /// Build the full `protocol-kafka` `tower` pipeline:
 ///
 /// `Trace -> Metrics -> Authn -> Audit -> Authz -> GroupForward -> KafkaRouterService`
 pub fn build_kafka_service(ctx: Arc<BrokerContext>) -> KafkaService {
-    let svc = ServiceBuilder::new()
+    ServiceBuilder::new()
         .layer(TraceLayer::new())
         .layer(MetricsLayer::new(ctx.metrics.clone()))
         .layer(AuthnLayer::new(
@@ -42,8 +46,7 @@ pub fn build_kafka_service(ctx: Arc<BrokerContext>) -> KafkaService {
         .layer(AuditLayer::new(ctx.security.audit.clone()))
         .layer(AuthzLayer::new(ctx.clone()))
         .layer(GroupForwardLayer::new(ctx.clone()))
-        .service(KafkaRouterService::new(ctx));
-    BoxCloneSyncService::new(svc)
+        .service(KafkaRouterService::new(ctx))
 }
 
 #[cfg(test)]

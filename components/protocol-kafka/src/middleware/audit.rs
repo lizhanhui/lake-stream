@@ -1,21 +1,28 @@
-//! Structured audit logging layer for Kafka administrative mutations and AuthN/AuthZ denials.
+//! Zero-allocation hot-path structured audit logging layer for Kafka administrative mutations
+//! and AuthN/AuthZ denials.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use broker_core::security::{AuditEvent, AuditOutcome, AuditSink, ProtocolKind};
+use broker_core::security::{AuditEvent, AuditOutcome, AuditSink, Principal, ProtocolKind};
 use kafka_protocol::messages::ApiKey;
+use kafka_protocol::protocol::StrBytes;
+use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::envelope::{KafkaRequest, KafkaRequestBody, KafkaResponse};
+use crate::envelope::{KafkaRequest, KafkaRequestBody, KafkaResponse, KafkaResponseBody};
 use crate::error_codes;
 
 /// Tower [`Layer`] emitting [`AuditEvent`]s for administrative mutations (`CreateTopics`,
 /// `DeleteTopics`, `AlterConfigs`, `IncrementalAlterConfigs`) and authentication/authorization
 /// denials (`29`, `30`, `31`, `58`).
+///
+/// Performs **zero** heap allocations on non-admin allowed hot-path requests (`Produce`, `Fetch`,
+/// `ListOffsets`, `Heartbeat`, etc.) by using a concrete `pin-project-lite` future and computing
+/// resource strings lazily only when an audit event is actually emitted.
 #[derive(Clone)]
 pub struct AuditLayer {
     sink: Arc<dyn AuditSink>,
@@ -44,6 +51,7 @@ pub struct AuditService<S> {
     sink: Arc<dyn AuditSink>,
 }
 
+#[inline]
 fn is_admin_mutation(api_key: ApiKey) -> bool {
     matches!(
         api_key,
@@ -54,6 +62,7 @@ fn is_admin_mutation(api_key: ApiKey) -> bool {
     )
 }
 
+#[inline]
 fn is_security_denial(code: i16) -> bool {
     matches!(
         code,
@@ -64,7 +73,8 @@ fn is_security_denial(code: i16) -> bool {
     )
 }
 
-fn summarize_resource(body: &KafkaRequestBody) -> String {
+/// Summarize target resources for admin mutation requests (only called on admin ops).
+fn summarize_admin_request(body: &KafkaRequestBody) -> String {
     match body {
         KafkaRequestBody::CreateTopics(r) => {
             let names: Vec<&str> = r.topics.iter().map(|t| t.name.0.as_str()).collect();
@@ -97,22 +107,35 @@ fn summarize_resource(body: &KafkaRequestBody) -> String {
                 .collect();
             format!("configs:[{}]", names.join(","))
         }
-        KafkaRequestBody::DescribeConfigs(r) => {
+        _ => "cluster".to_string(),
+    }
+}
+
+/// Lazily summarize denied resource(s) from the response body only when a security denial occurs.
+fn summarize_denied_response(body: &KafkaResponseBody) -> String {
+    match body {
+        KafkaResponseBody::Produce(r) => {
             let names: Vec<&str> = r
-                .resources
+                .responses
                 .iter()
-                .map(|x| x.resource_name.as_str())
+                .filter(|t| {
+                    t.partition_responses
+                        .iter()
+                        .any(|p| is_security_denial(p.error_code))
+                })
+                .map(|t| t.name.0.as_str())
                 .collect();
-            format!("configs:[{}]", names.join(","))
-        }
-        KafkaRequestBody::Produce(r) => {
-            let names: Vec<&str> = r.topic_data.iter().map(|t| t.name.0.as_str()).collect();
             format!("topics:[{}]", names.join(","))
         }
-        KafkaRequestBody::Fetch(r) => {
+        KafkaResponseBody::Fetch(r) => {
             let names: Vec<String> = r
-                .topics
+                .responses
                 .iter()
+                .filter(|t| {
+                    t.partitions
+                        .iter()
+                        .any(|p| is_security_denial(p.error_code))
+                })
                 .map(|t| {
                     if !t.topic.0.is_empty() {
                         t.topic.0.to_string()
@@ -123,120 +146,185 @@ fn summarize_resource(body: &KafkaRequestBody) -> String {
                 .collect();
             format!("topics:[{}]", names.join(","))
         }
-        KafkaRequestBody::ListOffsets(r) => {
-            let names: Vec<&str> = r.topics.iter().map(|t| t.name.0.as_str()).collect();
+        KafkaResponseBody::ListOffsets(r) => {
+            let names: Vec<&str> = r
+                .topics
+                .iter()
+                .filter(|t| {
+                    t.partitions
+                        .iter()
+                        .any(|p| is_security_denial(p.error_code))
+                })
+                .map(|t| t.name.0.as_str())
+                .collect();
             format!("topics:[{}]", names.join(","))
         }
-        KafkaRequestBody::Metadata(r) => match &r.topics {
-            Some(ts) => {
-                let names: Vec<&str> = ts
-                    .iter()
-                    .filter_map(|t| t.name.as_ref().map(|n| n.0.as_str()))
-                    .collect();
-                format!("topics:[{}]", names.join(","))
-            }
-            None => "topics:*".to_string(),
-        },
-        KafkaRequestBody::JoinGroup(r) => format!("group:{}", r.group_id.0),
-        KafkaRequestBody::SyncGroup(r) => format!("group:{}", r.group_id.0),
-        KafkaRequestBody::Heartbeat(r) => format!("group:{}", r.group_id.0),
-        KafkaRequestBody::LeaveGroup(r) => format!("group:{}", r.group_id.0),
-        KafkaRequestBody::OffsetCommit(r) => format!("group:{}", r.group_id.0),
-        KafkaRequestBody::OffsetFetch(r) => {
-            if !r.groups.is_empty() {
-                let gids: Vec<&str> = r.groups.iter().map(|g| g.group_id.0.as_str()).collect();
-                format!("groups:[{}]", gids.join(","))
-            } else {
-                format!("group:{}", r.group_id.0)
+        KafkaResponseBody::Metadata(r) => {
+            let names: Vec<&str> = r
+                .topics
+                .iter()
+                .filter(|t| is_security_denial(t.error_code))
+                .filter_map(|t| t.name.as_ref().map(|n| n.0.as_str()))
+                .collect();
+            format!("topics:[{}]", names.join(","))
+        }
+        KafkaResponseBody::DescribeConfigs(r) => {
+            let names: Vec<&str> = r
+                .results
+                .iter()
+                .filter(|x| is_security_denial(x.error_code))
+                .map(|x| x.resource_name.as_str())
+                .collect();
+            format!("configs:[{}]", names.join(","))
+        }
+        KafkaResponseBody::OffsetCommit(r) => {
+            let names: Vec<&str> = r
+                .topics
+                .iter()
+                .filter(|t| {
+                    t.partitions
+                        .iter()
+                        .any(|p| is_security_denial(p.error_code))
+                })
+                .map(|t| t.name.0.as_str())
+                .collect();
+            format!("topics:[{}]", names.join(","))
+        }
+        KafkaResponseBody::OffsetFetch(r) if !r.groups.is_empty() => {
+            let names: Vec<&str> = r
+                .groups
+                .iter()
+                .filter(|g| is_security_denial(g.error_code))
+                .map(|g| g.group_id.0.as_str())
+                .collect();
+            format!("groups:[{}]", names.join(","))
+        }
+        KafkaResponseBody::DescribeGroups(r) => {
+            let names: Vec<&str> = r
+                .groups
+                .iter()
+                .filter(|g| is_security_denial(g.error_code))
+                .map(|g| g.group_id.0.as_str())
+                .collect();
+            format!("groups:[{}]", names.join(","))
+        }
+        KafkaResponseBody::JoinGroup(_)
+        | KafkaResponseBody::SyncGroup(_)
+        | KafkaResponseBody::Heartbeat(_)
+        | KafkaResponseBody::LeaveGroup(_)
+        | KafkaResponseBody::OffsetFetch(_) => "group".to_string(),
+        _ => "cluster".to_string(),
+    }
+}
+
+pin_project! {
+    pub struct AuditFuture<F> {
+        #[pin]
+        inner: F,
+        sink: Arc<dyn AuditSink>,
+        action: &'static str,
+        admin_resource: Option<String>,
+        client_host: Arc<str>,
+        client_id: Option<StrBytes>,
+        principal: Principal,
+    }
+}
+
+impl<F> Future for AuditFuture<F>
+where
+    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+{
+    type Output = Result<KafkaResponse, anyhow::Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(res) => {
+                if this.sink.is_enabled() {
+                    match &res {
+                        Ok(resp) => {
+                            let code = resp.sample_error_code;
+                            let denied = is_security_denial(code);
+                            if this.admin_resource.is_some() || denied {
+                                let outcome = if denied {
+                                    AuditOutcome::Denied
+                                } else if code == error_codes::NONE {
+                                    AuditOutcome::Allowed
+                                } else {
+                                    AuditOutcome::Error
+                                };
+                                let resource = this
+                                    .admin_resource
+                                    .take()
+                                    .unwrap_or_else(|| summarize_denied_response(&resp.body));
+                                this.sink.record(AuditEvent::now(
+                                    ProtocolKind::Kafka,
+                                    this.principal.clone(),
+                                    this.client_host.to_string(),
+                                    this.client_id.as_deref().unwrap_or("").to_string(),
+                                    *this.action,
+                                    resource,
+                                    outcome,
+                                    code,
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(resource) = this.admin_resource.take() {
+                                this.sink.record(AuditEvent::now(
+                                    ProtocolKind::Kafka,
+                                    this.principal.clone(),
+                                    this.client_host.to_string(),
+                                    this.client_id.as_deref().unwrap_or("").to_string(),
+                                    *this.action,
+                                    resource,
+                                    AuditOutcome::Error,
+                                    error_codes::UNKNOWN_SERVER_ERROR,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Poll::Ready(res)
             }
         }
-        KafkaRequestBody::DescribeGroups(r) => {
-            let gids: Vec<&str> = r.groups.iter().map(|g| g.0.as_str()).collect();
-            format!("groups:[{}]", gids.join(","))
-        }
-        KafkaRequestBody::FindCoordinator(r) => {
-            if !r.coordinator_keys.is_empty() {
-                let keys: Vec<&str> = r.coordinator_keys.iter().map(|k| k.as_str()).collect();
-                format!("coordinators:[{}]", keys.join(","))
-            } else {
-                format!("coordinator:{}", r.key)
-            }
-        }
-        KafkaRequestBody::InitProducerId(_)
-        | KafkaRequestBody::ListGroups(_)
-        | KafkaRequestBody::ApiVersions => "cluster".to_string(),
     }
 }
 
 impl<S> Service<KafkaRequest> for AuditService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Future = AuditFuture<S::Future>;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
+    #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
-        let sink = self.sink.clone();
-        let api_key = req.api_key;
         let action = req.api_label();
-        let admin_op = is_admin_mutation(api_key);
+        let admin_resource = if self.sink.is_enabled() && is_admin_mutation(req.api_key) {
+            Some(summarize_admin_request(&req.body))
+        } else {
+            None
+        };
         let client_host = req.client_host.clone();
         let client_id = req.client_id.clone();
         let principal = req.principal.clone();
-        // Only allocate resource summary eagerly for admin ops or on security denial;
-        // computing the short string here keeps `req` unborrowed for `inner.call(req)`.
-        let resource = summarize_resource(&req.body);
-        let fut = self.inner.call(req);
-        Box::pin(async move {
-            let res = fut.await;
-            match &res {
-                Ok(resp) => {
-                    let code = resp.sample_error_code;
-                    let denied = is_security_denial(code);
-                    if admin_op || denied {
-                        let outcome = if denied {
-                            AuditOutcome::Denied
-                        } else if code == error_codes::NONE {
-                            AuditOutcome::Allowed
-                        } else {
-                            AuditOutcome::Error
-                        };
-                        sink.record(AuditEvent::now(
-                            ProtocolKind::Kafka,
-                            principal,
-                            client_host,
-                            client_id,
-                            action,
-                            resource,
-                            outcome,
-                            code,
-                        ));
-                    }
-                }
-                Err(_) if admin_op => {
-                    sink.record(AuditEvent::now(
-                        ProtocolKind::Kafka,
-                        principal,
-                        client_host,
-                        client_id,
-                        action,
-                        resource,
-                        AuditOutcome::Error,
-                        error_codes::UNKNOWN_SERVER_ERROR,
-                    ));
-                }
-                Err(_) => {}
-            }
-            res
-        })
+        AuditFuture {
+            inner: self.inner.call(req),
+            sink: self.sink.clone(),
+            action,
+            admin_resource,
+            client_host,
+            client_id,
+            principal,
+        }
     }
 }

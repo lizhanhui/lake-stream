@@ -14,6 +14,7 @@ futures-util = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
 kafka-protocol = { workspace = true }
+pin-project-lite = { workspace = true }
 tower = { workspace = true }
 tower-layer = { workspace = true }
 tower-service = { workspace = true }

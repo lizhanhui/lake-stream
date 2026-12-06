@@ -1,18 +1,17 @@
-//! `fastrace` distributed tracing layer for Kafka requests.
+//! Zero-allocation `fastrace` distributed tracing layer for Kafka requests.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use fastrace::Span;
 use fastrace::collector::SpanContext;
-use fastrace::future::FutureExt as FastraceFutureExt;
+use fastrace::future::{FutureExt as FastraceFutureExt, InSpan};
 use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::envelope::{KafkaRequest, KafkaResponse};
 
-/// Tower [`Layer`] wrapping each Kafka request in a `fastrace` root span.
+/// Tower [`Layer`] wrapping each Kafka request in a `fastrace` root span without heap-boxing
+/// the returned future (`InSpan<S::Future>`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TraceLayer;
 
@@ -37,28 +36,34 @@ pub struct TraceService<S> {
 
 impl<S> Service<KafkaRequest> for TraceService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Future = InSpan<S::Future>;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
+    #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
+        let label = req.api_label();
+        let api_version = req.api_version;
+        let client_id = req.client_id.clone();
+        let client_host = req.client_host.clone();
         let span = Span::root("kafka.dispatch", SpanContext::random())
-            .with_property(|| ("kafka.api_key", req.api_label().to_string()))
-            .with_property(|| ("kafka.api_version", req.api_version.to_string()))
-            .with_property(|| ("kafka.client_id", req.client_id.clone()))
-            .with_property(|| ("net.peer.addr", req.client_host.clone()))
+            .with_property(|| ("kafka.api_key", label))
+            .with_property(|| ("kafka.api_version", api_version.to_string()))
+            .with_property(|| {
+                (
+                    "kafka.client_id",
+                    client_id.as_deref().unwrap_or("").to_string(),
+                )
+            })
+            .with_property(|| ("net.peer.addr", client_host.to_string()))
             .with_property(|| ("span.kind", "server"));
-        let fut = self.inner.call(req);
-        Box::pin(fut.in_span(span))
+        self.inner.call(req).in_span(span)
     }
 }

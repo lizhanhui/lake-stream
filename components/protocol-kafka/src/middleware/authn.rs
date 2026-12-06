@@ -1,4 +1,5 @@
-//! Authentication (`AuthnLayer`) tower layer for Kafka requests.
+//! Authentication (`AuthnLayer` / `AuthnService`) tower middleware for Kafka requests
+//! with zero-allocation pass-through on fast-path anonymous and pre-authenticated requests.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +10,7 @@ use broker_core::security::{
     AuditEvent, AuditOutcome, AuditSink, AuthCredentials, Authenticator, ProtocolKind,
 };
 use kafka_protocol::messages::ApiKey;
+use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -19,8 +21,9 @@ use super::auth_deny::deny_entire_request;
 
 /// Tower [`Layer`] authenticating Kafka requests via an independent [`Authenticator`] service.
 ///
-/// Always permits `ApiVersions` for client bootstrap. Populates `req.principal` on success
-/// and returns a typed `SASL_AUTHENTICATION_FAILED (58)` response + audit record on denial.
+/// Always permits `ApiVersions` for client bootstrap. Uses a zero-allocation pass-through
+/// future when `req.principal` is already authenticated or `authenticator.allows_anonymous_fast()`
+/// returns `true`.
 #[derive(Clone)]
 pub struct AuthnLayer {
     authenticator: Arc<dyn Authenticator>,
@@ -55,6 +58,29 @@ pub struct AuthnService<S> {
     audit: Arc<dyn AuditSink>,
 }
 
+pin_project! {
+    #[project = AuthnFutureProj]
+    pub enum AuthnFuture<F> {
+        PassThrough { #[pin] fut: F },
+        Async { #[pin] fut: Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>> },
+    }
+}
+
+impl<F> Future for AuthnFuture<F>
+where
+    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+{
+    type Output = Result<KafkaResponse, anyhow::Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            AuthnFutureProj::PassThrough { fut } => fut.poll(cx),
+            AuthnFutureProj::Async { fut } => fut.poll(cx),
+        }
+    }
+}
+
 impl<S> Service<KafkaRequest> for AuthnService<S>
 where
     S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
@@ -65,21 +91,29 @@ where
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Future = AuthnFuture<S::Future>;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
+    #[inline]
     fn call(&mut self, mut req: KafkaRequest) -> Self::Future {
+        if req.api_key == ApiKey::ApiVersions
+            || !req.principal.is_anonymous()
+            || self.authenticator.allows_anonymous_fast()
+        {
+            return AuthnFuture::PassThrough {
+                fut: self.inner.call(req),
+            };
+        }
+
         let authenticator = self.authenticator.clone();
         let audit = self.audit.clone();
         let mut inner = self.inner.clone();
-        Box::pin(async move {
-            if req.api_key == ApiKey::ApiVersions {
-                return inner.call(req).await;
-            }
-            if req.principal.is_anonymous() {
+        AuthnFuture::Async {
+            fut: Box::pin(async move {
                 match authenticator
                     .authenticate(
                         ProtocolKind::Kafka,
@@ -90,26 +124,28 @@ where
                 {
                     Ok(principal) => {
                         req.principal = principal;
+                        inner.call(req).await
                     }
                     Err(_) => {
-                        audit.record(AuditEvent::now(
-                            ProtocolKind::Kafka,
-                            req.principal.clone(),
-                            req.client_host.clone(),
-                            req.client_id.clone(),
-                            req.api_label(),
-                            "cluster",
-                            AuditOutcome::Denied,
-                            error_codes::SASL_AUTHENTICATION_FAILED,
-                        ));
-                        return Ok(deny_entire_request(
+                        if audit.is_enabled() {
+                            audit.record(AuditEvent::now(
+                                ProtocolKind::Kafka,
+                                req.principal.clone(),
+                                req.client_host.to_string(),
+                                req.client_id_str().to_string(),
+                                req.api_label(),
+                                "cluster",
+                                AuditOutcome::Denied,
+                                error_codes::SASL_AUTHENTICATION_FAILED,
+                            ));
+                        }
+                        Ok(deny_entire_request(
                             &req,
                             error_codes::SASL_AUTHENTICATION_FAILED,
-                        ));
+                        ))
                     }
                 }
-            }
-            inner.call(req).await
-        })
+            }),
+        }
     }
 }

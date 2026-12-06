@@ -1,4 +1,4 @@
-//! Centralized Kafka request latency and error-code metrics layer.
+//! Zero-allocation centralized Kafka request latency and error-code metrics layer.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -8,13 +8,15 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use broker_core::metrics::BrokerMetrics;
+use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::envelope::{KafkaRequest, KafkaResponse};
 use crate::error_codes;
 
-/// Tower [`Layer`] recording per-API request count, latency, and representative error code.
+/// Tower [`Layer`] recording per-API request count, latency, and representative error code
+/// with a concrete stack-allocated `pin-project-lite` future (zero heap allocations).
 #[derive(Clone)]
 pub struct MetricsLayer {
     metrics: Arc<BrokerMetrics>,
@@ -43,36 +45,64 @@ pub struct MetricsService<S> {
     metrics: Arc<BrokerMetrics>,
 }
 
+pin_project! {
+    pub struct MetricsFuture<F> {
+        #[pin]
+        inner: F,
+        metrics: Arc<BrokerMetrics>,
+        label: &'static str,
+        started: Instant,
+    }
+}
+
+impl<F> Future for MetricsFuture<F>
+where
+    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+{
+    type Output = Result<KafkaResponse, anyhow::Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(res) => {
+                let error_code = match &res {
+                    Ok(resp) => resp.sample_error_code,
+                    Err(_) => error_codes::UNKNOWN_SERVER_ERROR,
+                };
+                this.metrics
+                    .record_kafka_request(this.label, error_code, this.started.elapsed());
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
 impl<S> Service<KafkaRequest> for MetricsService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Future = MetricsFuture<S::Future>;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
+    #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
-        let metrics = self.metrics.clone();
         let label = req.api_label();
-        let started = Instant::now();
-        metrics.kafka_requests_total.fetch_add(1, Ordering::Relaxed);
-        let fut = self.inner.call(req);
-        Box::pin(async move {
-            let res = fut.await;
-            let error_code = match &res {
-                Ok(resp) => resp.sample_error_code,
-                Err(_) => error_codes::UNKNOWN_SERVER_ERROR,
-            };
-            metrics.record_kafka_request(label, error_code, started.elapsed());
-            res
-        })
+        self.metrics
+            .kafka_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        MetricsFuture {
+            inner: self.inner.call(req),
+            metrics: self.metrics.clone(),
+            label,
+            started: Instant::now(),
+        }
     }
 }

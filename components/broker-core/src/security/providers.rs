@@ -44,6 +44,11 @@ impl AllowAnonymousAuthenticator {
 
 #[async_trait::async_trait]
 impl Authenticator for AllowAnonymousAuthenticator {
+    #[inline]
+    fn allows_anonymous_fast(&self) -> bool {
+        self.allow_anonymous
+    }
+
     async fn authenticate(
         &self,
         _protocol: ProtocolKind,
@@ -95,6 +100,11 @@ impl fmt::Debug for StaticUserAuthenticator {
 
 #[async_trait::async_trait]
 impl Authenticator for StaticUserAuthenticator {
+    #[inline]
+    fn allows_anonymous_fast(&self) -> bool {
+        self.allow_anonymous
+    }
+
     async fn authenticate(
         &self,
         _protocol: ProtocolKind,
@@ -111,7 +121,9 @@ impl Authenticator for StaticUserAuthenticator {
             }
             AuthCredentials::UserPassword { username, password } => {
                 match self.users.get(username) {
-                    Some(expected) if ct_eq(expected, password) => Ok(Principal::user(username)),
+                    Some(expected) if ct_eq(expected, password) => {
+                        Ok(Principal::user(username.clone()))
+                    }
                     _ => Err(AuthError::InvalidCredentials),
                 }
             }
@@ -125,6 +137,11 @@ pub struct AllowAllAuthorizer;
 
 #[async_trait::async_trait]
 impl Authorizer for AllowAllAuthorizer {
+    #[inline]
+    fn is_allow_all(&self) -> bool {
+        true
+    }
+
     async fn authorize(
         &self,
         _principal: &Principal,
@@ -182,7 +199,7 @@ impl AclRule {
     fn matches(&self, principal: &Principal, op: AclOperation, resource: &AclResource) -> bool {
         if let Some(ref rule_principal) = self.principal
             && rule_principal != "*"
-            && rule_principal != &principal.name
+            && rule_principal.as_str() != principal.name.as_ref()
             && rule_principal != &principal.to_string()
         {
             return false;
@@ -293,6 +310,11 @@ impl LogAuditSink {
 }
 
 impl AuditSink for LogAuditSink {
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     fn record(&self, event: AuditEvent) {
         if !self.enabled {
             return;
@@ -335,6 +357,11 @@ impl AuditSink for LogAuditSink {
 pub struct NoopAuditSink;
 
 impl AuditSink for NoopAuditSink {
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     fn record(&self, _event: AuditEvent) {}
 }
 

@@ -84,17 +84,18 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                 return InboundAction::Continue;
             }
 
-            if !rt
-                .ctx
-                .security
-                .authorizer
-                .authorize(
-                    &state.principal,
-                    AclOperation::Write,
-                    &AclResource::mqtt_topic(&p.topic),
-                )
-                .await
-                .is_allowed()
+            if !rt.ctx.security.authorizer.is_allow_all()
+                && !rt
+                    .ctx
+                    .security
+                    .authorizer
+                    .authorize(
+                        &state.principal,
+                        AclOperation::Write,
+                        &AclResource::mqtt_topic(&p.topic),
+                    )
+                    .await
+                    .is_allowed()
             {
                 rt.ctx.security.audit.record(AuditEvent::now(
                     ProtocolKind::Mqtt,
@@ -441,17 +442,18 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
             }
         };
 
-        if !rt
-            .ctx
-            .security
-            .authorizer
-            .authorize(
-                &state.principal,
-                AclOperation::Read,
-                &AclResource::mqtt_filter(&f.filter),
-            )
-            .await
-            .is_allowed()
+        if !rt.ctx.security.authorizer.is_allow_all()
+            && !rt
+                .ctx
+                .security
+                .authorizer
+                .authorize(
+                    &state.principal,
+                    AclOperation::Read,
+                    &AclResource::mqtt_filter(&f.filter),
+                )
+                .await
+                .is_allowed()
         {
             let rc = if state.version == ProtocolVersion::V5 {
                 reason::NOT_AUTHORIZED
