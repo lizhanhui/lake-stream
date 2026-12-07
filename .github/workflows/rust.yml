@@ -60,14 +60,16 @@ jobs:
           -e OB_LOG_DISK_SIZE=6G \
           -e OB_TENANT_NAME=test \
           -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+          -e OB_DATABASE="${MYSQL_DATABASE}" \
           oceanbase/oceanbase-ce:4.3.5-lts
         ready=0
         for i in $(seq 1 180); do
-          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT 1" >/dev/null 2>&1; then
-            ready=1
-            break
+          if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
+            echo "OceanBase container exited prematurely:"
+            docker logs --tail 100 oceanbase
+            exit 1
           fi
-          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -e "ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_PASSWORD}';" >/dev/null 2>&1; then
+          if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
             ready=1
             break
           fi
@@ -77,7 +79,8 @@ jobs:
           docker logs --tail 100 oceanbase
           exit 1
         fi
-        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW VARIABLES LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
+        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW PARAMETERS LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
+        timeout 5 bash -c '</dev/tcp/127.0.0.1/3306'
     - name: Check formatting & lints
       run: |
         cargo fmt --all -- --check
@@ -129,14 +132,16 @@ jobs:
           -e OB_LOG_DISK_SIZE=6G \
           -e OB_TENANT_NAME=test \
           -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+          -e OB_DATABASE="${MYSQL_DATABASE}" \
           oceanbase/oceanbase-ce:4.3.5-lts
         ready=0
         for i in $(seq 1 180); do
-          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT 1" >/dev/null 2>&1; then
-            ready=1
-            break
+          if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
+            echo "OceanBase container exited prematurely:"
+            docker logs --tail 100 oceanbase
+            exit 1
           fi
-          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -e "ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_PASSWORD}';" >/dev/null 2>&1; then
+          if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
             ready=1
             break
           fi
@@ -146,7 +151,8 @@ jobs:
           docker logs --tail 100 oceanbase
           exit 1
         fi
-        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW VARIABLES LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
+        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW PARAMETERS LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
+        timeout 5 bash -c '</dev/tcp/127.0.0.1/3306'
     - uses: taiki-e/install-action@cargo-llvm-cov
     - name: Generate coverage
       run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
