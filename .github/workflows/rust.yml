@@ -14,6 +14,11 @@ env:
   AWS_ENDPOINT_URL: http://127.0.0.1:9000
   AWS_S3_ADDRESSING_STYLE: path
   S3_BUCKET: lake-stream-test
+  MYSQL_HOST: 127.0.0.1
+  MYSQL_PORT: "3306"
+  MYSQL_USER: root@test
+  MYSQL_PASSWORD: password
+  MYSQL_DATABASE: lake_stream
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -44,12 +49,35 @@ jobs:
         done
         docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin minioadmin
         docker exec silo mcli mb --ignore-existing local/lake-stream-test
-    - uses: shogo82148/actions-setup-mysql@v1
-      with:
-        mysql-version: "8.4"
-        root-password: password
-    - run: mysql -uroot -ppassword -e 'SELECT version()'
-    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - name: Start OceanBase CE and create test database
+      run: |
+        docker run -d --name oceanbase \
+          -p 3306:2881 \
+          -e MODE=mini \
+          -e OB_MEMORY_LIMIT=6G \
+          -e OB_SYSTEM_MEMORY=1G \
+          -e OB_DATAFILE_SIZE=2G \
+          -e OB_LOG_DISK_SIZE=6G \
+          -e OB_TENANT_NAME=test \
+          -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+          oceanbase/oceanbase-ce:4.3.5-lts
+        ready=0
+        for i in $(seq 1 180); do
+          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT 1" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -e "ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_PASSWORD}';" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 2
+        done
+        if [ "$ready" -ne 1 ]; then
+          docker logs --tail 100 oceanbase
+          exit 1
+        fi
+        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW VARIABLES LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
     - name: Check formatting & lints
       run: |
         cargo fmt --all -- --check
@@ -90,11 +118,35 @@ jobs:
         done
         docker exec silo mcli alias set local http://127.0.0.1:9000 minioadmin minioadmin
         docker exec silo mcli mb --ignore-existing local/lake-stream-test
-    - uses: shogo82148/actions-setup-mysql@v1
-      with:
-        mysql-version: "8.4"
-        root-password: password
-    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - name: Start OceanBase CE and create test database
+      run: |
+        docker run -d --name oceanbase \
+          -p 3306:2881 \
+          -e MODE=mini \
+          -e OB_MEMORY_LIMIT=6G \
+          -e OB_SYSTEM_MEMORY=1G \
+          -e OB_DATAFILE_SIZE=2G \
+          -e OB_LOG_DISK_SIZE=6G \
+          -e OB_TENANT_NAME=test \
+          -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+          oceanbase/oceanbase-ce:4.3.5-lts
+        ready=0
+        for i in $(seq 1 180); do
+          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT 1" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          if docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -e "ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_PASSWORD}';" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 2
+        done
+        if [ "$ready" -ne 1 ]; then
+          docker logs --tail 100 oceanbase
+          exit 1
+        fi
+        docker exec oceanbase obclient -h127.0.0.1 -P2881 -uroot@test -p"${MYSQL_PASSWORD}" -e "SELECT version(); SHOW VARIABLES LIKE 'default_auto_increment_mode'; CREATE DATABASE IF NOT EXISTS ${MYSQL_DATABASE};"
     - uses: taiki-e/install-action@cargo-llvm-cov
     - name: Generate coverage
       run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

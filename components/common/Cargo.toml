@@ -14,3 +14,4 @@ sqlx = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 nix = { workspace = true }
+urlencoding = { workspace = true }
