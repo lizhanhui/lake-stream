@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use common::errors::{InternalSnafu, StorageError};
+use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
 
 use super::{
@@ -330,7 +330,7 @@ impl Stream {
             ) else {
                 drop(inner);
                 drop_extents_off_hot_path(dropped);
-                return InternalSnafu {
+                return common::errors::ResourceExhaustedSnafu {
                     message: "extent node memory budget exceeded",
                 }
                 .fail();

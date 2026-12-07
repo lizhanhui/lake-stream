@@ -144,6 +144,7 @@ fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     })
 }
@@ -270,6 +271,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -303,6 +305,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
             receive_maximum: Some(1),
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -391,6 +394,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
             .send(&Packet::PubAck(AckPacket {
                 packet_id: p.packet_id.unwrap(),
                 reason_code: 0,
+                reason_string: None,
             }))
             .await;
     }
@@ -454,6 +458,7 @@ async fn kafka_produce_stream_recreate_retry_wakes_mqtt() {
             sub.send(&Packet::PubAck(AckPacket {
                 packet_id: p.packet_id.unwrap(),
                 reason_code: 0,
+                reason_string: None,
             }))
             .await;
         }
@@ -532,6 +537,7 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -610,6 +616,7 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
         .send(&Packet::PubRel(AckPacket {
             packet_id: 42,
             reason_code: 0,
+            reason_string: None,
         }))
         .await;
     assert!(matches!(
@@ -680,6 +687,7 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
             psub.send(&Packet::PubAck(AckPacket {
                 packet_id: p.packet_id.unwrap(),
                 reason_code: 0,
+                reason_string: None,
             }))
             .await;
         }
@@ -741,6 +749,7 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
                 .send(&Packet::PubAck(AckPacket {
                     packet_id: pid,
                     reason_code: 0,
+                    reason_string: None,
                 }))
                 .await;
         }

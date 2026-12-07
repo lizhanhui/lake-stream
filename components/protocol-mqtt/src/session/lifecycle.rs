@@ -14,7 +14,7 @@ use kv_store::chunk::{PayloadRef, delete_chunked_payload, put_chunked_payload};
 use tokio::sync::mpsc;
 
 use crate::codec::{
-    AckPacket, ConnectPacket, Packet, PublishPacket, PublishProperties, QoS, reason, write_packet,
+    AckPacket, ConnectPacket, Packet, PublishPacket, PublishProperties, QoS, reason,
 };
 use crate::keys::{
     CursorState, DurableSub, InflightOut, InflightStep, MqttKeyspace, SessionLease, WillRecord,
@@ -253,9 +253,17 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                 InflightStep::PubrelSent => Packet::PubRel(AckPacket {
                     packet_id: pkt_id,
                     reason_code: reason::SUCCESS,
+                    reason_string: None,
                 }),
             };
-            let _ = write_packet(writer, state.version, &pkt).await;
+            let _ = crate::codec::write_packet_with_policy(
+                writer,
+                state.version,
+                &pkt,
+                state.request_problem_information,
+                state.peer_max_packet_size,
+            )
+            .await;
             if let Some(sid) = inf.stream_id {
                 state
                     .delivered_offsets

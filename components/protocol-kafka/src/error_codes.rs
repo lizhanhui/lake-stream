@@ -59,6 +59,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::InvalidTopic { .. } => INVALID_TOPIC_EXCEPTION,
         BrokerError::InvalidConfig { .. } => INVALID_CONFIG,
         BrokerError::InvalidRecordBatch { .. } => CORRUPT_MESSAGE,
+        BrokerError::RecordListTooLarge { .. } => RECORD_LIST_TOO_LARGE,
         BrokerError::OffsetOutOfRange { .. } => OFFSET_OUT_OF_RANGE,
         BrokerError::NotCoordinator { .. } => NOT_COORDINATOR,
         BrokerError::CoordinatorLoadInProgress { .. } => 14,
@@ -68,13 +69,19 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             StorageError::InvalidOffset { .. } => OFFSET_OUT_OF_RANGE,
             StorageError::NotPrimary { .. }
             | StorageError::ExtentSealed { .. }
-            | StorageError::EpochStale { .. } => NOT_LEADER_OR_FOLLOWER,
+            | StorageError::EpochStale { .. }
+            | StorageError::NodeShuttingDown { .. } => NOT_LEADER_OR_FOLLOWER,
             StorageError::OutOfOrderSequence { .. } => OUT_OF_ORDER_SEQUENCE_NUMBER,
             StorageError::InvalidProducerEpoch { .. } => INVALID_PRODUCER_EPOCH,
             StorageError::UnknownProducerId { .. } => UNKNOWN_PRODUCER_ID,
+            StorageError::PayloadTooLarge { .. } => RECORD_LIST_TOO_LARGE,
+            StorageError::InvalidRequest { .. }
+            | StorageError::InvalidFrame { .. }
+            | StorageError::UnknownOpcode { .. } => INVALID_REQUEST,
             StorageError::Network { .. }
             | StorageError::Io { .. }
-            | StorageError::ReplicationTimeout { .. } => REQUEST_TIMED_OUT,
+            | StorageError::ReplicationTimeout { .. }
+            | StorageError::ResourceExhausted { .. } => REQUEST_TIMED_OUT,
             _ => UNKNOWN_SERVER_ERROR,
         },
         BrokerError::Database { .. }
@@ -196,5 +203,52 @@ mod tests {
         );
         assert_eq!(broker_error_to_kafka_code(&unk), UNKNOWN_PRODUCER_ID);
         assert_eq!(broker_error_trim_offset(&unk), Some(12));
+
+        assert_eq!(
+            broker_error_to_kafka_code(
+                &broker_core::errors::RecordListTooLargeSnafu {
+                    actual_bytes: 2_000_000usize,
+                    max_bytes: 1_048_576usize,
+                }
+                .build()
+            ),
+            RECORD_LIST_TOO_LARGE
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::PayloadTooLargeSnafu {
+                    message: "payload exceeds max_extent_capacity",
+                }
+                .build()
+            )),
+            RECORD_LIST_TOO_LARGE
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::InvalidRequestSnafu {
+                    message: "bad request",
+                }
+                .build()
+            )),
+            INVALID_REQUEST
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::ResourceExhaustedSnafu {
+                    message: "memory budget exceeded",
+                }
+                .build()
+            )),
+            REQUEST_TIMED_OUT
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::NodeShuttingDownSnafu {
+                    message: "shutting down",
+                }
+                .build()
+            )),
+            NOT_LEADER_OR_FOLLOWER
+        );
     }
 }

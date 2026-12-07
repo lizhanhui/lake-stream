@@ -284,6 +284,7 @@ fn decode_connect(body: Bytes) -> Result<ConnectPacket, MqttCodecError> {
     let mut receive_maximum = None;
     let mut maximum_packet_size = None;
     let mut topic_alias_maximum = 0u16;
+    let mut request_problem_information: Option<bool> = None;
     let mut user_properties = Vec::new();
 
     if version == ProtocolVersion::V5 {
@@ -308,8 +309,30 @@ fn decode_connect(body: Bytes) -> Result<ConnectPacket, MqttCodecError> {
                     maximum_packet_size = Some(mp);
                 }
                 prop_id::TOPIC_ALIAS_MAXIMUM => topic_alias_maximum = pr.read_u16()?,
-                prop_id::REQUEST_RESPONSE_INFORMATION | prop_id::REQUEST_PROBLEM_INFORMATION => {
-                    let _ = pr.read_u8()?;
+                prop_id::REQUEST_PROBLEM_INFORMATION => {
+                    if request_problem_information.is_some() {
+                        return Err(MqttCodecError::Malformed(
+                            "duplicate request problem information property",
+                        ));
+                    }
+                    let v = pr.read_u8()?;
+                    match v {
+                        0 => request_problem_information = Some(false),
+                        1 => request_problem_information = Some(true),
+                        _ => {
+                            return Err(MqttCodecError::Malformed(
+                                "request problem information must be 0 or 1",
+                            ));
+                        }
+                    }
+                }
+                prop_id::REQUEST_RESPONSE_INFORMATION => {
+                    let v = pr.read_u8()?;
+                    if v > 1 {
+                        return Err(MqttCodecError::Malformed(
+                            "request response information must be 0 or 1",
+                        ));
+                    }
                 }
                 prop_id::AUTHENTICATION_METHOD => {
                     let _ = pr.read_string()?;
@@ -405,6 +428,7 @@ fn decode_connect(body: Bytes) -> Result<ConnectPacket, MqttCodecError> {
         receive_maximum,
         maximum_packet_size,
         topic_alias_maximum,
+        request_problem_information: request_problem_information.unwrap_or(true),
         user_properties,
     })
 }
@@ -440,8 +464,8 @@ fn decode_connack(body: Bytes, version: ProtocolVersion) -> Result<ConnAckPacket
                     pkt.assigned_client_id = Some(pr.read_string()?)
                 }
                 prop_id::TOPIC_ALIAS_MAXIMUM => pkt.topic_alias_maximum = Some(pr.read_u16()?),
-                prop_id::REASON_STRING
-                | prop_id::RESPONSE_INFORMATION
+                prop_id::REASON_STRING => pkt.reason_string = Some(pr.read_string()?),
+                prop_id::RESPONSE_INFORMATION
                 | prop_id::SERVER_REFERENCE
                 | prop_id::AUTHENTICATION_METHOD => {
                     let _ = pr.read_string()?;
@@ -560,11 +584,22 @@ fn decode_ack(body: Bytes, version: ProtocolVersion) -> Result<AckPacket, MqttCo
     if packet_id == 0 {
         return Err(MqttCodecError::Malformed("ACK packet_id cannot be 0"));
     }
+    let mut reason_string = None;
     let reason_code = if version == ProtocolVersion::V5 && r.remaining() > 0 {
         let rc = r.read_u8()?;
         if r.remaining() > 0 {
             let props_len = r.read_varint()?;
-            let _ = r.read_slice_sub(props_len)?;
+            let mut pr = r.read_slice_sub(props_len)?;
+            while pr.remaining() > 0 {
+                match pr.read_u8()? {
+                    prop_id::REASON_STRING => reason_string = Some(pr.read_string()?),
+                    prop_id::USER_PROPERTY => {
+                        let _ = pr.read_string()?;
+                        let _ = pr.read_string()?;
+                    }
+                    _ => return Err(MqttCodecError::Malformed("unknown ACK v5 property")),
+                }
+            }
         }
         rc
     } else {
@@ -573,6 +608,7 @@ fn decode_ack(body: Bytes, version: ProtocolVersion) -> Result<AckPacket, MqttCo
     Ok(AckPacket {
         packet_id,
         reason_code,
+        reason_string,
     })
 }
 
@@ -659,14 +695,26 @@ fn decode_subscribe(
 fn decode_suback(body: Bytes, version: ProtocolVersion) -> Result<SubAckPacket, MqttCodecError> {
     let mut r = SliceReader::new(body);
     let packet_id = r.read_u16()?;
+    let mut reason_string = None;
     if version == ProtocolVersion::V5 {
         let props_len = r.read_varint()?;
-        let _ = r.read_slice_sub(props_len)?;
+        let mut pr = r.read_slice_sub(props_len)?;
+        while pr.remaining() > 0 {
+            match pr.read_u8()? {
+                prop_id::REASON_STRING => reason_string = Some(pr.read_string()?),
+                prop_id::USER_PROPERTY => {
+                    let _ = pr.read_string()?;
+                    let _ = pr.read_string()?;
+                }
+                _ => return Err(MqttCodecError::Malformed("unknown SUBACK v5 property")),
+            }
+        }
     }
     let reason_codes = r.read_rest().to_vec();
     Ok(SubAckPacket {
         packet_id,
         reason_codes,
+        reason_string,
     })
 }
 
@@ -703,9 +751,20 @@ fn decode_unsuback(
 ) -> Result<UnsubAckPacket, MqttCodecError> {
     let mut r = SliceReader::new(body);
     let packet_id = r.read_u16()?;
+    let mut reason_string = None;
     let reason_codes = if version == ProtocolVersion::V5 {
         let props_len = r.read_varint()?;
-        let _ = r.read_slice_sub(props_len)?;
+        let mut pr = r.read_slice_sub(props_len)?;
+        while pr.remaining() > 0 {
+            match pr.read_u8()? {
+                prop_id::REASON_STRING => reason_string = Some(pr.read_string()?),
+                prop_id::USER_PROPERTY => {
+                    let _ = pr.read_string()?;
+                    let _ = pr.read_string()?;
+                }
+                _ => return Err(MqttCodecError::Malformed("unknown UNSUBACK v5 property")),
+            }
+        }
         r.read_rest().to_vec()
     } else {
         Vec::new()
@@ -713,6 +772,7 @@ fn decode_unsuback(
     Ok(UnsubAckPacket {
         packet_id,
         reason_codes,
+        reason_string,
     })
 }
 
@@ -735,6 +795,7 @@ fn decode_disconnect(
         0x00
     };
     let mut session_expiry_interval = None;
+    let mut reason_string = None;
     if r.remaining() > 0 {
         let props_len = r.read_varint()?;
         let mut pr = r.read_slice_sub(props_len)?;
@@ -743,7 +804,10 @@ fn decode_disconnect(
                 prop_id::SESSION_EXPIRY_INTERVAL => {
                     session_expiry_interval = Some(pr.read_u32()?);
                 }
-                prop_id::REASON_STRING | prop_id::SERVER_REFERENCE => {
+                prop_id::REASON_STRING => {
+                    reason_string = Some(pr.read_string()?);
+                }
+                prop_id::SERVER_REFERENCE => {
                     let _ = pr.read_string()?;
                 }
                 prop_id::USER_PROPERTY => {
@@ -757,5 +821,6 @@ fn decode_disconnect(
     Ok(DisconnectPacket {
         reason_code,
         session_expiry_interval,
+        reason_string,
     })
 }

@@ -193,6 +193,10 @@ pub struct ConnectPacket {
     pub receive_maximum: Option<u16>,
     pub maximum_packet_size: Option<u32>,
     pub topic_alias_maximum: u16,
+    /// MQTT v5 §3.1.2.11.7 `Request Problem Information` (`0x17`). Defaults to `true` (`1`) when
+    /// absent on the wire. When `false` (`0`), the server MUST NOT send `Reason String` or
+    /// `User Properties` on any packet other than `PUBLISH`, `CONNACK`, or `DISCONNECT`.
+    pub request_problem_information: bool,
     pub user_properties: Vec<(String, String)>,
 }
 
@@ -205,6 +209,7 @@ pub struct ConnAckPacket {
     pub receive_maximum: Option<u16>,
     pub maximum_packet_size: Option<u32>,
     pub topic_alias_maximum: Option<u16>,
+    pub reason_string: Option<String>,
     pub retain_available: bool,
     pub wildcard_subscription_available: bool,
     pub subscription_identifiers_available: bool,
@@ -281,10 +286,11 @@ pub struct PublishPacket {
     pub properties: PublishProperties,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AckPacket {
     pub packet_id: u16,
     pub reason_code: u8,
+    pub reason_string: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,10 +309,11 @@ pub struct SubscribePacket {
     pub filters: Vec<SubscribeFilter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubAckPacket {
     pub packet_id: u16,
     pub reason_codes: Vec<u8>,
+    pub reason_string: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,16 +322,18 @@ pub struct UnsubscribePacket {
     pub filters: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UnsubAckPacket {
     pub packet_id: u16,
     pub reason_codes: Vec<u8>,
+    pub reason_string: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DisconnectPacket {
     pub reason_code: u8,
     pub session_expiry_interval: Option<u32>,
+    pub reason_string: Option<String>,
 }
 
 /// Cancellation-safe incremental MQTT TCP frame reader with `max_packet_bytes` enforcement
@@ -403,6 +412,87 @@ impl MqttFrameReader {
     }
 }
 
+/// Encode `packet` into `dst` while enforcing MQTT v5.0 §3.1.2.11.7 (`Request Problem
+/// Information`) and §3.1.2.11.4 (`Maximum Packet Size`):
+///
+/// - When `request_problem_information` is `false`, `Reason String` (`0x1F`) is stripped from
+///   every packet other than `PUBLISH`, `CONNACK`, and `DISCONNECT` (i.e. stripped from
+///   `PUBACK`, `PUBREC`, `PUBREL`, `PUBCOMP`, `SUBACK`, and `UNSUBACK`).
+/// - When `client_max_packet_size` is `Some(limit)` and encoding with `Reason String` exceeds
+///   `limit` bytes, the `Reason String` is stripped and the packet is re-encoded so the broker
+///   never exceeds the client's declared `Maximum Packet Size`.
+pub fn encode_packet_with_policy(
+    version: ProtocolVersion,
+    packet: &Packet,
+    request_problem_information: bool,
+    client_max_packet_size: Option<u32>,
+    dst: &mut BytesMut,
+) {
+    if version != ProtocolVersion::V5 {
+        encode::encode_packet(version, packet, dst);
+        return;
+    }
+
+    let strip_for_rpi = !request_problem_information
+        && matches!(
+            packet,
+            Packet::PubAck(_)
+                | Packet::PubRec(_)
+                | Packet::PubRel(_)
+                | Packet::PubComp(_)
+                | Packet::SubAck(_)
+                | Packet::UnsubAck(_)
+        );
+
+    if strip_for_rpi && packet.has_reason_string() {
+        let mut stripped = packet.clone();
+        stripped.clear_reason_string();
+        encode::encode_packet(version, &stripped, dst);
+        return;
+    }
+
+    let start_len = dst.len();
+    encode::encode_packet(version, packet, dst);
+
+    if let Some(limit) = client_max_packet_size
+        && dst.len() - start_len > limit as usize
+        && packet.has_reason_string()
+    {
+        dst.truncate(start_len);
+        let mut stripped = packet.clone();
+        stripped.clear_reason_string();
+        encode::encode_packet(version, &stripped, dst);
+    }
+}
+
+impl Packet {
+    fn has_reason_string(&self) -> bool {
+        match self {
+            Packet::ConnAck(c) => c.reason_string.as_deref().is_some_and(|s| !s.is_empty()),
+            Packet::PubAck(a) | Packet::PubRec(a) | Packet::PubRel(a) | Packet::PubComp(a) => {
+                a.reason_string.as_deref().is_some_and(|s| !s.is_empty())
+            }
+            Packet::SubAck(s) => s.reason_string.as_deref().is_some_and(|s| !s.is_empty()),
+            Packet::UnsubAck(u) => u.reason_string.as_deref().is_some_and(|s| !s.is_empty()),
+            Packet::Disconnect(d) => d.reason_string.as_deref().is_some_and(|s| !s.is_empty()),
+            _ => false,
+        }
+    }
+
+    fn clear_reason_string(&mut self) {
+        match self {
+            Packet::ConnAck(c) => c.reason_string = None,
+            Packet::PubAck(a) | Packet::PubRec(a) | Packet::PubRel(a) | Packet::PubComp(a) => {
+                a.reason_string = None
+            }
+            Packet::SubAck(s) => s.reason_string = None,
+            Packet::UnsubAck(u) => u.reason_string = None,
+            Packet::Disconnect(d) => d.reason_string = None,
+            _ => {}
+        }
+    }
+}
+
 /// Encode and flush one [`Packet`] onto an async writer.
 pub async fn write_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -411,6 +501,27 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let mut buf = BytesMut::with_capacity(128);
     encode::encode_packet(version, packet, &mut buf);
+    writer.write_all(&buf).await?;
+    writer.flush().await
+}
+
+/// Encode and flush one [`Packet`] while honoring MQTT v5.0 `Request Problem Information`
+/// (`0x17`) and `Maximum Packet Size` (`0x27`).
+pub async fn write_packet_with_policy<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    version: ProtocolVersion,
+    packet: &Packet,
+    request_problem_information: bool,
+    client_max_packet_size: Option<u32>,
+) -> std::io::Result<()> {
+    let mut buf = BytesMut::with_capacity(128);
+    encode_packet_with_policy(
+        version,
+        packet,
+        request_problem_information,
+        client_max_packet_size,
+        &mut buf,
+    );
     writer.write_all(&buf).await?;
     writer.flush().await
 }

@@ -1,7 +1,7 @@
 use snafu::prelude::*;
 use snafu_virtstack::stack_trace_debug;
 
-use crate::types::{Epoch, ExtentId, Offset, StreamId};
+use crate::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId};
 
 /// Errors returned by the storage system.
 ///
@@ -113,6 +113,41 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
+    #[snafu(display("invalid request: {message}"))]
+    InvalidRequest {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("payload too large: {message}"))]
+    PayloadTooLarge {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("resource exhausted: {message}"))]
+    ResourceExhausted {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("node shutting down: {message}"))]
+    NodeShuttingDown {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("unknown node: {message}"))]
+    UnknownNode {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display(
         "replication gap: extent {extent_id}, expected offset {expected_offset}, received {received_offset}"
     ))]
@@ -178,6 +213,31 @@ pub enum StorageError {
         #[snafu(implicit)]
         location: snafu::Location,
     },
+}
+
+impl StorageError {
+    /// Map this error to the corresponding LakeStream RPC wire [`ErrorCode`].
+    pub fn wire_error_code(&self) -> ErrorCode {
+        match self {
+            StorageError::UnknownStream { .. } => ErrorCode::UnknownStream,
+            StorageError::InvalidOffset { .. } => ErrorCode::InvalidOffset,
+            StorageError::ExtentSealed { .. } => ErrorCode::ExtentSealed,
+            StorageError::EpochStale { .. } => ErrorCode::EpochStale,
+            StorageError::NotPrimary { .. } => ErrorCode::NotPrimary,
+            StorageError::OutOfOrderSequence { .. } => ErrorCode::OutOfOrderSequence,
+            StorageError::InvalidProducerEpoch { .. } => ErrorCode::InvalidProducerEpoch,
+            StorageError::UnknownProducerId { .. } => ErrorCode::UnknownProducerId,
+            StorageError::ReplicationTimeout { .. } => ErrorCode::ReplicationTimeout,
+            StorageError::InvalidFrame { .. }
+            | StorageError::UnknownOpcode { .. }
+            | StorageError::InvalidRequest { .. } => ErrorCode::InvalidRequest,
+            StorageError::PayloadTooLarge { .. } => ErrorCode::PayloadTooLarge,
+            StorageError::ResourceExhausted { .. } => ErrorCode::ResourceExhausted,
+            StorageError::NodeShuttingDown { .. } => ErrorCode::NodeShuttingDown,
+            StorageError::UnknownNode { .. } => ErrorCode::UnknownNode,
+            _ => ErrorCode::InternalError,
+        }
+    }
 }
 
 /// Required by `tokio_util::codec::Decoder::Error` and `Encoder::Error`.

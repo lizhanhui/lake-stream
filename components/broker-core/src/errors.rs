@@ -57,6 +57,14 @@ pub enum BrokerError {
         location: Location,
     },
 
+    #[snafu(display("RecordBatch size {actual_bytes} exceeds max.message.bytes ({max_bytes})"))]
+    RecordListTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("offset {offset} out of range [{low}, {high}]"))]
     OffsetOutOfRange {
         offset: i64,

@@ -674,6 +674,11 @@ pub enum ErrorCode {
     InvalidProducerEpoch = 8,
     UnknownProducerId = 9,
     ReplicationTimeout = 10,
+    InvalidRequest = 11,
+    PayloadTooLarge = 12,
+    ResourceExhausted = 13,
+    NodeShuttingDown = 14,
+    UnknownNode = 15,
 }
 
 impl ErrorCode {
@@ -690,6 +695,11 @@ impl ErrorCode {
             8 => Some(ErrorCode::InvalidProducerEpoch),
             9 => Some(ErrorCode::UnknownProducerId),
             10 => Some(ErrorCode::ReplicationTimeout),
+            11 => Some(ErrorCode::InvalidRequest),
+            12 => Some(ErrorCode::PayloadTooLarge),
+            13 => Some(ErrorCode::ResourceExhausted),
+            14 => Some(ErrorCode::NodeShuttingDown),
+            15 => Some(ErrorCode::UnknownNode),
             _ => None,
         }
     }

@@ -179,7 +179,7 @@ impl Extent {
             if let Some(max_cap) = max_entry_bytes
                 && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap
             {
-                return Err(InvalidFrameSnafu {
+                return Err(common::errors::PayloadTooLargeSnafu {
                     message: format!(
                         "batch entry {idx} size ({payload_len} + {ENTRY_HEADER_SIZE}B header) exceeds max_extent_capacity ({max_cap})"
                     ),

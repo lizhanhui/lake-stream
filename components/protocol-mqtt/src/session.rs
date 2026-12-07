@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::codec::{
     ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader, Packet,
-    ProtocolVersion, reason, write_packet,
+    ProtocolVersion, reason, write_packet_with_policy,
 };
 use crate::keys::{DurableSub, InflightOut, MqttKeyspace};
 use crate::retained::RetainedStore;
@@ -110,6 +110,10 @@ pub(super) struct SessionState {
     pub(super) keep_alive_secs: u16,
     /// Client-advertised MQTT v5 `Receive Maximum` (max unacked QoS 1/2 outbound packets).
     pub(super) peer_receive_maximum: usize,
+    /// Client-advertised MQTT v5 §3.1.2.11.7 `Request Problem Information` (`0x17`).
+    pub(super) request_problem_information: bool,
+    /// Client-advertised MQTT v5 §3.1.2.11.4 `Maximum Packet Size` (`0x27`).
+    pub(super) peer_max_packet_size: Option<u32>,
     pub(super) next_packet_id: u16,
     pub(super) inflight_out: HashMap<u16, InflightOut>,
     /// Shared-subscription group metadata for currently inflight outbound packet IDs.
@@ -216,14 +220,17 @@ pub async fn serve_mqtt_connection(
                 AuditOutcome::Denied,
                 rc as i16,
             ));
-            let _ = write_packet(
+            let _ = write_packet_with_policy(
                 &mut writer,
                 version,
                 &Packet::ConnAck(ConnAckPacket {
                     session_present: false,
                     reason_code: rc,
+                    reason_string: Some("authentication failed".to_string()),
                     ..Default::default()
                 }),
+                connect.request_problem_information,
+                connect.maximum_packet_size,
             )
             .await;
             rt.ctx
@@ -236,7 +243,7 @@ pub async fn serve_mqtt_connection(
 
     let assigned_client_id = if connect.client_id.is_empty() {
         if version == ProtocolVersion::V311 && !connect.clean_start {
-            let _ = write_packet(
+            let _ = write_packet_with_policy(
                 &mut writer,
                 version,
                 &Packet::ConnAck(ConnAckPacket {
@@ -244,6 +251,8 @@ pub async fn serve_mqtt_connection(
                     reason_code: 0x02,
                     ..Default::default()
                 }),
+                connect.request_problem_information,
+                connect.maximum_packet_size,
             )
             .await;
             rt.ctx
@@ -265,7 +274,7 @@ pub async fn serve_mqtt_connection(
         Ok(r) => r,
         Err(e) => {
             warn!("mqtt {peer_addr} session lease txn failed for '{client_id}': {e}");
-            let _ = write_packet(
+            let _ = write_packet_with_policy(
                 &mut writer,
                 version,
                 &Packet::ConnAck(ConnAckPacket {
@@ -275,8 +284,11 @@ pub async fn serve_mqtt_connection(
                     } else {
                         0x03
                     },
+                    reason_string: Some(format!("failed to acquire session lease: {e}")),
                     ..Default::default()
                 }),
+                connect.request_problem_information,
+                connect.maximum_packet_size,
             )
             .await;
             rt.ctx
@@ -318,14 +330,21 @@ pub async fn serve_mqtt_connection(
         receive_maximum: Some(rt.ctx.config.mqtt_default_receive_maximum),
         maximum_packet_size: Some(max_packet_bytes.min(u32::MAX as usize) as u32),
         topic_alias_maximum: Some(64),
+        reason_string: None,
         retain_available: true,
         wildcard_subscription_available: true,
         subscription_identifiers_available: true,
         shared_subscription_available: true,
     };
-    if write_packet(&mut writer, version, &Packet::ConnAck(connack))
-        .await
-        .is_err()
+    if write_packet_with_policy(
+        &mut writer,
+        version,
+        &Packet::ConnAck(connack),
+        connect.request_problem_information,
+        connect.maximum_packet_size,
+    )
+    .await
+    .is_err()
     {
         cleanup_disconnect(
             &rt,
@@ -387,6 +406,8 @@ pub async fn serve_mqtt_connection(
         session_expiry_secs: connect.session_expiry_interval,
         keep_alive_secs: connect.keep_alive,
         peer_receive_maximum,
+        request_problem_information: connect.request_problem_information,
+        peer_max_packet_size: connect.maximum_packet_size,
         next_packet_id: 1,
         inflight_out: HashMap::new(),
         inflight_share_meta: HashMap::new(),
@@ -499,10 +520,18 @@ pub async fn serve_mqtt_connection(
             _ = ka_sleep => {
                 debug!("mqtt {peer_addr} client '{}' keep-alive expired", state.client_id);
                 if version == ProtocolVersion::V5 {
-                    let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
-                        reason_code: reason::KEEP_ALIVE_TIMEOUT,
-                        session_expiry_interval: None,
-                    })).await;
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::Disconnect(DisconnectPacket {
+                            reason_code: reason::KEEP_ALIVE_TIMEOUT,
+                            session_expiry_interval: None,
+                            reason_string: Some("keep-alive timeout expired".to_string()),
+                        }),
+                        state.request_problem_information,
+                        state.peer_max_packet_size,
+                    )
+                    .await;
                 }
                 break 'conn;
             }
@@ -510,20 +539,36 @@ pub async fn serve_mqtt_connection(
                 taken_over = true;
                 let rc = kick_res.unwrap_or(reason::SESSION_TAKEN_OVER);
                 if version == ProtocolVersion::V5 {
-                    let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
-                        reason_code: rc,
-                        session_expiry_interval: None,
-                    })).await;
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::Disconnect(DisconnectPacket {
+                            reason_code: rc,
+                            session_expiry_interval: None,
+                            reason_string: Some("session taken over by another connection".to_string()),
+                        }),
+                        state.request_problem_information,
+                        state.peer_max_packet_size,
+                    )
+                    .await;
                 }
                 break 'conn;
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     if version == ProtocolVersion::V5 {
-                        let _ = write_packet(&mut writer, version, &Packet::Disconnect(DisconnectPacket {
-                            reason_code: reason::SERVER_SHUTTING_DOWN,
-                            session_expiry_interval: None,
-                        })).await;
+                        let _ = write_packet_with_policy(
+                            &mut writer,
+                            version,
+                            &Packet::Disconnect(DisconnectPacket {
+                                reason_code: reason::SERVER_SHUTTING_DOWN,
+                                session_expiry_interval: None,
+                                reason_string: Some("server shutting down".to_string()),
+                            }),
+                            state.request_problem_information,
+                            state.peer_max_packet_size,
+                        )
+                        .await;
                     }
                     break 'conn;
                 }

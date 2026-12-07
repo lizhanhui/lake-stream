@@ -187,10 +187,9 @@ pub fn parse_and_validate_record_batches(
             .fail();
         }
         if max_message_bytes > 0 && batch_total_len > max_message_bytes {
-            return InvalidRecordBatchSnafu {
-                message: format!(
-                    "RecordBatch size {batch_total_len} exceeds max.message.bytes ({max_message_bytes})"
-                ),
+            return crate::errors::RecordListTooLargeSnafu {
+                actual_bytes: batch_total_len,
+                max_bytes: max_message_bytes,
             }
             .fail();
         }

@@ -40,7 +40,7 @@ impl ExtentNodeStore {
                     stream_id,
                     epoch,
                     ExtentId(0),
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "malformed AppendBatch payload",
                 );
                 if let Some(tx) = response_tx {
@@ -56,7 +56,7 @@ impl ExtentNodeStore {
                     stream_id,
                     epoch,
                     ExtentId(0),
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "invalid offset_span=0 in AppendBatch payload",
                 );
                 if let Some(tx) = response_tx {
@@ -73,7 +73,7 @@ impl ExtentNodeStore {
                         stream_id,
                         epoch,
                         ExtentId(0),
-                        ErrorCode::InternalError,
+                        ErrorCode::InvalidRequest,
                         "AppendBatch offset_span overflow",
                     );
                     if let Some(tx) = response_tx {
@@ -90,7 +90,7 @@ impl ExtentNodeStore {
                     stream_id,
                     epoch,
                     ExtentId(0),
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "truncated AppendBatch payload",
                 );
                 if let Some(tx) = response_tx {

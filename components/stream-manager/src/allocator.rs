@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::metadata::{MetadataStore, NodeRow};
-use common::errors::{InternalSnafu, StorageError};
+use common::errors::{InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError};
 use common::types::NodeMetrics;
 
 /// Safety TTL for suspect entries so decommissioned addresses cannot accumulate
@@ -271,7 +271,7 @@ impl Allocator {
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
-            return Err(InternalSnafu {
+            return Err(InvalidRequestSnafu {
                 message: "replication_factor must be >= 1",
             }
             .build());
@@ -293,7 +293,7 @@ impl Allocator {
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
-            return Err(InternalSnafu {
+            return Err(InvalidRequestSnafu {
                 message: "replication_factor must be >= 1",
             }
             .build());
@@ -323,7 +323,7 @@ impl Allocator {
             alive
         };
         if candidates.len() < min_count {
-            return Err(InternalSnafu { message: format!(
+            return Err(ResourceExhaustedSnafu { message: format!(
                 "need at least {min_count} alive ExtentNode nodes (desired {desired}), but only {} available",
                 candidates.len()
             ) }.build());

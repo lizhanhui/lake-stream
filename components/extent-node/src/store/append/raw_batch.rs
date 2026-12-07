@@ -35,7 +35,7 @@ impl ExtentNodeStore {
                 stream_id,
                 epoch,
                 ExtentId(0),
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 "AppendBatch requires entry_count > 0",
             );
             if let Some(ref tx) = response_tx {
@@ -50,7 +50,7 @@ impl ExtentNodeStore {
                 stream_id,
                 epoch,
                 ExtentId(0),
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 &format!(
                     "AppendBatch sequences length ({}) != entry_count ({entry_count})",
                     sequences.len()
@@ -80,7 +80,7 @@ impl ExtentNodeStore {
                     stream_id,
                     epoch,
                     ExtentId(0),
-                    ErrorCode::InternalError,
+                    e.wire_error_code(),
                     &e.to_string(),
                 );
                 if let Some(ref tx) = response_tx {

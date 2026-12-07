@@ -109,6 +109,11 @@ enum ErrorCode : ushort {
     InvalidProducerEpoch = 8,
     UnknownProducerId = 9,
     ReplicationTimeout = 10,
+    InvalidRequest = 11,
+    PayloadTooLarge = 12,
+    ResourceExhausted = 13,
+    NodeShuttingDown = 14,
+    UnknownNode = 15,
 }
 
 struct EntrySequenceMeta {
