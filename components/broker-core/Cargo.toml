@@ -32,7 +32,7 @@ tower-service = { workspace = true }
 crc32fast = { workspace = true }
 crc32c = { workspace = true }
 uuid = { workspace = true }
-urlencoding = "2"
+urlencoding = { workspace = true }
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 client = { path = "../client" }

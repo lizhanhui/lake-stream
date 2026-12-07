@@ -1,16 +1,16 @@
 use log::info;
 use snafu::ResultExt;
-use sqlx::mysql::MySqlPoolOptions;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{MySqlPool, Row};
 
-use crate::errors::{BrokerError, DatabaseSnafu, MigrationSnafu};
+use crate::errors::{BrokerError, DatabaseSnafu, InternalSnafu, MigrationSnafu};
 
 mod embedded {
     use refinery::embed_migrations;
     embed_migrations!("./migrations");
 }
 
-/// MySQL metadata store for the stateless `lake-broker` tier.
+/// MySQL / OceanBase (MySQL-mode) metadata store for the stateless `lake-broker` tier.
 ///
 /// Uses an isolated refinery migration history table (`broker_schema_history`)
 /// and dedicated advisory lock (`lake_broker_migrate`) so it cleanly coexists
@@ -18,14 +18,33 @@ mod embedded {
 #[derive(Clone)]
 pub struct BrokerMetadataStore {
     pool: MySqlPool,
+    /// Base URL (without `charset=...`) retained for Refinery migrations (`mysql_async`).
     url: String,
 }
 
 impl BrokerMetadataStore {
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, BrokerError> {
+        // MySQL/OceanBase servers with binary collations return VARCHAR columns as VARBINARY,
+        // which sqlx refuses to decode into Rust String. Force utf8mb4 on both URL & options
+        // (matching StreamManager's MetadataStore::connect).
+        let sqlx_url = if url.contains('?') {
+            format!("{url}&charset=utf8mb4")
+        } else {
+            format!("{url}?charset=utf8mb4")
+        };
+        let options: MySqlConnectOptions = sqlx_url
+            .parse::<MySqlConnectOptions>()
+            .map_err(|e| {
+                InternalSnafu {
+                    message: format!("parse broker metadata MySQL URL: {e}"),
+                }
+                .build()
+            })?
+            .charset("utf8mb4");
+
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections.max(2))
-            .connect(url)
+            .connect_with(options)
             .await
             .context(DatabaseSnafu {
                 message: "connect broker metadata MySQL pool",

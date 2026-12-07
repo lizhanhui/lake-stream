@@ -446,17 +446,31 @@ impl std::fmt::Debug for StreamManagerConfig {
     }
 }
 
+fn env_string(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn env_u16(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 impl Default for StreamManagerConfig {
     fn default() -> Self {
         Self {
             bind_ip: "0.0.0.0".to_string(),
             port: 9800,
             advertise_ip: String::new(),
-            mysql_host: "localhost".to_string(),
-            mysql_port: 3306,
-            mysql_username: "root".to_string(),
-            mysql_password: "password".to_string(),
-            mysql_database: "lake_stream".to_string(),
+            mysql_host: env_string("MYSQL_HOST", "localhost"),
+            mysql_port: env_u16("MYSQL_PORT", 3306),
+            mysql_username: env_string("MYSQL_USER", "root"),
+            mysql_password: env_string("MYSQL_PASSWORD", "password"),
+            mysql_database: env_string("MYSQL_DATABASE", "lake_stream"),
             mysql_max_connections: 32,
             heartbeat_check_interval_ms: 3000,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -492,15 +506,14 @@ impl StreamManagerConfig {
         format!("{ip}:{effective_port}")
     }
 
-    /// Build the MySQL connection URL from individual fields.
+    /// Build the MySQL connection URL from individual fields, percent-encoding username and
+    /// password so OceanBase tenant logins (`root@tenant`) and special characters parse cleanly.
     pub fn mysql_url(&self) -> String {
+        let user = urlencoding::encode(&self.mysql_username);
+        let pass = urlencoding::encode(&self.mysql_password);
         format!(
             "mysql://{}:{}@{}:{}/{}",
-            self.mysql_username,
-            self.mysql_password,
-            self.mysql_host,
-            self.mysql_port,
-            self.mysql_database
+            user, pass, self.mysql_host, self.mysql_port, self.mysql_database
         )
     }
 }
@@ -622,5 +635,27 @@ mod tests {
             "Debug output must never disclose mysql_password: {rendered}"
         );
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn stream_manager_config_mysql_url_percent_encodes_oceanbase_tenant_user() {
+        let cfg = StreamManagerConfig {
+            mysql_username: "root@test".to_string(),
+            mysql_password: "p@ss:w/rd#1".to_string(),
+            mysql_host: "127.0.0.1".to_string(),
+            mysql_port: 3306,
+            mysql_database: "lake_stream".to_string(),
+            ..Default::default()
+        };
+        let url = cfg.mysql_url();
+        assert_eq!(
+            url,
+            "mysql://root%40test:p%40ss%3Aw%2Frd%231@127.0.0.1:3306/lake_stream"
+        );
+        let opts: sqlx::mysql::MySqlConnectOptions = url
+            .parse()
+            .expect("percent-encoded OceanBase tenant URL must parse in sqlx");
+        assert_eq!(opts.get_username(), "root@test");
+        assert_eq!(opts.get_database(), Some("lake_stream"));
     }
 }

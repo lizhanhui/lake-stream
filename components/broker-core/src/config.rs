@@ -159,11 +159,26 @@ impl Default for BrokerConfig {
             rack: String::new(),
             health_port: DEFAULT_BROKER_HEALTH_PORT,
             stream_manager_addrs: vec!["127.0.0.1:9800".to_string()],
-            mysql_host: "localhost".to_string(),
-            mysql_port: 3306,
-            mysql_user: "root".to_string(),
-            mysql_password: "password".to_string(),
-            mysql_database: "lake_stream".to_string(),
+            mysql_host: std::env::var("MYSQL_HOST")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "localhost".to_string()),
+            mysql_port: std::env::var("MYSQL_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3306),
+            mysql_user: std::env::var("MYSQL_USER")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "root".to_string()),
+            mysql_password: std::env::var("MYSQL_PASSWORD")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "password".to_string()),
+            mysql_database: std::env::var("MYSQL_DATABASE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "lake_stream".to_string()),
             mysql_max_connections: 32,
             heartbeat_interval_ms: DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
             broker_ttl_ms: DEFAULT_BROKER_TTL_MS,
