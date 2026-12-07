@@ -261,7 +261,22 @@ async fn atg_generalization_bounds_streams_across_two_brokers() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait deterministically until Broker 1's ClusterSubRouter receives Broker 2's SubRouteDelta.
+    let b2_id = cluster.broker(1).ctx.registry.local().broker_id;
+    let route_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !cluster
+        .broker(0)
+        .ctx
+        .sub_router
+        .match_brokers("telemetry/dev-0/cpu")
+        .contains(&b2_id)
+    {
+        assert!(
+            tokio::time::Instant::now() < route_deadline,
+            "Broker 1 did not receive Broker 2 SubRouteDelta for telemetry/+/cpu"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Publish 30 distinct device topics alternating across Broker 1 and Broker 2.
     let mut p1_opts = rumqttc::MqttOptions::new("atg-p1", "127.0.0.1", b1_mqtt.port());

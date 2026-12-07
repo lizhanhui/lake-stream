@@ -430,36 +430,83 @@ impl AdaptiveTrieGeneralization {
         depth: u16,
         segment: &str,
     ) -> Result<(u64, bool /* used_wildcard */, u64 /* epoch */), BrokerError> {
+        for attempt in 0..8u32 {
+            match self
+                .step_level_tx_once(parent_node_id, ns, depth, segment)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if is_retryable_mysql_lock_error(&e) && attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn step_level_tx_once(
+        &self,
+        parent_node_id: u64,
+        ns: NamespaceRoot,
+        depth: u16,
+        segment: &str,
+    ) -> Result<(u64, bool /* used_wildcard */, u64 /* epoch */), BrokerError> {
+        // Acquire the exclusive `FOR UPDATE` lock FIRST (avoiding the classic InnoDB `S -> X`
+        // lock-upgrade deadlock caused by running `INSERT IGNORE` before `SELECT ... FOR UPDATE`
+        // inside the same transaction). Only if the parent row does not yet exist do we create it
+        // via autocommit `INSERT IGNORE` outside the locking transaction and retry the lock.
         let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
             message: "begin atg step_level tx",
         })?;
 
-        sqlx::query(
-            "INSERT IGNORE INTO broker_atg_node
-             (node_id, namespace_root, depth, exact_child_count, is_generalized)
-             VALUES (?, ?, ?, 0, 0)",
-        )
-        .bind(parent_node_id)
-        .bind(ns as u8)
-        .bind(depth)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "ensure parent broker_atg_node",
-        })?;
-
-        let row = sqlx::query(
+        let row = match sqlx::query(
             "SELECT exact_child_count, is_generalized
              FROM broker_atg_node
              WHERE node_id = ?
              FOR UPDATE",
         )
         .bind(parent_node_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .context(DatabaseSnafu {
             message: "lock parent broker_atg_node",
-        })?;
+        })? {
+            Some(row) => row,
+            None => {
+                drop(tx);
+                sqlx::query(
+                    "INSERT IGNORE INTO broker_atg_node
+                     (node_id, namespace_root, depth, exact_child_count, is_generalized)
+                     VALUES (?, ?, ?, 0, 0)",
+                )
+                .bind(parent_node_id)
+                .bind(ns as u8)
+                .bind(depth)
+                .execute(self.store.pool())
+                .await
+                .context(DatabaseSnafu {
+                    message: "ensure parent broker_atg_node",
+                })?;
+
+                tx = self.store.pool().begin().await.context(DatabaseSnafu {
+                    message: "begin atg step_level tx after parent insert",
+                })?;
+                sqlx::query(
+                    "SELECT exact_child_count, is_generalized
+                     FROM broker_atg_node
+                     WHERE node_id = ?
+                     FOR UPDATE",
+                )
+                .bind(parent_node_id)
+                .fetch_one(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "lock parent broker_atg_node",
+                })?
+            }
+        };
         let exact_count: u32 = row.get("exact_child_count");
         let is_generalized: i8 = row.get("is_generalized");
 
@@ -592,21 +639,35 @@ impl AdaptiveTrieGeneralization {
         parent_node_id: u64,
         route_hash: u64,
     ) -> Result<u64, BrokerError> {
-        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
-            message: "begin atg terminal branch tx",
-        })?;
-        let epoch = ensure_branch_row(
-            &mut tx,
-            parent_node_id,
-            BranchKind::TerminalStream,
-            b"",
-            route_hash,
-        )
-        .await?;
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit atg terminal branch tx",
-        })?;
-        Ok(epoch)
+        for attempt in 0..8u32 {
+            let res: Result<u64, BrokerError> = async {
+                let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
+                    message: "begin atg terminal branch tx",
+                })?;
+                let epoch = ensure_branch_row(
+                    &mut tx,
+                    parent_node_id,
+                    BranchKind::TerminalStream,
+                    b"",
+                    route_hash,
+                )
+                .await?;
+                tx.commit().await.context(DatabaseSnafu {
+                    message: "commit atg terminal branch tx",
+                })?;
+                Ok(epoch)
+            }
+            .await;
+            match res {
+                Ok(epoch) => return Ok(epoch),
+                Err(e) if is_retryable_mysql_lock_error(&e) && attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     async fn register_stream_and_terminal_tx(
@@ -616,51 +677,80 @@ impl AdaptiveTrieGeneralization {
         candidate_stream_id: StreamId,
         route_pattern: &str,
     ) -> Result<(StreamId, bool /* won_race */, u64 /* epoch */), BrokerError> {
-        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
-            message: "begin atg register stream tx",
-        })?;
+        for attempt in 0..8u32 {
+            let res: Result<(StreamId, bool, u64), BrokerError> = async {
+                let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
+                    message: "begin atg register stream tx",
+                })?;
 
-        let inserted = sqlx::query(
-            "INSERT IGNORE INTO broker_atg_stream (route_hash, stream_id, route_pattern)
-             VALUES (?, ?, ?)",
-        )
-        .bind(route_hash)
-        .bind(candidate_stream_id.0)
-        .bind(route_pattern)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "insert broker_atg_stream",
-        })?;
-        let won_race = inserted.rows_affected() > 0;
-
-        let final_sid = if won_race {
-            candidate_stream_id
-        } else {
-            let row = sqlx::query("SELECT stream_id FROM broker_atg_stream WHERE route_hash = ?")
+                let inserted = sqlx::query(
+                    "INSERT IGNORE INTO broker_atg_stream (route_hash, stream_id, route_pattern)
+                     VALUES (?, ?, ?)",
+                )
                 .bind(route_hash)
-                .fetch_one(&mut *tx)
+                .bind(candidate_stream_id.0)
+                .bind(route_pattern)
+                .execute(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
-                    message: "fetch winning broker_atg_stream",
+                    message: "insert broker_atg_stream",
                 })?;
-            StreamId(row.get::<u32, _>("stream_id"))
-        };
+                let won_race = inserted.rows_affected() > 0;
 
-        let epoch = ensure_branch_row(
-            &mut tx,
-            parent_node_id,
-            BranchKind::TerminalStream,
-            b"",
-            route_hash,
-        )
-        .await?;
+                let final_sid = if won_race {
+                    candidate_stream_id
+                } else {
+                    let row =
+                        sqlx::query("SELECT stream_id FROM broker_atg_stream WHERE route_hash = ?")
+                            .bind(route_hash)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .context(DatabaseSnafu {
+                                message: "fetch winning broker_atg_stream",
+                            })?;
+                    StreamId(row.get::<u32, _>("stream_id"))
+                };
 
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit atg register stream tx",
-        })?;
-        Ok((final_sid, won_race, epoch))
+                let epoch = ensure_branch_row(
+                    &mut tx,
+                    parent_node_id,
+                    BranchKind::TerminalStream,
+                    b"",
+                    route_hash,
+                )
+                .await?;
+
+                tx.commit().await.context(DatabaseSnafu {
+                    message: "commit atg register stream tx",
+                })?;
+                Ok((final_sid, won_race, epoch))
+            }
+            .await;
+            match res {
+                Ok(out) => return Ok(out),
+                Err(e) if is_retryable_mysql_lock_error(&e) && attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
+}
+
+/// Returns `true` for transient MySQL InnoDB lock errors (`1213` deadlock, `1205` lock wait timeout)
+/// that should be retried cleanly by transaction loops.
+fn is_retryable_mysql_lock_error(err: &BrokerError) -> bool {
+    if let BrokerError::Database { error, .. } = err
+        && let Some(db_err) = error.as_database_error()
+    {
+        return matches!(
+            db_err.code().as_deref(),
+            Some("1213") | Some("1205") | Some("40001")
+        );
+    }
+    false
 }
 
 async fn ensure_branch_row(
