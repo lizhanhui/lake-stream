@@ -88,7 +88,7 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("storage error"))]
+    #[snafu(display("storage error: {source}"))]
     Storage {
         #[snafu(source)]
         source: common::errors::StorageError,
@@ -96,7 +96,7 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("database error: {message}"))]
+    #[snafu(display("database error: {message}: {error}"))]
     Database {
         message: String,
         #[snafu(source)]
@@ -112,7 +112,7 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("I/O error"))]
+    #[snafu(display("I/O error: {error}"))]
     Io {
         #[snafu(source)]
         error: std::io::Error,
@@ -120,7 +120,7 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("kv store error"))]
+    #[snafu(display("kv store error: {source}"))]
     Kv {
         #[snafu(source)]
         source: kv_store::KvError,

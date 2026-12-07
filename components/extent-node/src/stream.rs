@@ -284,6 +284,10 @@ pub struct Stream {
     /// Per-stream idempotent producer sequence/epoch state table (5-batch dedup ring).
     /// Lives outside `inner`'s RwLock so Primary appends never contend with concurrent reads.
     producer_state: parking_lot::Mutex<crate::producer_state::ProducerStateTable>,
+
+    /// Rate-limiter state for `downstream channel full` drop logs (at most 1/sec per stream).
+    last_drop_log_ms: AtomicU64,
+    suppressed_drop_logs: AtomicU64,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -346,6 +350,8 @@ impl Stream {
             producer_state: parking_lot::Mutex::new(
                 crate::producer_state::ProducerStateTable::new(),
             ),
+            last_drop_log_ms: AtomicU64::new(0),
+            suppressed_drop_logs: AtomicU64::new(0),
         }
     }
 

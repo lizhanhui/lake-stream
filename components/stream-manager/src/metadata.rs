@@ -153,6 +153,16 @@ impl DrainSafetyStatus {
     }
 }
 
+/// Per-connection prepared-statement LRU cap for `sqlx::MySqlPool`.
+///
+/// OceanBase (MySQL-compatible mode) defaults to `open_cursors = 50` per session
+/// and counts every server-side `COM_STMT_PREPARE` against that limit, whereas
+/// `sqlx-mysql` defaults to `statement_cache_capacity = 100`. Capping the LRU at
+/// `32` guarantees at most `33` open cursors per connection (leaving headroom for
+/// internal / one-shot queries without requiring tenant-level DBA tuning) while
+/// keeping hot steady-state queries cached.
+pub const MYSQL_STATEMENT_CACHE_CAPACITY: usize = 32;
+
 /// MySQL-backed metadata store for StreamManager.
 #[derive(Clone)]
 pub struct MetadataStore {
@@ -186,7 +196,9 @@ impl MetadataStore {
             }
             .build()
         })?;
-        let options = options.charset("utf8mb4");
+        let options = options
+            .charset("utf8mb4")
+            .statement_cache_capacity(MYSQL_STATEMENT_CACHE_CAPACITY);
 
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections.max(1))

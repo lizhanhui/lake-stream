@@ -94,6 +94,7 @@ impl MetadataStore {
             }
             qb.push(")");
             qb.build()
+                .persistent(false)
                 .execute(&self.pool)
                 .await
                 .context(DatabaseSnafu {

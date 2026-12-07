@@ -158,7 +158,7 @@ impl MetadataStore {
                 separated.push_bind(*ep);
             }
             separated.push_unseparated(") ORDER BY r.epoch, r.role");
-            qb.build().fetch_all(&self.pool).await
+            qb.build().persistent(false).fetch_all(&self.pool).await
         }
         .context(DatabaseSnafu {
             message: "describe_stream_extents (replicas)",

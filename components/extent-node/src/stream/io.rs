@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentId, Offset, StorageClass, StreamRecord};
@@ -192,6 +194,38 @@ impl Stream {
         ))
     }
 
+    /// Rate-limited `ERROR` log for dropped downstream replication frames (at most
+    /// once per second per stream) so a lagging secondary cannot flood disk I/O.
+    fn log_downstream_full(&self, label: &str) {
+        const DROP_LOG_INTERVAL_MS: u64 = 1_000;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev_ms = self.last_drop_log_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_ms) >= DROP_LOG_INTERVAL_MS
+            && self
+                .last_drop_log_ms
+                .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let suppressed = self.suppressed_drop_logs.swap(0, Ordering::Relaxed);
+            if suppressed > 0 {
+                log::error!(
+                    "downstream channel full for stream={}, dropping {label} ({suppressed} similar drops suppressed; secondary will quarantine until epoch seal)",
+                    self.id,
+                );
+            } else {
+                log::error!(
+                    "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
+                    self.id,
+                );
+            }
+        } else {
+            self.suppressed_drop_logs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Push `frame` to every secondary channel in `txs` (cloning for all but the last).
     pub(super) fn send_frame_to_all(&self, txs: &[DownstreamSender], frame: Frame, label: &str) {
         let n = txs.len();
@@ -200,17 +234,11 @@ impl Stream {
         }
         for tx in &txs[..n - 1] {
             if let Err(DownstreamSendError::Full) = tx.try_send(frame.clone()) {
-                log::error!(
-                    "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
-                    self.id,
-                );
+                self.log_downstream_full(label);
             }
         }
         if let Err(DownstreamSendError::Full) = txs[n - 1].try_send(frame) {
-            log::error!(
-                "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
-                self.id,
-            );
+            self.log_downstream_full(label);
         }
     }
 

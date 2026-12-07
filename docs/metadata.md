@@ -23,7 +23,7 @@ OceanBase is a direct wire-protocol replacement for the two MySQL schemas, and f
 
 Steady-state Kafka `Produce`/`Fetch` and MQTT `PUBLISH`/tailing write to LakeStream `ExtentNode`s, not the metadata store. Metadata is touched on connect, subscribe, coalesced cursor flush, retained update, will fire, ATG cold miss, topic/binding admin, and extent seal.
 
-Clients are `sqlx` 0.9 (`mysql`) and `mysql_async` 0.37. Both `StreamManager`'s `MetadataStore::connect` and `lake-broker`'s `BrokerMetadataStore::connect` must enforce `charset=utf8mb4` on `MySqlConnectOptions` (otherwise binary collations return `VARCHAR` as `VARBINARY`, which `sqlx` refuses to decode into `String`), and both `StreamManagerConfig::mysql_url()` and `BrokerConfig::mysql_url()` must percent-encode usernames so OceanBase tenant logins (`root@tenant` -> `root%40tenant`) parse cleanly.
+Clients are `sqlx` 0.9 (`mysql`) and `mysql_async` 0.37. Both `StreamManager`'s `MetadataStore::connect` and `lake-broker`'s `BrokerMetadataStore::connect` enforce `charset=utf8mb4` on `MySqlConnectOptions` (otherwise binary collations return `VARCHAR` as `VARBINARY`, which `sqlx` refuses to decode into `String`) and cap `statement_cache_capacity(32)` (with `.persistent(false)` on dynamic `QueryBuilder` SQL) so per-connection prepared statements stay strictly below OceanBase's default `open_cursors = 50` per session without triggering `ERROR 5930: maximum open cursors exceeded`. Both `StreamManagerConfig::mysql_url()` and `BrokerConfig::mysql_url()` percent-encode usernames so OceanBase tenant logins (`root@tenant` -> `root%40tenant`) parse cleanly.
 
 ---
 

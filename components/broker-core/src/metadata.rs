@@ -40,7 +40,9 @@ impl BrokerMetadataStore {
                 }
                 .build()
             })?
-            .charset("utf8mb4");
+            .charset("utf8mb4")
+            // Keep below OceanBase's default `open_cursors = 50` per session.
+            .statement_cache_capacity(32);
 
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections.max(2))
