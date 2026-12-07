@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
-use common::errors::{InternalSnafu, StorageError};
+use common::errors::{InternalSnafu, ResourceExhaustedSnafu, StorageError, UnknownStreamSnafu};
 use common::types::{Epoch, ErrorCode, ExtentPolicy, Offset, StorageClass, StreamConfig, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
@@ -214,12 +214,11 @@ impl StreamManagerStore {
         //   `Alive` candidates after Phase 1, but fall back to `planned_candidates`
         //   (excluding any Phase-1 failed addrs) so the fenced stream never wedges
         //   unwritable.
-        let stream_row = self.store.get_stream(stream_id).await?.ok_or_else(|| {
-            InternalSnafu {
-                message: format!("stream {stream_id} not found during epoch seal"),
-            }
-            .build()
-        })?;
+        let stream_row = self
+            .store
+            .get_stream(stream_id)
+            .await?
+            .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
         let replication_factor = stream_row.replication_factor as usize;
         let cache_extents = stream_row.cache_extents;
         let min_extent_capacity = stream_row.min_extent_capacity;
@@ -250,7 +249,7 @@ impl StreamManagerStore {
             if !has_active_extent {
                 let alive_count = self.store.get_alive_nodes().await?.len();
                 if alive_count < quorum {
-                    return Err(InternalSnafu {
+                    return Err(ResourceExhaustedSnafu {
                         message: format!(
                             "need at least {quorum} alive ExtentNode nodes (desired {replication_factor}) to reopen SealedOnly stream {stream_id}, but only {alive_count} available"
                         ),
@@ -634,11 +633,22 @@ impl StreamManagerStore {
                         .mysql_errors_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                error!("epoch seal failed for stream {}: {e}", stream_id);
+                let wire_code = e.wire_error_code();
+                if matches!(
+                    wire_code,
+                    ErrorCode::ResourceExhausted | ErrorCode::NodeShuttingDown
+                ) {
+                    warn!(
+                        "epoch seal transiently rejected for stream {}: {e}",
+                        stream_id
+                    );
+                } else {
+                    error!("epoch seal failed for stream {}: {e}", stream_id);
+                }
                 Frame::seal_stream_manager_resp_error(
                     request_id,
                     stream_id,
-                    ErrorCode::InternalError,
+                    wire_code,
                     &format!("epoch seal: {e}"),
                 )
             }

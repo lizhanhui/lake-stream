@@ -29,7 +29,7 @@ impl StreamManagerStore {
                 return Frame::seal_stream_manager_resp_error(
                     frame.request_id(),
                     frame.stream_id(),
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "invalid SealStreamManagerRequest frame",
                 );
             }
