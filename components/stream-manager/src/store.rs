@@ -499,7 +499,7 @@ impl RequestHandler for StreamManagerStore {
             }
             _ => Frame::error_from_request(
                 &frame,
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 &format!("StreamManager: unsupported opcode {:?}", frame.opcode()),
                 ExtentId(0),
             ),

@@ -151,7 +151,7 @@ pub async fn handle_produce(
                             partition_index,
                             error_codes::broker_error_to_kafka_code(e),
                             -1,
-                            None,
+                            Some(e.to_string()),
                         )),
                     });
                     continue;
@@ -167,7 +167,10 @@ pub async fn handle_produce(
                         partition_index,
                         error_codes::UNKNOWN_TOPIC_OR_PARTITION,
                         -1,
-                        None,
+                        Some(format!(
+                            "unknown partition {}-{partition_index}",
+                            topic.name
+                        )),
                     )),
                 });
                 continue;
@@ -195,11 +198,7 @@ pub async fn handle_produce(
             let batches = match parse_and_validate_record_batches(raw_records, max_bytes) {
                 Ok(b) => b,
                 Err(e) => {
-                    let code = if e.to_string().contains("exceeds max.message.bytes") {
-                        error_codes::RECORD_LIST_TOO_LARGE
-                    } else {
-                        error_codes::CORRUPT_MESSAGE
-                    };
+                    let code = error_codes::broker_error_to_kafka_code(&e);
                     warn!(
                         "broker={} Produce rejected topic='{}' partition={} code={}: {e}",
                         ctx.registry.local().broker_id,

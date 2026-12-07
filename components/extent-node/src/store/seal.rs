@@ -115,7 +115,7 @@ impl ExtentNodeStore {
                 return Frame::seal_extent_node_resp_error(
                     request_id,
                     stream_id,
-                    ErrorCode::InternalError,
+                    ErrorCode::NodeShuttingDown,
                     "extent node shutting down: rejecting new SealExtentNodePrepare",
                 );
             }
@@ -558,7 +558,7 @@ impl ExtentNodeStore {
                 request_id,
                 stream_id,
                 extent_id,
-                ErrorCode::InternalError,
+                ErrorCode::ResourceExhausted,
                 "flush channel full",
             );
         }
@@ -613,7 +613,7 @@ impl ExtentNodeStore {
                     return Frame::delete_stream_resp_error(
                         request_id,
                         stream_id,
-                        ErrorCode::InternalError,
+                        ErrorCode::InvalidRequest,
                         &format!(
                             "invalid s3_key '{key}' for stream {stream_id} (expected prefix '{expected_prefix}')"
                         ),
@@ -824,7 +824,7 @@ impl ExtentNodeStore {
             return Frame::seal_extent_node_resp_error(
                 request_id,
                 stream_id,
-                ErrorCode::InternalError,
+                ErrorCode::ResourceExhausted,
                 "flush channel full during SealExtentNodeCommit",
             );
         }

@@ -344,7 +344,7 @@ impl ExtentNodeStore {
                         stream_id,
                         epoch,
                         ExtentId(0),
-                        ErrorCode::InternalError,
+                        ErrorCode::PayloadTooLarge,
                         "payload exceeds extent capacity after seal and retry",
                     );
                     if let Some(tx) = response_tx {
@@ -420,7 +420,7 @@ impl ExtentNodeStore {
                 stream_id,
                 epoch,
                 ExtentId(0),
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 "Append requires offset_span >= 1",
             );
             if let Some(tx) = response_tx {
@@ -556,7 +556,7 @@ impl ExtentNodeStore {
                 stream_id,
                 epoch,
                 ExtentId(0),
-                ErrorCode::InternalError,
+                ErrorCode::PayloadTooLarge,
                 "payload exceeds max_extent_capacity",
             );
             if let Some(tx) = response_tx {

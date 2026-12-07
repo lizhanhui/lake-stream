@@ -257,6 +257,11 @@ pub(super) fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
         ErrorCode::InvalidProducerEpoch => fb::ErrorCode::InvalidProducerEpoch,
         ErrorCode::UnknownProducerId => fb::ErrorCode::UnknownProducerId,
         ErrorCode::ReplicationTimeout => fb::ErrorCode::ReplicationTimeout,
+        ErrorCode::InvalidRequest => fb::ErrorCode::InvalidRequest,
+        ErrorCode::PayloadTooLarge => fb::ErrorCode::PayloadTooLarge,
+        ErrorCode::ResourceExhausted => fb::ErrorCode::ResourceExhausted,
+        ErrorCode::NodeShuttingDown => fb::ErrorCode::NodeShuttingDown,
+        ErrorCode::UnknownNode => fb::ErrorCode::UnknownNode,
     }
 }
 

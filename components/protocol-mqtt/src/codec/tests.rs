@@ -5,7 +5,8 @@ use crate::codec::encode::encode_packet;
 use crate::codec::{
     AckPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader,
     Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, SubAckPacket, SubscribeFilter,
-    SubscribePacket, UnsubAckPacket, UnsubscribePacket, WillMessage, reason,
+    SubscribePacket, UnsubAckPacket, UnsubscribePacket, WillMessage, encode_packet_with_policy,
+    reason,
 };
 
 fn round_trip(ver: ProtocolVersion, pkt: Packet) -> Packet {
@@ -64,6 +65,7 @@ fn v311_and_v5_packet_round_trips() {
                 None
             },
             topic_alias_maximum: if ver == ProtocolVersion::V5 { 16 } else { 0 },
+            request_problem_information: true,
             user_properties: if ver == ProtocolVersion::V5 {
                 vec![("k".into(), "v".into())]
             } else {
@@ -116,6 +118,11 @@ fn v311_and_v5_packet_round_trips() {
         let suback = Packet::SubAck(SubAckPacket {
             packet_id: 9,
             reason_codes: vec![1],
+            reason_string: if ver == ProtocolVersion::V5 {
+                Some("suback detail".into())
+            } else {
+                None
+            },
         });
         assert_eq!(round_trip(ver, suback.clone()), suback);
 
@@ -132,6 +139,11 @@ fn v311_and_v5_packet_round_trips() {
             } else {
                 vec![]
             },
+            reason_string: if ver == ProtocolVersion::V5 {
+                Some("unsuback detail".into())
+            } else {
+                None
+            },
         });
         assert_eq!(round_trip(ver, unsuback.clone()), unsuback);
 
@@ -141,6 +153,11 @@ fn v311_and_v5_packet_round_trips() {
                 reason::NO_MATCHING_SUBSCRIBERS
             } else {
                 0
+            },
+            reason_string: if ver == ProtocolVersion::V5 {
+                Some("no matching subscribers".into())
+            } else {
+                None
             },
         });
         assert_eq!(round_trip(ver, puback.clone()), puback);
@@ -152,6 +169,11 @@ fn v311_and_v5_packet_round_trips() {
                 0
             },
             session_expiry_interval: None,
+            reason_string: if ver == ProtocolVersion::V5 {
+                Some("session taken over".into())
+            } else {
+                None
+            },
         });
         assert_eq!(round_trip(ver, disc.clone()), disc);
 
@@ -174,6 +196,11 @@ fn v311_and_v5_packet_round_trips() {
             },
             maximum_packet_size: None,
             topic_alias_maximum: None,
+            reason_string: if ver == ProtocolVersion::V5 {
+                Some("connected".into())
+            } else {
+                None
+            },
             retain_available: true,
             wildcard_subscription_available: true,
             subscription_identifiers_available: true,
@@ -205,4 +232,147 @@ fn malformed_and_truncated_frames_never_panic() {
         0x00, 0x02, b'c', b'1',
     ]);
     assert!(decode_frame(bad_v311_connect, 2, None).is_err());
+}
+
+#[test]
+fn mqtt_v5_request_problem_information_and_max_packet_size_policy() {
+    let decode_v5 = |buf: &[u8]| {
+        let mut reader = MqttFrameReader::new(1024 * 1024);
+        reader.buf.extend_from_slice(buf);
+        reader
+            .try_decode(Some(ProtocolVersion::V5))
+            .unwrap()
+            .expect("decoded packet")
+    };
+
+    // 1. CONNECT with request_problem_information = false round-trips cleanly.
+    let connect_no_rpi = Packet::Connect(ConnectPacket {
+        version: ProtocolVersion::V5,
+        client_id: "rpi-0".into(),
+        clean_start: true,
+        keep_alive: 30,
+        username: None,
+        password: None,
+        will: None,
+        session_expiry_interval: 0,
+        receive_maximum: None,
+        maximum_packet_size: None,
+        topic_alias_maximum: 0,
+        request_problem_information: false,
+        user_properties: Vec::new(),
+    });
+    assert_eq!(
+        round_trip(ProtocolVersion::V5, connect_no_rpi.clone()),
+        connect_no_rpi
+    );
+
+    // 2. Request Problem Information = 0 (MQTT 5.0 §3.1.2.11.7):
+    //    - MUST strip Reason String from PUBACK, PUBREC, SUBACK, UNSUBACK.
+    //    - MAY keep Reason String on CONNACK and DISCONNECT.
+    let puback = Packet::PubAck(AckPacket {
+        packet_id: 7,
+        reason_code: reason::NOT_AUTHORIZED,
+        reason_string: Some("not authorized to publish".into()),
+    });
+    let mut buf = BytesMut::new();
+    encode_packet_with_policy(ProtocolVersion::V5, &puback, false, None, &mut buf);
+    match decode_v5(&buf) {
+        Packet::PubAck(a) => {
+            assert_eq!(a.reason_code, reason::NOT_AUTHORIZED);
+            assert_eq!(a.reason_string, None);
+        }
+        other => panic!("expected PubAck, got {other:?}"),
+    }
+
+    // With request_problem_information = true, PUBACK preserves Reason String.
+    buf.clear();
+    encode_packet_with_policy(ProtocolVersion::V5, &puback, true, None, &mut buf);
+    match decode_v5(&buf) {
+        Packet::PubAck(a) => {
+            assert_eq!(a.reason_code, reason::NOT_AUTHORIZED);
+            assert_eq!(
+                a.reason_string.as_deref(),
+                Some("not authorized to publish")
+            );
+        }
+        other => panic!("expected PubAck, got {other:?}"),
+    }
+
+    // SUBACK strips Reason String when request_problem_information = false.
+    let suback = Packet::SubAck(SubAckPacket {
+        packet_id: 9,
+        reason_codes: vec![reason::NOT_AUTHORIZED],
+        reason_string: Some("subscription denied".into()),
+    });
+    buf.clear();
+    encode_packet_with_policy(ProtocolVersion::V5, &suback, false, None, &mut buf);
+    match decode_v5(&buf) {
+        Packet::SubAck(s) => {
+            assert_eq!(s.reason_codes, vec![reason::NOT_AUTHORIZED]);
+            assert_eq!(s.reason_string, None);
+        }
+        other => panic!("expected SubAck, got {other:?}"),
+    }
+
+    // CONNACK and DISCONNECT retain Reason String even when request_problem_information = false.
+    let connack = Packet::ConnAck(ConnAckPacket {
+        session_present: false,
+        reason_code: reason::NOT_AUTHORIZED,
+        reason_string: Some("authentication failed".into()),
+        ..Default::default()
+    });
+    buf.clear();
+    encode_packet_with_policy(ProtocolVersion::V5, &connack, false, None, &mut buf);
+    match decode_v5(&buf) {
+        Packet::ConnAck(c) => {
+            assert_eq!(c.reason_code, reason::NOT_AUTHORIZED);
+            assert_eq!(c.reason_string.as_deref(), Some("authentication failed"));
+        }
+        other => panic!("expected ConnAck, got {other:?}"),
+    }
+
+    let disc = Packet::Disconnect(DisconnectPacket {
+        reason_code: reason::SESSION_TAKEN_OVER,
+        session_expiry_interval: None,
+        reason_string: Some("session taken over".into()),
+    });
+    buf.clear();
+    encode_packet_with_policy(ProtocolVersion::V5, &disc, false, None, &mut buf);
+    match decode_v5(&buf) {
+        Packet::Disconnect(d) => {
+            assert_eq!(d.reason_code, reason::SESSION_TAKEN_OVER);
+            assert_eq!(d.reason_string.as_deref(), Some("session taken over"));
+        }
+        other => panic!("expected Disconnect, got {other:?}"),
+    }
+
+    // 3. Maximum Packet Size (MQTT 5.0 §3.1.2.11.4): strip Reason String if packet would exceed limit.
+    let long_disc = Packet::Disconnect(DisconnectPacket {
+        reason_code: reason::SERVER_SHUTTING_DOWN,
+        session_expiry_interval: None,
+        reason_string: Some("x".repeat(64)),
+    });
+    buf.clear();
+    encode_packet_with_policy(ProtocolVersion::V5, &long_disc, true, Some(16), &mut buf);
+    assert!(buf.len() <= 16);
+    match decode_v5(&buf) {
+        Packet::Disconnect(d) => {
+            assert_eq!(d.reason_code, reason::SERVER_SHUTTING_DOWN);
+            assert_eq!(d.reason_string, None);
+        }
+        other => panic!("expected Disconnect, got {other:?}"),
+    }
+
+    // 4. Invalid Request Problem Information byte (value=2) MUST be rejected as Protocol Error.
+    let bad_rpi_connect = Bytes::from_static(&[
+        0x10, 0x11, // CONNECT, rem_len = 17
+        0x00, 0x04, b'M', b'Q', b'T', b'T', // protocol name
+        0x05, // v5.0
+        0x02, // clean_start=1
+        0x00, 0x1E, // keep_alive=30
+        0x02, // props len = 2
+        0x17, 0x02, // REQUEST_PROBLEM_INFORMATION = 2 (INVALID!)
+        0x00, 0x02, b'c', b'1',
+    ]);
+    assert!(decode_frame(bad_rpi_connect, 2, None).is_err());
 }

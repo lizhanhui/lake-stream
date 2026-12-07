@@ -28,6 +28,25 @@ use kafka_protocol::messages::{
 use kafka_protocol::protocol::StrBytes;
 
 use crate::envelope::{KafkaRequest, KafkaRequestBody, KafkaResponse, KafkaResponseBody};
+use crate::error_codes;
+
+fn deny_message(code: i16) -> StrBytes {
+    match code {
+        error_codes::SASL_AUTHENTICATION_FAILED => {
+            StrBytes::from_static_str("authentication failed")
+        }
+        error_codes::TOPIC_AUTHORIZATION_FAILED => {
+            StrBytes::from_static_str("topic authorization failed")
+        }
+        error_codes::GROUP_AUTHORIZATION_FAILED => {
+            StrBytes::from_static_str("group authorization failed")
+        }
+        error_codes::CLUSTER_AUTHORIZATION_FAILED => {
+            StrBytes::from_static_str("cluster authorization failed")
+        }
+        _ => StrBytes::from_static_str("authorization failed"),
+    }
+}
 
 pub(super) fn denied_produce_topic(
     topic: &kafka_protocol::messages::produce_request::TopicProduceData,
@@ -45,6 +64,9 @@ pub(super) fn denied_produce_topic(
                 .with_log_append_time_ms(-1);
             if api_version >= 5 {
                 pr = pr.with_log_start_offset(-1);
+            }
+            if api_version >= 8 {
+                pr = pr.with_error_message(Some(deny_message(code)));
             }
             pr
         })
@@ -123,7 +145,7 @@ pub(super) fn denied_create_topic(name: TopicName, code: i16) -> CreatableTopicR
     CreatableTopicResult::default()
         .with_name(name)
         .with_error_code(code)
-        .with_error_message(Some(StrBytes::from_static_str("authorization failed")))
+        .with_error_message(Some(deny_message(code)))
 }
 
 pub(super) fn denied_delete_topic(
@@ -135,6 +157,9 @@ pub(super) fn denied_delete_topic(
     let mut r = DeletableTopicResult::default()
         .with_name(name)
         .with_error_code(code);
+    if api_version >= 5 {
+        r = r.with_error_message(Some(deny_message(code)));
+    }
     if api_version >= 6 {
         r = r.with_topic_id(topic_id);
     }
@@ -148,7 +173,7 @@ pub(super) fn denied_describe_config(
 ) -> DescribeConfigsResult {
     DescribeConfigsResult::default()
         .with_error_code(code)
-        .with_error_message(Some(StrBytes::from_static_str("authorization failed")))
+        .with_error_message(Some(deny_message(code)))
         .with_resource_type(resource_type)
         .with_resource_name(resource_name)
 }
@@ -160,7 +185,7 @@ pub(super) fn denied_alter_config(
 ) -> AlterConfigsResourceResponse {
     AlterConfigsResourceResponse::default()
         .with_error_code(code)
-        .with_error_message(Some(StrBytes::from_static_str("authorization failed")))
+        .with_error_message(Some(deny_message(code)))
         .with_resource_type(resource_type)
         .with_resource_name(resource_name)
 }
@@ -172,7 +197,7 @@ pub(super) fn denied_inc_alter_config(
 ) -> IncAlterResp {
     IncAlterResp::default()
         .with_error_code(code)
-        .with_error_message(Some(StrBytes::from_static_str("authorization failed")))
+        .with_error_message(Some(deny_message(code)))
         .with_resource_type(resource_type)
         .with_resource_name(resource_name)
 }
@@ -369,6 +394,7 @@ pub(super) fn deny_entire_request(req: &KafkaRequest, code: i16) -> KafkaRespons
                         Coordinator::default()
                             .with_key(k.clone())
                             .with_error_code(code)
+                            .with_error_message(Some(deny_message(code)))
                             .with_node_id(kafka_protocol::messages::BrokerId(-1))
                             .with_port(-1)
                     })
@@ -379,13 +405,15 @@ pub(super) fn deny_entire_request(req: &KafkaRequest, code: i16) -> KafkaRespons
                         .with_coordinators(coords),
                 )
             } else {
-                KafkaResponseBody::FindCoordinator(
-                    FindCoordinatorResponse::default()
-                        .with_throttle_time_ms(0)
-                        .with_error_code(code)
-                        .with_node_id(kafka_protocol::messages::BrokerId(-1))
-                        .with_port(-1),
-                )
+                let mut resp = FindCoordinatorResponse::default()
+                    .with_throttle_time_ms(0)
+                    .with_error_code(code)
+                    .with_node_id(kafka_protocol::messages::BrokerId(-1))
+                    .with_port(-1);
+                if v >= 1 {
+                    resp = resp.with_error_message(Some(deny_message(code)));
+                }
+                KafkaResponseBody::FindCoordinator(resp)
             }
         }
         KafkaRequestBody::JoinGroup(_) => KafkaResponseBody::JoinGroup(

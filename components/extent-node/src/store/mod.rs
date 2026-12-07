@@ -868,7 +868,7 @@ impl RequestHandler for ExtentNodeStore {
             }
             _ => Some(Frame::error_from_request(
                 &frame,
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 "unsupported opcode",
                 ExtentId(0),
             )),

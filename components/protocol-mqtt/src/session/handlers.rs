@@ -1,5 +1,6 @@
 //! Inbound packet handlers (PUBLISH, QoS 1/2 ACKs, SUBSCRIBE, UNSUBSCRIBE) and outbound delivery.
 
+use std::io::Result;
 use std::sync::atomic::Ordering;
 
 use broker_core::publish::MqttPublishInput;
@@ -8,11 +9,12 @@ use broker_core::security::{AclOperation, AclResource, AuditEvent, AuditOutcome,
 use common::types::StreamId;
 use kv_store::KvWriteOp;
 use log::warn;
+use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use crate::codec::{
     AckPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, SubAckPacket,
-    SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason, write_packet,
+    SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason, write_packet_with_policy,
 };
 use crate::keys::{CursorState, DurableSub, InflightIn, InflightOut, InflightStep};
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
@@ -26,7 +28,22 @@ pub(super) enum InboundAction {
     CloseAbrupt,
 }
 
-pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
+async fn send_session_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &SessionState,
+    packet: &Packet,
+) -> Result<()> {
+    write_packet_with_policy(
+        writer,
+        state.version,
+        packet,
+        state.request_problem_information,
+        state.peer_max_packet_size,
+    )
+    .await
+}
+
+pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
@@ -35,7 +52,7 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
 ) -> InboundAction {
     match pkt {
         Packet::PingReq => {
-            if write_packet(writer, state.version, &Packet::PingResp)
+            if send_session_packet(writer, state, &Packet::PingResp)
                 .await
                 .is_err()
             {
@@ -73,13 +90,14 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                     let ack = AckPacket {
                         packet_id: pid,
                         reason_code: reason::TOPIC_NAME_INVALID,
+                        reason_string: Some(format!("invalid topic name '{}'", p.topic)),
                     };
                     let resp = if p.qos == QoS::AtLeastOnce {
                         Packet::PubAck(ack)
                     } else {
                         Packet::PubRec(ack)
                     };
-                    let _ = write_packet(writer, state.version, &resp).await;
+                    let _ = send_session_packet(writer, state, &resp).await;
                 }
                 return InboundAction::Continue;
             }
@@ -112,13 +130,17 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                         let ack = AckPacket {
                             packet_id: pid,
                             reason_code: reason::NOT_AUTHORIZED,
+                            reason_string: Some(format!(
+                                "not authorized to publish to topic '{}'",
+                                p.topic
+                            )),
                         };
                         let resp = if p.qos == QoS::AtLeastOnce {
                             Packet::PubAck(ack)
                         } else {
                             Packet::PubRec(ack)
                         };
-                        let _ = write_packet(writer, state.version, &resp).await;
+                        let _ = send_session_packet(writer, state, &resp).await;
                     } else {
                         // MQTT 3.1.1 PUBACK/PUBREC has no reason code; disconnect unauthorized publisher.
                         return InboundAction::CloseAbrupt;
@@ -158,7 +180,7 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                     let topic_for_ret = p.topic.clone();
                     let payload_for_ret = p.payload.clone();
                     let meta_for_ret = meta.clone();
-                    let rc = match rt
+                    let (rc, reason_str) = match rt
                         .ctx
                         .publish_router
                         .publish_mqtt(MqttPublishInput {
@@ -176,22 +198,29 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                                     .await
                             {
                                 warn!("mqtt retained put failed on '{topic_for_ret}': {e}");
-                                reason::UNSPECIFIED_ERROR
+                                (
+                                    reason::UNSPECIFIED_ERROR,
+                                    Some(format!("failed to persist retained message: {e}")),
+                                )
                             } else {
-                                reason::SUCCESS
+                                (reason::SUCCESS, None)
                             }
                         }
                         Err(e) => {
                             warn!("mqtt QoS 1 publish failed: {e}");
-                            reason::UNSPECIFIED_ERROR
+                            (
+                                reason::UNSPECIFIED_ERROR,
+                                Some(format!("publish failed: {e}")),
+                            )
                         }
                     };
-                    if write_packet(
+                    if send_session_packet(
                         writer,
-                        state.version,
+                        state,
                         &Packet::PubAck(AckPacket {
                             packet_id: pid,
                             reason_code: rc,
+                            reason_string: reason_str,
                         }),
                     )
                     .await
@@ -206,12 +235,15 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                     // MQTT-009: Check dedup marker with explicit error propagation, and reserve
                     // the dedup marker BEFORE appending so a failed KV write never causes a
                     // duplicate LakeStream append on retry.
-                    let rc = match rt.ctx.kv.get(&q2_key).await {
+                    let (rc, reason_str) = match rt.ctx.kv.get(&q2_key).await {
                         Err(e) => {
                             warn!("mqtt QoS 2 dedup get failed for '{}': {e}", state.client_id);
-                            reason::UNSPECIFIED_ERROR
+                            (
+                                reason::UNSPECIFIED_ERROR,
+                                Some(format!("QoS 2 deduplication lookup failed: {e}")),
+                            )
                         }
-                        Ok(Some(_)) => reason::SUCCESS,
+                        Ok(Some(_)) => (reason::SUCCESS, None),
                         Ok(None) => {
                             let pending_marker = InflightIn {
                                 stream_id: StreamId(0),
@@ -222,7 +254,10 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                                 rt.ctx.kv.put(q2_key.clone(), pending_marker.encode()).await
                             {
                                 warn!("mqtt QoS 2 dedup marker put failed: {e}");
-                                reason::UNSPECIFIED_ERROR
+                                (
+                                    reason::UNSPECIFIED_ERROR,
+                                    Some(format!("QoS 2 deduplication write failed: {e}")),
+                                )
                             } else {
                                 let topic_for_ret = p.topic.clone();
                                 let payload_for_ret = p.payload.clone();
@@ -260,24 +295,28 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                                                 "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
                                             );
                                         }
-                                        reason::SUCCESS
+                                        (reason::SUCCESS, None)
                                     }
                                     Err(e) => {
                                         // Roll back pending dedup marker because append did not succeed.
                                         let _ = rt.ctx.kv.delete(&q2_key).await;
                                         warn!("mqtt QoS 2 publish failed: {e}");
-                                        reason::UNSPECIFIED_ERROR
+                                        (
+                                            reason::UNSPECIFIED_ERROR,
+                                            Some(format!("publish failed: {e}")),
+                                        )
                                     }
                                 }
                             }
                         }
                     };
-                    if write_packet(
+                    if send_session_packet(
                         writer,
-                        state.version,
+                        state,
                         &Packet::PubRec(AckPacket {
                             packet_id: pid,
                             reason_code: rc,
+                            reason_string: reason_str,
                         }),
                     )
                     .await
@@ -305,12 +344,13 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
                     )
                     .await;
             }
-            if write_packet(
+            if send_session_packet(
                 writer,
-                state.version,
+                state,
                 &Packet::PubRel(AckPacket {
                     packet_id: a.packet_id,
                     reason_code: reason::SUCCESS,
+                    reason_string: None,
                 }),
             )
             .await
@@ -326,17 +366,21 @@ pub(super) async fn handle_inbound_packet<W: tokio::io::AsyncWrite + Unpin>(
             if existed {
                 let _ = rt.ctx.kv.delete(&q2_key).await;
             }
-            let rc = if existed || state.version == ProtocolVersion::V311 {
-                reason::SUCCESS
+            let (rc, reason_str) = if existed || state.version == ProtocolVersion::V311 {
+                (reason::SUCCESS, None)
             } else {
-                reason::PACKET_IDENTIFIER_NOT_FOUND
+                (
+                    reason::PACKET_IDENTIFIER_NOT_FOUND,
+                    Some(format!("packet identifier {} not found", a.packet_id)),
+                )
             };
-            if write_packet(
+            if send_session_packet(
                 writer,
-                state.version,
+                state,
                 &Packet::PubComp(AckPacket {
                     packet_id: a.packet_id,
                     reason_code: rc,
+                    reason_string: reason_str,
                 }),
             )
             .await
@@ -401,7 +445,7 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
     }
 }
 
-async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
+async fn handle_subscribe<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
@@ -583,12 +627,19 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
         let _ = rt.ctx.kv.write_batch(kv_ops).await;
     }
 
-    write_packet(
+    let suback_reason_string = if reason_codes.iter().any(|&rc| rc >= 0x80) {
+        Some("one or more subscription filters were rejected".to_string())
+    } else {
+        None
+    };
+
+    send_session_packet(
         writer,
-        state.version,
+        state,
         &Packet::SubAck(SubAckPacket {
             packet_id: pkt.packet_id,
             reason_codes,
+            reason_string: suback_reason_string,
         }),
     )
     .await?;
@@ -619,7 +670,7 @@ async fn handle_subscribe<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn handle_unsubscribe<W: tokio::io::AsyncWrite + Unpin>(
+async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
@@ -642,18 +693,19 @@ async fn handle_unsubscribe<W: tokio::io::AsyncWrite + Unpin>(
     if !kv_ops.is_empty() {
         let _ = rt.ctx.kv.write_batch(kv_ops).await;
     }
-    write_packet(
+    send_session_packet(
         writer,
-        state.version,
+        state,
         &Packet::UnsubAck(UnsubAckPacket {
             packet_id: pkt.packet_id,
             reason_codes,
+            reason_string: None,
         }),
     )
     .await
 }
 
-pub(super) async fn send_outbound_delivery<W: tokio::io::AsyncWrite + Unpin>(
+pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
@@ -719,7 +771,7 @@ pub(super) async fn send_outbound_delivery<W: tokio::io::AsyncWrite + Unpin>(
         payload: delivery.payload,
         properties: props,
     });
-    write_packet(writer, state.version, &pkt).await?;
+    send_session_packet(writer, state, &pkt).await?;
     rt.ctx
         .metrics
         .mqtt_publishes_out_total

@@ -117,6 +117,10 @@ fn encode_connect(c: &ConnectPacket, dst: &mut BytesMut) {
             props.put_u8(prop_id::TOPIC_ALIAS_MAXIMUM);
             props.put_u16(c.topic_alias_maximum);
         }
+        if !c.request_problem_information {
+            props.put_u8(prop_id::REQUEST_PROBLEM_INFORMATION);
+            props.put_u8(0);
+        }
         for (k, v) in &c.user_properties {
             props.put_u8(prop_id::USER_PROPERTY);
             write_str(k, &mut props);
@@ -203,6 +207,12 @@ fn encode_connack(version: ProtocolVersion, c: &ConnAckPacket, dst: &mut BytesMu
             props.put_u8(prop_id::TOPIC_ALIAS_MAXIMUM);
             props.put_u16(tam);
         }
+        if let Some(ref rs) = c.reason_string
+            && !rs.is_empty()
+        {
+            props.put_u8(prop_id::REASON_STRING);
+            write_str(rs, &mut props);
+        }
         props.put_u8(prop_id::RETAIN_AVAILABLE);
         props.put_u8(u8::from(c.retain_available));
         props.put_u8(prop_id::WILDCARD_SUBSCRIPTION_AVAILABLE);
@@ -275,13 +285,23 @@ fn encode_publish(version: ProtocolVersion, p: &PublishPacket, dst: &mut BytesMu
 }
 
 fn encode_ack(fixed: u8, version: ProtocolVersion, a: &AckPacket, dst: &mut BytesMut) {
-    dst.put_u8(fixed);
-    if version == ProtocolVersion::V5 && a.reason_code != 0x00 {
-        dst.put_u8(4);
-        dst.put_u16(a.packet_id);
-        dst.put_u8(a.reason_code);
-        dst.put_u8(0); // property length = 0
+    let has_reason_str = a.reason_string.as_deref().is_some_and(|s| !s.is_empty());
+    if version == ProtocolVersion::V5 && (a.reason_code != 0x00 || has_reason_str) {
+        let mut body = BytesMut::with_capacity(8);
+        body.put_u16(a.packet_id);
+        body.put_u8(a.reason_code);
+        let mut props = BytesMut::new();
+        if let Some(ref rs) = a.reason_string
+            && !rs.is_empty()
+        {
+            props.put_u8(prop_id::REASON_STRING);
+            write_str(rs, &mut props);
+        }
+        write_varint(props.len(), &mut body);
+        body.extend_from_slice(&props);
+        finish_frame(fixed, &body, dst);
     } else {
+        dst.put_u8(fixed);
         dst.put_u8(2);
         dst.put_u16(a.packet_id);
     }
@@ -320,7 +340,15 @@ fn encode_suback(version: ProtocolVersion, s: &SubAckPacket, dst: &mut BytesMut)
     let mut body = BytesMut::with_capacity(4 + s.reason_codes.len());
     body.put_u16(s.packet_id);
     if version == ProtocolVersion::V5 {
-        body.put_u8(0); // 0 properties
+        let mut props = BytesMut::new();
+        if let Some(ref rs) = s.reason_string
+            && !rs.is_empty()
+        {
+            props.put_u8(prop_id::REASON_STRING);
+            write_str(rs, &mut props);
+        }
+        write_varint(props.len(), &mut body);
+        body.extend_from_slice(&props);
     }
     body.extend_from_slice(&s.reason_codes);
     finish_frame(0x90, &body, dst);
@@ -342,31 +370,46 @@ fn encode_unsuback(version: ProtocolVersion, u: &UnsubAckPacket, dst: &mut Bytes
     let mut body = BytesMut::with_capacity(4 + u.reason_codes.len());
     body.put_u16(u.packet_id);
     if version == ProtocolVersion::V5 {
-        body.put_u8(0); // 0 properties
+        let mut props = BytesMut::new();
+        if let Some(ref rs) = u.reason_string
+            && !rs.is_empty()
+        {
+            props.put_u8(prop_id::REASON_STRING);
+            write_str(rs, &mut props);
+        }
+        write_varint(props.len(), &mut body);
+        body.extend_from_slice(&props);
         body.extend_from_slice(&u.reason_codes);
     }
     finish_frame(0xB0, &body, dst);
 }
 
 fn encode_disconnect(version: ProtocolVersion, d: &DisconnectPacket, dst: &mut BytesMut) {
-    dst.put_u8(0xE0);
     if version == ProtocolVersion::V311 {
+        dst.put_u8(0xE0);
         dst.put_u8(0);
         return;
     }
-    if d.reason_code == 0x00 && d.session_expiry_interval.is_none() {
+    let has_reason_str = d.reason_string.as_deref().is_some_and(|s| !s.is_empty());
+    if d.reason_code == 0x00 && d.session_expiry_interval.is_none() && !has_reason_str {
+        dst.put_u8(0xE0);
         dst.put_u8(0);
         return;
     }
     let mut body = BytesMut::with_capacity(8);
     body.put_u8(d.reason_code);
+    let mut props = BytesMut::new();
     if let Some(exp) = d.session_expiry_interval {
-        body.put_u8(5);
-        body.put_u8(prop_id::SESSION_EXPIRY_INTERVAL);
-        body.put_u32(exp);
-    } else {
-        body.put_u8(0);
+        props.put_u8(prop_id::SESSION_EXPIRY_INTERVAL);
+        props.put_u32(exp);
     }
-    write_varint(body.len(), dst);
-    dst.extend_from_slice(&body);
+    if let Some(ref rs) = d.reason_string
+        && !rs.is_empty()
+    {
+        props.put_u8(prop_id::REASON_STRING);
+        write_str(rs, &mut props);
+    }
+    write_varint(props.len(), &mut body);
+    body.extend_from_slice(&props);
+    finish_frame(0xE0, &body, dst);
 }

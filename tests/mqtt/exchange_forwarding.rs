@@ -43,6 +43,7 @@ fn connect_v5(client_id: &str) -> Packet {
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     })
 }
@@ -210,6 +211,7 @@ async fn shared_stream_qos0_1_2_immediate_cross_broker_fetch_wakeup() {
         .send(&Packet::PubRel(AckPacket {
             packet_id: 11,
             reason_code: 0,
+            reason_string: None,
         }))
         .await;
     assert!(matches!(
@@ -347,6 +349,7 @@ async fn exchange_multi_filter_dedup_parallel_fanout_and_partition_keys() {
         .send(&Packet::PubRel(AckPacket {
             packet_id: 2,
             reason_code: 0,
+            reason_string: None,
         }))
         .await;
     assert!(matches!(

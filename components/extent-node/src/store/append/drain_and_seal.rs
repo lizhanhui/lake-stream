@@ -117,7 +117,7 @@ impl ExtentNodeStore {
                                     job.stream_id,
                                     job.epoch,
                                     ExtentId(0),
-                                    ErrorCode::InternalError,
+                                    ErrorCode::PayloadTooLarge,
                                     "payload exceeds extent capacity after seal and retry",
                                 );
                                 if let Some(ref tx) = job.response_tx {

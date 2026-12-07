@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::errors::{InternalSnafu, StorageError};
+use common::errors::StorageError;
 use common::types::{
     Epoch, ErrorCode, ExtentId, IsolateMode, IsolateNodeResult, NodeState, ReplicaDetail, StreamId,
 };
@@ -154,7 +154,7 @@ impl StreamManagerStore {
             _ => {
                 return Frame::error_from_request(
                     &frame,
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "invalid DescribeNode frame",
                     ExtentId(0),
                 );
@@ -169,7 +169,7 @@ impl StreamManagerStore {
                 {
                     return Frame::describe_node_resp_error(
                         request_id,
-                        ErrorCode::InternalError,
+                        ErrorCode::UnknownNode,
                         &format!("extent node '{t}' not found"),
                     );
                 }
@@ -354,14 +354,14 @@ impl StreamManagerStore {
     ) -> Result<IsolateNodeResult, StorageError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Err(InternalSnafu {
+            return Err(common::errors::InvalidRequestSnafu {
                 message: "isolate_node target must not be empty",
             }
             .build());
         }
 
         let resolved = self.store.resolve_node(trimmed).await?.ok_or_else(|| {
-            InternalSnafu {
+            common::errors::UnknownNodeSnafu {
                 message: format!("extent node '{trimmed}' not found"),
             }
             .build()
@@ -715,7 +715,7 @@ impl StreamManagerStore {
             _ => {
                 return Frame::error_from_request(
                     &frame,
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "invalid IsolateNode frame",
                     ExtentId(0),
                 );
@@ -726,7 +726,7 @@ impl StreamManagerStore {
             Ok(result) => Frame::new(VariableHeader::IsolateNodeResp { request_id, result }, None),
             Err(e) => {
                 warn!("isolate_node('{target}', {mode}) failed: {e}");
-                Frame::isolate_node_resp_error(request_id, ErrorCode::InternalError, &e.to_string())
+                Frame::isolate_node_resp_error(request_id, e.wire_error_code(), &e.to_string())
             }
         }
     }
@@ -738,7 +738,7 @@ impl StreamManagerStore {
             _ => {
                 return Frame::error_from_request(
                     &frame,
-                    ErrorCode::InternalError,
+                    ErrorCode::InvalidRequest,
                     "invalid UnisolateNode frame",
                     ExtentId(0),
                 );
@@ -749,7 +749,7 @@ impl StreamManagerStore {
         if trimmed.is_empty() {
             return Frame::unisolate_node_resp_error(
                 request_id,
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 "unisolate_node target must not be empty",
             );
         }
@@ -759,7 +759,7 @@ impl StreamManagerStore {
             Ok(None) => {
                 return Frame::unisolate_node_resp_error(
                     request_id,
-                    ErrorCode::InternalError,
+                    ErrorCode::UnknownNode,
                     &format!("extent node '{trimmed}' not found"),
                 );
             }

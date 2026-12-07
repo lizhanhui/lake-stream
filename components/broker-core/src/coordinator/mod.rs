@@ -95,7 +95,7 @@ impl GroupCoordinator {
                                     snap.group_id
                                 );
                                 if let Some(mut evicted) = bg_groups.lock().remove(&snap.group_id) {
-                                    evicted.fail_all_waiters(ERR_UNKNOWN_SERVER_ERROR);
+                                    evicted.fail_all_waiters(ERR_NOT_COORDINATOR);
                                 }
                                 bg_persist.lock().remove(&snap.group_id);
                             }

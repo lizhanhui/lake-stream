@@ -192,7 +192,7 @@ impl StreamManagerStore {
                 _ => {
                     return Frame::error_from_request(
                         &frame,
-                        ErrorCode::InternalError,
+                        ErrorCode::InvalidRequest,
                         "invalid CreateStream frame",
                         ExtentId(0),
                     );
@@ -205,7 +205,7 @@ impl StreamManagerStore {
         if replication_factor == 0 {
             return Frame::error_from_request(
                 &frame,
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 "replication_factor must be >= 1",
                 ExtentId(0),
             );
@@ -228,7 +228,7 @@ impl StreamManagerStore {
         {
             return Frame::error_from_request(
                 &frame,
-                ErrorCode::InternalError,
+                ErrorCode::InvalidRequest,
                 &format!(
                     "invalid extent capacity bounds: min={min_capacity}, max={max_capacity} (must satisfy {} <= min <= max <= {})",
                     common::config::MIN_EXTENT_CAPACITY_FLOOR,
@@ -360,12 +360,7 @@ impl StreamManagerStore {
             ),
             Err(e) => {
                 error!("create_stream failed: {e}");
-                Frame::error_from_request(
-                    &frame,
-                    ErrorCode::InternalError,
-                    &e.to_string(),
-                    ExtentId(0),
-                )
+                Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
             }
         }
     }

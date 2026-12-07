@@ -717,3 +717,30 @@ fn read_resp_with_count() {
         other => panic!("expected ReadResp, got {other:?}"),
     }
 }
+
+#[test]
+fn typed_error_codes_round_trip() {
+    let cases = [
+        (ErrorCode::InvalidRequest, "invalid request"),
+        (ErrorCode::PayloadTooLarge, "payload too large"),
+        (ErrorCode::ResourceExhausted, "memory budget exceeded"),
+        (ErrorCode::NodeShuttingDown, "node shutting down"),
+        (ErrorCode::UnknownNode, "node not found"),
+    ];
+    for (idx, (code, msg)) in cases.into_iter().enumerate() {
+        let frame = Frame::append_ack_error(
+            100 + idx as u32,
+            StreamId(7),
+            Epoch(2),
+            ExtentId(3),
+            code,
+            msg,
+        );
+        let mut buf = BytesMut::new();
+        frame.encode(&mut buf);
+        let decoded = Frame::decode(&mut buf).unwrap().unwrap();
+        assert!(decoded.is_error_response());
+        assert_eq!(decoded.error_code(), code as u16);
+        assert_eq!(decoded.error_message(), msg);
+    }
+}

@@ -387,6 +387,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     }))
     .await;
@@ -441,6 +442,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -492,6 +494,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     }))
     .await;
@@ -511,6 +514,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
                     c2.send(&Packet::PubAck(AckPacket {
                         packet_id: pid,
                         reason_code: 0,
+                        reason_string: None,
                     }))
                     .await;
                 }
@@ -547,6 +551,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -593,6 +598,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -625,6 +631,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -679,6 +686,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -716,6 +724,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -758,6 +767,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
@@ -842,6 +852,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     }))
     .await;
@@ -875,6 +886,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         receive_maximum: None,
         maximum_packet_size: None,
         topic_alias_maximum: 0,
+        request_problem_information: true,
         user_properties: Vec::new(),
     }))
     .await;
@@ -896,6 +908,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
     q2_b.send(&Packet::PubRel(AckPacket {
         packet_id: 17,
         reason_code: 0,
+        reason_string: None,
     }))
     .await;
     assert!(matches!(
@@ -930,6 +943,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
+            request_problem_information: true,
             user_properties: Vec::new(),
         }))
         .await;
