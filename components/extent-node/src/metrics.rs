@@ -119,7 +119,7 @@ pub struct ResourceMetricsSnapshot {
 
 /// Reusable `sysinfo::System` sampler for host/process memory and CPU utilization.
 pub struct ResourceSampler {
-    sys: Mutex<System>,
+    sys: Mutex<Option<System>>,
     pid: Pid,
 }
 
@@ -137,16 +137,23 @@ pub struct SystemSample {
 impl ResourceSampler {
     pub fn new() -> Self {
         let pid = sysinfo::get_current_pid().unwrap_or(Pid::from_u32(std::process::id()));
-        let mut sys = System::new_with_specifics(
+        let sys = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_memory(MemoryRefreshKind::everything())
                 .with_cpu(CpuRefreshKind::everything()),
-        );
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing().with_memory().with_cpu(),
-        );
+        )
+        .map(|mut sys| {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_memory().with_cpu(),
+            );
+            sys
+        })
+        .map_err(|error| {
+            log::warn!("failed to initialize system resource sampler: {error}");
+        })
+        .ok();
         Self {
             sys: Mutex::new(sys),
             pid,
@@ -155,7 +162,13 @@ impl ResourceSampler {
 
     /// Sample host/process memory and CPU utilization.
     pub fn sample(&self) -> SystemSample {
-        let mut sys = self.sys.lock();
+        let mut guard = self.sys.lock();
+        let Some(sys) = guard.as_mut() else {
+            return SystemSample {
+                cpu_cores: 1,
+                ..SystemSample::default()
+            };
+        };
         sys.refresh_memory();
         sys.refresh_cpu_usage();
         sys.refresh_processes_specifics(

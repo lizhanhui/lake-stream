@@ -71,7 +71,13 @@ impl ExtentNode {
     /// Query available and total system memory via sysinfo.
     pub(crate) fn get_memory_info() -> (u64, u64) {
         use sysinfo::System;
-        let mut sys = System::new();
+        let mut sys = match System::new() {
+            Ok(sys) => sys,
+            Err(error) => {
+                log::warn!("failed to initialize system memory information: {error}");
+                return (0, 0);
+            }
+        };
         sys.refresh_memory();
         (sys.available_memory(), sys.total_memory())
     }

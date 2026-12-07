@@ -7,6 +7,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
+#[test]
+fn unavailable_system_sampler_returns_empty_metrics() {
+    let sampler = ResourceSampler {
+        sys: Mutex::new(None),
+        pid: Pid::from_u32(std::process::id()),
+    };
+    let sample = sampler.sample();
+    assert_eq!(sample.host_memory_total_bytes, 0);
+    assert_eq!(sample.host_memory_available_bytes, 0);
+    assert_eq!(sample.process_rss_bytes, 0);
+    assert_eq!(sample.cpu_cores, 1);
+    assert_eq!(sample.host_cpu_usage_ratio, 0.0);
+    assert_eq!(sample.process_cpu_usage_ratio, 0.0);
+}
+
 #[tokio::test]
 async fn collect_and_serve_prometheus_metrics_endpoint() {
     let mut store = ExtentNodeStore::new();
