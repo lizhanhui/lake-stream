@@ -125,7 +125,7 @@ pub enum StorageError {
     },
 
     // ── Database errors (wraps sqlx::Error) ──────────────────────────────
-    #[snafu(display("database error: {message}"))]
+    #[snafu(display("database error: {message}: {error}"))]
     Database {
         message: String,
         #[snafu(source)]

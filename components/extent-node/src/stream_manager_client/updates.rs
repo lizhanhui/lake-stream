@@ -42,13 +42,17 @@ impl StreamManagerClient {
             let _ = shutdown_rx.await;
             return;
         }
+        const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
+        const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
         let mut addr_index: usize = 0;
+        let mut backoff = INITIAL_RECONNECT_BACKOFF;
         let mut pending_retry: std::collections::VecDeque<ExtentUpdate> =
             std::collections::VecDeque::new();
         let mut pending_barrier: Option<oneshot::Sender<()>> = None;
         let mut next_request_id: u32 = 1;
         loop {
             let addr = &stream_manager_addrs[addr_index % stream_manager_addrs.len()];
+            let mut session_connected = false;
             match Self::update_session(
                 &store,
                 &registration,
@@ -63,6 +67,7 @@ impl StreamManagerClient {
                 &mut pending_retry,
                 &mut pending_barrier,
                 &mut next_request_id,
+                &mut session_connected,
             )
             .await
             {
@@ -74,13 +79,19 @@ impl StreamManagerClient {
                     warn!("StreamManager update connection to {addr} failed: {e}");
                 }
             }
+            if session_connected {
+                backoff = INITIAL_RECONNECT_BACKOFF;
+            }
             addr_index += 1;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = tokio::time::sleep(backoff) => {}
                 _ = &mut shutdown_rx => {
                     info!("update loop received shutdown signal during reconnect wait");
                     return;
                 }
+            }
+            if !session_connected {
+                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
             }
         }
     }
@@ -104,6 +115,7 @@ impl StreamManagerClient {
         pending_retry: &mut std::collections::VecDeque<ExtentUpdate>,
         pending_barrier: &mut Option<oneshot::Sender<()>>,
         next_request_id: &mut u32,
+        session_connected: &mut bool,
     ) -> Result<(), StorageError> {
         const MAX_PENDING_RETRY: usize = 4096;
 
@@ -121,6 +133,7 @@ impl StreamManagerClient {
             )
             .await?
         };
+        *session_connected = true;
         info!("update connection established to StreamManager at {stream_manager_addr}");
 
         // Replay any critical updates that failed on the previous connection.
@@ -195,6 +208,28 @@ impl StreamManagerClient {
                         }
                     }
                     let _ = reply_tx.send(());
+                }
+                incoming = framed.next() => {
+                    match incoming {
+                        None => {
+                            return InternalSnafu {
+                                message: "StreamManager update connection closed while idle".to_string(),
+                            }
+                            .fail();
+                        }
+                        Some(Err(e)) => {
+                            return InternalSnafu {
+                                message: format!("StreamManager update connection error while idle: {e}"),
+                            }
+                            .fail();
+                        }
+                        Some(Ok(frame)) => {
+                            warn!(
+                                "unexpected unsolicited frame on SM update connection: {:?}",
+                                frame.opcode()
+                            );
+                        }
+                    }
                 }
                 _ = &mut *shutdown_rx => {
                     info!("update connection received shutdown signal; draining pending extent updates");
