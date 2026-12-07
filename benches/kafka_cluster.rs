@@ -58,88 +58,150 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 // -- AdminClient Topic Setup --------------------------------------------------
 
-async fn ensure_single_partition_topic(cfg: &BenchConfig) {
+async fn delete_all_topics(cfg: &BenchConfig, topics: &[String]) {
     let mut admin_props = HashMap::new();
     admin_props.insert("bootstrap.servers".into(), cfg.bootstrap_servers.clone());
     admin_props.insert("client.id".into(), "lake-stream-kafka-bench-admin".into());
+    admin_props.insert("request.timeout.ms".into(), "60000".into());
+    admin_props.insert("default.api.timeout.ms".into(), "120000".into());
     let admin = AdminClient::create(AdminClientConfig::new(&admin_props).expect("admin config"))
         .expect("create AdminClient");
 
-    if cfg.recreate_topic {
+    let t0 = Instant::now();
+    for chunk in topics.chunks(10) {
         match admin
-            .delete_topics_with_string_slice(std::slice::from_ref(&cfg.topic))
+            .delete_topics_with_string_slice(chunk)
             .all()
             .get()
             .await
         {
-            Ok(()) => {
-                info!("[setup] Deleted existing topic '{}'", cfg.topic);
-                sleep(Duration::from_millis(200)).await;
-            }
+            Ok(()) => {}
             Err(e) if e.is_unknown_topic_or_partition_error() => {}
             Err(e) => {
-                warn!("[setup] delete_topics '{}' returned: {e}", cfg.topic);
+                warn!("[cleanup] delete_topics chunk returned: {e}");
             }
         }
     }
+    info!(
+        "[cleanup] Deleted {} topic(s) in {:.2}s",
+        topics.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    admin.close().await;
+}
 
-    match admin
-        .create_topics(&[NewTopic::with_num_partitions_replication_factor(
-            &cfg.topic,
-            Some(1),
-            Some(cfg.replication_factor),
-        )])
-        .all()
-        .get()
-        .await
-    {
-        Ok(()) => {
-            info!(
-                "[setup] Created topic '{}' (partitions=1, RF={})",
-                cfg.topic, cfg.replication_factor
-            );
+async fn ensure_topics(cfg: &BenchConfig) {
+    let topics = cfg.topic_names();
+    let mut admin_props = HashMap::new();
+    admin_props.insert("bootstrap.servers".into(), cfg.bootstrap_servers.clone());
+    admin_props.insert("client.id".into(), "lake-stream-kafka-bench-admin".into());
+    admin_props.insert("request.timeout.ms".into(), "60000".into());
+    admin_props.insert("default.api.timeout.ms".into(), "120000".into());
+    let admin = AdminClient::create(AdminClientConfig::new(&admin_props).expect("admin config"))
+        .expect("create AdminClient");
+
+    if cfg.recreate_topic {
+        for chunk in topics.chunks(10) {
+            match admin
+                .delete_topics_with_string_slice(chunk)
+                .all()
+                .get()
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.is_unknown_topic_or_partition_error() => {}
+                Err(e) => {
+                    warn!("[setup] delete_topics chunk returned: {e}");
+                }
+            }
         }
-        Err(e) if e.is_topic_exists_error() => {
-            info!(
-                "[setup] Reusing existing topic '{}' (set BENCH_RECREATE_TOPIC=1 to reset)",
-                cfg.topic
-            );
-        }
-        Err(e) => {
-            panic!("AdminClient create_topics '{}' failed: {e}", cfg.topic);
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let t0 = Instant::now();
+    let mut created = 0usize;
+    let mut reused = 0usize;
+    for chunk in topics.chunks(5) {
+        let new_topics: Vec<NewTopic> = chunk
+            .iter()
+            .map(|name| {
+                NewTopic::with_num_partitions_replication_factor(
+                    name,
+                    Some(cfg.num_partitions),
+                    Some(cfg.replication_factor),
+                )
+            })
+            .collect();
+        match admin.create_topics(&new_topics).all().get().await {
+            Ok(()) => created += chunk.len(),
+            Err(e) if e.is_topic_exists_error() => reused += chunk.len(),
+            Err(e) => {
+                panic!("AdminClient create_topics failed: {e}");
+            }
         }
     }
+    info!(
+        "[setup] Ready {} topic(s) × {} partition(s) = {} total partitions (RF={}, created={}, reused={}, elapsed={:.2}s)",
+        topics.len(),
+        cfg.num_partitions,
+        cfg.total_partitions(),
+        cfg.replication_factor,
+        created,
+        reused,
+        t0.elapsed().as_secs_f64()
+    );
 
     admin.close().await;
 }
 
 // -- Main ---------------------------------------------------------------------
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() {
+fn main() {
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 12))
+        .unwrap_or(8);
+    let worker_threads = std::env::var("BENCH_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    rt.block_on(async_main(worker_threads));
+}
+
+async fn async_main(worker_threads: usize) {
     lake_stream::telemetry::init_telemetry("kafka-cluster-bench", "info", "");
 
     let cfg = Arc::new(BenchConfig::from_env());
 
-    // -- 1. Ensure single-partition topic via AdminClient ---------------------
-    ensure_single_partition_topic(&cfg).await;
+    // -- 1. Ensure topics & partitions via AdminClient ------------------------
+    ensure_topics(&cfg).await;
     info!(
-        "[setup] Bootstrap={} topic='{}' mode={} (confluent-kafka)",
+        "[setup] Bootstrap={} topics={}x{}p mode={} workers={} sticky_burst={} (confluent-kafka)",
         cfg.bootstrap_servers,
-        cfg.topic,
-        cfg.mode.as_str()
+        cfg.num_topics,
+        cfg.num_partitions,
+        cfg.mode.as_str(),
+        worker_threads,
+        cfg.sticky_burst,
     );
     match cfg.duration {
         Some(d) => info!("[setup] Running for {}s", d.as_secs()),
         None => info!("[setup] Running indefinitely (BENCH_DURATION_SECS=0)"),
     }
 
-    // -- 2. Shared counters ---------------------------------------------------
-    let produce_counters = Arc::new(RoleCounters::new(false));
-    let consume_counters = Arc::new(RoleCounters::new(cfg.embed_e2e()));
-
+    // -- 2. Shared counters (sharded per worker to eliminate Mutex contention) -
+    let active_consumers = cfg.active_consumers();
+    let produce_counters = Arc::new(RoleCounters::new(cfg.num_producers, false));
+    let consume_counters = Arc::new(RoleCounters::new(active_consumers, cfg.embed_e2e()));
     let consumer_ready = if cfg.mode == BenchMode::Both {
-        Some(Arc::new(Barrier::new(cfg.num_consumers + 1)))
+        Some(Arc::new(Barrier::new(active_consumers + 1)))
     } else {
         None
     };
@@ -150,7 +212,7 @@ async fn main() {
     let mut producer_handles = Vec::new();
 
     if cfg.mode.runs_consumer() {
-        for consumer_id in 0..cfg.num_consumers {
+        for consumer_id in 0..active_consumers {
             let cfg = Arc::clone(&cfg);
             let counters = Arc::clone(&consume_counters);
             let ready = consumer_ready.clone();
@@ -160,7 +222,7 @@ async fn main() {
         }
 
         if let Some(ref barrier) = consumer_ready {
-            let _ = tokio::time::timeout(Duration::from_secs(10), barrier.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(60), barrier.wait()).await;
         }
     }
 
@@ -235,8 +297,13 @@ async fn main() {
     for h in consumer_handles {
         h.abort();
     }
+    // Wait briefly for producers to finish flushing/closing cleanly before topic deletion
+    // so background producer metadata retries cannot race with DeleteTopics.
     for h in producer_handles {
-        h.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
+    if cfg.delete_after {
+        delete_all_topics(&cfg, &cfg.topic_names()).await;
     }
     lake_stream::telemetry::shutdown_telemetry();
 }

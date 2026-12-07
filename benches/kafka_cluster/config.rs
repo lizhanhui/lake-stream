@@ -22,9 +22,12 @@ const DEFAULT_MAX_IN_FLIGHT_REQS: usize = 16;
 const DEFAULT_ACKS: &str = "all";
 const DEFAULT_COMPRESSION: &str = "none";
 const DEFAULT_FETCH_MAX_BYTES: usize = 1024 * 1024; // 1 MiB
+const DEFAULT_PARTITION_FETCH_MAX_BYTES: usize = 1024 * 1024; // 1 MiB (Kafka default)
 const DEFAULT_FETCH_MIN_BYTES: usize = 1;
 const DEFAULT_FETCH_MAX_WAIT_MS: u64 = 50;
 const DEFAULT_MAX_POLL_RECORDS: usize = 4096;
+const DEFAULT_NUM_TOPICS: usize = 1;
+const DEFAULT_NUM_PARTITIONS: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BenchMode {
@@ -55,6 +58,8 @@ impl BenchMode {
 pub(crate) struct BenchConfig {
     pub(crate) bootstrap_servers: String,
     pub(crate) topic: String,
+    pub(crate) num_topics: usize,
+    pub(crate) num_partitions: i32,
     pub(crate) mode: BenchMode,
     pub(crate) duration: Option<Duration>,
     pub(crate) replication_factor: i16,
@@ -62,16 +67,20 @@ pub(crate) struct BenchConfig {
     pub(crate) num_producers: usize,
     pub(crate) num_consumers: usize,
     pub(crate) pipeline_records: usize,
+    pub(crate) sticky_burst: usize,
     pub(crate) batch_bytes: usize,
     pub(crate) linger_ms: u64,
     pub(crate) max_in_flight_reqs: usize,
+    pub(crate) enable_idempotence: bool,
     pub(crate) acks: String,
     pub(crate) compression: String,
     pub(crate) fetch_max_bytes: usize,
+    pub(crate) partition_fetch_max_bytes: usize,
     pub(crate) fetch_min_bytes: usize,
     pub(crate) fetch_max_wait_ms: u64,
     pub(crate) max_poll_records: usize,
     pub(crate) recreate_topic: bool,
+    pub(crate) delete_after: bool,
     pub(crate) consume_loop: bool,
     pub(crate) run_id: u32,
 }
@@ -87,6 +96,18 @@ impl BenchConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_TOPIC.to_string());
+
+        let num_topics = std::env::var("BENCH_TOPICS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_NUM_TOPICS);
+
+        let num_partitions = std::env::var("BENCH_PARTITIONS")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_NUM_PARTITIONS);
 
         let mode = match std::env::var("BENCH_MODE")
             .unwrap_or_else(|_| "both".to_string())
@@ -145,6 +166,19 @@ impl BenchConfig {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_BATCH_BYTES);
 
+        // Batch-aligned sticky burst per partition (mirrors Kafka's UniformStickyPartitioner)
+        // so high-partition runs fill full `batch.size` batches instead of 1-record micro-batches.
+        let default_sticky_burst = if batch_bytes > 1 && payload_bytes > 0 {
+            (batch_bytes / payload_bytes).max(1)
+        } else {
+            1
+        };
+        let sticky_burst = std::env::var("BENCH_STICKY_BURST")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default_sticky_burst);
+
         let linger_ms = std::env::var("BENCH_LINGER_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -188,6 +222,12 @@ impl BenchConfig {
             .filter(|&n| n >= 1024)
             .unwrap_or(DEFAULT_FETCH_MAX_BYTES);
 
+        let partition_fetch_max_bytes = std::env::var("BENCH_PARTITION_FETCH_MAX_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1024)
+            .unwrap_or_else(|| DEFAULT_PARTITION_FETCH_MAX_BYTES.min(fetch_max_bytes));
+
         let fetch_min_bytes = std::env::var("BENCH_FETCH_MIN_BYTES")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -204,7 +244,11 @@ impl BenchConfig {
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_MAX_POLL_RECORDS);
 
+        let default_idempotence = max_in_flight_reqs <= 5 && (acks == "all" || acks == "-1");
+        let enable_idempotence = parse_bool_env("BENCH_ENABLE_IDEMPOTENCE", default_idempotence);
+
         let recreate_topic = parse_bool_env("BENCH_RECREATE_TOPIC", false);
+        let delete_after = parse_bool_env("BENCH_DELETE_AFTER", false);
         let consume_loop = parse_bool_env("BENCH_CONSUME_LOOP", mode == BenchMode::Consume);
 
         let now_nanos = SystemTime::now()
@@ -216,6 +260,8 @@ impl BenchConfig {
         Self {
             bootstrap_servers,
             topic,
+            num_topics,
+            num_partitions,
             mode,
             duration,
             replication_factor,
@@ -223,19 +269,41 @@ impl BenchConfig {
             num_producers,
             num_consumers,
             pipeline_records,
+            sticky_burst,
             batch_bytes,
             linger_ms,
             max_in_flight_reqs,
+            enable_idempotence,
             acks,
             compression,
             fetch_max_bytes,
+            partition_fetch_max_bytes,
             fetch_min_bytes,
             fetch_max_wait_ms,
             max_poll_records,
             recreate_topic,
+            delete_after,
             consume_loop,
             run_id,
         }
+    }
+
+    pub(crate) fn topic_names(&self) -> Vec<String> {
+        if self.num_topics == 1 {
+            vec![self.topic.clone()]
+        } else {
+            (0..self.num_topics)
+                .map(|i| format!("{}-t{i:03}", self.topic))
+                .collect()
+        }
+    }
+
+    pub(crate) fn total_partitions(&self) -> usize {
+        self.num_topics * (self.num_partitions as usize)
+    }
+
+    pub(crate) fn active_consumers(&self) -> usize {
+        self.num_consumers.min(self.total_partitions()).max(1)
     }
 
     pub(crate) fn embed_e2e(&self) -> bool {

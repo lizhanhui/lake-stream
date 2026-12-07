@@ -28,9 +28,10 @@ fn build_producer(
         "client.id".into(),
         format!("lake-stream-kafka-bench-p{producer_id}"),
     );
-    // Kafka requires max.in.flight.requests.per.connection <= 5 and acks=all for idempotence.
-    let enable_idempotence = cfg.max_in_flight_reqs <= 5 && (cfg.acks == "all" || cfg.acks == "-1");
-    props.insert("enable.idempotence".into(), enable_idempotence.to_string());
+    props.insert(
+        "enable.idempotence".into(),
+        cfg.enable_idempotence.to_string(),
+    );
     props.insert("acks".into(), cfg.acks.clone());
     props.insert("compression.type".into(), cfg.compression.clone());
     props.insert("batch.size".into(), cfg.batch_bytes.to_string());
@@ -60,6 +61,37 @@ pub(crate) async fn producer_task(
     let template = vec![0xABu8; cfg.payload_bytes];
     let payload_len = cfg.payload_bytes as u64;
     let embed_e2e = cfg.embed_e2e();
+    let topic_names = cfg.topic_names();
+    let total_parts = cfg.total_partitions();
+
+    // Shard disjoint topic-partitions across producers when `total_parts >= num_producers`
+    // so each producer's RecordAccumulator tracks `total_parts / num_producers` partitions
+    // instead of contending across all partitions on every producer.
+    let mut targets: Vec<(String, i32)> = Vec::new();
+    let mut owned_topics: Vec<String> = Vec::new();
+    let mut flat_idx = 0usize;
+    let shard_producers = total_parts >= cfg.num_producers;
+    for t in &topic_names {
+        let mut topic_used = false;
+        for p in 0..cfg.num_partitions {
+            if !shard_producers || (flat_idx % cfg.num_producers == producer_id) {
+                targets.push((t.clone(), p));
+                topic_used = true;
+            }
+            flat_idx += 1;
+        }
+        if topic_used {
+            owned_topics.push(t.clone());
+        }
+    }
+    let total_targets = targets.len();
+    let mut next_target = if shard_producers {
+        0
+    } else {
+        (producer_id * total_targets) / cfg.num_producers.max(1)
+    };
+    let sticky_burst = cfg.sticky_burst.max(1);
+    let mut burst_sent = 0usize;
     let mut backoff = Duration::from_millis(100);
     let max_backoff = Duration::from_secs(5);
 
@@ -79,15 +111,17 @@ pub(crate) async fn producer_task(
             }
         };
 
-        // Preload partition metadata so first-send latency excludes metadata fetch.
-        if let Err(e) = producer.partitions_for(&cfg.topic).await {
-            warn!("producer {producer_id}: metadata preload failed: {e}");
-            counters.record_error();
-            let _ = producer.close().await;
-            sleep(backoff).await;
-            backoff = (backoff * 2).min(max_backoff);
-            counters.record_reconnect();
-            continue 'outer;
+        // Preload partition metadata for owned topics so first-send latency excludes metadata fetch.
+        for t in &owned_topics {
+            if let Err(e) = producer.partitions_for(t).await {
+                warn!("producer {producer_id}: metadata preload failed for '{t}': {e}");
+                counters.record_error();
+                let _ = producer.close().await;
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+                counters.record_reconnect();
+                continue 'outer;
+            }
         }
 
         backoff = Duration::from_millis(100);
@@ -109,9 +143,20 @@ pub(crate) async fn producer_task(
                 template.clone()
             };
 
-            let rec =
-                ProducerRecord::with_partition_key(cfg.topic.clone(), Some(0), None, Some(value))
-                    .expect("valid ProducerRecord");
+            let (ref target_topic, target_partition) = targets[next_target];
+            burst_sent += 1;
+            if burst_sent >= sticky_burst {
+                burst_sent = 0;
+                next_target = (next_target + 1) % total_targets;
+            }
+
+            let rec = ProducerRecord::with_partition_key(
+                target_topic.clone(),
+                Some(target_partition),
+                None,
+                Some(value),
+            )
+            .expect("valid ProducerRecord");
 
             let started_at = Instant::now();
             let cb_counters = Arc::clone(&counters);
@@ -120,7 +165,7 @@ pub(crate) async fn producer_task(
                     warn!("producer {producer_id}: delivery error: {e}");
                     cb_counters.record_error();
                 } else {
-                    cb_counters.record_success(1, payload_len, started_at.elapsed());
+                    cb_counters.record_success(producer_id, 1, payload_len, started_at.elapsed());
                 }
                 drop(permit);
             });
@@ -172,7 +217,7 @@ fn build_consumer(
     props.insert("fetch.max.bytes".into(), cfg.fetch_max_bytes.to_string());
     props.insert(
         "max.partition.fetch.bytes".into(),
-        cfg.fetch_max_bytes.to_string(),
+        cfg.partition_fetch_max_bytes.to_string(),
     );
     props.insert(
         "fetch.max.wait.ms".into(),
@@ -193,7 +238,25 @@ pub(crate) async fn consumer_task(
     counters: Arc<RoleCounters>,
     mut ready_barrier: Option<Arc<Barrier>>,
 ) {
-    let tp = TopicPartition::new(cfg.topic.as_str(), 0);
+    let active_consumers = cfg.active_consumers();
+    let topic_names = cfg.topic_names();
+    let mut assigned_tps: Vec<TopicPartition> = Vec::new();
+    let mut flat_idx = 0usize;
+    for t in &topic_names {
+        for p in 0..cfg.num_partitions {
+            if flat_idx % active_consumers == consumer_id {
+                assigned_tps.push(TopicPartition::new(t.as_str(), p));
+            }
+            flat_idx += 1;
+        }
+    }
+    if assigned_tps.is_empty() {
+        if let Some(b) = ready_barrier.take() {
+            let _ = b.wait().await;
+        }
+        return;
+    }
+
     let expected_run_id = if cfg.embed_e2e() {
         Some(cfg.run_id)
     } else {
@@ -219,7 +282,7 @@ pub(crate) async fn consumer_task(
             }
         };
 
-        if let Err(e) = consumer.assign(vec![tp.clone()]).await {
+        if let Err(e) = consumer.assign(assigned_tps.clone()).await {
             warn!("consumer {consumer_id}: assign failed: {e}");
             counters.record_error();
             let _ = consumer.close().await;
@@ -230,8 +293,8 @@ pub(crate) async fn consumer_task(
         }
 
         let seek_res = match cfg.mode {
-            BenchMode::Both => consumer.seek_to_end(std::slice::from_ref(&tp)).await,
-            BenchMode::Consume => consumer.seek_to_beginning(std::slice::from_ref(&tp)).await,
+            BenchMode::Both => consumer.seek_to_end(&assigned_tps).await,
+            BenchMode::Consume => consumer.seek_to_beginning(&assigned_tps).await,
             BenchMode::Produce => Ok(()),
         };
         if let Err(e) = seek_res {
@@ -244,39 +307,35 @@ pub(crate) async fn consumer_task(
             continue 'outer;
         }
 
-        // Force eager offset resolution before releasing the startup barrier in `both` mode.
-        let initial_pos = match consumer.position(&tp).await {
-            Ok(pos) => pos,
-            Err(e) => {
-                warn!("consumer {consumer_id}: initial position failed: {e}");
-                counters.record_error();
-                let _ = consumer.close().await;
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(max_backoff);
-                counters.record_reconnect();
-                continue 'outer;
+        // Force eager offset resolution for all assigned partitions before releasing the startup barrier.
+        let mut initial_positions: HashMap<TopicPartition, i64> =
+            HashMap::with_capacity(assigned_tps.len());
+        for tp in &assigned_tps {
+            match consumer.position(tp).await {
+                Ok(pos) => {
+                    initial_positions.insert(tp.clone(), pos);
+                }
+                Err(e) => {
+                    warn!("consumer {consumer_id}: initial position failed for {tp:?}: {e}");
+                    counters.record_error();
+                    let _ = consumer.close().await;
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(max_backoff);
+                    counters.record_reconnect();
+                    continue 'outer;
+                }
             }
-        };
+        }
 
-        let mut cached_end_offset: Option<i64> = if cfg.consume_loop {
-            consumer
-                .end_offsets(std::slice::from_ref(&tp))
-                .await
-                .ok()
-                .and_then(|m| m.get(&tp).copied())
+        let mut cached_end_offsets: Option<HashMap<TopicPartition, i64>> = if cfg.consume_loop {
+            consumer.end_offsets(&assigned_tps).await.ok()
         } else {
             None
         };
-        if cfg.mode == BenchMode::Consume && cached_end_offset == Some(initial_pos) {
-            warn!(
-                "consumer {consumer_id}: partition 0 is empty (offset={initial_pos}); waiting for writes"
-            );
-        } else {
-            info!(
-                "consumer {consumer_id}: assigned {}[0] at offset={initial_pos}",
-                cfg.topic
-            );
-        }
+        info!(
+            "consumer {consumer_id}: assigned {} topic-partition(s)",
+            assigned_tps.len()
+        );
 
         if let Some(b) = ready_barrier.take() {
             let _ = b.wait().await;
@@ -309,28 +368,32 @@ pub(crate) async fn consumer_task(
                             }
                         }
 
-                        counters.record_success(count, total_bytes, poll_elapsed);
-                        counters.record_e2e_batch(&e2e_buf);
+                        counters.record_success(consumer_id, count, total_bytes, poll_elapsed);
+                        counters.record_e2e_batch(consumer_id, &e2e_buf);
                     } else if cfg.consume_loop {
-                        // Wrap back to earliest offset once we catch up to the partition end.
-                        let pos = consumer.position(&tp).await.unwrap_or(0);
-                        let end = match cached_end_offset {
-                            Some(e) if pos < e => e,
-                            _ => {
+                        // Wrap back to earliest offset once all assigned partitions catch up to end.
+                        let ends = match &cached_end_offsets {
+                            Some(m) => m.clone(),
+                            None => {
                                 let fresh = consumer
-                                    .end_offsets(std::slice::from_ref(&tp))
+                                    .end_offsets(&assigned_tps)
                                     .await
-                                    .ok()
-                                    .and_then(|m| m.get(&tp).copied())
-                                    .unwrap_or(0);
-                                cached_end_offset = Some(fresh);
+                                    .unwrap_or_default();
+                                cached_end_offsets = Some(fresh.clone());
                                 fresh
                             }
                         };
-                        if end > initial_pos
-                            && pos >= end
-                            && let Err(e) =
-                                consumer.seek_to_beginning(std::slice::from_ref(&tp)).await
+                        let mut to_wrap: Vec<TopicPartition> = Vec::new();
+                        for tp in &assigned_tps {
+                            let pos = consumer.position(tp).await.unwrap_or(0);
+                            let init = initial_positions.get(tp).copied().unwrap_or(0);
+                            let end = ends.get(tp).copied().unwrap_or(0);
+                            if end > init && pos >= end {
+                                to_wrap.push(tp.clone());
+                            }
+                        }
+                        if !to_wrap.is_empty()
+                            && let Err(e) = consumer.seek_to_beginning(&to_wrap).await
                         {
                             warn!("consumer {consumer_id}: wrap seek_to_beginning failed: {e}");
                             counters.record_error();

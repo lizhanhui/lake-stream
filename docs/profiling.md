@@ -222,3 +222,72 @@ Executed with `benches/kafka_cluster.rs` (`confluent-kafka` `1.1.0`, `acks=all`,
 5. **Compression (`lz4`) removes both wire and `HealReplica` bottlenecks (Cases 5 & 7b):**
    - Because `lake-broker` validates `RecordBatch v2` CRC32C headers and forwards compressed batches verbatim without decompressing, wire bandwidth drops by an order of magnitude: `en-tx3 → en-tx2` never saturates its `32 MiB` forward queue (`1` epoch, `0` `HealReplica` bumps), lifting live single-partition `both` throughput **12×** over uncompressed Case 4 (`62.2k → 763.0k rec/s`, `745.1 MB/s` uncompressed) at **`958 µs` avg / `1.9 ms` p99** Produce latency and **`21.7 ms` avg / `72.9 ms` p99** E2E latency across `19.07M` records, and driving single-consumer sequential scans to **`1.03M rec/s` (`1.00 GB/s` uncompressed)**.
    - The remaining `21.7 ms` avg / `72.9 ms` p99 E2E latency on Case 5 (down from `655 ms` avg / `2.00 s` p99 before the idle update-socket EOF fix) is governed by the single consumer's `1 MiB` fetch-batching & client-side `lz4` decompression cadence (`4.1 ms` avg / `8.5 ms` p99 per `~3,450`-record `poll()`).
+
+---
+
+## 9. Multi-Topic & Multi-Partition Kafka Matrix (`RF ∈ {2, 3}`, `1/10/100` Topics × `1/5/10` Partitions)
+
+Executed with the optimized multi-topic/multi-partition `benches/kafka_cluster.rs` directly from `tx.dev` (`16 vCPU / 31 GiB`) against the **3-node cross-AZ OceanBase CE `4.3.5.2` + per-host local Silo S3** cluster (`max_memory_bytes = 11 GiB/node`, `StorageClass::S3`, v4 SST + `s3_compression = "lz4"`, eager topic deletion via `BENCH_DELETE_AFTER=1` and per-host Silo bucket purge after every cell, `20s` per cell) using **Apache Kafka 4.x / `confluent-kafka` `1.1.0` recommended default client settings**:
+
+- **Workload:** `BENCH_MODE=both` (concurrent live produce + consume + E2E latency), `1 KiB` payload, `4` producers / `pipe=256` on `1×1` and `8` producers / `pipe=512` on multi-partition cells (`min(8, total_partitions)` consumers), `BENCH_WORKER_THREADS=12`, sharded per-worker `parking_lot` histograms, disjoint topic-partition sharding across producers, and batch-aligned sticky rotation (`BENCH_STICKY_BURST=16` = 1 full `16 KiB` batch per partition before rotating, mirroring Kafka's `UniformStickyPartitioner`).
+- **Producer defaults:** `acks=all`, `enable.idempotence=true`, `max.in.flight.requests.per.connection=5`, `batch.size=16384` (16 KiB), `linger.ms=5`, `compression.type=none`.
+- **Consumer defaults:** `fetch.min.bytes=1`, `fetch.max.bytes=50 MiB`, `max.partition.fetch.bytes=1 MiB`, `fetch.max.wait.ms=500`, `max.poll.records=500`.
+- **Resource telemetry:** 10s steady-state window (`t = 4s..14s`, before teardown) sampled concurrently on all 3 hosts via `/proc/stat`, `/proc/<pid>/stat` & `VmRSS`, `/sys/class/net/eth1/statistics/{rx,tx}_bytes`, and `ExtentNode` Prometheus (`en_memory_arena_active_bytes`).
+- **Fixes verified in this run:** `Stream::take_all_extents()` called synchronously in `ExtentNodeStore::handle_delete_stream` (`components/extent-node/src/store/seal.rs`) so deleted streams release `100%` of their `ArenaBudget` reservations before `DeleteStreamResp` returns.
+
+### `RF = 2` Matrix (`9 / 9` Cells, `0` Client Errors / `0` Reconnects / `0` SM Errors)
+
+| Topics × Parts | Total Parts | Create / Delete | Produce rec/s (MB/s) | Produce `avg / p50 / p99` | Consume rec/s (`poll avg / p99`) | E2E `avg / p50 / p99` | Host CPU (`tx1 / tx2 / tx3`) | Peak EN RSS / Arena (`per node`) | NIC RX/TX MB/s (`tx1 · tx2 · tx3`) |
+|---|---:|---|---:|---|---|---|---|---|---|
+| `1 × 1` | `1` | `0.02s / 0.15s` | **`63,863`** (`62.4 MB/s`) | `15.8 / 15.4 / 24.4 ms` | `63,848` (`5.2 / 11.1 ms`) | **`22.6 / 22.0 / 36.0 ms`** | `11% / 16% / 9%` | `0.9 GiB / 0.9 GiB` *(tx2,tx3)* | `67/67 · 198/128 · 67/133` |
+| `1 × 5` | `5` | `0.06s / 0.43s` | **`188,698`** (`184.3 MB/s`) | `21.3 / 13.7 / 224.8 ms` | `188,695` (`2.3 / 22.0 ms`) | `99.3 / 14.5 / 1.22 s` | `43% / 25% / 17%` | `1.5–2.0 GiB / 2.1–2.8 GiB` | `227/265 · 189/144 · 152/154` |
+| `1 × 10` | `10` | `0.11s / 0.49s` | **`195,266`** (`190.7 MB/s`) | `20.6 / 13.3 / 234.4 ms` | `195,099` (`2.5 / 9.9 ms`) | `40.9 / 16.2 / 426.0 ms` | `54% / 25% / 31%` | `1.7–1.9 GiB / 2.3–2.6 GiB` | **`277/278 · 192/176 · 181/193`** |
+| `10 × 1` | `10` | `0.16s / 0.72s` | **`268,059`** (`261.8 MB/s`) | **`14.9 / 13.7 / 41.2 ms`** | `268,052` (`1.6 / 5.2 ms`) | **`28.3 / 15.5 / 365.3 ms`** | `66% / 30% / 33%` | `2.3–2.5 GiB / 3.0–3.5 GiB` | **`276/282 · 187/172 · 194/195`** |
+| `10 × 5` | `50` | `0.50s / 0.89s` | **`161,939`** (`158.1 MB/s`) | `24.6 / 8.2 / 242.6 ms` | `161,809` (`3.5 / 28.3 ms`) | `44.3 / 15.6 / 421.9 ms` | `45% / 28% / 29%` | `1.6 GiB / 2.0–2.1 GiB` | `244/251 · 192/181 · 190/188` |
+| `10 × 10` | `100` | `0.92s / 1.47s` | **`156,295`** (`152.6 MB/s`) | `25.3 / 12.3 / 228.5 ms` | `156,072` (`5.5 / 87.2 ms`) | `53.8 / 27.8 / 315.6 ms` | `51% / 32% / 32%` | `1.5–1.6 GiB / 2.3–2.4 GiB` | `242/240 · 197/188 · 191/195` |
+| `100 × 1` | `100` | `1.32s / 2.20s` | **`162,003`** (`158.2 MB/s`) | `24.1 / 9.8 / 230.4 ms` | `161,842` (`4.9 / 47.7 ms`) | `46.3 / 21.6 / 298.2 ms` | `54% / 31% / 31%` | `1.6 GiB / 1.9–2.1 GiB` | `242/239 · 199/194 · 193/195` |
+| `100 × 5` | `500` | `5.56s / 4.08s` | **`150,591`** (`147.1 MB/s`) | `21.1 / 11.6 / 215.7 ms` | `150,098` (`14.0 / 168.2 ms`) | `84.5 / 56.5 / 483.8 ms` | `66% / 33% / 32%` | `1.5 GiB / 2.6 GiB` | `237/237 · 186/178 · 191/192` |
+| `100 × 10` | `1,000` | `12.36s / 6.58s` | **`135,867`** (`132.7 MB/s`) | `19.8 / 11.3 / 204.8 ms` | `135,370` (`15.3 / 79.9 ms`) | `104.8 / 65.1 / 902.7 ms` | `77% / 36% / 33%` | **`1.4 GiB`** / `5.2 GiB` | `222/221 · 166/159 · 168/169` |
+
+### `RF = 3` Matrix (`9 / 9` Cells, `0` Reconnects / `0` SM Errors)
+
+| Topics × Parts | Total Parts | Create / Delete | Produce rec/s (MB/s) | Produce `avg / p50 / p99` | Consume rec/s (`poll avg / p99`) | E2E `avg / p50 / p99` | Host CPU (`tx1 / tx2 / tx3`) | Peak EN RSS / Arena (`per node`) | NIC RX/TX MB/s (`tx1 · tx2 · tx3`) |
+|---|---:|---|---:|---|---|---|---|---|---|
+| `1 × 1` | `1` | `0.04s / 0.15s` | **`62,029`** (`60.6 MB/s`) | `16.2 / 14.3 / 42.1 ms` | `61,995` (`5.4 / 17.3 ms`) | **`27.4 / 23.6 / 81.9 ms`** | `14% / 16% / 12%` | `0.8 GiB / 0.9 GiB` | `129/66 · 193/125 · 66/194` |
+| `1 × 5` | `5` | `0.07s / 0.31s` | **`115,259`** (`112.6 MB/s`) | `35.2 / 14.5 / 242.6 ms` | `114,909` (`6.5 / 132.7 ms`) | `81.6 / 35.5 / 503.8 ms` | `29% / 22% / 21%` | `1.6 GiB / 2.3 GiB` | `238/191 · 169/185 · 169/194` |
+| `1 × 10` | `10` | `0.11s / 0.53s` | **`148,367`** (`144.9 MB/s`)* | `27.2 / 13.5 / 278.3 ms` | `148,326` (`3.2 / 26.3 ms`) | `97.5 / 18.0 / 893.4 ms` | `45% / 28% / 26%` | `1.7–1.8 GiB / 2.5–2.7 GiB` | **`233/276 · 192/148 · 192/194`** |
+| `10 × 1` | `10` | `0.15s / 0.44s` | **`131,256`** (`128.2 MB/s`)* | `30.8 / 15.3 / 280.3 ms` | `130,650` (`5.2 / 167.4 ms`) | `179.2 / 27.0 / 2.34 s` | `38% / 29% / 26%` | `1.4 GiB / 2.1–2.5 GiB` | **`269/237 · 194/196 · 168/197`** |
+| `10 × 5` | `50` | `0.54s / 0.81s` | **`125,872`** (`122.9 MB/s`) | `31.9 / 7.3 / 289.0 ms` | `125,580` (`4.0 / 55.4 ms`) | `60.7 / 17.0 / 465.7 ms` | `49% / 30% / 30%` | `1.9 GiB / 2.7 GiB` | `225/225 · 192/192 · 190/187` |
+| `10 × 10` | `100` | `1.03s / 1.14s` | **`121,804`** (`119.0 MB/s`) | `32.5 / 12.4 / 241.7 ms` | `121,346` (`7.3 / 174.6 ms`) | `83.8 / 34.1 / 474.6 ms` | `44% / 28% / 27%` | `1.8 GiB / 2.7 GiB` | `236/238 · 186/177 · 191/193` |
+| `100 × 1` | `100` | `1.53s / 2.17s` | **`122,663`** (`119.8 MB/s`) | `32.3 / 12.3 / 247.3 ms` | `122,398` (`6.9 / 161.9 ms`) | `70.5 / 30.0 / 409.6 ms` | `45% / 28% / 27%` | `1.8 GiB / 2.3 GiB` | `242/243 · 187/176 · 187/193` |
+| `100 × 5` | `500` | `6.24s / 4.23s` | **`123,672`** (`120.8 MB/s`) | `27.4 / 12.5 / 231.9 ms` | `122,911` (`15.3 / 170.1 ms`) | `105.1 / 64.8 / 643.6 ms` | `63% / 34% / 31%` | `1.8 GiB / 3.9 GiB` | `231/231 · 188/181 · 186/187` |
+| `100 × 10` | `1,000` | `16.65s / 6.48s` | **`110,603`** (`108.0 MB/s`) | `25.9 / 12.6 / 221.8 ms` | `109,753` (`18.0 / 103.7 ms`) | `140.5 / 86.4 / 1.05 s` | `74% / 35% / 33%` | **`1.6 GiB`** / `7.8 GiB` | `218/218 · 179/172 · 174/175` |
+
+*\*`rf3-t1-p10` and `rf3-t10-p1` observed `75` transient client delivery errors (`0.0025%` of `2.97M` / `2.63M` records) during `RF=3` `HealReplica` epoch seals under peak `~276 MB/s` NIC saturation; all other 16 cells completed with `0` client errors.*
+
+### Per-Process Resource Footprint Summary (Steady-State Across All 18 Cells)
+
+| Service (Host) | `1 × 1` (`1p`) | `10 × 1` (`10p` peak) | `100 × 5` (`500p`) | `100 × 10` (`1,000p`) | Notes |
+|---|---|---|---|---|---|
+| **`extent-node`** (per host, `tx1/tx2/tx3`) | `0.1–0.7c`, `0.8–0.9 GiB` RSS | `0.9–1.3c`, `1.4–2.5 GiB` RSS | `0.9–1.3c`, `1.5–1.9 GiB` RSS | `0.9–1.3c`, **`1.4–1.6 GiB` RSS** (`5.2–7.8 GiB` arena) | CPU stays flat (`~1 core/host`) from `10` to `1,000` partitions; arena drops to **`0 MiB`** synchronously on delete |
+| **`lake-broker`** (per host, `tx1/tx2/tx3`) | `0.1–0.8c`, `47–92 MiB` RSS | `0.7–2.6c`, `40–76 MiB` RSS | `1.0–1.3c`, `56–129 MiB` RSS | `1.0–1.5c`, **`58–125 MiB` RSS** | Stateless compute stays `<= 129 MiB` RSS and `~1–1.5c` even at `1,000` partitions |
+| **`stream-manager`** (`tx1`) | `0.00c`, `14–15 MiB` RSS | `0.02c`, `14–15 MiB` RSS | `0.18–0.19c`, `14–15 MiB` RSS | `0.31c`, **`15 MiB` RSS** | Minimal steady-state footprint (`0` errors across all 18 cells) |
+| **OceanBase CE `4.3.5.2`** (`tx1`) | `0.63–0.65c`, `3.4–3.7 GiB` RSS | `0.89–0.94c`, `3.4–3.7 GiB` RSS | `1.73–1.95c`, `3.4–3.7 GiB` RSS | `2.30–2.59c`, **`3.5–3.7 GiB` RSS** | Constant RAM; CPU grows gently with 1,000-partition progress batches & metadata queries |
+| **Benchmark Client (`kafka_cluster`, `12` workers)** (`tx1`) | `0.79c`, `22 MiB` RSS | `2.56–5.16c`, `45–49 MiB` RSS | `5.17–5.79c`, `170–174 MiB` RSS | `6.18–7.01c`, `277–278 MiB` RSS | Unthrottled (`<= 58%` of 12 workers) across the entire matrix |
+
+### Result Explanation & Bottleneck Analysis (18-Cell Matrix)
+
+1. **Flat, 100% NIC-saturated server scaling from `5` to `1,000` partitions (`100` topics × `10` partitions):**
+   - Across all multi-partition cells (`5` to `1,000` partitions), the cluster saturates the cross-AZ NIC fabric (`tx1`: **`218–282 MB/s` RX & TX**, up to **`558 MB/s` / `4.46 Gbps` bidirectional**; `tx2` & `tx3`: **`166–199 MB/s` RX & TX**):
+     - **`RF = 2`:** peaks at **`268,059 rec/s` (`261.8 MB/s`, `14.9 ms` Produce avg, `28.3 ms` E2E avg)** on `10 × 1`, and holds **`150.6k rec/s` (`147.1 MB/s`)** at `500` partitions and **`135.9k rec/s` (`132.7 MB/s`)** at `1,000` partitions.
+     - **`RF = 3`:** peaks at **`148,367 rec/s` (`144.9 MB/s`)** on `1 × 10`, and holds completely flat from `50` to `500` partitions (**`125.9k → 121.8k → 122.7k → 123.7k rec/s`**) and **`110.6k rec/s` (`108.0 MB/s`)** at `1,000` partitions.
+   - Server CPU is nowhere near saturated on any cell: `tx2` and `tx3` stay at **`21–36%` host CPU** (`extent-node` `~0.9–1.3` cores, `lake-broker` `~0.9–1.5` cores) even at `1,000` partitions.
+2. **Zero topic-count penalty (`10 × 10` vs. `100 × 1`, both `100` partitions):**
+   - `10 × 10` vs. `100 × 1` produced virtually identical throughput and latency on both replication factors (`156.3k` vs. `162.0k rec/s` on `RF=2`; `121.8k` vs. `122.7k rec/s` on `RF=3`), confirming `TopicCatalog`'s lock-free in-memory cache adds negligible overhead at 100 topics.
+3. **Why `RF = 2` beats `RF = 3` by ~25–80% on this LAN-bound cluster:**
+   - Because `RF = 2` halves secondary replication wire traffic (`1×` vs. `2×` secondary fan-out), more of the `~190–280 MB/s` per-host NIC budget goes to client Produce + Fetch payload rather than cross-AZ replication — most visibly on `10 × 1` (`268.1k` vs. `131.3k rec/s`) where local-primary + local-broker traffic on `tx1` stays off the wire.
+4. **Remaining server-side latency opportunity at `500–1,000` partitions — sequential broker `Fetch` loop:**
+   - Even when throughput is NIC-bound, consumer `poll()` avg rises from **`1.6–2.5 ms`** (`10` partitions) to **`14.0–15.3 ms`** (`500p`, `62p/consumer`) and **`15.3–18.0 ms`** (`1,000p`, `125p/consumer`), pushing E2E avg from `28–44 ms` to `105–141 ms`. This comes directly from `fetch_once` in `components/protocol-kafka/src/handlers/fetch.rs` iterating partitions in a `FetchRequest` sequentially (unlike `handle_produce`, which dispatches partitions concurrently via `future::join_all`). Parallelizing `fetch_once` with bounded concurrency will cut high-partition E2E latency roughly in half.
+5. **Memory efficiency, control-plane throughput & deterministic teardown:**
+   - Even at `1,000` active partitions × `RF = 3` (`3,000` replicas, `7.8 GiB` reserved arena/node) receiving `108 MB/s`, physical `ExtentNode` RSS stays at **`1.6 GiB`/node** (`1.4 GiB` on `RF=2`), `lake-broker` stays at **`58–125 MiB`**, `StreamManager` stays at **`15 MiB`**, and OceanBase stays flat at **`3.5–3.7 GiB`**.
+   - Creating `1,000` partitions takes **`12.36s` (`RF=2`)** / **`16.65s` (`RF=3`)**, deleting `100` topics / `1,000` streams takes **`6.48–6.58s`**, active arena returns to **`0 MiB`** immediately on all 3 nodes (`0` SM errors across all 18 cells), and `tx2`/`tx3` maintain `36 GiB` / `46 GiB` free disk throughout.
