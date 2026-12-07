@@ -51,7 +51,7 @@ flowchart LR
     stage2 -->|"Scale lake_mqtt units + range partitions"| stage3
 ```
 
-- **Stage 1 — Single Host (Dev, CI, Edge, & Small Deployments):** Deploy a single standalone `oceanbase-ce` container/node (`MODE=mini` in CI/dev, standard standalone on a single server) hosting both relational catalogs and `mqtt_kv`. Operators manage **one** database process, one backup pipeline, and zero TiKV/PD cluster overhead.
+- **Stage 1 — Single Host (Edge & Small Deployments):** Deploy a single standalone `oceanbase-ce` container/node (`MODE=slim` or standard standalone on a single server) hosting both relational catalogs and `mqtt_kv`. Operators manage **one** database process, one backup pipeline, and zero TiKV/PD cluster overhead. During active local development and CI, **MySQL 8.4** can be used as a fast-booting drop-in metadata store because LakeStream keeps DDL portable and preserves OceanBase connector safeguards.
 - **Stage 2 — 3-Node HA Paxos Cluster:** Add two OBServer nodes across availability zones to gain built-in Paxos consensus (`RPO = 0`, automatic leader failover) without external MySQL HA tooling (MHA/Orchestrator) or a separate Raft KV cluster. Separate `lake_metadata` and `lake_mqtt` tenants isolate extent-seal / ATG transaction latency from MQTT LSM-tree compaction.
 - **Stage 3 — Distributed IoT Scale-Out (Large Bulk of MQTT Long-Lived Sessions & Messages):** When IoT fleets grow to millions of long-lived persistent MQTT sessions, offline cursors, retained trees, and large chunked wills, scale `lake_mqtt` horizontally across additional OBServer nodes using range-partitioned `mqtt_kv` tables — with **zero changes** to `lake-broker`, `StreamManager`, or client wire protocols.
 
@@ -147,7 +147,7 @@ Checked against OceanBase 4.3.5 LTS / 4.6.0 specifications and LakeStream's actu
 
 | Stage | Topology | Tenants & Isolation |
 |---|---|---|
-| **Stage 1 (Dev / CI / Edge)** | 1 standalone OBServer (`oceanbase/oceanbase-ce:4.3.5-lts`, `MODE=slim` fastboot in CI) | Single user tenant (`test` in CI, or `lake_metadata` + `lake_mqtt` on 1 host) |
+| **Stage 1 (Edge / Small Deployments)** | 1 standalone OBServer (`oceanbase/oceanbase-ce:4.3.5-lts`, `MODE=slim` or standalone) | Single user tenant (`lake_metadata` + `lake_mqtt` on 1 host) |
 | **Stage 2 (HA Production)** | 3 OBServers across 3 AZs (Paxos `RF=3`) | `lake_metadata` (`lake_stream` + `lake_broker` schemas) + `lake_mqtt` (`mqtt_kv`) with separate resource units so LOB compaction never stalls extent seals or ATG cold misses |
 | **Stage 3 (Large IoT Scale-Out)** | `N >= 3` OBServers across 3 AZs | Scale `lake_mqtt` unit count & range-partition `mqtt_kv` by `/{cluster_id}\0{prefix}` across nodes; `lake_metadata` unchanged |
 
@@ -155,7 +155,7 @@ Checked against OceanBase 4.3.5 LTS / 4.6.0 specifications and LakeStream's actu
 
 ### GitHub Actions CI Integration (`.github/workflows/rust.yml`)
 
-Both `build` and `coverage` jobs run against a standalone `oceanbase/oceanbase-ce:4.3.5-lts` container (`MODE=slim` fastboot with pre-initialized `test` tenant, `-p 3306:2881`) with `MYSQL_USER=root@test`, continuously verifying StreamManager migrations, ATG generalization, Kafka broker catalogs, and MQTT tests directly on OceanBase MySQL mode.
+During active development, both `build` and `coverage` jobs run against **MySQL 8.4** (`shogo82148/actions-setup-mysql@v1`) for fast container startup and rapid CI feedback, while keeping all OceanBase MySQL-mode connector safeguards (`charset=utf8mb4`, percent-encoded `user@tenant` URLs, `statement_cache_capacity(32)`, `.persistent(false)` on dynamic `QueryBuilder` SQL, and portable DDL) active so OceanBase CE `>= 4.3.3` remains a drop-in metadata backend for staging and production.
 
 ---
 
