@@ -673,6 +673,7 @@ pub enum ErrorCode {
     OutOfOrderSequence = 7,
     InvalidProducerEpoch = 8,
     UnknownProducerId = 9,
+    ReplicationTimeout = 10,
 }
 
 impl ErrorCode {
@@ -688,6 +689,7 @@ impl ErrorCode {
             7 => Some(ErrorCode::OutOfOrderSequence),
             8 => Some(ErrorCode::InvalidProducerEpoch),
             9 => Some(ErrorCode::UnknownProducerId),
+            10 => Some(ErrorCode::ReplicationTimeout),
             _ => None,
         }
     }

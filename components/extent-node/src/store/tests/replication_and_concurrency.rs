@@ -922,11 +922,13 @@ async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_second
     tokio::time::sleep(Duration::from_millis(35)).await;
     store.expire_pending_acks();
 
-    // Both clients received replication timeout error responses.
+    // Both clients received typed ReplicationTimeout error responses.
     let err3 = rx3.try_recv().expect("RF=3 expired ack");
     assert!(err3.is_error_response());
+    assert_eq!(err3.error_code(), ErrorCode::ReplicationTimeout as u16);
     let err5 = rx5.try_recv().expect("RF=5 expired ack");
     assert!(err5.is_error_response());
+    assert_eq!(err5.error_code(), ErrorCode::ReplicationTimeout as u16);
 
     // Collect both UrgentHealEvent::QuorumTimeout events.
     let mut events = std::collections::HashMap::new();

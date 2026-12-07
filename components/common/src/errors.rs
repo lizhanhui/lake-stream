@@ -103,6 +103,17 @@ pub enum StorageError {
     },
 
     #[snafu(display(
+        "replication timeout on stream {stream_id} (epoch {epoch}, extent {extent_id})"
+    ))]
+    ReplicationTimeout {
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display(
         "replication gap: extent {extent_id}, expected offset {expected_offset}, received {received_offset}"
     ))]
     ReplicationGap {

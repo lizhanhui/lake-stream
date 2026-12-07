@@ -558,7 +558,7 @@ impl AckQueueInner {
                         ack.stream_id,
                         ack.epoch,
                         ack.extent_id,
-                        ErrorCode::InternalError,
+                        ErrorCode::ReplicationTimeout,
                         "replication timeout",
                     );
                     let _ = ack.response_tx.try_send(frame);

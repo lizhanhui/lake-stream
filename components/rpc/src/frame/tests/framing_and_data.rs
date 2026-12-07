@@ -439,6 +439,24 @@ fn append_batch_and_forward_batch_round_trip() {
     );
     assert_eq!(decoded_err.trim_offset(), 42);
     assert_eq!(decoded_err.error_message(), "unknown pid");
+
+    // Verify ErrorCode::ReplicationTimeout round-trip on AppendAckError.
+    let timeout_err = Frame::append_ack_error(
+        89,
+        StreamId(5),
+        Epoch(2),
+        ExtentId(9),
+        ErrorCode::ReplicationTimeout,
+        "replication timeout",
+    );
+    buf.clear();
+    timeout_err.encode(&mut buf);
+    let decoded_timeout = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(
+        decoded_timeout.error_code(),
+        ErrorCode::ReplicationTimeout as u16
+    );
+    assert_eq!(decoded_timeout.error_message(), "replication timeout");
 }
 
 #[test]
