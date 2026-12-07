@@ -809,3 +809,154 @@ async fn flush_extent_no_s3_configured() {
 }
 
 // ── C. handle_seal_commit tests ──────────────────────────────────────────
+
+#[tokio::test]
+async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_secondaries() {
+    let mut store = ExtentNodeStore::new();
+    store.set_replication_timeout(Duration::from_millis(20));
+    let (urgent_tx, mut urgent_rx) = mpsc::channel(16);
+    store.set_urgent_heal_tx(urgent_tx);
+
+    // 1. RF=3 stream where both secondaries fail to ACK -> urgent QuorumTimeout
+    //    must fire with both secondary addresses (previously skipped by `len == req`).
+    let sid_rf3 = StreamId(301);
+    let mut cfg3 = test_config(sid_rf3.0, 3);
+    cfg3.epoch = Epoch(1);
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg3,
+                    replica_addrs: vec!["10.0.0.2:9801".into(), "10.0.0.3:9801".into()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=3");
+    assert!(!resp.is_error_response());
+
+    // 2. RF=5 stream (req=2 secondary ACKs) where secondary 0 ACKs offset 0
+    //    while secondaries 1..=3 lag -> urgent QuorumTimeout must report only 1..=3.
+    let sid_rf5 = StreamId(302);
+    let mut cfg5 = test_config(sid_rf5.0, 5);
+    cfg5.epoch = Epoch(1);
+    let resp5 = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 2,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg5,
+                    replica_addrs: vec![
+                        "10.0.0.2:9801".into(),
+                        "10.0.0.3:9801".into(),
+                        "10.0.0.4:9801".into(),
+                        "10.0.0.5:9801".into(),
+                    ],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=5");
+    assert!(!resp5.is_error_response());
+
+    let (tx3, mut rx3) = mpsc::channel(8);
+    let _ = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 10,
+                    stream_id: sid_rf3,
+                    epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 1,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"hello-rf3")),
+            ),
+            Some(&tx3),
+        )
+        .await;
+
+    let (tx5, mut rx5) = mpsc::channel(8);
+    let _ = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 11,
+                    stream_id: sid_rf5,
+                    epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 1,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"hello-rf5")),
+            ),
+            Some(&tx5),
+        )
+        .await;
+
+    // Secondary 0 ACKs offset 0 on RF=5 (still short of req=2).
+    {
+        let streams = store.streams.pin();
+        let aq5 = streams.get(&sid_rf5).unwrap().ack_queue().unwrap();
+        aq5.lock_inner().update_watermark(0, ExtentId(1), 0);
+    }
+
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    store.expire_pending_acks();
+
+    // Both clients received replication timeout error responses.
+    let err3 = rx3.try_recv().expect("RF=3 expired ack");
+    assert!(err3.is_error_response());
+    let err5 = rx5.try_recv().expect("RF=5 expired ack");
+    assert!(err5.is_error_response());
+
+    // Collect both UrgentHealEvent::QuorumTimeout events.
+    let mut events = std::collections::HashMap::new();
+    while let Ok(ev) = urgent_rx.try_recv() {
+        if let crate::store::UrgentHealEvent::QuorumTimeout {
+            stream_id,
+            epoch,
+            secondary_addrs,
+        } = ev
+        {
+            events.insert(stream_id, (epoch, secondary_addrs));
+        }
+    }
+
+    assert_eq!(
+        events.get(&sid_rf3),
+        Some(&(
+            Epoch(1),
+            vec!["10.0.0.2:9801".to_string(), "10.0.0.3:9801".to_string()]
+        ))
+    );
+    assert_eq!(
+        events.get(&sid_rf5),
+        Some(&(
+            Epoch(1),
+            vec![
+                "10.0.0.3:9801".to_string(),
+                "10.0.0.4:9801".to_string(),
+                "10.0.0.5:9801".to_string(),
+            ]
+        ))
+    );
+}

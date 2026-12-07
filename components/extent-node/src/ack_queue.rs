@@ -477,7 +477,15 @@ impl AckQueueInner {
     /// After the normal quorum drain, sweeps the front of the queue for expired
     /// entries (older than the configured replication timeout) and sends error responses.
     pub fn drain_quorum(&mut self) -> usize {
+        self.drain_quorum_with_max_expired().0
+    }
+
+    /// Like [`Self::drain_quorum`], also returning the highest `assigned_offset`
+    /// among expired entries (if any) so callers can identify exactly which
+    /// secondaries failed to acknowledge it.
+    pub fn drain_quorum_with_max_expired(&mut self) -> (usize, Option<u64>) {
         let mut expired = 0usize;
+        let mut max_expired_offset: Option<u64> = None;
         while let Some(front) = self.pending.front() {
             let Some(quorum_offset) = self.quorum_offset() else {
                 break;
@@ -554,13 +562,34 @@ impl AckQueueInner {
                         "replication timeout",
                     );
                     let _ = ack.response_tx.try_send(frame);
+                    max_expired_offset = Some(
+                        max_expired_offset
+                            .map_or(ack.assigned_offset, |prev| prev.max(ack.assigned_offset)),
+                    );
                     expired += 1;
                 } else {
                     break;
                 }
             }
         }
-        expired
+        (expired, max_expired_offset)
+    }
+
+    /// Return the secondary indices (`0..num_secondaries`) that have not yet
+    /// acknowledged `min_offset` (`acked[idx] == u64::MAX || acked[idx] < min_offset`).
+    pub fn lagging_secondaries(
+        &self,
+        num_secondaries: usize,
+        min_offset: u64,
+    ) -> SmallVec<[usize; MAX_SECONDARIES]> {
+        let mut lagging = SmallVec::new();
+        let n = num_secondaries.min(MAX_SECONDARIES);
+        for (idx, &w) in self.acked.iter().enumerate().take(n) {
+            if w == u64::MAX || w < min_offset {
+                lagging.push(idx);
+            }
+        }
+        lagging
     }
 
     /// Check whether write quorum covers the exclusive `end_offset` of `barrier`.
