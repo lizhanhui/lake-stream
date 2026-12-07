@@ -256,6 +256,7 @@ pub(super) fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
         ErrorCode::OutOfOrderSequence => fb::ErrorCode::OutOfOrderSequence,
         ErrorCode::InvalidProducerEpoch => fb::ErrorCode::InvalidProducerEpoch,
         ErrorCode::UnknownProducerId => fb::ErrorCode::UnknownProducerId,
+        ErrorCode::ReplicationTimeout => fb::ErrorCode::ReplicationTimeout,
     }
 }
 

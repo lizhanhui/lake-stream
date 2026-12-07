@@ -108,6 +108,7 @@ enum ErrorCode : ushort {
     OutOfOrderSequence = 7,
     InvalidProducerEpoch = 8,
     UnknownProducerId = 9,
+    ReplicationTimeout = 10,
 }
 
 struct EntrySequenceMeta {

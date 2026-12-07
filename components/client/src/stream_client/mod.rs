@@ -11,7 +11,7 @@ use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
     EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidOffsetSnafu,
     InvalidProducerEpochSnafu, NetworkSnafu, NotPrimarySnafu, OutOfOrderSequenceSnafu,
-    StorageError, UnknownProducerIdSnafu, UnknownStreamSnafu,
+    ReplicationTimeoutSnafu, StorageError, UnknownProducerIdSnafu, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{ENTRY_HEADER_SIZE, ErrorCode, Offset, StreamId, TimestampType};
@@ -598,6 +598,12 @@ impl StreamClient {
                 stream_id: resp.stream_id(),
                 trim_offset: resp.trim_offset(),
                 message: msg,
+            }
+            .build(),
+            Some(ErrorCode::ReplicationTimeout) => ReplicationTimeoutSnafu {
+                stream_id: resp.stream_id(),
+                epoch: resp.epoch(),
+                extent_id: resp.extent_id(),
             }
             .build(),
             _ => InternalSnafu { message: msg }.build(),
