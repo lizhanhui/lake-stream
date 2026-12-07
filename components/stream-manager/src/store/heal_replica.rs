@@ -350,6 +350,21 @@ impl StreamManagerStore {
                 } else {
                     HealPlan::Skip
                 }
+            } else if replicas.len().saturating_sub(valid_stalled.len()) < quorum
+                && reachable_non_stalled >= quorum
+            {
+                // Majority secondaries are unreachable (write quorum is actively lost,
+                // not a minority Model 1 rolling restart), and at least `quorum` healthy
+                // non-stalled nodes remain (e.g., 4-node RF=3 cluster with 2 secondaries
+                // down). Degrade/reallocate onto the surviving quorum immediately so
+                // writes resume instead of stalling until heartbeat expiry.
+                info!(
+                    "handle_heal_replica: stream {} epoch {} lost write quorum (stalled {:?} unreachable) with {} >= {} reachable non-stalled nodes; reallocating",
+                    stream_id, epoch, valid_stalled, reachable_non_stalled, quorum
+                );
+                HealPlan::Replace {
+                    exclude: valid_stalled.as_slice(),
+                }
             } else {
                 HealPlan::Skip
             }

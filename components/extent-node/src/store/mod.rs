@@ -48,8 +48,9 @@ pub(crate) enum UrgentHealEvent {
     /// Downstream TCP session to `secondary_addr` broke and the immediate
     /// reconnect attempt failed (e.g., peer crashed with `Connection refused`).
     PeerConnectFailed { secondary_addr: String },
-    /// A quorum-blocking Primary stream (`replica_addrs.len() == required_acks`,
-    /// e.g., `RF = 2`) expired at least one `PendingAck` after `replication_timeout`.
+    /// A replicated Primary stream (`RF >= 2`) expired at least one `PendingAck`
+    /// after `replication_timeout` because write quorum could not be reached
+    /// (e.g., `RF = 2` secondary lost or `RF >= 3` majority secondaries quarantined).
     QuorumTimeout {
         stream_id: StreamId,
         epoch: Epoch,
@@ -434,10 +435,17 @@ impl ExtentNodeStore {
                     continue;
                 };
                 if let Some(aq) = stream.ack_queue() {
-                    let expired = {
+                    let (expired, lagging_indices) = {
                         let mut inner = aq.lock_inner();
                         inner.receive_pending();
-                        inner.drain_quorum()
+                        let (expired, max_expired_offset) = inner.drain_quorum_with_max_expired();
+                        let lagging = match max_expired_offset {
+                            Some(off) if expired > 0 => {
+                                inner.lagging_secondaries(ri.replica_addrs.len(), off)
+                            }
+                            _ => smallvec::SmallVec::new(),
+                        };
+                        (expired, lagging)
                     };
                     if expired > 0 {
                         self.metrics
@@ -445,15 +453,24 @@ impl ExtentNodeStore {
                             .fetch_add(expired as u64, Ordering::Relaxed);
                         let req = ri.required_secondary_acks() as usize;
                         if req > 0
-                            && ri.replica_addrs.len() == req
                             && !self.is_epoch_sealed(*stream_id, epoch)
                             && self.urgent_heal_tx.get().is_some()
                         {
-                            urgent_timeouts.push(UrgentHealEvent::QuorumTimeout {
-                                stream_id: *stream_id,
-                                epoch,
-                                secondary_addrs: ri.replica_addrs.clone(),
-                            });
+                            let secondary_addrs: Vec<String> = if lagging_indices.is_empty() {
+                                ri.replica_addrs.clone()
+                            } else {
+                                lagging_indices
+                                    .into_iter()
+                                    .filter_map(|idx| ri.replica_addrs.get(idx).cloned())
+                                    .collect()
+                            };
+                            if !secondary_addrs.is_empty() {
+                                urgent_timeouts.push(UrgentHealEvent::QuorumTimeout {
+                                    stream_id: *stream_id,
+                                    epoch,
+                                    secondary_addrs,
+                                });
+                            }
                         }
                     }
                 }

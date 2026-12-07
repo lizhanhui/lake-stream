@@ -73,6 +73,9 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             StorageError::InvalidProducerEpoch { .. } => INVALID_PRODUCER_EPOCH,
             StorageError::UnknownProducerId { .. } => UNKNOWN_PRODUCER_ID,
             StorageError::Network { .. } | StorageError::Io { .. } => REQUEST_TIMED_OUT,
+            StorageError::Internal { message, .. } if message == "replication timeout" => {
+                REQUEST_TIMED_OUT
+            }
             _ => UNKNOWN_SERVER_ERROR,
         },
         BrokerError::Database { .. }
@@ -138,6 +141,24 @@ mod tests {
                 NetworkSnafu { message: "timeout" }.build()
             )),
             REQUEST_TIMED_OUT
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::InternalSnafu {
+                    message: "replication timeout",
+                }
+                .build()
+            )),
+            REQUEST_TIMED_OUT
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::InternalSnafu {
+                    message: "unexpected failure",
+                }
+                .build()
+            )),
+            UNKNOWN_SERVER_ERROR
         );
         let ooo = BrokerError::from(
             OutOfOrderSequenceSnafu {
