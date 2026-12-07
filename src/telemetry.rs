@@ -19,6 +19,7 @@ use logforth::append;
 use logforth::diagnostic;
 use logforth::filter::rustlog::RustLogFilterBuilder;
 use logforth::layout::TextLayout;
+use logforth::starter_log::LogStarterExt;
 use opentelemetry::InstrumentationScope;
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
@@ -28,19 +29,37 @@ use opentelemetry_sdk::Resource;
 ///
 /// Safe to call multiple times in the same process (subsequent calls are no-ops).
 pub fn init_logging(default_filter: &str) {
-    let make_filter = || RustLogFilterBuilder::from_default_env_or(default_filter).build();
+    let spec = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_owned());
+    let filter = logging_filter(&spec);
 
-    let _ = logforth::starter_log::builder()
+    let _ = logforth::builder()
         .dispatch(|d| {
-            d.filter(make_filter())
+            d.filter(filter.clone().build())
                 .diagnostic(diagnostic::FastraceDiagnostic::default())
                 .append(append::Stderr::default().with_layout(TextLayout::default()))
         })
         .dispatch(|d| {
-            d.filter(make_filter())
+            d.filter(filter.build())
                 .append(append::FastraceEvent::default())
         })
-        .try_apply();
+        .try_install();
+}
+
+fn logging_filter(spec: &str) -> RustLogFilterBuilder {
+    let directives = spec
+        .split(',')
+        .filter(
+            |directive| match RustLogFilterBuilder::from_spec(directive) {
+                Ok(_) => true,
+                Err(error) => {
+                    eprintln!("warning: {error}, ignoring it");
+                    false
+                }
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(",");
+    RustLogFilterBuilder::from_spec(directives).unwrap_or_default()
 }
 
 /// Resolve the OTLP traces HTTP endpoint from explicit config or standard environment variables.
@@ -151,4 +170,36 @@ pub fn init_telemetry(service_name: &'static str, default_log_filter: &str, otlp
 /// Flush any buffered `fastrace` spans before process exit.
 pub fn shutdown_telemetry() {
     fastrace::flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::logging_filter;
+    use logforth::Filter;
+    use logforth::filter::FilterResult;
+    use logforth::record::{Level, RecordBuilder};
+
+    #[test]
+    fn logging_filter_preserves_valid_directives_when_one_is_malformed() {
+        let filter = logging_filter("warn,app=debug,bad=invalid,other=trace").build();
+        for (target, level, expected) in [
+            ("app", Level::Debug, FilterResult::Neutral),
+            ("other", Level::Trace, FilterResult::Neutral),
+            ("unknown", Level::Info, FilterResult::Reject),
+            ("unknown", Level::Warn, FilterResult::Neutral),
+        ] {
+            let record = RecordBuilder::new()
+                .module_path(Some(target))
+                .level(level)
+                .build();
+            assert_eq!(filter.filter(&record, &()), expected);
+        }
+    }
+
+    #[test]
+    fn logging_filter_defaults_to_error_when_no_directive_is_valid() {
+        let filter = logging_filter("bad=invalid").build();
+        assert_eq!(filter.filter_level(Level::Error), FilterResult::Neutral);
+        assert_eq!(filter.filter_level(Level::Warn), FilterResult::Reject);
+    }
 }
