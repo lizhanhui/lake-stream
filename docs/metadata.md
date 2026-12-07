@@ -147,7 +147,7 @@ Checked against OceanBase 4.3.5 LTS / 4.6.0 specifications and LakeStream's actu
 
 | Stage | Topology | Tenants & Isolation |
 |---|---|---|
-| **Stage 1 (Dev / CI / Edge)** | 1 standalone OBServer (`oceanbase/oceanbase-ce:4.3.5-lts`, `MODE=mini` in CI) | Single user tenant (`test` in CI, or `lake_metadata` + `lake_mqtt` on 1 host) |
+| **Stage 1 (Dev / CI / Edge)** | 1 standalone OBServer (`oceanbase/oceanbase-ce:4.3.5-lts`, `MODE=slim` fastboot in CI) | Single user tenant (`test` in CI, or `lake_metadata` + `lake_mqtt` on 1 host) |
 | **Stage 2 (HA Production)** | 3 OBServers across 3 AZs (Paxos `RF=3`) | `lake_metadata` (`lake_stream` + `lake_broker` schemas) + `lake_mqtt` (`mqtt_kv`) with separate resource units so LOB compaction never stalls extent seals or ATG cold misses |
 | **Stage 3 (Large IoT Scale-Out)** | `N >= 3` OBServers across 3 AZs | Scale `lake_mqtt` unit count & range-partition `mqtt_kv` by `/{cluster_id}\0{prefix}` across nodes; `lake_metadata` unchanged |
 
@@ -155,7 +155,7 @@ Checked against OceanBase 4.3.5 LTS / 4.6.0 specifications and LakeStream's actu
 
 ### GitHub Actions CI Integration (`.github/workflows/rust.yml`)
 
-Both `build` and `coverage` jobs run against a standalone `oceanbase/oceanbase-ce:4.3.5-lts` container (`MODE=mini`, `OB_MEMORY_LIMIT=6G`, `OB_SYSTEM_MEMORY=1G`, `OB_DATAFILE_SIZE=2G`, `OB_LOG_DISK_SIZE=6G`, `-p 3306:2881`, `OB_TENANT_NAME=test`) with `MYSQL_USER=root@test`, continuously verifying StreamManager migrations, ATG generalization, Kafka broker catalogs, and MQTT tests directly on OceanBase MySQL mode.
+Both `build` and `coverage` jobs run against a standalone `oceanbase/oceanbase-ce:4.3.5-lts` container (`MODE=slim` fastboot with pre-initialized `test` tenant, `-p 3306:2881`) with `MYSQL_USER=root@test`, continuously verifying StreamManager migrations, ATG generalization, Kafka broker catalogs, and MQTT tests directly on OceanBase MySQL mode.
 
 ---
 

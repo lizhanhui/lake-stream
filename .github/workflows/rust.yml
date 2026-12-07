@@ -51,29 +51,30 @@ jobs:
         docker exec silo mcli mb --ignore-existing local/lake-stream-test
     - name: Start OceanBase CE and create test database
       run: |
-        docker run -d --name oceanbase \
-          -p 3306:2881 \
-          -e MODE=mini \
-          -e OB_MEMORY_LIMIT=6G \
-          -e OB_SYSTEM_MEMORY=1G \
-          -e OB_DATAFILE_SIZE=2G \
-          -e OB_LOG_DISK_SIZE=6G \
-          -e OB_TENANT_NAME=test \
-          -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
-          -e OB_DATABASE="${MYSQL_DATABASE}" \
-          oceanbase/oceanbase-ce:4.3.5-lts
         ready=0
-        for i in $(seq 1 180); do
-          if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
-            echo "OceanBase container exited prematurely:"
-            docker logs --tail 100 oceanbase
-            exit 1
-          fi
-          if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
-            ready=1
+        for attempt in 1 2; do
+          docker rm -f oceanbase >/dev/null 2>&1 || true
+          docker run -d --name oceanbase \
+            -p 3306:2881 \
+            -e MODE=slim \
+            -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+            -e OB_DATABASE="${MYSQL_DATABASE}" \
+            oceanbase/oceanbase-ce:4.3.5-lts
+          for i in $(seq 1 180); do
+            if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
+              echo "OceanBase container exited prematurely on attempt ${attempt}:"
+              docker logs --tail 100 oceanbase
+              break
+            fi
+            if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -eq 1 ]; then
             break
           fi
-          sleep 2
         done
         if [ "$ready" -ne 1 ]; then
           docker logs --tail 100 oceanbase
@@ -123,29 +124,30 @@ jobs:
         docker exec silo mcli mb --ignore-existing local/lake-stream-test
     - name: Start OceanBase CE and create test database
       run: |
-        docker run -d --name oceanbase \
-          -p 3306:2881 \
-          -e MODE=mini \
-          -e OB_MEMORY_LIMIT=6G \
-          -e OB_SYSTEM_MEMORY=1G \
-          -e OB_DATAFILE_SIZE=2G \
-          -e OB_LOG_DISK_SIZE=6G \
-          -e OB_TENANT_NAME=test \
-          -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
-          -e OB_DATABASE="${MYSQL_DATABASE}" \
-          oceanbase/oceanbase-ce:4.3.5-lts
         ready=0
-        for i in $(seq 1 180); do
-          if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
-            echo "OceanBase container exited prematurely:"
-            docker logs --tail 100 oceanbase
-            exit 1
-          fi
-          if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
-            ready=1
+        for attempt in 1 2; do
+          docker rm -f oceanbase >/dev/null 2>&1 || true
+          docker run -d --name oceanbase \
+            -p 3306:2881 \
+            -e MODE=slim \
+            -e OB_TENANT_PASSWORD="${MYSQL_PASSWORD}" \
+            -e OB_DATABASE="${MYSQL_DATABASE}" \
+            oceanbase/oceanbase-ce:4.3.5-lts
+          for i in $(seq 1 180); do
+            if ! docker inspect -f '{{.State.Running}}' oceanbase 2>/dev/null | grep -qx true; then
+              echo "OceanBase container exited prematurely on attempt ${attempt}:"
+              docker logs --tail 100 oceanbase
+              break
+            fi
+            if docker logs oceanbase 2>&1 | grep -F "boot success!" >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -eq 1 ]; then
             break
           fi
-          sleep 2
         done
         if [ "$ready" -ne 1 ]; then
           docker logs --tail 100 oceanbase
