@@ -631,15 +631,20 @@ impl ExtentNodeStore {
             }
         }
 
-        // Fence and drop in-memory arenas / replica metadata under exclusive role transition lock.
-        {
+        // Fence and immediately drain in-memory arenas / replica metadata under
+        // the exclusive role transition lock so `ArenaBudget` is released before
+        // returning `DeleteStreamResp` (rather than waiting on `papaya` epoch GC).
+        let drained = {
             let _transition = self.role_transition.write().unwrap();
             self.replicas.pin().remove(&stream_id);
             self.forward_quarantine.pin().remove(&stream_id);
-            self.streams.pin().remove(&stream_id);
+            let streams = self.streams.pin();
+            let drained = streams.remove(&stream_id).map(|s| s.take_all_extents());
             // Permanently fence any delayed frames for this stream_id.
             self.sealed_epochs.pin().insert(stream_id, u64::MAX);
-        }
+            drained
+        };
+        drop(drained);
 
         Frame::new(
             VariableHeader::DeleteStreamResp {

@@ -16,23 +16,27 @@ pub(crate) fn print_header(cfg: &BenchConfig) {
     eprintln!();
     eprintln!("{rule}");
     eprintln!(
-        "  Kafka Single-Partition Benchmark (confluent-kafka)  |  mode={}  topic={}  producers={}  consumers={}  payload={}B  batch={}B  linger={}ms  RF={}  pipe={}  acks={}  comp={}",
+        "  Kafka Cluster Benchmark (confluent-kafka)  |  mode={}  topics={}×{}p ({}p)  RF={}  producers={}  consumers={}  payload={}B  batch={}B  linger={}ms  inflight={}  idemp={}  pipe={}  acks={}  comp={}",
         cfg.mode.as_str(),
-        cfg.topic,
+        cfg.num_topics,
+        cfg.num_partitions,
+        cfg.total_partitions(),
+        cfg.replication_factor,
         if cfg.mode.runs_producer() {
             cfg.num_producers
         } else {
             0
         },
         if cfg.mode.runs_consumer() {
-            cfg.num_consumers
+            cfg.active_consumers()
         } else {
             0
         },
         cfg.payload_bytes,
         cfg.batch_bytes,
         cfg.linger_ms,
-        cfg.replication_factor,
+        cfg.max_in_flight_reqs,
+        cfg.enable_idempotence,
         cfg.pipeline_records,
         cfg.acks,
         cfg.compression,

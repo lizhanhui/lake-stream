@@ -739,6 +739,24 @@ impl Stream {
         self.inner.write().downstream_txs = txs;
     }
 
+    /// Drain all live extents and pooled standby arenas for a deleted stream so
+    /// its [`ArenaBudget`] reservations are reclaimed immediately upon drop
+    /// instead of waiting for `papaya`'s epoch-based deferred reclamation.
+    pub(crate) fn take_all_extents(
+        &self,
+    ) -> (
+        Vec<crate::extent::Extent>,
+        std::collections::VecDeque<crate::extent::Extent>,
+    ) {
+        let mut inner = self.inner.write();
+        inner.downstream_txs.clear();
+        inner.deferred_successor = None;
+        (
+            std::mem::take(&mut inner.extents),
+            std::mem::take(&mut inner.extent_pool),
+        )
+    }
+
     // ── Test helpers ───────────────────────────────────────────────────
 
     /// Set the active_extent_created_at timestamp (test only).
