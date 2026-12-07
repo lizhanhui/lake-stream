@@ -1,6 +1,5 @@
 //! Inbound packet handlers (PUBLISH, QoS 1/2 ACKs, SUBSCRIBE, UNSUBSCRIBE) and outbound delivery.
 
-use std::io::Result;
 use std::sync::atomic::Ordering;
 
 use broker_core::publish::MqttPublishInput;
@@ -32,7 +31,7 @@ async fn send_session_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     state: &SessionState,
     packet: &Packet,
-) -> Result<()> {
+) -> std::io::Result<()> {
     write_packet_with_policy(
         writer,
         state.version,
