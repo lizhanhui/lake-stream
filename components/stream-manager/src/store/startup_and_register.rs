@@ -1,7 +1,11 @@
 use std::time::Duration;
 
-use common::errors::{InternalSnafu, StorageError};
-use common::types::{Epoch, ExtentId, ExtentPolicy, Offset, StreamConfig, StreamId};
+use common::errors::{
+    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidRequestSnafu, NetworkSnafu,
+    NodeShuttingDownSnafu, NotPrimarySnafu, PayloadTooLargeSnafu, ReplicationTimeoutSnafu,
+    ResourceExhaustedSnafu, StorageError, UnknownNodeSnafu, UnknownStreamSnafu,
+};
+use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset, StreamConfig, StreamId};
 use futures_util::future;
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
@@ -238,7 +242,7 @@ impl StreamManagerStore {
                             )
                             .await
                             .map_err(|e| {
-                                InternalSnafu {
+                                NetworkSnafu {
                                     message: format!(
                                         "RegisterExtent to ExtentNode {addr} (role={role}): {e}"
                                     ),
@@ -247,13 +251,11 @@ impl StreamManagerStore {
                             })?;
 
                         if resp.is_error_response() {
-                            let msg = resp.error_message().to_string();
-                            return Err(InternalSnafu {
-                                message: format!(
-                                    "ExtentNode {addr} (role={role}) rejected RegisterExtent: {msg}"
-                                ),
-                            }
-                            .build());
+                            let detail = format!(
+                                "ExtentNode {addr} (role={role}) rejected RegisterExtent: {}",
+                                resp.error_message()
+                            );
+                            return Err(register_error_from_frame(&resp, config, extent_id, detail));
                         }
                         Ok(())
                     })
@@ -264,7 +266,7 @@ impl StreamManagerStore {
                         Ok(Err(e)) => Err((addr, e)),
                         Err(_) => Err((
                             addr.clone(),
-                            InternalSnafu {
+                            NetworkSnafu {
                                 message: format!(
                                     "RegisterExtent to ExtentNode {addr} (role={role}) timed out (1s)"
                                 ),
@@ -710,5 +712,124 @@ impl StreamManagerStore {
                 )))
             }
         }
+    }
+}
+
+/// Convert an error response frame returned by an ExtentNode's `RegisterExtent`
+/// handler into the matching typed [`StorageError`], preserving its wire
+/// [`ErrorCode`] (e.g. `ResourceExhausted` on memory-budget pressure) so
+/// `StreamManager` propagates retriable codes intact instead of collapsing them
+/// into `InternalError`.
+fn register_error_from_frame(
+    resp: &Frame,
+    config: StreamConfig,
+    extent_id: ExtentId,
+    detail: String,
+) -> StorageError {
+    match ErrorCode::from_u16(resp.error_code()) {
+        Some(ErrorCode::ResourceExhausted) => ResourceExhaustedSnafu { message: detail }.build(),
+        Some(ErrorCode::NodeShuttingDown) => NodeShuttingDownSnafu { message: detail }.build(),
+        Some(ErrorCode::InvalidRequest) => InvalidRequestSnafu { message: detail }.build(),
+        Some(ErrorCode::PayloadTooLarge) => PayloadTooLargeSnafu { message: detail }.build(),
+        Some(ErrorCode::UnknownNode) => UnknownNodeSnafu { message: detail }.build(),
+        Some(ErrorCode::EpochStale) => EpochStaleSnafu {
+            stream_id: config.stream_id,
+            epoch: config.epoch,
+        }
+        .build(),
+        Some(ErrorCode::UnknownStream) => UnknownStreamSnafu {
+            stream_id: config.stream_id,
+        }
+        .build(),
+        Some(ErrorCode::ExtentSealed) => ExtentSealedSnafu { extent_id }.build(),
+        Some(ErrorCode::NotPrimary) => NotPrimarySnafu {
+            stream_id: config.stream_id,
+            epoch: config.epoch,
+        }
+        .build(),
+        Some(ErrorCode::ReplicationTimeout) => ReplicationTimeoutSnafu {
+            stream_id: config.stream_id,
+            epoch: config.epoch,
+            extent_id,
+        }
+        .build(),
+        _ => InternalSnafu { message: detail }.build(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::types::{StorageClass, TimestampType};
+
+    #[test]
+    fn register_error_from_frame_preserves_typed_wire_error_codes() {
+        let config = StreamConfig {
+            stream_id: StreamId(9),
+            replication_factor: 3,
+            epoch: Epoch(12),
+            storage_class: StorageClass::S3,
+            timestamp_type: TimestampType::CreateTime,
+            policy: ExtentPolicy::default(),
+        };
+        let req = Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 42,
+                extent_id: ExtentId(77),
+                role: 0,
+                start_offset: Offset(100),
+                config,
+                replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        );
+
+        let resp_mem = Frame::error_from_request(
+            &req,
+            ErrorCode::ResourceExhausted,
+            "extent node memory budget exceeded",
+            ExtentId(77),
+        );
+        let err = register_error_from_frame(
+            &resp_mem,
+            config,
+            ExtentId(77),
+            "ExtentNode 172.17.0.5:9801 (role=0) rejected RegisterExtent: extent node memory budget exceeded".to_string(),
+        );
+        assert!(matches!(err, StorageError::ResourceExhausted { .. }));
+        assert_eq!(err.wire_error_code(), ErrorCode::ResourceExhausted);
+        assert!(
+            err.to_string()
+                .contains("extent node memory budget exceeded")
+        );
+
+        let resp_down = Frame::error_from_request(
+            &req,
+            ErrorCode::NodeShuttingDown,
+            "extent node shutting down",
+            ExtentId(77),
+        );
+        let err_down = register_error_from_frame(
+            &resp_down,
+            config,
+            ExtentId(77),
+            "shutting down".to_string(),
+        );
+        assert!(matches!(err_down, StorageError::NodeShuttingDown { .. }));
+        assert_eq!(err_down.wire_error_code(), ErrorCode::NodeShuttingDown);
+
+        let resp_stale = Frame::error_from_request(
+            &req,
+            ErrorCode::EpochStale,
+            "epoch already sealed",
+            ExtentId(77),
+        );
+        let err_stale =
+            register_error_from_frame(&resp_stale, config, ExtentId(77), "epoch stale".to_string());
+        assert!(matches!(err_stale, StorageError::EpochStale { .. }));
+        assert_eq!(err_stale.wire_error_code(), ErrorCode::EpochStale);
     }
 }

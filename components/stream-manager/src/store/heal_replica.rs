@@ -472,7 +472,7 @@ impl StreamManagerStore {
                 Frame::heal_replica_resp_error(
                     request_id,
                     stream_id,
-                    ErrorCode::InternalError,
+                    e.wire_error_code(),
                     &format!("heal_replica seal: {e}"),
                 )
             }
