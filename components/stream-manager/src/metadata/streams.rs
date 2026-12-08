@@ -1,8 +1,8 @@
-use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use common::errors::{DatabaseSnafu, InternalSnafu, StorageError, StreamAlreadyExistsSnafu};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass, StreamId, TimestampType,
 };
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 use sqlx::{Acquire, Row};
 
 use super::{MetadataStore, SealedOnlyStreamInfo, StreamRow};
@@ -57,7 +57,20 @@ impl MetadataStore {
         .bind(epoch.0 as i32)
         .execute(&mut *tx)
         .await
-        .context(DatabaseSnafu { message: "create_stream" })?;
+        .map_err(|err| {
+            if let sqlx::Error::Database(ref db_err) = err
+                && db_err.is_unique_violation()
+            {
+                return StreamAlreadyExistsSnafu {
+                    stream_name: name.to_string(),
+                }
+                .build();
+            }
+            DatabaseSnafu {
+                message: "create_stream",
+            }
+            .into_error(err)
+        })?;
 
         let stream_id = StreamId(result.last_insert_id() as u32);
         let initial_extent_id = ExtentId(1);

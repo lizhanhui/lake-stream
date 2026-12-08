@@ -12,8 +12,8 @@ use common::errors::{
     EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidOffsetSnafu,
     InvalidProducerEpochSnafu, InvalidRequestSnafu, NetworkSnafu, NodeShuttingDownSnafu,
     NotPrimarySnafu, OutOfOrderSequenceSnafu, PayloadTooLargeSnafu, ReplicationTimeoutSnafu,
-    ResourceExhaustedSnafu, SealRequiredSnafu, StorageError, UnknownNodeSnafu,
-    UnknownProducerIdSnafu, UnknownStreamSnafu,
+    ResourceExhaustedSnafu, SealRequiredSnafu, StorageError, StreamAlreadyExistsSnafu,
+    UnknownNodeSnafu, UnknownProducerIdSnafu, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{ENTRY_HEADER_SIZE, ErrorCode, Offset, StreamId, TimestampType};
@@ -622,6 +622,9 @@ impl StreamClient {
                 message: msg,
             }
             .build(),
+            Some(ErrorCode::StreamAlreadyExists) => {
+                StreamAlreadyExistsSnafu { stream_name: msg }.build()
+            }
             _ => InternalSnafu { message: msg }.build(),
         })
     }

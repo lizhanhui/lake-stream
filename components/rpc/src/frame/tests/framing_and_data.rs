@@ -730,6 +730,10 @@ fn typed_error_codes_round_trip() {
             ErrorCode::SealRequired,
             "backpressure failover seal required",
         ),
+        (
+            ErrorCode::StreamAlreadyExists,
+            "stream already exists: atg/1234",
+        ),
     ];
     for (idx, (code, msg)) in cases.into_iter().enumerate() {
         let frame = Frame::append_ack_error(

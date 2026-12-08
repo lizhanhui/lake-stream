@@ -169,6 +169,13 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
+    #[snafu(display("stream already exists: {stream_name}"))]
+    StreamAlreadyExists {
+        stream_name: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display(
         "replication gap: extent {extent_id}, expected offset {expected_offset}, received {received_offset}"
     ))]
@@ -259,6 +266,7 @@ impl StorageError {
             StorageError::NodeShuttingDown { .. } => ErrorCode::NodeShuttingDown,
             StorageError::UnknownNode { .. } => ErrorCode::UnknownNode,
             StorageError::SealRequired { .. } => ErrorCode::SealRequired,
+            StorageError::StreamAlreadyExists { .. } => ErrorCode::StreamAlreadyExists,
             _ => ErrorCode::InternalError,
         }
     }

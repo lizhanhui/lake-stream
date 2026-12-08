@@ -18,7 +18,7 @@ use snafu::ResultExt;
 use sqlx::Row;
 
 use crate::config::BrokerConfig;
-use crate::errors::{BrokerError, DatabaseSnafu};
+use crate::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
 use crate::metadata::BrokerMetadataStore;
 use crate::routing::TopicFilter;
 
@@ -398,17 +398,11 @@ impl AdaptiveTrieGeneralization {
         }
 
         // Provision a density-tuned LakeStream stream (`atg/{route_hash:016x}`).
+        // Two brokers can miss `broker_atg_stream` together and both call CreateStream
+        // for this deterministic name. The loser gets `StorageError::StreamAlreadyExists`
+        // and adopts the winner's stream once its initial extent is `primary_ready`.
         let stream_name = format!("atg/{route_hash:016x}");
-        let (created_sid, _, _, _) = self
-            .cluster_client
-            .create_stream_with_timestamp_type(
-                &stream_name,
-                self.replication_factor,
-                self.storage_class,
-                TimestampType::CreateTime,
-                self.extent_policy,
-            )
-            .await?;
+        let created_sid = self.provision_atg_stream(&stream_name).await?;
 
         let (final_sid, won_race, terminal_epoch) = self
             .register_stream_and_terminal_tx(cur_node, route_hash, created_sid, &route_pattern)
@@ -621,6 +615,73 @@ impl AdaptiveTrieGeneralization {
             message: "commit exact segment insert tx",
         })?;
         Ok((exact_child, false, epoch))
+    }
+
+    /// Create `stream_name`, or adopt the stream a peer already inserted under that unique name.
+    async fn provision_atg_stream(&self, stream_name: &str) -> Result<StreamId, BrokerError> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+        for outer in 0..8u32 {
+            match self
+                .cluster_client
+                .create_stream_with_timestamp_type(
+                    stream_name,
+                    self.replication_factor,
+                    self.storage_class,
+                    TimestampType::CreateTime,
+                    self.extent_policy,
+                )
+                .await
+            {
+                Ok((sid, _, _, _)) => return Ok(sid),
+                Err(common::errors::StorageError::StreamAlreadyExists { .. }) => {
+                    // Winner inserted `stream_name` first. Poll `describe_stream_by_name`
+                    // directly while the winner finishes `register_epoch_replicas`
+                    // (`primary_ready = 0` returns `UnknownStream { stream_id != 0 }`) without
+                    // spamming duplicate `CreateStream` RPCs. Only retry `CreateStream` if the
+                    // stream name disappears (`stream_id == 0`, meaning the winner rolled back).
+                    let mut poll_step = 0u64;
+                    loop {
+                        match self
+                            .cluster_client
+                            .describe_stream_by_name(stream_name)
+                            .await
+                        {
+                            Ok(sid) => return Ok(sid),
+                            Err(common::errors::StorageError::UnknownStream {
+                                stream_id: StreamId(0),
+                                ..
+                            }) => {
+                                // Winner rolled back and deleted the stream name — retry CreateStream.
+                                break;
+                            }
+                            Err(common::errors::StorageError::UnknownStream { .. }) => {
+                                // Stream row exists with `primary_ready = 0`; wait for replicas.
+                                if tokio::time::Instant::now() >= deadline {
+                                    break;
+                                }
+                                poll_step = poll_step.saturating_add(1);
+                                let wait =
+                                    std::time::Duration::from_millis((10 * poll_step).min(50));
+                                tokio::time::sleep(wait).await;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * (outer as u64 + 1)))
+                        .await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        InternalSnafu {
+            message: format!(
+                "timed out adopting existing ATG stream {stream_name} after duplicate CreateStream"
+            ),
+        }
+        .fail()
     }
 
     async fn lookup_stream_db(&self, route_hash: u64) -> Result<Option<StreamId>, BrokerError> {

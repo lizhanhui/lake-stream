@@ -358,6 +358,10 @@ impl StreamManagerStore {
                 },
                 None,
             ),
+            Err(e @ StorageError::StreamAlreadyExists { .. }) => {
+                warn!("create_stream rejected (duplicate stream name): {e}");
+                Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
+            }
             Err(e) => {
                 error!("create_stream failed: {e}");
                 Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
