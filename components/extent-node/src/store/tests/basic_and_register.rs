@@ -82,7 +82,7 @@ async fn append_to_sealed_stream_reports_extent_id() {
 
     assert_eq!(resp.opcode(), Opcode::Append);
     assert!(resp.is_error_response());
-    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.error_code(), ErrorCode::EpochSealed as u16);
     assert_eq!(resp.extent_id(), ExtentId(1));
 }
 

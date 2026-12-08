@@ -249,7 +249,7 @@ pub(super) fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
         ErrorCode::Ok => fb::ErrorCode::Ok,
         ErrorCode::UnknownStream => fb::ErrorCode::UnknownStream,
         ErrorCode::InvalidOffset => fb::ErrorCode::InvalidOffset,
-        ErrorCode::ExtentSealed => fb::ErrorCode::ExtentSealed,
+        ErrorCode::EpochSealed => fb::ErrorCode::EpochSealed,
         ErrorCode::InternalError => fb::ErrorCode::InternalError,
         ErrorCode::EpochStale => fb::ErrorCode::EpochStale,
         ErrorCode::NotPrimary => fb::ErrorCode::NotPrimary,
@@ -262,6 +262,7 @@ pub(super) fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
         ErrorCode::ResourceExhausted => fb::ErrorCode::ResourceExhausted,
         ErrorCode::NodeShuttingDown => fb::ErrorCode::NodeShuttingDown,
         ErrorCode::UnknownNode => fb::ErrorCode::UnknownNode,
+        ErrorCode::SealRequired => fb::ErrorCode::SealRequired,
     }
 }
 

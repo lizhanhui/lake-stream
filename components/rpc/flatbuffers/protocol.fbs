@@ -101,7 +101,7 @@ enum ErrorCode : ushort {
     Ok = 0,
     UnknownStream = 1,
     InvalidOffset = 2,
-    ExtentSealed = 3,
+    EpochSealed = 3,
     InternalError = 4,
     EpochStale = 5,
     NotPrimary = 6,
@@ -114,6 +114,7 @@ enum ErrorCode : ushort {
     ResourceExhausted = 13,
     NodeShuttingDown = 14,
     UnknownNode = 15,
+    SealRequired = 16,
 }
 
 struct EntrySequenceMeta {

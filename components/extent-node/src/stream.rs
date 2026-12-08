@@ -201,6 +201,7 @@ struct DeferredSuccessor {
     first_timestamp_ms: u64,
     max_timestamp_ms: u64,
     epoch: Epoch,
+    deferred_at: Instant,
 }
 
 /// A stream: an ordered, append-only sequence of messages backed by a list of extents.

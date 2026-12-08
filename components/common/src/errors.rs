@@ -45,8 +45,17 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
-    #[snafu(display("extent sealed: {extent_id}"))]
-    ExtentSealed {
+    #[snafu(display("epoch sealed: stream {stream_id}, epoch {epoch}, extent {extent_id}"))]
+    EpochSealed {
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display("extent immutable: {extent_id}"))]
+    ExtentImmutable {
         extent_id: ExtentId,
         #[snafu(implicit)]
         location: snafu::Location,
@@ -149,6 +158,18 @@ pub enum StorageError {
     },
 
     #[snafu(display(
+        "seal required on stream {stream_id} (epoch {epoch}, extent {extent_id}): {message}"
+    ))]
+    SealRequired {
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
+    #[snafu(display(
         "replication gap: extent {extent_id}, expected offset {expected_offset}, received {received_offset}"
     ))]
     ReplicationGap {
@@ -221,7 +242,9 @@ impl StorageError {
         match self {
             StorageError::UnknownStream { .. } => ErrorCode::UnknownStream,
             StorageError::InvalidOffset { .. } => ErrorCode::InvalidOffset,
-            StorageError::ExtentSealed { .. } => ErrorCode::ExtentSealed,
+            StorageError::EpochSealed { .. } | StorageError::ExtentImmutable { .. } => {
+                ErrorCode::EpochSealed
+            }
             StorageError::EpochStale { .. } => ErrorCode::EpochStale,
             StorageError::NotPrimary { .. } => ErrorCode::NotPrimary,
             StorageError::OutOfOrderSequence { .. } => ErrorCode::OutOfOrderSequence,
@@ -235,6 +258,7 @@ impl StorageError {
             StorageError::ResourceExhausted { .. } => ErrorCode::ResourceExhausted,
             StorageError::NodeShuttingDown { .. } => ErrorCode::NodeShuttingDown,
             StorageError::UnknownNode { .. } => ErrorCode::UnknownNode,
+            StorageError::SealRequired { .. } => ErrorCode::SealRequired,
             _ => ErrorCode::InternalError,
         }
     }

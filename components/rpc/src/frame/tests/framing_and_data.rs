@@ -529,7 +529,7 @@ fn seal_stream_manager_resp_error_round_trip() {
     let frame = Frame::seal_stream_manager_resp_error(
         3,
         StreamId(10),
-        ErrorCode::ExtentSealed,
+        ErrorCode::EpochSealed,
         "stream sealed",
     );
 
@@ -541,7 +541,7 @@ fn seal_stream_manager_resp_error_round_trip() {
     assert!(decoded.is_error_response());
     assert_eq!(decoded.request_id(), 3);
     assert_eq!(decoded.stream_id(), StreamId(10));
-    assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(decoded.error_code(), ErrorCode::EpochSealed as u16);
     assert_eq!(decoded.error_message(), "stream sealed");
     assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
@@ -647,7 +647,7 @@ fn seal_extent_node_resp_round_trip() {
 #[test]
 fn seal_extent_node_resp_error_round_trip() {
     let frame =
-        Frame::seal_extent_node_resp_error(6, StreamId(20), ErrorCode::ExtentSealed, "node error");
+        Frame::seal_extent_node_resp_error(6, StreamId(20), ErrorCode::EpochSealed, "node error");
 
     let mut buf = BytesMut::new();
     frame.encode(&mut buf);
@@ -657,7 +657,7 @@ fn seal_extent_node_resp_error_round_trip() {
     assert!(decoded.is_error_response());
     assert_eq!(decoded.request_id(), 6);
     assert_eq!(decoded.stream_id(), StreamId(20));
-    assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(decoded.error_code(), ErrorCode::EpochSealed as u16);
     assert_eq!(decoded.error_message(), "node error");
     assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
@@ -670,7 +670,7 @@ fn append_ack_error_frame() {
         StreamId(9),
         Epoch(3),
         ExtentId(7),
-        ErrorCode::ExtentSealed,
+        ErrorCode::EpochSealed,
         "extent sealed",
     );
 
@@ -683,7 +683,7 @@ fn append_ack_error_frame() {
     assert_eq!(decoded.request_id(), 42);
     assert_eq!(decoded.stream_id(), StreamId(9));
     assert_eq!(decoded.epoch(), Epoch(3));
-    assert_eq!(decoded.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(decoded.error_code(), ErrorCode::EpochSealed as u16);
     assert_eq!(decoded.extent_id(), ExtentId(7));
     assert_eq!(decoded.error_message(), "extent sealed");
     assert!(decoded.payload.is_none());
@@ -726,6 +726,10 @@ fn typed_error_codes_round_trip() {
         (ErrorCode::ResourceExhausted, "memory budget exceeded"),
         (ErrorCode::NodeShuttingDown, "node shutting down"),
         (ErrorCode::UnknownNode, "node not found"),
+        (
+            ErrorCode::SealRequired,
+            "backpressure failover seal required",
+        ),
     ];
     for (idx, (code, msg)) in cases.into_iter().enumerate() {
         let frame = Frame::append_ack_error(

@@ -68,9 +68,11 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             StorageError::UnknownStream { .. } => UNKNOWN_TOPIC_OR_PARTITION,
             StorageError::InvalidOffset { .. } => OFFSET_OUT_OF_RANGE,
             StorageError::NotPrimary { .. }
-            | StorageError::ExtentSealed { .. }
+            | StorageError::EpochSealed { .. }
+            | StorageError::ExtentImmutable { .. }
             | StorageError::EpochStale { .. }
-            | StorageError::NodeShuttingDown { .. } => NOT_LEADER_OR_FOLLOWER,
+            | StorageError::NodeShuttingDown { .. }
+            | StorageError::SealRequired { .. } => NOT_LEADER_OR_FOLLOWER,
             StorageError::OutOfOrderSequence { .. } => OUT_OF_ORDER_SEQUENCE_NUMBER,
             StorageError::InvalidProducerEpoch { .. } => INVALID_PRODUCER_EPOCH,
             StorageError::UnknownProducerId { .. } => UNKNOWN_PRODUCER_ID,
@@ -96,7 +98,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
 mod tests {
     use super::*;
     use common::errors::{
-        EpochStaleSnafu, ExtentSealedSnafu, InvalidProducerEpochSnafu, NetworkSnafu,
+        EpochSealedSnafu, EpochStaleSnafu, InvalidProducerEpochSnafu, NetworkSnafu,
         NotPrimarySnafu, OutOfOrderSequenceSnafu, UnknownProducerIdSnafu, UnknownStreamSnafu,
     };
 
@@ -125,7 +127,9 @@ mod tests {
         );
         assert_eq!(
             broker_error_to_kafka_code(&BrokerError::from(
-                ExtentSealedSnafu {
+                EpochSealedSnafu {
+                    stream_id: StreamId(1),
+                    epoch: Epoch(1),
                     extent_id: ExtentId(1),
                 }
                 .build()
@@ -245,6 +249,18 @@ mod tests {
             broker_error_to_kafka_code(&BrokerError::from(
                 common::errors::NodeShuttingDownSnafu {
                     message: "shutting down",
+                }
+                .build()
+            )),
+            NOT_LEADER_OR_FOLLOWER
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::SealRequiredSnafu {
+                    stream_id: StreamId(1),
+                    epoch: Epoch(1),
+                    extent_id: ExtentId(1),
+                    message: "backpressure failover seal required",
                 }
                 .build()
             )),

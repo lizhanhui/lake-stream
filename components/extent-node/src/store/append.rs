@@ -106,7 +106,7 @@ impl ExtentNodeStore {
                     .unwrap_or(ExtentId(0));
                 return Some(Frame::error_from_request(
                     &frame,
-                    ErrorCode::ExtentSealed,
+                    ErrorCode::EpochSealed,
                     "epoch is sealed",
                     extent_id,
                 ));
@@ -273,13 +273,22 @@ impl ExtentNodeStore {
                     }
                 }
                 self.dispatch_seal_outcome(stream_id, &seal_outcome);
+                let (err_code, err_msg) = if matches!(seal_outcome, SealOutcome::SealedOnly { .. })
+                {
+                    self.sealed_only_append_error()
+                } else {
+                    (
+                        ErrorCode::EpochSealed,
+                        "extent full: eviction blocked, seal required",
+                    )
+                };
                 let err = Frame::append_ack_error(
                     request_id,
                     stream_id,
                     epoch,
                     effective_extent_id,
-                    ErrorCode::ExtentSealed,
-                    "extent full: eviction blocked, seal required",
+                    err_code,
+                    err_msg,
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
@@ -578,7 +587,7 @@ impl ExtentNodeStore {
         let (append_result, extent_id) =
             match stream.try_append_active(payload, offset_span, timestamp_ms) {
                 Ok(r) => r,
-                Err(StorageError::ExtentSealed { extent_id, .. }) => {
+                Err(StorageError::ExtentImmutable { extent_id, .. }) => {
                     if stream.has_deferred_successor()
                         && self.try_resume_deferred_successor_on_stream(stream_id, stream)
                         && let Ok(r) = stream.try_append_active(
@@ -589,13 +598,9 @@ impl ExtentNodeStore {
                     {
                         r
                     } else {
+                        let (err_code, err_msg) = self.sealed_append_error(stream);
                         let err = Frame::append_ack_error(
-                            request_id,
-                            stream_id,
-                            epoch,
-                            extent_id,
-                            ErrorCode::ExtentSealed,
-                            "extent is sealed",
+                            request_id, stream_id, epoch, extent_id, err_code, err_msg,
                         );
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(err);

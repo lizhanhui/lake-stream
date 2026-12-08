@@ -192,7 +192,8 @@ fn format_latency(us: u64) -> String {
 fn is_recoverable_routing_error(err: &StorageError) -> bool {
     matches!(
         err,
-        StorageError::ExtentSealed { .. }
+        StorageError::EpochSealed { .. }
+            | StorageError::SealRequired { .. }
             | StorageError::EpochStale { .. }
             | StorageError::NotPrimary { .. }
             | StorageError::UnknownStream { .. }

@@ -65,7 +65,7 @@ fn seal_rejects_append() {
     assert_eq!(ext.state(), ExtentState::Sealed);
 
     let err = ext.append(Bytes::from_static(b"after")).unwrap_err();
-    assert!(matches!(err, StorageError::ExtentSealed { .. }));
+    assert!(matches!(err, StorageError::ExtentImmutable { .. }));
 }
 
 #[test]

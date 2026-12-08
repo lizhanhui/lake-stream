@@ -117,7 +117,7 @@ impl ClusterClient {
                     }
                     last_err = Some(seal_err.unwrap_or(e));
                 }
-                Err(e @ StorageError::ExtentSealed { .. }) => {
+                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     // Connection is healthy; seal via SM without evicting shared EN socket (#10).
                     let (advanced, seal_err) =
                         self.seal_and_update_route(stream_id, &route).await?;
@@ -235,7 +235,7 @@ impl ClusterClient {
                     }
                     last_err = Some(seal_err.unwrap_or(e));
                 }
-                Err(e @ StorageError::ExtentSealed { .. }) => {
+                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     let (advanced, seal_err) =
                         self.seal_and_update_route(stream_id, &route).await?;
                     skip_next_backoff = advanced;
@@ -359,7 +359,7 @@ impl ClusterClient {
                     }
                     last_err = Some(seal_err.unwrap_or(e));
                 }
-                Err(e @ StorageError::ExtentSealed { .. }) => {
+                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     let (advanced, seal_err) =
                         self.seal_and_update_route(stream_id, &route).await?;
                     skip_next_backoff = advanced;

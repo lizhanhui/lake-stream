@@ -165,14 +165,15 @@ impl ExtentNodeStore {
                             sealed_extent_id, ..
                         } => {
                             notifications.push(seal_outcome);
+                            let (err_code, err_msg) = self.sealed_only_append_error();
                             for job in &batch[index..] {
                                 let err = Frame::append_ack_error(
                                     job.request_id,
                                     job.stream_id,
                                     job.epoch,
                                     sealed_extent_id,
-                                    ErrorCode::ExtentSealed,
-                                    "extent full: eviction blocked, seal required",
+                                    err_code,
+                                    err_msg,
                                 );
                                 if let Some(ref tx) = job.response_tx {
                                     let _ = tx.try_send(err);
@@ -187,7 +188,7 @@ impl ExtentNodeStore {
                                     job.stream_id,
                                     job.epoch,
                                     ExtentId(0),
-                                    ErrorCode::ExtentSealed,
+                                    ErrorCode::EpochSealed,
                                     "extent full: eviction blocked, seal required",
                                 );
                                 if let Some(ref tx) = job.response_tx {
@@ -309,6 +310,25 @@ impl ExtentNodeStore {
             return false;
         };
         self.try_resume_deferred_successor_on_stream(stream_id, stream)
+    }
+
+    /// Proactively wake `preferred_stream_id` and any other Primary streams on
+    /// this ExtentNode waiting in `deferred_successor` after an S3 flush frees
+    /// shared node-wide `ArenaBudget`.
+    pub(crate) fn try_resume_deferred_successors_after_flush(&self, preferred_stream_id: StreamId) {
+        let _transition = self.role_transition.read().unwrap();
+        let guard = self.streams.pin();
+        if let Some(stream) = guard.get(&preferred_stream_id) {
+            let _ = self.try_resume_deferred_successor_on_stream(preferred_stream_id, stream);
+        }
+        for (&sid, stream) in guard.iter() {
+            if sid == preferred_stream_id {
+                continue;
+            }
+            if stream.has_deferred_successor() {
+                let _ = self.try_resume_deferred_successor_on_stream(sid, stream);
+            }
+        }
     }
 
     /// Resume a deferred backpressure successor on `stream`.

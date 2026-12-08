@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use common::errors::{
-    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidRequestSnafu, NetworkSnafu,
+    EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidRequestSnafu, NetworkSnafu,
     NodeShuttingDownSnafu, NotPrimarySnafu, PayloadTooLargeSnafu, ReplicationTimeoutSnafu,
     ResourceExhaustedSnafu, StorageError, UnknownNodeSnafu, UnknownStreamSnafu,
 };
@@ -741,7 +741,12 @@ fn register_error_from_frame(
             stream_id: config.stream_id,
         }
         .build(),
-        Some(ErrorCode::ExtentSealed) => ExtentSealedSnafu { extent_id }.build(),
+        Some(ErrorCode::EpochSealed) => EpochSealedSnafu {
+            stream_id: config.stream_id,
+            epoch: config.epoch,
+            extent_id,
+        }
+        .build(),
         Some(ErrorCode::NotPrimary) => NotPrimarySnafu {
             stream_id: config.stream_id,
             epoch: config.epoch,
@@ -751,6 +756,13 @@ fn register_error_from_frame(
             stream_id: config.stream_id,
             epoch: config.epoch,
             extent_id,
+        }
+        .build(),
+        Some(ErrorCode::SealRequired) => common::errors::SealRequiredSnafu {
+            stream_id: config.stream_id,
+            epoch: config.epoch,
+            extent_id,
+            message: detail,
         }
         .build(),
         _ => InternalSnafu { message: detail }.build(),
