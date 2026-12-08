@@ -1,5 +1,7 @@
 # Unified Multi-Protocol Stream Platform on LakeStream: Stateless MQTT Design
 
+> **Update:** The external `KvStore` / TiKV tier originally proposed in Section 5 below has been removed and unified onto typed MySQL / OceanBase tables (`broker_mqtt_*` and `broker_sub_route`) inside `broker-core`'s shared metadata pool; see [`mqtt-metadata.md`](mqtt-metadata.md) for the current schema and `MqttStateStore` design.
+
 ## 1. Motivation, Goals & Architectural Vision
 
 Following the Kafka protocol implementation in [`components/protocol-kafka`](../../components/protocol-kafka) ([`unified-broker-kafka.md`](unified-broker-kafka.md) and [`kafka-idempotent-producer.md`](kafka-idempotent-producer.md)), we extend `lake-broker` to natively support **MQTT 3.1.1 and MQTT 5.0** (`components/protocol-mqtt`) within the **same stateless unified broker process**.

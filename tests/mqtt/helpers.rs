@@ -16,8 +16,6 @@ use kafka_protocol::records::{
     Compression, Record, RecordBatchEncoder, RecordEncodeOptions,
     TimestampType as KafkaTimestampType,
 };
-use kv_store::KvStore;
-use kv_store::memory::MemoryKvStore;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{MqttFrameReader, Packet, ProtocolVersion, write_packet};
@@ -53,23 +51,13 @@ pub(crate) struct UnifiedTestCluster {
     pub(crate) sm: StreamManager,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) brokers: Vec<Option<UnifiedBrokerNode>>,
-    pub(crate) kv: Arc<dyn KvStore>,
     pub(crate) mysql_url: String,
     pub(crate) sm_addr: String,
 }
 
 impl UnifiedTestCluster {
     pub(crate) async fn start(num_brokers: usize, atg_thresholds: Vec<u32>) -> Self {
-        let kv: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
-        Self::start_with_kv(num_brokers, atg_thresholds, kv).await
-    }
-
-    pub(crate) async fn start_with_kv(
-        num_brokers: usize,
-        atg_thresholds: Vec<u32>,
-        kv: Arc<dyn KvStore>,
-    ) -> Self {
-        Self::start_with_options(num_brokers, atg_thresholds, kv, None).await
+        Self::start_with_options(num_brokers, atg_thresholds, None).await
     }
 
     pub(crate) async fn start_with_security(
@@ -77,14 +65,12 @@ impl UnifiedTestCluster {
         atg_thresholds: Vec<u32>,
         security: Arc<broker_core::security::SecurityServices>,
     ) -> Self {
-        let kv: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
-        Self::start_with_options(num_brokers, atg_thresholds, kv, Some(security)).await
+        Self::start_with_options(num_brokers, atg_thresholds, Some(security)).await
     }
 
     pub(crate) async fn start_with_options(
         num_brokers: usize,
         atg_thresholds: Vec<u32>,
-        kv: Arc<dyn KvStore>,
         security: Option<Arc<broker_core::security::SecurityServices>>,
     ) -> Self {
         support::init_logging("warn");
@@ -149,7 +135,6 @@ impl UnifiedTestCluster {
                 cfg,
                 ports,
                 broker_core::BrokerStartOptions {
-                    kv: Some(kv.clone()),
                     security: security.clone(),
                 },
             )
@@ -172,7 +157,6 @@ impl UnifiedTestCluster {
             sm,
             ens,
             brokers,
-            kv,
             mysql_url,
             sm_addr,
         }

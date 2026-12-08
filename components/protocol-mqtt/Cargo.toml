@@ -14,6 +14,6 @@ smallvec = { workspace = true }
 uuid = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { path = "../snafu-virtstack" }
+sqlx = { workspace = true }
 common = { path = "../common" }
-kv-store = { path = "../kv-store" }
 broker-core = { path = "../broker-core" }

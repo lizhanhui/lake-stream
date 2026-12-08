@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use broker_core::mesh::MeshMsg;
@@ -8,128 +6,13 @@ use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProdu
 use kafka_protocol::messages::{ApiKey, ProduceRequest, ProduceResponse, TopicName};
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::Compression;
-use kv_store::memory::MemoryKvStore;
-use kv_store::{BackendSnafu, KvError, KvPair, KvStore, KvTransaction, KvWriteOp};
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
-use protocol_mqtt::keys::MqttKeyspace;
 use serial_test::serial;
 
 use crate::helpers::{RawKafkaClient, RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
-
-/// Fault-injecting `KvStore` wrapper around [`MemoryKvStore`] for deterministic error-path tests.
-struct FaultyKvStore {
-    inner: MemoryKvStore,
-    fail_put_substr: parking_lot::Mutex<Option<(Vec<u8>, usize)>>,
-    fail_write_batch_substr: parking_lot::Mutex<Option<(Vec<u8>, usize)>>,
-    put_failures_injected: AtomicUsize,
-    batch_failures_injected: AtomicUsize,
-}
-
-impl FaultyKvStore {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: MemoryKvStore::new(),
-            fail_put_substr: parking_lot::Mutex::new(None),
-            fail_write_batch_substr: parking_lot::Mutex::new(None),
-            put_failures_injected: AtomicUsize::new(0),
-            batch_failures_injected: AtomicUsize::new(0),
-        })
-    }
-
-    fn arm_fail_put(&self, key_substr: &[u8], count: usize) {
-        *self.fail_put_substr.lock() = Some((key_substr.to_vec(), count));
-    }
-
-    fn arm_fail_write_batch(&self, key_substr: &[u8], count: usize) {
-        *self.fail_write_batch_substr.lock() = Some((key_substr.to_vec(), count));
-    }
-}
-
-#[async_trait::async_trait]
-impl KvStore for FaultyKvStore {
-    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, KvError> {
-        self.inner.get(key).await
-    }
-
-    async fn batch_get(&self, keys: &[Vec<u8>]) -> Result<Vec<KvPair>, KvError> {
-        self.inner.batch_get(keys).await
-    }
-
-    async fn scan_prefix(&self, prefix: &[u8], limit: u32) -> Result<Vec<KvPair>, KvError> {
-        self.inner.scan_prefix(prefix, limit).await
-    }
-
-    async fn scan_range(
-        &self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: u32,
-    ) -> Result<Vec<KvPair>, KvError> {
-        self.inner.scan_range(start_key, end_key, limit).await
-    }
-
-    async fn put(&self, key: Vec<u8>, value: Bytes) -> Result<(), KvError> {
-        let should_fail = {
-            let mut guard = self.fail_put_substr.lock();
-            if let Some((ref needle, ref mut remaining)) = *guard
-                && *remaining > 0
-                && key.windows(needle.len()).any(|w| w == needle.as_slice())
-            {
-                *remaining -= 1;
-                true
-            } else {
-                false
-            }
-        };
-        if should_fail {
-            self.put_failures_injected.fetch_add(1, Ordering::Relaxed);
-            return BackendSnafu {
-                message: "injected kv.put failure",
-            }
-            .fail();
-        }
-        self.inner.put(key, value).await
-    }
-
-    async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-        self.inner.delete(key).await
-    }
-
-    async fn write_batch(&self, ops: Vec<KvWriteOp>) -> Result<(), KvError> {
-        let should_fail = {
-            let mut guard = self.fail_write_batch_substr.lock();
-            if let Some((ref needle, ref mut remaining)) = *guard
-                && *remaining > 0
-                && ops.iter().any(|op| {
-                    let k = match op {
-                        KvWriteOp::Put { key, .. } | KvWriteOp::Delete { key } => key,
-                    };
-                    k.windows(needle.len()).any(|w| w == needle.as_slice())
-                })
-            {
-                *remaining -= 1;
-                true
-            } else {
-                false
-            }
-        };
-        if should_fail {
-            self.batch_failures_injected.fetch_add(1, Ordering::Relaxed);
-            return BackendSnafu {
-                message: "injected kv.write_batch failure",
-            }
-            .fail();
-        }
-        self.inner.write_batch(ops).await
-    }
-
-    async fn begin_txn(&self) -> Result<Box<dyn KvTransaction>, KvError> {
-        self.inner.begin_txn().await
-    }
-}
 
 fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
     Packet::Connect(ConnectPacket {
@@ -149,19 +32,18 @@ fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
     })
 }
 
-/// Covers MQTT-002 (stale incarnation rejection) and MQTT-003 (failed KV route checkpoint retry
-/// + verified anti-entropy snapshot resync without writing stale KV back as truth).
+/// Covers MQTT-002 (stale incarnation rejection) and MQTT-003 (failed SQL route checkpoint retry
+/// + verified anti-entropy snapshot resync without installing stale checkpoints as truth).
 #[tokio::test]
 #[serial]
-async fn stale_incarnation_and_kv_checkpoint_failure_resync() {
-    let faulty_kv = FaultyKvStore::new();
-    let cluster = UnifiedTestCluster::start_with_kv(2, vec![100, 10], faulty_kv.clone()).await;
+async fn stale_incarnation_and_route_checkpoint_failure_resync() {
+    let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
     let b1 = cluster.broker(0);
     let b2 = cluster.broker(1);
     let b2_local = b2.ctx.registry.local().clone();
 
-    // Inject 1 KV write_batch failure on route checkpointing for Broker 2.
-    faulty_kv.arm_fail_write_batch(b"route/broker/", 1);
+    // Inject 1 MySQL route checkpoint write failure for Broker 2.
+    b2.ctx.store.arm_fail_route_writes(1);
 
     // Subscribe on Broker 2 (`resync/topic`).
     let mut sub = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
@@ -202,13 +84,13 @@ async fn stale_incarnation_and_kv_checkpoint_failure_resync() {
     );
     assert!(b1.ctx.sub_router.match_brokers("bogus/x").is_empty());
 
-    // 2. MQTT-003: Simulate that Broker 1 missed the delta AND Broker 2's KV checkpoint failed once.
+    // 2. MQTT-003: Simulate that Broker 1 missed the delta AND Broker 2's SQL checkpoint failed once.
     // Wipe Broker 1's view of Broker 2's live routes, then fire Broker 2's SubRouteDigest.
-    // Because KV is missing the route (CRC mismatch), Broker 1 requests SubRouteSnapshot directly
+    // Because MySQL is missing the route (CRC mismatch), Broker 1 requests SubRouteSnapshot directly
     // from Broker 2 and converges to `resync/topic`!
     assert!(
-        faulty_kv.batch_failures_injected.load(Ordering::Relaxed) >= 1,
-        "expected injected route KV failure"
+        b2.ctx.store.route_write_failures_injected() >= 1,
+        "expected injected route SQL checkpoint failure"
     );
     b1.ctx
         .sub_router
@@ -225,18 +107,20 @@ async fn stale_incarnation_and_kv_checkpoint_failure_resync() {
     assert_eq!(
         b1.ctx.sub_router.match_brokers("resync/topic").as_slice(),
         &[b2_local.broker_id],
-        "peer must recover routes via SubRouteSnapshot even when KV lagged/failed"
+        "peer must recover routes via SubRouteSnapshot even when SQL checkpoints lagged/failed"
     );
 
-    // And the re-queued KV checkpoint succeeds on retry.
-    b2.mqtt.local_subs().flush_kv_route_deltas().await;
-    let route_prefix = b2
+    // And the re-queued SQL checkpoint succeeds on retry.
+    b2.mqtt.local_subs().flush_route_deltas().await;
+    let stored = b2
         .ctx
-        .broker_route_kv_prefix(b2_local.broker_id, b2_local.incarnation_id);
-    let stored = faulty_kv.scan_prefix(&route_prefix, 100).await.unwrap();
+        .store
+        .list_broker_routes(b2_local.broker_id, b2_local.incarnation_id)
+        .await
+        .unwrap();
     assert!(
-        stored.iter().any(|(k, _)| k.ends_with(b"resync/topic")),
-        "re-queued route checkpoint must be persisted to KV after retry"
+        stored.iter().any(|f| f == "resync/topic"),
+        "re-queued route checkpoint must be persisted to MySQL after retry"
     );
 
     cluster.stop().await;
@@ -250,10 +134,9 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
     let b1_mqtt = cluster.broker(0).mqtt_addr();
     let b2_mqtt = cluster.broker(1).mqtt_addr();
-    let ks = MqttKeyspace::new(&cluster.broker(0).ctx.config.cluster_id);
 
     // 1. MQTT-005: Credentials supplied on anonymous broker -> rejected with Not Authorized (0x05 / 0x87)
-    // and NO session lease created in KvStore!
+    // and NO session lease created in MySQL!
     for (ver, expected_rc) in [
         (ProtocolVersion::V311, 0x05u8),
         (ProtocolVersion::V5, reason::NOT_AUTHORIZED),
@@ -281,8 +164,10 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
         }
         assert!(
             cluster
-                .kv
-                .get(&ks.session_lease("unauth-client"))
+                .broker(0)
+                .mqtt
+                .state_store()
+                .load_session("unauth-client")
                 .await
                 .unwrap()
                 .is_none(),
@@ -494,22 +379,20 @@ async fn kafka_produce_stream_recreate_retry_wakes_mqtt() {
     cluster.stop().await;
 }
 
-/// Covers MQTT-008 (chunked Will cleanup on lease replace), MQTT-009 (QoS 2 dedup marker put
+/// Covers MQTT-008 (large Will cleanup on lease replace), MQTT-009 (QoS 2 dedup marker insert
 /// failure does not double-append and retain is not stored on failed publish), and MQTT-010
 /// (two persistent filters sharing one generalized ATG stream do not rewind the shared cursor).
 #[tokio::test]
 #[serial]
-async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
-    let faulty_kv = FaultyKvStore::new();
+async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     // Threshold [100, 0]: depth 1 generalizes immediately so `shared/dev-1/t` and `shared/dev-2/t`
     // share ONE generalized ATG stream!
-    let cluster = UnifiedTestCluster::start_with_kv(2, vec![100, 0], faulty_kv.clone()).await;
+    let cluster = UnifiedTestCluster::start(2, vec![100, 0]).await;
     let b1 = cluster.broker(0);
     let b2 = cluster.broker(1);
-    let ks = MqttKeyspace::new(&b1.ctx.config.cluster_id);
 
-    // 1. MQTT-008: Connect with a 50 KiB chunked Will (> 32 KiB inline threshold, <= 65_535 u16 wire limit),
-    // then reconnect with no Will -> 0 orphan chunks!
+    // 1. MQTT-008: Connect with a 50 KiB Will (<= 65_535 u16 wire limit), then reconnect with no
+    // Will -> old Will row must be deleted cleanly!
     let large_will: Bytes = (0..50_000).map(|i| (i % 251) as u8).collect();
     let mut w_cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     w_cli
@@ -522,7 +405,7 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
             password: None,
             will: Some(WillMessage {
                 topic: "will/large".into(),
-                payload: large_will,
+                payload: large_will.clone(),
                 qos: QoS::AtLeastOnce,
                 retain: false,
                 delay_interval_secs: 0,
@@ -542,37 +425,39 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
         }))
         .await;
     let _ = w_cli.recv(Duration::from_secs(3)).await;
-    assert!(
-        !faulty_kv
-            .scan_prefix(&ks.will_chunk_prefix(), 100)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let stored_will = b1
+        .mqtt
+        .state_store()
+        .load_will("will-chunk-client")
+        .await
+        .unwrap()
+        .expect("50 KiB Will must be stored in broker_mqtt_will");
+    assert_eq!(stored_will.payload, large_will);
 
-    // Reconnect same ClientID without a Will -> old chunks must be cleaned up!
+    // Reconnect same ClientID without a Will -> old Will row must be deleted!
     let mut w_cli2 = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
     w_cli2.send(&connect_v5("will-chunk-client", true, 0)).await;
     let _ = w_cli2.recv(Duration::from_secs(3)).await;
     assert!(
-        faulty_kv
-            .scan_prefix(&ks.will_chunk_prefix(), 100)
+        b2.mqtt
+            .state_store()
+            .load_will("will-chunk-client")
             .await
             .unwrap()
-            .is_empty(),
-        "replacing chunked Will must delete all old will/chunk/ keys"
+            .is_none(),
+        "replacing Will with none must delete broker_mqtt_will row"
     );
     drop(w_cli);
     drop(w_cli2);
 
-    // 2. MQTT-009: Fail QoS 2 dedup marker `kv.put` once -> returns error PUBREC, 0 appends, 0 retained!
+    // 2. MQTT-009: Fail QoS 2 dedup marker insert once -> returns error PUBREC, 0 appends, 0 retained!
     let q2_topic = b1
         .ctx
         .catalog
         .get_or_auto_create_topic("qos2.fault")
         .await
         .unwrap();
-    faulty_kv.arm_fail_put(b"sess/qos2_in/", 1);
+    b1.mqtt.state_store().arm_fail_qos2_in_inserts(1);
 
     let mut q2_cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     q2_cli.send(&connect_v5("q2-fault-cli", false, 3600)).await;
@@ -589,17 +474,18 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     q2_cli.send(&q2_pub).await;
     match q2_cli.recv(Duration::from_secs(3)).await {
         Some(Packet::PubRec(a)) => assert_eq!(a.reason_code, reason::UNSPECIFIED_ERROR),
-        other => panic!("expected error PUBREC on marker put failure, got {other:?}"),
+        other => panic!("expected error PUBREC on marker insert failure, got {other:?}"),
     }
     let sid = q2_topic.stream_id_for_partition(0).unwrap();
     assert_eq!(
         b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1,
         0,
-        "failed QoS 2 marker put must not append record"
+        "failed QoS 2 marker insert must not append record"
     );
     assert!(
-        faulty_kv
-            .get(&ks.retained_key("qos2/fault"))
+        b1.mqtt
+            .state_store()
+            .get_retained("qos2/fault")
             .await
             .unwrap()
             .is_none(),
@@ -625,8 +511,9 @@ async fn will_chunk_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     ));
     assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 1);
     assert!(
-        faulty_kv
-            .get(&ks.retained_key("qos2/fault"))
+        b1.mqtt
+            .state_store()
+            .get_retained("qos2/fault")
             .await
             .unwrap()
             .is_some()

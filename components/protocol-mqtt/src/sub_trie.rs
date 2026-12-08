@@ -1,5 +1,5 @@
 //! Tier 1 node-local subscription trie (`LocalSubTrie`) and refcount bridge to Tier 2
-//! (`ClusterSubRouter` + `BrokerMesh` + `KvStore`).
+//! (`ClusterSubRouter` + `BrokerMesh` + MySQL `broker_sub_route`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use broker_core::record_batch::MqttRecordMeta;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use bytes::Bytes;
 use common::types::StreamId;
-use kv_store::KvWriteOp;
 use log::warn;
 use parking_lot::RwLock;
 use tokio::sync::{mpsc, watch};
@@ -187,8 +186,8 @@ struct LocalSubState {
     refcounts: HashMap<String, u32>,
     by_client: HashMap<String, Vec<String>>,
     shared_groups: HashMap<(String, String), SharedGroupEntry>,
-    pending_kv_adds: Vec<String>,
-    pending_kv_removes: Vec<String>,
+    pending_route_adds: Vec<String>,
+    pending_route_removes: Vec<String>,
 }
 
 /// Tier 1 node-local MQTT subscription trie bridged to Tier 2 (`ClusterSubRouter` + `BrokerMesh`).
@@ -213,22 +212,22 @@ impl LocalSubTrie {
     ) -> JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
-            let mut kv_tick = tokio::time::interval(Duration::from_millis(5));
-            kv_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(5));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut digest_tick = tokio::time::interval(Duration::from_secs(5));
             digest_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             digest_tick.tick().await;
             loop {
                 tokio::select! {
-                    _ = kv_tick.tick() => {
-                        me.flush_kv_route_deltas().await;
+                    _ = flush_tick.tick() => {
+                        me.flush_route_deltas().await;
                     }
                     _ = digest_tick.tick() => {
                         me.broadcast_route_digest();
                     }
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
-                            me.flush_kv_route_deltas().await;
+                            me.flush_route_deltas().await;
                             break;
                         }
                     }
@@ -253,52 +252,40 @@ impl LocalSubTrie {
         });
     }
 
-    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to `KvStore`, re-queuing on transient
-    /// failure so lost KV checkpoints are retried on the next tick instead of discarded.
-    pub async fn flush_kv_route_deltas(&self) {
+    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to MySQL (`broker_sub_route`), re-queuing
+    /// on transient failure so lost checkpoints are retried on the next tick instead of discarded.
+    pub async fn flush_route_deltas(&self) {
         let (adds, removes) = {
             let mut st = self.state.write();
-            if st.pending_kv_adds.is_empty() && st.pending_kv_removes.is_empty() {
+            if st.pending_route_adds.is_empty() && st.pending_route_removes.is_empty() {
                 return;
             }
             (
-                std::mem::take(&mut st.pending_kv_adds),
-                std::mem::take(&mut st.pending_kv_removes),
+                std::mem::take(&mut st.pending_route_adds),
+                std::mem::take(&mut st.pending_route_removes),
             )
         };
         let local = self.ctx.registry.local();
-        let prefix = self
+        if let Err(e) = self
             .ctx
-            .broker_route_kv_prefix(local.broker_id, local.incarnation_id);
-        let mut ops = Vec::with_capacity(adds.len() + removes.len());
-        for f in &adds {
-            let mut k = prefix.clone();
-            k.extend_from_slice(f.as_bytes());
-            ops.push(KvWriteOp::Put {
-                key: k,
-                value: Bytes::new(),
-            });
-        }
-        for f in &removes {
-            let mut k = prefix.clone();
-            k.extend_from_slice(f.as_bytes());
-            ops.push(KvWriteOp::Delete { key: k });
-        }
-        if let Err(e) = self.ctx.kv.write_batch(ops).await {
+            .store
+            .apply_broker_route_deltas(local.broker_id, local.incarnation_id, &adds, &removes)
+            .await
+        {
             warn!(
-                "failed to flush {} MQTT sub route delta(s) to KvStore (will retry): {e}",
+                "failed to flush {} MQTT sub route delta(s) to MySQL (will retry): {e}",
                 adds.len() + removes.len()
             );
             let mut st = self.state.write();
             // Re-queue only filters whose current in-memory refcount still agrees with the op.
             for f in adds {
-                if st.refcounts.contains_key(&f) && !st.pending_kv_adds.contains(&f) {
-                    st.pending_kv_adds.push(f);
+                if st.refcounts.contains_key(&f) && !st.pending_route_adds.contains(&f) {
+                    st.pending_route_adds.push(f);
                 }
             }
             for f in removes {
-                if !st.refcounts.contains_key(&f) && !st.pending_kv_removes.contains(&f) {
-                    st.pending_kv_removes.push(f);
+                if !st.refcounts.contains_key(&f) && !st.pending_route_removes.contains(&f) {
+                    st.pending_route_removes.push(f);
                 }
             }
         }
@@ -372,7 +359,7 @@ impl LocalSubTrie {
                 let count = st.refcounts.entry(raw_filter.to_string()).or_insert(0);
                 *count += 1;
                 if *count == 1 {
-                    st.pending_kv_adds.push(raw_filter.to_string());
+                    st.pending_route_adds.push(raw_filter.to_string());
                     true
                 } else {
                     false
@@ -469,7 +456,7 @@ impl LocalSubTrie {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     st.refcounts.remove(raw_filter);
-                    st.pending_kv_removes.push(raw_filter.to_string());
+                    st.pending_route_removes.push(raw_filter.to_string());
                     true
                 } else {
                     false
@@ -554,7 +541,7 @@ impl LocalSubTrie {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     st.refcounts.remove(raw_filter);
-                    st.pending_kv_removes.push(raw_filter.to_string());
+                    st.pending_route_removes.push(raw_filter.to_string());
                     true
                 } else {
                     false

@@ -13,9 +13,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
-use crate::keys::MqttKeyspace;
 use crate::retained::RetainedStore;
 use crate::session::{ActiveSessions, MqttRuntime, serve_mqtt_connection};
+use crate::store::MqttStateStore;
 use crate::sub_trie::LocalSubTrie;
 use crate::tailer::StreamTailerManager;
 use crate::will::WillCoordinator;
@@ -26,6 +26,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct MqttServer {
     addr: SocketAddr,
     ctx: Arc<BrokerContext>,
+    store: MqttStateStore,
     owns_context: bool,
     local_subs: Arc<LocalSubTrie>,
     will_coord: Arc<WillCoordinator>,
@@ -67,10 +68,11 @@ impl MqttServer {
         let drain_notify = Arc::new(Notify::new());
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
+        let store = MqttStateStore::new(&ctx.store);
         let local_subs = LocalSubTrie::new(ctx.clone());
-        let retained = RetainedStore::new(ctx.clone());
+        let retained = RetainedStore::new(ctx.clone(), store.clone());
         retained.hydrate_index().await;
-        let will_coord = WillCoordinator::new(ctx.clone(), retained.clone());
+        let will_coord = WillCoordinator::new(ctx.clone(), store.clone(), retained.clone());
         let active_sessions = Arc::new(ActiveSessions::default());
         let tailer = StreamTailerManager::new(
             ctx.clone(),
@@ -85,7 +87,7 @@ impl MqttServer {
         bg_tasks.extend(will_coord.spawn_background(shutdown_rx.clone()));
 
         let runtime = Arc::new(MqttRuntime {
-            ks: MqttKeyspace::new(&ctx.config.cluster_id),
+            store: store.clone(),
             ctx: ctx.clone(),
             local_subs: local_subs.clone(),
             retained,
@@ -140,6 +142,7 @@ impl MqttServer {
         Ok(Self {
             addr,
             ctx,
+            store,
             owns_context: false,
             local_subs,
             will_coord,
@@ -156,6 +159,10 @@ impl MqttServer {
 
     pub fn context(&self) -> &Arc<BrokerContext> {
         &self.ctx
+    }
+
+    pub fn state_store(&self) -> &MqttStateStore {
+        &self.store
     }
 
     pub fn local_subs(&self) -> &Arc<LocalSubTrie> {
