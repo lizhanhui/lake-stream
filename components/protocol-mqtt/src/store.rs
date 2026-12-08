@@ -16,6 +16,9 @@ use sqlx::{MySql, MySqlPool, QueryBuilder, Row, Transaction};
 const MAX_TXN_RETRIES: usize = 8;
 const RETAINED_SCAN_PAGE_SIZE: i64 = 1024;
 const RETAINED_BATCH_GET_CHUNK: usize = 256;
+/// Lease window (ms) granted to an active immediate-Will or due-Will publisher so the periodic
+/// controller sweeper does not concurrently double-publish the same Will message.
+pub(crate) const WILL_PUBLISH_LEASE_MS: u64 = 5_000;
 
 /// Maximum UTF-8 byte length for `broker_mqtt_session.client_id` (`VARBINARY(255)`).
 pub const MAX_CLIENT_ID_BYTES: usize = 255;
@@ -496,23 +499,6 @@ impl MqttStateStore {
             return Ok(DisconnectOutcome::EpochMismatch);
         }
 
-        let expires_at_ms = compute_expires_at(now_ms, session_expiry_secs);
-
-        sqlx::query(
-            "UPDATE broker_mqtt_session \
-             SET connected = 0, expiry_secs = ?, disconnected_at_ms = ?, expires_at_ms = ? \
-             WHERE client_id = ?",
-        )
-        .bind(session_expiry_secs)
-        .bind(now_ms)
-        .bind(expires_at_ms)
-        .bind(cid)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "update broker_mqtt_session on disconnect",
-        })?;
-
         let mut fire_will_immediately = false;
         if clean_disconnect {
             sqlx::query("DELETE FROM broker_mqtt_will WHERE client_id = ?")
@@ -540,7 +526,13 @@ impl MqttStateStore {
                     message: "decode will.delay_secs",
                 })?;
                 let effective_delay = delay_secs.min(session_expiry_secs);
-                let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
+                let fire_at = if effective_delay == 0 {
+                    // Grant a short retry lease to the immediate caller so `sweep_due_wills`
+                    // does not race and double-publish while `cleanup_disconnect` is firing it.
+                    now_ms.saturating_add(WILL_PUBLISH_LEASE_MS)
+                } else {
+                    now_ms.saturating_add((effective_delay as u64) * 1000)
+                };
                 sqlx::query(
                     "UPDATE broker_mqtt_will SET fire_at_ms = ? \
                      WHERE client_id = ? AND session_epoch = ?",
@@ -556,6 +548,27 @@ impl MqttStateStore {
                 fire_will_immediately = effective_delay == 0;
             }
         }
+
+        let expires_at_ms = if fire_will_immediately && session_expiry_secs == 0 {
+            Some(now_ms.saturating_add(WILL_PUBLISH_LEASE_MS))
+        } else {
+            compute_expires_at(now_ms, session_expiry_secs)
+        };
+
+        sqlx::query(
+            "UPDATE broker_mqtt_session \
+             SET connected = 0, expiry_secs = ?, disconnected_at_ms = ?, expires_at_ms = ? \
+             WHERE client_id = ?",
+        )
+        .bind(session_expiry_secs)
+        .bind(now_ms)
+        .bind(expires_at_ms)
+        .bind(cid)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "update broker_mqtt_session on disconnect",
+        })?;
 
         tx.commit().await.context(DatabaseSnafu {
             message: "commit disconnect_session txn",
@@ -683,21 +696,6 @@ impl MqttStateStore {
             return Ok(None);
         }
 
-        let expires_at_ms = compute_expires_at(now_ms, expiry_secs);
-        sqlx::query(
-            "UPDATE broker_mqtt_session \
-             SET connected = 0, disconnected_at_ms = ?, expires_at_ms = ? \
-             WHERE client_id = ?",
-        )
-        .bind(now_ms)
-        .bind(expires_at_ms)
-        .bind(cid)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "mark orphaned session disconnected",
-        })?;
-
         let mut fire_will_immediately = false;
         if let Some(wrow) = sqlx::query(
             "SELECT session_epoch, delay_secs FROM broker_mqtt_will \
@@ -717,7 +715,11 @@ impl MqttStateStore {
                     message: "decode will.delay_secs",
                 })?;
                 let effective_delay = delay_secs.min(expiry_secs);
-                let fire_at = now_ms.saturating_add((effective_delay as u64) * 1000);
+                let fire_at = if effective_delay == 0 {
+                    now_ms.saturating_add(WILL_PUBLISH_LEASE_MS)
+                } else {
+                    now_ms.saturating_add((effective_delay as u64) * 1000)
+                };
                 sqlx::query(
                     "UPDATE broker_mqtt_will SET fire_at_ms = ? \
                      WHERE client_id = ? AND session_epoch = ?",
@@ -733,6 +735,25 @@ impl MqttStateStore {
                 fire_will_immediately = effective_delay == 0;
             }
         }
+
+        let expires_at_ms = if fire_will_immediately && expiry_secs == 0 {
+            Some(now_ms.saturating_add(WILL_PUBLISH_LEASE_MS))
+        } else {
+            compute_expires_at(now_ms, expiry_secs)
+        };
+        sqlx::query(
+            "UPDATE broker_mqtt_session \
+             SET connected = 0, disconnected_at_ms = ?, expires_at_ms = ? \
+             WHERE client_id = ?",
+        )
+        .bind(now_ms)
+        .bind(expires_at_ms)
+        .bind(cid)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "mark orphaned session disconnected",
+        })?;
 
         tx.commit().await.context(DatabaseSnafu {
             message: "commit recover_orphaned_session txn",
@@ -1590,6 +1611,33 @@ impl MqttStateStore {
                 .context(DatabaseSnafu {
                     message: "delete broker_mqtt_will fenced by epoch",
                 })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Atomically claim a due Will by advancing its `fire_at_ms` retry lease so concurrent
+    /// controller sweepers do not double-publish the same Will.
+    pub async fn claim_due_will(
+        &self,
+        client_id: &str,
+        expected_epoch: u64,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<bool, BrokerError> {
+        let next_retry = now_ms.saturating_add(lease_ms);
+        let res = sqlx::query(
+            "UPDATE broker_mqtt_will SET fire_at_ms = ? \
+             WHERE client_id = ? AND session_epoch = ? \
+               AND fire_at_ms IS NOT NULL AND fire_at_ms <= ?",
+        )
+        .bind(next_retry)
+        .bind(client_id.as_bytes())
+        .bind(expected_epoch)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "claim due broker_mqtt_will lease",
+        })?;
         Ok(res.rows_affected() > 0)
     }
 
