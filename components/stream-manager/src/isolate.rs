@@ -202,7 +202,7 @@ impl StreamManagerStore {
     ) {
         let extents_to_flush: Vec<(ExtentId, u64, u64)> = match self
             .store
-            .get_sealed_extents_for_epoch(stream_id, expected_epoch)
+            .get_immutable_extents_for_epoch(stream_id, expected_epoch)
             .await
         {
             Ok(rows) => rows
@@ -245,7 +245,7 @@ impl StreamManagerStore {
         if current_epoch != expected_epoch {
             return Ok(false);
         }
-        let Some(active) = self.store.get_active_extent(stream_id).await? else {
+        let Some(active) = self.store.get_mutable_extent(stream_id).await? else {
             return Ok(false);
         };
         if active.epoch != expected_epoch {
@@ -683,8 +683,8 @@ impl StreamManagerStore {
                 streams_degraded: counts.degraded,
                 streams_sealed_only: counts.sealed_only,
                 remaining_active_extents: d.active_primary_count + d.active_secondary_count,
-                unflushed_sealed_s3_extents: d.unflushed_sealed_s3_count,
-                at_risk_sealed_s3_extents: d.at_risk_sealed_s3_count,
+                unflushed_sealed_s3_extents: d.unflushed_immutable_s3_count,
+                at_risk_sealed_s3_extents: d.at_risk_immutable_s3_count,
                 drain_safe: d.drain_safe,
             }),
             None => Ok(IsolateNodeResult {

@@ -268,9 +268,9 @@ fn update_extent_flushed_round_trip() {
 }
 
 #[test]
-fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
+fn update_extent_immutable_ack_error_and_forward_flushed_round_trip() {
     let sealed = Frame::new(
-        VariableHeader::UpdateExtentSealed {
+        VariableHeader::UpdateExtentImmutable {
             request_id: 101,
             stream_id: StreamId(42),
             epoch: Epoch(3),
@@ -293,7 +293,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
     assert_eq!(decoded.request_id(), 101);
     assert_eq!(decoded.extent_id(), ExtentId(5));
     match decoded.variable_header {
-        VariableHeader::UpdateExtentSealed {
+        VariableHeader::UpdateExtentImmutable {
             request_id,
             stream_id,
             epoch,
@@ -318,7 +318,7 @@ fn update_extent_sealed_ack_error_and_forward_flushed_round_trip() {
             assert_eq!(first_timestamp_ms, 5_000);
             assert_eq!(max_timestamp_ms, 9_000);
         }
-        other => panic!("expected UpdateExtentSealed, got {other:?}"),
+        other => panic!("expected UpdateExtentImmutable, got {other:?}"),
     }
 
     let ack = Frame::new(

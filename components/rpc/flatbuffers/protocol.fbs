@@ -65,8 +65,8 @@ table NodeDetail {
     metrics: NodeMetrics;
     active_primary_count: uint32 = 0;
     active_secondary_count: uint32 = 0;
-    unflushed_sealed_s3_count: uint32 = 0;
-    at_risk_sealed_s3_count: uint64 = 0;
+    unflushed_immutable_s3_count: uint32 = 0;
+    at_risk_immutable_s3_count: uint64 = 0;
     drain_safe: bool = false;
 }
 
@@ -514,7 +514,7 @@ table RegisterExtentAckError {
     error_code: ErrorCode = InternalError;
 }
 
-table UpdateExtentSealed {
+table UpdateExtentImmutable {
     request_id: uint32;
     stream_id: uint32;
     epoch: uint32;
@@ -810,7 +810,7 @@ union Message {
     RegisterExtentAck,
     RegisterExtentAckError,
     Watermark,
-    UpdateExtentSealed,
+    UpdateExtentImmutable,
     UpdateExtentProgress,
     UpdateExtentFlushed,
     ReportExtents,

@@ -94,7 +94,7 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
     }
 
     // Mock SM server: intentionally delays UpdateExtentProgressBatch by 35ms per batch
-    // to prove UpdateExtentSealed runs on its own isolated socket with <50ms p99 latency!
+    // to prove UpdateExtentImmutable runs on its own isolated socket with <50ms p99 latency!
     let batch_rpc_count = Arc::new(AtomicUsize::new(0));
     let total_entries_seen = Arc::new(AtomicUsize::new(0));
     let single_progress_seen = Arc::new(AtomicUsize::new(0));
@@ -183,7 +183,7 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
                                 ))
                                 .await;
                         }
-                        VariableHeader::UpdateExtentSealed {
+                        VariableHeader::UpdateExtentImmutable {
                             request_id,
                             stream_id,
                             sealed_extent_id,
@@ -247,7 +247,7 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
     );
 
     // Now advance 1,000 streams again so the next tick runs two 35ms-delayed progress batches,
-    // AND concurrently fire 20 UpdateExtentSealed lifecycle RPCs, measuring round-trip latency!
+    // AND concurrently fire 20 UpdateExtentImmutable lifecycle RPCs, measuring round-trip latency!
     for sid in 1_001..=2_000u32 {
         store
             .handle_frame(
@@ -305,7 +305,7 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
     let p99_ms = seal_latencies_us[seal_latencies_us.len() - 1] as f64 / 1000.0;
     assert!(
         p99_ms < 50.0,
-        "UpdateExtentSealed -> UpdateExtentAck max/p99 latency must stay < 50ms during 5,000-stream progress ticks, got {p99_ms:.2}ms"
+        "UpdateExtentImmutable -> UpdateExtentAck max/p99 latency must stay < 50ms during 5,000-stream progress ticks, got {p99_ms:.2}ms"
     );
 
     sm_client.stop().await;

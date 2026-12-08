@@ -189,7 +189,7 @@ impl ExtentNodeStore {
             stream.set_timestamp_type(timestamp_type);
             let mut crc_mismatch = false;
             stream.with_extent(prev_eid, |ext| {
-                if !ext.is_sealed() {
+                if !ext.is_immutable() {
                     ext.seal(Some(start_offset.0));
                 }
                 match ext.try_verify_checksum() {

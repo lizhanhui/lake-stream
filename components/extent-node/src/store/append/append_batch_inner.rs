@@ -88,7 +88,7 @@ impl ExtentNodeStore {
             }
             if stream.is_epoch_sealed(epoch) {
                 let extent_id = stream
-                    .last_sealed_extent_at_epoch(epoch)
+                    .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
                     .unwrap_or(ExtentId(0));
                 for frame in frames {
@@ -155,7 +155,7 @@ impl ExtentNodeStore {
             if stream.has_deferred_successor() {
                 let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
             }
-            let (sealed_err_code, sealed_err_msg) = self.sealed_append_error(stream);
+            let (sealed_err_code, sealed_err_msg) = self.classify_immutable_append_error(stream);
             let (_, max_cap, _) = stream.capacity_bounds();
             let ts_type = stream.timestamp_type();
             let trim_offset = stream.trim_offset();
@@ -173,7 +173,7 @@ impl ExtentNodeStore {
             let primary_ri = self.primary_replica_at(stream_id, epoch);
             let mut batch_arena_slice: Option<Bytes> = None;
             let mut batch_total_span = 0u32;
-            let active_res = stream.with_active_extent(|extent| {
+            let active_res = stream.with_mutable_extent(|extent| {
                 let eid = extent.id;
                 for frame in frames {
                     let request_id = frame.request_id();

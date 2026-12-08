@@ -146,7 +146,7 @@ impl Frame {
             | VariableHeader::RegisterExtentAck { .. }
             | VariableHeader::RegisterExtentAckError { .. }
             | VariableHeader::Watermark { .. }
-            | VariableHeader::UpdateExtentSealed { .. }
+            | VariableHeader::UpdateExtentImmutable { .. }
             | VariableHeader::UpdateExtentProgress { .. }
             | VariableHeader::UpdateExtentProgressBatch { .. }
             | VariableHeader::UpdateExtentFlushed { .. }

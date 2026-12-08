@@ -93,7 +93,7 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
         let g = store.streams.pin();
         let s = g.get(&stream_id).unwrap();
         assert_eq!(
-            s.active_extent_id(),
+            s.mutable_extent_id(),
             None,
             "all extents must be TTL-evicted"
         );
@@ -145,7 +145,7 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
         let g = store_resume.streams.pin();
         let s = g.get(&sid_resume).unwrap();
         assert_eq!(s.evict_expired_flushed_extents(Duration::from_millis(1)), 1);
-        assert_eq!(s.active_extent_id(), None);
+        assert_eq!(s.mutable_extent_id(), None);
     }
     store_resume.handle_forward_init_extent(Frame::new(
         VariableHeader::ForwardInitExtent {

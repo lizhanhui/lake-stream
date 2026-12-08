@@ -18,14 +18,14 @@ impl Stream {
     }
 
     /// The extent ID of the active (last) extent, or None if no extents.
-    pub fn active_extent_id(&self) -> Option<ExtentId> {
+    pub fn mutable_extent_id(&self) -> Option<ExtentId> {
         let inner = self.inner.read();
         inner.extents.last().map(|e| e.id)
     }
 
     /// The extent ID of the last mutable extent at the given epoch.
     /// Returns None if no unsealed extent exists at that epoch.
-    pub fn active_extent_at_epoch(&self, epoch: Epoch) -> Option<ExtentId> {
+    pub fn mutable_extent_at_epoch(&self, epoch: Epoch) -> Option<ExtentId> {
         let inner = self.inner.read();
         inner
             .extents
@@ -37,7 +37,7 @@ impl Stream {
 
     /// Whether the active (last) extent belongs to `epoch`, is unsealed, and
     /// holds at least one committed record (`readable_offset_span() > 0`).
-    pub fn has_non_empty_active_extent_at_epoch(&self, epoch: Epoch) -> bool {
+    pub fn has_non_empty_mutable_extent_at_epoch(&self, epoch: Epoch) -> bool {
         let inner = self.inner.read();
         inner.extents.last().is_some_and(|e| {
             e.epoch == epoch && e.state() == ExtentState::Mutable && e.readable_offset_span() > 0
@@ -47,7 +47,7 @@ impl Stream {
     /// The last sealed extent at the given epoch.
     /// Returns `(extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms)`
     /// or None if no sealed extent exists at that epoch.
-    pub fn last_sealed_extent_at_epoch(
+    pub fn last_immutable_extent_at_epoch(
         &self,
         epoch: Epoch,
     ) -> Option<(ExtentId, u64, u64, u64, u64)> {
@@ -56,7 +56,7 @@ impl Stream {
             .extents
             .iter()
             .rev()
-            .find(|e| e.epoch == epoch && e.is_sealed())
+            .find(|e| e.epoch == epoch && e.is_immutable())
             .map(|e| {
                 let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
                 (
@@ -157,7 +157,7 @@ impl Stream {
             .iter()
             .filter(|e| e.epoch == epoch)
             .map(|e| {
-                if e.is_sealed() && e.is_quorum_sealed() {
+                if e.is_immutable() && e.is_quorum_sealed() {
                     let end_offset = e.start_offset.0 + e.readable_offset_span();
                     let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
                     (
@@ -189,7 +189,7 @@ impl Stream {
     /// For `RF >= 2` (`!standalone`), bounds the reported progress by `AckQueue`'s
     /// write-quorum frontier so unacknowledged local appends never advance
     /// `extent.end_offset` in MySQL (`CARBON-001`).
-    pub fn active_extent_quorum_progress(
+    pub fn mutable_extent_quorum_progress(
         &self,
         epoch: Epoch,
         standalone: bool,
@@ -246,7 +246,7 @@ impl Stream {
     pub fn sealed_end_offset(&self, extent_id: ExtentId) -> u64 {
         let inner = self.inner.read();
         if let Some(extent) = inner.find_extent(extent_id)
-            && extent.is_sealed()
+            && extent.is_immutable()
         {
             return extent.committed_offset();
         }
@@ -358,11 +358,11 @@ impl Stream {
                 stats.flushed_extents += 1;
             } else {
                 match ext.state() {
-                    ExtentState::Mutable => stats.active_extents += 1,
+                    ExtentState::Mutable => stats.mutable_extents += 1,
                     ExtentState::Immutable => {
-                        stats.sealed_extents += 1;
+                        stats.immutable_extents += 1;
                         if is_s3 {
-                            stats.unflushed_sealed_extents += 1;
+                            stats.unflushed_immutable_extents += 1;
                         }
                     }
                     ExtentState::Flushed => stats.flushed_extents += 1,
@@ -496,7 +496,7 @@ impl Stream {
     /// (older-epoch DR flushes are driven exclusively by SM's `FlushExtent` with
     /// SM's authoritative `end_offset`). Also skips corrupt extents and extents
     /// that have not yet passed both quorum-drain and SM-seal-ACK gates.
-    pub fn unflushed_sealed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
+    pub fn unflushed_immutable_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
         let inner = self.inner.read();
         if inner.storage_class != StorageClass::S3 {
             return Vec::new();
@@ -506,7 +506,7 @@ impl Stream {
             .iter()
             .filter(|e| {
                 e.epoch == epoch
-                    && e.is_sealed()
+                    && e.is_immutable()
                     && e.is_quorum_sealed()
                     && e.is_sm_seal_acked()
                     && !e.is_flushed()
@@ -537,7 +537,7 @@ impl Stream {
         let mut out = Vec::new();
         for (i, e) in inner.extents.iter().enumerate() {
             if e.epoch == epoch
-                && e.is_sealed()
+                && e.is_immutable()
                 && e.is_quorum_sealed()
                 && !e.is_sm_seal_acked()
                 && !e.is_flushed()
@@ -575,7 +575,7 @@ impl Stream {
         inner
             .extents
             .iter()
-            .filter(|e| e.epoch == epoch && e.is_sealed() && !e.is_flushed() && !e.is_corrupt())
+            .filter(|e| e.epoch == epoch && e.is_immutable() && !e.is_flushed() && !e.is_corrupt())
             .map(|e| {
                 (
                     e.id,

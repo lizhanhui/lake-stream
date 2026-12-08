@@ -467,8 +467,8 @@ fn print_node_list_table(nodes: &[NodeDetail]) {
                 },
                 n.active_primary_count.to_string(),
                 n.active_secondary_count.to_string(),
-                n.unflushed_sealed_s3_count.to_string(),
-                n.at_risk_sealed_s3_count.to_string(),
+                n.unflushed_immutable_s3_count.to_string(),
+                n.at_risk_immutable_s3_count.to_string(),
                 n.drain_safe.to_string(),
                 format_age_ms(n.last_heartbeat_age_ms),
                 mem,
@@ -506,8 +506,8 @@ fn print_node_detail(n: &NodeDetail) {
     );
     println!("Active Primaries:      {}", n.active_primary_count);
     println!("Active Secondaries:    {}", n.active_secondary_count);
-    println!("Unflushed Sealed S3:   {}", n.unflushed_sealed_s3_count);
-    println!("At-Risk Sealed S3:     {}", n.at_risk_sealed_s3_count);
+    println!("Unflushed Sealed S3:   {}", n.unflushed_immutable_s3_count);
+    println!("At-Risk Sealed S3:     {}", n.at_risk_immutable_s3_count);
     println!("Drain Safe:            {}", n.drain_safe);
     if let Some(m) = n.metrics {
         println!(
@@ -871,7 +871,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     if node.state == NodeState::Dead {
                         abort_reason = Some(format!(
                             "node '{}' transitioned to Dead before drain completed (at_risk_sealed_s3={})",
-                            node.node_id, node.at_risk_sealed_s3_count
+                            node.node_id, node.at_risk_immutable_s3_count
                         ));
                         final_node = Some(node);
                         break;
@@ -893,8 +893,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                             node.state,
                             node.active_primary_count,
                             node.active_secondary_count,
-                            node.unflushed_sealed_s3_count,
-                            node.at_risk_sealed_s3_count,
+                            node.unflushed_immutable_s3_count,
+                            node.at_risk_immutable_s3_count,
                             node.drain_safe
                         );
                         // Re-issue `isolate_node_with_mode` on dense nodes (>1 SM

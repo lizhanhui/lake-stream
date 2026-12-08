@@ -321,7 +321,7 @@ pub enum VariableHeader {
     /// Extent sealed: Primary EN sealed a quorum-durable extent and optionally created a successor
     /// (`new_extent_id == ExtentId(0)` indicates a `SealedOnly` backpressure seal).
     /// Request-response (`UpdateExtentAck` / `UpdateExtentError`).
-    UpdateExtentSealed {
+    UpdateExtentImmutable {
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
@@ -687,7 +687,7 @@ impl VariableHeader {
             | VariableHeader::RegisterExtentAck { .. }
             | VariableHeader::RegisterExtentAckError { .. } => Opcode::RegisterExtent,
             VariableHeader::Watermark { .. } => Opcode::Watermark,
-            VariableHeader::UpdateExtentSealed { .. }
+            VariableHeader::UpdateExtentImmutable { .. }
             | VariableHeader::UpdateExtentProgress { .. }
             | VariableHeader::UpdateExtentProgressBatch { .. }
             | VariableHeader::UpdateExtentFlushed { .. }

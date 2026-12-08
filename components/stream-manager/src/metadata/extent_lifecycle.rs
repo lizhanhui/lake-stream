@@ -77,14 +77,14 @@ impl MetadataStore {
         // Upsert the sealed extent with its explicit authoritative [start_offset, end_offset)
         // and [first_timestamp, max_timestamp]. Idempotent: never regresses Flushed -> Sealed.
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, immutable_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
              ON DUPLICATE KEY UPDATE \
                start_offset = VALUES(start_offset), \
                end_offset = IF(state = ?, end_offset, VALUES(end_offset)), \
                first_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), first_timestamp, VALUES(first_timestamp)), \
                max_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), max_timestamp, VALUES(max_timestamp)), \
-               sealed_at = IFNULL(sealed_at, NOW(3)), \
+               immutable_at = IFNULL(immutable_at, NOW(3)), \
                state = IF(state = ?, VALUES(state), state)",
         )
         .bind(stream_id.0)
@@ -463,7 +463,7 @@ impl MetadataStore {
                  end_offset = GREATEST(start_offset, ?), \
                  first_timestamp = IF(GREATEST(start_offset, ?) > start_offset, ?, first_timestamp), \
                  max_timestamp = IF(GREATEST(start_offset, ?) > start_offset, ?, max_timestamp), \
-                 sealed_at = IFNULL(sealed_at, NOW(3)) \
+                 immutable_at = IFNULL(immutable_at, NOW(3)) \
              WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
         )
         .bind(ExtentState::Immutable.as_u8())
@@ -498,7 +498,7 @@ impl MetadataStore {
             "UPDATE extent \
              SET state = ?, \
                  end_offset = GREATEST(start_offset, LEAST(end_offset, ?)), \
-                 sealed_at = IFNULL(sealed_at, NOW(3)) \
+                 immutable_at = IFNULL(immutable_at, NOW(3)) \
              WHERE stream_id = ? AND epoch = ? AND state IN (?, ?)",
         )
         .bind(ExtentState::Immutable.as_u8())

@@ -81,7 +81,7 @@ fn empty_stream_properties() {
     let stream = Stream::new(StreamId(1));
     assert_eq!(stream.max_offset(), Offset(0));
     assert!(!stream.is_mutable());
-    assert_eq!(stream.active_extent_id(), None);
+    assert_eq!(stream.mutable_extent_id(), None);
     assert!(
         stream
             .append(ExtentId(0), Bytes::from_static(b"fail"))
@@ -161,7 +161,7 @@ fn seal_already_sealed_returns_none() {
 }
 
 #[test]
-fn evict_oldest_sealed_extents() {
+fn evict_oldest_immutable_extents() {
     let stream = Stream::new(StreamId(1));
     stream.set_storage_class(StorageClass::Memory);
     stream.set_max_extents(2);
@@ -282,7 +282,7 @@ fn no_eviction_when_limit_is_zero() {
 }
 
 #[test]
-fn evict_unsealed_extents_secondary_scenario() {
+fn evict_mutable_extents_secondary_scenario() {
     // On secondaries, old extents may not be sealed (autonomous extent-full
     // only seals on the Primary). Eviction should still work for Memory-class streams.
     let stream = Stream::new(StreamId(1));

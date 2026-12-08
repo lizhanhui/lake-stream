@@ -478,7 +478,7 @@ impl Extent {
     }
 
     /// Whether this extent is sealed.
-    pub fn is_sealed(&self) -> bool {
+    pub fn is_immutable(&self) -> bool {
         self.limit_offset.load(Ordering::Acquire) != LIMIT_OPEN
     }
 
@@ -572,7 +572,7 @@ impl Extent {
 
     /// The extent state (Active or Sealed).
     pub fn state(&self) -> ExtentState {
-        if self.is_sealed() {
+        if self.is_immutable() {
             ExtentState::Immutable
         } else {
             ExtentState::Mutable

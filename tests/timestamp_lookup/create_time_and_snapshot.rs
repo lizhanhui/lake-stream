@@ -455,7 +455,7 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
         .await
         .unwrap();
     sqlx::query(
-        "UPDATE extent SET sealed_at = NOW(3) - INTERVAL 7200 SECOND \
+        "UPDATE extent SET immutable_at = NOW(3) - INTERVAL 7200 SECOND \
          WHERE stream_id = ? AND extent_id = 1",
     )
     .bind(stream_id.0)

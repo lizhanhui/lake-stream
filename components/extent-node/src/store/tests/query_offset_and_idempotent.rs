@@ -338,7 +338,7 @@ async fn append_batch_rejects_oversized_entry_without_partial_commit_or_rollover
     // Verify atomic rejection: entry 0 was NOT partially committed and ExtentId(1) did NOT roll over!
     let streams = store.streams.pin();
     let stream = streams.get(&stream_id).unwrap();
-    assert_eq!(stream.active_extent_id(), Some(ExtentId(1)));
+    assert_eq!(stream.mutable_extent_id(), Some(ExtentId(1)));
     assert_eq!(stream.max_offset(), Offset(0));
 }
 

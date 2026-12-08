@@ -510,7 +510,7 @@ fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
         .unwrap();
     secondary.store_primary_checksum_with_bytes(crc, bytes);
     assert_eq!(secondary.try_verify_checksum(), None);
-    assert!(!secondary.is_sealed());
+    assert!(!secondary.is_immutable());
 
     secondary
         .replicate_entry(
@@ -522,7 +522,7 @@ fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
         )
         .unwrap();
     assert_eq!(secondary.try_verify_checksum(), Some(true));
-    assert!(secondary.is_sealed());
+    assert!(secondary.is_immutable());
     assert_eq!(secondary.readable_end_offset(), Offset(18));
 }
 

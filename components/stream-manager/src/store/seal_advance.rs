@@ -112,7 +112,7 @@ impl StreamManagerStore {
         // Look up the active extent (or latest extent at expected_epoch if an
         // autonomous or shutdown `SealedOnly` seal already sealed it without a
         // within-epoch successor) and replicas for expected_epoch.
-        let (active, has_active_extent) = match self.store.get_active_extent(stream_id).await? {
+        let (active, has_active_extent) = match self.store.get_mutable_extent(stream_id).await? {
             Some(ext) => (ext, true),
             None => {
                 // Re-check epoch in case a concurrent seal just advanced it.
@@ -277,7 +277,7 @@ impl StreamManagerStore {
             } else if active.state == common::types::ExtentState::Flushed {
                 !self
                     .store
-                    .has_unflushed_sealed_extents_at_epoch(stream_id, expected_epoch)
+                    .has_unflushed_immutable_extents_at_epoch(stream_id, expected_epoch)
                     .await?
             } else {
                 false

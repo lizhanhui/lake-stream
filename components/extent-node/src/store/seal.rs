@@ -178,14 +178,14 @@ impl ExtentNodeStore {
 
         // Find the LAST MUTABLE extent for (stream_id, epoch).
         // Only seal extents at the requested epoch — newer epochs are untouched.
-        let active_id = match stream.active_extent_at_epoch(epoch) {
+        let active_id = match stream.mutable_extent_at_epoch(epoch) {
             Some(id) => id,
             None => {
                 // No active extent — check whether this node holds sealed (or
                 // flushed+evicted) state for `epoch`. If it holds neither, fail
                 // closed with UnknownStream rather than fabricating `start_offset`.
                 let (extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms) =
-                    if let Some(sealed) = stream.last_sealed_extent_at_epoch(epoch) {
+                    if let Some(sealed) = stream.last_immutable_extent_at_epoch(epoch) {
                         if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
                             stream.with_extent(sealed.0, |ext| {
                                 if !ext.is_flushed() {
@@ -473,7 +473,7 @@ impl ExtentNodeStore {
                     if ext.is_flushed() {
                         return false;
                     }
-                    if !ext.is_sealed() {
+                    if !ext.is_immutable() {
                         warn!(
                             "FlushExtent: extent is not sealed (unexpected), sealing now: stream={} extent={} end_offset={}",
                             stream_id, extent_id, end_offset,
@@ -731,7 +731,7 @@ impl ExtentNodeStore {
                 );
                 return;
             }
-            if !ext.is_sealed() {
+            if !ext.is_immutable() {
                 // Not yet sealed — seal with SM's authoritative offset.
                 ext.seal(Some(end_offset));
                 info!(

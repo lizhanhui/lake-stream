@@ -203,7 +203,7 @@ impl ExtentNodeStore {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    if !stream_existed && stream.active_extent_id().is_none() {
+                    if !stream_existed && stream.mutable_extent_id().is_none() {
                         streams_guard.remove(&stream_id);
                     }
                     return Frame::error_from_request(

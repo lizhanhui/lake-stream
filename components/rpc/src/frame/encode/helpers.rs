@@ -105,8 +105,8 @@ pub(super) fn build_fb_node_detail<'a>(
             metrics,
             active_primary_count: node.active_primary_count,
             active_secondary_count: node.active_secondary_count,
-            unflushed_sealed_s3_count: node.unflushed_sealed_s3_count,
-            at_risk_sealed_s3_count: node.at_risk_sealed_s3_count,
+            unflushed_immutable_s3_count: node.unflushed_immutable_s3_count,
+            at_risk_immutable_s3_count: node.at_risk_immutable_s3_count,
             drain_safe: node.drain_safe,
         },
     )

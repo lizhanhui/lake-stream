@@ -249,7 +249,7 @@ pub(super) fn encode<'a>(
             )
             .as_union_value(),
         ),
-        VariableHeader::UpdateExtentSealed {
+        VariableHeader::UpdateExtentImmutable {
             request_id,
             stream_id,
             epoch,
@@ -264,10 +264,10 @@ pub(super) fn encode<'a>(
         } => {
             let ps_off = build_fb_bytes(fbb, producer_state.as_ref());
             (
-                fb::Message::UpdateExtentSealed,
-                fb::UpdateExtentSealed::create(
+                fb::Message::UpdateExtentImmutable,
+                fb::UpdateExtentImmutable::create(
                     fbb,
-                    &fb::UpdateExtentSealedArgs {
+                    &fb::UpdateExtentImmutableArgs {
                         request_id: *request_id,
                         stream_id: stream_id.0,
                         epoch: epoch.0,

@@ -313,10 +313,10 @@ impl MetadataStore {
                 .get(&node_id)
                 .copied()
                 .unwrap_or(0);
-            let (unflushed_sealed_s3_count, blocking_sealed_s3_count) =
+            let (unflushed_immutable_s3_count, blocking_sealed_s3_count) =
                 sealed_counts.get(&node_id).copied().unwrap_or((0, 0));
 
-            let (at_risk_sealed_s3_count, drain_safe) = if state == NodeState::Dead {
+            let (at_risk_immutable_s3_count, drain_safe) = if state == NodeState::Dead {
                 (global_zero_copy_sealed, false)
             } else {
                 let at_risk =
@@ -341,8 +341,8 @@ impl MetadataStore {
                 last_heartbeat_age_ms,
                 active_primary_count,
                 active_secondary_count,
-                unflushed_sealed_s3_count,
-                at_risk_sealed_s3_count,
+                unflushed_immutable_s3_count,
+                at_risk_immutable_s3_count,
                 drain_safe,
             });
         }
@@ -457,7 +457,7 @@ impl MetadataStore {
 
     /// Query sealed extents that have been stuck past the given threshold.
     /// Includes all S3-class streams (`replication_factor >= 1` — `CARBON-005`).
-    pub async fn get_stale_sealed_extents(
+    pub async fn get_stale_immutable_extents(
         &self,
         threshold_secs: u64,
     ) -> Result<Vec<StaleExtentRow>, StorageError> {
@@ -467,18 +467,18 @@ impl MetadataStore {
              JOIN stream s ON e.stream_id = s.stream_id \
              WHERE e.state = ? \
                AND e.start_offset < e.end_offset \
-               AND e.sealed_at IS NOT NULL \
-               AND e.sealed_at < NOW(3) - INTERVAL ? SECOND \
+               AND e.immutable_at IS NOT NULL \
+               AND e.immutable_at < NOW(3) - INTERVAL ? SECOND \
                AND s.storage_class = 0 \
                AND s.replication_factor >= 1 \
-             ORDER BY e.sealed_at ASC",
+             ORDER BY e.immutable_at ASC",
         )
         .bind(ExtentState::Immutable.as_u8())
         .bind(threshold_secs as i64)
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_stale_sealed_extents",
+            message: "get_stale_immutable_extents",
         })?;
 
         Ok(rows

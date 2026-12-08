@@ -98,14 +98,14 @@ impl MetadataStore {
             (0, 0)
         };
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, sealed_at) \
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, immutable_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
              ON DUPLICATE KEY UPDATE \
                start_offset = IF(VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
                end_offset = IF(state = ?, end_offset, GREATEST(start_offset, VALUES(end_offset))), \
                first_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), first_timestamp, VALUES(first_timestamp)), \
                max_timestamp = IF(state = ? OR VALUES(end_offset) <= VALUES(start_offset), max_timestamp, VALUES(max_timestamp)), \
-               sealed_at = IF(state = ?, IFNULL(sealed_at, NOW(3)), sealed_at), \
+               immutable_at = IF(state = ?, IFNULL(immutable_at, NOW(3)), immutable_at), \
                state = IF(state = ?, VALUES(state), state)",
         )
         .bind(stream_id.0)
@@ -495,7 +495,7 @@ impl MetadataStore {
     }
 
     /// Return all active extents whose Primary has not yet acknowledged `RegisterExtent`.
-    pub async fn get_unready_active_extents(&self) -> Result<Vec<ExtentRow>, StorageError> {
+    pub async fn get_unready_mutable_extents(&self) -> Result<Vec<ExtentRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
              FROM extent WHERE state = ? AND primary_ready = 0 \
@@ -505,7 +505,7 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_unready_active_extents",
+            message: "get_unready_mutable_extents",
         })?;
 
         Ok(rows.into_iter().map(Self::map_extent_row).collect())
@@ -514,7 +514,7 @@ impl MetadataStore {
     /// Return all `Sealed` (not yet `Flushed`) extents belonging to `(stream_id, epoch)`,
     /// ordered by `extent_id` ascending. Used for immediate DR flush when a Primary
     /// dies or restarts in-place and loses all in-memory extents of the sealed epoch.
-    pub async fn get_sealed_extents_for_epoch(
+    pub async fn get_immutable_extents_for_epoch(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
@@ -530,14 +530,14 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_sealed_extents_for_epoch",
+            message: "get_immutable_extents_for_epoch",
         })?;
 
         Ok(rows.into_iter().map(Self::map_extent_row).collect())
     }
 
     /// Return the latest sealed extent belonging to `(stream_id, epoch)`, if any.
-    pub async fn get_latest_sealed_extent_for_epoch(
+    pub async fn get_latest_immutable_extent_for_epoch(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
@@ -554,14 +554,14 @@ impl MetadataStore {
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_latest_sealed_extent_for_epoch",
+            message: "get_latest_immutable_extent_for_epoch",
         })?;
 
         Ok(row.map(Self::map_extent_row))
     }
 
     /// Get the active extent for a stream (there should be at most one).
-    pub async fn get_active_extent(
+    pub async fn get_mutable_extent(
         &self,
         stream_id: StreamId,
     ) -> Result<Option<ExtentRow>, StorageError> {
@@ -574,7 +574,7 @@ impl MetadataStore {
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_active_extent",
+            message: "get_mutable_extent",
         })?;
 
         Ok(row.map(Self::map_extent_row))
@@ -622,7 +622,7 @@ impl MetadataStore {
     }
 
     /// Get all active extents that have a replica on the given node address.
-    pub async fn get_active_extents_on_node(
+    pub async fn get_mutable_extents_on_node(
         &self,
         node_addr: &str,
     ) -> Result<Vec<ExtentRow>, StorageError> {
@@ -637,7 +637,7 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_active_extents_on_node",
+            message: "get_mutable_extents_on_node",
         })?;
 
         Ok(rows.into_iter().map(Self::map_extent_row).collect())

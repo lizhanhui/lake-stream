@@ -160,7 +160,7 @@ impl ExtentNodeStore {
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let dup_extent_id = stream.active_extent_id().unwrap_or(ExtentId(0));
+                    let dup_extent_id = stream.mutable_extent_id().unwrap_or(ExtentId(0));
                     let standalone = self
                         .primary_replica_at(stream_id, epoch)
                         .is_none_or(|r| r.is_standalone());

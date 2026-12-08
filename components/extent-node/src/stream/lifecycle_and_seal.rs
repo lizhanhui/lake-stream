@@ -65,7 +65,7 @@ impl Stream {
             .extents
             .iter()
             .filter(|e| {
-                e.is_sealed()
+                e.is_immutable()
                     && e.is_flush_authorized()
                     && !e.is_flushed()
                     && !e.is_corrupt()
@@ -122,7 +122,7 @@ impl Stream {
         let mut promoted = Vec::new();
         for ext in &inner.extents {
             if !pending_standalone_epochs.contains(&ext.epoch)
-                || !ext.is_sealed()
+                || !ext.is_immutable()
                 || ext.is_flushed()
                 || ext.is_corrupt()
                 || ext.readable_offset_span() == 0
@@ -673,10 +673,10 @@ impl Stream {
 
     /// Return `(start_offset, next_offset)` of the active mutable extent at `epoch`,
     /// or `None` if no open active extent exists at `epoch`.
-    pub fn active_extent_bounds_at_epoch(&self, epoch: Epoch) -> Option<(u64, u64)> {
+    pub fn mutable_extent_bounds_at_epoch(&self, epoch: Epoch) -> Option<(u64, u64)> {
         let inner = self.inner.read();
         let last = inner.extents.last()?;
-        if last.epoch != epoch || last.is_sealed() {
+        if last.epoch != epoch || last.is_immutable() {
             return None;
         }
         Some((last.start_offset.0, last.next_offset().0))
