@@ -17,8 +17,9 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use common::config::{
-    DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_FLUSHED_CACHE_TTL_SECS,
-    DEFAULT_IDLE_SHRINK_THRESHOLD_SECS, DEFAULT_PRODUCER_ID_EXPIRATION_MS,
+    DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS, DEFAULT_FLUSH_INTERVAL_SECS,
+    DEFAULT_FLUSHED_CACHE_TTL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
+    DEFAULT_PRODUCER_ID_EXPIRATION_MS, DEFAULT_S3_FAILOVER_ERROR_THRESHOLD,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
@@ -125,6 +126,14 @@ pub struct ExtentNodeStore {
     pub(crate) flush_interval: Duration,
     /// Memory TTL for retaining flushed S3 extents on idle streams (`0` = disabled).
     pub(crate) flushed_cache_ttl: Duration,
+    /// Grace window during which a stream with a pending `deferred_successor` returns
+    /// `ErrorCode::ResourceExhausted` before escalating to `ErrorCode::SealRequired`
+    /// (`Duration::ZERO` = escalate immediately).
+    pub(crate) backpressure_failover_grace: Duration,
+    /// Consecutive S3 flush upload failures on this ExtentNode (reset to 0 on any success).
+    /// When `>= DEFAULT_S3_FAILOVER_ERROR_THRESHOLD`, backpressured streams immediately
+    /// escalate to `ErrorCode::SealRequired` and heartbeats report `available_memory_bytes = 0`.
+    pub(crate) consecutive_s3_flush_errors: AtomicU64,
     /// Expiration window (ms) for idle per-stream idempotent producer state (`0` = disabled).
     pub(crate) producer_id_expiration_ms: u64,
     /// Set during graceful shutdown right before draining pending Phase 2 commits
@@ -161,6 +170,10 @@ impl ExtentNodeStore {
             idle_shrink_threshold: Duration::from_secs(DEFAULT_IDLE_SHRINK_THRESHOLD_SECS),
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_INTERVAL_SECS),
             flushed_cache_ttl: Duration::from_secs(DEFAULT_FLUSHED_CACHE_TTL_SECS),
+            backpressure_failover_grace: Duration::from_secs(
+                DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS,
+            ),
+            consecutive_s3_flush_errors: AtomicU64::new(0),
             producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
             rejecting_seal_prepare: AtomicBool::new(false),
             active_seal_prepares: AtomicU64::new(0),
@@ -176,6 +189,81 @@ impl ExtentNodeStore {
     /// Configure the memory TTL for flushed S3 extents (`Duration::ZERO` = disabled).
     pub fn set_flushed_cache_ttl(&mut self, ttl: Duration) {
         self.flushed_cache_ttl = ttl;
+    }
+
+    /// Configure the grace period for local backpressure (`ErrorCode::ResourceExhausted`)
+    /// on streams with a pending `deferred_successor` before escalating to
+    /// `ErrorCode::SealRequired` (`Duration::ZERO` = escalate immediately).
+    pub fn set_backpressure_failover_grace(&mut self, grace: Duration) {
+        self.backpressure_failover_grace = grace;
+    }
+
+    /// Record a successful S3 flush upload, clearing any S3 impairment streak.
+    pub(crate) fn record_s3_flush_ok(&self) {
+        self.consecutive_s3_flush_errors.store(0, Ordering::Relaxed);
+    }
+
+    /// Record a failed S3 flush upload attempt.
+    pub(crate) fn record_s3_flush_err(&self) {
+        self.consecutive_s3_flush_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether this ExtentNode's S3 upload path is currently considered impaired
+    /// (`consecutive_s3_flush_errors >= DEFAULT_S3_FAILOVER_ERROR_THRESHOLD`).
+    pub(crate) fn is_s3_impaired(&self) -> bool {
+        self.consecutive_s3_flush_errors.load(Ordering::Relaxed)
+            >= DEFAULT_S3_FAILOVER_ERROR_THRESHOLD
+    }
+
+    /// Classify an immediate `SealOutcome::SealedOnly` backpressure rejection on an
+    /// overflowing Primary append (`deferred_successor` was just installed):
+    /// - **Stage 1 (`ErrorCode::ResourceExhausted`)**: when `backpressure_failover_grace > 0`
+    ///   and this node's S3 upload path is healthy.
+    /// - **Stage 2 (`ErrorCode::SealRequired`)**: when grace is disabled (`0`) or S3 is
+    ///   already impaired, explicitly instructing `ClusterClient` to trigger `seal-and-new`
+    ///   failover via StreamManager.
+    pub(crate) fn sealed_only_append_error(&self) -> (ErrorCode, &'static str) {
+        if !self.backpressure_failover_grace.is_zero() && !self.is_s3_impaired() {
+            return (
+                ErrorCode::ResourceExhausted,
+                "extent full: stream backpressured waiting for S3 flush / memory budget",
+            );
+        }
+        (
+            ErrorCode::SealRequired,
+            "extent full: backpressure failover seal required",
+        )
+    }
+
+    /// Classify an `ExtentImmutable` rejection on a Primary append path into:
+    /// - **Stage 1 (`ErrorCode::ResourceExhausted`)**: when `stream` has a pending
+    ///   `deferred_successor` within `backpressure_failover_grace` and this node's
+    ///   S3 upload path is healthy — paces clients locally without triggering an
+    ///   unnecessary StreamManager epoch seal.
+    /// - **Stage 2 (`ErrorCode::SealRequired`)**: when `stream` has a pending
+    ///   `deferred_successor` whose grace window has elapsed, `grace == 0`, or S3
+    ///   flushes are actively failing — explicitly instructing `ClusterClient` to
+    ///   drive `seal-and-new` failover onto healthy ExtentNodes.
+    /// - **Explicitly sealed (`ErrorCode::EpochSealed`)**: when no `deferred_successor`
+    ///   is pending (e.g. an SM-fenced epoch).
+    pub(crate) fn sealed_append_error(&self, stream: &Stream) -> (ErrorCode, &'static str) {
+        if let Some(elapsed) = stream.deferred_successor_elapsed() {
+            if !self.backpressure_failover_grace.is_zero()
+                && !self.is_s3_impaired()
+                && elapsed < self.backpressure_failover_grace
+            {
+                return (
+                    ErrorCode::ResourceExhausted,
+                    "stream backpressured waiting for S3 flush / memory budget",
+                );
+            }
+            return (
+                ErrorCode::SealRequired,
+                "stream backpressure failover: seal required",
+            );
+        }
+        (ErrorCode::EpochSealed, "epoch is sealed")
     }
 
     /// Configure the idle-shrink threshold duration.

@@ -93,11 +93,11 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
         .await
         .unwrap();
     assert!(resp.is_error_response());
-    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.error_code(), ErrorCode::ResourceExhausted as u16);
     assert_eq!(
         resp.extent_id(),
         ExtentId(2),
-        "ExtentSealed must carry the real sealed extent_id, not ExtentId(0)"
+        "backpressure error must carry the real sealed extent_id, not ExtentId(0)"
     );
 
     // Immediate FlushRequest and ForwardChecksum must have been emitted for extent 2.
@@ -226,7 +226,7 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
         .await
         .unwrap();
     assert!(resp.is_error_response());
-    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.error_code(), ErrorCode::ResourceExhausted as u16);
     assert_eq!(resp.extent_id(), ExtentId(1));
 
     let flush_req = flush_rx
@@ -344,7 +344,7 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
             None,
         )
         .await;
-    // Second append overflows -> SealedOnly -> sets deferred_successor.
+    // Second append overflows -> SealedOnly -> sets deferred_successor (Stage 1: ResourceExhausted).
     let resp = store
         .handle_frame(
             Frame::new(
@@ -362,7 +362,7 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.error_code(), ErrorCode::ResourceExhausted as u16);
     assert!(
         store
             .streams
@@ -428,7 +428,7 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
         .await
         .unwrap();
     assert!(resp.is_error_response());
-    assert_eq!(resp.error_code(), ErrorCode::ExtentSealed as u16);
+    assert_eq!(resp.error_code(), ErrorCode::EpochSealed as u16);
 
     // Re-registering at epoch 1 unblocks writes cleanly.
     let reg_e1 = Frame::new(
@@ -703,4 +703,226 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
         flush_rx.try_recv().is_err(),
         "newly promoted epoch-1 Primary must never reconcile epoch-0 Secondary extent 1"
     );
+}
+
+#[tokio::test]
+async fn deferred_successor_two_stage_grace_s3_escalation_and_proactive_resume() {
+    use common::config::DEFAULT_S3_FAILOVER_ERROR_THRESHOLD;
+    use std::time::Duration;
+
+    let (flush_tx, _flush_rx) = tokio::sync::mpsc::channel(16);
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_tx(flush_tx);
+    // Tight budget: fits 1 x 4096 extent, blocks 2nd extent -> SealedOnly + deferred_successor.
+    store.set_max_memory_bytes(5000);
+    store.set_backpressure_failover_grace(Duration::from_millis(80));
+
+    let stream_id = StreamId(45);
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id,
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy {
+                    cache: 4,
+                    min_capacity: 4096,
+                    max_capacity: 4096,
+                    scale_factor: 2,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    store.handle_frame(reg, None).await;
+
+    let payload = Bytes::from(vec![b'x'; 2500]);
+    let ok = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 2,
+                    stream_id,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ok.is_error_response());
+
+    // 1. Overflow -> SealedOnly + deferred_successor -> Stage 1 returns ResourceExhausted.
+    let resp1 = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 3,
+                    stream_id,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.error_code(), ErrorCode::ResourceExhausted as u16);
+
+    // AppendBatch within Stage 1 grace window ALSO returns ResourceExhausted.
+    let mut raw_batch = bytes::BytesMut::new();
+    raw_batch.extend_from_slice(&(10u32.to_be_bytes()));
+    raw_batch.extend_from_slice(&(0u64.to_be_bytes()));
+    raw_batch.extend_from_slice(&(1u32.to_be_bytes()));
+    raw_batch.extend_from_slice(&[b'y'; 10]);
+    let batch_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::AppendBatch {
+                    request_id: 4,
+                    stream_id,
+                    epoch: Epoch(0),
+                    entry_count: 1,
+                    sequences: Vec::new(),
+                },
+                Some(raw_batch.clone().freeze()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.error_code(), ErrorCode::ResourceExhausted as u16);
+
+    // 2. Stage 2 fast escalation on S3 impairment even while elapsed < grace.
+    for _ in 0..DEFAULT_S3_FAILOVER_ERROR_THRESHOLD {
+        store.record_s3_flush_err();
+    }
+    assert!(store.is_s3_impaired());
+    let resp_impaired = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 5,
+                    stream_id,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_impaired.error_code(), ErrorCode::SealRequired as u16);
+
+    // Clearing S3 impairment returns to Stage 1 while grace hasn't expired yet.
+    store.record_s3_flush_ok();
+    assert!(!store.is_s3_impaired());
+
+    // 3. Stage 2 escalation once backpressure_failover_grace elapses.
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    let resp_expired = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 6,
+                    stream_id,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(payload.clone()),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_expired.error_code(), ErrorCode::SealRequired as u16);
+
+    // 4. Proactive resume: marking extent 1 flushed (and raising budget / evicting)
+    //    allows `try_resume_deferred_successors_after_flush` to create extent 2 in epoch 0.
+    store.arena_budget.set_max_bytes(16_384);
+    store.try_resume_deferred_successors_after_flush(stream_id);
+    assert!(
+        !store
+            .streams
+            .pin()
+            .get(&stream_id)
+            .unwrap()
+            .has_deferred_successor(),
+        "proactive resume should clear deferred_successor once arena budget frees"
+    );
+    let resp_resumed = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 7,
+                    stream_id,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(payload),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !resp_resumed.is_error_response(),
+        "append should succeed on resumed epoch-0 successor extent, got {:?}",
+        resp_resumed.error_message()
+    );
+}
+
+#[tokio::test]
+async fn explicit_sm_seal_always_returns_extent_sealed_even_with_grace_enabled() {
+    let mut store = ExtentNodeStore::new();
+    store.set_backpressure_failover_grace(std::time::Duration::from_secs(30));
+    let sid = register_stream(&store, 46, 1).await;
+    append_n(&store, sid, 2).await;
+
+    // SM seals epoch 0 directly (deferred_successor == None).
+    let _ = seal_via_rpc(&store, sid, ExtentId(1)).await;
+
+    let resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 99,
+                    stream_id: sid,
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"after-sm-seal")),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error_code(), ErrorCode::EpochSealed as u16);
 }

@@ -147,9 +147,13 @@ impl StreamManagerClient {
             };
 
             let (avail_mem, total_mem) = ExtentNode::get_memory_info();
+            // When this node's S3 upload path is impaired (consecutive flush errors >= threshold),
+            // report `available_memory_bytes = 0` so StreamManager's Allocator penalizes this node
+            // and routes failover primaries to healthy ExtentNodes without wire changes.
+            let effective_avail_mem = if store.is_s3_impaired() { 0 } else { avail_mem };
 
             let metrics = NodeMetrics {
-                available_memory_bytes: avail_mem,
+                available_memory_bytes: effective_avail_mem,
                 total_memory_bytes: total_mem,
                 appends_per_sec,
                 active_extent_count: active_count,

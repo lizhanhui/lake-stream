@@ -62,6 +62,18 @@ pub const DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS: u64 = 10;
 /// proactive healing (`HealReplica`). Set to 0 to disable proactive healing.
 pub const DEFAULT_SECONDARY_HEAL_GRACE_SECS: u64 = 5;
 
+/// Default grace period (seconds) during which a Primary ExtentNode whose stream
+/// entered `SealedOnly` backpressure (`deferred_successor` pending memory or S3
+/// flush relief) returns `ErrorCode::ResourceExhausted` instead of escalating to
+/// `ErrorCode::SealRequired` (`seal-and-new`). Set to 0 to escalate immediately.
+pub const DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS: u64 = 10;
+
+/// Consecutive S3 flush upload failures on an ExtentNode before marking the
+/// node's S3 path impaired (immediately escalating backpressured streams to
+/// `ErrorCode::SealRequired` and reporting `available_memory_bytes = 0` in
+/// heartbeats so StreamManager prefers healthy nodes).
+pub const DEFAULT_S3_FAILOVER_ERROR_THRESHOLD: u64 = 3;
+
 /// Default TTL (seconds) for retaining flushed S3 extents in memory on idle streams.
 /// Flushed extents older than this are evicted during periodic ticks even when
 /// total extents <= `cache_extents`. Set to 0 to disable TTL-based memory eviction.
@@ -252,6 +264,12 @@ pub struct ExtentNodeConfig {
     /// `HealReplica` (`0` = disabled). Defaults to 5s.
     pub secondary_heal_grace_secs: u64,
 
+    /// Grace period (seconds) during which a Primary ExtentNode with a pending
+    /// `deferred_successor` returns `ErrorCode::ResourceExhausted` instead of
+    /// escalating to `ErrorCode::SealRequired` (`0` = escalate immediately).
+    /// Defaults to 10s.
+    pub backpressure_failover_grace_secs: u64,
+
     /// TTL (seconds) for retaining flushed S3 extents in memory on idle streams
     /// (`0` = disabled; only `cache_extents` count eviction applies). Defaults to 300s.
     pub flushed_cache_ttl_secs: u64,
@@ -313,6 +331,7 @@ impl Default for ExtentNodeConfig {
             shutdown_flush_timeout_secs: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECS,
             shutdown_isolate_timeout_secs: DEFAULT_SHUTDOWN_ISOLATE_TIMEOUT_SECS,
             secondary_heal_grace_secs: DEFAULT_SECONDARY_HEAL_GRACE_SECS,
+            backpressure_failover_grace_secs: DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS,
             flushed_cache_ttl_secs: DEFAULT_FLUSHED_CACHE_TTL_SECS,
             otlp_endpoint: String::new(),
             metrics_port: 0,

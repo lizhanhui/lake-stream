@@ -297,7 +297,7 @@ impl ExtentNodeStore {
         let (extent_id, batch_result, arena_slice) = match append_res {
             Ok((eid, Ok((res, slice)))) => (eid, res, slice),
             Ok((_, Err(StorageError::ExtentFull { .. }))) => return (None, true),
-            Ok((_, Err(StorageError::ExtentSealed { extent_id, .. }))) => {
+            Ok((_, Err(StorageError::ExtentImmutable { extent_id, .. }))) => {
                 if stream.has_deferred_successor()
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream)
                     && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
@@ -324,13 +324,9 @@ impl ExtentNodeStore {
                 {
                     (eid, res, slice)
                 } else {
+                    let (err_code, err_msg) = self.sealed_append_error(stream);
                     let err = Frame::append_ack_error(
-                        request_id,
-                        stream_id,
-                        epoch,
-                        extent_id,
-                        ErrorCode::ExtentSealed,
-                        "extent is sealed",
+                        request_id, stream_id, epoch, extent_id, err_code, err_msg,
                     );
                     if let Some(ref tx) = response_tx {
                         let _ = tx.try_send(err);

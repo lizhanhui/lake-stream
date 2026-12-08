@@ -656,17 +656,17 @@ impl Default for EntrySequence {
 
 /// Error codes sent in Error response frames.
 ///
-/// Note: `ExtentFull` (formerly 5) was removed from the wire protocol — in the
-/// epoch-based seal model the server handles extent rotation internally, so
-/// clients never observe that condition.  The internal `StorageError::ExtentFull`
-/// still exists for extent-node-local use.
+/// Note: Under the epoch-based seal model, extent-local states (`ExtentFull`,
+/// `ExtentImmutable`) exist strictly as internal `StorageError` variants inside
+/// ExtentNode — wire protocol errors speak in terms of epochs (`EpochSealed`,
+/// `EpochStale`, `SealRequired`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum ErrorCode {
     Ok = 0,
     UnknownStream = 1,
     InvalidOffset = 2,
-    ExtentSealed = 3,
+    EpochSealed = 3,
     InternalError = 4,
     EpochStale = 5,
     NotPrimary = 6,
@@ -679,6 +679,7 @@ pub enum ErrorCode {
     ResourceExhausted = 13,
     NodeShuttingDown = 14,
     UnknownNode = 15,
+    SealRequired = 16,
 }
 
 impl ErrorCode {
@@ -687,7 +688,7 @@ impl ErrorCode {
             0 => Some(ErrorCode::Ok),
             1 => Some(ErrorCode::UnknownStream),
             2 => Some(ErrorCode::InvalidOffset),
-            3 => Some(ErrorCode::ExtentSealed),
+            3 => Some(ErrorCode::EpochSealed),
             4 => Some(ErrorCode::InternalError),
             5 => Some(ErrorCode::EpochStale),
             6 => Some(ErrorCode::NotPrimary),
@@ -700,6 +701,7 @@ impl ErrorCode {
             13 => Some(ErrorCode::ResourceExhausted),
             14 => Some(ErrorCode::NodeShuttingDown),
             15 => Some(ErrorCode::UnknownNode),
+            16 => Some(ErrorCode::SealRequired),
             _ => None,
         }
     }

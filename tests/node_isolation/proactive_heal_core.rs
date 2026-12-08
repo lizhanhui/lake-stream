@@ -583,10 +583,7 @@ async fn heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
         .await
         .expect_err("zombie append on fenced stale epoch must fail immediately");
     assert!(
-        matches!(
-            zombie_err,
-            common::errors::StorageError::ExtentSealed { .. }
-        ),
+        matches!(zombie_err, common::errors::StorageError::EpochSealed { .. }),
         "expected ExtentSealed on fenced stale epoch, got {zombie_err:?}"
     );
 

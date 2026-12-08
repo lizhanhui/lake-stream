@@ -351,13 +351,14 @@ impl ExtentNodeStore {
                                 sealed_extent_id, ..
                             } => {
                                 extra_seals.push(outcome);
+                                let (err_code, err_msg) = self.sealed_only_append_error();
                                 let err = Frame::append_ack_error(
                                     request_id,
                                     stream_id,
                                     epoch,
                                     sealed_extent_id,
-                                    ErrorCode::ExtentSealed,
-                                    "extent full: eviction blocked, seal required",
+                                    err_code,
+                                    err_msg,
                                 );
                                 if let Some(tx) = response_tx {
                                     let _ = tx.try_send(err);
@@ -371,7 +372,7 @@ impl ExtentNodeStore {
                                     stream_id,
                                     epoch,
                                     ExtentId(0),
-                                    ErrorCode::ExtentSealed,
+                                    ErrorCode::EpochSealed,
                                     "extent full: eviction blocked, seal required",
                                 );
                                 if let Some(tx) = response_tx {
@@ -384,8 +385,8 @@ impl ExtentNodeStore {
                     }
                     Err(e) => {
                         let (code, eid) = match &e {
-                            StorageError::ExtentSealed { extent_id, .. } => {
-                                (ErrorCode::ExtentSealed, *extent_id)
+                            StorageError::ExtentImmutable { extent_id, .. } => {
+                                (ErrorCode::EpochSealed, *extent_id)
                             }
                             StorageError::NotPrimary { .. } => (ErrorCode::NotPrimary, ExtentId(0)),
                             StorageError::EpochStale { .. } => (ErrorCode::EpochStale, ExtentId(0)),

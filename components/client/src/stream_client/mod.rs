@@ -9,11 +9,11 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
-    EpochStaleSnafu, ExtentSealedSnafu, InternalSnafu, InvalidOffsetSnafu,
+    EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidOffsetSnafu,
     InvalidProducerEpochSnafu, InvalidRequestSnafu, NetworkSnafu, NodeShuttingDownSnafu,
     NotPrimarySnafu, OutOfOrderSequenceSnafu, PayloadTooLargeSnafu, ReplicationTimeoutSnafu,
-    ResourceExhaustedSnafu, StorageError, UnknownNodeSnafu, UnknownProducerIdSnafu,
-    UnknownStreamSnafu,
+    ResourceExhaustedSnafu, SealRequiredSnafu, StorageError, UnknownNodeSnafu,
+    UnknownProducerIdSnafu, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
 use common::types::{ENTRY_HEADER_SIZE, ErrorCode, Offset, StreamId, TimestampType};
@@ -570,7 +570,9 @@ impl StreamClient {
                 max: Offset(0),
             }
             .build(),
-            Some(ErrorCode::ExtentSealed) => ExtentSealedSnafu {
+            Some(ErrorCode::EpochSealed) => EpochSealedSnafu {
+                stream_id: resp.stream_id(),
+                epoch: resp.epoch(),
                 extent_id: resp.extent_id(),
             }
             .build(),
@@ -613,6 +615,13 @@ impl StreamClient {
             Some(ErrorCode::ResourceExhausted) => ResourceExhaustedSnafu { message: msg }.build(),
             Some(ErrorCode::NodeShuttingDown) => NodeShuttingDownSnafu { message: msg }.build(),
             Some(ErrorCode::UnknownNode) => UnknownNodeSnafu { message: msg }.build(),
+            Some(ErrorCode::SealRequired) => SealRequiredSnafu {
+                stream_id: resp.stream_id(),
+                epoch: resp.epoch(),
+                extent_id: resp.extent_id(),
+                message: msg,
+            }
+            .build(),
             _ => InternalSnafu { message: msg }.build(),
         })
     }

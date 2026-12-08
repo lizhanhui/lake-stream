@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
@@ -537,6 +537,7 @@ impl Stream {
                     first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
+                    deferred_at: Instant::now(),
                 });
                 drop(inner);
                 drop_extents_off_hot_path(to_drop);
@@ -655,6 +656,7 @@ impl Stream {
                 first_timestamp_ms,
                 max_timestamp_ms,
                 epoch,
+                deferred_at: Instant::now(),
             });
         } else {
             inner.deferred_successor = None;
@@ -683,6 +685,15 @@ impl Stream {
     /// Whether this stream has a deferred successor waiting for backpressure relief.
     pub fn has_deferred_successor(&self) -> bool {
         self.inner.read().deferred_successor.is_some()
+    }
+
+    /// How long this stream's `deferred_successor` has been waiting for backpressure relief,
+    /// or `None` if no deferred successor is pending.
+    pub fn deferred_successor_elapsed(&self) -> Option<Duration> {
+        self.inner
+            .read()
+            .deferred_successor
+            .map(|d| d.deferred_at.elapsed())
     }
 
     /// Clear any pending deferred successor (called on explicit SM seal commit

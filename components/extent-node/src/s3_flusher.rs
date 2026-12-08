@@ -573,6 +573,7 @@ async fn flush<U: S3Uploader>(
                 return false;
             }
             Some(Ok(())) => {
+                store.record_s3_flush_ok();
                 store
                     .metrics
                     .s3_flushes_ok_total
@@ -604,6 +605,7 @@ async fn flush<U: S3Uploader>(
                 break;
             }
             Some(Err(e)) => {
+                store.record_s3_flush_err();
                 store
                     .metrics
                     .s3_flushes_err_total
@@ -686,6 +688,9 @@ async fn flush<U: S3Uploader>(
             stream.clear_partial_flushed(req.extent_id);
             let _ = stream.mark_extent_flushed(req.extent_id, None);
         }
+        // Evicting a flushed extent frees shared node-wide ArenaBudget; wake
+        // this stream and any peer streams waiting in `deferred_successor`.
+        store.try_resume_deferred_successors_after_flush(req.stream_id);
     } else {
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
             stream.mark_partial_flushed(req.extent_id, actual_end_offset);

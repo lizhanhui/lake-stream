@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::errors::{
-    ExtentFullSnafu, ExtentSealedSnafu, InternalSnafu, InvalidFrameSnafu, ReplicationGapSnafu,
+    ExtentFullSnafu, ExtentImmutableSnafu, InternalSnafu, InvalidFrameSnafu, ReplicationGapSnafu,
     ReplicationPositionMismatchSnafu, StorageError,
 };
 use common::types::{Offset, TimestampType};
@@ -69,7 +69,7 @@ impl Extent {
         // Check seal limit.
         let limit_offset = self.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
         }
 
         // Guard per-extent u32 relative offset invariant (triggers ~10us autonomous rollover).
@@ -300,7 +300,7 @@ impl Extent {
 
         let limit_offset = self.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
         }
 
         let rel_base_u64 = current_offset - self.start_offset.0;
@@ -478,7 +478,7 @@ impl Extent {
         })?;
         let limit_offset = self.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
         }
 
         let rel_offset_u64 = offset.0 - self.start_offset.0;
@@ -590,7 +590,7 @@ impl Extent {
                 .build()
             })?;
             if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-                return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+                return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
             }
 
             let rel_offset_u64 = offset.0 - self.start_offset.0;
@@ -719,7 +719,7 @@ impl Extent {
             })?;
         let limit_offset = self.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentSealedSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
         }
 
         let rel_base_u64 = start_offset.0 - self.start_offset.0;

@@ -314,8 +314,11 @@ async fn main() {
                             let _ = hist.lock().unwrap().record(us);
                         }
                         Err(e) => {
-                            let is_bp =
-                                matches!(e, common::errors::StorageError::ExtentSealed { .. });
+                            let is_bp = matches!(
+                                e,
+                                common::errors::StorageError::EpochSealed { .. }
+                                    | common::errors::StorageError::SealRequired { .. }
+                            );
                             if is_bp {
                                 interval_bp.fetch_add(1, Ordering::Relaxed);
                                 total_bp.fetch_add(1, Ordering::Relaxed);

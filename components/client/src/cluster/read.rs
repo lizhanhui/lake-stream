@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use common::errors::{ExtentSealedSnafu, InternalSnafu, StorageError};
+use common::errors::{ExtentImmutableSnafu, InternalSnafu, StorageError};
 use common::types::{
     ENTRY_HEADER_SIZE, ExtentId, ExtentInfo, ExtentState, Offset, StreamId, StreamRecord,
 };
@@ -261,7 +261,7 @@ impl ClusterClient {
                         // is no longer the unsealed Primary, error so callers invalidate their
                         // extent cache and re-seek via StreamManager instead of stalling forever.
                         if primary_only_active && !is_active_primary {
-                            Err(ExtentSealedSnafu { extent_id }.build())
+                            Err(ExtentImmutableSnafu { extent_id }.build())
                         } else {
                             Ok(Some((msgs, hwm, true, live_primary)))
                         }
