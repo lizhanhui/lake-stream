@@ -66,6 +66,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::GroupError { code, .. } => *code,
         BrokerError::Storage { source, .. } => match source {
             StorageError::UnknownStream { .. } => UNKNOWN_TOPIC_OR_PARTITION,
+            StorageError::StreamAlreadyExists { .. } => TOPIC_ALREADY_EXISTS,
             StorageError::InvalidOffset { .. } => OFFSET_OUT_OF_RANGE,
             StorageError::NotPrimary { .. }
             | StorageError::EpochSealed { .. }
@@ -265,6 +266,15 @@ mod tests {
                 .build()
             )),
             NOT_LEADER_OR_FOLLOWER
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(
+                common::errors::StreamAlreadyExistsSnafu {
+                    stream_name: "atg/1234",
+                }
+                .build()
+            )),
+            TOPIC_ALREADY_EXISTS
         );
     }
 }

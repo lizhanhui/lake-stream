@@ -115,6 +115,7 @@ enum ErrorCode : ushort {
     NodeShuttingDown = 14,
     UnknownNode = 15,
     SealRequired = 16,
+    StreamAlreadyExists = 17,
 }
 
 struct EntrySequenceMeta {

@@ -685,6 +685,7 @@ pub enum ErrorCode {
     NodeShuttingDown = 14,
     UnknownNode = 15,
     SealRequired = 16,
+    StreamAlreadyExists = 17,
 }
 
 impl ErrorCode {
@@ -707,6 +708,7 @@ impl ErrorCode {
             14 => Some(ErrorCode::NodeShuttingDown),
             15 => Some(ErrorCode::UnknownNode),
             16 => Some(ErrorCode::SealRequired),
+            17 => Some(ErrorCode::StreamAlreadyExists),
             _ => None,
         }
     }
