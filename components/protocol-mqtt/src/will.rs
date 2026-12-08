@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::retained::RetainedStore;
-use crate::store::MqttStateStore;
+use crate::store::{MqttStateStore, WILL_PUBLISH_LEASE_MS};
 
 /// Coordinates Will message firing, delayed-Will timers, dead-broker orphan sweeps, and session expiry.
 pub struct WillCoordinator {
@@ -229,6 +229,16 @@ impl WillCoordinator {
             return;
         };
         for (client_id, expected_epoch) in due {
+            // Atomically claim a retry lease before publishing so overlapping sweepers never
+            // double-publish the same Will.
+            if !self
+                .store
+                .claim_due_will(&client_id, expected_epoch, now_ms, WILL_PUBLISH_LEASE_MS)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             match self
                 .fire_will_if_epoch_matches(&client_id, expected_epoch)
                 .await
