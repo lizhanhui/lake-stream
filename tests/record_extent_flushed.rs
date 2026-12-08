@@ -126,7 +126,7 @@ async fn record_extent_flushed_ordering_variants() {
     );
     let s1b_exts = store.get_extents(s1b).await.unwrap();
     assert_eq!(s1b_exts.len(), 1, "SealedOnly must not insert a successor");
-    assert_eq!(s1b_exts[0].state, ExtentState::Sealed);
+    assert_eq!(s1b_exts[0].state, ExtentState::Immutable);
     assert_eq!(s1b_exts[0].end_offset, 500);
     // Stale epoch seal returns Ok(false).
     assert!(
@@ -143,7 +143,7 @@ async fn record_extent_flushed_ordering_variants() {
     // it to Sealed, record_extent_flushed transitions Sealed → Flushed cleanly.
     let (s2, e2, ep2) = setup_stream_with_active_extent(&store, "scenario2").await;
     let new_ext2 = ExtentId(e2.0 + 1);
-    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Active);
+    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Mutable);
 
     let active_accepted = store
         .record_extent_flushed(s2, ep2, e2, 0, 2048, None, 0, 0)
@@ -153,7 +153,7 @@ async fn record_extent_flushed_ordering_variants() {
         !active_accepted,
         "Pillar 3: Active → Flushed out-of-order transition must be rejected"
     );
-    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Active);
+    assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Mutable);
 
     assert!(
         store
@@ -226,7 +226,7 @@ async fn record_extent_flushed_ordering_variants() {
     let snap4 = get_extent(&store, s4, e4).await;
     assert_eq!(
         snap4.state,
-        ExtentState::Sealed,
+        ExtentState::Immutable,
         "s4 must remain Sealed under wrong epoch"
     );
     assert_eq!(snap4.end_offset, 777);
@@ -264,7 +264,7 @@ async fn record_extent_flushed_ordering_variants() {
     let snap5_truncated = get_extent(&store, s5, e5).await;
     assert_eq!(
         snap5_truncated.state,
-        ExtentState::Sealed,
+        ExtentState::Immutable,
         "mismatched flush must leave extent Sealed"
     );
     assert_eq!(snap5_truncated.end_offset, 1000);
@@ -336,8 +336,8 @@ async fn record_extent_flushed_ordering_variants() {
             s6,
             Epoch(0),
             &[
-                (e6_active, 0, 50, ExtentState::Sealed),
-                (e6_missing_sealed, 50, 120, ExtentState::Sealed),
+                (e6_active, 0, 50, ExtentState::Immutable),
+                (e6_missing_sealed, 50, 120, ExtentState::Immutable),
             ],
         )
         .await
@@ -404,8 +404,8 @@ async fn record_extent_flushed_ordering_variants() {
             2500,
             &[("127.0.0.1:2".to_string(), 0)],
             &[
-                (e8_1, 0, 1000, ExtentState::Sealed, 1000, 1999),
-                (e8_2, 1000, 1500, ExtentState::Sealed, 2000, 2500),
+                (e8_1, 0, 1000, ExtentState::Immutable, 1000, 1999),
+                (e8_2, 1000, 1500, ExtentState::Immutable, 2000, 2500),
             ],
             &common::producer_state::ProducerStateUpdate::Preserve,
         )
@@ -422,10 +422,10 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(eff_end8, 1500);
     store.mark_extent_primary_ready(s8, e8_3).await.unwrap();
     let snap8_1 = get_extent(&store, s8, e8_1).await;
-    assert_eq!(snap8_1.state, ExtentState::Sealed);
+    assert_eq!(snap8_1.state, ExtentState::Immutable);
     assert_eq!((snap8_1.start_offset, snap8_1.end_offset), (0, 1000));
     let snap8_2 = get_extent(&store, s8, e8_2).await;
-    assert_eq!(snap8_2.state, ExtentState::Sealed);
+    assert_eq!(snap8_2.state, ExtentState::Immutable);
     assert_eq!((snap8_2.start_offset, snap8_2.end_offset), (1000, 1500));
     let snap8_3 = get_extent(&store, s8, e8_3).await;
     assert_eq!(snap8_3.start_offset, 1500);
@@ -499,7 +499,7 @@ async fn record_extent_flushed_ordering_variants() {
             .unwrap()
     );
     let snap10_2 = get_extent(&store, s10, e10_2).await;
-    assert_eq!(snap10_2.state, ExtentState::Sealed);
+    assert_eq!(snap10_2.state, ExtentState::Immutable);
     assert_eq!((snap10_2.start_offset, snap10_2.end_offset), (1000, 2000));
     assert!(
         store
@@ -615,7 +615,7 @@ async fn record_extent_flushed_ordering_variants() {
 
     // Stale reconcile_extents from superseded Epoch(0) must be ignored cleanly.
     store
-        .reconcile_extents(s11, Epoch(0), &[(e11_2, 100, 150, ExtentState::Sealed)])
+        .reconcile_extents(s11, Epoch(0), &[(e11_2, 100, 150, ExtentState::Immutable)])
         .await
         .unwrap();
     assert!(

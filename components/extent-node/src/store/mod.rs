@@ -733,8 +733,8 @@ impl ExtentNodeStore {
                 snap.arena_written_bytes = snap
                     .arena_written_bytes
                     .saturating_add(st.arena_written_bytes);
-                snap.extents_active += st.active_extents;
-                snap.extents_sealed += st.sealed_extents;
+                snap.extents_mutable += st.active_extents;
+                snap.extents_immutable += st.sealed_extents;
                 snap.extents_flushed += st.flushed_extents;
                 snap.extents_unflushed_sealed += st.unflushed_sealed_extents;
                 snap.extents_pool += st.pool_extents;

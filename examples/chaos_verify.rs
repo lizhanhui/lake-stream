@@ -189,7 +189,7 @@ async fn resolve_latest_primary(
     let extents = sm.describe_stream(stream_id, 1).await?;
     let active = extents
         .iter()
-        .find(|e| e.state == ExtentState::Active)
+        .find(|e| e.state == ExtentState::Mutable)
         .or_else(|| extents.first())
         .ok_or_else(|| {
             common::errors::InternalSnafu {
@@ -551,7 +551,7 @@ async fn main() {
     let mut flushed_total = 0u64;
     let mut prev_end: Option<u64> = None;
     for ext in &extents {
-        if ext.state == ExtentState::Sealed || ext.state == ExtentState::Flushed {
+        if ext.state == ExtentState::Immutable || ext.state == ExtentState::Flushed {
             sealed_total += 1;
             if ext.state == ExtentState::Flushed && ext.s3_key.is_some() {
                 flushed_total += 1;
@@ -567,7 +567,7 @@ async fn main() {
             metadata_gaps += 1;
         }
         // Only advance prev_end on non-empty or closed extents.
-        if ext.state != ExtentState::Active {
+        if ext.state != ExtentState::Mutable {
             prev_end = Some(ext.end_offset);
         }
     }

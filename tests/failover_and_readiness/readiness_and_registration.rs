@@ -176,7 +176,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert!(
         after
             .iter()
-            .any(|e| e.extent_id == new_e2.0 && e.state == ExtentState::Active),
+            .any(|e| e.extent_id == new_e2.0 && e.state == ExtentState::Mutable),
         "DescribeStream must expose successor after readiness confirmation: {after:?}"
     );
     let append_res = cluster
@@ -237,7 +237,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert!(
         after_restart
             .iter()
-            .any(|e| e.extent_id == new_e3.0 && e.state == ExtentState::Active),
+            .any(|e| e.extent_id == new_e3.0 && e.state == ExtentState::Mutable),
         "restarted SM must repair unready active extent on startup: {after_restart:?}"
     );
 

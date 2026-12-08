@@ -297,8 +297,8 @@ pub fn init_otlp_metrics(
     );
     {
         let c = Arc::clone(&cache);
-        let a_act = with_extra("state", "active");
-        let a_sea = with_extra("state", "sealed");
+        let a_mut = with_extra("state", "mutable");
+        let a_imm = with_extra("state", "immutable");
         let a_flu = with_extra("state", "flushed");
         let a_poo = with_extra("state", "pool");
         let inst = meter
@@ -306,8 +306,8 @@ pub fn init_otlp_metrics(
             .with_description("In-memory extents by state")
             .with_callback(move |obs| {
                 let s = c.get();
-                obs.observe(s.extents_active, &a_act);
-                obs.observe(s.extents_sealed, &a_sea);
+                obs.observe(s.extents_mutable, &a_mut);
+                obs.observe(s.extents_immutable, &a_imm);
                 obs.observe(s.extents_flushed, &a_flu);
                 obs.observe(s.extents_pool, &a_poo);
             })

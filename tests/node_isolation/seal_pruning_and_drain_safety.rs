@@ -114,7 +114,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
         "phantom superseded Extent(2) must be pruned by seal_epoch_only: {exts:?}"
     );
     assert_eq!(exts[0].extent_id, eid1);
-    assert_eq!(exts[0].state, ExtentState::Sealed);
+    assert_eq!(exts[0].state, ExtentState::Immutable);
     assert_eq!(exts[0].end_offset, 80);
     assert!(
         meta.has_unflushed_sealed_extents_at_epoch(sid, ep1)

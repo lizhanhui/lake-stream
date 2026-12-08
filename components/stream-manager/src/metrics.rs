@@ -161,10 +161,10 @@ impl StreamManagerMetrics {
             out,
             "# HELP sm_extents_count Number of extents in metadata by state.\n\
              # TYPE sm_extents_count gauge\n\
-             sm_extents_count{{{base},state=\"active\"}} {}\n\
-             sm_extents_count{{{base},state=\"sealed\"}} {}\n\
+             sm_extents_count{{{base},state=\"mutable\"}} {}\n\
+             sm_extents_count{{{base},state=\"immutable\"}} {}\n\
              sm_extents_count{{{base},state=\"flushed\"}} {}",
-            inv.extents_active, inv.extents_sealed, inv.extents_flushed
+            inv.extents_mutable, inv.extents_immutable, inv.extents_flushed
         );
 
         let _ = writeln!(
@@ -451,12 +451,14 @@ pub fn init_otlp_metrics(
     obs_gauge!("sm.streams.total", "Total streams in metadata", |m| {
         m.cached_inventory().streams_total
     });
-    obs_gauge!("sm.extents.active", "Active extents in metadata", |m| {
-        m.cached_inventory().extents_active
+    obs_gauge!("sm.extents.mutable", "Mutable extents in metadata", |m| {
+        m.cached_inventory().extents_mutable
     });
-    obs_gauge!("sm.extents.sealed", "Sealed extents in metadata", |m| {
-        m.cached_inventory().extents_sealed
-    });
+    obs_gauge!(
+        "sm.extents.immutable",
+        "Immutable extents in metadata",
+        |m| { m.cached_inventory().extents_immutable }
+    );
     obs_gauge!("sm.extents.flushed", "Flushed extents in metadata", |m| {
         m.cached_inventory().extents_flushed
     });
@@ -563,8 +565,8 @@ mod tests {
             nodes_draining: 1,
             nodes_dead: 1,
             streams_total: 12,
-            extents_active: 12,
-            extents_sealed: 2,
+            extents_mutable: 12,
+            extents_immutable: 2,
             extents_flushed: 100,
         };
         let rendered = m.render_prometheus("9.134.132.135:9800", &inv);

@@ -116,7 +116,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             let exts = sm_client.describe_stream(stream_a, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
             {
                 recovered = true;
                 break;
@@ -180,7 +180,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             let exts = sm_client.describe_stream(stream_b, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
             {
                 disc_recovered = true;
                 break;
@@ -390,7 +390,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             let exts = sm_client.describe_stream(s_hb, 0).await.unwrap();
             if exts
                 .iter()
-                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Active)
+                .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
             {
                 hb_recovered = true;
                 break;

@@ -81,7 +81,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         .collect();
     let sealed_remaining: Vec<_> = extents
         .iter()
-        .filter(|e| e.state == ExtentState::Sealed)
+        .filter(|e| e.state == ExtentState::Immutable)
         .collect();
     assert!(
         !flushed_extents.is_empty(),
@@ -535,7 +535,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     let final_exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
     let sealed_unflushed: Vec<_> = final_exts
         .iter()
-        .filter(|e| e.state == ExtentState::Sealed && e.end_offset > e.start_offset)
+        .filter(|e| e.state == ExtentState::Immutable && e.end_offset > e.start_offset)
         .collect();
     assert!(
         sealed_unflushed.is_empty(),

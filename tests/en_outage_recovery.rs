@@ -183,7 +183,7 @@ async fn client_recovers_after_primary_killed() {
     );
     let active = extents
         .iter()
-        .find(|e| e.state == ExtentState::Active)
+        .find(|e| e.state == ExtentState::Mutable)
         .expect("should have an active extent after recovery");
     let new_primary = active
         .replicas
@@ -239,7 +239,7 @@ async fn client_recovers_after_primary_killed() {
     // before our seal_by_epoch.
     let sealed = extents
         .iter()
-        .find(|e| e.state == ExtentState::Sealed && e.end_offset > e.start_offset)
+        .find(|e| e.state == ExtentState::Immutable && e.end_offset > e.start_offset)
         .expect("should have a sealed extent with data");
     let live_replica = sealed
         .replicas
@@ -355,7 +355,7 @@ async fn client_recovers_after_secondary_killed() {
     );
     let active = extents
         .iter()
-        .find(|e| e.state == ExtentState::Active)
+        .find(|e| e.state == ExtentState::Mutable)
         .expect("extent should still be active");
     info!(
         "[test] After secondary outage: extent {} still active, replicas={}",

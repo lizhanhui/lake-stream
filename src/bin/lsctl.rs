@@ -341,8 +341,8 @@ struct IsolateWaitJson {
 fn extent_state_str(state: ExtentState) -> &'static str {
     match state {
         ExtentState::Unspecified => "Unspecified",
-        ExtentState::Active => "Active",
-        ExtentState::Sealed => "Sealed",
+        ExtentState::Mutable => "Mutable",
+        ExtentState::Immutable => "Immutable",
         ExtentState::Flushed => "Flushed",
     }
 }

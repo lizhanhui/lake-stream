@@ -37,7 +37,7 @@ impl ClusterClient {
             match sm.describe_stream(stream_id, count).await {
                 Ok(extents) => {
                     if let Some(latest) = extents.first()
-                        && latest.state == ExtentState::Active
+                        && latest.state == ExtentState::Mutable
                         && let Some(primary) = latest
                             .replicas
                             .iter()
@@ -298,7 +298,7 @@ impl ClusterClient {
                 });
             };
 
-            if extent_info.state == ExtentState::Active {
+            if extent_info.state == ExtentState::Mutable {
                 let primary_addr = extent_info
                     .replicas
                     .iter()

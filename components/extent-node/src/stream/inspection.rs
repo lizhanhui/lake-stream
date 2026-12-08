@@ -13,7 +13,7 @@ impl Stream {
         inner
             .extents
             .last()
-            .map(|e| e.state() == ExtentState::Active)
+            .map(|e| e.state() == ExtentState::Mutable)
             .unwrap_or(false)
     }
 
@@ -31,7 +31,7 @@ impl Stream {
             .extents
             .iter()
             .rev()
-            .find(|e| e.epoch == epoch && e.state() == ExtentState::Active)
+            .find(|e| e.epoch == epoch && e.state() == ExtentState::Mutable)
             .map(|e| e.id)
     }
 
@@ -40,7 +40,7 @@ impl Stream {
     pub fn has_non_empty_active_extent_at_epoch(&self, epoch: Epoch) -> bool {
         let inner = self.inner.read();
         inner.extents.last().is_some_and(|e| {
-            e.epoch == epoch && e.state() == ExtentState::Active && e.readable_offset_span() > 0
+            e.epoch == epoch && e.state() == ExtentState::Mutable && e.readable_offset_span() > 0
         })
     }
 
@@ -164,7 +164,7 @@ impl Stream {
                         e.id,
                         e.start_offset,
                         end_offset,
-                        ExtentState::Sealed,
+                        ExtentState::Immutable,
                         min_ts,
                         max_ts,
                     )
@@ -173,7 +173,7 @@ impl Stream {
                         e.id,
                         e.start_offset,
                         e.start_offset.0,
-                        ExtentState::Active,
+                        ExtentState::Mutable,
                         0,
                         0,
                     )
@@ -197,7 +197,7 @@ impl Stream {
         let (extent_id, start_offset, local_end) = {
             let inner = self.inner.read();
             let ext = inner.extents.last()?;
-            if ext.epoch != epoch || ext.state() != ExtentState::Active {
+            if ext.epoch != epoch || ext.state() != ExtentState::Mutable {
                 return None;
             }
             (ext.id, ext.start_offset.0, ext.next_offset().0)
@@ -278,7 +278,7 @@ impl Stream {
     pub fn should_idle_shrink(&self, threshold: std::time::Duration) -> bool {
         let inner = self.inner.read();
         let extent = match inner.extents.last() {
-            Some(e) if e.state() == ExtentState::Active => e,
+            Some(e) if e.state() == ExtentState::Mutable => e,
             _ => return false,
         };
 
@@ -318,7 +318,7 @@ impl Stream {
             return false;
         }
         let extent = match inner.extents.last() {
-            Some(e) if e.state() == ExtentState::Active => e,
+            Some(e) if e.state() == ExtentState::Mutable => e,
             _ => return false,
         };
         if extent.bytes_written() == 0 {
@@ -358,8 +358,8 @@ impl Stream {
                 stats.flushed_extents += 1;
             } else {
                 match ext.state() {
-                    ExtentState::Active => stats.active_extents += 1,
-                    ExtentState::Sealed => {
+                    ExtentState::Mutable => stats.active_extents += 1,
+                    ExtentState::Immutable => {
                         stats.sealed_extents += 1;
                         if is_s3 {
                             stats.unflushed_sealed_extents += 1;
@@ -450,7 +450,7 @@ impl Stream {
             }
             let mut dropped = Vec::new();
             while let Some(oldest) = inner.extents.first() {
-                if !oldest.is_flushed() || oldest.state() == ExtentState::Active {
+                if !oldest.is_flushed() || oldest.state() == ExtentState::Mutable {
                     break;
                 }
                 let Some(flushed_at) = oldest.flushed_at() else {

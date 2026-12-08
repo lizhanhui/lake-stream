@@ -52,8 +52,8 @@ pub struct ClusterInventorySnapshot {
     pub nodes_draining: u64,
     pub nodes_dead: u64,
     pub streams_total: u64,
-    pub extents_active: u64,
-    pub extents_sealed: u64,
+    pub extents_mutable: u64,
+    pub extents_immutable: u64,
     pub extents_flushed: u64,
 }
 
@@ -345,7 +345,7 @@ impl MetadataStore {
         .bind(exclude)
         .bind(exclude)
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(sealed_threshold)
         .fetch_one(&self.pool)
         .await
@@ -377,7 +377,7 @@ impl MetadataStore {
         .bind(exclude)
         .bind(exclude)
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {

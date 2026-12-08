@@ -346,7 +346,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
                 .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);
             let has_active_e2 = exts
                 .iter()
-                .any(|e| e.state == ExtentState::Active && e.start_offset == 20);
+                .any(|e| e.state == ExtentState::Mutable && e.start_offset == 20);
             if has_flushed_e1 && has_active_e2 {
                 for e in &exts {
                     if let Some(ref k) = e.s3_key {
@@ -440,7 +440,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);
         let has_active_e2 = exts
             .iter()
-            .any(|e| e.state == ExtentState::Active && e.start_offset == 20);
+            .any(|e| e.state == ExtentState::Mutable && e.start_offset == 20);
         if has_flushed_e1 && has_active_e2 {
             for e in &exts {
                 if let Some(ref k) = e.s3_key {

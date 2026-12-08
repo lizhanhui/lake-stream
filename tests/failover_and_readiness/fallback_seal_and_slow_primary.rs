@@ -637,7 +637,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
                                         extent_id: common::types::ExtentId(1),
                                         start_offset: 0,
                                         end_offset: 3,
-                                        state: ExtentState::Sealed,
+                                        state: ExtentState::Immutable,
                                         first_timestamp_ms: 0,
                                         max_timestamp_ms: 0,
                                     }],

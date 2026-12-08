@@ -124,7 +124,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
         let extents = sm_client.describe_stream(sid, 0).await.unwrap();
         let active = extents
             .iter()
-            .find(|e| e.state == ExtentState::Active)
+            .find(|e| e.state == ExtentState::Mutable)
             .expect("active extent after SIGTERM stop");
         assert!(active.epoch.0 >= 2);
         assert!(active.replicas.iter().all(|r| r.node_addr != primary_addr));
@@ -542,7 +542,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     loop {
         let cur = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(top) = cur.first()
-            && top.state == ExtentState::Active
+            && top.state == ExtentState::Mutable
             && top.epoch.0 >= 2
             && top.start_offset == 15
             && top.replicas.len() == 2

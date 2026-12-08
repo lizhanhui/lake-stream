@@ -125,7 +125,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     assert!(out_ext.status.success());
     let ext_val: serde_json::Value = serde_json::from_slice(&out_ext.stdout).unwrap();
     assert_eq!(ext_val["extent_id"].as_u64(), Some(extent_id.0 as u64));
-    assert_eq!(ext_val["state"].as_str(), Some("Active"));
+    assert_eq!(ext_val["state"].as_str(), Some("Mutable"));
 
     // 5. `lsctl isolate extent-node <primary_node_id> --wait`
     let out_iso = run_lsctl(&[
@@ -344,7 +344,7 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     loop {
         let cur = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(top) = cur.first()
-            && top.state == ExtentState::Active
+            && top.state == ExtentState::Mutable
             && top.epoch.0 >= 2
             && top.start_offset == 11
         {
@@ -501,9 +501,9 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         let e_empty = sm_client.describe_stream(sid_empty, 1).await.unwrap();
         let e_data = sm_client.describe_stream(sid_data, 1).await.unwrap();
         let e_mem = sm_client.describe_stream(sid_mem, 1).await.unwrap();
-        if e_empty[0].state == ExtentState::Active
-            && e_data[0].state == ExtentState::Active
-            && e_mem[0].state == ExtentState::Active
+        if e_empty[0].state == ExtentState::Mutable
+            && e_data[0].state == ExtentState::Mutable
+            && e_mem[0].state == ExtentState::Mutable
         {
             break;
         }

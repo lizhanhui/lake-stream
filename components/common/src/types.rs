@@ -320,13 +320,18 @@ pub struct StreamConfig {
     pub policy: ExtentPolicy,
 }
 
-/// State of an extent in metadata.
+/// Lifecycle state of an extent in metadata.
+///
+/// - `Mutable` (`1`): accepting appends in RAM
+/// - `Immutable` (`2`): frozen in RAM with finalized bounds/CRC32, awaiting S3 flush
+///   (or terminal state for `StorageClass::Memory`)
+/// - `Flushed` (`3`): durably persisted in S3/COS (`s3_key` populated), eligible for RAM eviction
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExtentState {
     Unspecified = 0,
-    Active = 1,
-    Sealed = 2,
+    Mutable = 1,
+    Immutable = 2,
     Flushed = 3,
 }
 
@@ -334,8 +339,8 @@ impl ExtentState {
     pub fn from_u8(value: u8) -> Option<ExtentState> {
         match value {
             0 => Some(ExtentState::Unspecified),
-            1 => Some(ExtentState::Active),
-            2 => Some(ExtentState::Sealed),
+            1 => Some(ExtentState::Mutable),
+            2 => Some(ExtentState::Immutable),
             3 => Some(ExtentState::Flushed),
             _ => None,
         }

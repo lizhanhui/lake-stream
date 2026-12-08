@@ -461,7 +461,7 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
         .bind(node_addr)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -495,7 +495,7 @@ impl MetadataStore {
              ORDER BY e.stream_id ASC",
         )
         .bind(NodeState::Draining.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -560,7 +560,7 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
         .bind(node_addr)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {

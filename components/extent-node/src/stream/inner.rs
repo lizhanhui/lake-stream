@@ -26,7 +26,7 @@ impl StreamInner {
         if last.id != extent_id {
             return None;
         }
-        if last.state() == ExtentState::Sealed {
+        if last.state() == ExtentState::Immutable {
             return None;
         }
         let start_offset = last.start_offset.0;

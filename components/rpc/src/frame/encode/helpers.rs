@@ -33,8 +33,8 @@ pub(super) fn to_fb_timestamp_type(tt: TimestampType) -> fb::TimestampType {
 pub(super) fn to_fb_extent_state(state: ExtentState) -> fb::ExtentState {
     match state {
         ExtentState::Unspecified => fb::ExtentState::Unspecified,
-        ExtentState::Active => fb::ExtentState::Active,
-        ExtentState::Sealed => fb::ExtentState::Sealed,
+        ExtentState::Mutable => fb::ExtentState::Mutable,
+        ExtentState::Immutable => fb::ExtentState::Immutable,
         ExtentState::Flushed => fb::ExtentState::Flushed,
     }
 }

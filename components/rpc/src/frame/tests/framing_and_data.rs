@@ -592,7 +592,7 @@ fn seal_extent_node_resp_round_trip() {
         extent_id: ExtentId(7),
         start_offset: 0,
         end_offset: 100,
-        state: common::types::ExtentState::Sealed,
+        state: common::types::ExtentState::Immutable,
         first_timestamp_ms: 1_000,
         max_timestamp_ms: 2_000,
     }];

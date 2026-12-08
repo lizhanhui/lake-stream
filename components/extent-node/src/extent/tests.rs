@@ -58,11 +58,11 @@ fn read_out_of_range_returns_empty() {
 fn seal_rejects_append() {
     let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     ext.append(Bytes::from_static(b"before")).unwrap();
-    assert_eq!(ext.state(), ExtentState::Active);
+    assert_eq!(ext.state(), ExtentState::Mutable);
 
     let sealed_offset = ext.seal(None);
     assert_eq!(sealed_offset, 1);
-    assert_eq!(ext.state(), ExtentState::Sealed);
+    assert_eq!(ext.state(), ExtentState::Immutable);
 
     let err = ext.append(Bytes::from_static(b"after")).unwrap_err();
     assert!(matches!(err, StorageError::ExtentImmutable { .. }));

@@ -147,7 +147,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     let rf3_extents = sm_client.describe_stream(s_rf3, 0).await.unwrap();
     let active_rf3 = rf3_extents
         .iter()
-        .find(|e| e.state == ExtentState::Active)
+        .find(|e| e.state == ExtentState::Mutable)
         .expect("s_rf3 should have an active extent");
     assert!(active_rf3.epoch.0 > 1);
     assert!(
@@ -243,7 +243,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     loop {
         let exts = sm_client.describe_stream(s_rf3, 1).await.unwrap();
         if let Some(active) = exts.first()
-            && active.state == ExtentState::Active
+            && active.state == ExtentState::Mutable
             && active.replicas.len() == 3
         {
             break;
@@ -522,7 +522,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     loop {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if exts[0].epoch.0 > cur_ext.epoch.0
-            && exts[0].state == ExtentState::Active
+            && exts[0].state == ExtentState::Mutable
             && exts[0].replicas.iter().all(|r| r.node_addr != primary_addr)
         {
             break;

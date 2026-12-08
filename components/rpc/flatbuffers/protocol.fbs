@@ -22,8 +22,8 @@ enum TimestampType : ubyte {
 
 enum ExtentState : ubyte {
     Unspecified = 0,
-    Active = 1,
-    Sealed = 2,
+    Mutable = 1,
+    Immutable = 2,
     Flushed = 3,
 }
 

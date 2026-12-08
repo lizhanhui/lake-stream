@@ -113,7 +113,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
             && ext.replicas.len() == 3
             && ext.replicas.iter().all(|r| r.is_alive)
         {
@@ -367,7 +367,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
         {
             assert_eq!(ext.replicas.len(), 3);
             assert!(

@@ -74,7 +74,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     loop {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
             && ext.replicas.len() == 3
         {
             degraded_epoch = ext.epoch;
@@ -440,7 +440,10 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
-        if exts.first().is_some_and(|e| e.state == ExtentState::Active) {
+        if exts
+            .first()
+            .is_some_and(|e| e.state == ExtentState::Mutable)
+        {
             break;
         }
         assert!(
@@ -472,7 +475,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     loop {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
             && ext.replicas.len() == 3
             && ext.replicas.iter().all(|r| r.is_alive)
         {

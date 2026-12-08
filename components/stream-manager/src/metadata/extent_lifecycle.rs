@@ -93,12 +93,12 @@ impl MetadataStore {
         .bind(end_offset as i64)
         .bind(eff_min_ts)
         .bind(eff_max_ts)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(epoch.0 as i32)
         .bind(ExtentState::Flushed.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .bind(ExtentState::Flushed.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .execute(&mut *tx)
         .await
         .context(DatabaseSnafu {
@@ -115,7 +115,7 @@ impl MetadataStore {
             .bind(new_extent_id.0 as i64)
             .bind(end_offset as i64)
             .bind(end_offset as i64)
-            .bind(ExtentState::Active.as_u8())
+            .bind(ExtentState::Mutable.as_u8())
             .bind(epoch.0 as i32)
             .execute(&mut *tx)
             .await
@@ -466,7 +466,7 @@ impl MetadataStore {
                  sealed_at = IFNULL(sealed_at, NOW(3)) \
              WHERE stream_id = ? AND extent_id = ? AND state IN (?, ?)",
         )
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(clamped_end as i64)
         .bind(clamped_end as i64)
         .bind(first_timestamp_ms)
@@ -474,8 +474,8 @@ impl MetadataStore {
         .bind(max_timestamp_ms)
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
-        .bind(ExtentState::Active.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .execute(&mut **tx)
         .await
         .context(DatabaseSnafu {
@@ -501,12 +501,12 @@ impl MetadataStore {
                  sealed_at = IFNULL(sealed_at, NOW(3)) \
              WHERE stream_id = ? AND epoch = ? AND state IN (?, ?)",
         )
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(effective_end_offset as i64)
         .bind(stream_id.0)
         .bind(expected_epoch.0 as i32)
-        .bind(ExtentState::Active.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .execute(&mut **tx)
         .await
         .context(DatabaseSnafu {
@@ -523,7 +523,7 @@ impl MetadataStore {
         .bind(ExtentState::Flushed.as_u8())
         .bind(stream_id.0)
         .bind(expected_epoch.0 as i32)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .execute(&mut **tx)
         .await
         .context(DatabaseSnafu {

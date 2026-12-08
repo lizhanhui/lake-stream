@@ -325,7 +325,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
             res.extents[0].start_offset,
             res.extents[0].state,
         ),
-        (1, 0, ExtentState::Active),
+        (1, 0, ExtentState::Mutable),
         "consistent snapshot must return pre-rollover Active Extent 1 (start_offset=0), never post-rollover Extent 2 (start_offset=100)"
     );
 
@@ -338,7 +338,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
         .expect("stream must exist");
     assert_eq!(res_after.exact_match, Some((Offset(0), Some(3500))));
     assert_eq!(res_after.extents[0].extent_id, 1);
-    assert_eq!(res_after.extents[0].state, ExtentState::Sealed);
+    assert_eq!(res_after.extents[0].state, ExtentState::Immutable);
 
     en.stop().await;
     sm.stop().await;
@@ -433,7 +433,7 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
         .into_iter()
         .find(|e| e.extent_id == common::types::ExtentId(2))
         .expect("extent 2 must exist");
-    assert_eq!(ext2.state, ExtentState::Sealed);
+    assert_eq!(ext2.state, ExtentState::Immutable);
     assert_eq!((ext2.start_offset, ext2.end_offset), (10, 20));
     assert_eq!(
         (ext2.first_timestamp_ms, ext2.max_timestamp_ms),

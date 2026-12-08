@@ -32,7 +32,7 @@ impl MetadataStore {
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
         .bind(epoch.0 as i32)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .bind(current_offset as i64)
         .execute(&self.pool)
         .await
@@ -53,7 +53,7 @@ impl MetadataStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let active_state = ExtentState::Active.as_u8();
+        let active_state = ExtentState::Mutable.as_u8();
         for chunk in entries.chunks(BATCH_CHUNK_SIZE) {
             if chunk.len() == 1 {
                 let e = &chunk[0];
@@ -230,7 +230,7 @@ impl MetadataStore {
 
         let is_non_empty = end_offset > start_offset;
         let committed_flushed = match extent_state {
-            ExtentState::Sealed => {
+            ExtentState::Immutable => {
                 sqlx::query(
                     "UPDATE extent SET state = ?, s3_key = ?, flushed_at = NOW(3), \
                         first_timestamp = IF(?, ?, first_timestamp), \
@@ -245,7 +245,7 @@ impl MetadataStore {
                 .bind(max_timestamp_ms)
                 .bind(stream_id.0)
                 .bind(extent_id.0 as i64)
-                .bind(ExtentState::Sealed.as_u8())
+                .bind(ExtentState::Immutable.as_u8())
                 .execute(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
@@ -288,7 +288,7 @@ impl MetadataStore {
                 );
                 true
             }
-            ExtentState::Active | ExtentState::Unspecified => {
+            ExtentState::Mutable | ExtentState::Unspecified => {
                 log::warn!(
                     "record_extent_flushed: stream {} extent {} is in state {:?} (expected Sealed/Flushed, epoch={}) — rejecting",
                     stream_id,
@@ -354,10 +354,10 @@ impl MetadataStore {
                 max_extent_id = extent_id.0;
             }
 
-            let db_state = if *state == ExtentState::Active {
-                ExtentState::Active
+            let db_state = if *state == ExtentState::Mutable {
+                ExtentState::Mutable
             } else {
-                ExtentState::Sealed
+                ExtentState::Immutable
             };
 
             // Insert if not exists (populating sealed_at when already Sealed);
@@ -445,7 +445,7 @@ impl MetadataStore {
         .bind(ExtentState::Flushed.as_u8())
         .bind(retention_i64)
         .bind(StorageClass::Memory.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(retention_i64)
         .fetch_all(&self.pool)
         .await
@@ -544,13 +544,13 @@ impl MetadataStore {
                     break;
                 }
                 let state = ExtentState::from_u8(ext_row.get::<i8, _>("state") as u8)
-                    .unwrap_or(ExtentState::Active);
+                    .unwrap_or(ExtentState::Mutable);
                 let flushed_expired = ext_row.get::<i64, _>("flushed_expired") != 0;
                 let sealed_expired = ext_row.get::<i64, _>("sealed_expired") != 0;
 
                 let eligible = (state == ExtentState::Flushed && flushed_expired)
                     || (storage_class == StorageClass::Memory
-                        && state == ExtentState::Sealed
+                        && state == ExtentState::Immutable
                         && sealed_expired);
                 if !eligible {
                     // Strict contiguous prefix: stop at the first non-expired or unflushed extent.
@@ -656,8 +656,8 @@ impl MetadataStore {
             let state = ExtentState::from_u8(r.get::<i8, _>("state") as u8);
             let cnt = r.get::<i64, _>("cnt").max(0) as u64;
             match state {
-                Some(ExtentState::Active) => snap.extents_active += cnt,
-                Some(ExtentState::Sealed) => snap.extents_sealed += cnt,
+                Some(ExtentState::Mutable) => snap.extents_mutable += cnt,
+                Some(ExtentState::Immutable) => snap.extents_immutable += cnt,
                 Some(ExtentState::Flushed) => snap.extents_flushed += cnt,
                 Some(ExtentState::Unspecified) | None => {}
             }
