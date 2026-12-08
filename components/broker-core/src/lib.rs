@@ -232,9 +232,7 @@ async fn hydrate_sub_routes(
             .await
         {
             Ok(filters) => {
-                if !filters.is_empty() {
-                    sub_router.replace_broker_routes(peer.broker_id, peer.incarnation_id, &filters);
-                }
+                sub_router.replace_broker_routes(peer.broker_id, peer.incarnation_id, &filters);
             }
             Err(e) => {
                 debug!(

@@ -1,7 +1,7 @@
 //! Tier 1 node-local subscription trie (`LocalSubTrie`) and refcount bridge to Tier 2
 //! (`ClusterSubRouter` + `BrokerMesh` + MySQL `broker_sub_route`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -186,8 +186,10 @@ struct LocalSubState {
     refcounts: HashMap<String, u32>,
     by_client: HashMap<String, Vec<String>>,
     shared_groups: HashMap<(String, String), SharedGroupEntry>,
-    pending_route_adds: Vec<String>,
-    pending_route_removes: Vec<String>,
+    /// Filters whose `0 <-> 1` membership changed since the last SQL checkpoint.
+    /// Reconciled against `refcounts` under the write lock at flush time so rapid
+    /// `0 -> 1 -> 0 -> 1` churn never produces conflicting adds and removes.
+    pending_route_dirty: HashSet<String>,
 }
 
 /// Tier 1 node-local MQTT subscription trie bridged to Tier 2 (`ClusterSubRouter` + `BrokerMesh`).
@@ -252,19 +254,30 @@ impl LocalSubTrie {
         });
     }
 
-    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to MySQL (`broker_sub_route`), re-queuing
-    /// on transient failure so lost checkpoints are retried on the next tick instead of discarded.
+    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to MySQL (`broker_sub_route`), reconciling
+    /// against the authoritative in-memory `refcounts` under the write lock so rapid churn on the
+    /// same filter never emits conflicting add + remove ops, and re-queuing on transient failure.
     pub async fn flush_route_deltas(&self) {
         let (adds, removes) = {
             let mut st = self.state.write();
-            if st.pending_route_adds.is_empty() && st.pending_route_removes.is_empty() {
+            if st.pending_route_dirty.is_empty() {
                 return;
             }
-            (
-                std::mem::take(&mut st.pending_route_adds),
-                std::mem::take(&mut st.pending_route_removes),
-            )
+            let dirty = std::mem::take(&mut st.pending_route_dirty);
+            let mut adds = Vec::new();
+            let mut removes = Vec::new();
+            for f in dirty {
+                if st.refcounts.contains_key(&f) {
+                    adds.push(f);
+                } else {
+                    removes.push(f);
+                }
+            }
+            (adds, removes)
         };
+        if adds.is_empty() && removes.is_empty() {
+            return;
+        }
         let local = self.ctx.registry.local();
         if let Err(e) = self
             .ctx
@@ -277,16 +290,8 @@ impl LocalSubTrie {
                 adds.len() + removes.len()
             );
             let mut st = self.state.write();
-            // Re-queue only filters whose current in-memory refcount still agrees with the op.
-            for f in adds {
-                if st.refcounts.contains_key(&f) && !st.pending_route_adds.contains(&f) {
-                    st.pending_route_adds.push(f);
-                }
-            }
-            for f in removes {
-                if !st.refcounts.contains_key(&f) && !st.pending_route_removes.contains(&f) {
-                    st.pending_route_removes.push(f);
-                }
+            for f in adds.into_iter().chain(removes) {
+                st.pending_route_dirty.insert(f);
             }
         }
     }
@@ -359,7 +364,7 @@ impl LocalSubTrie {
                 let count = st.refcounts.entry(raw_filter.to_string()).or_insert(0);
                 *count += 1;
                 if *count == 1 {
-                    st.pending_route_adds.push(raw_filter.to_string());
+                    st.pending_route_dirty.insert(raw_filter.to_string());
                     true
                 } else {
                     false
@@ -456,7 +461,7 @@ impl LocalSubTrie {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     st.refcounts.remove(raw_filter);
-                    st.pending_route_removes.push(raw_filter.to_string());
+                    st.pending_route_dirty.insert(raw_filter.to_string());
                     true
                 } else {
                     false
@@ -541,7 +546,7 @@ impl LocalSubTrie {
                 *cnt = cnt.saturating_sub(1);
                 if *cnt == 0 {
                     st.refcounts.remove(raw_filter);
-                    st.pending_route_removes.push(raw_filter.to_string());
+                    st.pending_route_dirty.insert(raw_filter.to_string());
                     true
                 } else {
                     false

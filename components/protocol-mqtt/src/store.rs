@@ -11,11 +11,18 @@ use broker_core::record_batch::MqttRecordMeta;
 use bytes::Bytes;
 use common::types::StreamId;
 use snafu::ResultExt;
-use sqlx::{MySqlPool, QueryBuilder, Row};
+use sqlx::{MySql, MySqlPool, QueryBuilder, Row, Transaction};
 
 const MAX_TXN_RETRIES: usize = 8;
 const RETAINED_SCAN_PAGE_SIZE: i64 = 1024;
 const RETAINED_BATCH_GET_CHUNK: usize = 256;
+
+/// Maximum UTF-8 byte length for `broker_mqtt_session.client_id` (`VARBINARY(255)`).
+pub const MAX_CLIENT_ID_BYTES: usize = 255;
+/// Maximum UTF-8 byte length for MQTT topics and filters (`VARBINARY(512)`).
+pub const MAX_TOPIC_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for `$share/{group}` names (`VARBINARY(255)`).
+pub const MAX_SHARE_GROUP_BYTES: usize = 255;
 
 /// Authoritative session ownership & epoch-fencing lease stored in `broker_mqtt_session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +87,25 @@ pub struct InflightIn {
     pub session_epoch: u64,
 }
 
+/// Outcome of atomic epoch-fenced QoS 2 inbound reservation (`MQTT-012`, `MQTT-013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qos2ReserveOutcome {
+    /// Fresh marker inserted; caller owns this `packet_id` and should append to LakeStream.
+    Reserved,
+    /// Marker already exists (`1062` duplicate key); caller must NOT append again.
+    AlreadyExists,
+    /// Session lease was superseded by a newer `session_epoch`; caller must abort.
+    EpochMismatch,
+}
+
+/// Outcome of epoch-fenced QoS 2 inbound marker deletion (`PUBREL` / rollback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qos2DeleteOutcome {
+    Deleted,
+    NotFound,
+    EpochMismatch,
+}
+
 /// Will message input passed to [`MqttStateStore::acquire_session_lease`].
 #[derive(Debug, Clone)]
 pub struct NewWill {
@@ -137,8 +163,10 @@ pub struct OrphanRecoveryOutcome {
 #[derive(Clone)]
 pub struct MqttStateStore {
     pool: MySqlPool,
-    /// Deterministic test failpoint: remaining `insert_qos2_in_pending` calls to fail.
+    /// Deterministic test failpoints.
     fail_next_qos2_in_inserts: Arc<AtomicUsize>,
+    fail_next_disconnects: Arc<AtomicUsize>,
+    fail_next_orphan_recoveries: Arc<AtomicUsize>,
 }
 
 impl MqttStateStore {
@@ -146,6 +174,8 @@ impl MqttStateStore {
         Self {
             pool: metadata.pool().clone(),
             fail_next_qos2_in_inserts: Arc::new(AtomicUsize::new(0)),
+            fail_next_disconnects: Arc::new(AtomicUsize::new(0)),
+            fail_next_orphan_recoveries: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -154,9 +184,22 @@ impl MqttStateStore {
     }
 
     /// Arm a deterministic transient failure on the next `count` calls to
-    /// [`Self::insert_qos2_in_pending`] (used by MQTT-009 fault-injection regression tests).
+    /// [`Self::reserve_qos2_in`] (used by MQTT-009 fault-injection regression tests).
     pub fn arm_fail_qos2_in_inserts(&self, count: usize) {
         self.fail_next_qos2_in_inserts
+            .store(count, Ordering::Relaxed);
+    }
+
+    /// Arm a deterministic transient failure on the next `count` calls to
+    /// [`Self::disconnect_session`] (used by MQTT-011 regression tests).
+    pub fn arm_fail_disconnects(&self, count: usize) {
+        self.fail_next_disconnects.store(count, Ordering::Relaxed);
+    }
+
+    /// Arm a deterministic transient failure on the next `count` calls to
+    /// [`Self::recover_orphaned_session`] (used by MQTT-011 regression tests).
+    pub fn arm_fail_orphan_recoveries(&self, count: usize) {
+        self.fail_next_orphan_recoveries
             .store(count, Ordering::Relaxed);
     }
 
@@ -381,6 +424,9 @@ impl MqttStateStore {
 
     /// Atomically mark a session disconnected (fenced by `session_epoch`), compute its expiry
     /// timestamp, and either discard (clean disconnect) or schedule (abrupt disconnect) its Will.
+    ///
+    /// Returns `Err` if retries exhaust on transient lock/DB errors (never collapsing failure
+    /// into `DisconnectOutcome::EpochMismatch`, `MQTT-011`).
     pub async fn disconnect_session(
         &self,
         client_id: &str,
@@ -389,6 +435,13 @@ impl MqttStateStore {
         clean_disconnect: bool,
         now_ms: u64,
     ) -> Result<DisconnectOutcome, BrokerError> {
+        if take_failpoint(&self.fail_next_disconnects) {
+            return InternalSnafu {
+                message: "injected disconnect_session failure",
+            }
+            .fail();
+        }
+        let mut last_err: Option<BrokerError> = None;
         for attempt in 0..MAX_TXN_RETRIES {
             match self
                 .try_disconnect_session(
@@ -402,13 +455,19 @@ impl MqttStateStore {
             {
                 Ok(res) => return Ok(res),
                 Err(e) if is_retryable_mysql_lock_error(&e) && attempt + 1 < MAX_TXN_RETRIES => {
+                    last_err = Some(e);
                     let backoff_ms = 5u64 * (1u64 << attempt.min(3));
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(DisconnectOutcome::EpochMismatch)
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("disconnect_session retries exhausted for '{client_id}'"),
+            }
+            .build()
+        }))
     }
 
     async fn try_disconnect_session(
@@ -424,24 +483,7 @@ impl MqttStateStore {
             message: "begin disconnect_session txn",
         })?;
 
-        let row = sqlx::query(
-            "SELECT session_epoch FROM broker_mqtt_session WHERE client_id = ? FOR UPDATE",
-        )
-        .bind(cid)
-        .fetch_optional(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "lock broker_mqtt_session on disconnect",
-        })?;
-
-        let Some(row) = row else {
-            let _ = tx.rollback().await;
-            return Ok(DisconnectOutcome::EpochMismatch);
-        };
-        let current_epoch: u64 = row.try_get("session_epoch").context(DatabaseSnafu {
-            message: "decode session_epoch",
-        })?;
-        if current_epoch != session_epoch {
+        if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
             let _ = tx.rollback().await;
             return Ok(DisconnectOutcome::EpochMismatch);
         }
@@ -546,6 +588,9 @@ impl MqttStateStore {
 
     /// Atomically transition an orphaned session owned by `(dead_broker_id, dead_incarnation)`
     /// to disconnected and schedule any matching Will message.
+    ///
+    /// Returns `Err` if retries exhaust on transient lock/DB errors (never collapsing failure
+    /// into `Ok(None)`, `MQTT-011`).
     pub async fn recover_orphaned_session(
         &self,
         client_id: &str,
@@ -553,6 +598,13 @@ impl MqttStateStore {
         dead_incarnation: u64,
         now_ms: u64,
     ) -> Result<Option<OrphanRecoveryOutcome>, BrokerError> {
+        if take_failpoint(&self.fail_next_orphan_recoveries) {
+            return InternalSnafu {
+                message: "injected recover_orphaned_session failure",
+            }
+            .fail();
+        }
+        let mut last_err: Option<BrokerError> = None;
         for attempt in 0..MAX_TXN_RETRIES {
             match self
                 .try_recover_orphaned_session(client_id, dead_broker_id, dead_incarnation, now_ms)
@@ -560,13 +612,19 @@ impl MqttStateStore {
             {
                 Ok(res) => return Ok(res),
                 Err(e) if is_retryable_mysql_lock_error(&e) && attempt + 1 < MAX_TXN_RETRIES => {
+                    last_err = Some(e);
                     let backoff_ms = 5u64 * (1u64 << attempt.min(3));
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(None)
+        Err(last_err.unwrap_or_else(|| {
+            InternalSnafu {
+                message: format!("recover_orphaned_session retries exhausted for '{client_id}'"),
+            }
+            .build()
+        }))
     }
 
     async fn try_recover_orphaned_session(
@@ -732,7 +790,7 @@ impl MqttStateStore {
     }
 
     // -------------------------------------------------------------------------
-    // Subscriptions, Cursors, Filter Floors, Share Cursors
+    // Subscriptions, Cursors, Filter Floors, Share Cursors (all epoch-fenced)
     // -------------------------------------------------------------------------
 
     pub async fn list_subscriptions(
@@ -792,121 +850,141 @@ impl MqttStateStore {
         Ok(out)
     }
 
+    /// Epoch-fenced subscribe persistence (`MQTT-013`). Returns `Ok(false)` if the session was
+    /// taken over by a newer epoch.
     pub async fn persist_subscribe_batch(
         &self,
         client_id: &str,
+        session_epoch: u64,
         subs: &[(String, DurableSub)],
         cursors: &[(StreamId, u64, u64)],
         filter_floors: &[(String, StreamId, u64, u64)],
-    ) -> Result<(), BrokerError> {
+    ) -> Result<bool, BrokerError> {
         if subs.is_empty() && cursors.is_empty() && filter_floors.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let cid = client_id.as_bytes();
-        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-            message: "begin persist_subscribe_batch txn",
-        })?;
-        for (filter, dsub) in subs {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_subscription \
-                 (client_id, topic_filter, max_qos, no_local, retain_as_published, \
-                  retain_handling, sub_id, subscribed_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 max_qos = VALUES(max_qos), \
-                 no_local = VALUES(no_local), \
-                 retain_as_published = VALUES(retain_as_published), \
-                 retain_handling = VALUES(retain_handling), \
-                 sub_id = VALUES(sub_id), \
-                 subscribed_at_ms = VALUES(subscribed_at_ms)",
-            )
-            .bind(cid)
-            .bind(filter.as_bytes())
-            .bind(dsub.max_qos)
-            .bind(u8::from(dsub.no_local))
-            .bind(u8::from(dsub.retain_as_published))
-            .bind(dsub.retain_handling)
-            .bind(dsub.sub_id)
-            .bind(dsub.subscribed_at_ms)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert broker_mqtt_subscription",
+        retry_lock_txn(client_id, "persist_subscribe_batch", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin persist_subscribe_batch txn",
             })?;
-        }
-        for &(sid, ack_offset, updated_at_ms) in cursors {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_cursor \
-                 (client_id, stream_id, ack_offset, updated_at_ms) \
-                 VALUES (?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
-                 updated_at_ms = VALUES(updated_at_ms)",
-            )
-            .bind(cid)
-            .bind(sid.0)
-            .bind(ack_offset)
-            .bind(updated_at_ms)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert initial broker_mqtt_cursor",
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            for (filter, dsub) in subs {
+                sqlx::query(
+                    "INSERT INTO broker_mqtt_subscription \
+                     (client_id, topic_filter, max_qos, no_local, retain_as_published, \
+                      retain_handling, sub_id, subscribed_at_ms) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE \
+                     max_qos = VALUES(max_qos), \
+                     no_local = VALUES(no_local), \
+                     retain_as_published = VALUES(retain_as_published), \
+                     retain_handling = VALUES(retain_handling), \
+                     sub_id = VALUES(sub_id), \
+                     subscribed_at_ms = VALUES(subscribed_at_ms)",
+                )
+                .bind(cid)
+                .bind(filter.as_bytes())
+                .bind(dsub.max_qos)
+                .bind(u8::from(dsub.no_local))
+                .bind(u8::from(dsub.retain_as_published))
+                .bind(dsub.retain_handling)
+                .bind(dsub.sub_id)
+                .bind(dsub.subscribed_at_ms)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "upsert broker_mqtt_subscription",
+                })?;
+            }
+            for &(sid, ack_offset, updated_at_ms) in cursors {
+                sqlx::query(
+                    "INSERT INTO broker_mqtt_cursor \
+                     (client_id, stream_id, ack_offset, updated_at_ms) \
+                     VALUES (?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE \
+                     ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
+                     updated_at_ms = VALUES(updated_at_ms)",
+                )
+                .bind(cid)
+                .bind(sid.0)
+                .bind(ack_offset)
+                .bind(updated_at_ms)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "upsert initial broker_mqtt_cursor",
+                })?;
+            }
+            for (filter, sid, ack_offset, updated_at_ms) in filter_floors {
+                sqlx::query(
+                    "INSERT INTO broker_mqtt_filter_floor \
+                     (client_id, topic_filter, stream_id, ack_offset, updated_at_ms) \
+                     VALUES (?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE \
+                     ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
+                     updated_at_ms = VALUES(updated_at_ms)",
+                )
+                .bind(cid)
+                .bind(filter.as_bytes())
+                .bind(sid.0)
+                .bind(*ack_offset)
+                .bind(*updated_at_ms)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "upsert broker_mqtt_filter_floor",
+                })?;
+            }
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit persist_subscribe_batch txn",
             })?;
-        }
-        for (filter, sid, ack_offset, updated_at_ms) in filter_floors {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_filter_floor \
-                 (client_id, topic_filter, stream_id, ack_offset, updated_at_ms) \
-                 VALUES (?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 ack_offset = VALUES(ack_offset), \
-                 updated_at_ms = VALUES(updated_at_ms)",
-            )
-            .bind(cid)
-            .bind(filter.as_bytes())
-            .bind(sid.0)
-            .bind(*ack_offset)
-            .bind(*updated_at_ms)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert broker_mqtt_filter_floor",
-            })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit persist_subscribe_batch txn",
-        })?;
-        Ok(())
+            Ok(true)
+        })
+        .await
     }
 
+    /// Epoch-fenced unsubscribe deletion (`MQTT-013`). Returns `Ok(false)` on epoch mismatch.
     pub async fn delete_subscriptions(
         &self,
         client_id: &str,
+        session_epoch: u64,
         filters: &[String],
-    ) -> Result<(), BrokerError> {
+    ) -> Result<bool, BrokerError> {
         if filters.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let cid = client_id.as_bytes();
-        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-            message: "begin delete_subscriptions txn",
-        })?;
-        for f in filters {
-            sqlx::query(
-                "DELETE FROM broker_mqtt_subscription WHERE client_id = ? AND topic_filter = ?",
-            )
-            .bind(cid)
-            .bind(f.as_bytes())
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "delete broker_mqtt_subscription",
+        retry_lock_txn(client_id, "delete_subscriptions", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin delete_subscriptions txn",
             })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit delete_subscriptions txn",
-        })?;
-        Ok(())
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            for f in filters {
+                sqlx::query(
+                    "DELETE FROM broker_mqtt_subscription \
+                     WHERE client_id = ? AND topic_filter = ?",
+                )
+                .bind(cid)
+                .bind(f.as_bytes())
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "delete broker_mqtt_subscription",
+                })?;
+            }
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit delete_subscriptions txn",
+            })?;
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn list_cursors(&self, client_id: &str) -> Result<Vec<(StreamId, u64)>, BrokerError> {
@@ -948,42 +1026,53 @@ impl MqttStateStore {
         Ok(row.is_some())
     }
 
+    /// Epoch-fenced monotonic cursor flush (`MQTT-013`). Holds `FOR UPDATE` on
+    /// `broker_mqtt_session` across the epoch check and `GREATEST` upserts so a kicked zombie
+    /// connection can never advance a newer session's cursor floor.
     pub async fn upsert_cursors_monotonic(
         &self,
         client_id: &str,
+        session_epoch: u64,
         cursors: &[(StreamId, u64)],
         updated_at_ms: u64,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<bool, BrokerError> {
         if cursors.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let cid = client_id.as_bytes();
-        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-            message: "begin upsert_cursors_monotonic txn",
-        })?;
-        for &(sid, ack_offset) in cursors {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_cursor \
-                 (client_id, stream_id, ack_offset, updated_at_ms) \
-                 VALUES (?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
-                 updated_at_ms = VALUES(updated_at_ms)",
-            )
-            .bind(cid)
-            .bind(sid.0)
-            .bind(ack_offset)
-            .bind(updated_at_ms)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert broker_mqtt_cursor",
+        retry_lock_txn(client_id, "upsert_cursors_monotonic", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin upsert_cursors_monotonic txn",
             })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit upsert_cursors_monotonic txn",
-        })?;
-        Ok(())
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            for &(sid, ack_offset) in cursors {
+                sqlx::query(
+                    "INSERT INTO broker_mqtt_cursor \
+                     (client_id, stream_id, ack_offset, updated_at_ms) \
+                     VALUES (?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE \
+                     ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
+                     updated_at_ms = VALUES(updated_at_ms)",
+                )
+                .bind(cid)
+                .bind(sid.0)
+                .bind(ack_offset)
+                .bind(updated_at_ms)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "upsert broker_mqtt_cursor",
+                })?;
+            }
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit upsert_cursors_monotonic txn",
+            })?;
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn get_filter_floor(
@@ -1012,37 +1101,55 @@ impl MqttStateStore {
         }
     }
 
+    /// Epoch-fenced shared-subscription cursor advance (`MQTT-013`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_share_cursor(
         &self,
+        client_id: &str,
+        session_epoch: u64,
         share_group: &str,
         filter: &str,
         stream_id: StreamId,
         ack_offset: u64,
         updated_at_ms: u64,
-    ) -> Result<(), BrokerError> {
-        sqlx::query(
-            "INSERT INTO broker_mqtt_share_cursor \
-             (share_group, topic_filter, stream_id, ack_offset, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?) \
-             ON DUPLICATE KEY UPDATE \
-             ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
-             updated_at_ms = VALUES(updated_at_ms)",
-        )
-        .bind(share_group.as_bytes())
-        .bind(filter.as_bytes())
-        .bind(stream_id.0)
-        .bind(ack_offset)
-        .bind(updated_at_ms)
-        .execute(&self.pool)
+    ) -> Result<bool, BrokerError> {
+        retry_lock_txn(client_id, "upsert_share_cursor", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin upsert_share_cursor txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            sqlx::query(
+                "INSERT INTO broker_mqtt_share_cursor \
+                 (share_group, topic_filter, stream_id, ack_offset, updated_at_ms) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE \
+                 ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
+                 updated_at_ms = VALUES(updated_at_ms)",
+            )
+            .bind(share_group.as_bytes())
+            .bind(filter.as_bytes())
+            .bind(stream_id.0)
+            .bind(ack_offset)
+            .bind(updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "upsert broker_mqtt_share_cursor",
+            })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit upsert_share_cursor txn",
+            })?;
+            Ok(true)
+        })
         .await
-        .context(DatabaseSnafu {
-            message: "upsert broker_mqtt_share_cursor",
-        })?;
-        Ok(())
     }
 
     // -------------------------------------------------------------------------
-    // Outbound Inflight & Inbound QoS 2 Dedup
+    // Outbound Inflight & Inbound QoS 2 Dedup (all epoch-fenced)
     // -------------------------------------------------------------------------
 
     pub async fn list_inflight_out(
@@ -1107,52 +1214,84 @@ impl MqttStateStore {
         Ok(out)
     }
 
+    /// Epoch-fenced outbound inflight upsert (`MQTT-013`). Returns `Ok(false)` on epoch mismatch.
     pub async fn upsert_inflight_out(
         &self,
         client_id: &str,
+        session_epoch: u64,
         packet_id: u16,
         inf: &InflightOut,
-    ) -> Result<(), BrokerError> {
-        sqlx::query(
-            "INSERT INTO broker_mqtt_inflight \
-             (client_id, packet_id, step, qos, retain, topic, stream_id, stream_offset, payload) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON DUPLICATE KEY UPDATE \
-             step = VALUES(step), qos = VALUES(qos), retain = VALUES(retain), \
-             topic = VALUES(topic), stream_id = VALUES(stream_id), \
-             stream_offset = VALUES(stream_offset), payload = VALUES(payload)",
-        )
-        .bind(client_id.as_bytes())
-        .bind(packet_id)
-        .bind(inf.step as u8)
-        .bind(inf.qos)
-        .bind(u8::from(inf.retain))
-        .bind(inf.topic.as_bytes())
-        .bind(inf.stream_id.map(|s| s.0))
-        .bind(inf.offset)
-        .bind(inf.payload.as_ref())
-        .execute(&self.pool)
+    ) -> Result<bool, BrokerError> {
+        retry_lock_txn(client_id, "upsert_inflight_out", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin upsert_inflight_out txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            sqlx::query(
+                "INSERT INTO broker_mqtt_inflight \
+                 (client_id, packet_id, step, qos, retain, topic, stream_id, stream_offset, payload) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE \
+                 step = VALUES(step), qos = VALUES(qos), retain = VALUES(retain), \
+                 topic = VALUES(topic), stream_id = VALUES(stream_id), \
+                 stream_offset = VALUES(stream_offset), payload = VALUES(payload)",
+            )
+            .bind(cid)
+            .bind(packet_id)
+            .bind(inf.step as u8)
+            .bind(inf.qos)
+            .bind(u8::from(inf.retain))
+            .bind(inf.topic.as_bytes())
+            .bind(inf.stream_id.map(|s| s.0))
+            .bind(inf.offset)
+            .bind(inf.payload.as_ref())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "upsert broker_mqtt_inflight",
+            })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit upsert_inflight_out txn",
+            })?;
+            Ok(true)
+        })
         .await
-        .context(DatabaseSnafu {
-            message: "upsert broker_mqtt_inflight",
-        })?;
-        Ok(())
     }
 
+    /// Epoch-fenced outbound inflight delete (`MQTT-013`). Returns `Ok(false)` on epoch mismatch.
     pub async fn delete_inflight_out(
         &self,
         client_id: &str,
+        session_epoch: u64,
         packet_id: u16,
-    ) -> Result<(), BrokerError> {
-        sqlx::query("DELETE FROM broker_mqtt_inflight WHERE client_id = ? AND packet_id = ?")
-            .bind(client_id.as_bytes())
-            .bind(packet_id)
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "delete broker_mqtt_inflight",
+    ) -> Result<bool, BrokerError> {
+        retry_lock_txn(client_id, "delete_inflight_out", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin delete_inflight_out txn",
             })?;
-        Ok(())
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            sqlx::query("DELETE FROM broker_mqtt_inflight WHERE client_id = ? AND packet_id = ?")
+                .bind(cid)
+                .bind(packet_id)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "delete broker_mqtt_inflight",
+                })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit delete_inflight_out txn",
+            })?;
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn get_qos2_in(
@@ -1192,88 +1331,162 @@ impl MqttStateStore {
         }
     }
 
-    /// Reserve an inbound QoS 2 deduplication marker BEFORE appending to LakeStream.
-    pub async fn insert_qos2_in_pending(
+    /// Atomically fence on `session_epoch` and reserve an inbound QoS 2 deduplication marker
+    /// using a plain `INSERT` (never upserting/zeroing an existing row on duplicate key `1062`,
+    /// `MQTT-012` + `MQTT-013`).
+    pub async fn reserve_qos2_in(
         &self,
         client_id: &str,
-        packet_id: u16,
         session_epoch: u64,
-    ) -> Result<(), BrokerError> {
-        let mut prev = self.fail_next_qos2_in_inserts.load(Ordering::Relaxed);
-        while prev > 0 {
-            match self.fail_next_qos2_in_inserts.compare_exchange_weak(
-                prev,
-                prev - 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    return InternalSnafu {
-                        message: "injected broker_mqtt_qos2_in insert failure",
-                    }
-                    .fail();
-                }
-                Err(cur) => prev = cur,
+        packet_id: u16,
+    ) -> Result<Qos2ReserveOutcome, BrokerError> {
+        if take_failpoint(&self.fail_next_qos2_in_inserts) {
+            return InternalSnafu {
+                message: "injected broker_mqtt_qos2_in insert failure",
             }
+            .fail();
         }
-        sqlx::query(
-            "INSERT INTO broker_mqtt_qos2_in \
-             (client_id, packet_id, stream_id, stream_offset, session_epoch) \
-             VALUES (?, ?, 0, 0, ?) \
-             ON DUPLICATE KEY UPDATE \
-             stream_id = VALUES(stream_id), stream_offset = VALUES(stream_offset), \
-             session_epoch = VALUES(session_epoch)",
-        )
-        .bind(client_id.as_bytes())
-        .bind(packet_id)
-        .bind(session_epoch)
-        .execute(&self.pool)
+        retry_lock_txn(client_id, "reserve_qos2_in", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin reserve_qos2_in txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(Qos2ReserveOutcome::EpochMismatch);
+            }
+            let res = sqlx::query(
+                "INSERT INTO broker_mqtt_qos2_in \
+                 (client_id, packet_id, stream_id, stream_offset, session_epoch) \
+                 VALUES (?, ?, 0, 0, ?)",
+            )
+            .bind(cid)
+            .bind(packet_id)
+            .bind(session_epoch)
+            .execute(&mut *tx)
+            .await;
+
+            match res {
+                Ok(_) => {
+                    tx.commit().await.context(DatabaseSnafu {
+                        message: "commit reserve_qos2_in txn",
+                    })?;
+                    Ok(Qos2ReserveOutcome::Reserved)
+                }
+                Err(e) if is_duplicate_key_sqlx_error(&e) => {
+                    let _ = tx.rollback().await;
+                    Ok(Qos2ReserveOutcome::AlreadyExists)
+                }
+                Err(e) => Err(BrokerError::Database {
+                    message: "insert pending broker_mqtt_qos2_in".to_string(),
+                    error: e,
+                    location: snafu::GenerateImplicitData::generate(),
+                }),
+            }
+        })
         .await
-        .context(DatabaseSnafu {
-            message: "insert pending broker_mqtt_qos2_in",
-        })?;
-        Ok(())
     }
 
-    pub async fn update_qos2_in(
+    /// Epoch-fenced update of a reserved QoS 2 marker after `publish_mqtt` succeeds (`MQTT-012`).
+    /// Checks `rows_affected()` and reconciles by re-inserting if the row disappeared while this
+    /// session still owns the lease. Returns `Ok(false)` if the session was taken over.
+    pub async fn commit_qos2_in(
         &self,
         client_id: &str,
+        session_epoch: u64,
         packet_id: u16,
         marker: InflightIn,
-    ) -> Result<(), BrokerError> {
-        sqlx::query(
-            "UPDATE broker_mqtt_qos2_in \
-             SET stream_id = ?, stream_offset = ?, session_epoch = ? \
-             WHERE client_id = ? AND packet_id = ?",
-        )
-        .bind(marker.stream_id.0)
-        .bind(marker.offset)
-        .bind(marker.session_epoch)
-        .bind(client_id.as_bytes())
-        .bind(packet_id)
-        .execute(&self.pool)
+    ) -> Result<bool, BrokerError> {
+        retry_lock_txn(client_id, "commit_qos2_in", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin commit_qos2_in txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            let res = sqlx::query(
+                "UPDATE broker_mqtt_qos2_in \
+                 SET stream_id = ?, stream_offset = ?, session_epoch = ? \
+                 WHERE client_id = ? AND packet_id = ?",
+            )
+            .bind(marker.stream_id.0)
+            .bind(marker.offset)
+            .bind(marker.session_epoch)
+            .bind(cid)
+            .bind(packet_id)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "update broker_mqtt_qos2_in",
+            })?;
+            if res.rows_affected() == 0 {
+                // Marker was unexpectedly deleted while we still own `session_epoch`; reconcile
+                // the dedup record before replying PUBREC since the append already committed.
+                sqlx::query(
+                    "INSERT INTO broker_mqtt_qos2_in \
+                     (client_id, packet_id, stream_id, stream_offset, session_epoch) \
+                     VALUES (?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE \
+                     stream_id = VALUES(stream_id), stream_offset = VALUES(stream_offset), \
+                     session_epoch = VALUES(session_epoch)",
+                )
+                .bind(cid)
+                .bind(packet_id)
+                .bind(marker.stream_id.0)
+                .bind(marker.offset)
+                .bind(marker.session_epoch)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "reconcile missing broker_mqtt_qos2_in marker",
+                })?;
+            }
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit commit_qos2_in txn",
+            })?;
+            Ok(true)
+        })
         .await
-        .context(DatabaseSnafu {
-            message: "update broker_mqtt_qos2_in",
-        })?;
-        Ok(())
     }
 
+    /// Epoch-fenced deletion of an inbound QoS 2 dedup marker (`MQTT-013`).
     pub async fn delete_qos2_in(
         &self,
         client_id: &str,
+        session_epoch: u64,
         packet_id: u16,
-    ) -> Result<bool, BrokerError> {
-        let res =
-            sqlx::query("DELETE FROM broker_mqtt_qos2_in WHERE client_id = ? AND packet_id = ?")
-                .bind(client_id.as_bytes())
-                .bind(packet_id)
-                .execute(&self.pool)
-                .await
-                .context(DatabaseSnafu {
-                    message: "delete broker_mqtt_qos2_in",
-                })?;
-        Ok(res.rows_affected() > 0)
+    ) -> Result<Qos2DeleteOutcome, BrokerError> {
+        retry_lock_txn(client_id, "delete_qos2_in", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin delete_qos2_in txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(Qos2DeleteOutcome::EpochMismatch);
+            }
+            let res = sqlx::query(
+                "DELETE FROM broker_mqtt_qos2_in WHERE client_id = ? AND packet_id = ?",
+            )
+            .bind(cid)
+            .bind(packet_id)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete broker_mqtt_qos2_in",
+            })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit delete_qos2_in txn",
+            })?;
+            if res.rows_affected() > 0 {
+                Ok(Qos2DeleteOutcome::Deleted)
+            } else {
+                Ok(Qos2DeleteOutcome::NotFound)
+            }
+        })
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -1661,6 +1874,71 @@ impl MqttStateStore {
     }
 }
 
+/// Lock the parent `broker_mqtt_session` row (`FOR UPDATE`) and verify `session_epoch` matches.
+/// Because every lease transition also locks `broker_mqtt_session` first, locking it here
+/// establishes a strict parent-then-child lock order across all transactions.
+async fn verify_session_epoch_locked(
+    tx: &mut Transaction<'_, MySql>,
+    client_id: &[u8],
+    expected_epoch: u64,
+) -> Result<bool, BrokerError> {
+    let row =
+        sqlx::query("SELECT session_epoch FROM broker_mqtt_session WHERE client_id = ? FOR UPDATE")
+            .bind(client_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "lock broker_mqtt_session for epoch fence",
+            })?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let current_epoch: u64 = row.try_get("session_epoch").context(DatabaseSnafu {
+        message: "decode session_epoch",
+    })?;
+    Ok(current_epoch == expected_epoch)
+}
+
+async fn retry_lock_txn<T, F, Fut>(
+    client_id: &str,
+    op_name: &str,
+    mut f: F,
+) -> Result<T, BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BrokerError>>,
+{
+    let mut last_err: Option<BrokerError> = None;
+    for attempt in 0..MAX_TXN_RETRIES {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if is_retryable_mysql_lock_error(&e) && attempt + 1 < MAX_TXN_RETRIES => {
+                last_err = Some(e);
+                let backoff_ms = 5u64 * (1u64 << attempt.min(3));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        InternalSnafu {
+            message: format!("{op_name} retries exhausted for '{client_id}'"),
+        }
+        .build()
+    }))
+}
+
+fn take_failpoint(counter: &AtomicUsize) -> bool {
+    let mut prev = counter.load(Ordering::Relaxed);
+    while prev > 0 {
+        match counter.compare_exchange_weak(prev, prev - 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) => prev = cur,
+        }
+    }
+    false
+}
+
 fn compute_expires_at(now_ms: u64, expiry_secs: u32) -> Option<u64> {
     if expiry_secs == u32::MAX {
         None
@@ -1669,16 +1947,20 @@ fn compute_expires_at(now_ms: u64, expiry_secs: u32) -> Option<u64> {
     }
 }
 
+fn is_duplicate_key_sqlx_error(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err {
+        matches!(db_err.code().as_deref(), Some("1062") | Some("23000"))
+    } else {
+        false
+    }
+}
+
 fn is_retryable_lease_error(err: &BrokerError) -> bool {
     if is_retryable_mysql_lock_error(err) {
         return true;
     }
-    if let BrokerError::Database {
-        error: sqlx::Error::Database(db_err),
-        ..
-    } = err
-    {
-        return matches!(db_err.code().as_deref(), Some("1062") | Some("23000"));
+    if let BrokerError::Database { error, .. } = err {
+        return is_duplicate_key_sqlx_error(error);
     }
     false
 }
