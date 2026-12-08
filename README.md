@@ -1,5 +1,7 @@
 # Lake Stream
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A high-performance, replicated in-memory streaming storage system built in Rust, designed to replace cloud block-based disk storage with S3-compatible object storage while serving hot data from a replicated in-memory layer.
 
 ## Motivation
@@ -389,7 +391,9 @@ Before contributing, please read [docs/design.md](docs/design.md) for the full a
 
 ## License
 
-TODO
+Lake Stream is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+
+Unless required by applicable law or agreed to in writing, software distributed under this repository is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the [LICENSE](LICENSE) file or [https://www.apache.org/licenses/LICENSE-2.0](https://www.apache.org/licenses/LICENSE-2.0) for the full terms.
 
 ## References
 
