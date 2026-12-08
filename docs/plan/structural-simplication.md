@@ -136,7 +136,7 @@ pub struct PendingSealBarrier {
   - Remove `sm_directed: bool` from `FlushRequest` and delete the pre-upload and post-upload `is_epoch_sealed` suppression checks: every extent in `s3_flusher` now has an immutable range proven either by full write-quorum rollover + SM seal ACK, or by SM `SealExtentNodeCommit` / `FlushExtent`.
 - In `components/stream-manager/src/metadata.rs`:
   - Simplify `record_extent_sealed`: use the explicit `start_offset` from `UpdateExtentSealed` (delete predecessor `end_offset` inference and `start_offset = 0` placeholder fixups); handle `new_extent_id == 0` (`SealedOnly`) cleanly and insert `new_extent_id > 0` when created/resumed.
-  - Simplify `record_extent_flushed`: delete the missing-row `None => INSERT ... Flushed` branch and out-of-order `ExtentState::Active => Flushed` branch; enforce the strict `Sealed -> Flushed` (and idempotent `Flushed -> Flushed`) state transition at exact `(epoch, start_offset, end_offset)`.
+  - Simplify `record_extent_flushed`: delete the missing-row `None => INSERT ... Flushed` branch and out-of-order `ExtentState::Mutable => Flushed` branch; enforce the strict `Immutable -> Flushed` (and idempotent `Flushed -> Flushed`) state transition at exact `(epoch, start_offset, end_offset)`.
   - Simplify `bump_epoch_and_seal_allocate`: delete `flushed_floor` upward clamping and `DELETE FROM extent` unreplicated-rollover pruning (impossible once autonomous seals/flushes are quorum-gated), keeping clean atomic predecessor upsert, target `Active`/`Sealed` seal with `commit_pending = 1`, 0-record `Flushed` shortcut, and successor allocation (`primary_ready = 0`).
 
 ---

@@ -44,7 +44,7 @@ sequenceDiagram
         SM->>EN: Phase2 SealExtentNodeCommit (fences ack_queue + starts S3 flush)
         SM->>Peer: RegisterExtent (new epoch) -> primary_ready = 1
     end
-    Client->>EN: In-flight Append -> ExtentSealed or NotPrimary
+    Client->>EN: In-flight Append -> EpochSealed or NotPrimary
     Client->>SM: Seal / DescribeStream -> new epoch + new Primary
     Client->>Peer: Retry Append -> AppendAck (zero write errors)
     EN->>SM: UpdateExtentFlushed (sealed S3 extents durable)
