@@ -663,7 +663,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
 
     // Backdate Memory Sealed E1 past retention TTL (never Flushed).
     sqlx::query(
-        "UPDATE extent SET sealed_at = NOW(3) - INTERVAL 7200 SECOND \
+        "UPDATE extent SET immutable_at = NOW(3) - INTERVAL 7200 SECOND \
          WHERE stream_id = ? AND extent_id = 1",
     )
     .bind(mem_sid.0)

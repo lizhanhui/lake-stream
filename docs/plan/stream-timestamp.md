@@ -54,7 +54,7 @@ On an `Active` Primary extent with `RF >= 2`, stream-level `LookupTimestamp` bou
 
 ### Invariant 3 — Gapless RAM-to-Metadata Coverage
 
-For `StorageClass::S3`, an extent is never evicted from Primary RAM until the causal lifecycle pipeline completes (`Quorum Drain -> UpdateExtentSealed -> UpdateExtentAck -> S3 Upload -> UpdateExtentFlushed -> ForwardFlushed`). Consequently, at every instant, every quorum-committed record of an S3 stream is **either**:
+For `StorageClass::S3`, an extent is never evicted from Primary RAM until the causal lifecycle pipeline completes (`Quorum Drain -> UpdateExtentImmutable -> UpdateExtentAck -> S3 Upload -> UpdateExtentFlushed -> ForwardFlushed`). Consequently, at every instant, every quorum-committed record of an S3 stream is **either**:
 - Resident in RAM on the current Primary (`StreamInner.extents`), **or**
 - Already recorded as `Sealed` / `Flushed` in MySQL `extent` with authoritative `(min_timestamp, max_timestamp, s3_key)`.
 
@@ -270,7 +270,7 @@ table SealExtentNodeResp {
     max_timestamp_ms: uint64 = 0;
 }
 
-table UpdateExtentSealed {
+table UpdateExtentImmutable {
     request_id: uint32;
     stream_id: uint32;
     epoch: uint32;

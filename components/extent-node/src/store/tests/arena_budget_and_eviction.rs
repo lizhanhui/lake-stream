@@ -179,7 +179,7 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
     {
         let guard = store.streams.pin();
         let stream = guard.get(&stream_id).unwrap();
-        assert_eq!(stream.active_extent_id(), Some(ExtentId(2)));
+        assert_eq!(stream.mutable_extent_id(), Some(ExtentId(2)));
         assert_eq!(stream.max_offset(), Offset(3));
     }
 

@@ -138,7 +138,7 @@ impl ExtentNodeStore {
                         return None;
                     }
                     stream
-                        .has_non_empty_active_extent_at_epoch(epoch)
+                        .has_non_empty_mutable_extent_at_epoch(epoch)
                         .then_some((*stream_id, epoch))
                 })
                 .collect()
@@ -283,7 +283,7 @@ impl ExtentNodeStore {
                         return None;
                     }
                     stream
-                        .active_extent_bounds_at_epoch(epoch)
+                        .mutable_extent_bounds_at_epoch(epoch)
                         .map(|_| (*stream_id, epoch))
                 })
                 .collect()
@@ -300,7 +300,7 @@ impl ExtentNodeStore {
                 {
                     (SealOutcome::Skipped, false)
                 } else if let Some(stream) = self.streams.pin().get(&stream_id) {
-                    let bounds = stream.active_extent_bounds_at_epoch(epoch);
+                    let bounds = stream.mutable_extent_bounds_at_epoch(epoch);
                     let committed = stream
                         .ack_queue()
                         .and_then(|aq| aq.committed_end_offset(epoch));

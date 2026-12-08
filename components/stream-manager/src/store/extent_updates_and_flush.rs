@@ -21,7 +21,7 @@ impl StreamManagerStore {
     ///   broadcasts ACKed `ForwardFlushed` to alive replicas.
     pub(super) async fn handle_extent_update(&self, frame: Frame) -> Frame {
         match &frame.variable_header {
-            VariableHeader::UpdateExtentSealed {
+            VariableHeader::UpdateExtentImmutable {
                 request_id,
                 stream_id,
                 epoch,
@@ -35,7 +35,7 @@ impl StreamManagerStore {
                 producer_state,
             } => {
                 info!(
-                    "UpdateExtentSealed: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
+                    "UpdateExtentImmutable: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
                     stream_id, epoch, sealed_extent_id, start_offset.0, end_offset.0, new_extent_id
                 );
                 match self
@@ -306,7 +306,7 @@ impl StreamManagerStore {
     /// checker (leader only).
     pub async fn flush_stale_extents(&self, threshold_ms: u32) {
         let threshold_secs = (threshold_ms as u64).div_ceil(1000);
-        let stale = match self.store.get_stale_sealed_extents(threshold_secs).await {
+        let stale = match self.store.get_stale_immutable_extents(threshold_secs).await {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("flush_stale_extents: query failed: {e}");

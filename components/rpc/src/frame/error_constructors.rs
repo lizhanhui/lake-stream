@@ -556,7 +556,7 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::seal_extent_node_resp_error(*request_id, *stream_id, error_code, message),
-            VariableHeader::UpdateExtentSealed {
+            VariableHeader::UpdateExtentImmutable {
                 request_id,
                 stream_id,
                 ..

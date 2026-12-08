@@ -215,11 +215,11 @@ impl MetadataStore {
     /// Get all streams that have at least one active extent.
     /// Used during SM startup reconciliation to discover streams that may have
     /// extents created autonomously by ENs during SM downtime.
-    pub async fn get_streams_with_active_extents(
+    pub async fn get_streams_with_mutable_extents(
         &self,
     ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
         Ok(self
-            .get_streams_with_active_extents_and_rf()
+            .get_streams_with_mutable_extents_and_rf()
             .await?
             .into_iter()
             .map(|(sid, ep, _)| (sid, ep))
@@ -228,7 +228,7 @@ impl MetadataStore {
 
     /// Get all streams that have at least one active extent, along with each
     /// stream's configured `replication_factor` in a single query (`R2-7`).
-    pub async fn get_streams_with_active_extents_and_rf(
+    pub async fn get_streams_with_mutable_extents_and_rf(
         &self,
     ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
         let rows = sqlx::query(
@@ -241,7 +241,7 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_streams_with_active_extents_and_rf",
+            message: "get_streams_with_mutable_extents_and_rf",
         })?;
 
         Ok(rows
@@ -259,8 +259,8 @@ impl MetadataStore {
     /// Get all streams that currently have NO `Active` extent (e.g., after a
     /// `Panic` `seal_epoch_only`, graceful `SIGTERM` `SealedOnly` flush on
     /// `N = 2, RF = 2`, or healthy Primary backpressure seal), along with
-    /// `epoch_sealed`, `has_sealed_s3`, and `last_activity_age_secs`.
-    pub async fn get_streams_without_active_extent(
+    /// `epoch_sealed`, `has_immutable_s3`, and `last_activity_age_secs`.
+    pub async fn get_streams_without_mutable_extent(
         &self,
     ) -> Result<Vec<SealedOnlyStreamInfo>, StorageError> {
         let rows = sqlx::query(
@@ -268,11 +268,11 @@ impl MetadataStore {
                     (s.storage_class = 0 AND EXISTS ( \
                         SELECT 1 FROM extent es \
                         WHERE es.stream_id = s.stream_id AND es.state = ? \
-                    )) AS has_sealed_s3, \
+                    )) AS has_immutable_s3, \
                     TIMESTAMPDIFF( \
                         SECOND, \
                         COALESCE( \
-                            (SELECT MAX(GREATEST(COALESCE(ea.sealed_at, ea.created_at), COALESCE(ea.flushed_at, ea.created_at))) \
+                            (SELECT MAX(GREATEST(COALESCE(ea.immutable_at, ea.created_at), COALESCE(ea.flushed_at, ea.created_at))) \
                              FROM extent ea \
                              WHERE ea.stream_id = s.stream_id), \
                             s.updated_at \
@@ -291,7 +291,7 @@ impl MetadataStore {
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_streams_without_active_extent",
+            message: "get_streams_without_mutable_extent",
         })?;
 
         Ok(rows
@@ -301,7 +301,7 @@ impl MetadataStore {
                 epoch: Epoch(r.get::<i32, _>("epoch") as u32),
                 replication_factor: r.get::<u8, _>("replication_factor"),
                 epoch_sealed: r.get::<u8, _>("epoch_sealed") != 0,
-                has_sealed_s3: r.get::<i64, _>("has_sealed_s3") != 0,
+                has_immutable_s3: r.get::<i64, _>("has_immutable_s3") != 0,
                 last_activity_age_secs: r
                     .try_get::<Option<i64>, _>("last_activity_age_secs")
                     .ok()
@@ -313,7 +313,7 @@ impl MetadataStore {
     }
 
     /// Returns `true` if `stream_id` has any unflushed `Sealed` extent at `epoch`.
-    pub async fn has_unflushed_sealed_extents_at_epoch(
+    pub async fn has_unflushed_immutable_extents_at_epoch(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
@@ -330,7 +330,7 @@ impl MetadataStore {
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "has_unflushed_sealed_extents_at_epoch",
+            message: "has_unflushed_immutable_extents_at_epoch",
         })?;
         Ok(row.get::<i64, _>("has_sealed") != 0)
     }

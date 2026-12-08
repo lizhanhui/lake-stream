@@ -144,14 +144,16 @@ impl StreamManagerStore {
             && let Ok(Some(stream_row)) = store.get_stream(stream_id).await
             && stream_row.storage_class == StorageClass::S3
         {
-            let extents_to_flush: Vec<(ExtentId, u64, u64)> =
-                match store.get_sealed_extents_for_epoch(stream_id, epoch).await {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .map(|r| (r.extent_id, r.start_offset, r.end_offset))
-                        .collect(),
-                    Err(_) => vec![(extent_id, start_offset, end_offset)],
-                };
+            let extents_to_flush: Vec<(ExtentId, u64, u64)> = match store
+                .get_immutable_extents_for_epoch(stream_id, epoch)
+                .await
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| (r.extent_id, r.start_offset, r.end_offset))
+                    .collect(),
+                Err(_) => vec![(extent_id, start_offset, end_offset)],
+            };
             for (eid, so, eo) in extents_to_flush {
                 if eo > so {
                     for replica in &replicas {

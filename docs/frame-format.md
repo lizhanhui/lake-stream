@@ -47,7 +47,7 @@ Lower flag bits (0x02, 0x04) are available for per-opcode request-side semantics
 - APPEND: 0x02 = FLAG_SYSTEM_TICK (synthetic capacity-scaling tick)
 - DESCRIBE_STREAM: 0x02 = FLAG_DESCRIBE_STREAM_BY_NAME (name-based lookup)
 - FORWARD: uses `0x00` (Forward/ForwardBatch), `0x01` (ForwardInitExtent), `0x02` (ForwardChecksum) without response, and request-response `0x03` (`ForwardFlushed`) / `0x04` (`ForwardFlushedAck`)
-- UPDATE_EXTENT: request-response lifecycle RPCs using `0x00` (`UpdateExtentSealed`), `0x02` (`UpdateExtentFlushed`), and `0x04` (`UpdateExtentProgress` / `UpdateExtentProgressBatch`), answered with `0x01` (`UpdateExtentAck`) or `0x80` (`UpdateExtentError`)
+- UPDATE_EXTENT: request-response lifecycle RPCs using `0x00` (`UpdateExtentImmutable`), `0x02` (`UpdateExtentFlushed`), and `0x04` (`UpdateExtentProgress` / `UpdateExtentProgressBatch`), answered with `0x01` (`UpdateExtentAck`) or `0x80` (`UpdateExtentError`)
 
 **Data path (0x01-0x0F) -- Client <-> Extent Node**
 
@@ -669,10 +669,10 @@ No Payload.
 
 Ordered request-response lifecycle RPCs from EN to SM. Request flags distinguish three variants (`0x00 = Sealed`, `0x02 = Flushed`, `0x04 = Progress`); SM responds with `UpdateExtentAck` (`flag=0x01`) or `UpdateExtentError` (`flag=0x80`).
 
-**flag=0x00 UpdateExtentSealed** — Sent by Primary after an autonomously sealed extent reaches write quorum (`PendingSealBarrier` drained). Carries explicit `start_offset` and `end_offset`; `new_extent_id == 0` indicates a `SealedOnly` backpressure seal without successor. Primary enqueues `s3_flusher` only after receiving `UpdateExtentAck { epoch_active: true }`.
+**flag=0x00 UpdateExtentImmutable** — Sent by Primary after an autonomously sealed extent reaches write quorum (`PendingSealBarrier` drained). Carries explicit `start_offset` and `end_offset`; `new_extent_id == 0` indicates a `SealedOnly` backpressure seal without successor. Primary enqueues `s3_flusher` only after receiving `UpdateExtentAck { epoch_active: true }`.
 
 ```
-FlatBuffers Message::UpdateExtentSealed (flags=0x00):
+FlatBuffers Message::UpdateExtentImmutable (flags=0x00):
   request_id          : uint32    -- correlates request/response
   stream_id           : uint32    -- stream that was sealed
   epoch               : uint32    -- current epoch at time of seal

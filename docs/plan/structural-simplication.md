@@ -6,9 +6,9 @@ Based on [docs/design.md](../design.md) and [docs/arch-comparison.md](../arch-co
 
 ### Target Invariants
 
-- **Invariant 1 — Quorum-Durable Autonomous Seal & Flush**: An autonomously sealed extent (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`) never emits `UpdateExtentSealed` or enters `s3_flusher` until `AckQueue` confirms write quorum (`Primary + RF/2 Secondaries`) for `[start_offset, end_offset)`. Meanwhile, the successor extent opens immediately in memory so appends never stall. Every extent recorded as `Sealed` or `Flushed` in MySQL is therefore guaranteed by quorum intersection to exist on surviving Secondaries.
+- **Invariant 1 — Quorum-Durable Autonomous Seal & Flush**: An autonomously sealed extent (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`) never emits `UpdateExtentImmutable` or enters `s3_flusher` until `AckQueue` confirms write quorum (`Primary + RF/2 Secondaries`) for `[start_offset, end_offset)`. Meanwhile, the successor extent opens immediately in memory so appends never stall. Every extent recorded as `Sealed` or `Flushed` in MySQL is therefore guaranteed by quorum intersection to exist on surviving Secondaries.
 - **Invariant 2 — Eager Epoch Membership**: Stream Manager registers Primary (`role = 0`) and all Secondaries (`role = 1..rf-1`) in parallel (`join_all`, 1 cold-path RTT) during `CreateStream` and `seal_and_advance_epoch` before setting `primary_ready = 1`. `ForwardInitExtent` is restricted strictly to within-epoch successor rollovers (`extent_id + 1`) on already-registered Secondaries. Consequently, an absent stream/epoch on any ExtentNode unambiguously proves volatile restart/data loss and returns an error on `SealExtentNodePrepare` instead of fabricating `Ok(start_offset)`.
-- **Invariant 3 — Causal Request-Response Lifecycle Pipeline**: Extent lifecycle control frames (`UpdateExtentSealed`, `UpdateExtentProgress`, `UpdateExtentFlushed`, `ForwardFlushed`) become acknowledged request-response RPCs. `FlushRequest` is enqueued only after `UpdateExtentAck` confirms the extent is `Sealed` in MySQL (or after SM commits an epoch seal), making out-of-order `Active -> Flushed` and missing-row flushes impossible by construction.
+- **Invariant 3 — Causal Request-Response Lifecycle Pipeline**: Extent lifecycle control frames (`UpdateExtentImmutable`, `UpdateExtentProgress`, `UpdateExtentFlushed`, `ForwardFlushed`) become acknowledged request-response RPCs. `FlushRequest` is enqueued only after `UpdateExtentAck` confirms the extent is `Sealed` in MySQL (or after SM commits an epoch seal), making out-of-order `Active -> Flushed` and missing-row flushes impossible by construction.
 
 ```mermaid
 flowchart TD
@@ -25,7 +25,7 @@ flowchart TD
         localRollover -->|"Register PendingSealBarrier"| watermarkCheck["AckQueueInner Watermark Drain"]
         fwdBatch --> secWatermark["Secondary Watermark ACK"]
         secWatermark --> watermarkCheck
-        watermarkCheck -->|"Quorum covers E_k"| rpcSealed["UpdateExtentSealed RPC -> SM"]
+        watermarkCheck -->|"Quorum covers E_k"| rpcSealed["UpdateExtentImmutable RPC -> SM"]
         rpcSealed -->|"UpdateExtentAck"| s3Upload["s3_flusher Upload E_k"]
         s3Upload --> rpcFlushed["UpdateExtentFlushed RPC -> SM"]
         rpcFlushed -->|"SM commits Sealed -> Flushed"| fwdFlushed["ForwardFlushed RPC -> Replicas"]
@@ -46,7 +46,7 @@ flowchart TD
 ### 1. Extent Lifecycle Bitflags
 - In `components/extent-node/src/extent.rs`, add two bitflags to the existing `flags: AtomicU8` (zero extra memory per extent; reset in `Extent::reset`):
   - `FLAG_QUORUM_SEALED: u8 = 0x20` — set when a sealed extent's range `[start_offset, end_offset)` has reached write quorum (immediately for `RF == 1` or SM-committed seals; upon `AckQueue` quorum drain for `RF >= 2` autonomous seals).
-  - `FLAG_SM_SEAL_ACKED: u8 = 0x40` — set once SM acknowledges `UpdateExtentSealed` (or immediately when `update_tx` is `None` in standalone unit tests, or on SM-directed `SealExtentNodeCommit` / `FlushExtent`).
+  - `FLAG_SM_SEAL_ACKED: u8 = 0x40` — set once SM acknowledges `UpdateExtentImmutable` (or immediately when `update_tx` is `None` in standalone unit tests, or on SM-directed `SealExtentNodeCommit` / `FlushExtent`).
 - Update `Stream::unflushed_sealed_extents` in `components/extent-node/src/stream.rs` to filter `e.is_quorum_sealed() && e.is_sm_seal_acked()`, preventing the 5s background reconciler from bypassing either gate.
 
 ### 2. Seal Barrier Tracking in `AckQueue`
@@ -114,7 +114,7 @@ pub struct PendingSealBarrier {
 
 ### 1. Wire Protocol Updates (`protocol.fbs` & `components/rpc`)
 - Update `components/rpc/flatbuffers/protocol.fbs` and encode/decode/header modules under `components/rpc/src/frame/`:
-  - Add `request_id: uint32` and `start_offset: uint64` to `UpdateExtentSealed` (allow `new_extent_id = 0` for `SealedOnly` backpressure seals; reuse `UpdateExtentSealed` idempotently once backpressure clears to register `new_extent_id`).
+  - Add `request_id: uint32` and `start_offset: uint64` to `UpdateExtentImmutable` (allow `new_extent_id = 0` for `SealedOnly` backpressure seals; reuse `UpdateExtentImmutable` idempotently once backpressure clears to register `new_extent_id`).
   - Add `request_id: uint32` to `UpdateExtentProgress` and `UpdateExtentFlushed`.
   - Add `UpdateExtentAck { request_id: uint32, stream_id: uint32, extent_id: uint32, epoch_active: bool }` and `UpdateExtentError { request_id: uint32, stream_id: uint32, error_code: ErrorCode }` to `Message`.
   - Add `request_id: uint32` to `ForwardFlushed` and add `ForwardFlushedAck { request_id: uint32, stream_id: uint32, extent_id: uint32 }` to `Message`.
@@ -127,7 +127,7 @@ pub struct PendingSealBarrier {
     - If `epoch_active == false` (SM already sealed the epoch), mark `FLAG_SM_SEAL_ACKED` without autonomous flush (SM's `SealExtentNodeCommit` / DR `FlushExtent` owns flushing sealed epochs).
   - Remove the synthetic `Heartbeat(request_id = 0)` shutdown barrier hack in `update_session` — real `UpdateExtentAck` responses directly confirm DB durability.
 - In `components/extent-node/src/lib.rs` (`ExtentNode::stop`):
-  - Order shutdown deterministically: (1) stop accept loop & tick task, (2) reconcile quorum-sealed extents and flush pending `UpdateExtentSealed` RPCs via `StreamManagerClient` so all `FlushRequest`s are enqueued, (3) signal `flusher_shutdown_tx` and await `flusher_handle`, (4) stop `StreamManagerClient` (draining `UpdateExtentFlushed` ACKs + `Disconnect`), (5) shut down `downstream`.
+  - Order shutdown deterministically: (1) stop accept loop & tick task, (2) reconcile quorum-sealed extents and flush pending `UpdateExtentImmutable` RPCs via `StreamManagerClient` so all `FlushRequest`s are enqueued, (3) signal `flusher_shutdown_tx` and await `flusher_handle`, (4) stop `StreamManagerClient` (draining `UpdateExtentFlushed` ACKs + `Disconnect`), (5) shut down `downstream`.
 - In `components/stream-manager/src/store.rs` (`broadcast_forward_flushed`) and `components/extent-node/src/store/forward.rs` (`handle_forward_flushed`):
   - Return `ForwardFlushedAck` from `handle_forward_flushed` and deliver `ForwardFlushed` via `en_pool.send_request` with bounded retries (3 attempts, matching `SealExtentNodeCommit`) instead of fire-and-forget `send_no_response`.
 
@@ -135,7 +135,7 @@ pub struct PendingSealBarrier {
 - In `components/extent-node/src/s3_flusher.rs`:
   - Remove `sm_directed: bool` from `FlushRequest` and delete the pre-upload and post-upload `is_epoch_sealed` suppression checks: every extent in `s3_flusher` now has an immutable range proven either by full write-quorum rollover + SM seal ACK, or by SM `SealExtentNodeCommit` / `FlushExtent`.
 - In `components/stream-manager/src/metadata.rs`:
-  - Simplify `record_extent_sealed`: use the explicit `start_offset` from `UpdateExtentSealed` (delete predecessor `end_offset` inference and `start_offset = 0` placeholder fixups); handle `new_extent_id == 0` (`SealedOnly`) cleanly and insert `new_extent_id > 0` when created/resumed.
+  - Simplify `record_extent_sealed`: use the explicit `start_offset` from `UpdateExtentImmutable` (delete predecessor `end_offset` inference and `start_offset = 0` placeholder fixups); handle `new_extent_id == 0` (`SealedOnly`) cleanly and insert `new_extent_id > 0` when created/resumed.
   - Simplify `record_extent_flushed`: delete the missing-row `None => INSERT ... Flushed` branch and out-of-order `ExtentState::Mutable => Flushed` branch; enforce the strict `Immutable -> Flushed` (and idempotent `Flushed -> Flushed`) state transition at exact `(epoch, start_offset, end_offset)`.
   - Simplify `bump_epoch_and_seal_allocate`: delete `flushed_floor` upward clamping and `DELETE FROM extent` unreplicated-rollover pruning (impossible once autonomous seals/flushes are quorum-gated), keeping clean atomic predecessor upsert, target `Active`/`Sealed` seal with `commit_pending = 1`, 0-record `Flushed` shortcut, and successor allocation (`primary_ready = 0`).
 
@@ -153,8 +153,8 @@ pub struct PendingSealBarrier {
 ## Verification & Benchmark Plan
 
 - **Protocol & Store Unit Tests**:
-  - Update frame round-trip tests in `components/rpc/src/frame/tests.rs` for `UpdateExtentAck`, `ForwardFlushedAck`, explicit `start_offset` on `UpdateExtentSealed`, and removal of `has_primary_state`.
-  - Add unit tests in `components/extent-node/src/ack_queue.rs` and `components/extent-node/src/store/tests.rs` verifying: (a) `ExtentFull` rollover accepts writes on `E2` immediately while `E1`'s `UpdateExtentSealed` + `FlushRequest` stay gated until Secondary `Watermark` reaches `end_offset - 1`, (b) `TimeBasedFlush` / `IdleShrink` with already-acked watermarks satisfy immediately, (c) epoch seal clears unquorumed barriers, and (d) `handle_seal` on an absent/restarted node returns `UnknownStream` error.
+  - Update frame round-trip tests in `components/rpc/src/frame/tests.rs` for `UpdateExtentAck`, `ForwardFlushedAck`, explicit `start_offset` on `UpdateExtentImmutable`, and removal of `has_primary_state`.
+  - Add unit tests in `components/extent-node/src/ack_queue.rs` and `components/extent-node/src/store/tests.rs` verifying: (a) `ExtentFull` rollover accepts writes on `E2` immediately while `E1`'s `UpdateExtentImmutable` + `FlushRequest` stay gated until Secondary `Watermark` reaches `end_offset - 1`, (b) `TimeBasedFlush` / `IdleShrink` with already-acked watermarks satisfy immediately, (c) epoch seal clears unquorumed barriers, and (d) `handle_seal` on an absent/restarted node returns `UnknownStream` error.
 - **Live MySQL/S3 Integration Tests**:
   - Update and run `tests/failover_and_readiness_integration.rs`, `tests/record_extent_flushed_integration.rs`, `tests/s3_flush_integration.rs`, `tests/replication_integration.rs`, and `tests/en_outage_recovery_integration.rs` to validate parallel eager `RegisterExtent`, in-place restart recovery without `has_primary_state`, strict `Sealed -> Flushed` causal ordering, and graceful shutdown flush draining.
 - **Hot-Path Latency & Throughput Verification**:

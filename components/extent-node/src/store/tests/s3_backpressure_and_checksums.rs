@@ -418,7 +418,7 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
         let streams = store.streams.pin();
         let s = streams.get(&stream_id).unwrap();
         assert!(
-            s.active_extent_id().unwrap().0 >= 3,
+            s.mutable_extent_id().unwrap().0 >= 3,
             "expected >= 3 extents after 12 KiB of appends on 4 KiB arenas"
         );
     }

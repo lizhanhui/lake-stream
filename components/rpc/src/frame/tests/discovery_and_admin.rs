@@ -322,8 +322,8 @@ fn roundtrip_node_management_frames() {
         }),
         active_primary_count: 2,
         active_secondary_count: 3,
-        unflushed_sealed_s3_count: 1,
-        at_risk_sealed_s3_count: 0,
+        unflushed_immutable_s3_count: 1,
+        at_risk_immutable_s3_count: 0,
         drain_safe: false,
     };
 

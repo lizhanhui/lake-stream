@@ -39,7 +39,7 @@ fn should_reopen_sealed_only(
         // or node crash): reopen immediately on surviving/fresh Alive nodes.
         return true;
     }
-    if info.has_sealed_s3 {
+    if info.has_immutable_s3 {
         // Healthy Primary still has unflushed Sealed S3 extent(s) (active COS flush or
         // CARBON-016 unrecoverable lagging-replica guard).
         return false;
@@ -277,7 +277,7 @@ pub async fn check_expired_and_recover_with_lease(
 
     // Batch-load `(stream_id, epoch, replication_factor)` in a single query (`R2-7`)
     // so steady-state ticks never issue per-stream `get_stream_replication_factor` lookups.
-    let active_streams = store.get_streams_with_active_extents_and_rf().await?;
+    let active_streams = store.get_streams_with_mutable_extents_and_rf().await?;
     let draining_streams: std::collections::HashSet<_> =
         match store.get_active_streams_on_draining_nodes().await {
             Ok(list) => list.into_iter().collect(),
@@ -458,7 +458,7 @@ pub async fn check_expired_and_recover_with_lease(
     // Stage 1 backpressure `SealedOnly` streams (`epoch_sealed == false`), whose
     // latest extent may have just flipped `Sealed -> Flushed` seconds before the
     // Primary's proactive `deferred_successor` resume delivers `UpdateExtentSealed`.
-    match store.get_streams_without_active_extent().await {
+    match store.get_streams_without_mutable_extent().await {
         Ok(sealed_only_streams) => {
             for info in sealed_only_streams {
                 let configured_rf = info.replication_factor as usize;
@@ -502,7 +502,7 @@ pub async fn check_expired_and_recover_with_lease(
             }
         }
         Err(e) => {
-            warn!("heartbeat checker: get_streams_without_active_extent failed: {e}");
+            warn!("heartbeat checker: get_streams_without_mutable_extent failed: {e}");
         }
     }
 
@@ -705,7 +705,7 @@ mod tests {
 
     fn sample_info(
         epoch_sealed: bool,
-        has_sealed_s3: bool,
+        has_immutable_s3: bool,
         last_activity_age_secs: i64,
     ) -> SealedOnlyStreamInfo {
         SealedOnlyStreamInfo {
@@ -713,7 +713,7 @@ mod tests {
             epoch: Epoch(3),
             replication_factor: 3,
             epoch_sealed,
-            has_sealed_s3,
+            has_immutable_s3,
             last_activity_age_secs,
         }
     }
@@ -736,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_healthy_stream_with_unflushed_sealed_s3_extent() {
+    fn skips_healthy_stream_with_unflushed_immutable_s3_extent() {
         let info = sample_info(false, true, 120);
         assert!(!should_reopen_sealed_only(&info, true, 3, 2));
     }

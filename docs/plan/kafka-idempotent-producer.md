@@ -57,7 +57,7 @@ flowchart TB
     ProdHandler -->|"AppendBatch + EntrySequenceMeta"| PrimaryEN
     PrimaryEN -->|"ForwardBatch + EntrySequenceMeta"| SecondaryEN
     SecondaryEN -->|"Watermark"| PrimaryEN
-    PrimaryEN -->|"SealExtentNodeResp / UpdateExtentSealed"| SM
+    PrimaryEN -->|"SealExtentNodeResp / UpdateExtentImmutable"| SM
     SM -->|"RegisterExtent (Epoch + 1 producer_state)"| PrimaryEN
     SM -->|"RegisterExtent (Epoch + 1 producer_state)"| SecondaryEN
     PrimaryEN --> S3
@@ -180,8 +180,8 @@ Update [`components/stream-manager/src/metadata.rs`](../../components/stream-man
   -- Added on `stream` table:
   producer_state MEDIUMBLOB NULL,
   ```
-- **Autonomous Rollover Checkpoint (`UpdateExtentSealed`)**:
-  - `ExtentNode` includes the current `producer_state` snapshot on `UpdateExtentSealed` (after `PendingSealBarrier` confirms write quorum for `end_offset`).
+- **Autonomous Rollover Checkpoint (`UpdateExtentImmutable`)**:
+  - `ExtentNode` includes the current `producer_state` snapshot on `UpdateExtentImmutable` (after `PendingSealBarrier` confirms write quorum for `end_offset`).
   - `StreamManager` updates `stream.producer_state` inside `record_extent_sealed` (guarded by current `epoch`).
 - **Epoch Bump & Failover Handoff (`SealExtentNodePrepare` -> `bump_epoch_and_seal_allocate` / `seal_epoch_only` -> `RegisterExtent`)**:
   - `SealExtentNodeResp` includes `stream.encode_producer_state_snapshot(Some(end_offset), ...)`.
@@ -205,7 +205,7 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
   - `table Append` & `table Forward`: add `producer_id: int64 = -1; producer_epoch: short = -1; base_sequence: int32 = -1;`.
   - `table AppendBatch` & `table ForwardBatch`: add `sequences: [EntrySequenceMeta];`.
   - `table AppendAck`, `table AppendBatchAck`, & `table AppendAckError`: add `trim_offset: uint64 = 0;`.
-  - `table SealExtentNodeResp`, `table UpdateExtentSealed`, & `table RegisterExtent`: add `producer_state: [ubyte];`.
+  - `table SealExtentNodeResp`, `table UpdateExtentImmutable`, & `table RegisterExtent`: add `producer_state: [ubyte];`.
 - **`StorageError` & `ClusterClient`**:
   - Add `OutOfOrderSequence { stream_id, trim_offset, message }`, `InvalidProducerEpoch { stream_id, trim_offset, message }`, and `UnknownProducerId { stream_id, trim_offset, message }` to `StorageError` (non-retriable inside `ClusterClient::append_entries` so they surface directly to `broker-core`).
   - Extend `AppendEntryInput` with `sequence: Option<EntrySequence>` (`None` for non-idempotent callers) and include `trim_offset: u64` on `AppendResult` / `AppendBatchResult`.
@@ -256,11 +256,11 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
 ## 4. Implementation Milestones (Completed)
 
 1. **RPC & Common Types** — Done:
-   - Added `EntrySequence` / `EntrySequenceMeta`, sequence fields on `Append`/`AppendBatch`/`Forward`/`ForwardBatch`, inline `trim_offset` on `Append*Ack*`, `ErrorCode` `7..9`, and `producer_state` bytes on `SealExtentNodeResp`/`UpdateExtentSealed`/`RegisterExtent`.
+   - Added `EntrySequence` / `EntrySequenceMeta`, sequence fields on `Append`/`AppendBatch`/`Forward`/`ForwardBatch`, inline `trim_offset` on `Append*Ack*`, `ErrorCode` `7..9`, and `producer_state` bytes on `SealExtentNodeResp`/`UpdateExtentImmutable`/`RegisterExtent`.
 2. **`ExtentNode` `ProducerStateTable` & Quorum Pipeline** — Done:
    - Implemented `ProducerStateTable` in `components/common/src/producer_state.rs` (re-exported in `extent-node`), and wired it into `Stream`, `handle_append`, `AckQueue`, `handle_forward*`, `handle_seal*`, `handle_register_extent`, and S3 SST v4 `meta_block_handle`.
 3. **`StreamManager` Snapshot Persistence & Failover Handoff** — Done:
-   - Added `stream.producer_state` in `components/stream-manager/migrations/V1__initial_schema.sql` and threaded truncated `producer_state` snapshots through `UpdateExtentSealed`, `resolve_committed_offset`, `bump_epoch_and_seal_allocate`, `seal_epoch_only`, and `register_epoch_replicas`.
+   - Added `stream.producer_state` in `components/stream-manager/migrations/V1__initial_schema.sql` and threaded truncated `producer_state` snapshots through `UpdateExtentImmutable`, `resolve_committed_offset`, `bump_epoch_and_seal_allocate`, `seal_epoch_only`, and `register_epoch_replicas`.
 4. **`StreamClient` & `ClusterClient` Sequence Plumbing** — Done:
    - Threaded `EntrySequence` through `AppendEntryInput` / `append_entries`, surfaced typed sequence `StorageError`s with `trim_offset`, and added `append_entries_with_gate` split enqueue/await pipelining.
 5. **`broker-core` & `protocol-kafka` Handlers** — Done:
@@ -300,7 +300,7 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
   - **Single-entry fast path**: `ProducerStateTable::plan_batch` fast-paths single-entry batches (`items.len() == 1`, the standard Kafka `Produce` case) directly to `check_entry` with zero overlay `HashMap` allocation.
 
 ### Autonomous Extent Rollover (`ExtentFull`)
-- **0 ms added to the write hot path**: `producer_state` is encoded and checkpointed asynchronously inside `UpdateExtentSealed` after quorum drain (`PendingSealBarrier`), reusing the existing `FOR UPDATE` MySQL transaction.
+- **0 ms added to the write hot path**: `producer_state` is encoded and checkpointed asynchronously inside `UpdateExtentImmutable` after quorum drain (`PendingSealBarrier`), reusing the existing `FOR UPDATE` MySQL transaction.
 
 ### `Seal-and-New` Failover
 - **0 extra MySQL transactions and 0 extra `RegisterExtent` queries**:

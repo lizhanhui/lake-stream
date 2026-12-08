@@ -130,7 +130,7 @@ pub(crate) async fn wait_node_drained(sm_client: &StreamClient, node_id: &str, t
             && n.state == NodeState::Draining
             && n.active_primary_count == 0
             && n.active_secondary_count == 0
-            && n.unflushed_sealed_s3_count == 0
+            && n.unflushed_immutable_s3_count == 0
             && n.drain_safe
         {
             return;

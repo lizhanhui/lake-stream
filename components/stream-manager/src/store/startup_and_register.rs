@@ -42,7 +42,7 @@ impl StreamManagerStore {
             info!("startup reconciliation: completed {committed} pending Phase 2 seal commit(s)");
         }
 
-        let streams = match self.store.get_streams_with_active_extents().await {
+        let streams = match self.store.get_streams_with_mutable_extents().await {
             Ok(s) => s,
             Err(e) => {
                 warn!("startup reconciliation: failed to get active streams: {e}");
@@ -66,12 +66,12 @@ impl StreamManagerStore {
 
         for batch in streams.chunks(MAX_CONCURRENT_RECONCILE) {
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
-                let active = match self.store.get_active_extent(stream_id).await {
+                let active = match self.store.get_mutable_extent(stream_id).await {
                     Ok(Some(ext)) => ext,
                     Ok(None) => return None,
                     Err(e) => {
                         warn!(
-                            "startup reconciliation: get_active_extent for stream {:?}: {e}",
+                            "startup reconciliation: get_mutable_extent for stream {:?}: {e}",
                             stream_id
                         );
                         return Some(false);
@@ -357,7 +357,7 @@ impl StreamManagerStore {
                 .map(|r| r.node_addr.clone())
                 .unwrap_or_default();
 
-            let active = self.store.get_active_extent(stream_id).await?;
+            let active = self.store.get_mutable_extent(stream_id).await?;
             match active {
                 Some(ext) if ext.epoch == epoch => {
                     if ext.primary_ready {
@@ -379,7 +379,7 @@ impl StreamManagerStore {
                         let prev_epoch = Epoch(epoch.0 - 1);
                         if let Ok(Some(prev_ext)) = self
                             .store
-                            .get_latest_sealed_extent_for_epoch(stream_id, prev_epoch)
+                            .get_latest_immutable_extent_for_epoch(stream_id, prev_epoch)
                             .await
                             && let Ok(prev_replicas) =
                                 self.store.get_replicas(stream_id, prev_epoch).await
@@ -483,7 +483,7 @@ impl StreamManagerStore {
     /// Scan for any active extents with `primary_ready = 0` and attempt to finish
     /// their Primary registration idempotently. Returns the count repaired.
     pub async fn repair_unready_extents(&self) -> usize {
-        let unready = match self.store.get_unready_active_extents().await {
+        let unready = match self.store.get_unready_mutable_extents().await {
             Ok(list) => list,
             Err(e) => {
                 warn!("repair_unready_extents: query failed: {e}");

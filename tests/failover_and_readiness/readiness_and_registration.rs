@@ -508,7 +508,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     assert_eq!(r_after.offset, Offset(1));
 
     // And `bump_epoch_if_unready` must refuse once the active extent is `primary_ready = 1`.
-    let active_e3 = meta.get_active_extent(s3).await.unwrap().unwrap();
+    let active_e3 = meta.get_mutable_extent(s3).await.unwrap().unwrap();
     assert!(active_e3.primary_ready);
     let refused = meta
         .bump_epoch_if_unready(

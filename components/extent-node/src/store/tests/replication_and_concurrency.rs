@@ -553,7 +553,7 @@ async fn flush_extent_seals_active_extent() {
         let guard = store.streams.pin();
         let stream = guard.get(&sid).unwrap();
         let sealed = stream
-            .with_extent(ExtentId(1), |ext| ext.is_sealed())
+            .with_extent(ExtentId(1), |ext| ext.is_immutable())
             .unwrap();
         assert!(sealed, "extent should be sealed after FlushExtent");
     }
@@ -608,7 +608,7 @@ async fn flush_extent_corrects_sealed_extent() {
         let guard = store.streams.pin();
         let stream = guard.get(&sid).unwrap();
         let sealed = stream
-            .with_extent(ExtentId(1), |ext| ext.is_sealed())
+            .with_extent(ExtentId(1), |ext| ext.is_immutable())
             .unwrap();
         assert!(sealed, "extent should still be sealed after FlushExtent");
     }

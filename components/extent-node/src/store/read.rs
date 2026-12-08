@@ -69,7 +69,7 @@ impl ExtentNodeStore {
                         None => stream.max_offset(),
                     };
                     let extent_meta = stream
-                        .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_sealed()));
+                        .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_immutable()));
                     let ext_sealed = extent_meta.is_none_or(|(_, _, sealed)| sealed);
                     let active_primary_now = extent_meta.is_some_and(|(ext_epoch, _, sealed)| {
                         !sealed
@@ -330,7 +330,7 @@ impl ExtentNodeStore {
                     "this extent node is not the active stream primary",
                 );
             };
-            if stream.is_epoch_sealed(cur_epoch) || stream.active_extent_id().is_none() {
+            if stream.is_epoch_sealed(cur_epoch) || stream.mutable_extent_id().is_none() {
                 return Frame::query_offset_resp_error(
                     request_id,
                     stream_id,
@@ -476,7 +476,7 @@ impl ExtentNodeStore {
                         stream.lookup_timestamp_extent(eid, min_offset, max_offset, timestamp_ms);
                     if matches!(res, Ok(None))
                         && let Some((ext_epoch, is_sealed)) =
-                            stream.with_extent(eid, |e| (e.epoch, e.is_sealed()))
+                            stream.with_extent(eid, |e| (e.epoch, e.is_immutable()))
                         && !is_sealed
                         && self.forwarding_quarantined(stream_id, ext_epoch)
                     {

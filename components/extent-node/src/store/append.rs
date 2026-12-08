@@ -101,7 +101,7 @@ impl ExtentNodeStore {
             }
             if stream.is_epoch_sealed(epoch) {
                 let extent_id = stream
-                    .last_sealed_extent_at_epoch(epoch)
+                    .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
                     .unwrap_or(ExtentId(0));
                 return Some(Frame::error_from_request(
@@ -497,7 +497,7 @@ impl ExtentNodeStore {
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let dup_extent_id = stream.active_extent_id().unwrap_or(replica.extent_id);
+                    let dup_extent_id = stream.mutable_extent_id().unwrap_or(replica.extent_id);
                     let last_offset = meta.last_offset();
                     let already_quorum = replica.is_standalone()
                         || stream.quorum_committed_offset(epoch, false).0 > last_offset;
@@ -598,7 +598,7 @@ impl ExtentNodeStore {
                     {
                         r
                     } else {
-                        let (err_code, err_msg) = self.sealed_append_error(stream);
+                        let (err_code, err_msg) = self.classify_immutable_append_error(stream);
                         let err = Frame::append_ack_error(
                             request_id, stream_id, epoch, extent_id, err_code, err_msg,
                         );

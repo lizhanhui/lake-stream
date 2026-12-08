@@ -495,7 +495,7 @@ impl StreamManagerClient {
     ///
     /// Returns an error on timeout, transport failure, or retryable SM error so
     /// the caller reconnects / fails over and retries durable notifications.
-    /// When `UpdateExtentSealed` is acknowledged, marks `FLAG_SM_SEAL_ACKED` and
+    /// When `UpdateExtentImmutable` is acknowledged, marks `FLAG_SM_SEAL_ACKED` and
     /// enqueues the extent's S3 flush iff `epoch_active == true`.
     pub(super) async fn send_extent_update(
         store: &Arc<ExtentNodeStore>,
@@ -524,7 +524,7 @@ impl StreamManagerClient {
                 producer_state,
             } => (
                 Frame::new(
-                    VariableHeader::UpdateExtentSealed {
+                    VariableHeader::UpdateExtentImmutable {
                         request_id: req_id,
                         stream_id: *stream_id,
                         epoch: *epoch,
@@ -539,7 +539,7 @@ impl StreamManagerClient {
                     },
                     None,
                 ),
-                format!("UpdateExtentSealed stream={stream_id} extent={sealed_extent_id}"),
+                format!("UpdateExtentImmutable stream={stream_id} extent={sealed_extent_id}"),
             ),
             ExtentUpdate::Progress {
                 stream_id,

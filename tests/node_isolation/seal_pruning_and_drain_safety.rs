@@ -88,7 +88,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(n2_detail.at_risk_sealed_s3_count, 1);
+    assert_eq!(n2_detail.at_risk_immutable_s3_count, 1);
     assert!(!n2_detail.drain_safe);
 
     // Secondary fallback resolves Extent(1) at 80: superseded Extent(2) must be pruned.
@@ -117,7 +117,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     assert_eq!(exts[0].state, ExtentState::Immutable);
     assert_eq!(exts[0].end_offset, 80);
     assert!(
-        meta.has_unflushed_sealed_extents_at_epoch(sid, ep1)
+        meta.has_unflushed_immutable_extents_at_epoch(sid, ep1)
             .await
             .unwrap()
     );
@@ -360,7 +360,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
 /// 1. `lsctl isolate <secondary> --mode planned --wait` on `N = 3, RF = 3` S3
 ///    with an unflushed `Sealed` extent (Trap #1: hot S3 rollover while Secondary
 ///    is skipped) MUST succeed (`exit 0`, `drain_safe = true`, `0` epoch bumps)
-///    without livelocking on `unflushed_sealed_s3_count > 0`.
+///    without livelocking on `unflushed_immutable_s3_count > 0`.
 /// 2. On `N = 2, RF = 2`, a `StorageClass::Memory` Secondary skipped by
 ///    `IsolateMode::Planned` MUST report `drain_safe = false` (Trap #2: blocking
 ///    active secondary covers Memory streams as well as S3).
@@ -425,7 +425,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
 
     // Part 1 (Trap #1): `lsctl isolate --mode planned --wait` on `secondary_id`
     // MUST succeed (exit 0, 0 epoch bumps, drain_safe = true) EVEN THOUGH
-    // `unflushed_sealed_s3_count == 1` (since Primary + other Secondary are both
+    // `unflushed_immutable_s3_count == 1` (since Primary + other Secondary are both
     // strictly Alive -> 2 surviving copies, zero livelock!).
     let lsctl_bin = env!("CARGO_BIN_EXE_lsctl");
     let out = tokio::process::Command::new(lsctl_bin)
@@ -454,7 +454,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     let sec_detail = sm_client.describe_node(Some(&secondary_id)).await.unwrap();
     assert_eq!(sec_detail[0].state, NodeState::Draining);
     assert_eq!(sec_detail[0].active_secondary_count, 1);
-    assert_eq!(sec_detail[0].unflushed_sealed_s3_count, 1);
+    assert_eq!(sec_detail[0].unflushed_immutable_s3_count, 1);
     assert!(
         sec_detail[0].drain_safe,
         "quorum-safe RF=3 Secondary with 2 strictly-Alive copies of Sealed S3 extent must report drain_safe=true: {sec_detail:?}"

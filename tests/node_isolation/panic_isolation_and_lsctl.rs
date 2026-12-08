@@ -156,7 +156,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     );
     assert_eq!(iso_val["final_node"]["state"].as_str(), Some("Draining"));
     assert_eq!(
-        iso_val["final_node"]["unflushed_sealed_s3_count"].as_u64(),
+        iso_val["final_node"]["unflushed_immutable_s3_count"].as_u64(),
         Some(0)
     );
     assert_eq!(iso_val["final_node"]["drain_safe"].as_bool(), Some(true));

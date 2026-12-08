@@ -426,8 +426,8 @@ pub struct NodeDetail {
     pub metrics: Option<NodeMetrics>,
     pub active_primary_count: u32,
     pub active_secondary_count: u32,
-    pub unflushed_sealed_s3_count: u32,
-    pub at_risk_sealed_s3_count: u64,
+    pub unflushed_immutable_s3_count: u32,
+    pub at_risk_immutable_s3_count: u64,
     pub drain_safe: bool,
 }
 

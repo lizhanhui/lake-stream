@@ -168,7 +168,7 @@ impl ExtentNodeStore {
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let dup_extent_id = stream.active_extent_id().unwrap_or(replica.extent_id);
+                    let dup_extent_id = stream.mutable_extent_id().unwrap_or(replica.extent_id);
                     let already_quorum = is_standalone
                         || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum || response_tx.is_none() {
@@ -272,7 +272,7 @@ impl ExtentNodeStore {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => 0,
         };
-        let append_res = stream.with_active_extent(|ext| {
+        let append_res = stream.with_mutable_extent(|ext| {
             let eid = ext.id;
             match ext.append_entries_batch_prevalidated(
                 &eff_payload,
@@ -300,7 +300,7 @@ impl ExtentNodeStore {
             Ok((_, Err(StorageError::ExtentImmutable { extent_id, .. }))) => {
                 if stream.has_deferred_successor()
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream)
-                    && let Ok((eid, Ok((res, slice)))) = stream.with_active_extent(|ext| {
+                    && let Ok((eid, Ok((res, slice)))) = stream.with_mutable_extent(|ext| {
                         let eid = ext.id;
                         match ext.append_entries_batch_prevalidated(
                             &eff_payload,
@@ -324,7 +324,7 @@ impl ExtentNodeStore {
                 {
                     (eid, res, slice)
                 } else {
-                    let (err_code, err_msg) = self.sealed_append_error(stream);
+                    let (err_code, err_msg) = self.classify_immutable_append_error(stream);
                     let err = Frame::append_ack_error(
                         request_id, stream_id, epoch, extent_id, err_code, err_msg,
                     );

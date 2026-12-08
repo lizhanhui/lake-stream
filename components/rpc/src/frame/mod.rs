@@ -202,7 +202,7 @@ impl Frame {
             | VariableHeader::FlushExtentRespError { request_id, .. }
             | VariableHeader::SealExtentNodeCommit { request_id, .. }
             | VariableHeader::SealExtentNodeCommitResp { request_id, .. }
-            | VariableHeader::UpdateExtentSealed { request_id, .. }
+            | VariableHeader::UpdateExtentImmutable { request_id, .. }
             | VariableHeader::UpdateExtentProgress { request_id, .. }
             | VariableHeader::UpdateExtentProgressBatch { request_id, .. }
             | VariableHeader::UpdateExtentFlushed { request_id, .. }
@@ -254,7 +254,7 @@ impl Frame {
             | VariableHeader::FlushExtentRespError { stream_id, .. }
             | VariableHeader::SealExtentNodeCommit { stream_id, .. }
             | VariableHeader::SealExtentNodeCommitResp { stream_id, .. }
-            | VariableHeader::UpdateExtentSealed { stream_id, .. }
+            | VariableHeader::UpdateExtentImmutable { stream_id, .. }
             | VariableHeader::UpdateExtentProgress { stream_id, .. }
             | VariableHeader::UpdateExtentFlushed { stream_id, .. }
             | VariableHeader::UpdateExtentAck { stream_id, .. }
@@ -347,7 +347,7 @@ impl Frame {
             | VariableHeader::Watermark { extent_id, .. }
             | VariableHeader::DescribeExtent { extent_id, .. }
             | VariableHeader::DescribeExtentRespError { extent_id, .. } => *extent_id,
-            VariableHeader::UpdateExtentSealed {
+            VariableHeader::UpdateExtentImmutable {
                 sealed_extent_id, ..
             } => *sealed_extent_id,
             VariableHeader::SealExtentNodePrepare { extent_id_from, .. } => *extent_id_from,
@@ -370,7 +370,7 @@ impl Frame {
             | VariableHeader::SealExtentNodeCommit { epoch, .. } => *epoch,
             VariableHeader::SealStreamManagerResp { new_epoch, .. } => *new_epoch,
             VariableHeader::RegisterExtent { config, .. } => config.epoch,
-            VariableHeader::UpdateExtentSealed { epoch, .. }
+            VariableHeader::UpdateExtentImmutable { epoch, .. }
             | VariableHeader::UpdateExtentProgress { epoch, .. }
             | VariableHeader::UpdateExtentFlushed { epoch, .. } => *epoch,
             VariableHeader::Forward { epoch, .. }
@@ -529,7 +529,7 @@ impl Frame {
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──
-            VariableHeader::UpdateExtentSealed { .. } => FLAG_EXTENT_SEALED,
+            VariableHeader::UpdateExtentImmutable { .. } => FLAG_EXTENT_SEALED,
             VariableHeader::UpdateExtentProgress { .. }
             | VariableHeader::UpdateExtentProgressBatch { .. } => FLAG_EXTENT_PROGRESS,
             VariableHeader::UpdateExtentFlushed { .. } => FLAG_EXTENT_FLUSHED,

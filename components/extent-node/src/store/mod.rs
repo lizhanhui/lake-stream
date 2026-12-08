@@ -247,7 +247,10 @@ impl ExtentNodeStore {
     ///   drive `seal-and-new` failover onto healthy ExtentNodes.
     /// - **Explicitly sealed (`ErrorCode::EpochSealed`)**: when no `deferred_successor`
     ///   is pending (e.g. an SM-fenced epoch).
-    pub(crate) fn sealed_append_error(&self, stream: &Stream) -> (ErrorCode, &'static str) {
+    pub(crate) fn classify_immutable_append_error(
+        &self,
+        stream: &Stream,
+    ) -> (ErrorCode, &'static str) {
         if let Some(elapsed) = stream.deferred_successor_elapsed() {
             if !self.backpressure_failover_grace.is_zero()
                 && !self.is_s3_impaired()
@@ -733,10 +736,10 @@ impl ExtentNodeStore {
                 snap.arena_written_bytes = snap
                     .arena_written_bytes
                     .saturating_add(st.arena_written_bytes);
-                snap.extents_mutable += st.active_extents;
-                snap.extents_immutable += st.sealed_extents;
+                snap.extents_mutable += st.mutable_extents;
+                snap.extents_immutable += st.immutable_extents;
                 snap.extents_flushed += st.flushed_extents;
-                snap.extents_unflushed_sealed += st.unflushed_sealed_extents;
+                snap.extents_unflushed_sealed += st.unflushed_immutable_extents;
                 snap.extents_pool += st.pool_extents;
                 if st.backpressured {
                     snap.streams_backpressured += 1;
@@ -785,7 +788,7 @@ impl ExtentNodeStore {
                 }
                 let replica = self.primary_replica_at(*k, epoch)?;
                 let (extent_id, committed_offset) =
-                    stream.active_extent_quorum_progress(epoch, replica.is_standalone())?;
+                    stream.mutable_extent_quorum_progress(epoch, replica.is_standalone())?;
                 Some((*k, extent_id, committed_offset, epoch))
             })
             .collect()

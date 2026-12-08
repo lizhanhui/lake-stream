@@ -898,7 +898,7 @@ async fn deferred_successor_two_stage_grace_s3_escalation_and_proactive_resume()
 }
 
 #[tokio::test]
-async fn explicit_sm_seal_always_returns_extent_sealed_even_with_grace_enabled() {
+async fn explicit_sm_seal_always_returns_epoch_sealed_even_with_grace_enabled() {
     let mut store = ExtentNodeStore::new();
     store.set_backpressure_failover_grace(std::time::Duration::from_secs(30));
     let sid = register_stream(&store, 46, 1).await;

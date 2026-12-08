@@ -69,7 +69,7 @@ pub struct SealedOnlyStreamInfo {
     /// (e.g. `IsolateMode::Panic`), so reopening cannot resume in-place.
     pub epoch_sealed: bool,
     /// `true` iff this is an S3 stream with at least one unflushed `Sealed` extent.
-    pub has_sealed_s3: bool,
+    pub has_immutable_s3: bool,
     /// Seconds elapsed since the stream's latest extent seal/flush activity (or
     /// `stream.updated_at` if no extents exist).
     pub last_activity_age_secs: i64,

@@ -27,10 +27,10 @@ use crate::store::AppendJob;
 /// Per-stream resource breakdown returned by [`Stream::resource_stats`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamResourceStats {
-    pub active_extents: u64,
-    pub sealed_extents: u64,
+    pub mutable_extents: u64,
+    pub immutable_extents: u64,
     pub flushed_extents: u64,
-    pub unflushed_sealed_extents: u64,
+    pub unflushed_immutable_extents: u64,
     pub pool_extents: u64,
     pub arena_active_bytes: u64,
     pub arena_pool_bytes: u64,

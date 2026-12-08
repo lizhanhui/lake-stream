@@ -81,7 +81,7 @@ impl Stream {
     ///
     /// Used by `handle_append_batch_inner` to amortize `stream.inner.read()` from
     /// N lock acquisitions down to 1 across the entire batch.
-    pub fn with_active_extent<F, R>(&self, f: F) -> Result<R, StorageError>
+    pub fn with_mutable_extent<F, R>(&self, f: F) -> Result<R, StorageError>
     where
         F: FnOnce(&Extent) -> R,
     {
@@ -534,7 +534,7 @@ impl Stream {
         } else {
             extent.sealed_limit_end_offset().unwrap_or(local_end)
         };
-        if extent.is_sealed() && local_end < expected_end {
+        if extent.is_immutable() && local_end < expected_end {
             return Err(InternalSnafu {
                 message: format!(
                     "stream {}: extent {} replica incomplete (local_end={}, expected_end={})",

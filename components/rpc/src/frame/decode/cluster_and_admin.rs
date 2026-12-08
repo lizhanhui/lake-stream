@@ -141,9 +141,11 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 offset: Offset(m.offset()),
             }
         }
-        fb::Message::UpdateExtentSealed => {
-            let m = meta.message_as_update_extent_sealed().ok_or_else(missing)?;
-            VariableHeader::UpdateExtentSealed {
+        fb::Message::UpdateExtentImmutable => {
+            let m = meta
+                .message_as_update_extent_immutable()
+                .ok_or_else(missing)?;
+            VariableHeader::UpdateExtentImmutable {
                 request_id: m.request_id(),
                 stream_id: StreamId(m.stream_id()),
                 epoch: Epoch(m.epoch()),

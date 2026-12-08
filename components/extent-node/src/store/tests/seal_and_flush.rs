@@ -39,7 +39,7 @@ async fn seal_commit_corrects_higher_offset() {
         let guard = store.streams.pin();
         let stream = guard.get(&sid).unwrap();
         let sealed = stream
-            .with_extent(ExtentId(1), |ext| ext.is_sealed())
+            .with_extent(ExtentId(1), |ext| ext.is_immutable())
             .unwrap();
         assert!(sealed, "extent should still be sealed after SealCommit");
         // committed_offset is unchanged (5 records were written).
@@ -85,7 +85,7 @@ async fn seal_commit_seals_active_extent() {
         let guard = store.streams.pin();
         let stream = guard.get(&sid).unwrap();
         let sealed = stream
-            .with_extent(ExtentId(1), |ext| ext.is_sealed())
+            .with_extent(ExtentId(1), |ext| ext.is_immutable())
             .unwrap();
         assert!(sealed, "extent should be sealed after SealExtentNodeCommit");
         let count = stream

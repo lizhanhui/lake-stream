@@ -117,7 +117,7 @@ impl MetadataStore {
     ///   extent is a no-op (its `INSERT IGNORE` finds the row; its
     ///   `UPDATE ... WHERE state = Active` matches zero rows).
     /// - **`Active`**    → `UPDATE` to `Flushed`, set `end_offset` (may have been a
-    ///   stale placeholder) and backfill `sealed_at`.
+    ///   stale placeholder) and backfill `immutable_at`.
     /// - **`Sealed`**    → `UPDATE` to `Flushed` (the normal, in-order path).
     /// - **`Flushed`**   → idempotent no-op.
     ///
@@ -360,20 +360,20 @@ impl MetadataStore {
                 ExtentState::Immutable
             };
 
-            // Insert if not exists (populating sealed_at when already Sealed);
-            // on duplicate key, evaluate end_offset and sealed_at BEFORE updating
+            // Insert if not exists (populating immutable_at when already Sealed);
+            // on duplicate key, evaluate end_offset and immutable_at BEFORE updating
             // `state` because MySQL evaluates ON DUPLICATE KEY UPDATE assignments
             // left-to-right and later expressions observe the updated column value.
             sqlx::query(
-                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, sealed_at) \
+                "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, immutable_at) \
                  VALUES (?, ?, ?, ?, ?, ?, IF(? = 2, NOW(3), NULL)) \
                  ON DUPLICATE KEY UPDATE \
                    start_offset = IF(start_offset = 0 AND VALUES(start_offset) > 0, VALUES(start_offset), start_offset), \
                    end_offset = IF(state = 1 AND VALUES(state) = 2, VALUES(end_offset), end_offset), \
-                   sealed_at = IF( \
-                       (state = 1 AND VALUES(state) = 2) OR (VALUES(state) = 2 AND sealed_at IS NULL), \
+                   immutable_at = IF( \
+                       (state = 1 AND VALUES(state) = 2) OR (VALUES(state) = 2 AND immutable_at IS NULL), \
                        NOW(3), \
-                       sealed_at \
+                       immutable_at \
                    ), \
                    state = IF(state = 1 AND VALUES(state) = 2, VALUES(state), state)",
             )
@@ -417,7 +417,7 @@ impl MetadataStore {
     /// - Eligible rows:
     ///   - Any `Flushed` extent with `flushed_at < NOW(3) - INTERVAL retention_secs SECOND`
     ///   - For `StorageClass::Memory` streams, also any `Sealed` extent with
-    ///     `sealed_at < NOW(3) - INTERVAL retention_secs SECOND`
+    ///     `immutable_at < NOW(3) - INTERVAL retention_secs SECOND`
     /// - Never deletes a stream's latest (`MAX(extent_id)`) extent, even under `SealedOnly`
     ///   backpressure, so every stream keeps an anchor extent.
     /// - Stops at the first non-eligible extent in `extent_id ASC` order so retention GC
@@ -439,7 +439,7 @@ impl MetadataStore {
              FROM extent e \
              INNER JOIN stream s ON e.stream_id = s.stream_id \
              WHERE (e.state = ? AND e.flushed_at IS NOT NULL AND e.flushed_at < NOW(3) - INTERVAL ? SECOND) \
-                OR (s.storage_class = ? AND e.state = ? AND e.sealed_at IS NOT NULL AND e.sealed_at < NOW(3) - INTERVAL ? SECOND) \
+                OR (s.storage_class = ? AND e.state = ? AND e.immutable_at IS NOT NULL AND e.immutable_at < NOW(3) - INTERVAL ? SECOND) \
              LIMIT 64",
         )
         .bind(ExtentState::Flushed.as_u8())
@@ -517,7 +517,7 @@ impl MetadataStore {
             let prefix_rows = sqlx::query(
                 "SELECT extent_id, end_offset, state, \
                         IF(flushed_at IS NOT NULL AND flushed_at < NOW(3) - INTERVAL ? SECOND, 1, 0) AS flushed_expired, \
-                        IF(sealed_at IS NOT NULL AND sealed_at < NOW(3) - INTERVAL ? SECOND, 1, 0) AS sealed_expired \
+                        IF(immutable_at IS NOT NULL AND immutable_at < NOW(3) - INTERVAL ? SECOND, 1, 0) AS sealed_expired \
                  FROM extent \
                  WHERE stream_id = ? \
                  ORDER BY extent_id ASC \

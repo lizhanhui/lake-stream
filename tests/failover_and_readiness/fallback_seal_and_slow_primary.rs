@@ -790,7 +790,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
 
     // Verify zero unuploadable phantom extents exist in stale sealed scan across s_killed & s_slow.
     sleep(Duration::from_millis(20)).await;
-    let stale_all = meta.get_stale_sealed_extents(0).await.unwrap();
+    let stale_all = meta.get_stale_immutable_extents(0).await.unwrap();
     assert!(
         stale_all
             .iter()
