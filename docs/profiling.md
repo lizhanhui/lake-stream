@@ -349,3 +349,49 @@ Executed on `develop @ e51fb1f` across **6 TencentOS 4 (`glibc 2.38`) cloud VMs*
 3. **Cold-tier & metadata headroom:**
    - Concurrent cold-COS earliest scans achieved **`178–220k rec/s` (`174–215 MB/s`)** with `0` errors while live `188 MB/s` `RF = 3` produce+consume ran uninterrupted, and production-tuned MySQL `8.4.13` held flat at **`~3%` CPU / `661–672 MiB` RSS** with **`16 MiB`** `stream-manager` RSS throughout the entire 30-minute soak.
 
+---
+
+### 10.1 Un-Overloaded 30-Minute Run (`1.5 Gbps` NIC-Safe: `BENCH_PRODUCERS=2, BENCH_PIPELINE=96`)
+
+Because each cloud VM NIC is capped at **`1.5 Gbps` (`187.5 MB/s`)**, the `4 × 256` pipeline run above intentionally over-drove per-EN NICs (`160–302 MB/s`), inducing network queuing and `508 ms` avg / `12.08 s` p99 E2E latency. To measure true steady-state production latency without saturating the `1.5 Gbps` NIC cap, we re-ran the identical 30-minute (`1,800 s`) 6-host Tencent Cloud VPC + Tencent COS + MySQL `8.4.13` soak on `develop @ e51fb1f` with **`BENCH_PRODUCERS=2, BENCH_PIPELINE=96`** (`192` in-flight records vs. `1,024`).
+
+#### Throughput, Latency & Durability (`Overloaded` vs. `Un-Overloaded`)
+
+| Metric | Overloaded (`4 × 256`, >`1.5 Gbps`) | **Un-Overloaded (`2 × 96`, <`1.5 Gbps`)** |
+|---|---:|---:|
+| **Live Produce (30 min)** | `192,053 rec/s` (`187.55 MB/s`, `345.70M` recs) | **`72,542 rec/s`** (`70.84 MB/s`, **`130,574,962` recs / `124.5 GiB`**), **`0` errors / `0` reconn** |
+| **Produce Latency (`avg / p50 / p99 / p99.9`)** | `5.3 ms / 2.3 ms / 19.8 ms / 234.2 ms` | **`2.6 ms / 1.7 ms / 5.6 ms / 11.5 ms`** |
+| **Live Consume (30 min)** | `192,050 rec/s` (`0` errs) | **`72,541 rec/s`** (`70.84 MB/s`, **`130,574,347` recs**), **`0` errors / `0` reconn** |
+| **Consume Poll (`avg / p50 / p99 / p99.9`)** | `1.4 ms / 693 µs / 8.1 ms / 165.1 ms` | **`771 µs / 650 µs / 2.0 ms / 5.1 ms`** |
+| **Live E2E Latency (`avg / p50 / p99 / p99.9`)** | `508.1 ms / 5.8 ms / 12.08 s / 24.97 s` | **`3.3 ms / 2.5 ms / 6.7 ms / 48.0 ms`** (**`154×` lower avg, `1,800×` lower p99**) |
+| **Concurrent Cold-COS Scan (`t=10m`, 30 s)** | `178,138 rec/s` (`173.96 MB/s`) | **`199,870 rec/s`** (`195.19 MB/s`, `6.00M` recs, `poll avg 15.5 ms`, **`0` errs**) |
+| **Concurrent Cold-COS Scan (`t=20m`, 30 s)** | `220,238 rec/s` (`215.08 MB/s`) | **`205,089 rec/s`** (`200.28 MB/s`, `6.15M` recs, `poll avg 15.1 ms`, **`0` errs**) |
+| **Tencent COS Persistence** | `4,901` flushes (`avg 70,227` recs/ext) | **`1,330` COS objects (`avg 97,654` recs / `~98 MiB` raw per ext, `+39%` larger)**, **`0` COS errs** |
+| **Final Stream Epochs (`min..max`)** | `40..62` | **`3..20`** (`3–4×` fewer epoch transitions) |
+| **Topic & COS Cleanup** | `16.08 s` | **`16.08 s`** (`0` errors) |
+
+#### System Resource Usage Across 30 Minutes (Un-Overloaded Run, 6-Host 10-Second Samples)
+
+| Host / Role | `t = 5m` | `t = 10m` | `t = 15m` | `t = 20m` | `t = 25m` |
+|---|---|---|---|---|---|
+| **`zhanhuili.mgr`** (`4C 7.4G`) | `2.5%` CPU (`0.10c`), `2.7/0.3 MB/s` | `2.0%` CPU (`0.08c`), `2.0/0.2 MB/s` | `2.3%` CPU (`0.09c`), `2.7/0.3 MB/s` | `2.8%` CPU (`0.11c`), `1.3/0.2 MB/s` | `2.6%` CPU (`0.10c`), `3.0/0.3 MB/s` |
+| ↳ `stream-manager` | `0.00c` / `15 MiB` | `0.00c` / `15 MiB` | `0.00c` / `15 MiB` | `0.01c` / `16 MiB` | `0.01c` / `16 MiB` |
+| ↳ `mysqld` (`8.4.13`) | `1.9%` / `653 MiB` | `1.8%` / `654 MiB` | `1.8%` / `658 MiB` | `1.8%` / `663 MiB` | `1.8%` / `664 MiB` |
+| **`en-1`** (`2C 7.4G`) | `49.3%` CPU, `76/92 MB/s`; EN `0.42c/2.19 GiB` (`3.40 GiB` arena); Broker `0.47c/24 MiB` | `40.1%` CPU, `78/72 MB/s`; EN `0.32c/2.67 GiB` (`3.93 GiB` arena); Broker `0.37c/24 MiB` | `53.1%` CPU, `121/123 MB/s`; EN `0.46c/2.77 GiB` (`3.92 GiB` arena); Broker `0.48c/24 MiB` | `29.7%` CPU, `51/55 MB/s`; EN `0.22c/2.43 GiB` (`3.60 GiB` arena); Broker `0.24c/24 MiB` | `56.1%` CPU, `111/115 MB/s`; EN `0.48c/2.42 GiB` (`3.32 GiB` arena); Broker `0.51c/25 MiB` |
+| **`en-2`** (`2C 7.4G`) | `31.4%` CPU, `81/68 MB/s`; EN `0.37c/2.68 GiB` (`3.80 GiB` arena); Broker `0.18c/22 MiB` | `23.5%` CPU, `49/54 MB/s`; EN `0.26c/2.14 GiB` (`3.44 GiB` arena); Broker `0.14c/22 MiB` | `30.3%` CPU, `83/57 MB/s`; EN `0.34c/2.76 GiB` (`3.91 GiB` arena); Broker `0.19c/26 MiB` | `18.0%` CPU, `34/36 MB/s`; EN `0.17c/2.24 GiB` (`3.73 GiB` arena); Broker `0.10c/26 MiB` | `32.5%` CPU, `75/67 MB/s`; EN `0.36c/2.53 GiB` (`3.54 GiB` arena); Broker `0.19c/27 MiB` |
+| **`en-3`** (`2C 7.4G`) | `36.6%` CPU, `81/88 MB/s`; EN `0.31c/2.22 GiB` (`3.65 GiB` arena); Broker `0.33c/23 MiB` | `28.9%` CPU, `59/52 MB/s`; EN `0.27c/2.24 GiB` (`3.68 GiB` arena); Broker `0.24c/22 MiB` | `39.9%` CPU, `76/78 MB/s`; EN `0.35c/2.12 GiB` (`2.91 GiB` arena); Broker `0.33c/27 MiB` | `20.1%` CPU, `40/25 MB/s`; EN `0.15c/2.61 GiB` (`4.00 GiB` arena); Broker `0.16c/28 MiB` | `45.1%` CPU, `87/90 MB/s`; EN `0.41c/3.02 GiB` (`4.18 GiB` arena); Broker `0.39c/29 MiB` |
+| **`en-4`** (`2C 7.4G`) | `51.4%` CPU, `105/84 MB/s`; EN `0.38c/2.67 GiB` (`3.80 GiB` arena); Broker `0.54c/24 MiB` | `41.9%` CPU, `77/75 MB/s`; EN `0.31c/2.40 GiB` (`3.49 GiB` arena); Broker `0.42c/24 MiB` | `51.7%` CPU, `105/113 MB/s`; EN `0.38c/2.24 GiB` (`3.25 GiB` arena); Broker `0.55c/26 MiB` | `31.0%` CPU, `54/57 MB/s`; EN `0.23c/2.52 GiB` (`3.97 GiB` arena); Broker `0.27c/24 MiB` | `59.2%` CPU, `136/121 MB/s`; EN `0.46c/2.33 GiB` (`3.32 GiB` arena); Broker `0.61c/26 MiB` |
+| **`zhanhuili.client`** (`4C 7.4G`) | `24.6%` CPU (`0.87c/35 MiB`), `79/79 MB/s` | `16.7%` CPU (`0.61c/33 MiB`), `57/56 MB/s` | `23.9%` CPU (`0.85c/34 MiB`), `79/78 MB/s` | `13.3%` CPU (`0.46c/33 MiB`), `37/37 MB/s` | `28.9%` CPU (`0.96c/33 MiB`), `87/86 MB/s` |
+
+*(Peak per-EN NIC observed was `136 MB/s` = `1.09 Gbps`, well under the `1.5 Gbps` VM limit; `rcache` remained capped at `256–257 MiB` on all 4 ENs.)*
+
+#### Bottleneck Analysis (Un-Overloaded vs. Overloaded)
+
+1. **Network saturation was responsible for >99% of E2E tail latency in the overloaded run:**
+   - Once per-EN NIC traffic stayed below the `1.5 Gbps` (`187.5 MB/s`) VM ceiling (`34–136 MB/s` observed), **Produce p99 dropped from `19.8 ms` to `5.6 ms` (`p99.9 11.5 ms`)**, **Consume poll p99 dropped from `8.1 ms` to `2.0 ms` (`p99.9 5.1 ms`)**, and **live E2E latency collapsed from `508.1 ms` avg / `12.08 s` p99 down to `3.3 ms` avg / `2.5 ms` p50 / `6.7 ms` p99 / `48.0 ms` p99.9** across `130.57M` `RF = 3` cross-AZ records persisted to Tencent COS — proving the hot path adds sub-millisecond overhead on top of VPC RTT (`1.2 ms` client→broker + `0.24 ms` Primary→Secondary).
+   - Concurrent cold-COS earliest scan throughput also rose to **`199.9–205.1k rec/s` (`195–200 MB/s`)** with `0` errors because EN NICs had ample headroom for COS range reads alongside live ingest.
+2. **Isolating the remaining `ArenaBudget` (`5 GiB`) vs. `256 MiB` Secondary rollover bottleneck:**
+   - Even with **zero network saturation** (`18–59%` EN CPU, `< 1.1 Gbps` NIC), logs still showed occasional `ForwardInitExtent rejected: memory budget exceeded (capacity = 268435456)` on Secondaries when all 16 streams scaled up to `256 MiB` extents simultaneously (`12` replicas/EN × `256 MiB` × `2` = `6 GiB > 5 GiB`), accounting for the remaining `3..20` epoch transitions and brief throughput dips (`t = 1m, 7m, 20m`).
+   - This cleanly separates the two bottlenecks: **NIC saturation** caused the multi-second E2E latency tail, while **`ArenaBudget` vs. `max_extent_capacity` sizing** caused the remaining Secondary rollover rejections and `~98 MiB` (vs. `256 MiB`) average extent size. Sizing `max_extent_capacity <= max_memory_bytes / (2 × replicas_per_node)` (or dynamically capping `next_extent_capacity` on ExtentNode) will eliminate those remaining epoch transitions and allow steady `256 MiB` extents at `epoch = 1`.
+
+
