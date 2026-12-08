@@ -67,7 +67,7 @@ For Kafka's **first-match** `ListOffsets(timestamp)` semantics, `(first_timestam
 ### 3. Fix `ClusterClient::lookup_timestamp` `NeedSmFallback` Livelock
 In [`components/client/src/lib.rs`](../../components/client/src/lib.rs) (`ClusterClient::lookup_timestamp`, Active fallback branch):
 
-- When SM `seek_timestamp` has already proved no retained `Sealed`/`Flushed` extent `< extent_info.start_offset` matches `target_ts` and returns `ExtentState::Active`, pass `min_offset = seek_res.trim_offset.max(extent_info.start_offset)` to the Primary EN `LookupTimestamp` RPC.
+- When SM `seek_timestamp` has already proved no retained `Immutable`/`Flushed` extent `< extent_info.start_offset` matches `target_ts` and returns `ExtentState::Mutable`, pass `min_offset = seek_res.trim_offset.max(extent_info.start_offset)` to the Primary EN `LookupTimestamp` RPC.
 - Why this eliminates the livelock while staying race-safe:
   - Any evicted/prior-epoch extent strictly before `extent_info.start_offset` (including trimmed extents with higher `CreateTime` that inflated `evicted_max_timestamp_ms`) satisfies `end_offset <= min_offset`, so `latest_evicted_end_offset > min_offset` is `false` and Primary searches the active extent directly.
   - If an autonomous rollover + flush + eviction raced *after* SM answered (`extent_info` rolled over and evicted), `latest_evicted_end_offset > extent_info.start_offset`, so `NeedSmFallback` still fires and retries SM to read the newly flushed extent from S3.

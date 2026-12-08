@@ -1,11 +1,13 @@
 # Fix `heartbeat_checker` Premature `SealedOnly` Stream Reopen
 
+> **Status:** Implemented. Note: `ExtentState::{Active, Sealed, Flushed}` has since been renamed to `ExtentState::{Mutable, Immutable, Flushed}` (preserving DB integer codes `1`/`2`/`3`) to reserve "sealed" strictly for epochs (`stream.epoch_sealed`, `ErrorCode::EpochSealed`, `ErrorCode::SealRequired`).
+
 ## Root Cause
 
-In `components/stream-manager/src/heartbeat_checker.rs` (`:424-463`), the replica-liveness guard for `SweepReason::ReopenSealedOnly` only runs when `has_sealed == true` (an unflushed `Sealed` S3 extent exists):
+In `components/stream-manager/src/heartbeat_checker.rs` (`:424-463`), the replica-liveness guard for `SweepReason::ReopenSealedOnly` only ran when `has_sealed == true` (an unflushed `Immutable` S3 extent exists):
 
 - During healthy Primary Stage 1 backpressure (`SealedOnly` + `deferred_successor`), the Primary sends `UpdateExtentSealed(E1, new_extent_id = 0)` and then `UpdateExtentFlushed(E1)` ~500 ms later once the S3/COS `PUT` finishes.
-- The moment `E1` flips from `Sealed` to `Flushed`, `has_sealed` becomes `false`.
+- The moment `E1` flips from `Immutable` to `Flushed`, `has_sealed` becomes `false`.
 - `heartbeat_checker` (running every 3 s) skips the replica-liveness guard and calls `seal_and_advance_epoch_planned` against the healthy Primary while `try_resume_deferred_successors_after_flush` / `UpdateExtentSealed(E2)` is in flight — bumping the epoch, resetting extent capacity to `8 MiB`, and triggering MySQL `1213` deadlocks (`prune superseded non-flushed extents in sealed epoch`).
 
 At the same time, `IsolateMode::Panic` (`seal_epoch_only`) followed by `UnisolateNode` on the same nodes (`tests/node_isolation/panic_isolation_and_lsctl.rs:341`, `tests/node_isolation/quorum_and_reexpand.rs:431`) also produces `has_sealed == false` with healthy replicas and **must** reopen immediately (`< 5 s`), because StreamManager explicitly fenced that epoch.

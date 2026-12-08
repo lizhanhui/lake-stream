@@ -34,6 +34,7 @@ flowchart TD
 ### 2. Zero-Hot-Path-Overhead Stall Detection on ExtentNode
 - `components/extent-node/src/ack_queue.rs`:
   - Add `stall_observed_at: [Option<(u64, Instant)>; MAX_SECONDARIES]` to `AckQueueInner`, reset in `activate` and `fail_all_pending` (untouched on `enqueue`, `update_watermark`, and `drain_quorum` — 0 ns hot-path cost).
+  - Add `AckQueueInner::drain_quorum_with_max_expired()` and `AckQueueInner::lagging_secondaries(num_secondaries, min_offset)` so `ExtentNodeStore::expire_pending_acks` emits typed `ErrorCode::ReplicationTimeout (10)` and triggers immediate `UrgentHealEvent::QuorumTimeout` for **any** replicated stream (`RF >= 2`, including `RF >= 3` when multiple secondaries quarantine simultaneously and freeze write quorum).
   - Add `AckQueue::detect_stalled_secondaries(&self, epoch: Epoch, num_secondaries: usize, grace: Duration) -> SmallVec<[u8; 4]>`:
     - Return empty immediately if `!self.is_active_at(epoch)` or `num_secondaries <= inner.required_acks as usize` (`RF < 3`).
     - Read `let Some(q) = inner.quorum_offset() else { return empty };`.
@@ -64,7 +65,8 @@ flowchart TD
     - **Case 1 (`N > RF` / spare node exists):** Count strictly-`Alive`, non-suspect nodes not in `stalled_addrs`. If `>= configured_rf`, call `seal_and_advance_epoch_with_mode(stream_id, epoch, SealMode::PlannedEvacuation, &valid_stalled)` so Allocator replaces the stalled Secondary cleanly (healing asymmetric partitions and pre-HB-expiry dead peers immediately).
     - **Case 2 (`N == RF` / no spare node):** Check whether at least one stalled Secondary is strictly `NodeState::Alive` with matching incarnation AND passes a `150 ms` TCP reachability probe (`is_alive_peer_reachable_cached`).
       - If reachable (quarantined Secondary): call `seal_and_advance_epoch_with_mode(stream_id, epoch, SealMode::PlannedEvacuation, &[])` to bump `Epoch(E) -> Epoch(E+1)` and clear quarantine via `RegisterExtent` in 1 RTT.
-      - If not reachable (or `Dead` / `Draining` / stale incarnation, e.g., Model 1 rolling restart): mark unreachable `Alive` nodes suspect and return `HealReplicaAction::SkippedNoSpare` without sealing — preserving 0-bump rolling restarts of arbitrary length.
+      - Else if write quorum is actively lost (`replicas.len() - valid_stalled.len() < quorum`) and `>= quorum` reachable non-stalled `Alive` nodes exist: allow `HealPlan::Replace` (excluding `valid_stalled`) so wedged `RF >= 3` streams recover immediately.
+      - Else (minority `Dead` / `Draining` / unreachable peer where quorum remains intact, e.g., Model 1 rolling restart): mark unreachable `Alive` nodes suspect and return `HealReplicaAction::SkippedNoSpare` without sealing — preserving 0-bump rolling restarts of arbitrary length.
 - `components/stream-manager/src/metrics.rs`:
   - Export `sm_replica_heals_ok_total`, `sm_replica_heals_skipped_total`, and `sm_replica_heals_err_total` in Prometheus and OTLP.
 

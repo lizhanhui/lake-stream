@@ -726,7 +726,7 @@ FlatBuffers Message::UpdateExtentAck (flags=0x01):
 FlatBuffers Message::UpdateExtentError (flags=0x80):
   request_id   : uint32    -- echoes request_id
   stream_id    : uint32    -- target stream
-  error_code   : ErrorCode -- UnknownStream, EpochStale, InternalError, ...
+  error_code   : ErrorCode -- Ok(0), UnknownStream(1), InvalidOffset(2), EpochSealed(3), InternalError(4), EpochStale(5), NotPrimary(6), OutOfOrderSequence(7), InvalidProducerEpoch(8), UnknownProducerId(9), ReplicationTimeout(10), InvalidRequest(11), PayloadTooLarge(12), ResourceExhausted(13), NodeShuttingDown(14), UnknownNode(15), SealRequired(16)
 ```
 
 ##### 0x19 REPORT_EXTENTS (Stream Manager <-> Extent Node)
@@ -1004,7 +1004,7 @@ table ExtentInfo {
     extent_id: uint32;
     start_offset: uint64;
     end_offset: uint64;
-    state: ExtentState = Unspecified;  // 0=Unspecified, 1=Active, 2=Sealed, 3=Flushed
+    state: ExtentState = Unspecified;  // 0=Unspecified, 1=Mutable, 2=Immutable, 3=Flushed
     epoch: uint32;
     replicas: [ReplicaDetail];
     s3_key: string;    // canonical S3 object key when state == Flushed (omitted if absent)
