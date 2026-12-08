@@ -27,7 +27,7 @@ use crate::codec::{
     ProtocolVersion, reason, write_packet_with_policy,
 };
 use crate::retained::RetainedStore;
-use crate::store::{DurableSub, InflightOut, MqttStateStore};
+use crate::store::{DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore};
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 use crate::tailer::StreamOffsetWindow;
 use crate::will::WillCoordinator;
@@ -268,6 +268,65 @@ pub async fn serve_mqtt_connection(
     let client_id = assigned_client_id
         .clone()
         .unwrap_or_else(|| connect.client_id.clone());
+
+    // MQTT-015: Reject overlong client_id (> VARBINARY(255)) with protocol-specific CONNACK
+    // before touching SQL so MySQL strict mode does not surface a generic error.
+    if client_id.len() > MAX_CLIENT_ID_BYTES {
+        let rc = if version == ProtocolVersion::V5 {
+            reason::CLIENT_IDENTIFIER_NOT_VALID
+        } else {
+            0x02 // MQTT 3.1.1: Identifier Rejected
+        };
+        let _ = write_packet_with_policy(
+            &mut writer,
+            version,
+            &Packet::ConnAck(ConnAckPacket {
+                session_present: false,
+                reason_code: rc,
+                reason_string: Some(format!(
+                    "client identifier exceeds maximum length of {MAX_CLIENT_ID_BYTES} bytes"
+                )),
+                ..Default::default()
+            }),
+            connect.request_problem_information,
+            connect.maximum_packet_size,
+        )
+        .await;
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+
+    // MQTT-015: Reject invalid or overlong Will topic (> VARBINARY(512)) before lease acquire.
+    if let Some(ref w) = connect.will
+        && (w.topic.len() > MAX_TOPIC_BYTES
+            || broker_core::routing::validate_concrete_topic(&w.topic).is_err())
+    {
+        if version == ProtocolVersion::V5 {
+            let _ = write_packet_with_policy(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: reason::TOPIC_NAME_INVALID,
+                    reason_string: Some(format!(
+                        "will topic invalid or exceeds maximum length of {MAX_TOPIC_BYTES} bytes"
+                    )),
+                    ..Default::default()
+                }),
+                connect.request_problem_information,
+                connect.maximum_packet_size,
+            )
+            .await;
+        }
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let lease_res = match acquire_session_lease(&rt, &client_id, conn_id, &connect).await {

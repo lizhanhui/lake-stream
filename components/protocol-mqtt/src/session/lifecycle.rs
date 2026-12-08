@@ -1,12 +1,13 @@
 //! Session lease acquisition, persistent session restore, monotonic cursor flush, and disconnect teardown.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broker_core::errors::BrokerError;
 use broker_core::record_batch::MqttRecordMeta;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use common::types::StreamId;
+use log::warn;
 use tokio::sync::mpsc;
 
 use crate::codec::{
@@ -17,6 +18,8 @@ use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 use crate::tailer::replay_stream_for_session;
 
 use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, SessionState};
+
+const MAX_DISCONNECT_RETRIES: usize = 8;
 
 pub(super) async fn acquire_session_lease(
     rt: &MqttRuntime,
@@ -230,12 +233,6 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
     let drained: Vec<(StreamId, u64)> = state.pending_cursors.drain().collect();
     state.pending_cursor_acks = 0;
 
-    if let Ok(Some(lease)) = rt.store.load_session(&state.client_id).await
-        && lease.session_epoch != state.session_epoch
-    {
-        return;
-    }
-
     let now_ms = unix_now_ms();
     let mut batch = Vec::with_capacity(drained.len());
     for (sid, ack_offset) in drained {
@@ -243,17 +240,45 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
         if ack_offset <= known {
             continue;
         }
-        state.known_cursors.insert(sid, ack_offset);
         batch.push((sid, ack_offset));
     }
-    if !batch.is_empty() {
-        let _ = rt
-            .store
-            .upsert_cursors_monotonic(&state.client_id, &batch, now_ms)
-            .await;
+    if batch.is_empty() {
+        return;
+    }
+
+    // MQTT-013: Lock `broker_mqtt_session` and verify `session_epoch` inside the cursor upsert
+    // transaction; on epoch mismatch, drop pending cursors without mutating the newer session.
+    match rt
+        .store
+        .upsert_cursors_monotonic(&state.client_id, state.session_epoch, &batch, now_ms)
+        .await
+    {
+        Ok(true) => {
+            for (sid, ack_offset) in batch {
+                state.known_cursors.insert(sid, ack_offset);
+            }
+        }
+        Ok(false) => {
+            // Session was taken over; discard pending cursors.
+        }
+        Err(e) => {
+            warn!(
+                "failed to flush {} MQTT cursor(s) for '{}' (will retry): {e}",
+                batch.len(),
+                state.client_id
+            );
+            for (sid, ack_offset) in batch {
+                let entry = state.pending_cursors.entry(sid).or_insert(0);
+                if ack_offset > *entry {
+                    *entry = ack_offset;
+                }
+            }
+        }
     }
 }
 
+/// Transition the session to disconnected in MySQL, retrying transient failures so the session
+/// is never left `connected = 1` with an unscheduled Will (`MQTT-011`).
 pub(super) async fn cleanup_disconnect(
     rt: &MqttRuntime,
     client_id: &str,
@@ -261,23 +286,54 @@ pub(super) async fn cleanup_disconnect(
     session_expiry_secs: u32,
     clean_disconnect: bool,
 ) {
-    let now_ms = unix_now_ms();
-    let fire_will_immediately = match rt
-        .store
-        .disconnect_session(
-            client_id,
-            session_epoch,
-            session_expiry_secs,
-            clean_disconnect,
-            now_ms,
-        )
-        .await
-    {
-        Ok(DisconnectOutcome::Updated {
-            fire_will_immediately,
-        }) => fire_will_immediately,
-        Ok(DisconnectOutcome::EpochMismatch) | Err(_) => return,
-    };
+    let mut fire_will_immediately = false;
+    let mut committed = false;
+
+    for attempt in 0..MAX_DISCONNECT_RETRIES {
+        let now_ms = unix_now_ms();
+        match rt
+            .store
+            .disconnect_session(
+                client_id,
+                session_epoch,
+                session_expiry_secs,
+                clean_disconnect,
+                now_ms,
+            )
+            .await
+        {
+            Ok(DisconnectOutcome::Updated {
+                fire_will_immediately: immediate,
+            }) => {
+                fire_will_immediately = immediate;
+                committed = true;
+                break;
+            }
+            Ok(DisconnectOutcome::EpochMismatch) => {
+                // Another connection legitimately took over this ClientID.
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    "disconnect_session failed for '{client_id}' (attempt {}/{}): {e}",
+                    attempt + 1,
+                    MAX_DISCONNECT_RETRIES
+                );
+                if attempt + 1 < MAX_DISCONNECT_RETRIES {
+                    let backoff_ms = 50u64 * (1u64 << attempt.min(3));
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+            }
+        }
+    }
+
+    if !committed {
+        warn!(
+            "disconnect_session exhausted retries for '{client_id}' (epoch={session_epoch}); \
+             orphan recovery will reconcile when broker restarts or expires"
+        );
+        return;
+    }
 
     let mut will_pending = false;
     if fire_will_immediately

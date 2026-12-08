@@ -142,45 +142,78 @@ impl WillCoordinator {
     }
 
     /// Trigger dead-broker orphan sweep for `(dead_broker_id, dead_incarnation)`.
+    ///
+    /// Retries any clients that hit transient SQL/lock errors until recovery commits or the
+    /// locked row confirms the session is no longer owned by the dead incarnation (MQTT-011).
     pub async fn sweep_dead_broker(&self, dead_broker_id: i32, dead_incarnation: u64) {
-        let Ok(client_ids) = self
+        let mut pending = match self
             .store
             .list_connected_sessions_by_broker(dead_broker_id, dead_incarnation)
             .await
-        else {
-            return;
+        {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => return,
+            Err(e) => {
+                warn!(
+                    "failed to list orphaned MQTT sessions for dead broker={} incarnation={}: {e}",
+                    dead_broker_id, dead_incarnation
+                );
+                return;
+            }
         };
-        if client_ids.is_empty() {
-            return;
-        }
         info!(
             "sweeping {} orphaned MQTT session(s) from dead broker={} incarnation={}",
-            client_ids.len(),
+            pending.len(),
             dead_broker_id,
             dead_incarnation
         );
-        let now_ms = unix_now_ms();
-        for client_id in client_ids {
-            match self
-                .store
-                .recover_orphaned_session(&client_id, dead_broker_id, dead_incarnation, now_ms)
-                .await
-            {
-                Ok(Some(outcome)) if outcome.fire_will_immediately => {
-                    if let Err(e) = self
-                        .fire_will_if_epoch_matches(&client_id, outcome.session_epoch)
-                        .await
-                    {
+        const MAX_SWEEP_PASSES: usize = 8;
+        for pass in 0..MAX_SWEEP_PASSES {
+            if pending.is_empty() {
+                break;
+            }
+            let now_ms = unix_now_ms();
+            let mut failed = Vec::new();
+            for client_id in pending {
+                match self
+                    .store
+                    .recover_orphaned_session(&client_id, dead_broker_id, dead_incarnation, now_ms)
+                    .await
+                {
+                    Ok(Some(outcome)) if outcome.fire_will_immediately => {
+                        if let Err(e) = self
+                            .fire_will_if_epoch_matches(&client_id, outcome.session_epoch)
+                            .await
+                        {
+                            warn!(
+                                "immediate orphan will fire for '{client_id}' failed (will retry via due sweep): {e}"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
                         warn!(
-                            "immediate orphan will fire for '{client_id}' failed (will retry): {e}"
+                            "failed to recover orphaned MQTT session '{client_id}' (pass {}): {e}",
+                            pass + 1
                         );
+                        failed.push(client_id);
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("failed to recover orphaned MQTT session '{client_id}': {e}");
-                }
             }
+            pending = failed;
+            if !pending.is_empty() && pass + 1 < MAX_SWEEP_PASSES {
+                let backoff_ms = 50u64 * (1u64 << pass.min(4));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+        }
+        if !pending.is_empty() {
+            warn!(
+                "{} orphaned MQTT session(s) from dead broker={} incarnation={} still unrecovered after {} passes",
+                pending.len(),
+                dead_broker_id,
+                dead_incarnation,
+                MAX_SWEEP_PASSES
+            );
         }
     }
 

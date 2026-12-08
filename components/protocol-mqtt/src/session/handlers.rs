@@ -14,7 +14,10 @@ use crate::codec::{
     AckPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, SubAckPacket,
     SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason, write_packet_with_policy,
 };
-use crate::store::{DurableSub, InflightIn, InflightOut, InflightStep};
+use crate::store::{
+    DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
+    Qos2DeleteOutcome, Qos2ReserveOutcome,
+};
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
@@ -83,12 +86,14 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     return InboundAction::CloseAbrupt;
                 }
             }
-            if validate_concrete_topic(&p.topic).is_err() {
+            if p.topic.len() > MAX_TOPIC_BYTES || validate_concrete_topic(&p.topic).is_err() {
                 if let Some(pid) = p.packet_id {
                     let ack = AckPacket {
                         packet_id: pid,
                         reason_code: reason::TOPIC_NAME_INVALID,
-                        reason_string: Some(format!("invalid topic name '{}'", p.topic)),
+                        reason_string: Some(format!(
+                            "invalid or overlong topic name (max {MAX_TOPIC_BYTES} bytes)"
+                        )),
                     };
                     let resp = if p.qos == QoS::AtLeastOnce {
                         Packet::PubAck(ack)
@@ -229,81 +234,93 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                 }
                 QoS::ExactlyOnce => {
                     let pid = p.packet_id.unwrap_or(1);
-                    // MQTT-009: Check dedup marker with explicit error propagation, and reserve
-                    // the dedup marker BEFORE appending so a failed SQL write never causes a
-                    // duplicate LakeStream append on retry.
-                    let (rc, reason_str) = match rt.store.get_qos2_in(&state.client_id, pid).await {
+                    // MQTT-009 / MQTT-012 / MQTT-013: Atomically fence on `session_epoch` and
+                    // reserve the dedup marker with a plain `INSERT` BEFORE appending so a failed
+                    // SQL write, duplicate packet ID (`1062`), or kicked zombie session can never
+                    // clobber an existing marker or cause a duplicate LakeStream append.
+                    let (rc, reason_str) = match rt
+                        .store
+                        .reserve_qos2_in(&state.client_id, state.session_epoch, pid)
+                        .await
+                    {
                         Err(e) => {
-                            warn!("mqtt QoS 2 dedup get failed for '{}': {e}", state.client_id);
+                            warn!("mqtt QoS 2 dedup marker reserve failed: {e}");
                             (
                                 reason::UNSPECIFIED_ERROR,
-                                Some(format!("QoS 2 deduplication lookup failed: {e}")),
+                                Some(format!("QoS 2 deduplication write failed: {e}")),
                             )
                         }
-                        Ok(Some(_)) => (reason::SUCCESS, None),
-                        Ok(None) => {
-                            if let Err(e) = rt
-                                .store
-                                .insert_qos2_in_pending(&state.client_id, pid, state.session_epoch)
+                        Ok(Qos2ReserveOutcome::EpochMismatch) => {
+                            return InboundAction::CloseAbrupt;
+                        }
+                        Ok(Qos2ReserveOutcome::AlreadyExists) => (reason::SUCCESS, None),
+                        Ok(Qos2ReserveOutcome::Reserved) => {
+                            let topic_for_ret = p.topic.clone();
+                            let payload_for_ret = p.payload.clone();
+                            let meta_for_ret = meta.clone();
+                            match rt
+                                .ctx
+                                .publish_router
+                                .publish_mqtt(MqttPublishInput {
+                                    topic: p.topic,
+                                    payload: p.payload,
+                                    meta,
+                                })
                                 .await
                             {
-                                warn!("mqtt QoS 2 dedup marker insert failed: {e}");
-                                (
-                                    reason::UNSPECIFIED_ERROR,
-                                    Some(format!("QoS 2 deduplication write failed: {e}")),
-                                )
-                            } else {
-                                let topic_for_ret = p.topic.clone();
-                                let payload_for_ret = p.payload.clone();
-                                let meta_for_ret = meta.clone();
-                                match rt
-                                    .ctx
-                                    .publish_router
-                                    .publish_mqtt(MqttPublishInput {
-                                        topic: p.topic,
-                                        payload: p.payload,
-                                        meta,
-                                    })
-                                    .await
-                                {
-                                    Ok(outcome) => {
-                                        let final_marker = InflightIn {
-                                            stream_id: outcome
-                                                .canonical_stream_id
-                                                .unwrap_or(StreamId(0)),
-                                            offset: outcome.canonical_offset.unwrap_or(0),
-                                            session_epoch: state.session_epoch,
-                                        };
-                                        let _ = rt
-                                            .store
-                                            .update_qos2_in(&state.client_id, pid, final_marker)
-                                            .await;
-                                        if p.retain
-                                            && let Err(e) = rt
-                                                .retained
-                                                .put_or_delete(
-                                                    &topic_for_ret,
-                                                    payload_for_ret,
-                                                    meta_for_ret,
-                                                )
-                                                .await
-                                        {
-                                            warn!(
-                                                "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
-                                            );
-                                        }
-                                        (reason::SUCCESS, None)
-                                    }
-                                    Err(e) => {
-                                        // Roll back pending dedup marker because append did not succeed.
-                                        let _ =
-                                            rt.store.delete_qos2_in(&state.client_id, pid).await;
-                                        warn!("mqtt QoS 2 publish failed: {e}");
-                                        (
-                                            reason::UNSPECIFIED_ERROR,
-                                            Some(format!("publish failed: {e}")),
+                                Ok(outcome) => {
+                                    let final_marker = InflightIn {
+                                        stream_id: outcome
+                                            .canonical_stream_id
+                                            .unwrap_or(StreamId(0)),
+                                        offset: outcome.canonical_offset.unwrap_or(0),
+                                        session_epoch: state.session_epoch,
+                                    };
+                                    match rt
+                                        .store
+                                        .commit_qos2_in(
+                                            &state.client_id,
+                                            state.session_epoch,
+                                            pid,
+                                            final_marker,
                                         )
+                                        .await
+                                    {
+                                        Ok(false) => {
+                                            return InboundAction::CloseAbrupt;
+                                        }
+                                        Err(e) => {
+                                            warn!("mqtt QoS 2 dedup commit failed: {e}");
+                                        }
+                                        Ok(true) => {}
                                     }
+                                    if p.retain
+                                        && let Err(e) = rt
+                                            .retained
+                                            .put_or_delete(
+                                                &topic_for_ret,
+                                                payload_for_ret,
+                                                meta_for_ret,
+                                            )
+                                            .await
+                                    {
+                                        warn!(
+                                            "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
+                                        );
+                                    }
+                                    (reason::SUCCESS, None)
+                                }
+                                Err(e) => {
+                                    // Roll back pending dedup marker because append did not succeed.
+                                    let _ = rt
+                                        .store
+                                        .delete_qos2_in(&state.client_id, state.session_epoch, pid)
+                                        .await;
+                                    warn!("mqtt QoS 2 publish failed: {e}");
+                                    (
+                                        reason::UNSPECIFIED_ERROR,
+                                        Some(format!("publish failed: {e}")),
+                                    )
                                 }
                             }
                         }
@@ -333,10 +350,19 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
         Packet::PubRec(a) => {
             if let Some(inf) = state.inflight_out.get_mut(&a.packet_id) {
                 inf.step = InflightStep::PubrelSent;
-                let _ = rt
-                    .store
-                    .upsert_inflight_out(&state.client_id, a.packet_id, inf)
-                    .await;
+                if matches!(
+                    rt.store
+                        .upsert_inflight_out(
+                            &state.client_id,
+                            state.session_epoch,
+                            a.packet_id,
+                            inf
+                        )
+                        .await,
+                    Ok(false)
+                ) {
+                    return InboundAction::CloseAbrupt;
+                }
             }
             if send_session_packet(
                 writer,
@@ -355,11 +381,17 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubRel(a) => {
-            let existed = rt
+            let existed = match rt
                 .store
-                .delete_qos2_in(&state.client_id, a.packet_id)
+                .delete_qos2_in(&state.client_id, state.session_epoch, a.packet_id)
                 .await
-                .unwrap_or(false);
+            {
+                Ok(Qos2DeleteOutcome::Deleted) => true,
+                Ok(Qos2DeleteOutcome::NotFound) | Err(_) => false,
+                Ok(Qos2DeleteOutcome::EpochMismatch) => {
+                    return InboundAction::CloseAbrupt;
+                }
+            };
             let (rc, reason_str) = if existed || state.version == ProtocolVersion::V311 {
                 (reason::SUCCESS, None)
             } else {
@@ -415,15 +447,24 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
         let now_ms = unix_now_ms();
         let _ = rt
             .store
-            .upsert_share_cursor(&group, &filter, sid, off + 1, now_ms)
+            .upsert_share_cursor(
+                &state.client_id,
+                state.session_epoch,
+                &group,
+                &filter,
+                sid,
+                off + 1,
+                now_ms,
+            )
             .await;
     }
     if let Some(inf) = state.inflight_out.remove(&packet_id) {
-        let _ = rt
+        let still_owner = rt
             .store
-            .delete_inflight_out(&state.client_id, packet_id)
-            .await;
-        if let Some(sid) = inf.stream_id {
+            .delete_inflight_out(&state.client_id, state.session_epoch, packet_id)
+            .await
+            .unwrap_or(true);
+        if still_owner && let Some(sid) = inf.stream_id {
             record_cursor_advance(rt, state, sid, inf.offset + 1).await;
         }
     }
@@ -449,8 +490,27 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     let mut persist_filter_floors: Vec<(String, StreamId, u64, u64)> = Vec::new();
 
     for f in pkt.filters {
+        // MQTT-015: Reject overlong topic filter or share group before touching SQL.
+        if f.filter.len() > MAX_TOPIC_BYTES {
+            reason_codes.push(if state.version == ProtocolVersion::V5 {
+                reason::TOPIC_FILTER_INVALID
+            } else {
+                0x80
+            });
+            continue;
+        }
         let is_shared = match parse_shared_subscription(&f.filter) {
-            Ok(Some(_)) => true,
+            Ok(Some((group, inner))) => {
+                if group.len() > MAX_SHARE_GROUP_BYTES || inner.len() > MAX_TOPIC_BYTES {
+                    reason_codes.push(if state.version == ProtocolVersion::V5 {
+                        reason::TOPIC_FILTER_INVALID
+                    } else {
+                        0x80
+                    });
+                    continue;
+                }
+                true
+            }
             Ok(None) => {
                 if TopicFilter::parse(&f.filter).is_err() {
                     reason_codes.push(if state.version == ProtocolVersion::V5 {
@@ -606,6 +666,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             .store
             .persist_subscribe_batch(
                 &state.client_id,
+                state.session_epoch,
                 &persist_subs,
                 &persist_cursors,
                 &persist_filter_floors,
@@ -665,6 +726,14 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
     let mut deleted_filters = Vec::new();
     for f in pkt.filters {
+        if f.len() > MAX_TOPIC_BYTES {
+            reason_codes.push(if state.version == ProtocolVersion::V5 {
+                reason::TOPIC_FILTER_INVALID
+            } else {
+                reason::NO_SUBSCRIPTION_EXISTED
+            });
+            continue;
+        }
         let existed_local = rt.local_subs.unsubscribe(&state.client_id, &f);
         let existed_known = state.known_filters.remove(&f).is_some();
         if existed_local || existed_known {
@@ -677,7 +746,7 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
     if !deleted_filters.is_empty() {
         let _ = rt
             .store
-            .delete_subscriptions(&state.client_id, &deleted_filters)
+            .delete_subscriptions(&state.client_id, state.session_epoch, &deleted_filters)
             .await;
     }
     send_session_packet(
@@ -729,7 +798,7 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
             let _ = rt
                 .store
-                .upsert_inflight_out(&state.client_id, pid, &inf)
+                .upsert_inflight_out(&state.client_id, state.session_epoch, pid, &inf)
                 .await;
         }
         if let (Some((group, filter)), Some((sid, off))) =
