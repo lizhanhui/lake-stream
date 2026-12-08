@@ -31,6 +31,7 @@ pub async fn clean_database(mysql_url: &str) -> MetadataStore {
         "broker_mqtt_cursor",
         "broker_mqtt_subscription",
         "broker_mqtt_session",
+        "broker_shared_sub_route",
         "broker_sub_route",
         "broker_atg_stream",
         "broker_atg_branch",

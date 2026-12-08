@@ -6,6 +6,9 @@ use serde::Deserialize;
 
 pub const DEFAULT_KAFKA_PORT: u16 = 9092;
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
+pub const DEFAULT_MQTT_TLS_PORT: u16 = 8883;
+pub const DEFAULT_MQTT_WS_PORT: u16 = 80;
+pub const DEFAULT_MQTT_WSS_PORT: u16 = 443;
 pub const DEFAULT_MESH_PORT: u16 = 9093;
 pub const DEFAULT_BROKER_HEALTH_PORT: u16 = 9812;
 pub const DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
@@ -109,6 +112,54 @@ pub struct BrokerConfig {
     pub mqtt_max_packet_bytes: usize,
     /// Default MQTT v5 `Receive Maximum` advertised in `CONNACK`.
     pub mqtt_default_receive_maximum: u16,
+    /// MQTT v5 `Topic Alias Maximum` advertised by the server in `CONNACK` (`0` disables inbound aliases).
+    pub mqtt_topic_alias_maximum: u16,
+    /// Optional MQTT v5 `Server Keep Alive` override (seconds) returned in `CONNACK` (`0x13`).
+    pub mqtt_server_keep_alive_secs: Option<u16>,
+    /// Optional server-side upper cap on MQTT v5 `Session Expiry Interval` (seconds, `0x11` in `CONNACK`).
+    pub mqtt_max_session_expiry_secs: Option<u32>,
+    /// Highest QoS supported by the MQTT broker (`0`, `1`, or `2`; advertises `0x24` when `< 2`).
+    pub mqtt_max_qos: u8,
+    /// Whether retained messages are supported (`0x25` in `CONNACK`; `false` rejects with `0x9A`).
+    pub mqtt_retain_available: bool,
+    /// Whether wildcard subscriptions (`+`/`#`) are supported (`0x28`; `false` rejects with `0xA2`).
+    pub mqtt_wildcard_sub_available: bool,
+    /// Whether MQTT v5 Subscription Identifiers are supported (`0x29`; `false` rejects with `0xA1`).
+    pub mqtt_sub_id_available: bool,
+    /// Whether `$share/{group}/{filter}` subscriptions are supported (`0x2A`; `false` rejects with `0x9E`).
+    pub mqtt_shared_sub_available: bool,
+    /// Optional MQTT v5 `Response Information` (`0x1A`) returned in `CONNACK` when client requests `0x19 = 1`.
+    pub mqtt_response_information: Option<String>,
+    /// Validate that PUBLISH payloads with `Payload Format Indicator = 1` are well-formed UTF-8 (`0x99`).
+    pub mqtt_validate_utf8_payload: bool,
+    /// Reject disallowed Unicode control characters and non-characters in MQTT strings (§1.5.4 / §5.4.9).
+    pub mqtt_reject_disallowed_unicode: bool,
+    /// Optional MQTT v5 `Server Reference` (`0x1C`) to redirect incoming clients (`0x9C` / `0x9D`).
+    pub mqtt_server_reference: Option<String>,
+    /// When `mqtt_server_reference` is set, use `0x9D Server moved` (permanent) instead of `0x9C Use another server`.
+    pub mqtt_redirect_permanent: bool,
+    /// Periodic `$SYS/broker/*` telemetry publish interval in seconds (`0` = disabled).
+    pub mqtt_sys_topic_interval_secs: u64,
+    /// Explicit override for MQTT TLS (`mqtts://`) listener (`None` = auto-enabled when cert+key are set).
+    pub mqtt_tls_enabled: Option<bool>,
+    /// MQTT TLS / mTLS TCP listener port (IANA default `8883`, configurable).
+    pub mqtt_tls_port: u16,
+    /// Path to PEM server certificate chain for MQTT TLS / WSS (injected via secret mount).
+    pub mqtt_tls_cert_path: Option<String>,
+    /// Path to PEM server private key for MQTT TLS / WSS (injected via secret mount).
+    pub mqtt_tls_key_path: Option<String>,
+    /// Optional PEM CA bundle path for mTLS client certificate verification.
+    pub mqtt_tls_ca_path: Option<String>,
+    /// Require a valid client certificate (mTLS) on MQTT TLS / WSS listeners when CA path is set.
+    pub mqtt_tls_require_client_cert: bool,
+    /// Enable plaintext MQTT over WebSocket (`ws://`) listener (disabled by default).
+    pub mqtt_ws_enabled: bool,
+    /// Plaintext MQTT over WebSocket (`ws://`) listener port (default `80`, configurable).
+    pub mqtt_ws_port: u16,
+    /// Explicit override for MQTT over WSS (`wss://`) listener (`None` = auto-enabled when cert+key are set).
+    pub mqtt_wss_enabled: Option<bool>,
+    /// MQTT over WebSocket Secure (`wss://`) listener port (default `443`, configurable).
+    pub mqtt_wss_port: u16,
     /// Allow anonymous connections across Kafka and MQTT listeners when no external user
     /// authenticator is configured (explicit credentials are still rejected until a user
     /// authenticator is installed).
@@ -184,6 +235,30 @@ impl Default for BrokerConfig {
             group_initial_rebalance_delay_ms: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
             mqtt_max_packet_bytes: DEFAULT_MQTT_MAX_PACKET_BYTES,
             mqtt_default_receive_maximum: DEFAULT_MQTT_RECEIVE_MAXIMUM,
+            mqtt_topic_alias_maximum: 64,
+            mqtt_server_keep_alive_secs: None,
+            mqtt_max_session_expiry_secs: None,
+            mqtt_max_qos: 2,
+            mqtt_retain_available: true,
+            mqtt_wildcard_sub_available: true,
+            mqtt_sub_id_available: true,
+            mqtt_shared_sub_available: true,
+            mqtt_response_information: None,
+            mqtt_validate_utf8_payload: false,
+            mqtt_reject_disallowed_unicode: false,
+            mqtt_server_reference: None,
+            mqtt_redirect_permanent: false,
+            mqtt_sys_topic_interval_secs: 0,
+            mqtt_tls_enabled: None,
+            mqtt_tls_port: DEFAULT_MQTT_TLS_PORT,
+            mqtt_tls_cert_path: None,
+            mqtt_tls_key_path: None,
+            mqtt_tls_ca_path: None,
+            mqtt_tls_require_client_cert: false,
+            mqtt_ws_enabled: false,
+            mqtt_ws_port: DEFAULT_MQTT_WS_PORT,
+            mqtt_wss_enabled: None,
+            mqtt_wss_port: DEFAULT_MQTT_WSS_PORT,
             allow_anonymous: true,
             audit_log_enabled: true,
             mqtt_qos0_max_in_flight: DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT,
@@ -211,6 +286,44 @@ impl BrokerConfig {
 
     pub fn mqtt_bind_addr(&self) -> String {
         format!("{}:{}", self.bind_ip, self.mqtt_port)
+    }
+
+    pub fn mqtt_tls_bind_addr(&self) -> String {
+        format!("{}:{}", self.bind_ip, self.mqtt_tls_port)
+    }
+
+    pub fn mqtt_ws_bind_addr(&self) -> String {
+        format!("{}:{}", self.bind_ip, self.mqtt_ws_port)
+    }
+
+    pub fn mqtt_wss_bind_addr(&self) -> String {
+        format!("{}:{}", self.bind_ip, self.mqtt_wss_port)
+    }
+
+    pub fn mqtt_tls_certs_configured(&self) -> bool {
+        self.mqtt_tls_cert_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+            && self
+                .mqtt_tls_key_path
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+    }
+
+    pub fn mqtt_tls_active(&self) -> bool {
+        self.mqtt_tls_certs_configured()
+            && self.mqtt_tls_enabled.unwrap_or(true)
+            && self.mqtt_tls_port > 0
+    }
+
+    pub fn mqtt_ws_active(&self) -> bool {
+        self.mqtt_ws_enabled && self.mqtt_ws_port > 0
+    }
+
+    pub fn mqtt_wss_active(&self) -> bool {
+        self.mqtt_tls_certs_configured()
+            && self.mqtt_wss_enabled.unwrap_or(true)
+            && self.mqtt_wss_port > 0
     }
 
     pub fn mesh_bind_addr(&self) -> String {
@@ -280,6 +393,12 @@ impl fmt::Debug for BrokerConfig {
             .field("default_retention_ms", &self.default_retention_ms)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("mqtt_max_packet_bytes", &self.mqtt_max_packet_bytes)
+            .field("mqtt_max_qos", &self.mqtt_max_qos)
+            .field("mqtt_tls_configured", &self.mqtt_tls_certs_configured())
+            .field("mqtt_tls_port", &self.mqtt_tls_port)
+            .field("mqtt_ws_enabled", &self.mqtt_ws_enabled)
+            .field("mqtt_ws_port", &self.mqtt_ws_port)
+            .field("mqtt_wss_port", &self.mqtt_wss_port)
             .field("atg_generalize_thresholds", &self.atg_generalize_thresholds)
             .finish()
     }

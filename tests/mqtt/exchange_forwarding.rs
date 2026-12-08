@@ -45,6 +45,7 @@ fn connect_v5(client_id: &str) -> Packet {
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     })
 }
 

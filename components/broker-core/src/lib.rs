@@ -241,6 +241,20 @@ async fn hydrate_sub_routes(
                 );
             }
         }
+        if let Ok(shared) = store
+            .list_broker_shared_routes(peer.broker_id, peer.incarnation_id)
+            .await
+        {
+            for (group, filter, members) in shared {
+                sub_router.update_shared_weight(
+                    peer.broker_id,
+                    peer.incarnation_id,
+                    &group,
+                    &filter,
+                    members,
+                );
+            }
+        }
     }
 }
 

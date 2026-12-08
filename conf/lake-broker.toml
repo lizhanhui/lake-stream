@@ -69,6 +69,31 @@ group_initial_rebalance_delay_ms = 50
 # MQTT & AdaptiveTrieGeneralization (ATG) stream density controls.
 mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
 mqtt_default_receive_maximum = 65535
+mqtt_topic_alias_maximum = 64
+mqtt_max_qos = 2                        # 0, 1, or 2
+mqtt_retain_available = true
+mqtt_wildcard_sub_available = true
+mqtt_sub_id_available = true
+mqtt_shared_sub_available = true
+mqtt_validate_utf8_payload = false
+mqtt_reject_disallowed_unicode = false
+mqtt_sys_topic_interval_secs = 0        # 0 disables $SYS/broker/* publishing
+# Optional MQTT v5 policy & redirection overrides:
+# mqtt_server_keep_alive_secs = 60
+# mqtt_max_session_expiry_secs = 86400
+# mqtt_response_information = "reply/"
+# mqtt_server_reference = "broker-2.example.com:1883"
+# mqtt_redirect_permanent = false
+#
+# Optional MQTT TLS/mTLS (:8883) and WebSocket (WS :80 disabled by default, WSS :443 auto-enabled with certs):
+# mqtt_tls_port = 8883
+# mqtt_tls_cert_path = "/etc/lake-broker/tls/server.crt"
+# mqtt_tls_key_path = "/etc/lake-broker/tls/server.key"
+# mqtt_tls_ca_path = "/etc/lake-broker/tls/ca.crt"
+# mqtt_tls_require_client_cert = false
+# mqtt_ws_enabled = false
+# mqtt_ws_port = 80
+# mqtt_wss_port = 443
 mqtt_qos0_max_in_flight = 1024
 # Unified AuthN / Audit policy (clients sending credentials are rejected until a user authenticator is installed).
 allow_anonymous = true

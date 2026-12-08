@@ -6,7 +6,9 @@ pub mod server;
 pub mod session;
 pub mod store;
 pub mod sub_trie;
+pub mod sys_topics;
 pub mod tailer;
+pub mod transport;
 pub mod will;
 
 pub use server::MqttServer;

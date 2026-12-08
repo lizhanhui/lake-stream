@@ -26,19 +26,19 @@ pub(super) async fn acquire_session_lease(
     client_id: &str,
     conn_id: u64,
     connect: &ConnectPacket,
+    effective_session_expiry_secs: u32,
 ) -> Result<LeaseAcquireOutcome, BrokerError> {
     let local = rt.ctx.registry.local();
     let now_ms = unix_now_ms();
 
     let will = connect.will.as_ref().map(|w| {
-        let expiry_at_ms = w
-            .message_expiry_interval_secs
-            .map(|s| now_ms.saturating_add((s as u64) * 1000));
+        // MQTT 5.0 §3.1.3.2.4: Keep `expiry_at_ms = None` here and persist relative
+        // `message_expiry_secs` so expiry is measured from Will publish time, not CONNECT time!
         let meta = MqttRecordMeta {
             qos: w.qos as u8,
             retain: w.retain,
             payload_format_indicator: w.payload_format_indicator,
-            expiry_at_ms,
+            expiry_at_ms: None,
             content_type: w.content_type.clone(),
             response_topic: w.response_topic.clone(),
             correlation_data: w.correlation_data.clone(),
@@ -47,6 +47,7 @@ pub(super) async fn acquire_session_lease(
         };
         NewWill {
             delay_secs: w.delay_interval_secs,
+            message_expiry_secs: w.message_expiry_interval_secs,
             topic: w.topic.clone(),
             meta,
             payload: w.payload.clone(),
@@ -60,7 +61,7 @@ pub(super) async fn acquire_session_lease(
             local.incarnation_id,
             conn_id,
             connect.clean_start,
-            connect.session_expiry_interval,
+            effective_session_expiry_secs,
             now_ms,
             will.as_ref(),
         )
@@ -85,31 +86,57 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             .set_floor(ack_offset);
     }
 
+    let now_ms = unix_now_ms();
     for (pkt_id, inf) in rt.store.list_inflight_out(&state.client_id).await? {
         let pkt = match inf.step {
-            InflightStep::PublishSent => Packet::Publish(PublishPacket {
-                dup: true,
-                qos: QoS::from_u8(inf.qos).unwrap_or(QoS::AtLeastOnce),
-                retain: inf.retain,
-                topic: inf.topic.clone(),
-                packet_id: Some(pkt_id),
-                payload: inf.payload.clone(),
-                properties: PublishProperties::default(),
-            }),
+            InflightStep::PublishSent => {
+                // Reconstruct full MQTT 5.0 PublishProperties (with decremented Message Expiry
+                // Interval) and Subscription Identifiers (`[MQTT-3.3.2-4..20]`, `[MQTT-3.3.4-3]`).
+                let Some(mut props) = PublishProperties::from_record_meta(&inf.meta, now_ms) else {
+                    // Message expired while client was offline -> delete inflight row & skip.
+                    let _ = rt
+                        .store
+                        .delete_inflight_out(&state.client_id, state.session_epoch, pkt_id)
+                        .await;
+                    continue;
+                };
+                props.subscription_identifiers = inf.sub_ids.clone();
+                Packet::Publish(PublishPacket {
+                    dup: true,
+                    qos: QoS::from_u8(inf.qos).unwrap_or(QoS::AtLeastOnce),
+                    retain: inf.retain,
+                    topic: inf.topic.clone(),
+                    packet_id: Some(pkt_id),
+                    payload: inf.payload.clone(),
+                    properties: props,
+                })
+            }
             InflightStep::PubrelSent => Packet::PubRel(AckPacket {
                 packet_id: pkt_id,
                 reason_code: reason::SUCCESS,
                 reason_string: None,
             }),
         };
-        let _ = crate::codec::write_packet_with_policy(
+        let sent = crate::codec::write_packet_with_policy(
             writer,
             state.version,
             &pkt,
             state.request_problem_information,
             state.peer_max_packet_size,
         )
-        .await;
+        .await
+        .unwrap_or(false);
+        if !sent {
+            // [MQTT-3.1.2-25]: Exceeded peer Maximum Packet Size -> discard and advance cursor.
+            let _ = rt
+                .store
+                .delete_inflight_out(&state.client_id, state.session_epoch, pkt_id)
+                .await;
+            if let Some(sid) = inf.stream_id {
+                record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+            }
+            continue;
+        }
         if let Some(sid) = inf.stream_id {
             state
                 .delivered_offsets
@@ -186,11 +213,13 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
 
             let _ = replay_stream_for_session(
                 &rt.ctx,
+                &state.client_id,
                 sid,
                 fallback_topic.as_deref(),
                 from_offset,
                 &filter,
                 max_qos,
+                dsub.no_local,
                 dsub.retain_as_published,
                 &sub_ids,
                 delivery_tx,

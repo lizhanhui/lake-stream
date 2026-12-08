@@ -190,6 +190,8 @@ struct LocalSubState {
     /// Reconciled against `refcounts` under the write lock at flush time so rapid
     /// `0 -> 1 -> 0 -> 1` churn never produces conflicting adds and removes.
     pending_route_dirty: HashSet<String>,
+    /// `(share_group, inner_filter)` keys whose member count changed since the last SQL checkpoint.
+    pending_shared_dirty: HashSet<(String, String)>,
 }
 
 /// Tier 1 node-local MQTT subscription trie bridged to Tier 2 (`ClusterSubRouter` + `BrokerMesh`).
@@ -254,13 +256,12 @@ impl LocalSubTrie {
         });
     }
 
-    /// Persist pending `0 -> 1` / `1 -> 0` route deltas to MySQL (`broker_sub_route`), reconciling
-    /// against the authoritative in-memory `refcounts` under the write lock so rapid churn on the
-    /// same filter never emits conflicting add + remove ops, and re-queuing on transient failure.
+    /// Persist pending `0 -> 1` / `1 -> 0` route deltas (and `$share` member-count updates) to
+    /// MySQL, reconciling against the authoritative in-memory state under the write lock.
     pub async fn flush_route_deltas(&self) {
-        let (adds, removes) = {
+        let (adds, removes, shared_updates) = {
             let mut st = self.state.write();
-            if st.pending_route_dirty.is_empty() {
+            if st.pending_route_dirty.is_empty() && st.pending_shared_dirty.is_empty() {
                 return;
             }
             let dirty = std::mem::take(&mut st.pending_route_dirty);
@@ -273,17 +274,25 @@ impl LocalSubTrie {
                     removes.push(f);
                 }
             }
-            (adds, removes)
+            let dirty_shared = std::mem::take(&mut st.pending_shared_dirty);
+            let mut shared_updates = Vec::with_capacity(dirty_shared.len());
+            for key in dirty_shared {
+                let count = st
+                    .shared_groups
+                    .get(&key)
+                    .map(|e| e.members.len() as u32)
+                    .unwrap_or(0);
+                shared_updates.push((key.0, key.1, count));
+            }
+            (adds, removes, shared_updates)
         };
-        if adds.is_empty() && removes.is_empty() {
-            return;
-        }
         let local = self.ctx.registry.local();
-        if let Err(e) = self
-            .ctx
-            .store
-            .apply_broker_route_deltas(local.broker_id, local.incarnation_id, &adds, &removes)
-            .await
+        if (!adds.is_empty() || !removes.is_empty())
+            && let Err(e) = self
+                .ctx
+                .store
+                .apply_broker_route_deltas(local.broker_id, local.incarnation_id, &adds, &removes)
+                .await
         {
             warn!(
                 "failed to flush {} MQTT sub route delta(s) to MySQL (will retry): {e}",
@@ -292,6 +301,26 @@ impl LocalSubTrie {
             let mut st = self.state.write();
             for f in adds.into_iter().chain(removes) {
                 st.pending_route_dirty.insert(f);
+            }
+        }
+        if !shared_updates.is_empty()
+            && let Err(e) = self
+                .ctx
+                .store
+                .apply_broker_shared_route_deltas(
+                    local.broker_id,
+                    local.incarnation_id,
+                    &shared_updates,
+                )
+                .await
+        {
+            warn!(
+                "failed to flush {} MQTT shared sub route delta(s) to MySQL (will retry): {e}",
+                shared_updates.len()
+            );
+            let mut st = self.state.write();
+            for (g, f, _) in shared_updates {
+                st.pending_shared_dirty.insert((g, f));
             }
         }
     }
@@ -325,6 +354,8 @@ impl LocalSubTrie {
                 if !list.iter().any(|s| s == raw_filter) {
                     list.push(raw_filter.to_string());
                 }
+                st.pending_shared_dirty
+                    .insert((group.to_string(), inner.to_string()));
                 new_count
             };
             self.ctx
@@ -419,6 +450,7 @@ impl LocalSubTrie {
                 if !existed {
                     return false;
                 }
+                st.pending_shared_dirty.insert(key);
                 count
             };
             self.ctx.sub_router.update_shared_weight(
@@ -511,6 +543,7 @@ impl LocalSubTrie {
                     if len == 0 {
                         st.shared_groups.remove(&key);
                     }
+                    st.pending_shared_dirty.insert(key);
                     len
                 } else {
                     0

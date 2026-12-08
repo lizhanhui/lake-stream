@@ -20,3 +20,6 @@ mod exchange_forwarding;
 
 #[path = "mqtt/security_and_audit.rs"]
 mod security_and_audit;
+
+#[path = "mqtt/spec_conformance.rs"]
+mod spec_conformance;

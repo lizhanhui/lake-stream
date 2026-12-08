@@ -42,6 +42,7 @@ fn connect_v5_creds(client_id: &str, username: Option<&str>, password: Option<&[
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     })
 }
 

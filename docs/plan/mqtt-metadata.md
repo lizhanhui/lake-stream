@@ -135,7 +135,7 @@ CREATE TABLE broker_mqtt_will (
     session_epoch BIGINT UNSIGNED NOT NULL,
     delay_secs    INT UNSIGNED NOT NULL DEFAULT 0,
     topic         VARBINARY(512) NOT NULL,
-    meta_blob     MEDIUMBLOB NOT NULL,
+    metadata_blob MEDIUMBLOB NOT NULL,
     payload       LONGBLOB NOT NULL,
     fire_at_ms    BIGINT UNSIGNED NULL,
     INDEX idx_mqtt_will_due (fire_at_ms),
@@ -150,7 +150,7 @@ CREATE TABLE broker_mqtt_retained (
     topic        VARBINARY(512) NOT NULL,
     timestamp_ms BIGINT UNSIGNED NOT NULL,
     expiry_at_ms BIGINT UNSIGNED NULL,
-    meta_blob    MEDIUMBLOB NOT NULL,
+    metadata_blob MEDIUMBLOB NOT NULL,
     payload      LONGBLOB NOT NULL,
     PRIMARY KEY (is_dollar, topic)
 );

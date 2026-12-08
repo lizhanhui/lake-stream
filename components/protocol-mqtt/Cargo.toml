@@ -10,10 +10,16 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
+lru = { workspace = true }
 smallvec = { workspace = true }
 uuid = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { path = "../snafu-virtstack" }
 sqlx = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+base64 = { workspace = true }
+sha1 = { workspace = true }
 common = { path = "../common" }
 broker-core = { path = "../broker-core" }

@@ -389,6 +389,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     }))
     .await;
     match c1.recv(Duration::from_secs(3)).await {
@@ -444,6 +445,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = pub_cli.recv(Duration::from_secs(3)).await;
@@ -496,6 +498,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     }))
     .await;
     match c2.recv(Duration::from_secs(3)).await {
@@ -553,6 +556,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = watcher.recv(Duration::from_secs(3)).await;
@@ -600,6 +604,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = old_cli.recv(Duration::from_secs(3)).await;
@@ -633,6 +638,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = new_cli.recv(Duration::from_secs(3)).await;
@@ -688,6 +694,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = orphan.recv(Duration::from_secs(3)).await;
@@ -726,6 +733,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = ret_pub.recv(Duration::from_secs(3)).await;
@@ -769,6 +777,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = ret_sub.recv(Duration::from_secs(3)).await;
@@ -854,6 +863,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     }))
     .await;
     let _ = q2_a.recv(Duration::from_secs(3)).await;
@@ -888,6 +898,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     }))
     .await;
     let _ = q2_b.recv(Duration::from_secs(3)).await;
@@ -945,6 +956,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
         let _ = w.recv(Duration::from_secs(3)).await;

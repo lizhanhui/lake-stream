@@ -13,7 +13,8 @@ use crate::routing::kafka_topic_to_routing_filter;
 
 pub use providers::{
     AclEffect, AclRule, AllowAllAuthorizer, AllowAnonymousAuthenticator, LogAuditSink,
-    MemoryAuditSink, NoopAuditSink, StaticAclAuthorizer, StaticUserAuthenticator,
+    MemoryAuditSink, NoopAuditSink, ScramSha256Authenticator, StaticAclAuthorizer,
+    StaticUserAuthenticator,
 };
 
 /// Origin protocol of an authenticated connection or request.
@@ -331,9 +332,46 @@ pub trait AuditSink: Send + Sync + 'static {
     fn record(&self, event: AuditEvent);
 }
 
+/// Step outcome in an MQTT 5.0 Enhanced Authentication (`AUTH` `0xF0`, §4.12) exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthExchangeStep {
+    /// Server sends `AUTH(0x18 Continue authentication)` with challenge `data`.
+    Continue { data: Vec<u8> },
+    /// Exchange succeeded; server sends `CONNACK(0x00)` (or `AUTH(0x00)` on re-auth) with
+    /// optional `final_data`.
+    Success {
+        principal: Principal,
+        final_data: Option<Vec<u8>>,
+    },
+    /// Authentication failed; server rejects with `CONNACK` / `DISCONNECT` (`0x87 Not Authorized`).
+    Fail { reason: String },
+}
+
+/// Stateful per-connection enhanced authentication session driven across `CONNECT`/`AUTH` frames.
+#[async_trait::async_trait]
+pub trait EnhancedAuthSession: Send + Sync {
+    async fn step(&mut self, client_data: Option<&[u8]>) -> Result<AuthExchangeStep, AuthError>;
+}
+
+/// Pluggable multi-step enhanced authenticator for MQTT 5.0 `AUTH` (§4.12 / §4.12.1).
+#[async_trait::async_trait]
+pub trait EnhancedAuthenticator: Send + Sync + 'static {
+    /// Returns `true` if `method` (e.g. `"SCRAM-SHA-256"`) is supported.
+    fn supports_method(&self, method: &str) -> bool;
+
+    /// Begin a new authentication or re-authentication exchange.
+    async fn start(
+        &self,
+        method: &str,
+        client_data: Option<&[u8]>,
+        client_host: &str,
+    ) -> Result<(Box<dyn EnhancedAuthSession>, AuthExchangeStep), AuthError>;
+}
+
 /// Bundle of shared AuthN, AuthZ, and Audit services hosted on [`crate::BrokerContext`].
 pub struct SecurityServices {
     pub authenticator: Arc<dyn Authenticator>,
+    pub enhanced_authenticator: Option<Arc<dyn EnhancedAuthenticator>>,
     pub authorizer: Arc<dyn Authorizer>,
     pub audit: Arc<dyn AuditSink>,
 }
@@ -346,6 +384,21 @@ impl SecurityServices {
     ) -> Arc<Self> {
         Arc::new(Self {
             authenticator,
+            enhanced_authenticator: None,
+            authorizer,
+            audit,
+        })
+    }
+
+    pub fn with_enhanced_authenticator(
+        authenticator: Arc<dyn Authenticator>,
+        enhanced_authenticator: Arc<dyn EnhancedAuthenticator>,
+        authorizer: Arc<dyn Authorizer>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            authenticator,
+            enhanced_authenticator: Some(enhanced_authenticator),
             authorizer,
             audit,
         })
@@ -354,6 +407,7 @@ impl SecurityServices {
     pub fn from_config(config: &BrokerConfig) -> Arc<Self> {
         Arc::new(Self {
             authenticator: Arc::new(AllowAnonymousAuthenticator::new(config.allow_anonymous)),
+            enhanced_authenticator: None,
             authorizer: Arc::new(AllowAllAuthorizer),
             audit: Arc::new(LogAuditSink::new(config.audit_log_enabled)),
         })

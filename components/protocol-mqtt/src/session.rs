@@ -1,10 +1,13 @@
-//! Stateless per-connection MQTT `SessionActor` and cross-node takeover registry (`ActiveSessions`).
+//! Stateless per-connection MQTT `SessionActor`, cross-node takeover registry (`ActiveSessions`),
+//! outbound Server-to-Client Topic Aliases, Enhanced Auth (`AUTH` §4.12), and transport-agnostic
+//! stream serving (`serve_mqtt_stream<S>` for TCP, TLS/mTLS, WS, and WSS).
 
 mod handlers;
 mod lifecycle;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,18 +16,23 @@ use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::publish::MqttPublishInput;
 use broker_core::record_batch::MqttRecordMeta;
-use broker_core::security::{AuditEvent, AuditOutcome, AuthCredentials, Principal, ProtocolKind};
+use broker_core::security::{
+    AuditEvent, AuditOutcome, AuthCredentials, AuthExchangeStep, EnhancedAuthSession, Principal,
+    ProtocolKind,
+};
 use bytes::Bytes;
 use common::types::StreamId;
 use log::{debug, warn};
+use lru::LruCache;
 use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::codec::{
-    ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader, Packet,
-    ProtocolVersion, reason, write_packet_with_policy,
+    AuthPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader,
+    Packet, ProtocolVersion, reason, write_packet_with_policy,
 };
 use crate::retained::RetainedStore;
 use crate::store::{DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore};
@@ -41,6 +49,7 @@ pub const DELIVERY_CHANNEL_CAP: usize = 2048;
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const CURSOR_FLUSH_BATCH_COUNT: usize = 64;
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OUTBOUND_TOPIC_ALIAS_CAP: u16 = 64;
 
 /// Monotonic connection ID generator local to this broker process.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -100,6 +109,59 @@ pub(super) struct Qos0ForwardJob {
     pub(super) retain: bool,
 }
 
+/// Per-connection bounded LRU allocator for Server-to-Client Topic Aliases (§3.3.2.3.4).
+pub(super) struct OutboundTopicAliases {
+    max_aliases: u16,
+    next_alias: u16,
+    /// `topic -> alias` ordered by recency.
+    lru: LruCache<String, u16>,
+}
+
+impl OutboundTopicAliases {
+    pub(super) fn new(client_max: u16) -> Option<Self> {
+        let cap = client_max.min(MAX_OUTBOUND_TOPIC_ALIAS_CAP);
+        let nz = NonZeroUsize::new(cap as usize)?;
+        Some(Self {
+            max_aliases: cap,
+            next_alias: 1,
+            lru: LruCache::new(nz),
+        })
+    }
+
+    /// Peek the `(wire_topic, alias, is_new_mapping)` that would be used without mutating state,
+    /// so callers only commit the mapping after confirming the packet fits `Maximum Packet Size`.
+    pub(super) fn prepare(&self, topic: &str) -> (String, Option<u16>, bool) {
+        if topic.is_empty() {
+            return (String::new(), None, false);
+        }
+        if let Some(&alias) = self.lru.peek(topic) {
+            return (String::new(), Some(alias), false);
+        }
+        let alias = if self.next_alias <= self.max_aliases {
+            self.next_alias
+        } else if let Some((_, &evicted_alias)) = self.lru.peek_lru() {
+            evicted_alias
+        } else {
+            return (topic.to_string(), None, false);
+        };
+        (topic.to_string(), Some(alias), true)
+    }
+
+    /// Commit a mapping previously prepared by [`Self::prepare`] after the packet was sent.
+    pub(super) fn commit(&mut self, topic: &str, alias: u16, is_new: bool) {
+        if is_new {
+            if alias == self.next_alias && self.next_alias <= self.max_aliases {
+                self.next_alias += 1;
+            } else {
+                let _ = self.lru.pop_lru();
+            }
+            self.lru.put(topic.to_string(), alias);
+        } else {
+            let _ = self.lru.get(topic);
+        }
+    }
+}
+
 pub(super) struct SessionState {
     pub(super) client_id: String,
     pub(super) principal: Principal,
@@ -108,14 +170,24 @@ pub(super) struct SessionState {
     pub(super) session_epoch: u64,
     pub(super) session_expiry_secs: u32,
     pub(super) keep_alive_secs: u16,
-    /// Client-advertised MQTT v5 `Receive Maximum` (max unacked QoS 1/2 outbound packets).
+    /// Client-advertised MQTT v5 `Receive Maximum` (max unacked outbound QoS 1/2 packets).
     pub(super) peer_receive_maximum: usize,
+    /// Server-advertised MQTT v5 `Receive Maximum` (max unacked inbound QoS 2 packets).
+    pub(super) server_receive_maximum: usize,
+    /// Server-advertised MQTT v5 `Topic Alias Maximum` (inbound alias upper bound).
+    pub(super) server_topic_alias_maximum: u16,
     /// Client-advertised MQTT v5 §3.1.2.11.7 `Request Problem Information` (`0x17`).
     pub(super) request_problem_information: bool,
     /// Client-advertised MQTT v5 §3.1.2.11.4 `Maximum Packet Size` (`0x27`).
     pub(super) peer_max_packet_size: Option<u32>,
+    /// Negotiated MQTT v5 Enhanced Authentication method (enables §4.12.1 re-authentication).
+    pub(super) auth_method: Option<String>,
+    /// Active in-progress §4.12.1 re-authentication session, if any.
+    pub(super) reauth_session: Option<Box<dyn EnhancedAuthSession>>,
     pub(super) next_packet_id: u16,
     pub(super) inflight_out: HashMap<u16, InflightOut>,
+    /// Active inbound QoS 2 packet IDs awaiting `PUBREL` on this connection (`[MQTT-3.3.4-7]`).
+    pub(super) inbound_qos2_inflight: HashSet<u16>,
     /// Shared-subscription group metadata for currently inflight outbound packet IDs.
     pub(super) inflight_share_meta: HashMap<u16, (String, String, StreamId, u64)>,
     /// Highest monotonically persisted or seeded cursor per stream (prevents rewinding).
@@ -124,6 +196,7 @@ pub(super) struct SessionState {
     pub(super) pending_cursor_acks: usize,
     pub(super) delivered_offsets: HashMap<StreamId, StreamOffsetWindow>,
     pub(super) inbound_topic_aliases: HashMap<u16, String>,
+    pub(super) outbound_topic_aliases: Option<OutboundTopicAliases>,
     pub(super) known_filters: HashMap<String, DurableSub>,
     /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
     pub(super) deferred_outbound: VecDeque<SessionDelivery>,
@@ -150,25 +223,68 @@ impl SessionState {
     }
 }
 
-/// Serve one MQTT TCP connection from `CONNECT` handshake through graceful/abrupt disconnect.
+/// Serve one plaintext MQTT TCP connection.
 pub async fn serve_mqtt_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     rt: Arc<MqttRuntime>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     let _ = stream.set_nodelay(true);
+    serve_mqtt_stream(stream, peer_addr, None, rt, shutdown_rx).await;
+}
+
+/// Serve one MQTT connection over any ordered lossless byte stream (`TcpStream`, `TlsStream`,
+/// or RFC 6455 WebSocket binary adapter) from `CONNECT` handshake through teardown.
+pub async fn serve_mqtt_stream<S>(
+    stream: S,
+    peer_addr: SocketAddr,
+    tls_peer_cn: Option<String>,
+    rt: Arc<MqttRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     rt.ctx
         .metrics
         .mqtt_active_connections
         .fetch_add(1, Ordering::AcqRel);
 
     let max_packet_bytes = rt.ctx.config.mqtt_max_packet_bytes.max(1024);
-    let (mut reader, mut writer) = stream.into_split();
-    let mut frame_reader = MqttFrameReader::new(max_packet_bytes);
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut frame_reader = MqttFrameReader::with_strict_unicode(
+        max_packet_bytes,
+        rt.ctx.config.mqtt_reject_disallowed_unicode,
+    );
 
     let connect = match read_initial_connect(&mut reader, &mut frame_reader).await {
         Ok(c) => c,
+        Err(MqttCodecError::UnsupportedProtocolVersion(level)) => {
+            // [MQTT-3.1.2-2]: v3.1.1 MUST send CONNACK(0x01) before closing; v5 sends CONNACK(0x84).
+            let (resp_ver, rc) = if level > 5 {
+                (ProtocolVersion::V5, reason::UNSUPPORTED_PROTOCOL_VERSION)
+            } else {
+                (ProtocolVersion::V311, 0x01u8)
+            };
+            let _ = write_packet_with_policy(
+                &mut writer,
+                resp_ver,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: rc,
+                    reason_string: Some(format!("unsupported MQTT protocol level {level}")),
+                    ..Default::default()
+                }),
+                true,
+                None,
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         Err(e) => {
             debug!("mqtt {peer_addr} handshake failed: {e}");
             rt.ctx
@@ -181,65 +297,163 @@ pub async fn serve_mqtt_connection(
 
     let version = connect.version;
 
-    // Authenticate via shared `broker-core` SecurityServices BEFORE acquiring any session lease
-    // or kicking any existing client with the same ClientID.
-    let peer_host = peer_addr.ip().to_string();
-    let creds = if connect.username.is_some() || connect.password.is_some() {
-        AuthCredentials::UserPassword {
-            username: connect.username.clone().unwrap_or_default(),
-            password: connect
-                .password
-                .as_ref()
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        }
-    } else {
-        AuthCredentials::Anonymous
-    };
-    let principal = match rt
-        .ctx
-        .security
-        .authenticator
-        .authenticate(ProtocolKind::Mqtt, &creds, &peer_host)
-        .await
+    // MQTT 5.0 §4.11 Server Redirection (`0x9C Use another server` / `0x9D Server moved`).
+    if let Some(ref target) = rt.ctx.config.mqtt_server_reference
+        && !target.is_empty()
     {
-        Ok(p) => p,
-        Err(_) => {
-            let rc = if version == ProtocolVersion::V5 {
-                reason::NOT_AUTHORIZED
+        if version == ProtocolVersion::V5 {
+            let rc = if rt.ctx.config.mqtt_redirect_permanent {
+                reason::SERVER_MOVED
             } else {
-                0x05 // MQTT 3.1.1: Connection Refused, not authorized
+                reason::USE_ANOTHER_SERVER
             };
-            rt.ctx.security.audit.record(AuditEvent::now(
-                ProtocolKind::Mqtt,
-                Principal::anonymous(),
-                peer_host,
-                connect.client_id.clone(),
-                "CONNECT",
-                "cluster",
-                AuditOutcome::Denied,
-                rc as i16,
-            ));
             let _ = write_packet_with_policy(
                 &mut writer,
                 version,
                 &Packet::ConnAck(ConnAckPacket {
                     session_present: false,
                     reason_code: rc,
-                    reason_string: Some("authentication failed".to_string()),
+                    server_reference: Some(target.clone()),
+                    reason_string: Some(format!("redirecting to {target}")),
                     ..Default::default()
                 }),
                 connect.request_problem_information,
                 connect.maximum_packet_size,
             )
             .await;
-            rt.ctx
-                .metrics
-                .mqtt_active_connections
-                .fetch_sub(1, Ordering::AcqRel);
-            return;
+        } else {
+            let _ = write_packet_with_policy(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: 0x03, // Server Unavailable
+                    ..Default::default()
+                }),
+                true,
+                None,
+            )
+            .await;
         }
-    };
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+
+    // Authenticate via Enhanced Auth (`AUTH` §4.12) OR standard username/password/anonymous AuthN
+    // BEFORE acquiring any session lease or kicking any existing client with the same ClientID.
+    let peer_host = peer_addr.ip().to_string();
+    let (principal, connack_auth_method, connack_auth_data) =
+        if let Some(ref method) = connect.auth_method {
+            match run_enhanced_auth_handshake(
+                &rt,
+                &connect,
+                method,
+                &peer_host,
+                &mut reader,
+                &mut writer,
+                &mut frame_reader,
+            )
+            .await
+            {
+                Ok((p, final_data)) => (p, Some(method.clone()), final_data),
+                Err((rc, msg)) => {
+                    rt.ctx.security.audit.record(AuditEvent::now(
+                        ProtocolKind::Mqtt,
+                        Principal::anonymous(),
+                        peer_host,
+                        connect.client_id.clone(),
+                        "CONNECT",
+                        "cluster",
+                        AuditOutcome::Denied,
+                        rc as i16,
+                    ));
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::ConnAck(ConnAckPacket {
+                            session_present: false,
+                            reason_code: rc,
+                            reason_string: Some(msg),
+                            ..Default::default()
+                        }),
+                        connect.request_problem_information,
+                        connect.maximum_packet_size,
+                    )
+                    .await;
+                    rt.ctx
+                        .metrics
+                        .mqtt_active_connections
+                        .fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+            }
+        } else if let Some(cn) = tls_peer_cn
+            && connect.username.is_none()
+            && connect.password.is_none()
+        {
+            // mTLS client certificate identity when no explicit MQTT username/password was provided.
+            (Principal::user(cn), None, None)
+        } else {
+            let creds = if connect.username.is_some() || connect.password.is_some() {
+                AuthCredentials::UserPassword {
+                    username: connect.username.clone().unwrap_or_default(),
+                    password: connect
+                        .password
+                        .as_ref()
+                        .map(|b| b.to_vec())
+                        .unwrap_or_default(),
+                }
+            } else {
+                AuthCredentials::Anonymous
+            };
+            match rt
+                .ctx
+                .security
+                .authenticator
+                .authenticate(ProtocolKind::Mqtt, &creds, &peer_host)
+                .await
+            {
+                Ok(p) => (p, None, None),
+                Err(_) => {
+                    let rc = if version == ProtocolVersion::V5 {
+                        reason::NOT_AUTHORIZED
+                    } else {
+                        0x05 // MQTT 3.1.1: Connection Refused, not authorized
+                    };
+                    rt.ctx.security.audit.record(AuditEvent::now(
+                        ProtocolKind::Mqtt,
+                        Principal::anonymous(),
+                        peer_host,
+                        connect.client_id.clone(),
+                        "CONNECT",
+                        "cluster",
+                        AuditOutcome::Denied,
+                        rc as i16,
+                    ));
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::ConnAck(ConnAckPacket {
+                            session_present: false,
+                            reason_code: rc,
+                            reason_string: Some("authentication failed".to_string()),
+                            ..Default::default()
+                        }),
+                        connect.request_problem_information,
+                        connect.maximum_packet_size,
+                    )
+                    .await;
+                    rt.ctx
+                        .metrics
+                        .mqtt_active_connections
+                        .fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+            }
+        };
 
     let assigned_client_id = if connect.client_id.is_empty() {
         if version == ProtocolVersion::V311 && !connect.clean_start {
@@ -299,64 +513,158 @@ pub async fn serve_mqtt_connection(
         return;
     }
 
-    // MQTT-015: Reject invalid or overlong Will topic (> VARBINARY(512)) before lease acquire.
-    if let Some(ref w) = connect.will
-        && (w.topic.len() > MAX_TOPIC_BYTES
-            || broker_core::routing::validate_concrete_topic(&w.topic).is_err())
-    {
-        if version == ProtocolVersion::V5 {
-            let _ = write_packet_with_policy(
-                &mut writer,
-                version,
-                &Packet::ConnAck(ConnAckPacket {
-                    session_present: false,
-                    reason_code: reason::TOPIC_NAME_INVALID,
-                    reason_string: Some(format!(
-                        "will topic invalid or exceeds maximum length of {MAX_TOPIC_BYTES} bytes"
-                    )),
-                    ..Default::default()
-                }),
-                connect.request_problem_information,
-                connect.maximum_packet_size,
-            )
-            .await;
-        }
-        rt.ctx
-            .metrics
-            .mqtt_active_connections
-            .fetch_sub(1, Ordering::AcqRel);
-        return;
-    }
-
-    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let lease_res = match acquire_session_lease(&rt, &client_id, conn_id, &connect).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("mqtt {peer_addr} session lease txn failed for '{client_id}': {e}");
-            let _ = write_packet_with_policy(
-                &mut writer,
-                version,
-                &Packet::ConnAck(ConnAckPacket {
-                    session_present: false,
-                    reason_code: if version == ProtocolVersion::V5 {
-                        reason::UNSPECIFIED_ERROR
-                    } else {
-                        0x03
-                    },
-                    reason_string: Some(format!("failed to acquire session lease: {e}")),
-                    ..Default::default()
-                }),
-                connect.request_problem_information,
-                connect.maximum_packet_size,
-            )
-            .await;
+    // Validate Will topic, capability limits (`[MQTT-3.2.2-12]`, `[MQTT-3.2.2-13]`), and UTF-8 PFI.
+    let max_qos_cfg = rt.ctx.config.mqtt_max_qos.min(2);
+    if let Some(ref w) = connect.will {
+        if w.topic.len() > MAX_TOPIC_BYTES
+            || broker_core::routing::validate_concrete_topic(&w.topic).is_err()
+        {
+            if version == ProtocolVersion::V5 {
+                let _ = write_packet_with_policy(
+                    &mut writer,
+                    version,
+                    &Packet::ConnAck(ConnAckPacket {
+                        session_present: false,
+                        reason_code: reason::TOPIC_NAME_INVALID,
+                        reason_string: Some(format!(
+                            "will topic invalid or exceeds maximum length of {MAX_TOPIC_BYTES} bytes"
+                        )),
+                        ..Default::default()
+                    }),
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await;
+            }
             rt.ctx
                 .metrics
                 .mqtt_active_connections
                 .fetch_sub(1, Ordering::AcqRel);
             return;
         }
+        if (w.qos as u8) > max_qos_cfg {
+            if version == ProtocolVersion::V5 {
+                let _ = write_packet_with_policy(
+                    &mut writer,
+                    version,
+                    &Packet::ConnAck(ConnAckPacket {
+                        session_present: false,
+                        reason_code: reason::QOS_NOT_SUPPORTED,
+                        reason_string: Some(format!(
+                            "will QoS {} exceeds maximum supported QoS {max_qos_cfg}",
+                            w.qos as u8
+                        )),
+                        ..Default::default()
+                    }),
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await;
+            }
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        if w.retain && !rt.ctx.config.mqtt_retain_available {
+            if version == ProtocolVersion::V5 {
+                let _ = write_packet_with_policy(
+                    &mut writer,
+                    version,
+                    &Packet::ConnAck(ConnAckPacket {
+                        session_present: false,
+                        reason_code: reason::RETAIN_NOT_SUPPORTED,
+                        reason_string: Some("retained messages are disabled".to_string()),
+                        ..Default::default()
+                    }),
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await;
+            }
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        if rt.ctx.config.mqtt_validate_utf8_payload
+            && w.payload_format_indicator == Some(1)
+            && std::str::from_utf8(&w.payload).is_err()
+        {
+            if version == ProtocolVersion::V5 {
+                let _ = write_packet_with_policy(
+                    &mut writer,
+                    version,
+                    &Packet::ConnAck(ConnAckPacket {
+                        session_present: false,
+                        reason_code: reason::PAYLOAD_FORMAT_INVALID,
+                        reason_string: Some("will payload is not valid UTF-8".to_string()),
+                        ..Default::default()
+                    }),
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await;
+            }
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+    }
+
+    // Apply server-side Session Expiry cap and Server Keep Alive override (MQTT 5.0 §3.2.2.3).
+    let (effective_session_expiry, connack_session_expiry) = if version == ProtocolVersion::V5
+        && let Some(cap) = rt.ctx.config.mqtt_max_session_expiry_secs
+        && connect.session_expiry_interval > cap
+    {
+        (cap, Some(cap))
+    } else {
+        (connect.session_expiry_interval, None)
     };
+    let (effective_keep_alive, connack_server_keep_alive) = if version == ProtocolVersion::V5
+        && let Some(override_ka) = rt.ctx.config.mqtt_server_keep_alive_secs
+    {
+        (override_ka, Some(override_ka))
+    } else {
+        (connect.keep_alive, None)
+    };
+
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let lease_res =
+        match acquire_session_lease(&rt, &client_id, conn_id, &connect, effective_session_expiry)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("mqtt {peer_addr} session lease txn failed for '{client_id}': {e}");
+                let _ = write_packet_with_policy(
+                    &mut writer,
+                    version,
+                    &Packet::ConnAck(ConnAckPacket {
+                        session_present: false,
+                        reason_code: if version == ProtocolVersion::V5 {
+                            reason::UNSPECIFIED_ERROR
+                        } else {
+                            0x03
+                        },
+                        reason_string: Some(format!("failed to acquire session lease: {e}")),
+                        ..Default::default()
+                    }),
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await;
+                rt.ctx
+                    .metrics
+                    .mqtt_active_connections
+                    .fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+        };
 
     let session_epoch = lease_res.session_epoch;
     let mut kick_rx = rt
@@ -381,35 +689,53 @@ pub async fn serve_mqtt_connection(
         }
     }
 
+    let server_receive_maximum = rt.ctx.config.mqtt_default_receive_maximum.max(1);
+    let server_topic_alias_maximum = rt.ctx.config.mqtt_topic_alias_maximum;
+    // [MQTT-3.1.2-28]: Return Response Information ONLY when client set Request Response Info = 1.
+    let connack_response_info =
+        if version == ProtocolVersion::V5 && connect.request_response_information {
+            rt.ctx.config.mqtt_response_information.clone()
+        } else {
+            None
+        };
+
     let connack = ConnAckPacket {
         session_present: lease_res.session_present,
         reason_code: reason::SUCCESS,
         assigned_client_id,
-        session_expiry_interval: None,
-        receive_maximum: Some(rt.ctx.config.mqtt_default_receive_maximum),
+        session_expiry_interval: connack_session_expiry,
+        receive_maximum: Some(server_receive_maximum),
+        maximum_qos: (max_qos_cfg < 2).then_some(max_qos_cfg),
         maximum_packet_size: Some(max_packet_bytes.min(u32::MAX as usize) as u32),
-        topic_alias_maximum: Some(64),
+        topic_alias_maximum: (server_topic_alias_maximum > 0).then_some(server_topic_alias_maximum),
+        server_keep_alive: connack_server_keep_alive,
+        response_information: connack_response_info,
+        server_reference: None,
+        auth_method: connack_auth_method.clone(),
+        auth_data: connack_auth_data,
         reason_string: None,
-        retain_available: true,
-        wildcard_subscription_available: true,
-        subscription_identifiers_available: true,
-        shared_subscription_available: true,
+        user_properties: Vec::new(),
+        retain_available: rt.ctx.config.mqtt_retain_available,
+        wildcard_subscription_available: rt.ctx.config.mqtt_wildcard_sub_available,
+        subscription_identifiers_available: rt.ctx.config.mqtt_sub_id_available,
+        shared_subscription_available: rt.ctx.config.mqtt_shared_sub_available,
     };
-    if write_packet_with_policy(
-        &mut writer,
-        version,
-        &Packet::ConnAck(connack),
-        connect.request_problem_information,
-        connect.maximum_packet_size,
-    )
-    .await
-    .is_err()
-    {
+    if !matches!(
+        write_packet_with_policy(
+            &mut writer,
+            version,
+            &Packet::ConnAck(connack),
+            connect.request_problem_information,
+            connect.maximum_packet_size,
+        )
+        .await,
+        Ok(true)
+    ) {
         cleanup_disconnect(
             &rt,
             &client_id,
             session_epoch,
-            connect.session_expiry_interval,
+            effective_session_expiry,
             false,
         )
         .await;
@@ -456,25 +782,36 @@ pub async fn serve_mqtt_connection(
     });
 
     let peer_receive_maximum = connect.receive_maximum.unwrap_or(65_535).max(1) as usize;
+    let outbound_topic_aliases = if version == ProtocolVersion::V5 {
+        OutboundTopicAliases::new(connect.topic_alias_maximum)
+    } else {
+        None
+    };
     let mut state = SessionState {
         client_id: client_id.clone(),
         principal,
         peer_host,
         version,
         session_epoch,
-        session_expiry_secs: connect.session_expiry_interval,
-        keep_alive_secs: connect.keep_alive,
+        session_expiry_secs: effective_session_expiry,
+        keep_alive_secs: effective_keep_alive,
         peer_receive_maximum,
+        server_receive_maximum: server_receive_maximum as usize,
+        server_topic_alias_maximum,
         request_problem_information: connect.request_problem_information,
         peer_max_packet_size: connect.maximum_packet_size,
+        auth_method: connack_auth_method,
+        reauth_session: None,
         next_packet_id: 1,
         inflight_out: HashMap::new(),
+        inbound_qos2_inflight: HashSet::new(),
         inflight_share_meta: HashMap::new(),
         known_cursors: HashMap::new(),
         pending_cursors: HashMap::new(),
         pending_cursor_acks: 0,
         delivered_offsets: HashMap::new(),
         inbound_topic_aliases: HashMap::new(),
+        outbound_topic_aliases,
         known_filters: HashMap::new(),
         deferred_outbound: VecDeque::new(),
         qos0_tx,
@@ -498,6 +835,7 @@ pub async fn serve_mqtt_connection(
     } else {
         None
     };
+    let frame_read_timeout = Duration::from_millis(rt.ctx.config.frame_read_timeout_ms.max(100));
     let mut last_rx = tokio::time::Instant::now();
     let mut cursor_tick = tokio::time::interval(CURSOR_FLUSH_INTERVAL);
     cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -522,6 +860,21 @@ pub async fn serve_mqtt_connection(
             Ok(p) => p,
             Err(e) => {
                 debug!("mqtt {peer_addr} decode error: {e}");
+                // [MQTT-4.13.1-1]: Send v5 DISCONNECT with specific error code before closing.
+                if version == ProtocolVersion::V5 {
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::Disconnect(DisconnectPacket {
+                            reason_code: e.v5_reason_code(),
+                            reason_string: Some(e.to_string()),
+                            ..Default::default()
+                        }),
+                        state.request_problem_information,
+                        state.peer_max_packet_size,
+                    )
+                    .await;
+                }
                 break 'conn;
             }
         } {
@@ -532,9 +885,29 @@ pub async fn serve_mqtt_connection(
                     clean_disconnect = !fire_will;
                     break 'conn;
                 }
+                InboundAction::DisconnectWithError {
+                    reason_code,
+                    reason_string,
+                } => {
+                    if version == ProtocolVersion::V5 {
+                        let _ = write_packet_with_policy(
+                            &mut writer,
+                            version,
+                            &Packet::Disconnect(DisconnectPacket {
+                                reason_code,
+                                reason_string,
+                                ..Default::default()
+                            }),
+                            state.request_problem_information,
+                            state.peer_max_packet_size,
+                        )
+                        .await;
+                    }
+                    break 'conn;
+                }
                 InboundAction::CloseAbrupt => break 'conn,
             }
-            // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP freed quota.
+            // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP/PUBREC freed quota.
             while state.can_send_outbound_qos()
                 && let Some(delivery) = state.deferred_outbound.pop_front()
             {
@@ -550,6 +923,15 @@ pub async fn serve_mqtt_connection(
         let ka_sleep = async {
             if let Some(ka) = keep_alive_timeout {
                 tokio::time::sleep_until(last_rx + ka).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let partial_dl = frame_reader.partial_deadline(frame_read_timeout);
+        let partial_sleep = async move {
+            if let Some(dl) = partial_dl {
+                tokio::time::sleep_until(dl).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -576,6 +958,24 @@ pub async fn serve_mqtt_connection(
             _ = cursor_tick.tick() => {
                 flush_pending_cursors(&rt, &mut state).await;
             }
+            _ = partial_sleep => {
+                debug!("mqtt {peer_addr} client '{}' partial frame read timed out", state.client_id);
+                if version == ProtocolVersion::V5 {
+                    let _ = write_packet_with_policy(
+                        &mut writer,
+                        version,
+                        &Packet::Disconnect(DisconnectPacket {
+                            reason_code: reason::MALFORMED_PACKET,
+                            reason_string: Some("partial frame read timeout".to_string()),
+                            ..Default::default()
+                        }),
+                        state.request_problem_information,
+                        state.peer_max_packet_size,
+                    )
+                    .await;
+                }
+                break 'conn;
+            }
             _ = ka_sleep => {
                 debug!("mqtt {peer_addr} client '{}' keep-alive expired", state.client_id);
                 if version == ProtocolVersion::V5 {
@@ -584,8 +984,8 @@ pub async fn serve_mqtt_connection(
                         version,
                         &Packet::Disconnect(DisconnectPacket {
                             reason_code: reason::KEEP_ALIVE_TIMEOUT,
-                            session_expiry_interval: None,
                             reason_string: Some("keep-alive timeout expired".to_string()),
+                            ..Default::default()
                         }),
                         state.request_problem_information,
                         state.peer_max_packet_size,
@@ -603,8 +1003,8 @@ pub async fn serve_mqtt_connection(
                         version,
                         &Packet::Disconnect(DisconnectPacket {
                             reason_code: rc,
-                            session_expiry_interval: None,
                             reason_string: Some("session taken over by another connection".to_string()),
+                            ..Default::default()
                         }),
                         state.request_problem_information,
                         state.peer_max_packet_size,
@@ -621,8 +1021,9 @@ pub async fn serve_mqtt_connection(
                             version,
                             &Packet::Disconnect(DisconnectPacket {
                                 reason_code: reason::SERVER_SHUTTING_DOWN,
-                                session_expiry_interval: None,
                                 reason_string: Some("server shutting down".to_string()),
+                                server_reference: rt.ctx.config.mqtt_server_reference.clone(),
+                                ..Default::default()
                             }),
                             state.request_problem_information,
                             state.peer_max_packet_size,
@@ -664,6 +1065,134 @@ pub async fn serve_mqtt_connection(
         .fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Drive the MQTT 5.0 §4.12 Enhanced Authentication `CONNECT -> AUTH(0x18)* -> CONNACK` exchange.
+async fn run_enhanced_auth_handshake<R, W>(
+    rt: &MqttRuntime,
+    connect: &ConnectPacket,
+    method: &str,
+    peer_host: &str,
+    reader: &mut R,
+    writer: &mut W,
+    frame_reader: &mut MqttFrameReader,
+) -> Result<(Principal, Option<Bytes>), (u8, String)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some(ref enh) = rt.ctx.security.enhanced_authenticator else {
+        return Err((
+            reason::BAD_AUTHENTICATION_METHOD,
+            format!("enhanced authentication method '{method}' is not supported"),
+        ));
+    };
+    if !enh.supports_method(method) {
+        return Err((
+            reason::BAD_AUTHENTICATION_METHOD,
+            format!("unsupported authentication method '{method}'"),
+        ));
+    }
+
+    let (mut auth_sess, mut step) = enh
+        .start(method, connect.auth_data.as_deref(), peer_host)
+        .await
+        .map_err(|e| (reason::NOT_AUTHORIZED, e.to_string()))?;
+
+    let deadline = tokio::time::Instant::now() + CONNECT_HANDSHAKE_TIMEOUT;
+    for _round in 0..8 {
+        match step {
+            AuthExchangeStep::Success {
+                principal,
+                final_data,
+            } => {
+                return Ok((principal, final_data.map(Bytes::from)));
+            }
+            AuthExchangeStep::Fail { reason: msg } => {
+                return Err((reason::NOT_AUTHORIZED, msg));
+            }
+            AuthExchangeStep::Continue { data } => {
+                let auth_pkt = Packet::Auth(AuthPacket {
+                    reason_code: reason::CONTINUE_AUTHENTICATION,
+                    auth_method: Some(method.to_string()),
+                    auth_data: Some(Bytes::from(data)),
+                    reason_string: None,
+                    user_properties: Vec::new(),
+                });
+                write_packet_with_policy(
+                    writer,
+                    ProtocolVersion::V5,
+                    &auth_pkt,
+                    connect.request_problem_information,
+                    connect.maximum_packet_size,
+                )
+                .await
+                .map_err(|e| (reason::UNSPECIFIED_ERROR, e.to_string()))?;
+
+                // Await client AUTH(0x18) response ([MQTT-3.1.2-30]: only AUTH or DISCONNECT allowed).
+                let next_pkt = read_next_handshake_packet(reader, frame_reader, deadline)
+                    .await
+                    .map_err(|e| (e.v5_reason_code(), e.to_string()))?;
+                match next_pkt {
+                    Packet::Auth(a) => {
+                        if a.reason_code != reason::CONTINUE_AUTHENTICATION {
+                            return Err((
+                                reason::PROTOCOL_ERROR,
+                                "expected AUTH with reason code 0x18 (Continue authentication)"
+                                    .into(),
+                            ));
+                        }
+                        if a.auth_method.as_deref() != Some(method) {
+                            return Err((
+                                reason::BAD_AUTHENTICATION_METHOD,
+                                "AUTH method mismatch during handshake".into(),
+                            ));
+                        }
+                        step = auth_sess
+                            .step(a.auth_data.as_deref())
+                            .await
+                            .map_err(|e| (reason::NOT_AUTHORIZED, e.to_string()))?;
+                    }
+                    Packet::Disconnect(_) => {
+                        return Err((reason::NORMAL_DISCONNECTION, "client disconnected".into()));
+                    }
+                    _ => {
+                        return Err((
+                            reason::PROTOCOL_ERROR,
+                            "only AUTH or DISCONNECT allowed during enhanced auth handshake".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Err((
+        reason::NOT_AUTHORIZED,
+        "enhanced authentication exceeded maximum rounds".into(),
+    ))
+}
+
+async fn read_next_handshake_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    frame_reader: &mut MqttFrameReader,
+    deadline: tokio::time::Instant,
+) -> Result<Packet, MqttCodecError> {
+    loop {
+        if let Some(pkt) = frame_reader.try_decode(Some(ProtocolVersion::V5))? {
+            return Ok(pkt);
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(MqttCodecError::Io("AUTH handshake timeout".into()));
+        }
+        let n = tokio::time::timeout(rem, frame_reader.read_more(reader))
+            .await
+            .map_err(|_| MqttCodecError::Io("AUTH handshake timeout".into()))?
+            .map_err(|e| MqttCodecError::Io(e.to_string()))?;
+        if n == 0 {
+            return Err(MqttCodecError::Io("EOF during AUTH handshake".into()));
+        }
+    }
+}
+
 async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     frame_reader: &mut MqttFrameReader,
@@ -673,7 +1202,9 @@ async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
         if let Some(pkt) = frame_reader.try_decode(None)? {
             return match pkt {
                 Packet::Connect(c) => Ok(c),
-                _ => Err(MqttCodecError::Malformed("first packet must be CONNECT")),
+                _ => Err(MqttCodecError::ProtocolError(
+                    "first packet must be CONNECT",
+                )),
             };
         }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());

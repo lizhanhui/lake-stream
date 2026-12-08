@@ -385,11 +385,13 @@ impl StreamTailerManager {
 #[allow(clippy::too_many_arguments)]
 pub async fn replay_stream_for_session(
     ctx: &BrokerContext,
+    client_id: &str,
     stream_id: StreamId,
     fallback_routing_topic: Option<&str>,
     from_offset: u64,
     filter: &TopicFilter,
     max_qos: QoS,
+    no_local: bool,
     retain_as_published: bool,
     sub_ids: &[u32],
     tx: &mpsc::Sender<SessionDelivery>,
@@ -437,6 +439,10 @@ pub async fn replay_stream_for_session(
                         continue;
                     }
                     if meta.expiry_at_ms.is_some_and(|exp| exp <= now_ms) {
+                        continue;
+                    }
+                    // [MQTT-3.8.3-3]: Honor No Local on offline Persistent Session replay.
+                    if no_local && meta.publisher_client_id.as_deref() == Some(client_id) {
                         continue;
                     }
                     let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::ExactlyOnce);

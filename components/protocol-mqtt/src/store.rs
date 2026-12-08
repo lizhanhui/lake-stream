@@ -76,6 +76,8 @@ pub struct InflightOut {
     pub stream_id: Option<StreamId>,
     pub offset: u64,
     pub topic: String,
+    pub meta: MqttRecordMeta,
+    pub sub_ids: Vec<u32>,
     pub payload: Bytes,
 }
 
@@ -110,6 +112,8 @@ pub enum Qos2DeleteOutcome {
 #[derive(Debug, Clone)]
 pub struct NewWill {
     pub delay_secs: u32,
+    /// Relative Will Message Expiry Interval (seconds) computed from Will publish time (§3.1.3.2.4).
+    pub message_expiry_secs: Option<u32>,
     pub topic: String,
     pub meta: MqttRecordMeta,
     pub payload: Bytes,
@@ -121,6 +125,7 @@ pub struct StoredWill {
     pub client_id: String,
     pub session_epoch: u64,
     pub delay_secs: u32,
+    pub message_expiry_secs: Option<u32>,
     pub topic: String,
     pub meta: MqttRecordMeta,
     pub payload: Bytes,
@@ -376,24 +381,27 @@ impl MqttStateStore {
         }
 
         if let Some(w) = will {
-            let meta_blob = w.meta.encode();
+            let metadata_blob = w.meta.encode();
             sqlx::query(
                 "INSERT INTO broker_mqtt_will \
-                 (client_id, session_epoch, delay_secs, topic, meta_blob, payload, fire_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?, NULL) \
+                 (client_id, session_epoch, delay_secs, message_expiry_secs, topic, \
+                  metadata_blob, payload, fire_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
                  ON DUPLICATE KEY UPDATE \
                  session_epoch = VALUES(session_epoch), \
                  delay_secs = VALUES(delay_secs), \
+                 message_expiry_secs = VALUES(message_expiry_secs), \
                  topic = VALUES(topic), \
-                 meta_blob = VALUES(meta_blob), \
+                 metadata_blob = VALUES(metadata_blob), \
                  payload = VALUES(payload), \
                  fire_at_ms = NULL",
             )
             .bind(cid)
             .bind(new_epoch)
             .bind(w.delay_secs)
+            .bind(w.message_expiry_secs)
             .bind(w.topic.as_bytes())
-            .bind(meta_blob.as_ref())
+            .bind(metadata_blob.as_ref())
             .bind(w.payload.as_ref())
             .execute(&mut *tx)
             .await
@@ -1157,7 +1165,8 @@ impl MqttStateStore {
         client_id: &str,
     ) -> Result<Vec<(u16, InflightOut)>, BrokerError> {
         let rows = sqlx::query(
-            "SELECT packet_id, step, qos, retain, topic, stream_id, stream_offset, payload \
+            "SELECT packet_id, step, qos, retain, topic, stream_id, stream_offset, \
+                    metadata_blob, sub_ids_blob, payload \
              FROM broker_mqtt_inflight WHERE client_id = ?",
         )
         .bind(client_id.as_bytes())
@@ -1195,6 +1204,14 @@ impl MqttStateStore {
             let stream_offset: u64 = row.try_get("stream_offset").context(DatabaseSnafu {
                 message: "decode stream_offset",
             })?;
+            let metadata_blob: Vec<u8> = row.try_get("metadata_blob").context(DatabaseSnafu {
+                message: "decode inflight.metadata_blob",
+            })?;
+            let meta = MqttRecordMeta::decode(&metadata_blob).unwrap_or_default();
+            let sub_ids_blob: Vec<u8> = row.try_get("sub_ids_blob").context(DatabaseSnafu {
+                message: "decode inflight.sub_ids_blob",
+            })?;
+            let sub_ids = decode_sub_ids(&sub_ids_blob);
             let payload: Vec<u8> = row.try_get("payload").context(DatabaseSnafu {
                 message: "decode payload",
             })?;
@@ -1207,6 +1224,8 @@ impl MqttStateStore {
                     stream_id: stream_id.map(StreamId),
                     offset: stream_offset,
                     topic,
+                    meta,
+                    sub_ids,
                     payload: Bytes::from(payload),
                 },
             ));
@@ -1222,6 +1241,8 @@ impl MqttStateStore {
         packet_id: u16,
         inf: &InflightOut,
     ) -> Result<bool, BrokerError> {
+        let metadata_blob = inf.meta.encode();
+        let sub_ids_blob = encode_sub_ids(&inf.sub_ids);
         retry_lock_txn(client_id, "upsert_inflight_out", || async {
             let cid = client_id.as_bytes();
             let mut tx = self.pool.begin().await.context(DatabaseSnafu {
@@ -1233,12 +1254,16 @@ impl MqttStateStore {
             }
             sqlx::query(
                 "INSERT INTO broker_mqtt_inflight \
-                 (client_id, packet_id, step, qos, retain, topic, stream_id, stream_offset, payload) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (client_id, packet_id, step, qos, retain, topic, stream_id, stream_offset, \
+                  metadata_blob, sub_ids_blob, payload) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON DUPLICATE KEY UPDATE \
                  step = VALUES(step), qos = VALUES(qos), retain = VALUES(retain), \
                  topic = VALUES(topic), stream_id = VALUES(stream_id), \
-                 stream_offset = VALUES(stream_offset), payload = VALUES(payload)",
+                 stream_offset = VALUES(stream_offset), \
+                 metadata_blob = VALUES(metadata_blob), \
+                 sub_ids_blob = VALUES(sub_ids_blob), \
+                 payload = VALUES(payload)",
             )
             .bind(cid)
             .bind(packet_id)
@@ -1248,6 +1273,8 @@ impl MqttStateStore {
             .bind(inf.topic.as_bytes())
             .bind(inf.stream_id.map(|s| s.0))
             .bind(inf.offset)
+            .bind(metadata_blob.as_ref())
+            .bind(sub_ids_blob.as_slice())
             .bind(inf.payload.as_ref())
             .execute(&mut *tx)
             .await
@@ -1495,7 +1522,8 @@ impl MqttStateStore {
 
     pub async fn load_will(&self, client_id: &str) -> Result<Option<StoredWill>, BrokerError> {
         let row = sqlx::query(
-            "SELECT session_epoch, delay_secs, topic, meta_blob, payload, fire_at_ms \
+            "SELECT session_epoch, delay_secs, message_expiry_secs, topic, metadata_blob, \
+                    payload, fire_at_ms \
              FROM broker_mqtt_will WHERE client_id = ?",
         )
         .bind(client_id.as_bytes())
@@ -1513,16 +1541,20 @@ impl MqttStateStore {
         let delay_secs: u32 = r.try_get("delay_secs").context(DatabaseSnafu {
             message: "decode will.delay_secs",
         })?;
+        let message_expiry_secs: Option<u32> =
+            r.try_get("message_expiry_secs").context(DatabaseSnafu {
+                message: "decode will.message_expiry_secs",
+            })?;
         let topic_bytes: Vec<u8> = r.try_get("topic").context(DatabaseSnafu {
             message: "decode will.topic",
         })?;
         let Ok(topic) = String::from_utf8(topic_bytes) else {
             return Ok(None);
         };
-        let meta_blob: Vec<u8> = r.try_get("meta_blob").context(DatabaseSnafu {
-            message: "decode will.meta_blob",
+        let metadata_blob: Vec<u8> = r.try_get("metadata_blob").context(DatabaseSnafu {
+            message: "decode will.metadata_blob",
         })?;
-        let Some(meta) = MqttRecordMeta::decode(&meta_blob) else {
+        let Some(meta) = MqttRecordMeta::decode(&metadata_blob) else {
             return Ok(None);
         };
         let payload: Vec<u8> = r.try_get("payload").context(DatabaseSnafu {
@@ -1535,6 +1567,7 @@ impl MqttStateStore {
             client_id: client_id.to_string(),
             session_epoch,
             delay_secs,
+            message_expiry_secs,
             topic,
             meta,
             payload: Bytes::from(payload),
@@ -1605,22 +1638,22 @@ impl MqttStateStore {
         payload: &[u8],
     ) -> Result<(), BrokerError> {
         let is_dollar = u8::from(topic.starts_with('$'));
-        let meta_blob = meta.encode();
+        let metadata_blob = meta.encode();
         sqlx::query(
             "INSERT INTO broker_mqtt_retained \
-             (is_dollar, topic, timestamp_ms, expiry_at_ms, meta_blob, payload) \
+             (is_dollar, topic, timestamp_ms, expiry_at_ms, metadata_blob, payload) \
              VALUES (?, ?, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE \
              timestamp_ms = VALUES(timestamp_ms), \
              expiry_at_ms = VALUES(expiry_at_ms), \
-             meta_blob = VALUES(meta_blob), \
+             metadata_blob = VALUES(metadata_blob), \
              payload = VALUES(payload)",
         )
         .bind(is_dollar)
         .bind(topic.as_bytes())
         .bind(timestamp_ms)
         .bind(meta.expiry_at_ms)
-        .bind(meta_blob.as_ref())
+        .bind(metadata_blob.as_ref())
         .bind(payload)
         .execute(&self.pool)
         .await
@@ -1628,6 +1661,19 @@ impl MqttStateStore {
             message: "upsert broker_mqtt_retained",
         })?;
         Ok(())
+    }
+
+    pub async fn count_retained(&self) -> Result<u64, BrokerError> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_mqtt_retained")
+            .fetch_one(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "count broker_mqtt_retained",
+            })?;
+        let cnt: i64 = row.try_get("cnt").context(DatabaseSnafu {
+            message: "decode retained count",
+        })?;
+        Ok(cnt.max(0) as u64)
     }
 
     pub async fn delete_retained(&self, topic: &str) -> Result<(), BrokerError> {
@@ -1646,7 +1692,7 @@ impl MqttStateStore {
     pub async fn get_retained(&self, topic: &str) -> Result<Option<StoredRetained>, BrokerError> {
         let is_dollar = u8::from(topic.starts_with('$'));
         let row = sqlx::query(
-            "SELECT topic, timestamp_ms, meta_blob, payload \
+            "SELECT topic, timestamp_ms, metadata_blob, payload \
              FROM broker_mqtt_retained WHERE is_dollar = ? AND topic = ?",
         )
         .bind(is_dollar)
@@ -1736,7 +1782,7 @@ impl MqttStateStore {
                 (None, None) => {
                     if prefix.is_empty() {
                         sqlx::query(
-                            "SELECT topic, timestamp_ms, meta_blob, payload \
+                            "SELECT topic, timestamp_ms, metadata_blob, payload \
                              FROM broker_mqtt_retained \
                              WHERE is_dollar = ? \
                              ORDER BY topic ASC LIMIT ?",
@@ -1747,7 +1793,7 @@ impl MqttStateStore {
                         .await
                     } else {
                         sqlx::query(
-                            "SELECT topic, timestamp_ms, meta_blob, payload \
+                            "SELECT topic, timestamp_ms, metadata_blob, payload \
                              FROM broker_mqtt_retained \
                              WHERE is_dollar = ? AND topic >= ? \
                              ORDER BY topic ASC LIMIT ?",
@@ -1761,7 +1807,7 @@ impl MqttStateStore {
                 }
                 (None, Some(hi)) => {
                     sqlx::query(
-                        "SELECT topic, timestamp_ms, meta_blob, payload \
+                        "SELECT topic, timestamp_ms, metadata_blob, payload \
                          FROM broker_mqtt_retained \
                          WHERE is_dollar = ? AND topic >= ? AND topic < ? \
                          ORDER BY topic ASC LIMIT ?",
@@ -1775,7 +1821,7 @@ impl MqttStateStore {
                 }
                 (Some(last), None) => {
                     sqlx::query(
-                        "SELECT topic, timestamp_ms, meta_blob, payload \
+                        "SELECT topic, timestamp_ms, metadata_blob, payload \
                          FROM broker_mqtt_retained \
                          WHERE is_dollar = ? AND topic > ? \
                          ORDER BY topic ASC LIMIT ?",
@@ -1788,7 +1834,7 @@ impl MqttStateStore {
                 }
                 (Some(last), Some(hi)) => {
                     sqlx::query(
-                        "SELECT topic, timestamp_ms, meta_blob, payload \
+                        "SELECT topic, timestamp_ms, metadata_blob, payload \
                          FROM broker_mqtt_retained \
                          WHERE is_dollar = ? AND topic > ? AND topic < ? \
                          ORDER BY topic ASC LIMIT ?",
@@ -1845,7 +1891,7 @@ impl MqttStateStore {
         for (is_dollar, list) in [(0u8, norm), (1u8, dollar)] {
             for chunk in list.chunks(RETAINED_BATCH_GET_CHUNK) {
                 let mut qb: QueryBuilder<sqlx::MySql> = QueryBuilder::new(
-                    "SELECT topic, timestamp_ms, meta_blob, payload \
+                    "SELECT topic, timestamp_ms, metadata_blob, payload \
                      FROM broker_mqtt_retained WHERE is_dollar = ",
                 );
                 qb.push_bind(is_dollar);
@@ -2012,10 +2058,10 @@ fn decode_retained_row(row: &sqlx::mysql::MySqlRow) -> Result<Option<StoredRetai
     let timestamp_ms: u64 = row.try_get("timestamp_ms").context(DatabaseSnafu {
         message: "decode retained.timestamp_ms",
     })?;
-    let meta_blob: Vec<u8> = row.try_get("meta_blob").context(DatabaseSnafu {
-        message: "decode retained.meta_blob",
+    let metadata_blob: Vec<u8> = row.try_get("metadata_blob").context(DatabaseSnafu {
+        message: "decode retained.metadata_blob",
     })?;
-    let Some(meta) = MqttRecordMeta::decode(&meta_blob) else {
+    let Some(meta) = MqttRecordMeta::decode(&metadata_blob) else {
         return Ok(None);
     };
     let payload: Vec<u8> = row.try_get("payload").context(DatabaseSnafu {
@@ -2039,6 +2085,22 @@ pub(crate) fn prefix_end_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+fn encode_sub_ids(ids: &[u32]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ids.len() * 4);
+    for &id in ids {
+        buf.extend_from_slice(&id.to_be_bytes());
+    }
+    buf
+}
+
+fn decode_sub_ids(raw: &[u8]) -> Vec<u32> {
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_be_bytes(c))
+        .collect()
 }
 
 #[cfg(test)]

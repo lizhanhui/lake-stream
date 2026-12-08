@@ -49,6 +49,9 @@ pub struct MqttPublishInput {
 pub struct MqttPublishOutcome {
     pub canonical_stream_id: Option<StreamId>,
     pub canonical_offset: Option<u64>,
+    /// `true` if at least one live MQTT subscriber (`normal` or `$share`) or Kafka stream
+    /// binding matched this publish (used for MQTT 5.0 `0x10 No matching subscribers`).
+    pub matched_any_subscriber: bool,
 }
 
 /// Protocol-independent publish orchestrator shared by `protocol-kafka` and `protocol-mqtt`.
@@ -281,6 +284,7 @@ impl PublishRouter {
 
         // 2. Append concurrently to all secondary exchange-bound Kafka topics (`is_default = 0`).
         //    Tag with `__ls_copy = 1` whenever a canonical stream exists so MQTT tailers skip copies.
+        let matched_kafka_binding = !stream_bindings.is_empty();
         let secondary_topic_ids: Vec<uuid::Uuid> = stream_bindings
             .into_iter()
             .filter_map(|(tid, _)| (Some(tid) != exact_kafka_topic).then_some(tid))
@@ -324,6 +328,7 @@ impl PublishRouter {
 
         // 3. Fan out to live MQTT subscribers across the cluster via `BrokerMesh`.
         let matching_brokers = self.sub_router.match_brokers(&input.topic);
+        let matched_normal_mqtt = !matching_brokers.is_empty();
         if input.meta.qos == 0 {
             if !matching_brokers.is_empty() {
                 let msg = MeshMsg::DirectPublish {
@@ -352,6 +357,8 @@ impl PublishRouter {
 
         // 4. Route `$share/{group}/{filter}` deliveries (1 target broker per matching share group).
         let shared_targets = self.sub_router.match_shared_targets(&input.topic);
+        let matched_any_subscriber =
+            matched_kafka_binding || matched_normal_mqtt || !shared_targets.is_empty();
         let shared_origin = canonical_stream_id.zip(canonical_offset);
         for (share_group, filter, target_broker) in shared_targets {
             let msg = MeshMsg::SharedDeliver {
@@ -368,6 +375,7 @@ impl PublishRouter {
         Ok(MqttPublishOutcome {
             canonical_stream_id,
             canonical_offset,
+            matched_any_subscriber,
         })
     }
 

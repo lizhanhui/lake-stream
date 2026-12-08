@@ -113,19 +113,25 @@ impl WillCoordinator {
             return Ok(false);
         }
 
-        // 1. Publish BEFORE deleting `broker_mqtt_will` (crash-safe at-least-once).
+        // 1. Compute Will Message Expiry Interval from publish time (MQTT 5.0 §3.1.3.2.4),
+        //    NOT CONNECT time, and publish BEFORE deleting `broker_mqtt_will` (crash-safe).
+        let mut publish_meta = will.meta.clone();
+        if let Some(secs) = will.message_expiry_secs {
+            publish_meta.expiry_at_ms =
+                Some(unix_now_ms().saturating_add((secs as u64).saturating_mul(1000)));
+        }
         self.ctx
             .publish_router
             .publish_mqtt(MqttPublishInput {
                 topic: will.topic.clone(),
                 payload: will.payload.clone(),
-                meta: will.meta.clone(),
+                meta: publish_meta.clone(),
             })
             .await?;
 
-        if will.meta.retain {
+        if publish_meta.retain {
             self.retained
-                .put_or_delete(&will.topic, will.payload, will.meta.clone())
+                .put_or_delete(&will.topic, will.payload, publish_meta)
                 .await?;
         }
 
