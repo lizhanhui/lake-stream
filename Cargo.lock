@@ -686,6 +686,7 @@ version = "0.22.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "client",
  "common",
@@ -2360,6 +2361,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
+ "base64 0.22.1",
  "broker-core",
  "bytes",
  "clap",
@@ -2387,16 +2389,20 @@ dependencies = [
  "protocol-mqtt",
  "rpc",
  "rumqttc",
+ "rustls 0.23.48",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serial_test",
  "server",
+ "sha2 0.11.3",
  "snafu",
  "snafu-virtstack",
  "sqlx",
  "stream-manager",
  "tikv-jemallocator",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tokio-util",
  "uuid",
 ]
@@ -3314,16 +3320,22 @@ dependencies = [
 name = "protocol-mqtt"
 version = "0.22.0"
 dependencies = [
+ "base64 0.22.1",
  "broker-core",
  "bytes",
  "common",
  "log",
+ "lru 0.19.2",
  "parking_lot 0.13.0",
+ "rustls 0.23.48",
+ "rustls-pki-types",
+ "sha1 0.11.0",
  "smallvec",
  "snafu",
  "snafu-virtstack",
  "sqlx",
  "tokio",
+ "tokio-rustls 0.26.6",
  "uuid",
 ]
 
@@ -3635,6 +3647,7 @@ checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki 0.103.17",
  "subtle",

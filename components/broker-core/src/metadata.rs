@@ -194,7 +194,7 @@ impl BrokerMetadataStore {
         Ok(())
     }
 
-    /// Delete all persisted subscription routes owned by a dead broker incarnation.
+    /// Delete all persisted subscription routes (normal and shared) owned by a dead broker incarnation.
     pub async fn delete_broker_routes(
         &self,
         broker_id: i32,
@@ -208,6 +208,108 @@ impl BrokerMetadataStore {
             .context(DatabaseSnafu {
                 message: "delete dead broker subscription routes",
             })?;
+        sqlx::query(
+            "DELETE FROM broker_shared_sub_route WHERE broker_id = ? AND incarnation_id = ?",
+        )
+        .bind(broker_id)
+        .bind(incarnation_id)
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "delete dead broker shared subscription routes",
+        })?;
+        Ok(())
+    }
+
+    /// List all persisted `$share` subscription weights for `(broker_id, incarnation_id)`.
+    pub async fn list_broker_shared_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<Vec<(String, String, u32)>, BrokerError> {
+        let rows = sqlx::query(
+            "SELECT share_group, topic_filter, local_members FROM broker_shared_sub_route \
+             WHERE broker_id = ? AND incarnation_id = ?",
+        )
+        .bind(broker_id)
+        .bind(incarnation_id)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "list broker shared subscription routes",
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let group_bytes: Vec<u8> = row.try_get("share_group").context(DatabaseSnafu {
+                message: "decode broker_shared_sub_route.share_group",
+            })?;
+            let filter_bytes: Vec<u8> = row.try_get("topic_filter").context(DatabaseSnafu {
+                message: "decode broker_shared_sub_route.topic_filter",
+            })?;
+            let members: u32 = row.try_get("local_members").context(DatabaseSnafu {
+                message: "decode broker_shared_sub_route.local_members",
+            })?;
+            if let (Ok(g), Ok(f)) = (
+                String::from_utf8(group_bytes),
+                String::from_utf8(filter_bytes),
+            ) {
+                out.push((g, f, members));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist updated `$share` subscription weights (`0` deletes, `> 0` upserts) for a broker.
+    pub async fn apply_broker_shared_route_deltas(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+        updates: &[(String, String, u32)],
+    ) -> Result<(), BrokerError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+            message: "begin broker_shared_sub_route delta txn",
+        })?;
+        for (group, filter, members) in updates {
+            if *members == 0 {
+                sqlx::query(
+                    "DELETE FROM broker_shared_sub_route \
+                     WHERE broker_id = ? AND incarnation_id = ? \
+                       AND share_group = ? AND topic_filter = ?",
+                )
+                .bind(broker_id)
+                .bind(incarnation_id)
+                .bind(group.as_bytes())
+                .bind(filter.as_bytes())
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "delete broker_shared_sub_route",
+                })?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO broker_shared_sub_route \
+                     (broker_id, incarnation_id, share_group, topic_filter, local_members) \
+                     VALUES (?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE local_members = VALUES(local_members)",
+                )
+                .bind(broker_id)
+                .bind(incarnation_id)
+                .bind(group.as_bytes())
+                .bind(filter.as_bytes())
+                .bind(*members)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "upsert broker_shared_sub_route",
+                })?;
+            }
+        }
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit broker_shared_sub_route delta txn",
+        })?;
         Ok(())
     }
 

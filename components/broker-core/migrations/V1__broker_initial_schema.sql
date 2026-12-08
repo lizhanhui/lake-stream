@@ -124,6 +124,15 @@ CREATE TABLE broker_sub_route (
     PRIMARY KEY (broker_id, incarnation_id, topic_filter)
 );
 
+CREATE TABLE broker_shared_sub_route (
+    broker_id      INT NOT NULL,
+    incarnation_id BIGINT UNSIGNED NOT NULL,
+    share_group    VARBINARY(255) NOT NULL,
+    topic_filter   VARBINARY(512) NOT NULL,
+    local_members  INT UNSIGNED NOT NULL,
+    PRIMARY KEY (broker_id, incarnation_id, share_group, topic_filter)
+);
+
 CREATE TABLE broker_mqtt_session (
     client_id          VARBINARY(255) NOT NULL PRIMARY KEY,
     session_epoch      BIGINT UNSIGNED NOT NULL,
@@ -182,6 +191,8 @@ CREATE TABLE broker_mqtt_inflight (
     topic         VARBINARY(512) NOT NULL,
     stream_id     INT UNSIGNED NULL,
     stream_offset BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    metadata_blob MEDIUMBLOB NOT NULL,
+    sub_ids_blob  BLOB NOT NULL,
     payload       LONGBLOB NOT NULL,
     PRIMARY KEY (client_id, packet_id),
     CONSTRAINT fk_mqtt_inf_session FOREIGN KEY (client_id)
@@ -200,25 +211,26 @@ CREATE TABLE broker_mqtt_qos2_in (
 );
 
 CREATE TABLE broker_mqtt_will (
-    client_id     VARBINARY(255) NOT NULL PRIMARY KEY,
-    session_epoch BIGINT UNSIGNED NOT NULL,
-    delay_secs    INT UNSIGNED NOT NULL DEFAULT 0,
-    topic         VARBINARY(512) NOT NULL,
-    meta_blob     MEDIUMBLOB NOT NULL,
-    payload       LONGBLOB NOT NULL,
-    fire_at_ms    BIGINT UNSIGNED NULL,
+    client_id           VARBINARY(255) NOT NULL PRIMARY KEY,
+    session_epoch       BIGINT UNSIGNED NOT NULL,
+    delay_secs          INT UNSIGNED NOT NULL DEFAULT 0,
+    message_expiry_secs INT UNSIGNED NULL,
+    topic               VARBINARY(512) NOT NULL,
+    metadata_blob       MEDIUMBLOB NOT NULL,
+    payload             LONGBLOB NOT NULL,
+    fire_at_ms          BIGINT UNSIGNED NULL,
     INDEX idx_mqtt_will_due (fire_at_ms),
     CONSTRAINT fk_mqtt_will_session FOREIGN KEY (client_id)
         REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
 );
 
 CREATE TABLE broker_mqtt_retained (
-    is_dollar    TINYINT(1) NOT NULL DEFAULT 0,
-    topic        VARBINARY(512) NOT NULL,
-    timestamp_ms BIGINT UNSIGNED NOT NULL,
-    expiry_at_ms BIGINT UNSIGNED NULL,
-    meta_blob    MEDIUMBLOB NOT NULL,
-    payload      LONGBLOB NOT NULL,
+    is_dollar     TINYINT(1) NOT NULL DEFAULT 0,
+    topic         VARBINARY(512) NOT NULL,
+    timestamp_ms  BIGINT UNSIGNED NOT NULL,
+    expiry_at_ms  BIGINT UNSIGNED NULL,
+    metadata_blob MEDIUMBLOB NOT NULL,
+    payload       LONGBLOB NOT NULL,
     PRIMARY KEY (is_dollar, topic)
 );
 

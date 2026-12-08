@@ -51,6 +51,17 @@ async fn main() {
         None
     };
 
+    let mqtt_extra_listeners = if mqtt_listener.is_some() {
+        protocol_mqtt::server::bind_configured_extra_listeners(&config)
+            .await
+            .unwrap_or_else(|e| {
+                log::error!("failed to bind MQTT TLS/WS/WSS listener: {e:?}");
+                std::process::exit(1);
+            })
+    } else {
+        protocol_mqtt::server::MqttExtraListeners::default()
+    };
+
     let bound_ports = BoundBrokerPorts {
         kafka_port: kafka_listener
             .as_ref()
@@ -81,7 +92,7 @@ async fn main() {
 
     let mqtt_server = match mqtt_listener {
         Some(l) => Some(
-            MqttServer::start_with_context(l, ctx.clone())
+            MqttServer::start_with_listeners(l, mqtt_extra_listeners, ctx.clone())
                 .await
                 .unwrap_or_else(|e| {
                     log::error!("failed to start MqttServer: {e:?}");

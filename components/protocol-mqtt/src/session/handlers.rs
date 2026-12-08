@@ -1,18 +1,22 @@
-//! Inbound packet handlers (PUBLISH, QoS 1/2 ACKs, SUBSCRIBE, UNSUBSCRIBE) and outbound delivery.
+//! Inbound packet handlers (PUBLISH, QoS 1/2 ACKs, SUBSCRIBE, UNSUBSCRIBE, AUTH) and outbound delivery.
 
 use std::sync::atomic::Ordering;
 
 use broker_core::publish::MqttPublishInput;
 use broker_core::routing::{TopicFilter, parse_shared_subscription, validate_concrete_topic};
-use broker_core::security::{AclOperation, AclResource, AuditEvent, AuditOutcome, ProtocolKind};
+use broker_core::security::{
+    AclOperation, AclResource, AuditEvent, AuditOutcome, AuthExchangeStep, ProtocolKind,
+};
+use bytes::Bytes;
 use common::types::StreamId;
 use log::warn;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use crate::codec::{
-    AckPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, SubAckPacket,
-    SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason, write_packet_with_policy,
+    AckPacket, AuthPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
+    SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason,
+    write_packet_with_policy,
 };
 use crate::store::{
     DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
@@ -25,7 +29,13 @@ use super::{MqttRuntime, Qos0ForwardJob, SessionState};
 
 pub(super) enum InboundAction {
     Continue,
-    GracefulDisconnect { fire_will: bool },
+    GracefulDisconnect {
+        fire_will: bool,
+    },
+    DisconnectWithError {
+        reason_code: u8,
+        reason_string: Option<String>,
+    },
     CloseAbrupt,
 }
 
@@ -33,7 +43,7 @@ async fn send_session_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     state: &SessionState,
     packet: &Packet,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     write_packet_with_policy(
         writer,
         state.version,
@@ -62,30 +72,97 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::Disconnect(d) => {
-            if let Some(new_exp) = d.session_expiry_interval
-                && !(state.session_expiry_secs == 0 && new_exp > 0)
+            // MQTT 5.0 §3.14.2.2.2: Setting a non-zero Session Expiry Interval in DISCONNECT when
+            // CONNECT had Session Expiry Interval == 0 is a Protocol Error (0x82) and MUST NOT be
+            // treated as a valid DISCONNECT (Will MUST NOT be discarded).
+            if state.version == ProtocolVersion::V5
+                && let Some(new_exp) = d.session_expiry_interval
             {
-                state.session_expiry_secs = new_exp;
+                if state.session_expiry_secs == 0 && new_exp > 0 {
+                    return InboundAction::DisconnectWithError {
+                        reason_code: reason::PROTOCOL_ERROR,
+                        reason_string: Some(
+                            "cannot set non-zero session expiry interval after CONNECT set 0"
+                                .into(),
+                        ),
+                    };
+                }
+                let capped = rt
+                    .ctx
+                    .config
+                    .mqtt_max_session_expiry_secs
+                    .map(|cap| new_exp.min(cap))
+                    .unwrap_or(new_exp);
+                state.session_expiry_secs = capped;
             }
             InboundAction::GracefulDisconnect {
                 fire_will: d.reason_code == reason::DISCONNECT_WITH_WILL,
             }
         }
+        Packet::Auth(a) => handle_reauth(rt, state, writer, a).await,
         Packet::Publish(mut p) => {
+            // [MQTT-3.3.4-6]: Client-to-Server PUBLISH MUST NOT contain Subscription Identifiers.
             if state.version == ProtocolVersion::V5
-                && let Some(alias) = p.properties.topic_alias
+                && !p.properties.subscription_identifiers.is_empty()
             {
-                if alias == 0 {
-                    return InboundAction::CloseAbrupt;
-                }
-                if !p.topic.is_empty() {
-                    state.inbound_topic_aliases.insert(alias, p.topic.clone());
-                } else if let Some(mapped) = state.inbound_topic_aliases.get(&alias) {
-                    p.topic = mapped.clone();
-                } else {
-                    return InboundAction::CloseAbrupt;
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::PROTOCOL_ERROR,
+                    reason_string: Some(
+                        "client PUBLISH must not include Subscription Identifier".into(),
+                    ),
+                };
+            }
+
+            // [MQTT-3.2.2-11] / [MQTT-3.2.2-14]: Enforce advertised Maximum QoS and Retain Available.
+            let max_qos_cfg = rt.ctx.config.mqtt_max_qos.min(2);
+            if (p.qos as u8) > max_qos_cfg {
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::QOS_NOT_SUPPORTED,
+                    reason_string: Some(format!(
+                        "PUBLISH QoS {} exceeds maximum supported QoS {max_qos_cfg}",
+                        p.qos as u8
+                    )),
+                };
+            }
+            if p.retain && !rt.ctx.config.mqtt_retain_available {
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::RETAIN_NOT_SUPPORTED,
+                    reason_string: Some("retained messages are not supported".into()),
+                };
+            }
+
+            // [MQTT-3.3.2-8..12]: Topic Alias bounds and mapping resolution.
+            if state.version == ProtocolVersion::V5 {
+                if let Some(alias) = p.properties.topic_alias {
+                    if alias == 0 || alias > state.server_topic_alias_maximum {
+                        return InboundAction::DisconnectWithError {
+                            reason_code: reason::TOPIC_ALIAS_INVALID,
+                            reason_string: Some(format!(
+                                "topic alias {alias} out of allowed range 1..={}",
+                                state.server_topic_alias_maximum
+                            )),
+                        };
+                    }
+                    if !p.topic.is_empty() {
+                        state.inbound_topic_aliases.insert(alias, p.topic.clone());
+                    } else if let Some(mapped) = state.inbound_topic_aliases.get(&alias) {
+                        p.topic = mapped.clone();
+                    } else {
+                        return InboundAction::DisconnectWithError {
+                            reason_code: reason::PROTOCOL_ERROR,
+                            reason_string: Some(format!(
+                                "unmapped topic alias {alias} with empty topic name"
+                            )),
+                        };
+                    }
+                } else if p.topic.is_empty() {
+                    return InboundAction::DisconnectWithError {
+                        reason_code: reason::PROTOCOL_ERROR,
+                        reason_string: Some("empty topic name without topic alias".into()),
+                    };
                 }
             }
+
             if p.topic.len() > MAX_TOPIC_BYTES || validate_concrete_topic(&p.topic).is_err() {
                 if let Some(pid) = p.packet_id {
                     let ack = AckPacket {
@@ -103,6 +180,31 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     let _ = send_session_packet(writer, state, &resp).await;
                 }
                 return InboundAction::Continue;
+            }
+
+            // Optional UTF-8 payload validation when Payload Format Indicator = 1 ([MQTT-3.3.2-4]).
+            if rt.ctx.config.mqtt_validate_utf8_payload
+                && p.properties.payload_format_indicator == Some(1)
+                && std::str::from_utf8(&p.payload).is_err()
+            {
+                if let Some(pid) = p.packet_id {
+                    let ack = AckPacket {
+                        packet_id: pid,
+                        reason_code: reason::PAYLOAD_FORMAT_INVALID,
+                        reason_string: Some("payload is not valid UTF-8".into()),
+                    };
+                    let resp = if p.qos == QoS::AtLeastOnce {
+                        Packet::PubAck(ack)
+                    } else {
+                        Packet::PubRec(ack)
+                    };
+                    let _ = send_session_packet(writer, state, &resp).await;
+                    return InboundAction::Continue;
+                }
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::PAYLOAD_FORMAT_INVALID,
+                    reason_string: Some("QoS 0 payload is not valid UTF-8".into()),
+                };
             }
 
             if !rt.ctx.security.authorizer.is_allow_all()
@@ -163,7 +265,6 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
 
             match p.qos {
                 QoS::AtMostOnce => {
-                    // Enqueue onto the per-session ordered QoS 0 pipeline (bounded backpressure).
                     if state
                         .qos0_tx
                         .send(Qos0ForwardJob {
@@ -193,7 +294,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                         })
                         .await
                     {
-                        Ok(_) => {
+                        Ok(outcome) => {
                             if p.retain
                                 && let Err(e) = rt
                                     .retained
@@ -205,6 +306,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                     reason::UNSPECIFIED_ERROR,
                                     Some(format!("failed to persist retained message: {e}")),
                                 )
+                            } else if state.version == ProtocolVersion::V5
+                                && !outcome.matched_any_subscriber
+                            {
+                                (reason::NO_MATCHING_SUBSCRIBERS, None)
                             } else {
                                 (reason::SUCCESS, None)
                             }
@@ -234,6 +339,20 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                 }
                 QoS::ExactlyOnce => {
                     let pid = p.packet_id.unwrap_or(1);
+                    // [MQTT-3.3.4-7]: Enforce server-side Receive Maximum on concurrent unacked QoS 2.
+                    if state.version == ProtocolVersion::V5
+                        && !state.inbound_qos2_inflight.contains(&pid)
+                        && state.inbound_qos2_inflight.len() >= state.server_receive_maximum
+                    {
+                        return InboundAction::DisconnectWithError {
+                            reason_code: reason::RECEIVE_MAXIMUM_EXCEEDED,
+                            reason_string: Some(format!(
+                                "inbound QoS 2 inflight count exceeded Receive Maximum ({})",
+                                state.server_receive_maximum
+                            )),
+                        };
+                    }
+
                     // MQTT-009 / MQTT-012 / MQTT-013: Atomically fence on `session_epoch` and
                     // reserve the dedup marker with a plain `INSERT` BEFORE appending so a failed
                     // SQL write, duplicate packet ID (`1062`), or kicked zombie session can never
@@ -253,7 +372,19 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                         Ok(Qos2ReserveOutcome::EpochMismatch) => {
                             return InboundAction::CloseAbrupt;
                         }
-                        Ok(Qos2ReserveOutcome::AlreadyExists) => (reason::SUCCESS, None),
+                        Ok(Qos2ReserveOutcome::AlreadyExists) => {
+                            // If `dup == 0` on an already-active packet ID in v5, report 0x91
+                            // (Packet Identifier in use); if `dup == 1` (retransmission), reply 0x00.
+                            if state.version == ProtocolVersion::V5 && !p.dup {
+                                (
+                                    reason::PACKET_IDENTIFIER_IN_USE,
+                                    Some(format!("packet identifier {pid} is already in use")),
+                                )
+                            } else {
+                                state.inbound_qos2_inflight.insert(pid);
+                                (reason::SUCCESS, None)
+                            }
+                        }
                         Ok(Qos2ReserveOutcome::Reserved) => {
                             let topic_for_ret = p.topic.clone();
                             let payload_for_ret = p.payload.clone();
@@ -307,8 +438,30 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                         warn!(
                                             "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
                                         );
+                                        let _ = rt
+                                            .store
+                                            .delete_qos2_in(
+                                                &state.client_id,
+                                                state.session_epoch,
+                                                pid,
+                                            )
+                                            .await;
+                                        (
+                                            reason::UNSPECIFIED_ERROR,
+                                            Some(format!(
+                                                "failed to persist retained message: {e}"
+                                            )),
+                                        )
+                                    } else {
+                                        state.inbound_qos2_inflight.insert(pid);
+                                        if state.version == ProtocolVersion::V5
+                                            && !outcome.matched_any_subscriber
+                                        {
+                                            (reason::NO_MATCHING_SUBSCRIBERS, None)
+                                        } else {
+                                            (reason::SUCCESS, None)
+                                        }
                                     }
-                                    (reason::SUCCESS, None)
                                 }
                                 Err(e) => {
                                     // Roll back pending dedup marker because append did not succeed.
@@ -348,6 +501,12 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubRec(a) => {
+            // MQTT 5.0 §3.5.4, §4.9, [MQTT-4.8.2-6]: On PUBREC Reason Code >= 0x80, do NOT send
+            // PUBREL; immediately release inflight packet ID & send quota and discard the message.
+            if state.version == ProtocolVersion::V5 && a.reason_code >= 0x80 {
+                complete_outbound_ack(rt, state, a.packet_id).await;
+                return InboundAction::Continue;
+            }
             if let Some(inf) = state.inflight_out.get_mut(&a.packet_id) {
                 inf.step = InflightStep::PubrelSent;
                 if matches!(
@@ -381,6 +540,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubRel(a) => {
+            state.inbound_qos2_inflight.remove(&a.packet_id);
             let existed = match rt
                 .store
                 .delete_qos2_in(&state.client_id, state.session_epoch, a.packet_id)
@@ -421,13 +581,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::Subscribe(sub_pkt) => {
-            if handle_subscribe(rt, state, writer, delivery_tx, sub_pkt)
-                .await
-                .is_err()
-            {
-                return InboundAction::CloseAbrupt;
+            match handle_subscribe(rt, state, writer, delivery_tx, sub_pkt).await {
+                Ok(action) => action,
+                Err(_) => InboundAction::CloseAbrupt,
             }
-            InboundAction::Continue
         }
         Packet::Unsubscribe(unsub_pkt) => {
             if handle_unsubscribe(rt, state, writer, unsub_pkt)
@@ -438,7 +595,112 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             }
             InboundAction::Continue
         }
-        _ => InboundAction::CloseAbrupt,
+        // [MQTT-3.1.0-2] & §4.13.1: Second CONNECT or server-only packets from client -> Protocol Error.
+        _ => InboundAction::DisconnectWithError {
+            reason_code: reason::PROTOCOL_ERROR,
+            reason_string: Some("unexpected MQTT control packet on active session".into()),
+        },
+    }
+}
+
+/// Handle post-CONNECT MQTT 5.0 §4.12.1 Re-authentication (`AUTH` `0x19` / `0x18`).
+async fn handle_reauth<W: AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    pkt: AuthPacket,
+) -> InboundAction {
+    let Some(ref expected_method) = state.auth_method else {
+        // [MQTT-4.12.0-7]: Client MUST NOT send AUTH if CONNECT had no Authentication Method.
+        return InboundAction::DisconnectWithError {
+            reason_code: reason::PROTOCOL_ERROR,
+            reason_string: Some("AUTH received on connection without Authentication Method".into()),
+        };
+    };
+    if pkt.auth_method.as_deref() != Some(expected_method.as_str()) {
+        return InboundAction::DisconnectWithError {
+            reason_code: reason::BAD_AUTHENTICATION_METHOD,
+            reason_string: Some("AUTH method does not match original Authentication Method".into()),
+        };
+    }
+
+    let step_res = match pkt.reason_code {
+        reason::RE_AUTHENTICATE => {
+            let Some(ref enh) = rt.ctx.security.enhanced_authenticator else {
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::BAD_AUTHENTICATION_METHOD,
+                    reason_string: Some("enhanced authenticator unavailable".into()),
+                };
+            };
+            match enh
+                .start(expected_method, pkt.auth_data.as_deref(), &state.peer_host)
+                .await
+            {
+                Ok((sess, step)) => {
+                    state.reauth_session = Some(sess);
+                    Ok(step)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        reason::CONTINUE_AUTHENTICATION => {
+            let Some(ref mut sess) = state.reauth_session else {
+                return InboundAction::DisconnectWithError {
+                    reason_code: reason::PROTOCOL_ERROR,
+                    reason_string: Some("unexpected AUTH(0x18) with no active re-auth".into()),
+                };
+            };
+            sess.step(pkt.auth_data.as_deref())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        _ => {
+            return InboundAction::DisconnectWithError {
+                reason_code: reason::PROTOCOL_ERROR,
+                reason_string: Some("invalid client AUTH reason code".into()),
+            };
+        }
+    };
+
+    match step_res {
+        Ok(AuthExchangeStep::Continue { data }) => {
+            let resp = Packet::Auth(AuthPacket {
+                reason_code: reason::CONTINUE_AUTHENTICATION,
+                auth_method: Some(expected_method.clone()),
+                auth_data: Some(Bytes::from(data)),
+                reason_string: None,
+                user_properties: Vec::new(),
+            });
+            if send_session_packet(writer, state, &resp).await.is_err() {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Ok(AuthExchangeStep::Success {
+            principal,
+            final_data,
+        }) => {
+            state.principal = principal;
+            state.reauth_session = None;
+            let resp = Packet::Auth(AuthPacket {
+                reason_code: reason::SUCCESS,
+                auth_method: Some(expected_method.clone()),
+                auth_data: final_data.map(Bytes::from),
+                reason_string: None,
+                user_properties: Vec::new(),
+            });
+            if send_session_packet(writer, state, &resp).await.is_err() {
+                return InboundAction::CloseAbrupt;
+            }
+            InboundAction::Continue
+        }
+        Ok(AuthExchangeStep::Fail { reason: msg }) | Err(msg) => {
+            state.reauth_session = None;
+            InboundAction::DisconnectWithError {
+                reason_code: reason::NOT_AUTHORIZED,
+                reason_string: Some(msg),
+            }
+        }
     }
 }
 
@@ -476,11 +738,50 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     writer: &mut W,
     delivery_tx: &mpsc::Sender<SessionDelivery>,
     pkt: SubscribePacket,
-) -> Result<(), std::io::Error> {
+) -> Result<InboundAction, std::io::Error> {
     rt.ctx
         .metrics
         .mqtt_subscribes_total
         .fetch_add(pkt.filters.len() as u64, Ordering::Relaxed);
+
+    // [MQTT-3.8.3-4]: It is a Protocol Error to set No Local = 1 on a Shared Subscription.
+    if state.version == ProtocolVersion::V5 {
+        for f in &pkt.filters {
+            if f.no_local
+                && parse_shared_subscription(&f.filter)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                return Ok(InboundAction::DisconnectWithError {
+                    reason_code: reason::PROTOCOL_ERROR,
+                    reason_string: Some(
+                        "No Local option must not be set on a Shared Subscription".into(),
+                    ),
+                });
+            }
+        }
+    }
+
+    // [MQTT-3.2.2-10] & capability enforcement (`0xA1`, `0x9E`, `0xA2`).
+    let max_qos_cap = QoS::from_u8(rt.ctx.config.mqtt_max_qos.min(2)).unwrap_or(QoS::ExactlyOnce);
+    if state.version == ProtocolVersion::V5
+        && pkt.subscription_identifier.is_some()
+        && !rt.ctx.config.mqtt_sub_id_available
+    {
+        let reason_codes = vec![reason::SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED; pkt.filters.len()];
+        send_session_packet(
+            writer,
+            state,
+            &Packet::SubAck(SubAckPacket {
+                packet_id: pkt.packet_id,
+                reason_codes,
+                reason_string: Some("subscription identifiers are not supported".into()),
+            }),
+        )
+        .await?;
+        return Ok(InboundAction::Continue);
+    }
 
     let now_ms = unix_now_ms();
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
@@ -501,6 +802,14 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
         }
         let is_shared = match parse_shared_subscription(&f.filter) {
             Ok(Some((group, inner))) => {
+                if !rt.ctx.config.mqtt_shared_sub_available {
+                    reason_codes.push(if state.version == ProtocolVersion::V5 {
+                        reason::SHARED_SUBSCRIPTIONS_NOT_SUPPORTED
+                    } else {
+                        0x80
+                    });
+                    continue;
+                }
                 if group.len() > MAX_SHARE_GROUP_BYTES || inner.len() > MAX_TOPIC_BYTES {
                     reason_codes.push(if state.version == ProtocolVersion::V5 {
                         reason::TOPIC_FILTER_INVALID
@@ -509,12 +818,30 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                     });
                     continue;
                 }
+                if !rt.ctx.config.mqtt_wildcard_sub_available
+                    && (inner.contains('+') || inner.contains('#'))
+                {
+                    reason_codes.push(if state.version == ProtocolVersion::V5 {
+                        reason::WILDCARD_SUBSCRIPTIONS_NOT_SUPPORTED
+                    } else {
+                        0x80
+                    });
+                    continue;
+                }
                 true
             }
             Ok(None) => {
-                if TopicFilter::parse(&f.filter).is_err() {
+                let Ok(parsed) = TopicFilter::parse(&f.filter) else {
                     reason_codes.push(if state.version == ProtocolVersion::V5 {
                         reason::TOPIC_FILTER_INVALID
+                    } else {
+                        0x80
+                    });
+                    continue;
+                };
+                if !rt.ctx.config.mqtt_wildcard_sub_available && !parsed.is_exact() {
+                    reason_codes.push(if state.version == ProtocolVersion::V5 {
+                        reason::WILDCARD_SUBSCRIPTIONS_NOT_SUPPORTED
                     } else {
                         0x80
                     });
@@ -564,9 +891,10 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             continue;
         }
 
+        let granted_qos = f.max_qos.min_qos(max_qos_cap);
         let existing_sub = state.known_filters.get(&f.filter).copied();
         let dsub = DurableSub {
-            max_qos: f.max_qos as u8,
+            max_qos: granted_qos as u8,
             no_local: f.no_local,
             retain_as_published: f.retain_as_published,
             retain_handling: f.retain_handling,
@@ -578,7 +906,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
         let local_sub = LocalSubscriber {
             client_id: state.client_id.clone(),
             session_epoch: state.session_epoch,
-            max_qos: f.max_qos,
+            max_qos: granted_qos,
             no_local: f.no_local,
             retain_as_published: f.retain_as_published,
             sub_id: pkt.subscription_identifier,
@@ -591,9 +919,6 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
 
         if state.session_expiry_secs > 0 {
             persist_subs.push((f.filter.clone(), dsub));
-            // MQTT-010: Seed current HWM ONLY for streams that do NOT already have a cursor for
-            // this client, so adding a second filter on a shared ATG stream NEVER overwrites or
-            // rewinds an older filter's ack frontier!
             if !existed
                 && !is_shared
                 && let Ok(parsed) = TopicFilter::parse(&f.filter)
@@ -613,8 +938,6 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                     if let Ok((_, hwm)) = rt.ctx.log_manager.partition_bounds(sid).await {
                         let initial_off = hwm.max(0) as u64;
                         if already_tracked {
-                            // Stream is shared with an existing filter: leave shared cursor intact
-                            // and record an exact offset floor for this new filter only!
                             persist_filter_floors.push((
                                 f.filter.clone(),
                                 sid,
@@ -635,7 +958,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             }
         }
 
-        reason_codes.push(f.max_qos as u8);
+        reason_codes.push(granted_qos as u8);
 
         let send_retained = !is_shared
             && match f.retain_handling {
@@ -651,7 +974,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                 let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
                 retained_to_send.push((
                     item,
-                    f.max_qos.min_qos(msg_qos),
+                    granted_qos.min_qos(msg_qos),
                     pkt.subscription_identifier
                         .into_iter()
                         .collect::<Vec<u32>>(),
@@ -714,7 +1037,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
         }
     }
 
-    Ok(())
+    Ok(InboundAction::Continue)
 }
 
 async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
@@ -758,7 +1081,8 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
             reason_string: None,
         }),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
@@ -781,19 +1105,60 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     let Some(mut props) = PublishProperties::from_record_meta(&delivery.meta, now_ms) else {
         return Ok(());
     };
-    props.subscription_identifiers = delivery.sub_ids;
+    props.subscription_identifiers = delivery.sub_ids.clone();
 
     let retain_flag = delivery.retain_as_published && delivery.meta.retain;
-    let pkt_id = if delivery.granted_qos != QoS::AtMostOnce {
-        let pid = state.alloc_packet_id();
+
+    // Outbound Server-to-Client Topic Alias resolution (§3.3.2.3.4): prepare before send and
+    // commit ONLY if the packet is actually sent (not discarded by Maximum Packet Size).
+    let (wire_topic, wire_alias, alias_is_new) =
+        if let Some(ref aliases) = state.outbound_topic_aliases {
+            aliases.prepare(&delivery.topic)
+        } else {
+            (delivery.topic.clone(), None, false)
+        };
+    props.topic_alias = wire_alias;
+
+    let candidate_pkt_id = if delivery.granted_qos != QoS::AtMostOnce {
+        Some(state.alloc_packet_id())
+    } else {
+        None
+    };
+
+    let pkt = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: delivery.granted_qos,
+        retain: retain_flag,
+        topic: wire_topic,
+        packet_id: candidate_pkt_id,
+        payload: delivery.payload.clone(),
+        properties: props,
+    });
+
+    // [MQTT-3.1.2-24] / [MQTT-3.1.2-25]: Check Maximum Packet Size BEFORE persisting inflight.
+    // If oversized, discard without sending and treat delivery as completed (advance cursor).
+    let sent = send_session_packet(writer, state, &pkt).await?;
+    if !sent {
+        if let Some((sid, off)) = delivery.stream_origin {
+            record_cursor_advance(rt, state, sid, off + 1).await;
+        }
+        return Ok(());
+    }
+    if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
+        aliases.commit(&delivery.topic, alias, alias_is_new);
+    }
+
+    if let Some(pid) = candidate_pkt_id {
         let inf = InflightOut {
             step: InflightStep::PublishSent,
             qos: delivery.granted_qos as u8,
             retain: retain_flag,
             stream_id: delivery.stream_origin.map(|(s, _)| s),
             offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
-            topic: delivery.topic.clone(),
-            payload: delivery.payload.clone(),
+            topic: delivery.topic,
+            meta: delivery.meta,
+            sub_ids: delivery.sub_ids,
+            payload: delivery.payload,
         };
         if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
             let _ = rt
@@ -809,24 +1174,10 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
                 .insert(pid, (group, filter, sid, off));
         }
         state.inflight_out.insert(pid, inf);
-        Some(pid)
-    } else {
-        if let Some((sid, off)) = delivery.stream_origin {
-            record_cursor_advance(rt, state, sid, off + 1).await;
-        }
-        None
-    };
+    } else if let Some((sid, off)) = delivery.stream_origin {
+        record_cursor_advance(rt, state, sid, off + 1).await;
+    }
 
-    let pkt = Packet::Publish(PublishPacket {
-        dup: false,
-        qos: delivery.granted_qos,
-        retain: retain_flag,
-        topic: delivery.topic,
-        packet_id: pkt_id,
-        payload: delivery.payload,
-        properties: props,
-    });
-    send_session_packet(writer, state, &pkt).await?;
     rt.ctx
         .metrics
         .mqtt_publishes_out_total

@@ -3,7 +3,7 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::codec::{
-    AckPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, Packet, ProtocolVersion,
+    AckPacket, AuthPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, Packet, ProtocolVersion,
     PublishPacket, QoS, SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket, prop_id,
 };
 
@@ -61,16 +61,7 @@ pub fn encode_packet(version: ProtocolVersion, packet: &Packet, dst: &mut BytesM
             dst.put_u8(0x00);
         }
         Packet::Disconnect(d) => encode_disconnect(version, d, dst),
-        Packet::Auth { reason_code } => {
-            dst.put_u8(0xF0);
-            if *reason_code == 0 {
-                dst.put_u8(0);
-            } else {
-                dst.put_u8(2);
-                dst.put_u8(*reason_code);
-                dst.put_u8(0);
-            }
-        }
+        Packet::Auth(a) => encode_auth(a, dst),
     }
 }
 
@@ -117,9 +108,21 @@ fn encode_connect(c: &ConnectPacket, dst: &mut BytesMut) {
             props.put_u8(prop_id::TOPIC_ALIAS_MAXIMUM);
             props.put_u16(c.topic_alias_maximum);
         }
+        if c.request_response_information {
+            props.put_u8(prop_id::REQUEST_RESPONSE_INFORMATION);
+            props.put_u8(1);
+        }
         if !c.request_problem_information {
             props.put_u8(prop_id::REQUEST_PROBLEM_INFORMATION);
             props.put_u8(0);
+        }
+        if let Some(ref m) = c.auth_method {
+            props.put_u8(prop_id::AUTHENTICATION_METHOD);
+            write_str(m, &mut props);
+        }
+        if let Some(ref d) = c.auth_data {
+            props.put_u8(prop_id::AUTHENTICATION_DATA);
+            write_bytes(d, &mut props);
         }
         for (k, v) in &c.user_properties {
             props.put_u8(prop_id::USER_PROPERTY);
@@ -182,7 +185,7 @@ fn encode_connect(c: &ConnectPacket, dst: &mut BytesMut) {
 }
 
 fn encode_connack(version: ProtocolVersion, c: &ConnAckPacket, dst: &mut BytesMut) {
-    let mut body = BytesMut::with_capacity(32);
+    let mut body = BytesMut::with_capacity(48);
     body.put_u8(u8::from(c.session_present));
     body.put_u8(c.reason_code);
     if version == ProtocolVersion::V5 {
@@ -194,6 +197,13 @@ fn encode_connack(version: ProtocolVersion, c: &ConnAckPacket, dst: &mut BytesMu
         if let Some(rm) = c.receive_maximum {
             props.put_u8(prop_id::RECEIVE_MAXIMUM);
             props.put_u16(rm);
+        }
+        // §3.2.2.3.4: Maximum QoS is only encoded when < 2 (omitted implies QoS 2).
+        if let Some(mq) = c.maximum_qos
+            && mq < 2
+        {
+            props.put_u8(prop_id::MAXIMUM_QOS);
+            props.put_u8(mq);
         }
         if let Some(mp) = c.maximum_packet_size {
             props.put_u8(prop_id::MAXIMUM_PACKET_SIZE);
@@ -207,11 +217,36 @@ fn encode_connack(version: ProtocolVersion, c: &ConnAckPacket, dst: &mut BytesMu
             props.put_u8(prop_id::TOPIC_ALIAS_MAXIMUM);
             props.put_u16(tam);
         }
+        if let Some(ska) = c.server_keep_alive {
+            props.put_u8(prop_id::SERVER_KEEP_ALIVE);
+            props.put_u16(ska);
+        }
+        if let Some(ref ri) = c.response_information {
+            props.put_u8(prop_id::RESPONSE_INFORMATION);
+            write_str(ri, &mut props);
+        }
+        if let Some(ref sr) = c.server_reference {
+            props.put_u8(prop_id::SERVER_REFERENCE);
+            write_str(sr, &mut props);
+        }
+        if let Some(ref am) = c.auth_method {
+            props.put_u8(prop_id::AUTHENTICATION_METHOD);
+            write_str(am, &mut props);
+        }
+        if let Some(ref ad) = c.auth_data {
+            props.put_u8(prop_id::AUTHENTICATION_DATA);
+            write_bytes(ad, &mut props);
+        }
         if let Some(ref rs) = c.reason_string
             && !rs.is_empty()
         {
             props.put_u8(prop_id::REASON_STRING);
             write_str(rs, &mut props);
+        }
+        for (k, v) in &c.user_properties {
+            props.put_u8(prop_id::USER_PROPERTY);
+            write_str(k, &mut props);
+            write_str(v, &mut props);
         }
         props.put_u8(prop_id::RETAIN_AVAILABLE);
         props.put_u8(u8::from(c.retain_available));
@@ -391,17 +426,25 @@ fn encode_disconnect(version: ProtocolVersion, d: &DisconnectPacket, dst: &mut B
         return;
     }
     let has_reason_str = d.reason_string.as_deref().is_some_and(|s| !s.is_empty());
-    if d.reason_code == 0x00 && d.session_expiry_interval.is_none() && !has_reason_str {
+    let has_props = d.session_expiry_interval.is_some()
+        || has_reason_str
+        || d.server_reference.is_some()
+        || !d.user_properties.is_empty();
+    if d.reason_code == 0x00 && !has_props {
         dst.put_u8(0xE0);
         dst.put_u8(0);
         return;
     }
-    let mut body = BytesMut::with_capacity(8);
+    let mut body = BytesMut::with_capacity(16);
     body.put_u8(d.reason_code);
     let mut props = BytesMut::new();
     if let Some(exp) = d.session_expiry_interval {
         props.put_u8(prop_id::SESSION_EXPIRY_INTERVAL);
         props.put_u32(exp);
+    }
+    if let Some(ref sr) = d.server_reference {
+        props.put_u8(prop_id::SERVER_REFERENCE);
+        write_str(sr, &mut props);
     }
     if let Some(ref rs) = d.reason_string
         && !rs.is_empty()
@@ -409,7 +452,50 @@ fn encode_disconnect(version: ProtocolVersion, d: &DisconnectPacket, dst: &mut B
         props.put_u8(prop_id::REASON_STRING);
         write_str(rs, &mut props);
     }
+    for (k, v) in &d.user_properties {
+        props.put_u8(prop_id::USER_PROPERTY);
+        write_str(k, &mut props);
+        write_str(v, &mut props);
+    }
     write_varint(props.len(), &mut body);
     body.extend_from_slice(&props);
     finish_frame(0xE0, &body, dst);
+}
+
+fn encode_auth(a: &AuthPacket, dst: &mut BytesMut) {
+    let has_reason_str = a.reason_string.as_deref().is_some_and(|s| !s.is_empty());
+    let has_props = a.auth_method.is_some()
+        || a.auth_data.is_some()
+        || has_reason_str
+        || !a.user_properties.is_empty();
+    if a.reason_code == 0x00 && !has_props {
+        dst.put_u8(0xF0);
+        dst.put_u8(0);
+        return;
+    }
+    let mut body = BytesMut::with_capacity(32);
+    body.put_u8(a.reason_code);
+    let mut props = BytesMut::new();
+    if let Some(ref m) = a.auth_method {
+        props.put_u8(prop_id::AUTHENTICATION_METHOD);
+        write_str(m, &mut props);
+    }
+    if let Some(ref d) = a.auth_data {
+        props.put_u8(prop_id::AUTHENTICATION_DATA);
+        write_bytes(d, &mut props);
+    }
+    if let Some(ref rs) = a.reason_string
+        && !rs.is_empty()
+    {
+        props.put_u8(prop_id::REASON_STRING);
+        write_str(rs, &mut props);
+    }
+    for (k, v) in &a.user_properties {
+        props.put_u8(prop_id::USER_PROPERTY);
+        write_str(k, &mut props);
+        write_str(v, &mut props);
+    }
+    write_varint(props.len(), &mut body);
+    body.extend_from_slice(&props);
+    finish_frame(0xF0, &body, dst);
 }

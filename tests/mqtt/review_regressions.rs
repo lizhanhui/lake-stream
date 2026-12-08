@@ -29,6 +29,7 @@ fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
         topic_alias_maximum: 0,
         request_problem_information: true,
         user_properties: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -156,6 +157,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
         match c.recv(Duration::from_secs(3)).await {
@@ -192,6 +194,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     assert!(matches!(
@@ -422,6 +425,7 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     let _ = w_cli.recv(Duration::from_secs(3)).await;
@@ -792,6 +796,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     assert!(matches!(
@@ -824,6 +829,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             1_000,
             Some(&NewWill {
                 delay_secs: 0,
+                message_expiry_secs: None,
                 topic: "m11/orphan".into(),
                 meta: broker_core::record_batch::MqttRecordMeta {
                     qos: 1,
@@ -1002,6 +1008,8 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                     stream_id: None,
                     offset: 0,
                     topic: "t".into(),
+                    meta: Default::default(),
+                    sub_ids: Vec::new(),
                     payload: Bytes::from_static(b"x"),
                 }
             )
@@ -1091,6 +1099,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
         match c.recv(Duration::from_secs(3)).await {
@@ -1130,6 +1139,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             topic_alias_maximum: 0,
             request_problem_information: true,
             user_properties: Vec::new(),
+            ..Default::default()
         }))
         .await;
     match will_c.recv(Duration::from_secs(3)).await {
