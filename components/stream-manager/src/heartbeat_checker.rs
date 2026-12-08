@@ -6,11 +6,49 @@ use futures_util::future;
 use log::{error, info, warn};
 use tokio::sync::{broadcast, oneshot};
 
+use crate::metadata::SealedOnlyStreamInfo;
 use crate::store::StreamManagerStore;
 
 /// Maximum number of unhealthy streams failed over concurrently per batch
 /// during a leader maintenance pass (ISSUE3-003).
 const MAX_CONCURRENT_FAILOVERS: usize = 16;
+
+/// Safety-net grace window (seconds) before `heartbeat_checker` proactively
+/// reopens an un-fenced (`epoch_sealed == 0`) stream with healthy replicas
+/// whose latest extent has already transitioned to `Flushed` without an active
+/// successor. Set generously above `DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS`
+/// (10s) so healthy Primaries resuming `deferred_successor` in-place never race
+/// with `heartbeat_checker` or suffer MySQL 1213 deadlocks.
+const HEALTHY_BACKPRESSURE_REOPEN_GRACE_SECS: i64 = 30;
+
+/// Decide whether `heartbeat_checker` should proactively reopen a stream with
+/// no `Active` extent once `cluster_alive_nodes >= rf_quorum`.
+fn should_reopen_sealed_only(
+    info: &SealedOnlyStreamInfo,
+    primary_alive: bool,
+    alive_count: usize,
+    epoch_quorum: usize,
+) -> bool {
+    if info.epoch_sealed {
+        // SM explicitly fenced this epoch via `seal_epoch_only` (e.g. Panic isolation):
+        // it cannot resume in-place and must reopen immediately once quorum returns.
+        return true;
+    }
+    if !primary_alive || alive_count < epoch_quorum {
+        // Current epoch's replica set is unhealthy (e.g. SIGTERM SealedOnly shutdown
+        // or node crash): reopen immediately on surviving/fresh Alive nodes.
+        return true;
+    }
+    if info.has_sealed_s3 {
+        // Healthy Primary still has unflushed Sealed S3 extent(s) (active COS flush or
+        // CARBON-016 unrecoverable lagging-replica guard).
+        return false;
+    }
+    // Healthy Primary whose latest extent just flipped Sealed -> Flushed: skip during
+    // grace window while Primary resumes `deferred_successor` in-place; reopen only as
+    // a safety net if the stream remains without an Active extent past the threshold.
+    info.last_activity_age_secs >= HEALTHY_BACKPRESSURE_REOPEN_GRACE_SECS
+}
 
 /// Metadata retention GC configuration for the leader maintenance loop (`CARBON-015`).
 #[derive(Debug, Clone, Copy)]
@@ -413,29 +451,31 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Also reopen any stream with NO active extent (e.g., sealed as `SealedOnly`
-    // and flushed to S3 during graceful `SIGTERM` / `Panic` on `N = 2, RF = 2`)
-    // as soon as `cluster_alive_nodes >= RF/2 + 1` write-quorum capacity returns.
+    // via `IsolateMode::Panic` or graceful `SIGTERM` on `N = 2, RF = 2`) as soon
+    // as `cluster_alive_nodes >= RF/2 + 1` write-quorum capacity returns.
     //
-    // Guard against touching healthy `Sealed`-only streams (such as S3 backpressure
-    // `SealedOnly` streams waiting to resume `DeferredSuccessor`, or `CARBON-016`
-    // unrecoverable lagging-replica extents): when an unflushed `Sealed` extent
-    // still exists, only reopen if the current epoch's replica set is unhealthy
-    // (`!primary_alive || alive_count < epoch_quorum`).
+    // Distinguish SM-fenced epochs (`epoch_sealed == true`) from healthy Primary
+    // Stage 1 backpressure `SealedOnly` streams (`epoch_sealed == false`), whose
+    // latest extent may have just flipped `Sealed -> Flushed` seconds before the
+    // Primary's proactive `deferred_successor` resume delivers `UpdateExtentSealed`.
     match store.get_streams_without_active_extent().await {
         Ok(sealed_only_streams) => {
-            for (stream_id, epoch, configured_rf_u8, has_sealed) in sealed_only_streams {
-                let configured_rf = configured_rf_u8 as usize;
+            for info in sealed_only_streams {
+                let configured_rf = info.replication_factor as usize;
                 let rf_quorum = configured_rf / 2 + 1;
                 if cluster_alive_nodes < rf_quorum {
                     continue;
                 }
-                if has_sealed {
-                    let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
+                if !info.epoch_sealed {
+                    let replicas = match store
+                        .get_replicas_with_liveness(info.stream_id, info.epoch)
+                        .await
+                    {
                         Ok(r) => r,
                         Err(e) => {
                             warn!(
                                 "heartbeat checker: get_replicas_with_liveness({}, {}) failed for sealed-only check: {e}",
-                                stream_id, epoch
+                                info.stream_id, info.epoch
                             );
                             continue;
                         }
@@ -446,13 +486,13 @@ pub async fn check_expired_and_recover_with_lease(
                     let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
                     let alive_count = replicas.iter().filter(|r| r.is_alive).count();
                     let epoch_quorum = replicas.len() / 2 + 1;
-                    if primary_alive && alive_count >= epoch_quorum {
+                    if !should_reopen_sealed_only(&info, primary_alive, alive_count, epoch_quorum) {
                         continue;
                     }
                 }
                 work.push(SweepItem {
-                    stream_id,
-                    epoch,
+                    stream_id: info.stream_id,
+                    epoch: info.epoch,
                     primary_alive: false,
                     alive_count: 0,
                     target_rf: configured_rf,
@@ -655,4 +695,73 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     Ok((dead_count, recovered_count, repaired_count, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use common::types::{Epoch, StreamId};
+
+    use super::*;
+
+    fn sample_info(
+        epoch_sealed: bool,
+        has_sealed_s3: bool,
+        last_activity_age_secs: i64,
+    ) -> SealedOnlyStreamInfo {
+        SealedOnlyStreamInfo {
+            stream_id: StreamId(7),
+            epoch: Epoch(3),
+            replication_factor: 3,
+            epoch_sealed,
+            has_sealed_s3,
+            last_activity_age_secs,
+        }
+    }
+
+    #[test]
+    fn reopens_immediately_when_sm_fenced_epoch_sealed_even_with_healthy_replicas() {
+        // Panic isolation (`seal_epoch_only`) + UnisolateNode on the same nodes:
+        // replicas are all Alive and flush happened 0s ago, yet SM MUST reopen immediately.
+        let info = sample_info(true, false, 0);
+        assert!(should_reopen_sealed_only(&info, true, 3, 2));
+    }
+
+    #[test]
+    fn reopens_immediately_when_current_epoch_replicas_are_unhealthy() {
+        // Graceful SIGTERM SealedOnly on N=2/RF=2 or node crash: primary is dead.
+        let info = sample_info(false, false, 0);
+        assert!(should_reopen_sealed_only(&info, false, 1, 2));
+        // Primary alive, but quorum lost (1 of 3 alive < quorum 2).
+        assert!(should_reopen_sealed_only(&info, true, 1, 2));
+    }
+
+    #[test]
+    fn skips_healthy_stream_with_unflushed_sealed_s3_extent() {
+        let info = sample_info(false, true, 120);
+        assert!(!should_reopen_sealed_only(&info, true, 3, 2));
+    }
+
+    #[test]
+    fn skips_healthy_just_flushed_backpressure_stream_within_grace_window() {
+        // Primary Stage 1 backpressure: E1 just transitioned Sealed -> Flushed (age 0..29s)
+        // while Primary is resuming `deferred_successor` in-place.
+        assert!(!should_reopen_sealed_only(
+            &sample_info(false, false, 0),
+            true,
+            3,
+            2
+        ));
+        assert!(!should_reopen_sealed_only(
+            &sample_info(false, false, HEALTHY_BACKPRESSURE_REOPEN_GRACE_SECS - 1),
+            true,
+            3,
+            2
+        ));
+    }
+
+    #[test]
+    fn reopens_healthy_flushed_stream_as_safety_net_after_grace_window() {
+        let info = sample_info(false, false, HEALTHY_BACKPRESSURE_REOPEN_GRACE_SECS);
+        assert!(should_reopen_sealed_only(&info, true, 3, 2));
+    }
 }

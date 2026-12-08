@@ -231,13 +231,23 @@ impl MetadataStore {
                 }
                 _ => None,
             };
-            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
-                .bind(truncated.as_deref())
+            sqlx::query(
+                "UPDATE stream SET producer_state = ?, epoch_sealed = 1 WHERE stream_id = ?",
+            )
+            .bind(truncated.as_deref())
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "update stream producer_state and epoch_sealed on seal_epoch_only",
+            })?;
+        } else {
+            sqlx::query("UPDATE stream SET epoch_sealed = 1 WHERE stream_id = ?")
                 .bind(stream_id.0)
                 .execute(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
-                    message: "update stream producer_state on seal_epoch_only",
+                    message: "mark stream epoch_sealed on seal_epoch_only",
                 })?;
         }
 

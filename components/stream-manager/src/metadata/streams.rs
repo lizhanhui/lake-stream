@@ -5,7 +5,7 @@ use common::types::{
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{MetadataStore, StreamRow};
+use super::{MetadataStore, SealedOnlyStreamInfo, StreamRow};
 
 impl MetadataStore {
     // ── Stream operations ──
@@ -257,18 +257,28 @@ impl MetadataStore {
     }
 
     /// Get all streams that currently have NO `Active` extent (e.g., after a
-    /// graceful `SIGTERM` `SealedOnly` flush on `N = 2, RF = 2` or backpressure
-    /// seal), along with whether any unflushed `Sealed` S3 extent still exists
-    /// on the stream (`has_sealed_s3`).
+    /// `Panic` `seal_epoch_only`, graceful `SIGTERM` `SealedOnly` flush on
+    /// `N = 2, RF = 2`, or healthy Primary backpressure seal), along with
+    /// `epoch_sealed`, `has_sealed_s3`, and `last_activity_age_secs`.
     pub async fn get_streams_without_active_extent(
         &self,
-    ) -> Result<Vec<(StreamId, Epoch, u8, bool)>, StorageError> {
+    ) -> Result<Vec<SealedOnlyStreamInfo>, StorageError> {
         let rows = sqlx::query(
-            "SELECT s.stream_id, s.epoch, s.replication_factor, \
+            "SELECT s.stream_id, s.epoch, s.replication_factor, s.epoch_sealed, \
                     (s.storage_class = 0 AND EXISTS ( \
                         SELECT 1 FROM extent es \
                         WHERE es.stream_id = s.stream_id AND es.state = ? \
-                    )) AS has_sealed_s3 \
+                    )) AS has_sealed_s3, \
+                    TIMESTAMPDIFF( \
+                        SECOND, \
+                        COALESCE( \
+                            (SELECT MAX(GREATEST(COALESCE(ea.sealed_at, ea.created_at), COALESCE(ea.flushed_at, ea.created_at))) \
+                             FROM extent ea \
+                             WHERE ea.stream_id = s.stream_id), \
+                            s.updated_at \
+                        ), \
+                        NOW(3) \
+                    ) AS last_activity_age_secs \
              FROM stream s \
              WHERE NOT EXISTS ( \
                  SELECT 1 FROM extent e \
@@ -286,13 +296,18 @@ impl MetadataStore {
 
         Ok(rows
             .into_iter()
-            .map(|r| {
-                (
-                    StreamId(r.get::<u32, _>("stream_id")),
-                    Epoch(r.get::<i32, _>("epoch") as u32),
-                    r.get::<u8, _>("replication_factor"),
-                    r.get::<i64, _>("has_sealed_s3") != 0,
-                )
+            .map(|r| SealedOnlyStreamInfo {
+                stream_id: StreamId(r.get::<u32, _>("stream_id")),
+                epoch: Epoch(r.get::<i32, _>("epoch") as u32),
+                replication_factor: r.get::<u8, _>("replication_factor"),
+                epoch_sealed: r.get::<u8, _>("epoch_sealed") != 0,
+                has_sealed_s3: r.get::<i64, _>("has_sealed_s3") != 0,
+                last_activity_age_secs: r
+                    .try_get::<Option<i64>, _>("last_activity_age_secs")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+                    .max(0),
             })
             .collect())
     }
