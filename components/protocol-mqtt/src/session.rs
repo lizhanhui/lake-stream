@@ -26,8 +26,8 @@ use crate::codec::{
     ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader, Packet,
     ProtocolVersion, reason, write_packet_with_policy,
 };
-use crate::keys::{DurableSub, InflightOut, MqttKeyspace};
 use crate::retained::RetainedStore;
+use crate::store::{DurableSub, InflightOut, MqttStateStore};
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 use crate::tailer::StreamOffsetWindow;
 use crate::will::WillCoordinator;
@@ -86,11 +86,11 @@ impl ActiveSessions {
 /// Shared runtime services passed into each connection handler.
 pub struct MqttRuntime {
     pub ctx: Arc<BrokerContext>,
+    pub store: MqttStateStore,
     pub local_subs: Arc<LocalSubTrie>,
     pub retained: Arc<RetainedStore>,
     pub will_coord: Arc<WillCoordinator>,
     pub active_sessions: Arc<ActiveSessions>,
-    pub ks: MqttKeyspace,
 }
 
 pub(super) struct Qos0ForwardJob {

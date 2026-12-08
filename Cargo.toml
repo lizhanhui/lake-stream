@@ -9,7 +9,6 @@ members = [
     "components/server",
     "components/extent-node",
     "components/stream-manager",
-    "components/kv-store",
     "components/broker-core",
     "components/protocol-kafka",
     "components/protocol-mqtt",
@@ -63,7 +62,6 @@ pin-project-lite = "0.2"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-layer = "0.3"
 tower-service = "0.3"
-tikv-client = { version = "0.4", default-features = false }
 
 [workspace.package]
 version = "0.22.0"
@@ -100,7 +98,6 @@ rpc = { path = "components/rpc" }
 broker-core = { path = "components/broker-core" }
 protocol-kafka = { path = "components/protocol-kafka" }
 protocol-mqtt = { path = "components/protocol-mqtt" }
-kv-store = { path = "components/kv-store" }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }

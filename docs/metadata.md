@@ -1,6 +1,8 @@
 # Unified Metadata on OceanBase
 
-This document evaluates and specifies how **OceanBase Database (MySQL-compatible mode)** can unify both of LakeStream's metadata systems onto a single operational engine:
+> **Implementation status:** `tikv-client` and `components/kv-store` have been removed. All `lake-broker` and MQTT persistent metadata (`broker_sub_route` and `broker_mqtt_*` tables with `VARBINARY` keys, `ON DELETE CASCADE` session FKs, and native `LONGBLOB` payloads) now live directly in the unified MySQL / OceanBase schema (`components/broker-core/migrations/V1__broker_initial_schema.sql`) via `MqttStateStore` (see [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md)).
+
+This document evaluates how **OceanBase Database (MySQL-compatible mode)** unifies LakeStream's metadata tier onto a single operational engine:
 
 - **MySQL**, currently used by `StreamManager` and `lake-broker` for relational catalog state.
 - **TiKV** (behind `KvStore`), currently used by `lake-broker` for MQTT long-lived, point-mutated state.

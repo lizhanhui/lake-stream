@@ -5,10 +5,6 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 license = { workspace = true }
 
-[features]
-default = ["tikv"]
-tikv = ["kv-store/tikv"]
-
 [dependencies]
 tokio = { workspace = true }
 bytes = { workspace = true }
@@ -37,4 +33,3 @@ urlencoding = { workspace = true }
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 client = { path = "../client" }
-kv-store = { path = "../kv-store" }

@@ -39,7 +39,7 @@ pub struct BoundBrokerPorts {
 pub struct BrokerConfig {
     /// Positive integer broker ID (`0` = auto-allocate on startup).
     pub broker_id: i32,
-    /// Logical cluster identifier advertised in Kafka `MetadataResponse` and used as KV prefix.
+    /// Logical cluster identifier advertised in Kafka `MetadataResponse`.
     pub cluster_id: String,
     /// Local IP to bind TCP listeners on.
     pub bind_ip: String,
@@ -124,20 +124,6 @@ pub struct BrokerConfig {
     pub atg_min_extent_capacity: u32,
     /// Maximum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
     pub atg_max_extent_capacity: u32,
-    /// External distributed KV store backend (`"memory"` for local dev/CI, `"tikv"` for production).
-    pub kv_backend: String,
-    /// TiKV PD endpoints (`host:port`) when `kv_backend = "tikv"`.
-    pub tikv_pd_endpoints: Vec<String>,
-    /// TiKV request timeout in milliseconds.
-    pub tikv_timeout_ms: u64,
-    /// Optional TiKV mTLS CA certificate path (injected via environment / secret mount).
-    pub tikv_ca_path: Option<String>,
-    /// Optional TiKV mTLS client certificate path.
-    pub tikv_cert_path: Option<String>,
-    /// Optional TiKV mTLS client private key path.
-    pub tikv_key_path: Option<String>,
-    /// Optional TiKV API v2 keyspace name.
-    pub tikv_keyspace: Option<String>,
     /// Optional OTLP tracing endpoint.
     pub otlp_endpoint: Option<String>,
 }
@@ -204,13 +190,6 @@ impl Default for BrokerConfig {
             atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,
-            kv_backend: "memory".to_string(),
-            tikv_pd_endpoints: vec!["127.0.0.1:2379".to_string()],
-            tikv_timeout_ms: 5_000,
-            tikv_ca_path: None,
-            tikv_cert_path: None,
-            tikv_key_path: None,
-            tikv_keyspace: None,
             otlp_endpoint: None,
         }
     }
@@ -302,14 +281,6 @@ impl fmt::Debug for BrokerConfig {
             .field("max_message_bytes", &self.max_message_bytes)
             .field("mqtt_max_packet_bytes", &self.mqtt_max_packet_bytes)
             .field("atg_generalize_thresholds", &self.atg_generalize_thresholds)
-            .field("kv_backend", &self.kv_backend)
-            .field("tikv_pd_endpoints", &self.tikv_pd_endpoints)
-            .field(
-                "tikv_tls_configured",
-                &(self.tikv_ca_path.is_some()
-                    && self.tikv_cert_path.is_some()
-                    && self.tikv_key_path.is_some()),
-            )
             .finish()
     }
 }
@@ -319,15 +290,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_redacts_secrets_and_tls_paths() {
+    fn debug_redacts_secrets() {
         let cfg = BrokerConfig {
             mysql_password: "super-secret-password".to_string(),
-            tikv_key_path: Some("/secret/private/tikv.key".to_string()),
             ..Default::default()
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-password"));
-        assert!(!rendered.contains("/secret/private/tikv.key"));
         assert!(rendered.contains("<redacted>"));
     }
 

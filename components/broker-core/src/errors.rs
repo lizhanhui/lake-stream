@@ -128,30 +128,12 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("kv store error: {source}"))]
-    Kv {
-        #[snafu(source)]
-        source: kv_store::KvError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("internal broker error: {message}"))]
     Internal {
         message: String,
         #[snafu(implicit)]
         location: Location,
     },
-}
-
-impl From<kv_store::KvError> for BrokerError {
-    #[track_caller]
-    fn from(source: kv_store::KvError) -> Self {
-        BrokerError::Kv {
-            source,
-            location: snafu::GenerateImplicitData::generate(),
-        }
-    }
 }
 
 impl From<common::errors::StorageError> for BrokerError {

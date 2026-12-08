@@ -272,10 +272,9 @@ lake-stream/                           (Workspace root)
     │       ├── allocator.rs           -- Extent placement: primary-balanced load scoring + hierarchical (AZ -> placement group -> host) replica spreading
     │       └── heartbeat_checker.rs   -- Node liveness checker, dead-node detection, drain evacuation, and RF re-expansion
     │
-    ├── kv-store/                      -- Pluggable ordered transactional KV store (TikvStore over tikv-client, MVCC MemoryKvStore, 32 KiB inline / 64 KiB chunking up to 256 MiB)
     ├── broker-core/                   -- Stateless unified broker core (TopicCatalog, BindingStore, AdaptiveTrieGeneralization, BrokerMesh, ClusterSubRouter, PublishRouter, RecordBatch v2, PartitionExtentCache, GroupCoordinator, ProducerIdAllocator)
     ├── protocol-kafka/                -- Kafka TCP wire protocol server & KafkaAdminClient (InitProducerId, Produce/ProduceEnqueueGate, Fetch, ListOffsets, Metadata, CreateTopics/DeleteTopics/DescribeConfigs/AlterConfigs/IncrementalAlterConfigs, Classic Consumer Groups)
-    └── protocol-mqtt/                 -- Stateless MQTT 3.1.1 & 5.0 wire protocol server (custom zero-copy codec, SessionActor, LocalSubTrie, StreamTailerManager, RetainedStore, WillCoordinator)
+    └── protocol-mqtt/                 -- Stateless MQTT 3.1.1 & 5.0 wire protocol server (custom zero-copy codec, MqttStateStore over MySQL/OceanBase, SessionActor, LocalSubTrie, StreamTailerManager, RetainedStore, WillCoordinator)
 ```
 
 **Dependency Graph**:
@@ -291,8 +290,8 @@ src/bin/stream-manager.rs ──> stream-manager (lib) ──┬──> server �
                                                                    └──> rpc ──> common
 
 src/bin/lake-broker.rs ──┬──> protocol-kafka ──┐
-                         ├──> protocol-mqtt  ──┼──> broker-core ──┬──> client ──> rpc ──> common
-                         └─────────────────────┘                  └──> kv-store
+                         ├──> protocol-mqtt  ──┼──> broker-core ──> client ──> rpc ──> common
+                         └─────────────────────┘
 ```
 
 **Crate Roles**:
@@ -305,7 +304,6 @@ src/bin/lake-broker.rs ──┬──> protocol-kafka ──┐
 | **client** | lib | Client for talking to Extent Node and Stream Manager: append/read messages, seal/create streams. Used by Extent Node (keepalive heartbeat to Stream Manager), Stream Manager (seal commands to Extent Nodes), and `lake-broker` (`ClusterClient`). |
 | **extent-node** | lib | Extent Node logic. Holds in-memory extent replicas, participates in broadcast replication over sharded per-stream FIFO TCP channels (`downstream_conns_per_peer`, default 4), receives watermark ACKs, computes quorum + `PendingSealBarrier` drains, and serves APPEND/READ/SEAL requests. Primary runs a concurrent background S3 flusher (`s3_flush_concurrency`, default 4; off-lock `spawn_blocking` encoding, indefinite retry, S3 HEAD dedup) triggered after SM `UpdateExtentAck` and notifies Stream Manager via ACKed `UpdateExtentFlushed` (SM then delivers ACKed `ForwardFlushed` to alive replicas). Handles DR flush requests from SM when Primary is dead. Uses client to heartbeat to Stream Manager. Built into a binary via `src/bin/extent-node.rs`. |
 | **stream-manager** | lib | Stream Manager logic. Manages stream->extent mappings, orchestrates seal-and-new, allocates extents across Extent Nodes, persists metadata to MySQL. Uses client to issue seal/allocate to Extent Nodes. Built into a binary via `src/bin/stream-manager.rs`. |
-| **kv-store** | lib | Pluggable ordered transactional KV store abstraction (`KvStore` / `KvTransaction`) with production `TikvStore` (`tikv-client`), deterministic MVCC `MemoryKvStore`, and `32 KiB` inline / `64 KiB` chunked payload helpers (up to `256 MiB`). |
 | **broker-core** | lib | Protocol-agnostic unified broker engine (`BrokerContext`) shared symmetrically by Kafka and MQTT adapters: `TopicCatalog`, `BindingStore`, `AdaptiveTrieGeneralization`, `BrokerMesh`, `ClusterSubRouter`, `PublishRouter`, `PartitionLogManager`, `GroupCoordinator`, and `ProducerIdAllocator`. |
 | **protocol-kafka** | lib | Apache Kafka TCP wire protocol server (19 APIs including `InitProducerId`, `Produce`, `Fetch`, `AlterConfigs`, `IncrementalAlterConfigs`, Classic Consumer Groups with VIP forwarding) plus reusable `KafkaAdminClient` for `lsctl binding`. |
 | **protocol-mqtt** | lib | Stateless MQTT 3.1.1 & 5.0 wire protocol server with custom bounds-checked zero-copy codec, cross-node `session_epoch`-fenced session takeover, pipelined QoS 0 / quorum QoS 1 & 2, wildcard Retained store, crash-safe Last Will coordinator, shared subscriptions, and per-stream backpressured tailing. |
@@ -334,7 +332,6 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `zstd` | Zstandard compression for S3 extent chunks |
 | `lz4` | LZ4 compression for S3 extent chunks (alternative to zstd) |
 | `kafka-protocol` + `crc32c` | Kafka TCP wire protocol framing and hardware-accelerated `RecordBatch v2` CRC32C validation/patching |
-| `tikv-client` | Pure-Rust gRPC transactional client for TiKV (`kv-store`) |
 | `arc-swap` + `sha2` | Lock-free `AdaptiveTrieGeneralization` RAM snapshots and deterministic 64-bit route hashing |
 
 ## Replication: Broadcast Replication
@@ -726,13 +723,13 @@ Above the LakeStream storage tier, `lake-broker` provides a **100% stateless mul
   │  │            broker-core (Arc<BrokerContext>)        │  │
   │  │  TopicCatalog · BindingStore · ATG · PublishRouter │  │
   │  │  PartitionLogManager · ClusterSubRouter · Mesh:9093│  │
-  │  └────────┬──────────────────┬────────────────┬───────┘  │
-  └───────────┼──────────────────┼────────────────┼──────────┘
-              │                  │                │
-              ▼                  ▼                ▼
-       LakeStream EN/S3    MySQL (Catalog,   KvStore (TiKV:
-      (RecordBatch v2)     Bindings, ATG)    Sessions, Retained,
-                                             Will, Sub Routes)
+  │  └────────┬───────────────────────────┬───────────────┘  │
+  └───────────┼───────────────────────────┼──────────────────┘
+              │                           │
+              ▼                           ▼
+       LakeStream EN/S3     MySQL / OceanBase (Catalog,
+      (RecordBatch v2)      Bindings, ATG, Groups, MQTT
+                            Sessions/Retained/Will/Routes)
 ```
 
 ### Unified Routing Model
@@ -749,8 +746,8 @@ All protocols publish and consume through a **protocol-independent hierarchical 
    - For high-rate QoS 0 ingest, each MQTT `SessionActor` pipelines QoS 0 publishes through a bounded per-session FIFO queue (`mqtt_qos0_max_in_flight = 1024`) onto `StreamClient`'s zero-linger auto-coalescing writer without stalling the TCP reader on per-packet quorum RTTs.
 3. **Bounded Stream Density via `AdaptiveTrieGeneralization` (`ATG`)**:
    - Unbound QoS 1/2 MQTT topics map to a bounded set of LakeStream streams (`atg/{route_hash:016x}`, `components/broker-core/src/atg.rs`) via a clean-room prefix trie with disjoint `Standard` and `SystemDollar` (`$`) roots, configurable per-depth cardinality thresholds (`atg_generalize_thresholds = [100, 10]`), lock-free `ArcSwap<AtgSnapshot>` exact-before-generalized lookups (~40 ns), atomic MySQL `FOR UPDATE` generalization, and zero-allocation `peek_canonical_topic` filtering directly past the 61-byte `RecordBatch v2` header (~15 ns).
-4. **External Distributed `KvStore` (TiKV) & Two-Tier Subscription Mesh**:
-   - Long-lived mutable MQTT state lives in `components/kv-store` (`TikvStore` over `tikv-client` in production; MVCC `MemoryKvStore` for local dev/CI) with `32 KiB` inline / `64 KiB` chunked payloads up to `256 MiB`: paginated wildcard Retained messages (`exact`, `#`, `+` with `$SYS` isolation), crash-safe Last Will messages (publish-before-delete + delayed-will timer + zero-heartbeat dead-broker `sess/by_broker` sweep + session-expiry Will firing), `session_epoch`-fenced cross-node ClientID collision & Persistent Session takeover (`0x8E Session taken over`), reserve-before-append QoS 2 Method B failover dedup, and monotonic shared-stream cursors with per-filter offset floors (`sess/fmin`).
+4. **Unified MySQL / OceanBase MQTT State (`MqttStateStore`) & Two-Tier Subscription Mesh**:
+   - Long-lived mutable MQTT state lives in typed relational tables (`broker_mqtt_session`, `broker_mqtt_subscription`, `broker_mqtt_cursor`, `broker_mqtt_filter_floor`, `broker_mqtt_inflight`, `broker_mqtt_qos2_in`, `broker_mqtt_will`, `broker_mqtt_retained`, `broker_mqtt_share_cursor`, and `broker_sub_route`) inside `broker-core`'s shared MySQL / OceanBase database with case-sensitive `VARBINARY` keys (`[MQTT-4.7.3-4]`), cascading `ON DELETE CASCADE` session cleanup, and native `LONGBLOB` payloads: paginated wildcard Retained messages (`exact`, `#`, `+` with `$SYS` isolation), crash-safe Last Will messages (publish-before-delete + delayed-will timer + zero-heartbeat dead-broker orphan sweep + session-expiry Will firing), `session_epoch`-fenced cross-node ClientID collision & Persistent Session takeover (`0x8E Session taken over`), reserve-before-append QoS 2 Method B failover dedup, and monotonic shared-stream cursors with per-filter offset floors.
    - Node-local `LocalSubTrie` aggregates `0 -> 1` / `1 -> 0` filter transitions into `ClusterSubRouter` (`TopicFilter -> BrokerIdList`), synchronized over `BrokerMesh`'s dedicated control channel (`SubRouteDelta`, `SubRouteDigest`, `SubRouteSnapshotRequest`/`SubRouteSnapshot`) with strict live-incarnation fencing against `BrokerRegistry`.
 
 See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md), [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md) for the full protocol and implementation specifications.
@@ -796,8 +793,8 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
   - `ProducerIdAllocator` (`broker_producer_id_block` in MySQL) dispenses monotonic `producer_id >= 1000` in amortized 1,000-ID blocks on any stateless broker pod; `ProduceEnqueueGate` preserves per-connection TCP arrival order onto `StreamClient`'s FIFO writer without blocking 1-RTT pipelining.
   - Each `Stream` holds a `ProducerStateTable` (`components/common/src/producer_state.rs`, protected by its own uncontended `parking_lot::Mutex` outside `StreamInner`'s `RwLock`) retaining 5 recent batches per producer (`NUM_BATCHES_TO_RETAIN = 5`), modulo-`2^31` sequence wraparound (`i32::MAX -> 0`), KIP-360 client-side epoch bumps with a multi-epoch `prev_epochs` rollback stack, idle TTL + bounded cap eviction, and quorum-gated duplicate ACKs in `AckQueue` under `RF >= 2`.
   - Secondaries replicate sequence entries in lockstep via `Forward`/`ForwardBatch`; `SealExtentNodeResp` and `UpdateExtentImmutable` persist CRC32-protected `ProducerStateTable` snapshots to `stream.producer_state` (`ProducerStateUpdate::{Preserve, Replace}` fails closed on corrupt blobs and clears stale blobs on truncate-to-empty), `RegisterExtent` validates and hydrates all `Epoch + 1` replicas atomically, and S3 v4 SST `meta_block_handle` stores the extent-end snapshot (`decode_producer_state_meta_block`).
-- **Stateless MQTT 3.1.1 / 5.0 & Exchange-Like Kafka Forwarding (`components/kv-store`, `components/broker-core`, `components/protocol-mqtt`)** (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md) and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)):
-  - Custom bounds-checked zero-copy MQTT 3.1.1 / 5.0 codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, two-tier broker-aggregated subscription routing over `BrokerMesh` with live-incarnation fencing and verified CRC32 anti-entropy snapshot sync, and TiKV-backed `KvStore` for wildcard Retained messages, crash-safe Wills, cross-node ClientID takeover, Persistent Sessions, QoS 2 failover dedup, and `$share` subscriptions.
+- **Stateless MQTT 3.1.1 / 5.0 & Exchange-Like Kafka Forwarding (`components/broker-core`, `components/protocol-mqtt`)** (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)):
+  - Custom bounds-checked zero-copy MQTT 3.1.1 / 5.0 codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, two-tier broker-aggregated subscription routing over `BrokerMesh` with live-incarnation fencing and verified CRC32 anti-entropy snapshot sync, and unified MySQL / OceanBase `MqttStateStore` for wildcard Retained messages, crash-safe Wills, cross-node ClientID takeover, Persistent Sessions, QoS 2 failover dedup, and `$share` subscriptions.
   - Bidirectional zero-bridge routing: 1:1 shared stream mapping (`home.room.23 <-> home/room/23`), exchange-like multi-filter MQTT -> Kafka forwarding (`mqtt.bindings`, `mqtt.partition.key`) managed via Kafka Admin APIs and `lsctl binding`, pipelined QoS 0 forwarding, and `< 1 ms` cross-broker `Fetch` wakeup.
 
 ## Key Design Decisions
@@ -816,4 +813,4 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 | Seal-and-new readiness | SM eagerly registers Primary + all Secondaries in parallel via `RegisterExtent` (1 RTT) before `primary_ready = 1`; `ForwardInitExtent` is within-epoch rollover only | Guarantees full replica RAM membership before writes start; eliminates `has_primary_state` and absent-stream `Ok(start_offset)` fabrication; skips `ForwardInitExtent` on the first write of each epoch |
 | Autonomous lifecycle ordering | Local ~10 µs rollover + off-path `PendingSealBarrier` quorum gate + ACKed `UpdateExtentImmutable` / `UpdateExtentFlushed` / `ForwardFlushed` RPCs | Keeps append hot path untouched while guaranteeing every `Immutable`/`Flushed` MySQL row exists on a write quorum and enforces strict `Mutable → Immutable → Flushed` extent transitions while reserving `sealed` for epochs (`EpochSealed`, `epoch_sealed`, `SealRequired`; see [docs/plan/structural-simplication.md](plan/structural-simplication.md) and [docs/arch-comparison.md](arch-comparison.md)) |
 | Idempotent producer deduplication | Native Primary `ExtentNode` `ProducerStateTable` (5-batch ring + `EntrySequenceMeta` in FlatBuffers) + `Seal-and-New` MySQL/`RegisterExtent` handoff | Keeps `lake-broker` 100% stateless (zero VIP `Produce` forwarding or broker-failover seals), preserves 1-RTT pipelining and universal 16-byte arena/S3 framing, and adds zero steady-state latency overhead (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)) |
-| Unified Kafka & MQTT broker | Shared stateless `Arc<BrokerContext>`, `AdaptiveTrieGeneralization` (`ATG`), broker-aggregated `ClusterSubRouter` + `BrokerMesh`, TiKV `KvStore`, and Kafka `mqtt.bindings` exchange forwarding | Enables zero-bridge bidirectional Kafka <-> MQTT delivery (`< 1 ms` cross-broker wakeup), bounds LakeStream stream density for millions of MQTT topics, and lifts single-node limits on wildcard Retained, ClientID takeover, Persistent Sessions, and crash Will recovery (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md) and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)) |
+| Unified Kafka & MQTT broker | Shared stateless `Arc<BrokerContext>`, `AdaptiveTrieGeneralization` (`ATG`), broker-aggregated `ClusterSubRouter` + `BrokerMesh`, unified MySQL / OceanBase `MqttStateStore`, and Kafka `mqtt.bindings` exchange forwarding | Enables zero-bridge bidirectional Kafka <-> MQTT delivery (`< 1 ms` cross-broker wakeup), bounds LakeStream stream density for millions of MQTT topics, eliminates external KV infrastructure, and lifts single-node limits on wildcard Retained, ClientID takeover, Persistent Sessions, and crash Will recovery (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)) |

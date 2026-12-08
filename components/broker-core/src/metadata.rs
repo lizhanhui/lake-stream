@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use log::info;
 use snafu::ResultExt;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
@@ -10,6 +13,22 @@ mod embedded {
     embed_migrations!("./migrations");
 }
 
+/// Returns `true` for transient MySQL / OceanBase InnoDB lock or serialization errors
+/// (`1213` deadlock, `1205` lock wait timeout, SQLSTATE `40001`).
+pub fn is_retryable_mysql_lock_error(err: &BrokerError) -> bool {
+    let BrokerError::Database { error, .. } = err else {
+        return false;
+    };
+    if let sqlx::Error::Database(db_err) = error {
+        matches!(
+            db_err.code().as_deref(),
+            Some("1213") | Some("1205") | Some("40001")
+        )
+    } else {
+        false
+    }
+}
+
 /// MySQL / OceanBase (MySQL-mode) metadata store for the stateless `lake-broker` tier.
 ///
 /// Uses an isolated refinery migration history table (`broker_schema_history`)
@@ -20,6 +39,10 @@ pub struct BrokerMetadataStore {
     pool: MySqlPool,
     /// Base URL (without `charset=...`) retained for Refinery migrations (`mysql_async`).
     url: String,
+    /// Deterministic test failpoint: remaining route-delta writes to fail.
+    fail_next_route_writes: Arc<AtomicUsize>,
+    /// Counter of injected route-delta failures (for regression assertions).
+    route_write_failures_injected: Arc<AtomicUsize>,
 }
 
 impl BrokerMetadataStore {
@@ -54,11 +77,138 @@ impl BrokerMetadataStore {
         Ok(Self {
             pool,
             url: url.to_string(),
+            fail_next_route_writes: Arc::new(AtomicUsize::new(0)),
+            route_write_failures_injected: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub fn pool(&self) -> &MySqlPool {
         &self.pool
+    }
+
+    /// Arm a deterministic transient failure on the next `count` calls to
+    /// [`Self::apply_broker_route_deltas`] (used by fault-injection regression tests).
+    pub fn arm_fail_route_writes(&self, count: usize) {
+        self.fail_next_route_writes.store(count, Ordering::Relaxed);
+    }
+
+    /// Number of route-delta failures injected via [`Self::arm_fail_route_writes`].
+    pub fn route_write_failures_injected(&self) -> usize {
+        self.route_write_failures_injected.load(Ordering::Relaxed)
+    }
+
+    /// List all persisted subscription route filters for `(broker_id, incarnation_id)`.
+    pub async fn list_broker_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<Vec<String>, BrokerError> {
+        let rows = sqlx::query(
+            "SELECT topic_filter FROM broker_sub_route \
+             WHERE broker_id = ? AND incarnation_id = ?",
+        )
+        .bind(broker_id)
+        .bind(incarnation_id)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "list broker subscription routes",
+        })?;
+        let mut filters = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("topic_filter").context(DatabaseSnafu {
+                message: "decode broker_sub_route.topic_filter",
+            })?;
+            if let Ok(s) = String::from_utf8(bytes) {
+                filters.push(s);
+            }
+        }
+        Ok(filters)
+    }
+
+    /// Persist `0 -> 1` and `1 -> 0` broker subscription route deltas atomically in MySQL.
+    pub async fn apply_broker_route_deltas(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+        added: &[String],
+        removed: &[String],
+    ) -> Result<(), BrokerError> {
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let mut prev = self.fail_next_route_writes.load(Ordering::Relaxed);
+        while prev > 0 {
+            match self.fail_next_route_writes.compare_exchange_weak(
+                prev,
+                prev - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.route_write_failures_injected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return InternalSnafu {
+                        message: "injected broker_sub_route write failure",
+                    }
+                    .fail();
+                }
+                Err(cur) => prev = cur,
+            }
+        }
+
+        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+            message: "begin broker_sub_route delta txn",
+        })?;
+        for f in added {
+            sqlx::query(
+                "INSERT IGNORE INTO broker_sub_route (broker_id, incarnation_id, topic_filter) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(broker_id)
+            .bind(incarnation_id)
+            .bind(f.as_bytes())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "insert broker_sub_route",
+            })?;
+        }
+        for f in removed {
+            sqlx::query(
+                "DELETE FROM broker_sub_route \
+                 WHERE broker_id = ? AND incarnation_id = ? AND topic_filter = ?",
+            )
+            .bind(broker_id)
+            .bind(incarnation_id)
+            .bind(f.as_bytes())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete broker_sub_route",
+            })?;
+        }
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit broker_sub_route delta txn",
+        })?;
+        Ok(())
+    }
+
+    /// Delete all persisted subscription routes owned by a dead broker incarnation.
+    pub async fn delete_broker_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<(), BrokerError> {
+        sqlx::query("DELETE FROM broker_sub_route WHERE broker_id = ? AND incarnation_id = ?")
+            .bind(broker_id)
+            .bind(incarnation_id)
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete dead broker subscription routes",
+            })?;
+        Ok(())
     }
 
     pub async fn ping(&self) -> Result<(), BrokerError> {

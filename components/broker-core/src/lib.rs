@@ -17,13 +17,10 @@ pub mod security;
 pub mod storage;
 pub mod sub_router;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use client::ClusterClient;
-use kv_store::memory::MemoryKvStore;
-use kv_store::{KvStore, KvWriteOp};
 use log::{debug, warn};
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
@@ -35,7 +32,7 @@ use crate::catalog::TopicCatalog;
 use crate::cluster::BrokerRegistry;
 use crate::config::{BoundBrokerPorts, BrokerConfig};
 use crate::coordinator::GroupCoordinator;
-use crate::errors::{BrokerError, InvalidConfigSnafu};
+use crate::errors::BrokerError;
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::metadata::BrokerMetadataStore;
 use crate::metrics::BrokerMetrics;
@@ -49,8 +46,6 @@ use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
 /// Optional dependency overrides passed to [`BrokerContext::start_with_options`].
 #[derive(Default)]
 pub struct BrokerStartOptions {
-    /// Custom [`KvStore`] backend (e.g., shared [`MemoryKvStore`] in multi-broker tests).
-    pub kv: Option<Arc<dyn KvStore>>,
     /// Custom [`SecurityServices`] bundle (AuthN, AuthZ, Audit). Defaults to
     /// [`SecurityServices::from_config`].
     pub security: Option<Arc<SecurityServices>>,
@@ -61,12 +56,11 @@ pub struct BrokerStartOptions {
 /// Protocol adapters (`protocol-kafka`, `protocol-mqtt`, and future AMQP/NATS adapters)
 /// hold `Arc<BrokerContext>` symmetrically to share the topic catalog, routing bindings,
 /// `AdaptiveTrieGeneralization`, LakeStream partition log manager, `BrokerMesh`,
-/// `ClusterSubRouter`, `PublishRouter`, external `KvStore`, consumer group coordinator,
-/// security/audit services, and cluster membership.
+/// `ClusterSubRouter`, `PublishRouter`, MySQL/OceanBase metadata store, consumer group
+/// coordinator, security/audit services, and cluster membership.
 pub struct BrokerContext {
     pub config: BrokerConfig,
     pub store: BrokerMetadataStore,
-    pub kv: Arc<dyn KvStore>,
     pub security: Arc<SecurityServices>,
     pub registry: Arc<BrokerRegistry>,
     pub mesh: Arc<BrokerMesh>,
@@ -84,7 +78,7 @@ pub struct BrokerContext {
 }
 
 impl BrokerContext {
-    /// Connect to MySQL + configured `KvStore`, apply in-place broker schema, bind `BrokerMesh`,
+    /// Connect to MySQL / OceanBase, apply in-place broker schema, bind `BrokerMesh`,
     /// connect to LakeStream StreamManagers, register this broker node, and start shared
     /// background services (including optional `/healthz` + `/readyz` + `/metrics` HTTP server).
     pub async fn start(
@@ -94,17 +88,12 @@ impl BrokerContext {
         Self::start_with_options(config, bound_ports, BrokerStartOptions::default()).await
     }
 
-    /// Start [`BrokerContext`] with explicit [`BrokerStartOptions`] (custom `KvStore` and/or
-    /// `SecurityServices`).
+    /// Start [`BrokerContext`] with explicit [`BrokerStartOptions`] (custom `SecurityServices`).
     pub async fn start_with_options(
         config: BrokerConfig,
         mut bound_ports: BoundBrokerPorts,
         options: BrokerStartOptions,
     ) -> Result<Arc<Self>, BrokerError> {
-        let kv = match options.kv {
-            Some(kv) => kv,
-            None => build_kv_store(&config).await?,
-        };
         let security = options
             .security
             .unwrap_or_else(|| SecurityServices::from_config(&config));
@@ -177,14 +166,13 @@ impl BrokerContext {
         );
         let producer_ids = Arc::new(ProducerIdAllocator::new(store.clone()));
 
-        // Hydrate ClusterSubRouter from KvStore for all currently live peers.
-        hydrate_sub_routes(&kv, &registry, &sub_router).await;
+        // Hydrate ClusterSubRouter from MySQL for all currently live peers.
+        hydrate_sub_routes(&store, &registry, &sub_router).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ctx = Arc::new(Self {
             config: config.clone(),
             store,
-            kv,
             security,
             registry,
             mesh,
@@ -218,12 +206,6 @@ impl BrokerContext {
         Ok(ctx)
     }
 
-    /// Build the cluster-scoped KV prefix for a broker's persisted subscription routes:
-    /// `/{cluster_id}\0route/broker/{broker_id:08x}/{incarnation_id:016x}/`.
-    pub fn broker_route_kv_prefix(&self, broker_id: i32, incarnation_id: u64) -> Vec<u8> {
-        broker_route_prefix(&self.config.cluster_id, broker_id, incarnation_id)
-    }
-
     /// Gracefully stop background loops, coordinator sweepers, `BrokerMesh`, and deregister
     /// this broker from MySQL.
     pub async fn stop(&self) {
@@ -238,61 +220,18 @@ impl BrokerContext {
     }
 }
 
-pub fn broker_route_prefix(cluster_id: &str, broker_id: i32, incarnation_id: u64) -> Vec<u8> {
-    format!("/{cluster_id}\0route/broker/{broker_id:08x}/{incarnation_id:016x}/").into_bytes()
-}
-
-async fn build_kv_store(config: &BrokerConfig) -> Result<Arc<dyn KvStore>, BrokerError> {
-    match config.kv_backend.to_ascii_lowercase().as_str() {
-        "" | "memory" => Ok(Arc::new(MemoryKvStore::new())),
-        "tikv" => {
-            #[cfg(feature = "tikv")]
-            {
-                let tikv_cfg = kv_store::tikv::TikvConfig {
-                    pd_endpoints: config.tikv_pd_endpoints.clone(),
-                    timeout: Duration::from_millis(config.tikv_timeout_ms.max(500)),
-                    ca_path: config.tikv_ca_path.as_ref().map(PathBuf::from),
-                    cert_path: config.tikv_cert_path.as_ref().map(PathBuf::from),
-                    key_path: config.tikv_key_path.as_ref().map(PathBuf::from),
-                    keyspace: config.tikv_keyspace.clone(),
-                };
-                let store = kv_store::tikv::TikvStore::connect(&tikv_cfg).await?;
-                Ok(Arc::new(store))
-            }
-            #[cfg(not(feature = "tikv"))]
-            {
-                InvalidConfigSnafu {
-                    message: "kv_backend = 'tikv' requires the 'tikv' feature",
-                }
-                .fail()
-            }
-        }
-        other => InvalidConfigSnafu {
-            message: format!("unsupported kv_backend '{other}' (expected 'memory' or 'tikv')"),
-        }
-        .fail(),
-    }
-}
-
 async fn hydrate_sub_routes(
-    kv: &Arc<dyn KvStore>,
+    store: &BrokerMetadataStore,
     registry: &BrokerRegistry,
     sub_router: &ClusterSubRouter,
 ) {
-    let cluster = registry.cluster_id();
     for peer in registry.live_brokers() {
         sub_router.set_live_incarnation(peer.broker_id, peer.incarnation_id);
-        let prefix = broker_route_prefix(cluster, peer.broker_id, peer.incarnation_id);
-        match kv.scan_prefix(&prefix, 65_536).await {
-            Ok(pairs) => {
-                let filters: Vec<String> = pairs
-                    .into_iter()
-                    .filter_map(|(k, _)| {
-                        k.strip_prefix(prefix.as_slice())
-                            .and_then(|rest| std::str::from_utf8(rest).ok())
-                            .map(str::to_string)
-                    })
-                    .collect();
+        match store
+            .list_broker_routes(peer.broker_id, peer.incarnation_id)
+            .await
+        {
+            Ok(filters) => {
                 if !filters.is_empty() {
                     sub_router.replace_broker_routes(peer.broker_id, peer.incarnation_id, &filters);
                 }
@@ -353,16 +292,11 @@ fn spawn_mesh_control_loop(
                             }
                             let local_crc = ctx.sub_router.broker_route_digest(broker_id, incarnation_id);
                             if local_crc != crc32 {
-                                let prefix = ctx.broker_route_kv_prefix(broker_id, incarnation_id);
-                                let kv_matched = if let Ok(pairs) = ctx.kv.scan_prefix(&prefix, 65_536).await {
-                                    let filters: Vec<String> = pairs
-                                        .into_iter()
-                                        .filter_map(|(k, _)| {
-                                            k.strip_prefix(prefix.as_slice())
-                                                .and_then(|rest| std::str::from_utf8(rest).ok())
-                                                .map(str::to_string)
-                                        })
-                                        .collect();
+                                let db_matched = if let Ok(filters) = ctx
+                                    .store
+                                    .list_broker_routes(broker_id, incarnation_id)
+                                    .await
+                                {
                                     if compute_filters_crc32(&filters) == crc32 {
                                         ctx.sub_router.replace_broker_routes(broker_id, incarnation_id, &filters);
                                         true
@@ -372,9 +306,10 @@ fn spawn_mesh_control_loop(
                                 } else {
                                     false
                                 };
-                                // If KV is lagging or a checkpoint failed, request the authoritative
-                                // RAM snapshot directly from the owning broker instead of installing stale KV!
-                                if !kv_matched {
+                                // If SQL checkpoints are lagging or a checkpoint failed, request the
+                                // authoritative RAM snapshot directly from the owning broker instead
+                                // of installing stale routes.
+                                if !db_matched {
                                     ctx.mesh.send_to_broker(
                                         broker_id,
                                         &MeshMsg::SubRouteSnapshotRequest {
@@ -438,7 +373,7 @@ fn spawn_mesh_control_loop(
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!("broker mesh control loop lagged by {n} messages; refreshing routes & ATG");
-                            hydrate_sub_routes(&ctx.kv, &ctx.registry, &ctx.sub_router).await;
+                            hydrate_sub_routes(&ctx.store, &ctx.registry, &ctx.sub_router).await;
                             let _ = ctx.atg.reload().await;
                             let _ = ctx.bindings.reload().await;
                         }
@@ -468,14 +403,10 @@ fn spawn_expiry_cleanup_loop(
                         ctx.sub_router.remove_broker_incarnation(ev.broker_id, ev.incarnation_id);
                         ctx.mesh.evict_peer(ev.broker_id);
                         if ctx.registry.is_controller() {
-                            let prefix = ctx.broker_route_kv_prefix(ev.broker_id, ev.incarnation_id);
-                            if let Ok(pairs) = ctx.kv.scan_prefix(&prefix, 65_536).await && !pairs.is_empty() {
-                                let ops: Vec<KvWriteOp> = pairs
-                                    .into_iter()
-                                    .map(|(k, _)| KvWriteOp::Delete { key: k.to_vec() })
-                                    .collect();
-                                let _ = ctx.kv.write_batch(ops).await;
-                            }
+                            let _ = ctx
+                                .store
+                                .delete_broker_routes(ev.broker_id, ev.incarnation_id)
+                                .await;
                         }
                     }
                 }

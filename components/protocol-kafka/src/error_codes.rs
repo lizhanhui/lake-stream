@@ -90,7 +90,6 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::Database { .. }
         | BrokerError::Migration { .. }
         | BrokerError::Io { .. }
-        | BrokerError::Kv { .. }
         | BrokerError::Internal { .. } => UNKNOWN_SERVER_ERROR,
     }
 }
