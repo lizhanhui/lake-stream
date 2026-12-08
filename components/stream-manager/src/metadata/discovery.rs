@@ -368,7 +368,7 @@ impl MetadataStore {
              ORDER BY extent_id ASC LIMIT 1",
         )
         .bind(stream_id.0)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .bind(offset as i64)
         .bind(offset as i64)
@@ -408,7 +408,7 @@ impl MetadataStore {
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .bind(offset as i64)
         .fetch_optional(&self.pool)
         .await
@@ -449,10 +449,10 @@ impl MetadataStore {
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .bind(stream_id.0)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -499,7 +499,7 @@ impl MetadataStore {
                      WHERE e.stream_id = s.stream_id AND e.state IN (?, ?)) AS ts_floor \
              FROM stream s WHERE s.stream_id = ?",
         )
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .bind(stream_id.0)
         .fetch_optional(&self.pool)
@@ -608,7 +608,7 @@ impl MetadataStore {
              ORDER BY extent_id ASC LIMIT 1",
         )
         .bind(stream_id.0)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .bind(trim_offset as i64)
         .bind(target_ts)
@@ -664,7 +664,7 @@ impl MetadataStore {
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_optional(&mut *tx)
         .await
         .context(DatabaseSnafu {

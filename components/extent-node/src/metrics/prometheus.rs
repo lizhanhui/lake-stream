@@ -162,13 +162,13 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
     let _ = writeln!(out, "# TYPE en_extents_total gauge");
     let _ = writeln!(
         out,
-        "en_extents_total{{{base},state=\"active\"}} {}",
-        s.extents_active
+        "en_extents_total{{{base},state=\"mutable\"}} {}",
+        s.extents_mutable
     );
     let _ = writeln!(
         out,
-        "en_extents_total{{{base},state=\"sealed\"}} {}",
-        s.extents_sealed
+        "en_extents_total{{{base},state=\"immutable\"}} {}",
+        s.extents_immutable
     );
     let _ = writeln!(
         out,

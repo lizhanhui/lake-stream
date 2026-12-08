@@ -81,7 +81,7 @@ impl MetadataStore {
         )
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -138,7 +138,7 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
         .bind(total_alive_nodes)
@@ -196,7 +196,7 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Draining.as_u8())
         .fetch_all(&self.pool)
@@ -244,7 +244,7 @@ impl MetadataStore {
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -286,7 +286,7 @@ impl MetadataStore {
         )
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -473,7 +473,7 @@ impl MetadataStore {
                AND s.replication_factor >= 1 \
              ORDER BY e.sealed_at ASC",
         )
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(threshold_secs as i64)
         .fetch_all(&self.pool)
         .await

@@ -158,7 +158,7 @@ async fn cluster_client_and_sm_atomicity() {
     meta.reconcile_extents(
         stream_id,
         Epoch(2),
-        &[(ExtentId(10), 500, 600, ExtentState::Sealed)],
+        &[(ExtentId(10), 500, 600, ExtentState::Immutable)],
     )
     .await
     .unwrap();

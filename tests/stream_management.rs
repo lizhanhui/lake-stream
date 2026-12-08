@@ -171,7 +171,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     let active = sm_client.describe_stream(stream_id, 1).await.unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].extent_id, first_extent_id.0);
-    assert_eq!(active[0].state, ExtentState::Active);
+    assert_eq!(active[0].state, ExtentState::Mutable);
     assert_eq!(active[0].replicas.len(), 2);
     assert!(
         active[0]
@@ -217,7 +217,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
             all[0].start_offset,
             all[0].end_offset
         ),
-        (third_extent_id, ExtentState::Active, 15, 15)
+        (third_extent_id, ExtentState::Mutable, 15, 15)
     );
     assert_eq!(
         (
@@ -226,7 +226,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
             all[1].start_offset,
             all[1].end_offset
         ),
-        (second_extent_id, ExtentState::Sealed, 5, 15)
+        (second_extent_id, ExtentState::Immutable, 5, 15)
     );
     assert_eq!(
         (
@@ -235,7 +235,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
             all[2].start_offset,
             all[2].end_offset
         ),
-        (first_extent_id.0, ExtentState::Sealed, 0, 5)
+        (first_extent_id.0, ExtentState::Immutable, 0, 5)
     );
     for ext in &all {
         assert_eq!(ext.replicas.len(), 2);
@@ -260,7 +260,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
         .unwrap();
     assert_eq!(
         (ext1.state, ext1.start_offset, ext1.end_offset),
-        (ExtentState::Sealed, 0, 5)
+        (ExtentState::Immutable, 0, 5)
     );
     let ext3 = sm_client
         .describe_extent(stream_id, ExtentId(third_extent_id))
@@ -268,7 +268,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
         .unwrap();
     assert_eq!(
         (ext3.state, ext3.start_offset, ext3.end_offset),
-        (ExtentState::Active, 15, 15)
+        (ExtentState::Mutable, 15, 15)
     );
 
     // ── Part 3: Disconnect liveness propagation and seek boundaries ──
@@ -306,14 +306,14 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
 
     // seek across sealed boundaries and active tail.
     for (offset, expected_eid, expected_state) in [
-        (0, first_extent_id.0, ExtentState::Sealed),
-        (3, first_extent_id.0, ExtentState::Sealed),
-        (4, first_extent_id.0, ExtentState::Sealed),
-        (5, second_extent_id, ExtentState::Sealed),
-        (12, second_extent_id, ExtentState::Sealed),
-        (14, second_extent_id, ExtentState::Sealed),
-        (15, third_extent_id, ExtentState::Active),
-        (999, third_extent_id, ExtentState::Active),
+        (0, first_extent_id.0, ExtentState::Immutable),
+        (3, first_extent_id.0, ExtentState::Immutable),
+        (4, first_extent_id.0, ExtentState::Immutable),
+        (5, second_extent_id, ExtentState::Immutable),
+        (12, second_extent_id, ExtentState::Immutable),
+        (14, second_extent_id, ExtentState::Immutable),
+        (15, third_extent_id, ExtentState::Mutable),
+        (999, third_extent_id, ExtentState::Mutable),
     ] {
         let s = sm_client.seek(stream_id, Offset(offset)).await.unwrap();
         assert_eq!(s.extent_id, expected_eid, "seek({offset}) extent mismatch");

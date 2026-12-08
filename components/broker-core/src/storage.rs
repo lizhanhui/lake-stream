@@ -49,7 +49,7 @@ impl CachedPartitionState {
         if info.epoch.0 > 0 {
             self.leader_epoch = self.leader_epoch.max(info.epoch.0 as i32);
         }
-        if info.state == ExtentState::Active {
+        if info.state == ExtentState::Mutable {
             self.active_extent = Some(info);
             return;
         }
@@ -359,11 +359,11 @@ impl PartitionLogManager {
                                 // Detect autonomous within-epoch rollover or post-seal read on a cached
                                 // Active extent: if `!is_active_primary`, evict stale `active_extent`
                                 // immediately and never trust its node-local `hwm` as authoritative.
-                                let rollover_detected = ext.state == ExtentState::Active
+                                let rollover_detected = ext.state == ExtentState::Mutable
                                     && recs.is_empty()
                                     && hwm.0 > cursor;
                                 if rollover_detected
-                                    || (ext.state == ExtentState::Active
+                                    || (ext.state == ExtentState::Mutable
                                         && recs.is_empty()
                                         && cursor > hwm.0)
                                 {
@@ -377,11 +377,11 @@ impl PartitionLogManager {
                                     )
                                     .await?
                                 } else {
-                                    if ext.state == ExtentState::Active && !is_active_primary {
+                                    if ext.state == ExtentState::Mutable && !is_active_primary {
                                         cache.write().invalidate_extent(ext.extent_id);
                                     }
                                     let live_active =
-                                        ext.state == ExtentState::Active && is_active_primary;
+                                        ext.state == ExtentState::Mutable && is_active_primary;
                                     (recs, live_active, ext.epoch.0 as i32, hwm, tail)
                                 }
                             }
@@ -511,10 +511,10 @@ impl PartitionLogManager {
                         req_max_bytes,
                     )
                     .await?;
-                if ext_info.state == ExtentState::Active && !is_active_primary {
+                if ext_info.state == ExtentState::Mutable && !is_active_primary {
                     cache.write().invalidate_extent(ext_info.extent_id);
                 }
-                let live_active = ext_info.state == ExtentState::Active && is_active_primary;
+                let live_active = ext_info.state == ExtentState::Mutable && is_active_primary;
                 Ok((recs, live_active, ext_info.epoch.0 as i32, hwm, tail))
             }
             Err(StorageError::InvalidOffset { .. }) => {
@@ -605,7 +605,7 @@ impl PartitionLogManager {
                     .await
                 {
                     Ok((recs, hwm, _tail, is_active_primary)) => {
-                        let rollover = ext.state == ExtentState::Active
+                        let rollover = ext.state == ExtentState::Mutable
                             && recs.is_empty()
                             && (hwm.0 > from_offset || from_offset > hwm.0);
                         if rollover {
@@ -621,12 +621,12 @@ impl PartitionLogManager {
                                 .await?;
                             (r, live, h)
                         } else {
-                            if ext.state == ExtentState::Active && !is_active_primary {
+                            if ext.state == ExtentState::Mutable && !is_active_primary {
                                 cache.write().invalidate_extent(ext.extent_id);
                             }
                             (
                                 recs,
-                                ext.state == ExtentState::Active && is_active_primary,
+                                ext.state == ExtentState::Mutable && is_active_primary,
                                 hwm,
                             )
                         }
@@ -726,8 +726,8 @@ mod tests {
     fn cached_partition_state_extent_lookup_and_invalidation() {
         let mut st = CachedPartitionState::default();
         st.record_extent(make_extent(1, 0, 100, ExtentState::Flushed));
-        st.record_extent(make_extent(2, 100, 200, ExtentState::Sealed));
-        st.record_extent(make_extent(3, 200, 200, ExtentState::Active));
+        st.record_extent(make_extent(2, 100, 200, ExtentState::Immutable));
+        st.record_extent(make_extent(3, 200, 200, ExtentState::Mutable));
 
         assert_eq!(st.find_covering_extent(0).unwrap().extent_id, 1);
         assert_eq!(st.find_covering_extent(99).unwrap().extent_id, 1);

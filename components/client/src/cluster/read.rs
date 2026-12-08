@@ -138,7 +138,7 @@ impl ClusterClient {
 
     /// Read directly from a cached `ExtentInfo` without contacting StreamManager/MySQL.
     ///
-    /// For `ExtentState::Active` extents, reads strictly from the Primary replica
+    /// For `ExtentState::Mutable` extents, reads strictly from the Primary replica
     /// (zero Secondary hedging) so `ReadResp` and `high_watermark` are strictly
     /// bounded by the Primary's quorum-committed offset (`KB-001`).
     ///
@@ -177,7 +177,7 @@ impl ClusterClient {
         // logical `max_offset = extent_info.end_offset` (not entry count) so variable-stride
         // entries can never spill into discarded unacknowledged suffixes on an old Primary
         // or a wider S3 object.
-        let max_offset = if state != ExtentState::Active {
+        let max_offset = if state != ExtentState::Mutable {
             if offset.0 >= extent_info.end_offset {
                 return Ok((Vec::new(), Offset(extent_info.end_offset), true, false));
             }
@@ -189,7 +189,7 @@ impl ClusterClient {
             return Ok((
                 Vec::new(),
                 Offset(extent_info.end_offset),
-                state == ExtentState::Active,
+                state == ExtentState::Mutable,
                 false,
             ));
         }
@@ -204,7 +204,7 @@ impl ClusterClient {
             .filter(|r| {
                 r.is_alive
                     && (!primary_only_active
-                        || state != ExtentState::Active
+                        || state != ExtentState::Mutable
                         || r.role == common::types::ROLE_PRIMARY)
             })
             .map(|r| (r.node_addr.clone(), r.role))
@@ -237,7 +237,7 @@ impl ClusterClient {
             match res {
                 Ok((mut msgs, hwm, is_active_primary)) => {
                     msgs.truncate(limit);
-                    let live_primary = state == ExtentState::Active
+                    let live_primary = state == ExtentState::Mutable
                         && role == common::types::ROLE_PRIMARY
                         && is_active_primary;
                     if !msgs.is_empty() {
@@ -248,7 +248,7 @@ impl ClusterClient {
                         let reached_active_tail =
                             live_primary && msgs.len() < limit && wire_bytes < effective_byte_cap;
                         Ok(Some((msgs, hwm, reached_active_tail, live_primary)))
-                    } else if state != ExtentState::Active {
+                    } else if state != ExtentState::Mutable {
                         Err(InternalSnafu {
                             message: format!(
                                 "replica {addr} returned empty read for {state:?} extent {} of stream {stream_id} at offset {} (< end_offset {})",

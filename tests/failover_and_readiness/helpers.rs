@@ -9,7 +9,7 @@ pub(crate) async fn assert_disjoint_monotonic_extents(meta: &MetadataStore, stre
     let extents = meta.get_extents(stream_id).await.unwrap();
     let mut prev_end: Option<u64> = None;
     for ext in &extents {
-        if ext.state != ExtentState::Active {
+        if ext.state != ExtentState::Mutable {
             assert!(
                 ext.start_offset <= ext.end_offset,
                 "extent {} has inverted range [{}, {}) in {extents:?}",

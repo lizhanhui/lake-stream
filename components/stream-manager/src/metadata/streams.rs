@@ -77,7 +77,7 @@ impl MetadataStore {
         .bind(initial_extent_id.0 as i64)
         .bind(start_offset as i64)
         .bind(start_offset as i64)
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .bind(epoch.0 as i32)
         .execute(&mut *tx)
         .await
@@ -237,7 +237,7 @@ impl MetadataStore {
              INNER JOIN stream s ON e.stream_id = s.stream_id \
              WHERE e.state = ?",
         )
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -286,8 +286,8 @@ impl MetadataStore {
              ) \
              ORDER BY s.stream_id ASC",
         )
-        .bind(ExtentState::Sealed.as_u8())
-        .bind(ExtentState::Active.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
+        .bind(ExtentState::Mutable.as_u8())
         .fetch_all(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -326,7 +326,7 @@ impl MetadataStore {
         )
         .bind(stream_id.0)
         .bind(epoch.0 as i32)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -350,7 +350,7 @@ impl MetadataStore {
         )
         .bind(stream_id.0)
         .bind(epoch.0 as i32)
-        .bind(ExtentState::Sealed.as_u8())
+        .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
         .fetch_one(&self.pool)
         .await

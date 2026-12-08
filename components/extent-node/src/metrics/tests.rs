@@ -97,7 +97,7 @@ async fn collect_and_serve_prometheus_metrics_endpoint() {
         "en_streams_total{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",role=\"primary\"} 1"
     ));
     assert!(resp.contains(
-        "en_extents_total{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",state=\"active\"} 1"
+        "en_extents_total{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",state=\"mutable\"} 1"
     ));
     assert!(resp.contains(
         "en_appends_total{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",role=\"primary\"} 2"

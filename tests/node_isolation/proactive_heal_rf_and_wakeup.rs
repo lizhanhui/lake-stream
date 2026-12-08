@@ -277,7 +277,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
         {
             assert_eq!(ext.replicas.len(), 5);
             let healed_pri = ext
@@ -423,7 +423,7 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
         {
             assert_eq!(ext.replicas.len(), 2);
             assert!(
@@ -584,7 +584,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
-            && ext.state == ExtentState::Active
+            && ext.state == ExtentState::Mutable
         {
             break ext.epoch;
         }

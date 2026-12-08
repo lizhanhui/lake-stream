@@ -86,7 +86,7 @@ fn describe_and_seek_resp_extent_infos_round_trip() {
             extent_id: 2,
             start_offset: 500,
             end_offset: 550,
-            state: common::types::ExtentState::Active,
+            state: common::types::ExtentState::Mutable,
             epoch: Epoch(1),
             replicas: vec![common::types::ReplicaDetail {
                 node_addr: "10.0.0.3:9801".to_string(),

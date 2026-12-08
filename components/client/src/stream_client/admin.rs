@@ -491,7 +491,7 @@ impl StreamClient {
     async fn cache_primary_from_extents(&self, stream_id: StreamId, extents: &[ExtentInfo]) {
         let target = extents
             .iter()
-            .find(|e| e.state == ExtentState::Active)
+            .find(|e| e.state == ExtentState::Mutable)
             .or_else(|| extents.first());
         if let Some(ext) = target
             && let Some(primary) = ext.replicas.iter().find(|r| r.role == 0)

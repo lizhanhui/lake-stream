@@ -324,7 +324,7 @@ async fn verify_all_streams(
         let mut flushed = 0u64;
         let mut prev_end: Option<u64> = None;
         for ext in &extents {
-            if ext.state == ExtentState::Sealed || ext.state == ExtentState::Flushed {
+            if ext.state == ExtentState::Immutable || ext.state == ExtentState::Flushed {
                 sealed += 1;
                 if ext.state == ExtentState::Flushed && ext.s3_key.is_some() {
                     flushed += 1;
@@ -339,7 +339,7 @@ async fn verify_all_streams(
                 );
                 gaps += 1;
             }
-            if ext.state != ExtentState::Active {
+            if ext.state != ExtentState::Mutable {
                 prev_end = Some(ext.end_offset);
             }
         }

@@ -220,7 +220,7 @@ impl ClusterClient {
         };
         let target = extents
             .iter()
-            .find(|e| e.state == ExtentState::Active)
+            .find(|e| e.state == ExtentState::Mutable)
             .or_else(|| extents.first())
             .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
         let primary = target

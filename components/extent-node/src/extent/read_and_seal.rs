@@ -573,9 +573,9 @@ impl Extent {
     /// The extent state (Active or Sealed).
     pub fn state(&self) -> ExtentState {
         if self.is_sealed() {
-            ExtentState::Sealed
+            ExtentState::Immutable
         } else {
-            ExtentState::Active
+            ExtentState::Mutable
         }
     }
 

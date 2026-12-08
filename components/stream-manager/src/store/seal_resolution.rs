@@ -134,7 +134,7 @@ impl StreamManagerStore {
                             ExtentId(eid),
                             so,
                             eo,
-                            common::types::ExtentState::Sealed,
+                            common::types::ExtentState::Immutable,
                             min_ts,
                             max_ts,
                         )
@@ -351,7 +351,7 @@ impl StreamManagerStore {
                     ExtentId(eid),
                     so,
                     eo,
-                    common::types::ExtentState::Sealed,
+                    common::types::ExtentState::Immutable,
                     min_ts,
                     max_ts,
                 )

@@ -297,7 +297,7 @@ async fn seal_predecessor_payload_includes_state_byte() {
     assert_eq!(preds[0].extent_id, ExtentId(1));
     assert_eq!(preds[0].start_offset, 0);
     assert_eq!(preds[0].end_offset, 2);
-    assert_eq!(preds[0].state, ExtentState::Sealed);
+    assert_eq!(preds[0].state, ExtentState::Immutable);
 }
 
 #[tokio::test]
@@ -550,11 +550,11 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
     let stream = streams.get(&stream_id).unwrap();
     assert_eq!(
         stream.with_extent(ExtentId(1), |e| e.state()),
-        Some(ExtentState::Sealed)
+        Some(ExtentState::Immutable)
     );
     assert_eq!(
         stream.with_extent(ExtentId(2), |e| e.state()),
-        Some(ExtentState::Active)
+        Some(ExtentState::Mutable)
     );
 }
 

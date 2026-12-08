@@ -439,7 +439,7 @@ impl Stream {
                     || inner
                         .extents
                         .last()
-                        .is_none_or(|e| e.state() != ExtentState::Active)
+                        .is_none_or(|e| e.state() != ExtentState::Mutable)
                 {
                     return SealOutcome::Skipped;
                 }
