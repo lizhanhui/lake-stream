@@ -57,6 +57,24 @@ pub struct ClusterInventorySnapshot {
     pub extents_flushed: u64,
 }
 
+/// Summary of a stream that currently has no `Active` extent, used by
+/// `heartbeat_checker` to distinguish SM-fenced `SealedOnly` epochs from
+/// healthy Primary backpressure `SealedOnly` streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedOnlyStreamInfo {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub replication_factor: u8,
+    /// `true` iff StreamManager explicitly fenced this epoch via `seal_epoch_only`
+    /// (e.g. `IsolateMode::Panic`), so reopening cannot resume in-place.
+    pub epoch_sealed: bool,
+    /// `true` iff this is an S3 stream with at least one unflushed `Sealed` extent.
+    pub has_sealed_s3: bool,
+    /// Seconds elapsed since the stream's latest extent seal/flush activity (or
+    /// `stream.updated_at` if no extents exist).
+    pub last_activity_age_secs: i64,
+}
+
 /// A row from the `extent` table.
 #[derive(Debug, Clone)]
 pub struct ExtentRow {

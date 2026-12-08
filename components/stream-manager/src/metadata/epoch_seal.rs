@@ -227,16 +227,18 @@ impl MetadataStore {
 
         let new_epoch = Epoch(expected_epoch.0 + 1);
 
-        // Step 2: Advance stream epoch within the same transaction.
-        let bump_res = sqlx::query("UPDATE stream SET epoch = ? WHERE stream_id = ? AND epoch = ?")
-            .bind(new_epoch.0 as i32)
-            .bind(stream_id.0)
-            .bind(expected_epoch.0 as i32)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "bump stream epoch",
-            })?;
+        // Step 2: Advance stream epoch within the same transaction and clear `epoch_sealed`.
+        let bump_res = sqlx::query(
+            "UPDATE stream SET epoch = ?, epoch_sealed = 0 WHERE stream_id = ? AND epoch = ?",
+        )
+        .bind(new_epoch.0 as i32)
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "bump stream epoch",
+        })?;
 
         if bump_res.rows_affected() == 0 {
             return InternalSnafu {
