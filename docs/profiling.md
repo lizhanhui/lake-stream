@@ -291,3 +291,61 @@ Executed with the optimized multi-topic/multi-partition `benches/kafka_cluster.r
 5. **Memory efficiency, control-plane throughput & deterministic teardown:**
    - Even at `1,000` active partitions × `RF = 3` (`3,000` replicas, `7.8 GiB` reserved arena/node) receiving `108 MB/s`, physical `ExtentNode` RSS stays at **`1.6 GiB`/node** (`1.4 GiB` on `RF=2`), `lake-broker` stays at **`58–125 MiB`**, `StreamManager` stays at **`15 MiB`**, and OceanBase stays flat at **`3.5–3.7 GiB`**.
    - Creating `1,000` partitions takes **`12.36s` (`RF=2`)** / **`16.65s` (`RF=3`)**, deleting `100` topics / `1,000` streams takes **`6.48–6.58s`**, active arena returns to **`0 MiB`** immediately on all 3 nodes (`0` SM errors across all 18 cells), and `tx2`/`tx3` maintain `36 GiB` / `46 GiB` free disk throughout.
+
+---
+
+## 10. 30-Minute 6-Host Cloud Kafka Stress Test (`RF = 3`, Tencent Cloud VPC + Tencent COS + MySQL 8.4)
+
+Executed on `develop @ e51fb1f` across **6 TencentOS 4 (`glibc 2.38`) cloud VMs** in a single Tencent Cloud VPC backed by **Tencent COS** (`lake-stream-1366919849.cos.ap-shanghai.myqcloud.com`, virtual-hosted style) and production-tuned **MySQL `8.4.13`** on a dedicated `500 GiB` SSD (`/dev/vdb`):
+
+- **Topology:**
+  - `zhanhuili.mgr` (`4 vCPU / 7.4 GiB`, `500 GiB` SSD): MySQL `8.4.13` (`innodb_buffer_pool_size=4G`, `innodb_buffer_pool_instances=4`, `innodb_redo_log_capacity=2G`, `O_DIRECT`, `innodb_flush_log_at_trx_commit=1`, `innodb_flush_neighbors=0`, `innodb_io_capacity=4000`, `max_connections=512`, `max_prepared_stmt_count=65536`, `performance_schema=OFF`, `skip-name-resolve`) + `stream-manager` (`:9800`).
+  - `zhanhuili.en1..en4` (`4 × 2 vCPU / 7.4 GiB`, `0.24 ms` inter-EN RTT, 4 AZs `az-1..az-4`): `extent-node` (`:9801`, `max_memory_bytes = 5 GiB`, `flushed_cache_ttl_secs = 15`, `secondary_heal_grace_secs = 5`, `backpressure_failover_grace_secs = 10`, `s3_compression = "lz4"`, `s3_flush_concurrency = 4`, `downstream_conns_per_peer = 4`) + `lake-broker` (`:9092`).
+  - `zhanhuili.client` (`4 vCPU / 7.4 GiB`, `1.1–1.3 ms` to ENs): `benches/kafka_cluster`.
+- **Workload:** `4 topics × 4 partitions = 16 partitions` (`RF = 3`, `StorageClass::S3`, `12` replicas / `4` primaries per EN), `1 KiB` uncompressed (`none`), Apache Kafka 4.x default client (`acks=all`, `enable.idempotence=true`, `max.in.flight=5`, `batch.size=16 KiB`, `linger.ms=5`, `BENCH_PIPELINE=256`), `4` producers + `4` live tailing consumers for **`1,800 s` (30 minutes)**, plus two concurrent `30 s` cold-COS earliest scans at `t = 10m` and `t = 20m`.
+- **Fixes verified in this run:** `RF >= 3` `QuorumTimeout` urgent healing (`ErrorCode::ReplicationTimeout = 10`), StreamManager typed `StorageError` preservation across `RegisterExtent` / `SealStreamManagerResp`, two-stage `deferred_successor` backpressure grace (`Stage 1 ResourceExhausted = 13` / `Stage 2 SealRequired = 16` + proactive Primary S3 flush wake-up), `stream.epoch_sealed` + `heartbeat_checker` 30 s healthy backpressure reopen guard, and `ExtentState::{Mutable, Immutable, Flushed}` naming.
+
+### 30-Minute Throughput, Latency & Durability Results
+
+| Metric | Measured Result |
+|---|---|
+| **Live Produce (30 min)** | **`192,053 rec/s`** (`187.55 MB/s`, **`345,695,142` records / `329.7 GiB`**), **`0` errors**, **`0` reconnects** |
+| **Produce Latency** | `avg 5.3 ms` \| `p50 2.3 ms` \| `p99 19.8 ms` \| `p99.9 234.2 ms` \| `max 10.31 s` |
+| **Live Consume (30 min)** | **`192,050 rec/s`** (`187.55 MB/s`, **`345,690,357` records**), **`0` errors**, **`0` reconnects** |
+| **Consume Poll Latency** | `avg 1.4 ms` \| `p50 693 µs` \| `p99 8.1 ms` \| `p99.9 165.1 ms` \| `max 501.0 ms` |
+| **Live End-to-End Latency** | `avg 508.1 ms` \| `p50 5.8 ms` \| `p99 12.08 s` \| `p99.9 24.97 s` \| `max 27.12 s` |
+| **Concurrent Cold-COS Scan (`t=10m`, 30 s)** | **`178,138 rec/s`** (`173.96 MB/s`, `5,344,328` records), `poll avg 18.5 ms` / `p99 49.7 ms`, **`0` errors**, **`0` reconnects** |
+| **Concurrent Cold-COS Scan (`t=20m`, 30 s)** | **`220,238 rec/s`** (`215.08 MB/s`, `6,607,427` records), `poll avg 15.4 ms` / `p99 47.2 ms`, **`0` errors**, **`0` reconnects** |
+| **Tencent COS Persistence** | **`4,901 / 4,901` v4 SST flushes** (`100%` valid `s3_key`s, `avg 70,227` recs/extent), **`0` COS upload errors** |
+| **Control-Plane & Stream Health** | **`0` wedged streams**, **`0` stuck `Immutable` extents**, **`0` premature `heartbeat_checker` reopens**, **`0` MySQL `1213` deadlocks**, final epochs `40..62`, `bp = 0` on all 4 ENs |
+| **Topic & COS Cleanup** | Deleted all `4` topics and `4,901` COS objects in **`16.08 s`** |
+
+### System Resource Usage Across 30 Minutes (6-Host 10-Second Samples)
+
+| Host / Role | `t = 5m` | `t = 10m` | `t = 15m` | `t = 20m` (peak) | `t = 25m` |
+|---|---|---|---|---|---|
+| **`zhanhuili.mgr`** (`4C 7.4G`) | `3.2%` CPU (`0.13c`), `1.0/0.2 MB/s` | `2.7%` CPU (`0.11c`), `1.1/0.2 MB/s` | `2.4%` CPU (`0.10c`), `1.1/0.1 MB/s` | `3.0%` CPU (`0.12c`), `1.4/0.2 MB/s` | `2.3%` CPU (`0.09c`), `0.9/0.1 MB/s` |
+| ↳ `stream-manager` | `0.01c` / `16 MiB` | `0.01c` / `16 MiB` | `0.00c` / `16 MiB` | `0.01c` / `16 MiB` | `0.01c` / `16 MiB` |
+| ↳ `mysqld` (`8.4.13`) | `3.1%` / `661 MiB` | `2.8%` / `666 MiB` | `2.9%` / `670 MiB` | `2.8%` / `671 MiB` | `3.2%` / `672 MiB` |
+| **`en-1`** (`2C 7.4G`) | `43.6%` CPU, `175/159 MB/s`; EN `0.46c/2.52 GiB` (`3.76 GiB` arena); Broker `0.34c/34 MiB` | `43.3%` CPU, `136/125 MB/s`; EN `0.41c/2.57 GiB` (`3.52 GiB` arena); Broker `0.32c/38 MiB` | `40.6%` CPU, `156/142 MB/s`; EN `0.42c/2.52 GiB` (`2.93 GiB` arena); Broker `0.30c/35 MiB` | `61.3%` CPU, `213/248 MB/s`; EN `0.65c/3.40 GiB` (`4.46 GiB` arena); Broker `0.46c/44 MiB` | `40.6%` CPU, `167/172 MB/s`; EN `0.42c/3.10 GiB` (`3.72 GiB` arena); Broker `0.31c/33 MiB` |
+| **`en-2`** (`2C 7.4G`) | `40.2%` CPU, `166/184 MB/s`; EN `0.40c/1.91 GiB` (`3.20 GiB` arena); Broker `0.34c/33 MiB` | `45.0%` CPU, `155/173 MB/s`; EN `0.43c/2.54 GiB` (`3.31 GiB` arena); Broker `0.37c/28 MiB` | `42.3%` CPU, `200/174 MB/s`; EN `0.41c/2.79 GiB` (`3.43 GiB` arena); Broker `0.34c/36 MiB` | `55.2%` CPU, `278/215 MB/s`; EN `0.52c/3.76 GiB` (`4.28 GiB` arena); Broker `0.49c/26 MiB` | `34.9%` CPU, `138/140 MB/s`; EN `0.32c/2.46 GiB` (`3.76 GiB` arena); Broker `0.33c/26 MiB` |
+| **`en-3`** (`2C 7.4G`) | `39.1%` CPU, `176/163 MB/s`; EN `0.40c/2.47 GiB` (`3.59 GiB` arena); Broker `0.32c/33 MiB` | `44.2%` CPU, `152/159 MB/s`; EN `0.41c/2.56 GiB` (`3.44 GiB` arena); Broker `0.37c/40 MiB` | `44.3%` CPU, `178/194 MB/s`; EN `0.43c/2.80 GiB` (`3.11 GiB` arena); Broker `0.37c/34 MiB` | `57.5%` CPU, `302/256 MB/s`; EN `0.57c/2.79 GiB` (`4.26 GiB` arena); Broker `0.46c/35 MiB` | `36.1%` CPU, `163/135 MB/s`; EN `0.36c/3.12 GiB` (`4.10 GiB` arena); Broker `0.30c/33 MiB` |
+| **`en-4`** (`2C 7.4G`) | `45.9%` CPU, `178/164 MB/s`; EN `0.43c/2.70 GiB` (`3.70 GiB` arena); Broker `0.41c/33 MiB` | `47.5%` CPU, `157/126 MB/s`; EN `0.41c/3.40 GiB` (`4.49 GiB` arena); Broker `0.39c/29 MiB` | `48.1%` CPU, `189/187 MB/s`; EN `0.40c/2.03 GiB` (`2.29 GiB` arena); Broker `0.47c/38 MiB` | `66.4%` CPU, `258/291 MB/s`; EN `0.64c/2.54 GiB` (`3.21 GiB` arena); Broker `0.58c/33 MiB` | `44.9%` CPU, `195/193 MB/s`; EN `0.43c/3.04 GiB` (`4.04 GiB` arena); Broker `0.39c/37 MiB` |
+| **`zhanhuili.client`** (`4C 7.4G`) | `25.6%` CPU (`0.98c/38 MiB`), `155/150 MB/s` | `25.3%` CPU (`0.94c/40 MiB`), `141/137 MB/s` | `25.4%` CPU (`0.95c/37 MiB`), `148/143 MB/s` | `39.3%` CPU (`1.48c/38 MiB`), `219/210 MB/s` | `23.5%` CPU (`0.88c/37 MiB`), `135/130 MB/s` |
+
+*(Network figures are `eth0` `RX/TX` MB/s; S3 cold-read cache `rcache` on all 4 ENs remained capped at `257 MiB` after `t = 10m`.)*
+
+### Bottleneck Analysis & Optimization Takeaways
+
+1. **Primary throughput limiter — `ArenaBudget` (`5 GiB`/EN) vs. `max_extent_capacity` (`256 MiB`) × `12` replicas/EN:**
+   - CPU was nowhere near saturated on any tier: `zhanhuili.mgr` averaged **`2.3–3.2%` CPU**, `zhanhuili.client` averaged **`23–39%` CPU**, and the `2 vCPU` EN+Broker hosts averaged **`35–48%` CPU** in steady state (`55–66%` at `t = 20m` peak, `~300 MB/s` NIC).
+   - Instead, steady-state throughput (`~188 MB/s` sustained, `~210–340 MB/s` burst) and the remaining epoch bumps (`40..62`) were governed by the `5 GiB` per-EN `max_memory_bytes` budget relative to `12` replicas/node (`4` primaries + `8` secondaries): once streams scale up to `256 MiB`, `12` mutable extents (`3 GiB`) + `12` in-flight flushing/cached immutable extents (`3 GiB`) exceed `5 GiB` (`6 GiB > 5 GiB`).
+   - When a Primary rolls over a `256 MiB` extent and sends `ForwardInitExtent(capacity = 256 MiB)` to a Secondary whose arena budget is temporarily full, the Secondary rejects `ForwardInitExtent`, quarantines for the remainder of the epoch, and triggers `HealReplica` — bumping the epoch and resetting the new epoch's extent capacity back to `min_extent_capacity` (`8 MiB`), which produces `~70k`-record (`~70 MiB` raw) average extents instead of full `256 MiB` extents.
+   - **Actionable levers:**
+     - **Deployment sizing:** Size `max_memory_bytes` (or cap `max_extent_capacity` per stream, e.g., `64–128 MiB` on `7.4 GiB` VMs) so `replicas_per_node × max_extent_capacity × 2 <= max_memory_bytes`.
+     - **Engine improvement (future):** Carry the stream's learned steady-state extent capacity across `HealReplica` / `RegisterExtent` (or cap autonomous `next_extent_capacity` dynamically by `max_memory_bytes / (2 * active_replica_count)`) so a Secondary never rejects `ForwardInitExtent` on a `256 MiB` rollover when a `64–128 MiB` extent would fit cleanly without quarantine or epoch churn.
+2. **Elimination of control-plane contention & tail E2E latency:**
+   - With `stream.epoch_sealed` + `heartbeat_checker`'s `30 s` healthy backpressure guard and Stage 1 `ErrorCode::ResourceExhausted` pacing, all 4 streams that hit Stage 1 backpressure simultaneously at `t = 5m` self-resumed in-place with **`0` premature `heartbeat_checker` reopens** and **`0` MySQL `1213` deadlocks**, cutting 30-minute E2E latency to **`5.8 ms` p50 / `508.1 ms` avg / `12.08 s` p99** with **`0` delivery errors** across `345.7M` records.
+3. **Cold-tier & metadata headroom:**
+   - Concurrent cold-COS earliest scans achieved **`178–220k rec/s` (`174–215 MB/s`)** with `0` errors while live `188 MB/s` `RF = 3` produce+consume ran uninterrupted, and production-tuned MySQL `8.4.13` held flat at **`~3%` CPU / `661–672 MiB` RSS** with **`16 MiB`** `stream-manager` RSS throughout the entire 30-minute soak.
+
