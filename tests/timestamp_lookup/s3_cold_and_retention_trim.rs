@@ -33,11 +33,10 @@ use crate::support;
 async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     support::init_logging("warn");
 
-    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let (bucket, namespace, path_style) = s3_test_config();
     let probe_cfg = ExtentNodeConfig {
         s3_bucket: bucket.clone(),
         s3_namespace: namespace.clone(),
-        s3_profile: profile.clone(),
         s3_compression: "zstd".into(),
         s3_path_style: path_style,
         ..Default::default()
@@ -77,7 +76,6 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
             heartbeat_interval_ms: 500,
             s3_bucket: bucket.clone(),
             s3_namespace: namespace.clone(),
-            s3_profile: profile.clone(),
             s3_compression: "zstd".into(),
             s3_path_style: path_style,
             flushed_cache_ttl_secs: 1,
@@ -249,7 +247,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
 async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset() {
     support::init_logging("warn");
 
-    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let (bucket, namespace, path_style) = s3_test_config();
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -261,7 +259,6 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     let meta = support::clean_database(&mysql_url).await;
 
     let probe_cfg = ExtentNodeConfig {
-        s3_profile: profile.clone(),
         s3_bucket: bucket.clone(),
         s3_namespace: namespace.clone(),
         s3_path_style: path_style,
@@ -281,7 +278,6 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
         port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
-        s3_profile: profile,
         s3_bucket: bucket,
         s3_namespace: namespace,
         s3_path_style: path_style,

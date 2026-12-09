@@ -1,29 +1,49 @@
+//! Unified object storage client for flushed extent persistence and cold reads.
+//!
+//! Backed by Apache Arrow's [`object_store`] crate (`Arc<dyn ObjectStore>`), supporting:
+//! - `s3://<bucket>` (AWS S3, Tencent Cloud COS, MinIO, S3-compatible stores)
+//! - `gs://<bucket>` (Google Cloud Storage)
+//! - `az://<container>` / `abfs://<container>` (Azure Blob Storage)
+//! - `file://<directory>` (local filesystem)
+//! - `memory://` (in-memory store for hermetic tests)
+//!
+//! Supports automatic concurrent multipart uploads above `multipart_threshold` with
+//! cancel-safe abort cleanup on drop, byte-range and RFC 9110 suffix-range reads with
+//! transparent Azure `NotSupported` and HTTP 416 `InvalidRange` fallbacks (`T-14`),
+//! and per-request connect/read/attempt timeouts (`CARBON-008`).
+
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
-use aws_config::timeout::TimeoutConfig;
-use aws_sdk_s3::{self as s3, primitives::ByteStreamError};
 use bytes::Bytes;
 use common::config::ExtentNodeConfig;
 use futures_util::stream::{self, StreamExt};
 use log::{info, warn};
+use object_store::aws::AmazonS3Builder;
+use object_store::azure::MicrosoftAzureBuilder;
+use object_store::gcp::GoogleCloudStorageBuilder;
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    ClientOptions, GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, RetryConfig,
+};
 use snafu::IntoError;
+use url::{Host, Url};
 
 use crate::s3_codec::Compression;
 
-/// Maximum retries for each individual part upload.
-const PART_MAX_RETRIES: u32 = 3;
+/// Maximum retries for transient object-store HTTP requests (5xx, 429, connect/timeout).
+const DEFAULT_MAX_RETRIES: usize = 3;
 
-/// S3 client wrapper for flushed extent storage.
+/// Object store client wrapper for flushed extent storage.
 ///
-/// Initialized from `ExtentNodeConfig::s3_profile` and `s3_bucket`.
-/// Uses virtual-hosted-style addressing (required by COS and most S3-compatible services).
-///
-/// Supports automatic multipart upload for large objects: objects above
-/// `multipart_threshold` are split into `part_size` chunks and uploaded
-/// concurrently (up to `concurrency` parts in flight).
+/// Initialized from `ExtentNodeConfig::object_store_url` (or legacy `s3_bucket`).
+/// Uses `Arc<dyn ObjectStore>` internally so AWS S3, Tencent COS, MinIO, GCS,
+/// Azure Blob, local filesystem, and in-memory stores share a single code path.
 pub struct S3Client {
-    client: s3::Client,
+    store: Arc<dyn ObjectStore>,
     bucket: String,
     namespace: String,
     compression: Compression,
@@ -34,45 +54,42 @@ pub struct S3Client {
 }
 
 impl S3Client {
-    /// Create a new S3Client from the given ExtentNodeConfig.
+    /// Create a new [`S3Client`] from the given [`ExtentNodeConfig`].
     ///
-    /// Returns `None` if `s3_bucket` is empty (S3 flush disabled).
+    /// Returns `None` if both `object_store_url` and `s3_bucket` are empty
+    /// (object storage flush disabled). Panics if an explicitly configured
+    /// storage URL fails to initialize so misconfigurations fail fast.
     pub async fn new(config: &ExtentNodeConfig) -> Option<Self> {
-        if config.s3_bucket.is_empty() {
-            return None;
-        }
+        Self::try_new(config).unwrap_or_else(|e| {
+            panic!("failed to initialize object store from ExtentNodeConfig: {e:?}")
+        })
+    }
 
-        let mut loader = aws_config::from_env();
-        if !config.s3_profile.is_empty() {
-            loader = loader.profile_name(&config.s3_profile);
-        }
-        let aws_config = loader.load().await;
+    /// Fallible constructor from [`ExtentNodeConfig`].
+    pub fn try_new(config: &ExtentNodeConfig) -> Result<Option<Self>, S3Error> {
+        let raw_url = if !config.object_store_url.is_empty() {
+            config.object_store_url.clone()
+        } else if !config.s3_bucket.is_empty() {
+            format!("s3://{}", config.s3_bucket)
+        } else {
+            return Ok(None);
+        };
 
+        let (store, bucket) = build_object_store(&raw_url, config)?;
+        let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
+            warn!("invalid s3_compression config: {e}, defaulting to None");
+            Compression::None
+        });
         let connect_timeout = Duration::from_secs(config.s3_connect_timeout_secs.max(1));
         let read_timeout = Duration::from_secs(config.s3_read_timeout_secs.max(1));
         let attempt_timeout = Duration::from_secs(config.s3_operation_attempt_timeout_secs.max(1));
-        let timeout_config = TimeoutConfig::builder()
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .operation_attempt_timeout(attempt_timeout)
-            .build();
-
-        let mut builder = s3::config::Builder::from(&aws_config);
-        builder.set_force_path_style(Some(config.s3_path_style));
-        builder.set_timeout_config(Some(timeout_config));
-
-        let client = s3::Client::from_conf(builder.build());
-
-        let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
-            log::warn!("invalid s3_compression config: {e}, defaulting to None");
-            Compression::None
-        });
 
         info!(
-            "S3Client initialized: profile={}, bucket={}, namespace={}, path_style={}, compression={:?}, \
-             multipart_threshold={}, part_size={}, concurrency={}, timeouts=(connect={:?}, read={:?}, attempt={:?})",
-            config.s3_profile,
-            config.s3_bucket,
+            "ObjectStore client initialized: url={}, bucket={}, namespace={}, path_style={}, \
+             compression={:?}, multipart_threshold={}, part_size={}, concurrency={}, \
+             timeouts=(connect={:?}, read={:?}, attempt={:?})",
+            raw_url,
+            bucket,
             config.s3_namespace,
             config.s3_path_style,
             compression,
@@ -84,16 +101,45 @@ impl S3Client {
             attempt_timeout,
         );
 
-        Some(Self {
-            client,
-            bucket: config.s3_bucket.clone(),
+        Ok(Some(Self {
+            store,
+            bucket,
             namespace: config.s3_namespace.clone(),
             compression,
             multipart_threshold: config.s3_multipart_threshold,
             part_size: config.s3_multipart_part_size,
             concurrency: config.s3_multipart_concurrency,
             attempt_timeout,
-        })
+        }))
+    }
+
+    /// Construct an [`S3Client`] around an explicit [`ObjectStore`] implementation
+    /// (e.g., `Arc::new(InMemory::new())` for hermetic unit/integration tests).
+    pub fn from_store(
+        store: Arc<dyn ObjectStore>,
+        bucket: impl Into<String>,
+        config: &ExtentNodeConfig,
+    ) -> Self {
+        let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
+            warn!("invalid s3_compression config: {e}, defaulting to None");
+            Compression::None
+        });
+        let attempt_timeout = Duration::from_secs(config.s3_operation_attempt_timeout_secs.max(1));
+        Self {
+            store,
+            bucket: bucket.into(),
+            namespace: config.s3_namespace.clone(),
+            compression,
+            multipart_threshold: config.s3_multipart_threshold,
+            part_size: config.s3_multipart_part_size,
+            concurrency: config.s3_multipart_concurrency,
+            attempt_timeout,
+        }
+    }
+
+    /// Underlying [`ObjectStore`] handle.
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
     }
 
     /// Configured per-attempt operation timeout (`CARBON-008`).
@@ -101,450 +147,505 @@ impl S3Client {
         self.attempt_timeout
     }
 
-    /// Upload data to S3 at the given key.
+    /// Upload data to object storage at the given key.
     ///
-    /// Automatically selects single `put_object` or multipart upload based on
+    /// Automatically selects single `put` or concurrent multipart upload based on
     /// data size vs `multipart_threshold`.
     pub async fn upload(&self, key: &str, data: impl Into<Bytes>) -> Result<(), S3Error> {
         let data: Bytes = data.into();
         if data.len() < self.multipart_threshold {
             return self.put_object(key, data).await;
         }
-        // Spawn multipart as an independent future to avoid &self Send issues.
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = Arc::clone(&self.store);
         let key = key.to_string();
-        let part_size = self.part_size;
-        let concurrency = self.concurrency;
-        let handle = tokio::spawn(multipart_upload(
-            client,
-            bucket,
-            key,
-            data,
-            part_size,
-            concurrency,
-        ));
-        handle.await.unwrap()
+        let part_size = self.part_size.max(1);
+        let concurrency = self.concurrency.max(1);
+        multipart_upload(store, key, data, part_size, concurrency).await
     }
 
-    /// Single-request upload via `put_object`.
+    /// Single-request upload via `put`.
     pub async fn put_object(&self, key: &str, data: impl Into<Bytes>) -> Result<(), S3Error> {
+        let path = ObjectPath::from(key);
         let data: Bytes = data.into();
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(data.into())
-            .send()
-            .await
-            .map_err(|e| {
-                PutFailedSnafu {
-                    key: key.to_string(),
-                }
-                .into_error(e.into())
-            })?;
-
+        self.store.put(&path, data.into()).await.map_err(|e| {
+            PutFailedSnafu {
+                key: key.to_string(),
+            }
+            .into_error(e)
+        })?;
         Ok(())
     }
 
-    /// Download an object from S3 by key.
+    /// Download an object by key.
     pub async fn get_object(&self, key: &str) -> Result<Vec<u8>, S3Error> {
-        let resp = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| {
-                GetFailedSnafu {
-                    key: key.to_string(),
-                }
-                .into_error(e.into())
-            })?;
-
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| {
-                BodyReadFailedSnafu {
-                    key: key.to_string(),
-                }
-                .into_error(e)
-            })?
-            .into_bytes();
-
+        let path = ObjectPath::from(key);
+        let resp = self.store.get(&path).await.map_err(|e| {
+            GetFailedSnafu {
+                key: key.to_string(),
+            }
+            .into_error(e)
+        })?;
+        let data = resp.bytes().await.map_err(|e| {
+            BodyReadFailedSnafu {
+                key: key.to_string(),
+            }
+            .into_error(e)
+        })?;
         Ok(data.into())
     }
 
-    /// Download an inclusive byte range `[start, end_inclusive]` of an object from S3.
+    /// Download an inclusive byte range `[start, end_inclusive]` of an object.
     pub async fn get_object_range(
         &self,
         key: &str,
         start: u64,
         end_inclusive: u64,
     ) -> Result<Vec<u8>, S3Error> {
-        let range = format!("bytes={start}-{end_inclusive}");
-        let resp = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .range(range)
-            .send()
+        let path = ObjectPath::from(key);
+        let end_exclusive = end_inclusive.saturating_add(1);
+        let data = self
+            .store
+            .get_range(&path, start..end_exclusive)
             .await
             .map_err(|e| {
                 GetFailedSnafu {
                     key: key.to_string(),
                 }
-                .into_error(e.into())
-            })?;
-
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| {
-                BodyReadFailedSnafu {
-                    key: key.to_string(),
-                }
                 .into_error(e)
-            })?
-            .into_bytes();
-
+            })?;
         Ok(data.into())
     }
 
-    /// Download the last `suffix_bytes` of an object from S3 using an RFC 9110
+    /// Download the last `suffix_bytes` of an object using an RFC 9110
     /// suffix byte-range request (`Range: bytes=-{suffix_bytes}`).
     ///
-    /// Standard S3, Tencent COS, and MinIO return `min(file_size, suffix_bytes)`
-    /// bytes in a single GET request without requiring a prior HEAD call. If an
-    /// S3-compatible proxy rejects an oversized suffix with HTTP 416 InvalidRange,
-    /// transparently falls back to `get_object(key)`.
+    /// Standard S3, Tencent COS, GCS, MinIO, LocalFileSystem, and InMemory return
+    /// `min(file_size, suffix_bytes)` bytes in a single GET without a prior HEAD.
+    ///
+    /// Transparent fallbacks:
+    /// - Backends without suffix-range support (e.g., Azure Blob returning
+    ///   `Error::NotSupported`): issue `head()` + bounded `get_range()`.
+    /// - Strict S3 proxies rejecting an oversized suffix with HTTP 416
+    ///   `InvalidRange` (`T-14`): fall back to full `get_object(key)`.
     pub async fn get_object_suffix(
         &self,
         key: &str,
         suffix_bytes: usize,
     ) -> Result<Vec<u8>, S3Error> {
-        let range = format!("bytes=-{}", suffix_bytes.max(1));
-        let resp = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .range(range)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                let is_invalid_range = e
-                    .raw_response()
-                    .is_some_and(|raw| raw.status().as_u16() == 416);
-                if is_invalid_range {
-                    return self.get_object(key).await;
-                }
-                return Err(GetFailedSnafu {
-                    key: key.to_string(),
-                }
-                .into_error(e.into()));
-            }
+        let path = ObjectPath::from(key);
+        let suffix_len = suffix_bytes.max(1) as u64;
+        let opts = GetOptions {
+            range: Some(GetRange::Suffix(suffix_len)),
+            ..Default::default()
         };
-
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| {
-                BodyReadFailedSnafu {
-                    key: key.to_string(),
+        match self.store.get_opts(&path, opts).await {
+            Ok(resp) => {
+                let data = resp.bytes().await.map_err(|e| {
+                    BodyReadFailedSnafu {
+                        key: key.to_string(),
+                    }
+                    .into_error(e)
+                })?;
+                Ok(data.into())
+            }
+            Err(object_store::Error::NotSupported { .. }) => {
+                // Azure Blob does not support RFC 9110 suffix ranges; resolve via HEAD + bounded range.
+                let meta = self.store.head(&path).await.map_err(|e| {
+                    GetFailedSnafu {
+                        key: key.to_string(),
+                    }
+                    .into_error(e)
+                })?;
+                if meta.size == 0 {
+                    return Ok(Vec::new());
                 }
-                .into_error(e)
-            })?
-            .into_bytes();
-
-        Ok(data.into())
+                let start = meta.size.saturating_sub(suffix_len);
+                let data = self
+                    .store
+                    .get_range(&path, start..meta.size)
+                    .await
+                    .map_err(|e| {
+                        GetFailedSnafu {
+                            key: key.to_string(),
+                        }
+                        .into_error(e)
+                    })?;
+                Ok(data.into())
+            }
+            Err(e) if is_http_416_invalid_range(&e) => self.get_object(key).await,
+            Err(e) => Err(GetFailedSnafu {
+                key: key.to_string(),
+            }
+            .into_error(e)),
+        }
     }
 
-    /// Delete an object from S3 by key.
+    /// Delete an object by key (idempotent: missing objects succeed, matching S3 semantics).
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| {
-                DeleteFailedSnafu {
-                    key: key.to_string(),
-                }
-                .into_error(e.into())
-            })?;
-
-        Ok(())
+        let path = ObjectPath::from(key);
+        match self.store.delete(&path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(DeleteFailedSnafu {
+                key: key.to_string(),
+            }
+            .into_error(e)),
+        }
     }
 
-    /// Check if an object exists in S3 (HEAD request, no body download).
+    /// Check if an object exists (HEAD request, no body download).
     pub async fn exists(&self, key: &str) -> bool {
-        self.client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .is_ok()
+        let path = ObjectPath::from(key);
+        self.store.head(&path).await.is_ok()
     }
 
-    /// The configured S3 bucket name.
+    /// The configured bucket / container / root label.
     pub fn bucket(&self) -> &str {
         &self.bucket
     }
 
-    /// The configured S3 namespace prefix.
+    /// The configured object key namespace prefix.
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    /// The configured compression algorithm for S3 extent chunks.
+    /// The configured compression algorithm for flushed extent chunks.
     pub fn compression(&self) -> Compression {
         self.compression
     }
 }
 
-/// Multipart upload: split data into parts and upload concurrently.
+/// Detect HTTP 416 `Range Not Satisfiable` / S3 `InvalidRange` wrapped in `object_store::Error`.
+fn is_http_416_invalid_range(err: &object_store::Error) -> bool {
+    if !matches!(err, object_store::Error::Generic { .. }) {
+        return false;
+    }
+    let msg = err.to_string();
+    msg.contains("416") || msg.contains("Range Not Satisfiable") || msg.contains("InvalidRange")
+}
+
+/// Normalize an S3-compatible endpoint URL for virtual-hosted-style requests.
 ///
-/// Free function (not `&self`) so the returned future is `Send` —
-/// all captured state is owned, satisfying `tokio::spawn` requirements.
+/// `aws-sdk-s3` automatically prepends `{bucket}.` to `endpoint_url` when
+/// `force_path_style = false` (e.g., `https://cos.ap-guangzhou.myqcloud.com` ->
+/// `https://{bucket}.cos.ap-guangzhou.myqcloud.com`). `object_store`'s
+/// `AmazonS3Builder::with_virtual_hosted_style_request(true)` expects the bucket
+/// host to already be present in `endpoint`, so prepend it when using a domain host
+/// that does not already start with `{bucket}.`.
+fn normalize_virtual_hosted_endpoint(endpoint: &str, bucket: &str) -> String {
+    let Ok(mut parsed) = Url::parse(endpoint) else {
+        return endpoint.to_string();
+    };
+    let Some(Host::Domain(domain)) = parsed.host() else {
+        return endpoint.to_string();
+    };
+    let expected_prefix = format!("{bucket}.");
+    if domain
+        .to_ascii_lowercase()
+        .starts_with(&expected_prefix.to_ascii_lowercase())
+    {
+        return endpoint.to_string();
+    }
+    let new_host = format!("{bucket}.{domain}");
+    if parsed.set_host(Some(&new_host)).is_ok() {
+        // Strip trailing slash added by `Url::as_str()` when original had none.
+        parsed.as_str().trim_end_matches('/').to_string()
+    } else {
+        endpoint.to_string()
+    }
+}
+
+/// Build an [`ObjectStore`] from a storage URL (`s3://`, `gs://`, `az://`, `abfs://`,
+/// `file://`, or `memory://`) and [`ExtentNodeConfig`].
+fn build_object_store(
+    raw_url: &str,
+    config: &ExtentNodeConfig,
+) -> Result<(Arc<dyn ObjectStore>, String), S3Error> {
+    let parsed = Url::parse(raw_url).map_err(|e| {
+        InitFailedSnafu {
+            url: raw_url.to_string(),
+        }
+        .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+    })?;
+
+    let connect_timeout = Duration::from_secs(config.s3_connect_timeout_secs.max(1));
+    let read_timeout = Duration::from_secs(config.s3_read_timeout_secs.max(1));
+    let attempt_timeout = Duration::from_secs(config.s3_operation_attempt_timeout_secs.max(1));
+
+    let client_options = ClientOptions::new()
+        .with_connect_timeout(connect_timeout)
+        .with_read_timeout(read_timeout)
+        .with_timeout(attempt_timeout);
+
+    let retry_config = RetryConfig {
+        max_retries: DEFAULT_MAX_RETRIES,
+        retry_timeout: attempt_timeout
+            .saturating_mul(2)
+            .max(Duration::from_secs(30)),
+        ..RetryConfig::default()
+    };
+
+    match parsed.scheme() {
+        "s3" | "s3a" => {
+            let bucket = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    InitFailedSnafu {
+                        url: raw_url.to_string(),
+                    }
+                    .into_error("s3:// URL must include a bucket name".into())
+                })?
+                .to_string();
+
+            let virtual_hosted = !config.s3_path_style;
+            let mut builder = AmazonS3Builder::from_env()
+                .with_bucket_name(&bucket)
+                .with_virtual_hosted_style_request(virtual_hosted)
+                .with_client_options(client_options)
+                .with_retry(retry_config);
+
+            // Inspect explicit S3 endpoint env vars so we can:
+            // 1) enable plain HTTP automatically for local `http://` endpoints (MinIO/Silo),
+            // 2) prepend `{bucket}.` when virtual-hosted style is enabled (Tencent COS).
+            let env_endpoint = std::env::var("AWS_ENDPOINT_URL_S3")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var("AWS_ENDPOINT_URL")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(|| std::env::var("AWS_ENDPOINT").ok().filter(|v| !v.is_empty()));
+
+            if let Some(ep) = env_endpoint {
+                if ep.starts_with("http://") {
+                    builder = builder.with_allow_http(true);
+                }
+                let effective_ep = if virtual_hosted {
+                    normalize_virtual_hosted_endpoint(&ep, &bucket)
+                } else {
+                    ep
+                };
+                builder = builder.with_endpoint(effective_ep);
+            }
+
+            let store = builder.build().map_err(|e| {
+                InitFailedSnafu {
+                    url: raw_url.to_string(),
+                }
+                .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+            })?;
+            Ok((Arc::new(store), bucket))
+        }
+        "gs" | "gcs" => {
+            let bucket = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    InitFailedSnafu {
+                        url: raw_url.to_string(),
+                    }
+                    .into_error("gs:// URL must include a bucket name".into())
+                })?
+                .to_string();
+            let store = GoogleCloudStorageBuilder::from_env()
+                .with_bucket_name(&bucket)
+                .with_client_options(client_options)
+                .with_retry(retry_config)
+                .build()
+                .map_err(|e| {
+                    InitFailedSnafu {
+                        url: raw_url.to_string(),
+                    }
+                    .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+                })?;
+            Ok((Arc::new(store), bucket))
+        }
+        "az" | "abfs" | "abfss" => {
+            let container = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    InitFailedSnafu {
+                        url: raw_url.to_string(),
+                    }
+                    .into_error("az:// URL must include a container name".into())
+                })?
+                .to_string();
+            let store = MicrosoftAzureBuilder::from_env()
+                .with_container_name(&container)
+                .with_client_options(client_options)
+                .with_retry(retry_config)
+                .build()
+                .map_err(|e| {
+                    InitFailedSnafu {
+                        url: raw_url.to_string(),
+                    }
+                    .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+                })?;
+            Ok((Arc::new(store), container))
+        }
+        "file" => {
+            let dir = parsed.to_file_path().map_err(|_| {
+                InitFailedSnafu {
+                    url: raw_url.to_string(),
+                }
+                .into_error("invalid file:// directory path".into())
+            })?;
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                InitFailedSnafu {
+                    url: raw_url.to_string(),
+                }
+                .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+            })?;
+            let store = LocalFileSystem::new_with_prefix(&dir).map_err(|e| {
+                InitFailedSnafu {
+                    url: raw_url.to_string(),
+                }
+                .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
+            })?;
+            Ok((Arc::new(store), dir.to_string_lossy().into_owned()))
+        }
+        "memory" => Ok((Arc::new(InMemory::new()), "memory".to_string())),
+        scheme => Err(InitFailedSnafu {
+            url: raw_url.to_string(),
+        }
+        .into_error(format!("unsupported object_store_url scheme '{scheme}'").into())),
+    }
+}
+
+/// Multipart upload: split data into `part_size` zero-copy `Bytes` slices and upload
+/// concurrently via [`MultipartUpload`].
 ///
-/// 1. `create_multipart_upload` → `upload_id`
-/// 2. Split data into `part_size` chunks (zero-copy via `Bytes::slice`)
-/// 3. Upload parts concurrently (`buffer_unordered(concurrency)`)
-/// 4. `complete_multipart_upload` with all ETags
-/// 5. On error: `abort_multipart_upload` to clean up leaked parts
+/// Guards mid-flight cancellation (e.g., SIGTERM shutdown timeout) by holding the
+/// [`MultipartUpload`] handle inside a `Drop` guard that spawns `abort()` if the
+/// future is dropped before completion.
 async fn multipart_upload(
-    client: s3::Client,
-    bucket: String,
+    store: Arc<dyn ObjectStore>,
     key: String,
     data: Bytes,
     part_size: usize,
     concurrency: usize,
 ) -> Result<(), S3Error> {
+    let path = ObjectPath::from(key.as_str());
     let data_len = data.len();
 
-    // 1. Initiate multipart upload.
-    let create_resp = client
-        .create_multipart_upload()
-        .bucket(&bucket)
-        .key(&key)
-        .send()
+    let upload = store
+        .put_multipart(&path)
         .await
-        .map_err(|e| CreateMultipartFailedSnafu { key: key.clone() }.into_error(e.into()))?;
+        .map_err(|e| CreateMultipartFailedSnafu { key: key.clone() }.into_error(e))?;
 
-    let upload_id = create_resp
-        .upload_id()
-        .ok_or_else(|| {
-            CreateMultipartFailedSnafu { key: key.clone() }
-                .into_error("no upload_id in response".into())
-        })?
-        .to_string();
-
-    // Best-effort cancellation cleanup: if this future is dropped/cancelled mid-flight
-    // (e.g. during graceful shutdown timeout), spawn abort_multipart_upload.
     struct MultipartAbortGuard {
-        client: s3::Client,
-        bucket: String,
+        upload: Option<Box<dyn MultipartUpload>>,
         key: String,
-        upload_id: String,
-        armed: bool,
+    }
+    impl MultipartAbortGuard {
+        async fn abort_now(&mut self) {
+            if let Some(mut upload) = self.upload.take() {
+                let _ = upload.abort().await;
+            }
+        }
     }
     impl Drop for MultipartAbortGuard {
         fn drop(&mut self) {
-            if self.armed
+            if let Some(mut upload) = self.upload.take()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let client = self.client.clone();
-                let bucket = std::mem::take(&mut self.bucket);
                 let key = std::mem::take(&mut self.key);
-                let upload_id = std::mem::take(&mut self.upload_id);
                 handle.spawn(async move {
-                    warn!("multipart upload cancelled for {key}, aborting upload_id={upload_id}");
-                    let _ = client
-                        .abort_multipart_upload()
-                        .bucket(&bucket)
-                        .key(&key)
-                        .upload_id(&upload_id)
-                        .send()
-                        .await;
+                    warn!("multipart upload cancelled for {key}, aborting upload");
+                    let _ = upload.abort().await;
                 });
             }
         }
     }
 
-    let mut abort_guard = MultipartAbortGuard {
-        client: client.clone(),
-        bucket: bucket.clone(),
+    let mut guard = MultipartAbortGuard {
+        upload: Some(upload),
         key: key.clone(),
-        upload_id: upload_id.clone(),
-        armed: true,
     };
 
-    // 2. Build part descriptors (zero-copy slices of the Bytes buffer).
     let num_parts = data_len.div_ceil(part_size);
-    let parts: Vec<(i32, Bytes)> = (0..num_parts)
-        .map(|i| {
-            let start = i * part_size;
-            let end = std::cmp::min(start + part_size, data_len);
-            let part_number = (i + 1) as i32; // S3 part numbers are 1-based
-            (part_number, data.slice(start..end))
-        })
-        .collect();
-
     info!(
         "multipart upload: key={}, size={}, parts={}, part_size={}, concurrency={}",
         key, data_len, num_parts, part_size, concurrency,
     );
 
-    // 3. Upload parts concurrently with per-part retry.
-    // Note: collect into Result without `?` so part failures flow into the
-    // `Err(e)` arm below and trigger `abort_multipart_upload`.
-    let results: Vec<Result<s3::types::CompletedPart, S3Error>> =
-        stream::iter(parts.into_iter().map(|(part_number, body)| {
-            let client = client.clone();
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let upload_id = upload_id.clone();
-            async move {
-                upload_part_with_retry(&client, &bucket, &key, &upload_id, part_number, body).await
-            }
-        }))
+    // Build all part upload futures upfront (zero-copy `Bytes::slice`) so part
+    // numbers are assigned sequentially while HTTP uploads execute concurrently
+    // up to `concurrency` in flight.
+    let part_futures: Vec<_> = {
+        let upload = guard.upload.as_mut().expect("upload active");
+        (0..num_parts)
+            .map(|i| {
+                let start = i * part_size;
+                let end = std::cmp::min(start + part_size, data_len);
+                let part_number = (i + 1) as i32;
+                let fut = upload.put_part(data.slice(start..end).into());
+                async move { (part_number, fut.await) }
+            })
+            .collect()
+    };
+
+    let results: Vec<(i32, object_store::Result<()>)> = stream::iter(part_futures)
         .buffer_unordered(concurrency)
         .collect()
         .await;
 
-    let result: Result<Vec<s3::types::CompletedPart>, S3Error> = results
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map(|mut completed| {
-            completed.sort_by_key(|p| p.part_number());
-            completed
-        });
+    for (part_number, res) in results {
+        if let Err(e) = res {
+            warn!(
+                "multipart upload part {part_number} failed for {}, aborting: {e}",
+                key
+            );
+            guard.abort_now().await;
+            return Err(UploadPartFailedSnafu { key, part_number }.into_error(e));
+        }
+    }
 
-    match result {
-        Ok(completed_parts) => {
-            // 4. Complete the multipart upload.
-            let completed = s3::types::CompletedMultipartUpload::builder()
-                .set_parts(Some(completed_parts))
-                .build();
+    let complete_res = guard
+        .upload
+        .as_mut()
+        .expect("upload active")
+        .complete()
+        .await;
 
-            if let Err(e) = client
-                .complete_multipart_upload()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .multipart_upload(completed)
-                .send()
-                .await
-            {
-                let err = CompleteMultipartFailedSnafu { key: key.clone() }.into_error(e.into());
-                warn!(
-                    "complete_multipart_upload failed for {}, aborting upload_id={}: {:?}",
-                    key, upload_id, err
-                );
-                let _ = client
-                    .abort_multipart_upload()
-                    .bucket(&bucket)
-                    .key(&key)
-                    .upload_id(&upload_id)
-                    .send()
-                    .await;
-                abort_guard.armed = false;
-                return Err(err);
-            }
-
-            abort_guard.armed = false;
+    match complete_res {
+        Ok(_) => {
+            // Disarm drop guard — upload is atomically committed.
+            guard.upload = None;
             Ok(())
         }
         Err(e) => {
-            // 5. Abort on failure — clean up uploaded parts.
             warn!(
-                "multipart upload failed for {}, aborting upload_id={}: {:?}",
-                key, upload_id, e
+                "complete_multipart_upload failed for {}, aborting: {e}",
+                key
             );
-            let _ = client
-                .abort_multipart_upload()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .send()
-                .await;
-            abort_guard.armed = false;
-            Err(e)
+            guard.abort_now().await;
+            Err(CompleteMultipartFailedSnafu { key }.into_error(e))
         }
     }
 }
 
-/// Upload a single part with exponential-backoff retry.
-async fn upload_part_with_retry(
-    client: &s3::Client,
-    bucket: &str,
-    key: &str,
-    upload_id: &str,
-    part_number: i32,
-    body: Bytes,
-) -> Result<s3::types::CompletedPart, S3Error> {
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        // Bytes::clone is O(1) — just an Arc increment.
-        let result = client
-            .upload_part()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .part_number(part_number)
-            .body(body.clone().into())
-            .send()
-            .await;
-
-        match result {
-            Ok(resp) => {
-                let e_tag = resp.e_tag().unwrap_or_default().to_string();
-                return Ok(s3::types::CompletedPart::builder()
-                    .part_number(part_number)
-                    .e_tag(e_tag)
-                    .build());
-            }
-            Err(e) => {
-                if attempt >= PART_MAX_RETRIES {
-                    return Err(UploadPartFailedSnafu {
-                        key: key.to_string(),
-                        part_number,
-                    }
-                    .into_error(e.into()));
-                }
-                let delay_ms = 100 * (1u64 << attempt); // 200ms, 400ms
-                warn!(
-                    "upload_part {}/{} attempt {}/{} failed: {}, retrying in {}ms",
-                    key, part_number, attempt, PART_MAX_RETRIES, e, delay_ms,
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-        }
-    }
-}
-
-/// Errors from S3 operations.
+/// Errors from object store operations.
 #[derive(snafu::Snafu)]
 #[snafu(visibility(pub))]
 #[snafu_virtstack::stack_trace_debug]
 pub enum S3Error {
+    #[snafu(display("object_store init({url}) failed"))]
+    InitFailed {
+        url: String,
+        #[snafu(source)]
+        error: Box<dyn Error + Send + Sync>,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display("put_object({key}) failed"))]
     PutFailed {
         key: String,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -553,7 +654,7 @@ pub enum S3Error {
     GetFailed {
         key: String,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -562,7 +663,7 @@ pub enum S3Error {
     DeleteFailed {
         key: String,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -571,7 +672,7 @@ pub enum S3Error {
     BodyReadFailed {
         key: String,
         #[snafu(source)]
-        error: ByteStreamError,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -580,7 +681,7 @@ pub enum S3Error {
     CreateMultipartFailed {
         key: String,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -590,7 +691,7 @@ pub enum S3Error {
         key: String,
         part_number: i32,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -599,7 +700,7 @@ pub enum S3Error {
     CompleteMultipartFailed {
         key: String,
         #[snafu(source)]
-        error: Box<dyn Error + Send + Sync>,
+        error: object_store::Error,
         #[snafu(implicit)]
         location: snafu::Location,
     },
@@ -608,31 +709,40 @@ pub enum S3Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use async_trait::async_trait;
+    use futures_util::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult,
+    };
+    use std::fmt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Build an `S3Client` aimed at a local mock HTTP endpoint.
+    /// Build an `S3Client` aimed at a local mock HTTP endpoint using `object_store::aws::AmazonS3Builder`.
     fn mock_s3_client(endpoint_url: &str) -> S3Client {
-        let creds = s3::config::Credentials::new("test", "test", None, None, "test");
-        let conf = s3::Config::builder()
-            .behavior_version_latest()
-            .region(s3::config::Region::new("us-east-1"))
-            .endpoint_url(endpoint_url)
-            .credentials_provider(creds)
-            .force_path_style(true)
-            .build();
-        S3Client {
-            client: s3::Client::from_conf(conf),
-            bucket: "test-bucket".to_string(),
-            namespace: "ns".to_string(),
-            compression: Compression::None,
-            multipart_threshold: 64 * 1024 * 1024,
-            part_size: 8 * 1024 * 1024,
-            concurrency: 4,
-            attempt_timeout: Duration::from_secs(5),
-        }
+        let retry_config = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        let store = AmazonS3Builder::new()
+            .with_region("us-east-1")
+            .with_bucket_name("test-bucket")
+            .with_endpoint(endpoint_url)
+            .with_access_key_id("test")
+            .with_secret_access_key("test")
+            .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .with_retry(retry_config)
+            .build()
+            .expect("build mock AmazonS3");
+
+        let cfg = ExtentNodeConfig {
+            s3_namespace: "ns".to_string(),
+            ..Default::default()
+        };
+        S3Client::from_store(Arc::new(store), "test-bucket", &cfg)
     }
 
     /// T-14: Verify `S3Client::get_object_suffix` sends `Range: bytes=-{N}` on normal
@@ -739,5 +849,199 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn normalize_virtual_hosted_endpoint_rewrites_cos_domains_only() {
+        assert_eq!(
+            normalize_virtual_hosted_endpoint(
+                "https://cos.ap-guangzhou.myqcloud.com",
+                "stream-storage-1366919849"
+            ),
+            "https://stream-storage-1366919849.cos.ap-guangzhou.myqcloud.com"
+        );
+        // Already contains bucket prefix -> unchanged.
+        assert_eq!(
+            normalize_virtual_hosted_endpoint(
+                "https://stream-storage-1366919849.cos.ap-guangzhou.myqcloud.com",
+                "stream-storage-1366919849"
+            ),
+            "https://stream-storage-1366919849.cos.ap-guangzhou.myqcloud.com"
+        );
+        // IP literal endpoint -> unchanged.
+        assert_eq!(
+            normalize_virtual_hosted_endpoint("http://127.0.0.1:9000", "lake-stream-test"),
+            "http://127.0.0.1:9000"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_and_local_fs_crud_multipart_range_and_idempotent_delete() {
+        // 1. InMemory via `memory://` URL with small multipart threshold to exercise multipart path.
+        let mem_cfg = ExtentNodeConfig {
+            object_store_url: "memory://".to_string(),
+            s3_namespace: "ns".to_string(),
+            s3_multipart_threshold: 16,
+            s3_multipart_part_size: 8,
+            s3_multipart_concurrency: 4,
+            ..Default::default()
+        };
+        let mem_client = S3Client::new(&mem_cfg).await.expect("memory store init");
+        exercise_round_trip(&mem_client).await;
+
+        // 2. LocalFileSystem via `file://` URL.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lake-stream-object-store-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let fs_cfg = ExtentNodeConfig {
+            object_store_url: format!("file://{}", tmp_dir.display()),
+            s3_namespace: "ns".to_string(),
+            s3_multipart_threshold: 16,
+            s3_multipart_part_size: 8,
+            s3_multipart_concurrency: 2,
+            ..Default::default()
+        };
+        let fs_client = S3Client::new(&fs_cfg).await.expect("file store init");
+        exercise_round_trip(&fs_client).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn exercise_round_trip(client: &S3Client) {
+        let small_key = "ns/data/1/0_1.dat";
+        let small_body = b"hello-world".to_vec();
+        assert!(!client.exists(small_key).await);
+        client.upload(small_key, small_body.clone()).await.unwrap();
+        assert!(client.exists(small_key).await);
+        assert_eq!(client.get_object(small_key).await.unwrap(), small_body);
+        assert_eq!(
+            client.get_object_range(small_key, 0, 4).await.unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            client.get_object_suffix(small_key, 5).await.unwrap(),
+            b"world"
+        );
+        assert_eq!(
+            client.get_object_suffix(small_key, 1024).await.unwrap(),
+            small_body
+        );
+
+        // Multipart path (> 16 bytes, split into 8-byte parts).
+        let large_key = "ns/data/1/1_10.dat";
+        let large_body: Vec<u8> = (0..100u8).collect();
+        client.upload(large_key, large_body.clone()).await.unwrap();
+        assert_eq!(client.get_object(large_key).await.unwrap(), large_body);
+        assert_eq!(
+            client.get_object_range(large_key, 10, 19).await.unwrap(),
+            &large_body[10..=19]
+        );
+        assert_eq!(
+            client.get_object_suffix(large_key, 12).await.unwrap(),
+            &large_body[88..]
+        );
+
+        // Idempotent delete (second delete on missing object must also succeed).
+        client.delete_object(small_key).await.unwrap();
+        assert!(!client.exists(small_key).await);
+        client.delete_object(small_key).await.unwrap();
+        client.delete_object(large_key).await.unwrap();
+    }
+
+    /// Wrapper simulating Azure Blob Storage, which rejects `GetRange::Suffix` with `NotSupported`.
+    #[derive(Debug)]
+    struct NoSuffixStore(Arc<InMemory>);
+
+    impl fmt::Display for NoSuffixStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "NoSuffixStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for NoSuffixStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if matches!(options.range, Some(GetRange::Suffix(_))) {
+                return Err(object_store::Error::NotSupported {
+                    source: "suffix range not supported".into(),
+                });
+            }
+            self.0.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.0.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn get_object_suffix_falls_back_on_not_supported_for_azure() {
+        let store = Arc::new(NoSuffixStore(Arc::new(InMemory::new())));
+        let client = S3Client::from_store(store, "az-container", &ExtentNodeConfig::default());
+        let body = b"abcdefghijklmnopqrstuvwxyz".to_vec();
+        client
+            .put_object("ns/data/1/0_1.dat", body.clone())
+            .await
+            .unwrap();
+
+        let tail = client
+            .get_object_suffix("ns/data/1/0_1.dat", 6)
+            .await
+            .unwrap();
+        assert_eq!(tail, b"uvwxyz");
+
+        let all = client
+            .get_object_suffix("ns/data/1/0_1.dat", 1024)
+            .await
+            .unwrap();
+        assert_eq!(all, body);
     }
 }

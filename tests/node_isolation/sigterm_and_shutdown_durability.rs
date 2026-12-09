@@ -646,8 +646,8 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     second_en.stop().await;
 
     // Both canonical S3 objects MUST exist in Silo despite SM being down!
-    let key_rf1 = format!("{}/data/{}/0_8.dat", s3.2, sid_rf1.0);
-    let key_rf2 = format!("{}/data/{}/0_8.dat", s3.2, sid_rf2.0);
+    let key_rf1 = format!("{}/data/{}/0_8.dat", s3.1, sid_rf1.0);
+    let key_rf2 = format!("{}/data/{}/0_8.dat", s3.1, sid_rf2.0);
     assert!(
         s3_client.exists(&key_rf1).await,
         "RF=1 S3 extent {key_rf1} was not uploaded when SM was unreachable during SIGTERM"

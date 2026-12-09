@@ -94,11 +94,12 @@ extentNode:
   availabilityZone: ""
   placementGroup: ""
   s3:
-    # S3 bucket for durable flushed extents. Set to a non-empty bucket in production
-    # (empty disables S3 persistence).
+    # Unified object store URL (s3://bucket, gs://bucket, az://container, file:///path, memory://).
+    # When empty, falls back to s3://<bucket> if `bucket` is non-empty.
+    objectStoreUrl: ""
+    # Legacy S3 bucket shorthand for durable flushed extents.
+    # Credentials resolve via env / IRSA / IMDS / ADC / Kubernetes Secret (`existingSecret`).
     bucket: ""
-    # Leave empty in Kubernetes so the AWS SDK resolves credentials from env / IRSA / Secret.
-    profile: ""
     pathStyle: false
     namespace: default
     compression: lz4

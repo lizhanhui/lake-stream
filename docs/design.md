@@ -173,7 +173,7 @@ A DB-based leadership lease (`stream_manager_leadership` table) ensures that onl
 | **Storage Service (lake-stream)** | Rust | Dedicated process. Extent nodes, stream manager, broadcast replication, S3 flush/read. |
 | **Stream Manager** | Rust | Metadata coordinator within storage service. Manages stream->extent mappings, seal/allocate, offset translation. MySQL client for metadata persistence. |
 | **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
-| **S3 Flusher** | Rust | Background task on Primary Extent Node. Enqueues autonomous uploads only after quorum drain (`PendingSealBarrier`) and SM `UpdateExtentAck { epoch_active: true }` (or SM-directed `SealExtentNodeCommit` / DR `FlushExtent`). Encodes sealed extents with chunk compression and uploads to S3 via `aws-sdk-s3` (automatic multipart for large objects), retrying indefinitely with exponential backoff capped at 30s (S3 HEAD check on retry to skip if a peer already uploaded) and draining queued flushes deterministically on `SIGTERM` within `shutdown_flush_timeout_secs`. Notifies SM via ACKed `UpdateExtentFlushed` RPC (SM enforces strict `Sealed → Flushed` and delivers ACKed `ForwardFlushed` to alive replicas). |
+| **S3 Flusher** | Rust | Background task on Primary Extent Node. Enqueues autonomous uploads only after quorum drain (`PendingSealBarrier`) and SM `UpdateExtentAck { epoch_active: true }` (or SM-directed `SealExtentNodeCommit` / DR `FlushExtent`). Encodes sealed extents with chunk compression and uploads to object storage via `object_store` (automatic multipart for large objects across S3/COS/MinIO, GCS, Azure Blob, local FS, and in-memory backends), retrying indefinitely with exponential backoff capped at 30s (HEAD check on retry to skip if a peer already uploaded) and draining queued flushes deterministically on `SIGTERM` within `shutdown_flush_timeout_secs`. Notifies SM via ACKed `UpdateExtentFlushed` RPC (SM enforces strict `Sealed → Flushed` and delivers ACKed `ForwardFlushed` to alive replicas). |
 | **S3 Reader** | Rust | Statelessly fetches flushed extents from S3 via range reads (`s3_key`) with an O(1) bounded `lru::LruCache`. |
 | **Unified Broker (`lake-broker`)** | Rust | Stateless multi-protocol TCP broker (`broker-core` + `protocol-kafka` + `protocol-mqtt` + `kv-store`) serving Apache Kafka (`9092`) and MQTT 3.1.1/5.0 (`1883`) over a single shared `Arc<BrokerContext>` with `BrokerMesh` (`9093`), `AdaptiveTrieGeneralization`, zero-decompression `RecordBatch v2` pass-through, and zero-bridge cross-protocol routing. |
 | **Admin CLI (`lsctl`)** | Rust | Cluster inspection, scheduled node decommissioning (`describe extent-node/stream/extent`, `isolate [--wait]`, `unisolate` over Stream Manager FlatBuffers RPC), and MQTT-to-Kafka exchange binding administration (`binding list/add/remove/set` over Kafka TCP Admin RPCs). |
@@ -257,7 +257,7 @@ lake-stream/                           (Workspace root)
     │       ├── stream_manager_client.rs -- StreamManagerClient: RAII heartbeat + ordered request-response UpdateExtent* RPCs (with UpdateExtentAck retry & shutdown barrier)
     │       ├── downstream.rs          -- DownstreamPool: sharded per-node-addr TCP for broadcast forwarding & off-lock PendingSealBarrier completion
     │       ├── ack_queue.rs           -- AckQueue: per-stream quorum tracking (lives on Stream via OnceLock), PendingAck, PendingSealBarrier, timeout expiry
-    │       ├── s3.rs                  -- S3Client: aws-sdk-s3 wrapper with range reads and multipart upload
+    │       ├── s3.rs                  -- S3Client: object_store wrapper (S3/COS/MinIO, GCS, Azure, file, memory) with range/suffix reads and multipart upload
     │       ├── s3_codec.rs            -- S3 extent file codec (v4 SST): byte-targeted Data Blocks + dual sparse indices + 128B footer
     │       ├── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
     │       └── s3_reader.rs           -- S3 cold reader: range requests + bounded concurrent LRU footer/block cache
@@ -316,7 +316,7 @@ The `client` crate is used internally by both process types: Extent Node uses it
 |-------|---------|
 | `tokio` | Async runtime, TCP server, task scheduling |
 | `bytes` | Zero-copy byte buffers for broadcast replication forwarding |
-| `aws-sdk-s3` | S3-compatible object storage client |
+| `object_store` | Unified cloud/local object storage client (AWS S3/COS/MinIO, GCS, Azure Blob, local FS, memory) |
 | `sqlx` | Async MySQL client for Stream Manager metadata |
 | `papaya` | Lock-free epoch-reclaimed concurrent `HashMap` for `ExtentNodeStore` streams & replicas |
 | `parking_lot` | Low-overhead RwLock / Mutex for `Stream` internals, `AckQueue`, client pending map, and S3 read cache |
@@ -775,7 +775,7 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 
 ### Phase 3: S3 Flush and Read
 - S3 extent codec: v4 RocksDB-style SST format with byte-targeted `128 KiB` Data Blocks, 5-byte block trailers, dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`), and a fixed 128-byte EOF footer (`zstd`/`lz4`/`none`)
-- S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents in ~20 µs under `stream.inner.read()`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `aws-sdk-s3` with indefinite retry (exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
+- S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents in ~20 µs under `stream.inner.read()`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `object_store` with indefinite retry (exponential backoff capped at 30s, HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
 - S3 multipart upload: objects above `s3_multipart_threshold` (default 64 MiB) are split into `s3_multipart_part_size` chunks (default 8 MiB) and uploaded concurrently (up to `s3_multipart_concurrency` parts in flight, default 8). Each part has independent retry with exponential backoff. On failure, uploaded parts are cleaned up via `abort_multipart_upload`.
 - UpdateExtentFlushed RPC: uploader (Primary on normal flush, or Secondary on DR flush) → SM after successful upload (request-response with `UpdateExtentAck`); SM enforces strict `Immutable → Flushed` in MySQL
 - ForwardFlushed RPC: Stream Manager → all alive replicas after committing `UpdateExtentFlushed` in MySQL (request-response with `ForwardFlushedAck` and bounded retries), enabling coordinated memory eviction across all replicas
@@ -802,9 +802,9 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 | Decision | Choice | Rationale |
 |---|---|---|
 | Process model | Dedicated Rust process | No GC pauses, zero-copy I/O, precise memory control, enforced architectural boundary |
-| Implementation language | Rust (Tokio async runtime) | Deterministic memory, zero-cost abstractions, mature async ecosystem (aws-sdk-s3, sqlx) |
+| Implementation language | Rust (Tokio async runtime) | Deterministic memory, zero-cost abstractions, mature async ecosystem (`object_store`, `sqlx`) |
 | RPC protocol | Length-field + FlatBuffers metadata + zero-copy bulk payload | Evolvable schema, verifier-backed safety, zero-copy broadcast forwarding |
-| Object storage API | S3-compatible | Widest ecosystem (AWS, MinIO, Ceph, Alibaba OSS S3-compat) |
+| Object storage API | `object_store` (S3, GCS, Azure, Local FS, Memory) | Multi-cloud parity (AWS S3, Tencent COS, MinIO, GCS, Azure Blob) plus hermetic local/in-memory testing |
 | Replication protocol | Broadcast replication with quorum ACK | O(1) hop latency (vs O(N) for chain), tolerates minority failures, simple parallel fan-out |
 | Durability before S3 | Pure in-memory N-way (typically 2-way) | Low latency; single-node failure tolerated; S3 flush bounds risk |
 | Stream concurrency | Stream-level pipelined group commit with leader election, lock-free arena with 4 KiB byte-sparse dual index (`SparseExtentIndex`) for floor-aligned variable-stride reads & timestamp lookups | Single active writer per stream eliminates cache-line bouncing; extent-full transition is inline (no re-election); followers delegate via channel; batch drain amortizes cost; no mutex on hot path |

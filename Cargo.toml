@@ -45,8 +45,8 @@ core_affinity = "0.8"
 papaya = "0.2"
 parking_lot = "0.13"
 lru = "0.19"
-aws-config = { version = "1.1.7", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1.131.0" }
+object_store = { version = "0.14", features = ["aws", "gcp", "azure", "fs"] }
+url = "2"
 env_logger = { version = "0.11" }
 zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
@@ -115,8 +115,8 @@ papaya = { workspace = true }
 fastant = { workspace = true }
 hdrhistogram = "7.5"
 serial_test = "3"
-aws-config = { workspace = true }
-aws-sdk-s3 = { workspace = true }
+object_store = { workspace = true }
+url = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 env_logger = { workspace = true }

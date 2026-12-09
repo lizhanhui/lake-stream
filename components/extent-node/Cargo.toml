@@ -38,10 +38,11 @@ snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 core_affinity = { workspace = true }
 smallvec = { workspace = true }
-aws-config = { workspace = true }
-aws-sdk-s3 = { workspace = true }
+object_store = { workspace = true }
+url = { workspace = true }
 zstd = { workspace = true }
 lz4 = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 criterion = { version = "0.8", features = ["html_reports"] }

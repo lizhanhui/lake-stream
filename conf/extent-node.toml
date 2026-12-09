@@ -39,12 +39,14 @@ heartbeat_interval_ms = 5000
 # RPC request-response timeout for SM-facing calls (ms). Default: 2000
 # request_timeout_ms = 2000
 
-# AWS SDK profile name for S3 access. Reads region, endpoint_url, and
-# credentials from ~/.aws/config and ~/.aws/credentials. Default: "dev"
-# s3_profile = "dev"
+# Unified object store URL for flushed extent storage (overrides s3_bucket).
+# Supported schemes: s3://<bucket>, gs://<bucket>, az://<container>,
+# abfs://<container>, file://<dir>, memory://
+# Credentials resolve from standard cloud env vars / IRSA / IMDS / ADC / Azure workload identity.
+# object_store_url = "s3://stream-storage-1366919849"
 
-# S3 bucket name for flushed extent storage.
-# Default: "" (empty string disables S3 flush; set a bucket name to enable).
+# Legacy S3 bucket name shorthand (equivalent to object_store_url = "s3://<bucket>").
+# Default: "" (disables flush when both object_store_url and s3_bucket are empty).
 # s3_bucket = "stream-storage-1366919849"
 
 # Use path-style S3 addressing (s3.amazonaws.com/bucket/key).

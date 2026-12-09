@@ -15,15 +15,13 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// Default to a local S3 endpoint (`http://127.0.0.1:9000`, path-style, bucket
-/// `lake-stream-test`) when neither `AWS_ENDPOINT_URL` nor `AWS_PROFILE` is
-/// explicitly configured in the environment. Credentials are supplied via
-/// environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or
-/// standard AWS credential providers.
-pub(crate) fn s3_test_config() -> (String, String, String, bool) {
+/// `lake-stream-test`) when `AWS_ENDPOINT_URL` is not explicitly configured in the
+/// environment. Credentials are supplied via environment variables
+/// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or standard cloud credential providers.
+pub(crate) fn s3_test_config() -> (String, String, bool) {
     static USING_LOCAL_DEFAULTS: OnceLock<bool> = OnceLock::new();
     let using_local_defaults = *USING_LOCAL_DEFAULTS.get_or_init(|| {
-        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some()
-            || std::env::var_os("AWS_PROFILE").is_some();
+        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some();
         if !explicit_s3 {
             // SAFETY: All tests in this integration binary are `#[serial]`, and this runs once
             // before any ExtentNode or S3Client is constructed.
@@ -45,7 +43,6 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
         }
     });
 
-    let profile = std::env::var("AWS_PROFILE").unwrap_or_default();
     let bucket = if using_local_defaults {
         std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string())
     } else {
@@ -61,7 +58,7 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
                 .unwrap_or(using_local_defaults)
         });
     let namespace = format!("ts-test-{}", std::process::id());
-    (profile, bucket, namespace, path_style)
+    (bucket, namespace, path_style)
 }
 
 pub(crate) async fn wait_for_flushed_count(
