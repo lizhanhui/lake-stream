@@ -7,97 +7,10 @@ use common::errors::{
 };
 use common::types::{Offset, TimestampType};
 
-use super::arena::ArenaWriterGuard;
 use super::{
-    AppendBatchExtentResult, AppendResult, ENTRY_HEADER_SIZE, Extent, LIMIT_OPEN,
+    AppendBatchExtentResult, AppendResult, ENTRY_HEADER_SIZE, Extent, ExtentWriter, LIMIT_OPEN,
     decode_entry_header, encode_entry_header,
 };
-
-/// Exclusive writer handle for amortizing `writer_lock` acquisition across a
-/// batch of [`Extent::append_entry`] calls.
-pub struct ExtentWriter<'a> {
-    extent: &'a Extent,
-    guard: ArenaWriterGuard<'a>,
-}
-
-impl ExtentWriter<'_> {
-    /// Append one entry while holding the extent's writer lock.
-    #[inline]
-    pub fn append_entry(
-        &mut self,
-        payload: Bytes,
-        offset_span: u32,
-        timestamp_ms: u64,
-    ) -> Result<AppendResult, StorageError> {
-        if offset_span == 0 {
-            return Err(InvalidFrameSnafu {
-                message: "append_entry requires offset_span >= 1",
-            }
-            .build());
-        }
-
-        let ext = self.extent;
-        let current_offset = ext.committed_offset.load(Ordering::Relaxed);
-        let new_offset = current_offset
-            .checked_add(offset_span as u64)
-            .ok_or_else(|| {
-                InvalidFrameSnafu {
-                    message: "logical offset overflow",
-                }
-                .build()
-            })?;
-
-        // Check seal limit.
-        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
-        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
-        }
-
-        // Guard per-extent u32 relative offset invariant (triggers ~10us autonomous rollover).
-        let rel_offset_u64 = current_offset - ext.start_offset.0;
-        let new_rel_offset_u64 = rel_offset_u64 + offset_span as u64;
-        if new_rel_offset_u64 > u32::MAX as u64 {
-            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
-        }
-        let rel_offset = rel_offset_u64 as u32;
-
-        let payload_len = payload.len();
-        let entry_len = ENTRY_HEADER_SIZE + payload_len;
-
-        // 1. Check arena byte capacity and reserve slot.
-        let byte_pos = ext.write_cursor.load(Ordering::Relaxed);
-        if byte_pos + entry_len as u64 > ext.capacity as u64 {
-            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
-        }
-        ext.write_cursor
-            .store(byte_pos + entry_len as u64, Ordering::Relaxed);
-
-        let entries = ext.entry_count.load(Ordering::Relaxed);
-        ext.entry_count.store(entries + 1, Ordering::Relaxed);
-
-        let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
-
-        // 2 & 3. Write entry into the unwritten arena tail and update incremental CRC32.
-        self.guard
-            .write_entry_and_hash(byte_pos as usize, &header, payload.as_ref());
-
-        // 4. Publish committed state in strict order:
-        //    bytes -> timestamp bounds -> sparse index -> committed_offset.
-        let new_committed_bytes = byte_pos + entry_len as u64;
-        self.guard.commit_bytes(new_committed_bytes);
-        ext.track_timestamp_locked(timestamp_ms);
-        ext.index
-            .record_entry(rel_offset, byte_pos as u32, timestamp_ms);
-        ext.committed_offset.store(new_offset, Ordering::Release);
-
-        Ok(AppendResult {
-            offset: Offset(current_offset),
-            offset_span,
-            byte_pos,
-            timestamp_ms,
-        })
-    }
-}
 
 impl Extent {
     /// Current wall-clock time in Unix epoch milliseconds (used by test convenience wrappers).
@@ -108,44 +21,15 @@ impl Extent {
             .as_millis() as u64
     }
 
-    /// Record timestamp max/monotonicity for a newly written entry (caller holds `writer_lock`).
+    /// Record timestamp max/monotonicity for a newly written entry (exclusive writer only).
     #[inline]
-    pub(super) fn track_timestamp_locked(&self, timestamp_ms: u64) {
+    pub(super) fn track_timestamp_exclusive(&self, timestamp_ms: u64) {
         let prev_max = self.max_timestamp_ms.load(Ordering::Relaxed);
         if timestamp_ms < prev_max {
             self.ts_monotonic.store(false, Ordering::Release);
         } else if timestamp_ms > prev_max {
             self.max_timestamp_ms.store(timestamp_ms, Ordering::Release);
         }
-    }
-
-    /// Convenience wrapper for tests: append a single-offset record using wall-clock time.
-    pub fn append(&self, payload: Bytes) -> Result<AppendResult, StorageError> {
-        self.append_entry(payload, 1, Self::wall_clock_ms())
-    }
-
-    /// Acquire an exclusive [`ExtentWriter`] guard to amortize `writer_lock`
-    /// across multiple sequential `append_entry` calls.
-    #[inline]
-    pub fn writer(&self) -> ExtentWriter<'_> {
-        ExtentWriter {
-            extent: self,
-            guard: self.arena.lock_writer(),
-        }
-    }
-
-    /// Append one entry spanning `offset_span` (`>= 1`) logical offsets.
-    ///
-    /// Serialized safely via `writer_lock` (`~5–8 ns` uncontended under stream-level
-    /// leader election) while concurrent readers proceed lock-free over `[0..committed_bytes)`.
-    pub fn append_entry(
-        &self,
-        payload: Bytes,
-        offset_span: u32,
-        timestamp_ms: u64,
-    ) -> Result<AppendResult, StorageError> {
-        self.writer()
-            .append_entry(payload, offset_span, timestamp_ms)
     }
 
     /// Return a zero-copy `Bytes` slice of `[start_byte_pos..end_byte_pos)` directly
@@ -200,30 +84,38 @@ impl Extent {
                 }
                 .build());
             }
-            total_span = total_span.checked_add(span).ok_or_else(|| {
-                InvalidFrameSnafu {
-                    message: "batch total offset_span exceeds u32::MAX",
-                }
-                .build()
-            })?;
-            max_ts = max_ts.max(ts);
-            pos += ENTRY_HEADER_SIZE;
-            if pos + payload_len > raw_entries.len() {
+            let next_pos = pos
+                .checked_add(ENTRY_HEADER_SIZE)
+                .and_then(|p| p.checked_add(payload_len))
+                .ok_or_else(|| {
+                    InvalidFrameSnafu {
+                        message: "entry batch byte length overflow",
+                    }
+                    .build()
+                })?;
+            if next_pos > raw_entries.len() {
                 return Err(InvalidFrameSnafu {
                     message: format!(
-                        "truncated entry batch payload: entry {idx} declares {payload_len} bytes, only {} remaining",
-                        raw_entries.len() - pos
+                        "truncated entry batch payload at entry {idx}: header declares {payload_len}B payload, only {}B remain",
+                        raw_entries.len().saturating_sub(pos + ENTRY_HEADER_SIZE)
                     ),
                 }
                 .build());
             }
-            pos += payload_len;
+            total_span = total_span.checked_add(span).ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "entry batch total offset_span exceeds u32::MAX",
+                }
+                .build()
+            })?;
+            max_ts = max_ts.max(ts);
+            pos = next_pos;
         }
         if pos != raw_entries.len() {
             return Err(InvalidFrameSnafu {
                 message: format!(
-                    "malformed entry batch payload: {} trailing byte(s) after {entry_count} entries",
-                    raw_entries.len() - pos
+                    "entry batch trailing bytes: parsed {entry_count} entries ({pos}B) but payload has {}B",
+                    raw_entries.len()
                 ),
             }
             .build());
@@ -238,18 +130,108 @@ impl Extent {
         Self::validate_universal_batch_inner(raw_entries, entry_count, None)
     }
 
-    /// Pre-validate a universally framed `AppendBatch` payload against the stream's
-    /// maximum extent capacity before touching the active extent (preventing
-    /// unnecessary rollovers and non-atomic partial batch commits on oversized entries).
-    ///
-    /// Returns `(total_offset_span, client_max_timestamp_ms)` for single-pass handoff
-    /// to [`Self::append_entries_batch_prevalidated`].
+    /// Validate framing and ensure every individual entry fits within `max_entry_bytes`
+    /// (`max_extent_capacity`). Used by `AppendBatch` ingress to reject oversized entries
+    /// before touching the active extent (CRB-003).
     pub(crate) fn validate_batch_entry_sizes(
         raw_entries: &[u8],
         entry_count: u32,
         max_entry_bytes: usize,
     ) -> Result<(u32, u64), StorageError> {
         Self::validate_universal_batch_inner(raw_entries, entry_count, Some(max_entry_bytes))
+    }
+}
+
+impl ExtentWriter {
+    /// Convenience wrapper for tests: append a single-offset record using wall-clock time.
+    pub fn append(&mut self, payload: Bytes) -> Result<AppendResult, StorageError> {
+        self.append_entry(payload, 1, Extent::wall_clock_ms())
+    }
+
+    /// Append one entry spanning `offset_span` (`>= 1`) logical offsets.
+    ///
+    /// Zero-`Mutex` hot path: exclusive write access is enforced at compile time by
+    /// `&mut self` on the unique `!Sync` `ExtentWriter`, while concurrent readers
+    /// proceed lock-free over `[0..committed_bytes)`.
+    #[inline]
+    pub fn append_entry(
+        &mut self,
+        payload: Bytes,
+        offset_span: u32,
+        timestamp_ms: u64,
+    ) -> Result<AppendResult, StorageError> {
+        if offset_span == 0 {
+            return Err(InvalidFrameSnafu {
+                message: "append_entry requires offset_span >= 1",
+            }
+            .build());
+        }
+
+        let ext = &self.reader;
+        let current_offset = ext.committed_offset.load(Ordering::Relaxed);
+        let new_offset = current_offset
+            .checked_add(offset_span as u64)
+            .ok_or_else(|| {
+                InvalidFrameSnafu {
+                    message: "logical offset overflow",
+                }
+                .build()
+            })?;
+
+        // Check seal limit.
+        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
+        if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
+            return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
+        }
+
+        // Guard per-extent u32 relative offset invariant (triggers ~10us autonomous rollover).
+        let rel_offset_u64 = current_offset - ext.start_offset.0;
+        let new_rel_offset_u64 = rel_offset_u64 + offset_span as u64;
+        if new_rel_offset_u64 > u32::MAX as u64 {
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
+        }
+        let rel_offset = rel_offset_u64 as u32;
+
+        let payload_len = payload.len();
+        let entry_len = ENTRY_HEADER_SIZE + payload_len;
+
+        // 1. Check arena byte capacity and reserve slot.
+        let byte_pos = ext.write_cursor.load(Ordering::Relaxed);
+        if byte_pos + entry_len as u64 > ext.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
+        }
+        ext.write_cursor
+            .store(byte_pos + entry_len as u64, Ordering::Relaxed);
+
+        let entries = ext.entry_count.load(Ordering::Relaxed);
+        ext.entry_count.store(entries + 1, Ordering::Relaxed);
+
+        let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
+
+        // 2 & 3. Write entry into the unwritten arena tail and update incremental CRC32.
+        self.arena_writer.write_entry_and_hash(
+            &ext.arena,
+            byte_pos as usize,
+            &header,
+            payload.as_ref(),
+        );
+
+        // 4. Publish committed state in strict order:
+        //    bytes -> timestamp bounds -> sparse index -> committed_offset.
+        let new_committed_bytes = byte_pos + entry_len as u64;
+        self.arena_writer
+            .commit_bytes(&ext.arena, new_committed_bytes);
+        ext.track_timestamp_exclusive(timestamp_ms);
+        ext.index
+            .record_entry(rel_offset, byte_pos as u32, timestamp_ms);
+        ext.committed_offset.store(new_offset, Ordering::Release);
+
+        Ok(AppendResult {
+            offset: Offset(current_offset),
+            offset_span,
+            byte_pos,
+            timestamp_ms,
+        })
     }
 
     /// Contiguous batch append of `entry_count` universally framed
@@ -261,7 +243,7 @@ impl Extent {
     ///   verbatim (including `0`) with zero header rewrites — pure single `memcpy` + SIMD CRC32.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn append_entries_batch(
-        &self,
+        &mut self,
         raw_entries: &[u8],
         entry_count: u32,
         timestamp_type: TimestampType,
@@ -273,7 +255,8 @@ impl Extent {
             }
             .build());
         }
-        let (total_span, client_max_ts) = Self::validate_universal_batch(raw_entries, entry_count)?;
+        let (total_span, client_max_ts) =
+            Extent::validate_universal_batch(raw_entries, entry_count)?;
         self.append_entries_batch_prevalidated(
             raw_entries,
             entry_count,
@@ -285,9 +268,9 @@ impl Extent {
     }
 
     /// Single-pass hot-path batch append where `raw_entries` has already been validated
-    /// by [`Self::validate_batch_entry_sizes`] (avoiding duplicate header decoding).
+    /// by [`Extent::validate_batch_entry_sizes`] (avoiding duplicate header decoding).
     pub(crate) fn append_entries_batch_prevalidated(
-        &self,
+        &mut self,
         raw_entries: &[u8],
         entry_count: u32,
         total_span: u32,
@@ -302,9 +285,8 @@ impl Extent {
             .build());
         }
 
-        let mut writer = self.arena.lock_writer();
-
-        let current_offset = self.committed_offset.load(Ordering::Relaxed);
+        let ext = &self.reader;
+        let current_offset = ext.committed_offset.load(Ordering::Relaxed);
         let new_offset = current_offset
             .checked_add(total_span as u64)
             .ok_or_else(|| {
@@ -314,25 +296,25 @@ impl Extent {
                 .build()
             })?;
 
-        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
         }
 
-        let rel_base_u64 = current_offset - self.start_offset.0;
+        let rel_base_u64 = current_offset - ext.start_offset.0;
         if rel_base_u64 + total_span as u64 > u32::MAX as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
-        let byte_pos = self.write_cursor.load(Ordering::Relaxed);
+        let byte_pos = ext.write_cursor.load(Ordering::Relaxed);
         let batch_bytes = raw_entries.len() as u64;
-        if byte_pos + batch_bytes > self.capacity as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        if byte_pos + batch_bytes > ext.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
         // 1. Copy into arena, enforce stream TimestampType, populate SparseExtentIndex
         //    in CPU registers, and compute single SIMD CRC32 over the finalized slice.
-        let (orig_idx_len, mut idx_last_bp, mut idx_tail_max) = self.index.begin_batch();
+        let (orig_idx_len, mut idx_last_bp, mut idx_tail_max) = ext.index.begin_batch();
         let mut idx_len = orig_idx_len;
         let mut rel_offset = rel_base_u64 as u32;
         let base_off = byte_pos as usize;
@@ -350,13 +332,20 @@ impl Extent {
                     let span = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
                     let payload = &raw_entries
                         [rel + ENTRY_HEADER_SIZE..rel + ENTRY_HEADER_SIZE + payload_len];
-                    writer.write_at(base_off + rel, &hdr[0..4]);
-                    writer.write_at(base_off + rel + 4, &ts_bytes);
-                    writer.write_at(base_off + rel + 12, &hdr[12..16]);
+                    self.arena_writer
+                        .write_at(&ext.arena, base_off + rel, &hdr[0..4]);
+                    self.arena_writer
+                        .write_at(&ext.arena, base_off + rel + 4, &ts_bytes);
+                    self.arena_writer
+                        .write_at(&ext.arena, base_off + rel + 12, &hdr[12..16]);
                     if payload_len > 0 {
-                        writer.write_at(base_off + rel + ENTRY_HEADER_SIZE, payload);
+                        self.arena_writer.write_at(
+                            &ext.arena,
+                            base_off + rel + ENTRY_HEADER_SIZE,
+                            payload,
+                        );
                     }
-                    self.index.record_entry_batched(
+                    ext.index.record_entry_batched(
                         &mut idx_len,
                         &mut idx_last_bp,
                         &mut idx_tail_max,
@@ -368,13 +357,14 @@ impl Extent {
                     rel_offset += span;
                 }
                 debug_assert_eq!(rel, raw_entries.len());
-                self.track_timestamp_locked(log_append_ts_ms);
+                ext.track_timestamp_exclusive(log_append_ts_ms);
                 log_append_ts_ms
             }
             TimestampType::CreateTime => {
                 // Pure single contiguous memcpy (zero header rewrites!).
-                writer.write_at(base_off, raw_entries);
-                let mut prev_max = self.max_timestamp_ms.load(Ordering::Relaxed);
+                self.arena_writer
+                    .write_at(&ext.arena, base_off, raw_entries);
+                let mut prev_max = ext.max_timestamp_ms.load(Ordering::Relaxed);
                 let mut broke_monotonic = false;
                 let mut rel = 0usize;
                 for _ in 0..entry_count {
@@ -384,7 +374,7 @@ impl Extent {
                     } else if ts > prev_max {
                         prev_max = ts;
                     }
-                    self.index.record_entry_batched(
+                    ext.index.record_entry_batched(
                         &mut idx_len,
                         &mut idx_last_bp,
                         &mut idx_tail_max,
@@ -396,23 +386,24 @@ impl Extent {
                     rel_offset += span;
                 }
                 if broke_monotonic {
-                    self.ts_monotonic.store(false, Ordering::Release);
+                    ext.ts_monotonic.store(false, Ordering::Release);
                 }
-                self.max_timestamp_ms.store(prev_max, Ordering::Release);
+                ext.max_timestamp_ms.store(prev_max, Ordering::Release);
                 client_max_ts
             }
         };
 
-        writer.update_hasher_from_written(base_off, raw_entries.len());
+        self.arena_writer
+            .update_hasher_from_written(&ext.arena, base_off, raw_entries.len());
 
         // 3. Publish cursors and sparse index (single Release per frontier).
         let new_byte_pos = byte_pos + batch_bytes;
-        let new_entries = self.entry_count.load(Ordering::Relaxed) + entry_count as u64;
-        self.write_cursor.store(new_byte_pos, Ordering::Relaxed);
-        self.entry_count.store(new_entries, Ordering::Relaxed);
-        writer.commit_bytes(new_byte_pos);
-        self.index.commit_batch(orig_idx_len, idx_len, idx_last_bp);
-        self.committed_offset.store(new_offset, Ordering::Release);
+        let new_entries = ext.entry_count.load(Ordering::Relaxed) + entry_count as u64;
+        ext.write_cursor.store(new_byte_pos, Ordering::Relaxed);
+        ext.entry_count.store(new_entries, Ordering::Relaxed);
+        self.arena_writer.commit_bytes(&ext.arena, new_byte_pos);
+        ext.index.commit_batch(orig_idx_len, idx_len, idx_last_bp);
+        ext.committed_offset.store(new_offset, Ordering::Release);
 
         Ok(AppendBatchExtentResult {
             base_offset: Offset(current_offset),
@@ -427,7 +418,7 @@ impl Extent {
     /// Replicate one entry at the exact logical offset, byte position, offset span,
     /// and timestamp assigned by the primary.
     pub fn replicate_entry(
-        &self,
+        &mut self,
         offset: Offset,
         byte_pos: u64,
         offset_span: u32,
@@ -441,32 +432,31 @@ impl Extent {
             .build());
         }
 
-        let mut writer = self.arena.lock_writer();
-
-        if offset.0 < self.start_offset.0 {
+        let ext = &self.reader;
+        if offset.0 < ext.start_offset.0 {
             return Err(InternalSnafu {
                 message: format!(
                     "stale forward: offset {} < extent start_offset {}",
-                    offset.0, self.start_offset.0
+                    offset.0, ext.start_offset.0
                 ),
             }
             .build());
         }
 
-        let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
+        let expected_offset = Offset(ext.committed_offset.load(Ordering::Acquire));
         if offset != expected_offset {
             return Err(ReplicationGapSnafu {
-                extent_id: self.id,
+                extent_id: ext.id,
                 expected_offset,
                 received_offset: offset,
             }
             .build());
         }
 
-        let expected_byte_pos = writer.committed_bytes();
+        let expected_byte_pos = self.arena_writer.committed_bytes();
         if byte_pos != expected_byte_pos {
             return Err(ReplicationPositionMismatchSnafu {
-                extent_id: self.id,
+                extent_id: ext.id,
                 expected_byte_pos,
                 received_byte_pos: byte_pos,
             }
@@ -479,35 +469,41 @@ impl Extent {
             }
             .build()
         })?;
-        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
         }
 
-        let rel_offset_u64 = offset.0 - self.start_offset.0;
+        let rel_offset_u64 = offset.0 - ext.start_offset.0;
         if rel_offset_u64 + offset_span as u64 > u32::MAX as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
         let payload_len = payload.len();
         let entry_len = ENTRY_HEADER_SIZE + payload_len;
-        if byte_pos + entry_len as u64 > self.capacity as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        if byte_pos + entry_len as u64 > ext.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
         let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
-        writer.write_entry_and_hash(byte_pos as usize, &header, payload.as_ref());
+        self.arena_writer.write_entry_and_hash(
+            &ext.arena,
+            byte_pos as usize,
+            &header,
+            payload.as_ref(),
+        );
 
-        let entries = self.entry_count.load(Ordering::Relaxed);
-        self.entry_count.store(entries + 1, Ordering::Relaxed);
+        let entries = ext.entry_count.load(Ordering::Relaxed);
+        ext.entry_count.store(entries + 1, Ordering::Relaxed);
         let new_committed_bytes = byte_pos + entry_len as u64;
-        self.write_cursor
+        ext.write_cursor
             .store(new_committed_bytes, Ordering::Relaxed);
-        writer.commit_bytes(new_committed_bytes);
-        self.track_timestamp_locked(timestamp_ms);
-        self.index
+        self.arena_writer
+            .commit_bytes(&ext.arena, new_committed_bytes);
+        ext.track_timestamp_exclusive(timestamp_ms);
+        ext.index
             .record_entry(rel_offset_u64 as u32, byte_pos as u32, timestamp_ms);
-        self.committed_offset.store(new_offset, Ordering::Release);
+        ext.committed_offset.store(new_offset, Ordering::Release);
 
         Ok(AppendResult {
             offset,
@@ -518,20 +514,18 @@ impl Extent {
     }
 
     /// Replicate a batch of contiguous single `Forward` entries
-    /// `(offset, byte_pos, offset_span, timestamp_ms, payload)` under a single
-    /// `writer_lock` acquisition.
+    /// `(offset, byte_pos, offset_span, timestamp_ms, payload)`.
     ///
     /// Returns `(entry_count, total_offset_span, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_batch(
-        &self,
+        &mut self,
         entries: &[(Offset, u64, u32, u64, &[u8])],
     ) -> Result<(usize, u32, u64, u64), StorageError> {
-        let mut writer = self.arena.lock_writer();
-
-        let mut expected_offset = self.committed_offset.load(Ordering::Acquire);
-        let mut expected_byte_pos = writer.committed_bytes();
-        let mut count = self.entry_count.load(Ordering::Relaxed);
-        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        let ext = &self.reader;
+        let mut expected_offset = ext.committed_offset.load(Ordering::Acquire);
+        let mut expected_byte_pos = self.arena_writer.committed_bytes();
+        let mut count = ext.entry_count.load(Ordering::Relaxed);
+        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
         let mut total_span = 0u32;
         let mut total_payload_bytes = 0u64;
         let mut max_ts = 0u64;
@@ -543,18 +537,18 @@ impl Extent {
                 }
                 .build());
             }
-            if offset.0 < self.start_offset.0 {
+            if offset.0 < ext.start_offset.0 {
                 return Err(InternalSnafu {
                     message: format!(
                         "stale forward: offset {} < extent start_offset {}",
-                        offset.0, self.start_offset.0
+                        offset.0, ext.start_offset.0
                     ),
                 }
                 .build());
             }
             if offset.0 != expected_offset {
                 return Err(ReplicationGapSnafu {
-                    extent_id: self.id,
+                    extent_id: ext.id,
                     expected_offset: Offset(expected_offset),
                     received_offset: offset,
                 }
@@ -562,7 +556,7 @@ impl Extent {
             }
             if byte_pos != expected_byte_pos {
                 return Err(ReplicationPositionMismatchSnafu {
-                    extent_id: self.id,
+                    extent_id: ext.id,
                     expected_byte_pos,
                     received_byte_pos: byte_pos,
                 }
@@ -576,33 +570,35 @@ impl Extent {
                 .build()
             })?;
             if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-                return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
+                return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
             }
 
-            let rel_offset_u64 = offset.0 - self.start_offset.0;
+            let rel_offset_u64 = offset.0 - ext.start_offset.0;
             if rel_offset_u64 + offset_span as u64 > u32::MAX as u64 {
-                return Err(ExtentFullSnafu { extent_id: self.id }.build());
+                return Err(ExtentFullSnafu { extent_id: ext.id }.build());
             }
 
             let payload_len = payload.len();
             let entry_len = ENTRY_HEADER_SIZE + payload_len;
-            if byte_pos + entry_len as u64 > self.capacity as u64 {
-                return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            if byte_pos + entry_len as u64 > ext.capacity as u64 {
+                return Err(ExtentFullSnafu { extent_id: ext.id }.build());
             }
 
             let header = encode_entry_header(payload_len as u32, timestamp_ms, offset_span);
-            writer.write_entry_and_hash(byte_pos as usize, &header, payload);
+            self.arena_writer
+                .write_entry_and_hash(&ext.arena, byte_pos as usize, &header, payload);
 
             count += 1;
-            self.entry_count.store(count, Ordering::Relaxed);
+            ext.entry_count.store(count, Ordering::Relaxed);
             let new_committed_bytes = byte_pos + entry_len as u64;
-            self.write_cursor
+            ext.write_cursor
                 .store(new_committed_bytes, Ordering::Relaxed);
-            writer.commit_bytes(new_committed_bytes);
-            self.track_timestamp_locked(timestamp_ms);
-            self.index
+            self.arena_writer
+                .commit_bytes(&ext.arena, new_committed_bytes);
+            ext.track_timestamp_exclusive(timestamp_ms);
+            ext.index
                 .record_entry(rel_offset_u64 as u32, byte_pos as u32, timestamp_ms);
-            self.committed_offset.store(new_offset, Ordering::Release);
+            ext.committed_offset.store(new_offset, Ordering::Release);
 
             expected_offset = new_offset;
             expected_byte_pos = new_committed_bytes;
@@ -616,12 +612,12 @@ impl Extent {
 
     /// Replicate a contiguous `ForwardBatch` payload
     /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
-    /// at `(start_offset, start_byte_pos)` under a single `writer_lock`:
+    /// at `(start_offset, start_byte_pos)`:
     /// single contiguous `memcpy` + single SIMD `crc32.update` + sparse index update.
     ///
     /// Returns `(entry_count, total_offset_span, total_payload_bytes, max_timestamp_ms)`.
     pub fn replicate_raw_batch(
-        &self,
+        &mut self,
         start_offset: Offset,
         start_byte_pos: u64,
         entry_count: u32,
@@ -635,39 +631,39 @@ impl Extent {
             .build());
         }
 
-        let mut writer = self.arena.lock_writer();
-
-        if start_offset.0 < self.start_offset.0 {
+        let ext = &self.reader;
+        if start_offset.0 < ext.start_offset.0 {
             return Err(InternalSnafu {
                 message: format!(
                     "stale forward batch: offset {} < extent start_offset {}",
-                    start_offset.0, self.start_offset.0
+                    start_offset.0, ext.start_offset.0
                 ),
             }
             .build());
         }
 
-        let expected_offset = Offset(self.committed_offset.load(Ordering::Acquire));
+        let expected_offset = Offset(ext.committed_offset.load(Ordering::Acquire));
         if start_offset != expected_offset {
             return Err(ReplicationGapSnafu {
-                extent_id: self.id,
+                extent_id: ext.id,
                 expected_offset,
                 received_offset: start_offset,
             }
             .build());
         }
 
-        let expected_byte_pos = writer.committed_bytes();
+        let expected_byte_pos = self.arena_writer.committed_bytes();
         if start_byte_pos != expected_byte_pos {
             return Err(ReplicationPositionMismatchSnafu {
-                extent_id: self.id,
+                extent_id: ext.id,
                 expected_byte_pos,
                 received_byte_pos: start_byte_pos,
             }
             .build());
         }
 
-        let (total_span, max_ts) = Self::validate_universal_batch(raw_arena_entries, entry_count)?;
+        let (total_span, max_ts) =
+            Extent::validate_universal_batch(raw_arena_entries, entry_count)?;
         if expected_offset_span != 0 && total_span != expected_offset_span {
             return Err(InvalidFrameSnafu {
                 message: format!(
@@ -686,34 +682,36 @@ impl Extent {
                 }
                 .build()
             })?;
-        let limit_offset = self.limit_offset.load(Ordering::Acquire);
+        let limit_offset = ext.limit_offset.load(Ordering::Acquire);
         if limit_offset != LIMIT_OPEN && new_offset > limit_offset {
-            return Err(ExtentImmutableSnafu { extent_id: self.id }.build());
+            return Err(ExtentImmutableSnafu { extent_id: ext.id }.build());
         }
 
-        let rel_base_u64 = start_offset.0 - self.start_offset.0;
+        let rel_base_u64 = start_offset.0 - ext.start_offset.0;
         if rel_base_u64 + total_span as u64 > u32::MAX as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
         let batch_bytes = raw_arena_entries.len() as u64;
-        if start_byte_pos + batch_bytes > self.capacity as u64 {
-            return Err(ExtentFullSnafu { extent_id: self.id }.build());
+        if start_byte_pos + batch_bytes > ext.capacity as u64 {
+            return Err(ExtentFullSnafu { extent_id: ext.id }.build());
         }
 
-        writer.write_at(start_byte_pos as usize, raw_arena_entries);
-        writer.hasher_mut().update(raw_arena_entries);
+        self.arena_writer
+            .write_at(&ext.arena, start_byte_pos as usize, raw_arena_entries);
+        self.arena_writer.hasher_mut().update(raw_arena_entries);
 
-        let new_entries = self.entry_count.load(Ordering::Relaxed) + entry_count as u64;
-        self.entry_count.store(new_entries, Ordering::Relaxed);
+        let new_entries = ext.entry_count.load(Ordering::Relaxed) + entry_count as u64;
+        ext.entry_count.store(new_entries, Ordering::Relaxed);
         let new_committed_bytes = start_byte_pos + batch_bytes;
-        self.write_cursor
+        ext.write_cursor
             .store(new_committed_bytes, Ordering::Relaxed);
-        writer.commit_bytes(new_committed_bytes);
+        self.arena_writer
+            .commit_bytes(&ext.arena, new_committed_bytes);
 
-        let (orig_idx_len, mut idx_last_bp, mut idx_tail_max) = self.index.begin_batch();
+        let (orig_idx_len, mut idx_last_bp, mut idx_tail_max) = ext.index.begin_batch();
         let mut idx_len = orig_idx_len;
-        let mut prev_max = self.max_timestamp_ms.load(Ordering::Relaxed);
+        let mut prev_max = ext.max_timestamp_ms.load(Ordering::Relaxed);
         let mut broke_monotonic = false;
         let mut rel = 0usize;
         let mut rel_offset = rel_base_u64 as u32;
@@ -725,7 +723,7 @@ impl Extent {
             } else if ts > prev_max {
                 prev_max = ts;
             }
-            self.index.record_entry_batched(
+            ext.index.record_entry_batched(
                 &mut idx_len,
                 &mut idx_last_bp,
                 &mut idx_tail_max,
@@ -738,11 +736,11 @@ impl Extent {
             rel_offset += span;
         }
         if broke_monotonic {
-            self.ts_monotonic.store(false, Ordering::Release);
+            ext.ts_monotonic.store(false, Ordering::Release);
         }
-        self.max_timestamp_ms.store(prev_max, Ordering::Release);
-        self.index.commit_batch(orig_idx_len, idx_len, idx_last_bp);
-        self.committed_offset.store(new_offset, Ordering::Release);
+        ext.max_timestamp_ms.store(prev_max, Ordering::Release);
+        ext.index.commit_batch(orig_idx_len, idx_len, idx_last_bp);
+        ext.committed_offset.store(new_offset, Ordering::Release);
 
         Ok((
             entry_count as usize,

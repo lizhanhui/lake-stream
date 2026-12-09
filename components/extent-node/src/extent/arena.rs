@@ -1,45 +1,50 @@
 //! Encapsulated, demand-paged, lock-free single-writer / multi-reader byte arena.
 //!
 //! This module is the **sole** location in the entire repository containing `unsafe`
-//! code. It wraps raw demand-paged heap allocation (`std::alloc::alloc` / `dealloc`)
-//! and bounded zero-copy `bytes::Bytes` views inside a 100% safe API ([`ExtentArena`]
-//! and [`ArenaWriterGuard`]).
+//! code. It splits the raw demand-paged heap allocation (`std::alloc::alloc` / `dealloc`)
+//! into two type-enforced halves with **zero `Mutex` overhead**:
+//!
+//! - [`ArenaShared`] (`Send + Sync`, shared via `Arc<ExtentShared>`): 100% lock-free
+//!   read-only views strictly bounded by `committed_bytes` (`Ordering::Acquire`).
+//! - [`ArenaWriter`] (`Send`, **`!Sync`**, **`!Clone`**): unique exclusive writer
+//!   owning the incremental `crc32fast::Hasher` and tail write cursor (`&mut self`).
 //!
 //! # Memory Model & Soundness Invariants
 //!
-//! 1. **Append-only disjoint regions:** The arena `[0..capacity)` is partitioned by
-//!    `ExtentArena::committed_bytes` (`AtomicU64`):
-//!    - `[0..committed_bytes)` is **initialized and permanently immutable** for the
-//!      lifetime of the current extent incarnation. Any number of reader threads may
-//!      concurrently borrow `&[u8]` or construct zero-copy [`Bytes`] views strictly
-//!      within this prefix after an `Ordering::Acquire` load of `committed_bytes`.
-//!    - `[committed_bytes..capacity)` is **exclusively owned by the active writer**
-//!      holding [`ArenaWriterGuard`] (`parking_lot::MutexGuard`). Readers never form
-//!      `&[u8]` over any byte at or past `committed_bytes`.
-//! 2. **Contiguous initialization & publish ordering:** [`ArenaWriterGuard`] tracks
-//!    `written_end` (initialized to `committed_bytes`). `write_at(offset, src)`
-//!    asserts `committed <= offset <= written_end`, so uninitialized gaps are
-//!    impossible, and `commit_bytes(new_committed)` asserts `new_committed <=
-//!    written_end` before storing with `Ordering::Release`.
-//! 3. **Safe recycling:** [`ExtentArena::can_recycle`] and [`ExtentArena::reset`]
-//!    require `&mut self` and `Arc::get_mut(&mut self.buf).is_some()`, establishing
-//!    an `Acquire` happens-before edge with the last dropping reader's `Release`
-//!    decrement before the arena is overwritten.
+//! 1. **Type-enforced single writer:** [`ArenaShared::allocate`] returns exactly one
+//!    `(ArenaShared, ArenaWriter)` pair. Because [`ArenaWriter`] is neither `Clone`
+//!    nor `Sync` and all mutation methods require `&mut self`, Rust's borrow checker
+//!    statically guarantees that at most one thread can mutate the unwritten tail
+//!    `[committed_bytes..capacity)` or the incremental CRC32 hasher at any instant.
+//! 2. **Append-only disjoint regions:** `[0..committed_bytes)` is completely
+//!    initialized and permanently immutable for all lock-free readers until exclusive
+//!    `Arc::get_mut` recycling. Readers never form `&[u8]` over any byte at or past
+//!    `committed_bytes`.
+//! 3. **Contiguous initialization & publish ordering:** [`ArenaWriter`] tracks
+//!    `written_end`, asserting `committed <= offset <= written_end` on every write
+//!    and `new_committed <= written_end` before publishing `committed_bytes` with
+//!    `Ordering::Release`.
+//! 4. **Safe recycling:** [`ArenaShared::can_recycle`] and [`ArenaShared::reset`]
+//!    require `&mut self` (reachable only after `Arc::get_mut` proves zero external
+//!    `Extent` reader clones exist) and assert `Arc::get_mut(&mut self.buf).is_some()`,
+//!    establishing an `Acquire` happens-before edge with the last dropping `Bytes`
+//!    slice before reusing the arena.
 
 use std::alloc::{Layout, alloc, dealloc};
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use parking_lot::{Mutex, MutexGuard};
 
 use super::{ENTRY_HEADER_SIZE, MIN_ENTRY_SIZE};
 
 /// Owns the raw demand-paged heap allocation for an extent's arena buffer.
 /// Wrapped in `Arc` so that zero-copy [`Bytes`] slices ([`OwnedArenaSlice`]) keep
-/// the allocation alive even after the owning [`super::Extent`] is dropped.
+/// the allocation alive even after the owning extent is dropped.
 struct ArenaBuffer {
     ptr: NonNull<u8>,
     capacity: u32,
@@ -47,10 +52,10 @@ struct ArenaBuffer {
 }
 
 // SAFETY: `ArenaBuffer` owns a unique heap allocation created via `std::alloc::alloc`
-// and freed exactly once in `Drop`. All concurrent accesses go through `ExtentArena`,
-// which strictly partitions `[0..committed_bytes)` (immutable, initialized) from
-// `[committed_bytes..capacity)` (single writer under `writer_lock`), synchronized
-// via `Release`/`Acquire` on `committed_bytes` and `Arc::get_mut` on `reset`.
+// and freed exactly once in `Drop`. All concurrent accesses go through `ArenaShared`
+// (reads strictly within `[0..committed_bytes)`) and the unique `!Sync` `ArenaWriter`
+// (writes strictly within `[committed_bytes..capacity)`), synchronized via
+// `Release`/`Acquire` on `committed_bytes` and `Arc::get_mut` on `reset`.
 unsafe impl Send for ArenaBuffer {}
 unsafe impl Sync for ArenaBuffer {}
 
@@ -95,9 +100,10 @@ impl ArenaBuffer {
     }
 }
 
-/// Safe, sound encapsulation of an extent's demand-paged arena, its atomic
-/// committed-byte frontier, and its serialized writer lock + incremental CRC32.
-pub(super) struct ExtentArena {
+/// Shared lock-free read-only arena half (`Send + Sync`, zero `Mutex`).
+///
+/// Created paired with exactly one unique [`ArenaWriter`] via [`ArenaShared::allocate`].
+pub(super) struct ArenaShared {
     buf: Arc<ArenaBuffer>,
     /// Cached raw pointer from `buf.ptr` to eliminate `Arc` pointer chasing on
     /// hot-path reads and writes. Valid for the lifetime of `self.buf`.
@@ -107,30 +113,35 @@ pub(super) struct ExtentArena {
     /// Contiguous byte frontier: `[0..committed_bytes)` is completely initialized
     /// and permanently immutable for lock-free readers until `&mut self` `reset`.
     committed_bytes: AtomicU64,
-    /// Serializes all arena tail writes, `committed_bytes` updates, and incremental
-    /// CRC32 hashing/finalization (`~5–8 ns` uncontended; never taken on reads).
-    writer_lock: Mutex<crc32fast::Hasher>,
 }
 
-// SAFETY: `ExtentArena::ptr` is an immutable cached copy of `self.buf.ptr` (backed
-// by `Arc<ArenaBuffer>`). All reads and writes through `ptr` are synchronized via
-// `committed_bytes` (`Release`/`Acquire`) and `writer_lock`.
-unsafe impl Send for ExtentArena {}
-unsafe impl Sync for ExtentArena {}
+// SAFETY: `ArenaShared::ptr` is an immutable cached copy of `self.buf.ptr` (backed
+// by `Arc<ArenaBuffer>`). Readers only access `[0..committed_bytes)` after an
+// `Acquire` load; only the unique `!Sync` `ArenaWriter` paired with this instance
+// may write `[committed_bytes..capacity)` before advancing `committed_bytes` with `Release`.
+unsafe impl Send for ArenaShared {}
+unsafe impl Sync for ArenaShared {}
 
-impl ExtentArena {
-    /// Allocate a fresh demand-paged arena of `capacity` bytes with `committed_bytes = 0`.
-    pub(super) fn allocate(capacity: u32) -> Self {
+impl ArenaShared {
+    /// Allocate a fresh demand-paged arena of `capacity` bytes and return its
+    /// `(ArenaShared, ArenaWriter)` halves.
+    pub(super) fn allocate(capacity: u32) -> (Self, ArenaWriter) {
         let buf = ArenaBuffer::allocate(capacity);
         let ptr = buf.ptr;
         let cap = buf.capacity();
-        Self {
+        let shared = Self {
             buf,
             ptr,
             capacity: cap,
             committed_bytes: AtomicU64::new(0),
-            writer_lock: Mutex::new(crc32fast::Hasher::new()),
-        }
+        };
+        let writer = ArenaWriter {
+            hasher: crc32fast::Hasher::new(),
+            committed: 0,
+            written_end: 0,
+            _not_sync: PhantomData,
+        };
+        (shared, writer)
     }
 
     /// Observe the current committed byte frontier with the given atomic ordering.
@@ -147,10 +158,10 @@ impl ExtentArena {
         let len = self.committed_bytes.load(Ordering::Acquire) as usize;
         debug_assert!(len <= self.capacity);
         // SAFETY: `len` was loaded with `Ordering::Acquire`, synchronizing with the
-        // writer's `Ordering::Release` store in `ArenaWriterGuard::commit_bytes`
-        // (which verified `[0..len)` was contiguously initialized and `<= capacity`).
-        // The prefix `[0..len)` is never mutated while `&self` is borrowed because
-        // `reset` requires `&mut self` and `write_at` requires `offset >= committed_bytes`.
+        // unique `ArenaWriter::commit_bytes` `Ordering::Release` store (which verified
+        // `[0..len)` was contiguously initialized and `<= capacity`). The prefix
+        // `[0..len)` is never mutated while `&self` is borrowed because `reset`
+        // requires `&mut self` and `ArenaWriter` only writes at `offset >= committed`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
     }
 
@@ -181,28 +192,14 @@ impl ExtentArena {
         })
     }
 
-    /// Acquire exclusive writer access to the unwritten tail `[committed_bytes..capacity)`
-    /// and the incremental CRC32 hasher.
-    #[inline(always)]
-    pub(super) fn lock_writer(&self) -> ArenaWriterGuard<'_> {
-        let hasher = self.writer_lock.lock();
-        let committed = self.committed_bytes.load(Ordering::Relaxed) as usize;
-        ArenaWriterGuard {
-            arena: self,
-            hasher,
-            committed,
-            written_end: committed,
-        }
-    }
-
-    /// Returns `true` iff no reader [`OwnedArenaSlice`] holds a clone of the arena,
-    /// establishing an `Acquire` happens-before edge with the last reader's `Arc::drop`.
+    /// Returns `true` iff no reader [`OwnedArenaSlice`] holds a clone of the arena
+    /// buffer, establishing an `Acquire` happens-before edge with the last reader's `Arc::drop`.
     #[inline]
     pub(super) fn can_recycle(&mut self) -> bool {
         Arc::get_mut(&mut self.buf).is_some()
     }
 
-    /// Reset the committed frontier and CRC32 hasher for O(1) arena reuse.
+    /// Reset the committed frontier to `0` for O(1) arena reuse.
     ///
     /// # Panics
     ///
@@ -213,26 +210,26 @@ impl ExtentArena {
             "cannot reset Extent while outstanding Bytes slices reference its arena"
         );
         self.committed_bytes.store(0, Ordering::Relaxed);
-        *self.writer_lock.get_mut() = crc32fast::Hasher::new();
     }
 }
 
-/// Exclusive writer guard for an [`ExtentArena`].
+/// Unique exclusive writer half paired 1-to-1 with an [`ArenaShared`].
 ///
-/// Guarantees that writes are strictly confined to `[committed_bytes..capacity)`,
-/// initialize bytes contiguously without gaps, and publish `committed_bytes` with
-/// `Ordering::Release` only after all preceding bytes are initialized.
-pub(super) struct ArenaWriterGuard<'a> {
-    arena: &'a ExtentArena,
-    hasher: MutexGuard<'a, crc32fast::Hasher>,
+/// `Send`, **`!Sync`**, and **`!Clone`**. Owns the incremental CRC32 hasher and
+/// tail write frontier directly with **zero `Mutex` overhead**; Rust's borrow
+/// checker statically enforces exclusive mutable access (`&mut self`).
+pub(super) struct ArenaWriter {
+    hasher: crc32fast::Hasher,
     /// Cached committed frontier (kept in sync by `commit_bytes`).
     committed: usize,
-    /// High-water mark of contiguously initialized bytes in `arena.buf`.
+    /// High-water mark of contiguously initialized bytes in the paired `ArenaShared`.
     written_end: usize,
+    /// Explicitly opt out of `Sync` while keeping `Send`.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
-impl ArenaWriterGuard<'_> {
-    /// Current committed byte frontier (cached while holding writer lock).
+impl ArenaWriter {
+    /// Current committed byte frontier (cached by the sole writer).
     #[inline(always)]
     pub(super) fn committed_bytes(&self) -> u64 {
         self.committed as u64
@@ -256,6 +253,7 @@ impl ArenaWriterGuard<'_> {
     #[inline(always)]
     pub(super) fn write_entry_and_hash(
         &mut self,
+        shared: &ArenaShared,
         offset: usize,
         header: &[u8; ENTRY_HEADER_SIZE],
         payload: &[u8],
@@ -264,16 +262,18 @@ impl ArenaWriterGuard<'_> {
             .checked_add(ENTRY_HEADER_SIZE + payload.len())
             .expect("arena write offset overflow");
         assert!(
-            offset >= self.committed && offset <= self.written_end && end <= self.arena.capacity,
+            offset >= self.committed && offset <= self.written_end && end <= shared.capacity,
             "invalid arena entry write [{offset}..{end}) (committed={}, written_end={}, capacity={})",
             self.committed,
             self.written_end,
-            self.arena.capacity
+            shared.capacity
         );
-        // SAFETY: `[offset..end)` lies within `[committed..capacity)`, `&mut self` holds
-        // exclusive writer access, and `header`/`payload` do not alias the unwritten tail.
+        // SAFETY: `[offset..end)` lies within `[committed..capacity)`. Because `ArenaWriter`
+        // is unique (`!Clone`, `!Sync`) and paired 1-to-1 with `shared` inside `ExtentWriter`,
+        // `&mut self` statically proves exclusive writer access to `[committed..capacity)`,
+        // and `header`/`payload` do not alias the unwritten tail.
         unsafe {
-            let dst = self.arena.ptr.as_ptr().add(offset);
+            let dst = shared.ptr.as_ptr().add(offset);
             std::ptr::copy_nonoverlapping(header.as_ptr(), dst, ENTRY_HEADER_SIZE);
             if !payload.is_empty() {
                 std::ptr::copy_nonoverlapping(
@@ -294,26 +294,26 @@ impl ArenaWriterGuard<'_> {
 
     /// Copy `src` into `[offset..offset + src.len())` in the unwritten tail.
     ///
-    /// Enforces `committed_bytes <= offset <= written_end` and `offset + src.len() <= capacity`,
+    /// Enforces `committed <= offset <= written_end` and `offset + src.len() <= capacity`,
     /// guaranteeing both reader-writer disjointness and contiguous initialization.
     #[inline(always)]
-    pub(super) fn write_at(&mut self, offset: usize, src: &[u8]) {
+    pub(super) fn write_at(&mut self, shared: &ArenaShared, offset: usize, src: &[u8]) {
         let end = offset
             .checked_add(src.len())
             .expect("arena write offset overflow");
         assert!(
-            offset >= self.committed && offset <= self.written_end && end <= self.arena.capacity,
+            offset >= self.committed && offset <= self.written_end && end <= shared.capacity,
             "invalid arena write [{offset}..{end}) (committed={}, written_end={}, capacity={})",
             self.committed,
             self.written_end,
-            self.arena.capacity
+            shared.capacity
         );
         if !src.is_empty() {
             // SAFETY: Bounds `[offset..end) <= capacity` and `offset >= committed` were
-            // asserted above; `&mut self` proves exclusive ownership of the writer lock
-            // and `src` is a separate non-overlapping slice (never aliasing the unwritten tail).
+            // asserted above; `&mut self` on the unique `ArenaWriter` statically proves
+            // exclusive writer access and `src` does not alias the unwritten tail.
             unsafe {
-                let dst = self.arena.ptr.as_ptr().add(offset);
+                let dst = shared.ptr.as_ptr().add(offset);
                 std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
             }
             if end > self.written_end {
@@ -325,7 +325,12 @@ impl ArenaWriterGuard<'_> {
     /// Feed an already-initialized slice `[start..start + len)` into the incremental
     /// CRC32 hasher prior to advancing `committed_bytes`.
     #[inline(always)]
-    pub(super) fn update_hasher_from_written(&mut self, start: usize, len: usize) {
+    pub(super) fn update_hasher_from_written(
+        &mut self,
+        shared: &ArenaShared,
+        start: usize,
+        len: usize,
+    ) {
         let end = start.checked_add(len).expect("arena writer slice overflow");
         assert!(
             end <= self.written_end,
@@ -334,13 +339,13 @@ impl ArenaWriterGuard<'_> {
         );
         // SAFETY: `[start..end)` is within `[0..written_end) <= capacity`, fully
         // initialized, and immutable for the duration of `self.hasher.update(...)`.
-        let slice = unsafe { std::slice::from_raw_parts(self.arena.ptr.as_ptr().add(start), len) };
+        let slice = unsafe { std::slice::from_raw_parts(shared.ptr.as_ptr().add(start), len) };
         self.hasher.update(slice);
     }
 
     /// Publish `[0..new_committed)` to lock-free readers with `Ordering::Release`.
     #[inline(always)]
-    pub(super) fn commit_bytes(&mut self, new_committed: u64) {
+    pub(super) fn commit_bytes(&mut self, shared: &ArenaShared, new_committed: u64) {
         let new_usize = new_committed as usize;
         assert!(
             new_usize >= self.committed && new_usize <= self.written_end,
@@ -349,9 +354,16 @@ impl ArenaWriterGuard<'_> {
             self.written_end
         );
         self.committed = new_usize;
-        self.arena
+        shared
             .committed_bytes
             .store(new_committed, Ordering::Release);
+    }
+
+    /// Reset the writer's CRC32 hasher and frontier cursors during O(1) extent recycling.
+    pub(super) fn reset(&mut self) {
+        self.hasher = crc32fast::Hasher::new();
+        self.committed = 0;
+        self.written_end = 0;
     }
 }
 
@@ -373,7 +385,7 @@ impl Deref for OwnedArenaSlice {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: Constructed exclusively by `ExtentArena::committed_owned_slice` with
+        // SAFETY: Constructed exclusively by `ArenaShared::committed_owned_slice` with
         // `start + len <= committed_bytes <= capacity`. Memory is valid, initialized,
         // and immutable for the lifetime of `self._arena`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }

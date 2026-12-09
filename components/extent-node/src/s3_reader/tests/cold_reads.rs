@@ -6,7 +6,7 @@ use bytes::Bytes;
 use common::types::{Epoch, ExtentId, Offset, StreamId};
 
 use super::MockFetcher;
-use crate::extent::Extent;
+use crate::extent::ExtentWriter;
 use crate::s3_codec::{
     BlockHandle, Compression, ExtentFlushSnapshot, S3_CHECKSUM_CRC32, S3_EXTENT_FOOTER_MAGIC,
     S3_EXTENT_FOOTER_SIZE, S3_EXTENT_VERSION, S3ExtentFooter, encode_block_into, encode_extent,
@@ -18,7 +18,7 @@ use crate::stream::EvictedExtentMeta;
 #[tokio::test]
 async fn small_extent_cold_read_hydrates_from_single_suffix_get_all_compressions() {
     for comp in [Compression::None, Compression::Zstd, Compression::Lz4] {
-        let ext = Extent::with_capacity(ExtentId(7), Offset(100), 64 * 1024, Epoch(1));
+        let mut ext = ExtentWriter::with_capacity(ExtentId(7), Offset(100), 64 * 1024, Epoch(1));
         for i in 0..150u32 {
             ext.append(Bytes::from(format!("cold-msg-{i:04}"))).unwrap();
         }
@@ -70,7 +70,7 @@ async fn small_extent_cold_read_hydrates_from_single_suffix_get_all_compressions
 
 #[tokio::test]
 async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
-    let ext = Extent::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
     for i in 0..80u64 {
         ext.append_entry(Bytes::from(format!("small-ts-{i:03}")), 1, 50_000 + i * 10)
             .unwrap();
@@ -115,7 +115,7 @@ async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
 
 #[tokio::test]
 async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
-    let ext = Extent::with_capacity(ExtentId(3), Offset(0), 512 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(3), Offset(0), 512 * 1024, Epoch(1));
     for i in 0..300u32 {
         let mut payload = vec![b'a' + (i % 26) as u8; 512];
         payload[0..4].copy_from_slice(&i.to_be_bytes());
@@ -162,7 +162,7 @@ async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
 
 #[tokio::test]
 async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
-    let ext = Extent::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
     for i in 0..200u64 {
         ext.append_entry(
             Bytes::from(format!("idx-overflow-{i:04}")),
@@ -247,7 +247,7 @@ async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
 async fn concurrent_multi_block_reads_coalesce_into_single_range_get() {
     // Reproduces ISSUE-1: 8 concurrent readers requesting 100 records spanning many
     // 4 KiB zstd blocks (> 64 KiB file so blocks 0..k are not in the tail buffer).
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 1024 * 1024, Epoch(1));
     for i in 0..300u32 {
         // Semi-incompressible per-record bytes so file stays > 64 KiB even under zstd.
         let mut buf = vec![0u8; 400];
@@ -307,7 +307,7 @@ async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
     // Reproduces ISSUE-2: 8 concurrent cold readers over 30 rounds on a ~4 KiB zstd
     // extent across multiple 1 KiB blocks must issue 1 suffix GET and 0 range GETs
     // for BOTH `read_extent_by_key` AND `lookup_timestamp_by_key`.
-    let ext = Extent::with_capacity(ExtentId(2), Offset(100), 64 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(2), Offset(100), 64 * 1024, Epoch(1));
     for i in 0..150u64 {
         ext.append_entry(
             Bytes::from(format!("small-concurrent-msg-{i:04}")),
@@ -384,7 +384,7 @@ async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
 #[tokio::test]
 async fn read_extent_respects_wire_byte_cap_and_coalesced_split() {
     // 10 blocks of ~10 KiB each (~100 KiB > 64 KiB suffix prefetch).
-    let ext = Extent::with_capacity(ExtentId(8), Offset(0), 256 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(8), Offset(0), 256 * 1024, Epoch(1));
     for i in 0..100u32 {
         let mut payload = vec![b'Z'; 1000];
         payload[0..4].copy_from_slice(&i.to_be_bytes());
@@ -454,7 +454,8 @@ async fn footer_cache_evicts_by_byte_budget() {
     let mut objects = HashMap::new();
     let mut keys = Vec::new();
     for ext_num in 1..=4u32 {
-        let ext = Extent::with_capacity(ExtentId(ext_num), Offset(0), 64 * 1024, Epoch(1));
+        let mut ext =
+            ExtentWriter::with_capacity(ExtentId(ext_num), Offset(0), 64 * 1024, Epoch(1));
         for i in 0..20u32 {
             ext.append(Bytes::from(format!("f-{ext_num}-{i}"))).unwrap();
         }
@@ -585,7 +586,7 @@ async fn corrupted_block_record_count_mismatch_is_rejected_by_reader() {
 
 #[tokio::test]
 async fn large_1mib_records_round_trip_zstd_and_lz4() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 10 * 1024 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 10 * 1024 * 1024, Epoch(0));
     let one_mib = Bytes::from(vec![0xABu8; 1024 * 1024]);
     for _ in 0..8 {
         ext.append(one_mib.clone()).unwrap();

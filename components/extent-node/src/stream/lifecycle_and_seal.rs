@@ -8,7 +8,7 @@ use super::{
     DeferredSuccessor, SealNotification, SealOutcome, SealReason, Stream, drop_extents_off_hot_path,
 };
 use crate::downstream::DownstreamSender;
-use crate::extent::{ArenaReservation, Extent};
+use crate::extent::{ArenaReservation, ExtentWriter};
 
 impl Stream {
     /// Clear `FLAG_INIT_FORWARD` on `extent_id` (used when SM eagerly registers
@@ -204,10 +204,11 @@ impl Stream {
     /// off the lock.
     pub fn set_enable_extent_pool(&self, enabled: bool) {
         let to_drop = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             inner.enable_extent_pool = enabled;
             if !enabled {
-                inner.extent_pool.drain(..).collect::<Vec<_>>()
+                writers.extent_pool.drain(..).collect::<Vec<_>>()
             } else {
                 Vec::new()
             }
@@ -252,6 +253,7 @@ impl Stream {
     ) {
         self.epoch.store(epoch.0, Ordering::Release);
         let (to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             inner.deferred_successor = None;
             inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
@@ -261,8 +263,9 @@ impl Stream {
             inner.next_extent_capacity = extent_capacity;
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
-            let mut dropped = inner.pre_evict_before_push(self.id);
-            let Some((extent, stale)) = inner.take_or_alloc_extent(
+            let mut dropped = inner.pre_evict_before_push(&mut writers, self.id);
+            let Some((writer, stale)) = inner.take_or_alloc_extent(
+                &mut writers,
                 id,
                 start_offset,
                 extent_capacity,
@@ -272,15 +275,17 @@ impl Stream {
                 None,
             ) else {
                 drop(inner);
+                drop(writers);
                 drop_extents_off_hot_path(dropped);
                 return;
             };
             dropped.extend(stale);
-            inner.extents.push(extent);
-            dropped.extend(inner.evict_oldest_extents(self.id));
+            inner.extents.push(writer.reader());
+            writers.writers.push(writer);
+            dropped.extend(inner.evict_oldest_extents(&mut writers, self.id));
 
             let prealloc = inner
-                .needs_standby_prealloc(extent_capacity)
+                .needs_standby_prealloc(&writers, extent_capacity)
                 .then_some(extent_capacity);
             (dropped, prealloc)
         };
@@ -308,6 +313,7 @@ impl Stream {
         extent_capacity: u32,
     ) -> Result<Option<Offset>, StorageError> {
         let (to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             if inner.extents.iter().any(|e| e.id == id) {
                 let existing = inner
@@ -318,8 +324,9 @@ impl Stream {
                 return Ok(existing);
             }
 
-            let mut dropped = inner.pre_evict_before_push(self.id);
-            let Some((extent, stale)) = inner.take_or_alloc_extent(
+            let mut dropped = inner.pre_evict_before_push(&mut writers, self.id);
+            let Some((writer, stale)) = inner.take_or_alloc_extent(
+                &mut writers,
                 id,
                 start_offset,
                 extent_capacity,
@@ -329,6 +336,7 @@ impl Stream {
                 None,
             ) else {
                 drop(inner);
+                drop(writers);
                 drop_extents_off_hot_path(dropped);
                 return common::errors::ResourceExhaustedSnafu {
                     message: "extent node memory budget exceeded",
@@ -346,11 +354,12 @@ impl Stream {
             inner.next_extent_id = ExtentId(id.0 + 1);
             inner.active_extent_created_at = Some(Instant::now());
             dropped.extend(stale);
-            inner.extents.push(extent);
-            dropped.extend(inner.evict_oldest_extents(self.id));
+            inner.extents.push(writer.reader());
+            writers.writers.push(writer);
+            dropped.extend(inner.evict_oldest_extents(&mut writers, self.id));
 
             let prealloc = inner
-                .needs_standby_prealloc(extent_capacity)
+                .needs_standby_prealloc(&writers, extent_capacity)
                 .then_some(extent_capacity);
             (dropped, prealloc)
         };
@@ -403,10 +412,11 @@ impl Stream {
     /// After seal, the stream has no active extent until SM sends a new `RegisterExtent`
     /// or the Primary autonomously creates one via `create_next_extent()`.
     pub fn seal(&self, extent_id: ExtentId, committed_offset: Option<u64>) -> Option<(u64, u64)> {
+        let mut writers = self.writers.lock();
         let mut inner = self.inner.write();
         // Explicit SM/external seal must never auto-resume a deferred successor.
         inner.deferred_successor = None;
-        inner.seal_extent(extent_id, committed_offset)
+        writers.seal_extent(extent_id, committed_offset)
     }
 
     /// Seal the active extent and create a new one with adaptive capacity.
@@ -423,6 +433,7 @@ impl Stream {
     /// pool extents outside the lock and off the hot append thread.
     pub fn seal_and_create_next(&self, reason: SealReason) -> SealOutcome {
         let (outcome, to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             let Some(active_id) = inner.extents.last().map(|e| e.id) else {
                 return SealOutcome::Skipped;
@@ -431,7 +442,7 @@ impl Stream {
             // when S3 backpressure or the atomic arena budget prevents obtaining
             // a successor extent (via pool reuse, eviction, or fresh reservation).
             let active_bytes_written = inner.extents.last().map(|e| e.bytes_written()).unwrap_or(0);
-            let mut to_drop: Vec<Extent> = Vec::new();
+            let mut to_drop: Vec<ExtentWriter> = Vec::new();
             let mut pre_reservation: Option<ArenaReservation> = None;
 
             if matches!(reason, SealReason::IdleShrink | SealReason::TimeBasedFlush) {
@@ -457,8 +468,8 @@ impl Stream {
                 // Pre-evict any already-evictable sealed extents (never touches
                 // the active extent) so freed arenas can be recycled or dropped
                 // before checking the atomic budget.
-                let mut pre_evicted = inner.pre_evict_before_push(self.id);
-                let has_pool_match = inner
+                let mut pre_evicted = inner.pre_evict_before_push(&mut writers, self.id);
+                let has_pool_match = writers
                     .extent_pool
                     .iter()
                     .any(|e| e.capacity() == planned_cap);
@@ -469,12 +480,13 @@ impl Stream {
                             // Release just-evicted extents synchronously and retry.
                             pre_evicted.clear();
                             if matches!(reason, SealReason::IdleShrink) {
-                                inner.extent_pool.clear();
+                                writers.extent_pool.clear();
                             }
                             match self.arena_budget.try_reserve(planned_cap as u64) {
                                 Some(res) => pre_reservation = Some(res),
                                 None => {
                                     drop(inner);
+                                    drop(writers);
                                     drop_extents_off_hot_path(pre_evicted);
                                     return SealOutcome::Skipped;
                                 }
@@ -485,8 +497,9 @@ impl Stream {
                 to_drop.extend(pre_evicted);
             }
 
-            let Some((start_offset, end_offset)) = inner.seal_extent(active_id, None) else {
+            let Some((start_offset, end_offset)) = writers.seal_extent(active_id, None) else {
                 drop(inner);
+                drop(writers);
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::Skipped;
             };
@@ -508,14 +521,14 @@ impl Stream {
                     if active_bytes_written == 0 {
                         // Completely empty — jump to floor and free pool memory off-lock.
                         inner.next_extent_capacity = inner.min_extent_capacity;
-                        to_drop.extend(inner.extent_pool.drain(..));
+                        to_drop.extend(writers.extent_pool.drain(..));
                     } else {
                         // Partially filled — gradual halve; release standby pool if heuristic
                         // drops back below max_extent_capacity.
                         inner.next_extent_capacity =
                             (inner.next_extent_capacity / 2).max(inner.min_extent_capacity);
                         if !inner.extent_pool_active() {
-                            to_drop.extend(inner.extent_pool.drain(..));
+                            to_drop.extend(writers.extent_pool.drain(..));
                         }
                     }
                 }
@@ -527,9 +540,13 @@ impl Stream {
             // try_create_next_extent runs eviction first, then reuses standby/pool
             // or allocates against the atomic ArenaBudget.
             let epoch = Epoch(self.epoch.load(Ordering::Acquire));
-            let Some((new_id, _, evicted)) =
-                inner.try_create_next_extent(self.id, epoch, &self.arena_budget, pre_reservation)
-            else {
+            let Some((new_id, _, evicted)) = inner.try_create_next_extent(
+                &mut writers,
+                self.id,
+                epoch,
+                &self.arena_budget,
+                pre_reservation,
+            ) else {
                 inner.deferred_successor = Some(DeferredSuccessor {
                     sealed_extent_id: active_id,
                     start_offset,
@@ -540,6 +557,7 @@ impl Stream {
                     deferred_at: Instant::now(),
                 });
                 drop(inner);
+                drop(writers);
                 drop_extents_off_hot_path(to_drop);
                 return SealOutcome::SealedOnly {
                     sealed_extent_id: active_id,
@@ -558,7 +576,7 @@ impl Stream {
                 SealReason::IdleShrink | SealReason::TimeBasedFlush => inner.next_extent_capacity,
             };
             let prealloc = inner
-                .needs_standby_prealloc(predicted_cap)
+                .needs_standby_prealloc(&writers, predicted_cap)
                 .then_some(predicted_cap);
             (
                 SealOutcome::RolledOver(SealNotification {
@@ -597,6 +615,7 @@ impl Stream {
     /// takes the Primary `seal(None)` path so the incremental CRC32 is finalized
     /// for `ForwardChecksum`.
     pub fn seal_active_only_at_offset(&self, committed_end_offset: u64) -> (SealOutcome, bool) {
+        let mut writers = self.writers.lock();
         let mut inner = self.inner.write();
         let Some(last) = inner.extents.last() else {
             return (SealOutcome::Skipped, false);
@@ -608,7 +627,7 @@ impl Stream {
         } else {
             Some(committed_end_offset)
         };
-        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, seal_arg) else {
+        let Some((start_offset, end_offset)) = writers.seal_extent(active_id, seal_arg) else {
             return (SealOutcome::Skipped, false);
         };
         let (first_timestamp_ms, max_timestamp_ms) = inner
@@ -635,11 +654,12 @@ impl Stream {
         committed_end_offset: Option<u64>,
         set_deferred_successor: bool,
     ) -> SealOutcome {
+        let mut writers = self.writers.lock();
         let mut inner = self.inner.write();
         let Some(active_id) = inner.extents.last().map(|e| e.id) else {
             return SealOutcome::Skipped;
         };
-        let Some((start_offset, end_offset)) = inner.seal_extent(active_id, committed_end_offset)
+        let Some((start_offset, end_offset)) = writers.seal_extent(active_id, committed_end_offset)
         else {
             return SealOutcome::Skipped;
         };
@@ -707,6 +727,7 @@ impl Stream {
     /// caller can report `ExtentUpdate::Sealed` to StreamManager.
     pub fn try_create_deferred_successor(&self) -> Option<SealNotification> {
         let (notif, to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             let deferred = inner.deferred_successor?;
             if Epoch(self.epoch.load(Ordering::Acquire)) != deferred.epoch
@@ -715,13 +736,18 @@ impl Stream {
                 inner.deferred_successor = None;
                 return None;
             }
-            let (new_id, _, evicted) =
-                inner.try_create_next_extent(self.id, deferred.epoch, &self.arena_budget, None)?;
+            let (new_id, _, evicted) = inner.try_create_next_extent(
+                &mut writers,
+                self.id,
+                deferred.epoch,
+                &self.arena_budget,
+                None,
+            )?;
             inner.deferred_successor = None;
             let new_capacity = inner.extents.last().map(|e| e.capacity()).unwrap_or(0);
             let predicted_cap = inner.next_extent_capacity;
             let prealloc = inner
-                .needs_standby_prealloc(predicted_cap)
+                .needs_standby_prealloc(&writers, predicted_cap)
                 .then_some(predicted_cap);
             (
                 SealNotification {
@@ -757,14 +783,17 @@ impl Stream {
         &self,
     ) -> (
         Vec<crate::extent::Extent>,
-        std::collections::VecDeque<crate::extent::Extent>,
+        Vec<ExtentWriter>,
+        std::collections::VecDeque<ExtentWriter>,
     ) {
+        let mut writers = self.writers.lock();
         let mut inner = self.inner.write();
         inner.downstream_txs.clear();
         inner.deferred_successor = None;
         (
             std::mem::take(&mut inner.extents),
-            std::mem::take(&mut inner.extent_pool),
+            std::mem::take(&mut writers.writers),
+            std::mem::take(&mut writers.extent_pool),
         )
     }
 

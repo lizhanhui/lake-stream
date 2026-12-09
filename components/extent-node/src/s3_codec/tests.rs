@@ -1,28 +1,28 @@
 use super::*;
-use crate::extent::Extent;
+use crate::extent::{Extent, ExtentWriter};
 use common::types::{Epoch, ExtentId, Offset};
 
 fn sealed_extent(payloads: &[&[u8]]) -> Extent {
-    let extent = Extent::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
+    let mut extent = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
     for payload in payloads {
         extent
             .append(Bytes::copy_from_slice(payload))
             .expect("append should succeed");
     }
     extent.seal(None);
-    extent
+    extent.reader()
 }
 
 fn sealed_extent_at(start_offset: u64, payloads: &[&[u8]]) -> Extent {
-    let extent =
-        Extent::with_capacity(ExtentId(1), Offset(start_offset), 2 * 1024 * 1024, Epoch(0));
+    let mut extent =
+        ExtentWriter::with_capacity(ExtentId(1), Offset(start_offset), 2 * 1024 * 1024, Epoch(0));
     for payload in payloads {
         extent
             .append(Bytes::copy_from_slice(payload))
             .expect("append should succeed");
     }
     extent.seal(None);
-    extent
+    extent.reader()
 }
 
 fn decode_all_blocks(
@@ -185,7 +185,7 @@ fn encode_small_extent_single_block() {
 #[test]
 fn encode_multi_block_all_compressions_and_sparse_indices() {
     // 300 records x ~60B each (~18 KiB) with 4 KiB target block size -> 5 blocks.
-    let ext = Extent::with_capacity(ExtentId(1), Offset(100), 1024 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(100), 1024 * 1024, Epoch(0));
     for i in 0..300u64 {
         let payload = format!("record-{i:04}-compressible-payload-data-for-sst-block");
         ext.append_entry(Bytes::from(payload), 1, 10_000 + i * 10)
@@ -281,7 +281,7 @@ fn incompressible_block_auto_bypasses_to_none_trailer() {
 #[test]
 fn oversized_single_record_forms_dedicated_block() {
     // A 512 KiB record exceeds DEFAULT_S3_DATA_BLOCK_BYTES (128 KiB) -> dedicated 1-record block.
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
     ext.append(Bytes::from_static(b"small-before")).unwrap();
     ext.append(Bytes::from(vec![0xABu8; 512 * 1024])).unwrap();
     ext.append(Bytes::from_static(b"small-after")).unwrap();
@@ -331,7 +331,7 @@ fn encode_extent_range_trim_and_partial() {
 
 #[test]
 fn recycled_extent_stale_index_does_not_truncate_or_panic_s3_flush() {
-    let mut ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     for i in 0..20u32 {
         ext.append(Bytes::from(format!("g1-{i:07}"))).unwrap();
     }
@@ -586,7 +586,7 @@ fn decode_offset_and_time_indices_reject_corrupt_entries() {
 #[test]
 fn compressed_index_blocks_round_trip_zstd_and_lz4() {
     // 40 blocks -> OffsetIndex = 480 B >= 256 B, TimeIndex = 320 B >= 256 B.
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
     for i in 0..400u64 {
         ext.append_entry(
             Bytes::from(format!("compressed-idx-rec-{i:04}-payload-padding")),
@@ -660,7 +660,7 @@ fn worst_case_256mib_tiny_records_index_fits_in_64kib_suffix() {
 
 #[test]
 fn encode_with_seal_limit_below_committed_count_does_not_panic() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(50), 64 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(50), 64 * 1024, Epoch(0));
     for i in 0..10u64 {
         ext.append_entry(Bytes::from(format!("rec-{i}")), 1, 1_000 + i * 10)
             .unwrap();
@@ -717,7 +717,7 @@ fn decode_data_block_records_exact_rejects_count_mismatch() {
 #[test]
 fn snapshot_floor_aligns_straddling_end_offset() {
     // Multi-offset extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
-    let ext = Extent::with_capacity(ExtentId(20), Offset(0), 4096, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(20), Offset(0), 4096, Epoch(1));
     ext.append_entry(Bytes::from_static(b"batch-a"), 10, 1000)
         .unwrap();
     ext.append_entry(Bytes::from_static(b"batch-b"), 10, 5000)
@@ -753,7 +753,7 @@ fn snapshot_floor_aligns_straddling_end_offset() {
 fn meta_block_producer_state_round_trip_and_crc_validation() {
     use common::types::EntrySequence;
 
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(1));
     ext.append_entry(Bytes::from_static(b"rec-0"), 3, 1000)
         .unwrap();
     ext.append_entry(Bytes::from_static(b"rec-1"), 2, 2000)

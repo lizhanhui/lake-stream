@@ -17,11 +17,11 @@ use common::config::{
 };
 use common::types::{Epoch, ExtentId, Offset, StorageClass, StreamId, TimestampType};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::ack_queue::AckQueue;
 use crate::downstream::DownstreamSender;
-use crate::extent::{ArenaBudget, Extent};
+use crate::extent::{ArenaBudget, Extent, ExtentWriter};
 use crate::store::AppendJob;
 
 /// Per-stream resource breakdown returned by [`Stream::resource_stats`].
@@ -68,7 +68,7 @@ pub fn jittered_threshold(stream_id: StreamId, base: Duration) -> Duration {
 /// Large arenas (>= 1 MiB) are handed to `tokio::task::spawn_blocking` when a
 /// Tokio runtime is active so `munmap`/TLB shootdowns do not spike append tail
 /// latency (`docs/memory-direct-reclaim-latency.pdf`).
-fn drop_extents_off_hot_path(extents: Vec<Extent>) {
+fn drop_extents_off_hot_path(extents: Vec<ExtentWriter>) {
     if extents.is_empty() {
         return;
     }
@@ -111,9 +111,58 @@ const MAX_EVICTED_EXTENT_META: usize = 1024;
 /// is retained on `StreamInner` (never evicted by `MAX_EVICTED_EXTENT_META`).
 const MAX_TRACKED_EVICTED_EPOCHS: usize = 16;
 
+/// Exclusive writer handles for live extents on a [`Stream`], stored outside
+/// `StreamInner`'s `RwLock` so hot-path Primary appends and Secondary replication
+/// never contend with lock-free readers (`inner.read()`).
+///
+/// **Lock ordering invariant:** Whenever both `Stream::writers` and `Stream::inner`
+/// are required (cold lifecycle transitions only), ALWAYS lock `writers` BEFORE `inner`.
+/// Hot-path writes touch ONLY `writers`; hot-path reads touch ONLY `inner`.
+struct StreamWriters {
+    writers: Vec<ExtentWriter>,
+    /// Pool of recycled extent writers ready for reuse. Avoids ~5ms allocation
+    /// on extent-full transitions. Only populated when `enable_extent_pool` is true.
+    extent_pool: VecDeque<ExtentWriter>,
+}
+
+impl StreamWriters {
+    #[inline]
+    fn active_mut(&mut self) -> Option<&mut ExtentWriter> {
+        self.writers.last_mut()
+    }
+
+    #[inline]
+    fn find_mut(&mut self, extent_id: ExtentId) -> Option<&mut ExtentWriter> {
+        self.writers.iter_mut().find(|w| w.id == extent_id)
+    }
+
+    fn remove(&mut self, extent_id: ExtentId) -> Option<ExtentWriter> {
+        let pos = self.writers.iter().position(|w| w.id == extent_id)?;
+        Some(self.writers.remove(pos))
+    }
+
+    fn seal_extent(
+        &mut self,
+        extent_id: ExtentId,
+        committed_offset: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let last = self.writers.last_mut()?;
+        if last.id != extent_id {
+            return None;
+        }
+        if last.state() == common::types::ExtentState::Immutable {
+            return None;
+        }
+        let start_offset = last.start_offset.0;
+        let end_offset = last.seal(committed_offset);
+        Some((start_offset, end_offset))
+    }
+}
+
 /// Mutable state protected by `RwLock`. Grouped here so that a single
 /// lock acquisition covers all fields that need coordinated mutation.
 struct StreamInner {
+    /// Lock-free read-only [`Extent`] handles ordered oldest -> newest.
     extents: Vec<Extent>,
 
     /// Bounded metadata of flushed S3 extents that have been evicted from memory,
@@ -174,10 +223,6 @@ struct StreamInner {
     /// Populated at RegisterExtent time from DownstreamPool.
     /// Vec since RF is small (1-3); iteration is the hot path.
     downstream_txs: Vec<DownstreamSender>,
-
-    /// Pool of recycled extents ready for reuse. Avoids ~5ms allocation
-    /// on extent-full transitions. Only populated when `enable_extent_pool` is true.
-    extent_pool: VecDeque<Extent>,
 
     /// Whether extent-pool recycling and background standby pre-allocation are enabled.
     enable_extent_pool: bool,
@@ -255,6 +300,13 @@ pub struct Stream {
     /// unrecoverable (`CARBON-016`).
     partial_flushed_end: papaya::HashMap<ExtentId, u64>,
 
+    /// Exclusive `!Sync` writer handles and standby extent pool for this stream.
+    /// Lives outside `inner`'s `RwLock` so Primary appends and Secondary replication
+    /// proceed without taking `inner.read()` and never contend with lock-free readers.
+    ///
+    /// Strict lock order: always acquire `writers` BEFORE `inner` when both are needed.
+    writers: Arc<Mutex<StreamWriters>>,
+
     /// Mutable state protected by RwLock (Arc-wrapped so background standby
     /// pre-allocation tasks can hold a `Weak` reference without extending
     /// the stream's lifetime).
@@ -321,6 +373,10 @@ impl Stream {
             ack_queue: OnceLock::new(),
             flush_in_progress: papaya::HashMap::new(),
             partial_flushed_end: papaya::HashMap::new(),
+            writers: Arc::new(Mutex::new(StreamWriters {
+                writers: Vec::new(),
+                extent_pool: VecDeque::new(),
+            })),
             inner: Arc::new(RwLock::new(StreamInner {
                 extents: Vec::new(),
                 evicted_extents: HashMap::new(),
@@ -338,7 +394,6 @@ impl Stream {
                 active_extent_created_at: None,
                 max_extents: DEFAULT_CACHE_EXTENTS as usize,
                 downstream_txs: Vec::new(),
-                extent_pool: VecDeque::new(),
                 enable_extent_pool: false,
                 storage_class: StorageClass::S3,
                 deferred_successor: None,
@@ -409,6 +464,7 @@ impl Stream {
         {
             return;
         }
+        let weak_writers = Arc::downgrade(&self.writers);
         let weak_inner = Arc::downgrade(&self.inner);
         let flag = Arc::clone(&self.prealloc_in_flight);
         handle.spawn_blocking(move || {
@@ -420,26 +476,29 @@ impl Stream {
             }
             let _guard = ClearFlag(flag);
 
-            let spare = Extent::with_capacity_and_budget(
+            let spare = ExtentWriter::with_capacity_and_budget(
                 ExtentId(0),
                 Offset(0),
                 target_capacity,
                 Epoch(0),
                 Some(reservation),
             );
-            if let Some(inner_arc) = weak_inner.upgrade() {
-                let mut inner = inner_arc.write();
+            if let (Some(writers_arc), Some(inner_arc)) =
+                (weak_writers.upgrade(), weak_inner.upgrade())
+            {
+                let mut writers = writers_arc.lock();
+                let inner = inner_arc.read();
                 if inner.extent_pool_active()
                     && inner.max_extents > 0
-                    && inner.extent_pool.len() < 2
-                    && !inner
+                    && writers.extent_pool.len() < 2
+                    && !writers
                         .extent_pool
                         .iter()
                         .any(|e| e.capacity() == target_capacity)
                     && (inner.next_extent_capacity == target_capacity
                         || inner.predicted_growth_capacity() == target_capacity)
                 {
-                    inner.extent_pool.push_back(spare);
+                    writers.extent_pool.push_back(spare);
                 }
                 // Otherwise `spare` drops right here on the blocking thread.
             }

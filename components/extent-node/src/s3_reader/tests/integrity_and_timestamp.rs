@@ -7,7 +7,7 @@ use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentId, Offset, StreamId};
 
 use super::MockFetcher;
-use crate::extent::Extent;
+use crate::extent::ExtentWriter;
 use crate::s3_codec::{
     Compression, ExtentFlushSnapshot, S3_EXTENT_FOOTER_SIZE, S3ExtentFooter, encode_extent, s3_key,
 };
@@ -15,7 +15,7 @@ use crate::s3_reader::{RangeFetcher, S3ReadCache, S3TimestampLookup, TAIL_FOOTER
 
 #[tokio::test]
 async fn corrupted_block_or_footer_or_truncated_object_is_rejected() {
-    let ext = Extent::with_capacity(ExtentId(2), Offset(0), 64 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(2), Offset(0), 64 * 1024, Epoch(0));
     for i in 0..10u32 {
         ext.append(Bytes::from(format!("integrity-rec-{i}")))
             .unwrap();
@@ -75,7 +75,7 @@ async fn corrupted_block_or_footer_or_truncated_object_is_rejected() {
 
 #[tokio::test]
 async fn byte_bounded_cache_and_single_flight_dedup_for_footers_and_blocks() {
-    let ext = Extent::with_capacity(ExtentId(5), Offset(0), 256 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(5), Offset(0), 256 * 1024, Epoch(0));
     let payload = Bytes::from(vec![b'X'; 512]);
     for _ in 0..192 {
         ext.append(payload.clone()).unwrap();
@@ -128,7 +128,7 @@ async fn byte_bounded_cache_and_single_flight_dedup_for_footers_and_blocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_flight_no_lost_wakeup_on_success_failure_and_cancellation() {
-    let ext = Extent::with_capacity(ExtentId(7), Offset(0), 256 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(7), Offset(0), 256 * 1024, Epoch(0));
     let pad = vec![b'P'; 1024];
     for _ in 0..100u32 {
         ext.append(Bytes::from(pad.clone())).unwrap();
@@ -287,21 +287,21 @@ async fn single_flight_no_lost_wakeup_on_success_failure_and_cancellation() {
 
 #[tokio::test]
 async fn cache_keys_isolate_distinct_s3_keys_and_reject_stream_id_mismatch() {
-    let ext_a = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+    let mut ext_a = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
     ext_a
         .append(Bytes::from_static(b"payload-from-key-A"))
         .unwrap();
     ext_a.seal(None);
     let enc_a = encode_extent(StreamId(10), &ext_a, Compression::None);
 
-    let ext_b = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+    let mut ext_b = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
     ext_b
         .append(Bytes::from_static(b"payload-from-key-B"))
         .unwrap();
     ext_b.seal(None);
     let enc_b = encode_extent(StreamId(10), &ext_b, Compression::None);
 
-    let ext_other = Extent::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
+    let mut ext_other = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
     ext_other
         .append(Bytes::from_static(b"secret-other-stream"))
         .unwrap();
@@ -350,7 +350,7 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     // Block 1: seq 30..60  -> ts = 20_000 ..= 20_140 (gap 10_140 < 15_000 < 20_000!)
     // Block 2: seq 60..90  -> ts = 20_140 (straddles block 1/2 boundary!), 30_000..
     // Block 3: seq 90..120 -> ts = 40_000..
-    let ext = Extent::with_capacity(ExtentId(9), Offset(100), 512 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(9), Offset(100), 512 * 1024, Epoch(1));
     for i in 0..120u64 {
         let ts = match i {
             0..30 => 10_000 + (i / 2) * 10,
@@ -492,7 +492,7 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
 async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     // Multi-block S3 extent with variable-stride Kafka-like RecordBatches and
     // out-of-order CreateTime timestamps across blocks.
-    let ext = Extent::with_capacity(ExtentId(11), Offset(1000), 128 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(11), Offset(1000), 128 * 1024, Epoch(1));
     let pad = |tag: &str| Bytes::from(format!("{tag}-{}", "x".repeat(400)));
     // Block 0: [1000..1100) ts=5000 (out-of-order high!), [1100..1150) ts=1000
     ext.append_entry(pad("b0-e0"), 100, 5000).unwrap();
@@ -600,7 +600,7 @@ async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() 
     // RB-001 S3 regression: 10 x 256-byte entries, timestamps [5000, 1000 x7, 3000, 1000],
     // encoded with block_size = 512 -> 5 blocks with anchors [0, 2, 4, 6, 8] and per-block
     // max time_index = [5000, 1000, 1000, 1000, 3000].
-    let ext = Extent::with_capacity(ExtentId(12), Offset(0), 16 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(12), Offset(0), 16 * 1024, Epoch(1));
     let payload = Bytes::from(vec![b'y'; 240]); // 16 + 240 = 256 bytes/entry
     let timestamps = [
         5000u64, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 3000, 1000,
