@@ -15,7 +15,7 @@ use serial_test::serial;
 use stream_manager::StreamManager;
 use tokio::time::sleep;
 
-use crate::helpers::{s3_test_config, wait_for_flushed_count};
+use crate::helpers::{s3_test_config, s3_test_endpoint_and_region, wait_for_flushed_count};
 use crate::support;
 
 /// Cold S3 timestamp lookup test (Kafka `ListOffsets` + MQTT idle-stream 1-RTT fast path):
@@ -34,8 +34,11 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     support::init_logging("warn");
 
     let (bucket, namespace, path_style) = s3_test_config();
+    let (s3_endpoint, s3_region) = s3_test_endpoint_and_region();
     let probe_cfg = ExtentNodeConfig {
         s3_bucket: bucket.clone(),
+        s3_endpoint: s3_endpoint.clone(),
+        s3_region: s3_region.clone(),
         s3_namespace: namespace.clone(),
         s3_compression: "zstd".into(),
         s3_path_style: path_style,
@@ -75,6 +78,8 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
             stream_manager_addrs: vec![sm_addr.clone()],
             heartbeat_interval_ms: 500,
             s3_bucket: bucket.clone(),
+            s3_endpoint: s3_endpoint.clone(),
+            s3_region: s3_region.clone(),
             s3_namespace: namespace.clone(),
             s3_compression: "zstd".into(),
             s3_path_style: path_style,
@@ -248,6 +253,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     support::init_logging("warn");
 
     let (bucket, namespace, path_style) = s3_test_config();
+    let (s3_endpoint, s3_region) = s3_test_endpoint_and_region();
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -260,6 +266,8 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
 
     let probe_cfg = ExtentNodeConfig {
         s3_bucket: bucket.clone(),
+        s3_endpoint: s3_endpoint.clone(),
+        s3_region: s3_region.clone(),
         s3_namespace: namespace.clone(),
         s3_path_style: path_style,
         ..Default::default()
@@ -279,6 +287,8 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
         s3_bucket: bucket,
+        s3_endpoint,
+        s3_region,
         s3_namespace: namespace,
         s3_path_style: path_style,
         s3_compression: "lz4".to_string(),

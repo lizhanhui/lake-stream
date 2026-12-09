@@ -175,6 +175,7 @@ impl ExtentNodeStore {
             let mut batch_total_span = 0u32;
             let active_res = stream.with_mutable_extent(|extent| {
                 let eid = extent.id;
+                let mut writer = extent.writer();
                 for frame in frames {
                     let request_id = frame.request_id();
                     let (offset_span, req_ts, sequence) = match frame.variable_header {
@@ -316,7 +317,7 @@ impl ExtentNodeStore {
                         }
                     };
 
-                    match extent.append_entry(payload.clone(), offset_span, effective_ts) {
+                    match writer.append_entry(payload.clone(), offset_span, effective_ts) {
                         Ok(result) => {
                             if sequence.is_enabled() {
                                 stream.record_producer_committed(
