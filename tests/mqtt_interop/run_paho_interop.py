@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Driver for running Eclipse Paho MQTT 3.1.1 & 5.0 broker interoperability tests.
+
+Wraps the unmodified `tests/paho_mqtt_testing` git submodule (`interoperability/`) to:
+- pass `--host` / `--port` cleanly without conflicting with `unittest.main()`
+- include `client_test.Test.will_message_test` (missing `test_` prefix upstream)
+- initialize `client_test5.topic_prefix` required by `test_shared_subscriptions`
+- accept OASIS MQTT 5.0 §3.9.3 `0x87` (Not authorized) alongside `0x80`
+  (Unspecified error) in `client_test5.Test.test_subscribe_failure`
+- enforce that `client_test5.Test.test_zero_length_clientid` actually succeeds
+"""
+
+import argparse
+import logging
+import os
+import sys
+import time
+import unittest
+
+REPO_TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PAHO_INTEROP_DIR = os.path.join(REPO_TESTS_DIR, "paho_mqtt_testing", "interoperability")
+
+if not os.path.isfile(os.path.join(PAHO_INTEROP_DIR, "client_test5.py")):
+    sys.stderr.write(
+        "ERROR: Eclipse Paho test submodule not initialized at "
+        f"{PAHO_INTEROP_DIR}.\n"
+        "Run: git submodule update --init tests/paho_mqtt_testing\n"
+    )
+    sys.exit(2)
+
+if PAHO_INTEROP_DIR not in sys.path:
+    sys.path.insert(0, PAHO_INTEROP_DIR)
+
+
+def build_v311_suite(host: str, port: int) -> unittest.TestSuite:
+    import client_test
+
+    client_test.host = host
+    client_test.port = port
+    client_test.topics = ("TopicA", "TopicA/B", "Topic/C", "TopicA/C", "/TopicA")
+    client_test.wildtopics = ("TopicA/+", "+/C", "#", "/#", "/+", "+/+", "TopicA/#")
+    client_test.nosubscribe_topics = ("test/nosubscribe",)
+
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromTestCase(client_test.Test)
+    # Upstream forgot the `test_` prefix on `will_message_test`.
+    suite.addTest(client_test.Test("will_message_test"))
+    return suite
+
+
+def build_v5_suite(host: str, port: int) -> unittest.TestSuite:
+    import client_test5
+    import mqtt.formats.MQTTV5 as MQTTV5
+
+    client_test5.host = host
+    client_test5.port = port
+    client_test5.topic_prefix = "client_test5/"
+    client_test5.setData()
+
+    # Upstream Paho MQTTV5.Subacks.unpack left a v3.1.1 assertion allowing only
+    # [0, 1, 2, 0x80], rejecting valid OASIS MQTT 5.0 Table 3-8 SUBACK codes like
+    # 0x87 (Not authorized). Patch Subacks.unpack at runtime without modifying the submodule.
+    valid_v5_suback_codes = {
+        0x00, 0x01, 0x02, 0x80, 0x83, 0x87, 0x8F, 0x91, 0x97, 0x9E, 0xA1, 0xA2,
+    }
+
+    def _patched_suback_unpack(self, buffer, maximumPacketSize):
+        assert len(buffer) >= 3
+        assert MQTTV5.PacketType(buffer) == self.packetType
+        fhlen = self.fh.unpack(buffer, maximumPacketSize)
+        assert len(buffer) >= fhlen + self.fh.remainingLength
+        self.packetIdentifier = MQTTV5.readInt16(buffer[fhlen:])
+        leftlen = self.fh.remainingLength - 2
+        leftlen -= self.properties.unpack(buffer[-leftlen:])[1]
+        self.reasonCodes = []
+        while leftlen > 0:
+            if self.packetType == MQTTV5.PacketTypes.SUBACK:
+                rc = MQTTV5.ReasonCodes(self.packetType, "Granted QoS 0")
+            else:
+                rc = MQTTV5.ReasonCodes(self.packetType, "Success")
+            rc.unpack(buffer[-leftlen:])
+            if self.packetType == MQTTV5.PacketTypes.SUBACK:
+                assert rc.value in valid_v5_suback_codes, (
+                    f"invalid MQTT 5.0 SUBACK reason code {rc.value:#x}"
+                )
+            leftlen -= 1
+            self.reasonCodes.append(rc)
+        assert leftlen == 0
+        assert self.fh.DUP is False
+        assert self.fh.QoS == 0
+        assert self.fh.RETAIN is False
+        return fhlen + self.fh.remainingLength
+
+    MQTTV5.Subacks.unpack = _patched_suback_unpack
+
+    class LakeStreamPahoV5Test(client_test5.Test):
+        def test_subscribe_failure(self):
+            # MQTT 5.0 §3.9.3 allows 0x87 (Not authorized) for ACL-denied subscriptions,
+            # whereas Paho's reference broker hardcodes 0x80 (Unspecified error).
+            client_test5.callback.clear()
+            client_test5.aclient.connect(host=client_test5.host, port=client_test5.port)
+            client_test5.aclient.subscribe(
+                [client_test5.nosubscribe_topics[0]], [MQTTV5.SubscribeOptions(2)]
+            )
+            self.waitfor(client_test5.callback.subscribeds, 1, 3)
+            client_test5.aclient.disconnect()
+            self.assertEqual(len(client_test5.callback.subscribeds), 1)
+            rc = client_test5.callback.subscribeds[0][1][0].value
+            self.assertIn(
+                rc,
+                (0x80, 0x87),
+                f"expected SUBACK failure 0x80 or 0x87, got {rc:#x} ({client_test5.callback.subscribeds})",
+            )
+
+        def test_zero_length_clientid(self):
+            # Upstream returns boolean without asserting True; enforce explicitly.
+            self.assertTrue(super().test_zero_length_clientid())
+
+    loader = unittest.TestLoader()
+    return loader.loadTestsFromTestCase(LakeStreamPahoV5Test)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run Eclipse Paho MQTT interop tests")
+    parser.add_argument("--host", default="127.0.0.1", help="Broker hostname or IP")
+    parser.add_argument("--port", type=int, default=1883, help="Broker TCP port")
+    parser.add_argument(
+        "--suite",
+        choices=("v311", "v5", "all"),
+        default="all",
+        help="Which Paho test suite to execute",
+    )
+    parser.add_argument(
+        "--test",
+        default=None,
+        help="Optional single test method name substring filter",
+    )
+    args = parser.parse_args()
+
+    logging.getLogger().setLevel(logging.ERROR)
+
+    suite = unittest.TestSuite()
+    if args.suite in ("v311", "all"):
+        suite.addTests(build_v311_suite(args.host, args.port))
+    if args.suite in ("v5", "all"):
+        suite.addTests(build_v5_suite(args.host, args.port))
+
+    if args.test:
+        filtered = unittest.TestSuite()
+        for group in suite:
+            for case in group if isinstance(group, unittest.TestSuite) else [group]:
+                if args.test in case.id():
+                    filtered.addTest(case)
+        suite = filtered
+
+    start = time.monotonic()
+    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2)
+    result = runner.run(suite)
+    elapsed = time.monotonic() - start
+    print(
+        f"\n[paho-interop] suite={args.suite} ran={result.testsRun} "
+        f"failures={len(result.failures)} errors={len(result.errors)} "
+        f"elapsed={elapsed:.2f}s",
+        flush=True,
+    )
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

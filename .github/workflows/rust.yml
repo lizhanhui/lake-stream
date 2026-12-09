@@ -103,3 +103,27 @@ jobs:
       with:
         files: lcov.info
         fail_ci_if_error: false
+
+  mqtt-interop:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Install flatc
+      run: |
+        curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
+        sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
+        sudo chmod +x /usr/local/bin/flatc
+        flatc --version
+    - uses: shogo82148/actions-setup-mysql@v1
+      with:
+        mysql-version: "8.4"
+        root-password: password
+    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - name: Run Eclipse Paho MQTT 3.1.1 / 5.0 & Rust MBT suites
+      run: |
+        python3 --version
+        cargo test --locked --test mqtt_interop -- --ignored --nocapture

@@ -319,7 +319,10 @@ impl MqttStateStore {
                     && old.disconnected_at_ms > 0
                     && now_ms.saturating_sub(old.disconnected_at_ms)
                         >= (old.expiry_secs as u64) * 1000;
-                let present = !clean_start && !expired && (old.connected || old.expiry_secs > 0);
+                // MQTT 5.0 §3.1.4 / §3.2.2.2: If an existing live session had `expiry_secs == 0`,
+                // closing its network connection during takeover terminates that session, so the
+                // incoming connection with `clean_start = false` sees `session_present = false`.
+                let present = !clean_start && !expired && old.expiry_secs > 0;
                 let new_epoch = old.session_epoch + 1;
 
                 sqlx::query(

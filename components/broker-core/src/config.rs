@@ -114,7 +114,7 @@ pub struct BrokerConfig {
     pub mqtt_default_receive_maximum: u16,
     /// MQTT v5 `Topic Alias Maximum` advertised by the server in `CONNACK` (`0` disables inbound aliases).
     pub mqtt_topic_alias_maximum: u16,
-    /// Optional MQTT v5 `Server Keep Alive` override (seconds) returned in `CONNACK` (`0x13`).
+    /// Optional server-side upper cap on MQTT v5 Keep Alive (seconds); returned as `Server Keep Alive` (`0x13`) in `CONNACK` when client Keep Alive is `0` or exceeds this cap.
     pub mqtt_server_keep_alive_secs: Option<u16>,
     /// Optional server-side upper cap on MQTT v5 `Session Expiry Interval` (seconds, `0x11` in `CONNACK`).
     pub mqtt_max_session_expiry_secs: Option<u32>,
