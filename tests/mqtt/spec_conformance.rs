@@ -803,6 +803,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
     c2.send(&Packet::Connect(ConnectPacket {
         version: ProtocolVersion::V5,
         client_id: "policy-client".into(),
+        keep_alive: 120,
         session_expiry_interval: 9999,
         request_response_information: true,
         ..Default::default()
@@ -819,6 +820,24 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
             assert!(!ca.shared_subscription_available);
         }
         other => panic!("expected policy CONNACK, got {other:?}"),
+    }
+    // Verify a client requesting a shorter Keep Alive (10s <= 45s cap) is NOT overridden upward.
+    {
+        let mut short_ka = RawMqttClient::connect_tcp(b2_mqtt.addr(), ProtocolVersion::V5).await;
+        short_ka
+            .send(&Packet::Connect(ConnectPacket {
+                version: ProtocolVersion::V5,
+                client_id: "short-keepalive-client".into(),
+                keep_alive: 10,
+                ..Default::default()
+            }))
+            .await;
+        match short_ka.recv(Duration::from_secs(3)).await {
+            Some(Packet::ConnAck(ca)) => {
+                assert_eq!(ca.server_keep_alive, None);
+            }
+            other => panic!("expected short-keepalive CONNACK, got {other:?}"),
+        }
     }
     // Subscription Identifier rejected with 0xA1.
     c2.send(&Packet::Subscribe(SubscribePacket {

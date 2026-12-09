@@ -616,7 +616,7 @@ pub async fn serve_mqtt_stream<S>(
         }
     }
 
-    // Apply server-side Session Expiry cap and Server Keep Alive override (MQTT 5.0 §3.2.2.3).
+    // Apply server-side Session Expiry cap and Server Keep Alive upper cap (MQTT 5.0 §3.2.2.3).
     let (effective_session_expiry, connack_session_expiry) = if version == ProtocolVersion::V5
         && let Some(cap) = rt.ctx.config.mqtt_max_session_expiry_secs
         && connect.session_expiry_interval > cap
@@ -626,9 +626,10 @@ pub async fn serve_mqtt_stream<S>(
         (connect.session_expiry_interval, None)
     };
     let (effective_keep_alive, connack_server_keep_alive) = if version == ProtocolVersion::V5
-        && let Some(override_ka) = rt.ctx.config.mqtt_server_keep_alive_secs
+        && let Some(cap) = rt.ctx.config.mqtt_server_keep_alive_secs
+        && (connect.keep_alive == 0 || connect.keep_alive > cap)
     {
-        (override_ka, Some(override_ka))
+        (cap, Some(cap))
     } else {
         (connect.keep_alive, None)
     };
@@ -1046,7 +1047,8 @@ pub async fn serve_mqtt_stream<S>(
     drop(state);
     let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
 
-    rt.local_subs.unsubscribe_all(&client_id_owned);
+    rt.local_subs
+        .unsubscribe_all_for_epoch(&client_id_owned, session_epoch_val);
     rt.active_sessions
         .unregister(&client_id_owned, session_epoch_val);
     if !taken_over {

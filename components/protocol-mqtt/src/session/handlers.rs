@@ -705,7 +705,9 @@ async fn handle_reauth<W: AsyncWrite + Unpin>(
 }
 
 async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packet_id: u16) {
-    if let Some((group, filter, sid, off)) = state.inflight_share_meta.remove(&packet_id) {
+    let was_shared = state.inflight_share_meta.remove(&packet_id);
+    let is_shared = was_shared.is_some();
+    if let Some((group, filter, sid, off)) = was_shared {
         let now_ms = unix_now_ms();
         let _ = rt
             .store
@@ -726,7 +728,10 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
             .delete_inflight_out(&state.client_id, state.session_epoch, packet_id)
             .await
             .unwrap_or(true);
-        if still_owner && let Some(sid) = inf.stream_id {
+        if still_owner
+            && !is_shared
+            && let Some(sid) = inf.stream_id
+        {
             record_cursor_advance(rt, state, sid, inf.offset + 1).await;
         }
     }
@@ -1091,7 +1096,13 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     writer: &mut W,
     delivery: SessionDelivery,
 ) -> Result<(), std::io::Error> {
-    if let Some((sid, off)) = delivery.stream_origin
+    let is_shared = delivery.share_group.is_some();
+    // MQTT 5.0 §4.8.2: Non-shared and Shared subscriptions matching the same message are
+    // independent deliveries. Only deduplicate non-shared deliveries against the client's
+    // non-shared `delivered_offsets` window so a shared delivery is never suppressed by (or
+    // pollutes) an overlapping non-shared subscription on the same stream.
+    if !is_shared
+        && let Some((sid, off)) = delivery.stream_origin
         && !state
             .delivered_offsets
             .entry(sid)
@@ -1139,7 +1150,7 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     // If oversized, discard without sending and treat delivery as completed (advance cursor).
     let sent = send_session_packet(writer, state, &pkt).await?;
     if !sent {
-        if let Some((sid, off)) = delivery.stream_origin {
+        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
             record_cursor_advance(rt, state, sid, off + 1).await;
         }
         return Ok(());
@@ -1153,7 +1164,9 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
             step: InflightStep::PublishSent,
             qos: delivery.granted_qos as u8,
             retain: retain_flag,
-            stream_id: delivery.stream_origin.map(|(s, _)| s),
+            stream_id: (!is_shared)
+                .then(|| delivery.stream_origin.map(|(s, _)| s))
+                .flatten(),
             offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
             topic: delivery.topic,
             meta: delivery.meta,
@@ -1174,7 +1187,7 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
                 .insert(pid, (group, filter, sid, off));
         }
         state.inflight_out.insert(pid, inf);
-    } else if let Some((sid, off)) = delivery.stream_origin {
+    } else if !is_shared && let Some((sid, off)) = delivery.stream_origin {
         record_cursor_advance(rt, state, sid, off + 1).await;
     }
 

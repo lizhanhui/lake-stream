@@ -184,7 +184,9 @@ struct LocalSubState {
     standard_root: LocalTrieNode,
     dollar_root: LocalTrieNode,
     refcounts: HashMap<String, u32>,
-    by_client: HashMap<String, Vec<String>>,
+    /// `client_id -> (raw_filter -> owning session_epoch)` so delayed teardown of a kicked
+    /// session (`E1`) can never wipe out subscriptions owned by a newer takeover session (`E2`).
+    by_client: HashMap<String, HashMap<String, u64>>,
     shared_groups: HashMap<(String, String), SharedGroupEntry>,
     /// Filters whose `0 <-> 1` membership changed since the last SQL checkpoint.
     /// Reconciled against `refcounts` under the write lock at flush time so rapid
@@ -350,10 +352,8 @@ impl LocalSubTrie {
                     }
                     entry.members.len() as u32
                 };
-                let list = st.by_client.entry(sub.client_id.clone()).or_default();
-                if !list.iter().any(|s| s == raw_filter) {
-                    list.push(raw_filter.to_string());
-                }
+                let map = st.by_client.entry(sub.client_id.clone()).or_default();
+                map.insert(raw_filter.to_string(), sub.session_epoch);
                 st.pending_shared_dirty
                     .insert((group.to_string(), inner.to_string()));
                 new_count
@@ -381,11 +381,10 @@ impl LocalSubTrie {
         let parsed = TopicFilter::parse(raw_filter)?;
         let became_active = {
             let mut st = self.state.write();
-            let list = st.by_client.entry(sub.client_id.clone()).or_default();
-            let already_present = list.iter().any(|f| f == raw_filter);
-            if !already_present {
-                list.push(raw_filter.to_string());
-            }
+            let map = st.by_client.entry(sub.client_id.clone()).or_default();
+            let already_present = map
+                .insert(raw_filter.to_string(), sub.session_epoch)
+                .is_some();
             if parsed.as_str().starts_with('$') {
                 st.dollar_root.insert(parsed.levels(), 0, sub);
             } else {
@@ -431,10 +430,8 @@ impl LocalSubTrie {
             let new_count = {
                 let mut st = self.state.write();
                 let mut existed = false;
-                if let Some(list) = st.by_client.get_mut(client_id) {
-                    let before = list.len();
-                    list.retain(|f| f != raw_filter);
-                    existed = list.len() != before;
+                if let Some(map) = st.by_client.get_mut(client_id) {
+                    existed = map.remove(raw_filter).is_some();
                 }
                 let key = (group.to_string(), inner.to_string());
                 let count = if let Some(entry) = st.shared_groups.get_mut(&key) {
@@ -476,10 +473,8 @@ impl LocalSubTrie {
         let (existed, became_empty) = {
             let mut st = self.state.write();
             let mut found = false;
-            if let Some(list) = st.by_client.get_mut(client_id) {
-                let before = list.len();
-                list.retain(|f| f != raw_filter);
-                found = list.len() != before;
+            if let Some(map) = st.by_client.get_mut(client_id) {
+                found = map.remove(raw_filter).is_some();
             }
             if !found {
                 return false;
@@ -522,23 +517,53 @@ impl LocalSubTrie {
     }
 
     pub fn unsubscribe_all(&self, client_id: &str) {
+        self.unsubscribe_all_for_epoch(client_id, u64::MAX);
+    }
+
+    pub fn unsubscribe_all_for_epoch(&self, client_id: &str, session_epoch: u64) {
         let filters: Vec<String> = {
             let mut st = self.state.write();
-            st.by_client.remove(client_id).unwrap_or_default()
+            let mut removed = Vec::new();
+            let mut empty_client = false;
+            if let Some(map) = st.by_client.get_mut(client_id) {
+                map.retain(|filter, ep| {
+                    if *ep <= session_epoch {
+                        removed.push(filter.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                empty_client = map.is_empty();
+            }
+            if empty_client {
+                st.by_client.remove(client_id);
+            }
+            removed
         };
         for f in filters {
-            self.remove_filter_entry_unchecked(client_id, &f);
+            self.remove_filter_entry_for_epoch(client_id, &f, session_epoch);
         }
     }
 
-    fn remove_filter_entry_unchecked(&self, client_id: &str, raw_filter: &str) {
+    fn remove_filter_entry_for_epoch(&self, client_id: &str, raw_filter: &str, session_epoch: u64) {
         let local = self.ctx.registry.local();
         if let Ok(Some((group, inner))) = parse_shared_subscription(raw_filter) {
             let new_count = {
                 let mut st = self.state.write();
+                if st
+                    .by_client
+                    .get(client_id)
+                    .and_then(|m| m.get(raw_filter))
+                    .is_some_and(|&ep| ep > session_epoch)
+                {
+                    return;
+                }
                 let key = (group.to_string(), inner.to_string());
                 if let Some(entry) = st.shared_groups.get_mut(&key) {
-                    entry.members.retain(|m| m.client_id != client_id);
+                    entry
+                        .members
+                        .retain(|m| m.client_id != client_id || m.session_epoch > session_epoch);
                     let len = entry.members.len() as u32;
                     if len == 0 {
                         st.shared_groups.remove(&key);
@@ -570,6 +595,14 @@ impl LocalSubTrie {
         };
         let became_empty = {
             let mut st = self.state.write();
+            if st
+                .by_client
+                .get(client_id)
+                .and_then(|m| m.get(raw_filter))
+                .is_some_and(|&ep| ep > session_epoch)
+            {
+                return;
+            }
             if parsed.as_str().starts_with('$') {
                 st.dollar_root.remove(parsed.levels(), 0, client_id);
             } else {
