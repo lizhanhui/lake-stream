@@ -20,6 +20,7 @@ mod mbt;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,8 +104,11 @@ impl InteropCluster {
             bind_ip: "127.0.0.1".into(),
             port: 0,
             health_port: 0,
-            heartbeat_check_interval_ms: 500,
-            leadership_lease_duration_secs: 3,
+            heartbeat_check_interval_ms: 1_000,
+            // Production default. A 3s lease expires when the CI runner stalls
+            // inside a debug-mode quorum append, and the checker then failover-
+            // storms every stream while the Paho client is waiting for CONNACK.
+            leadership_lease_duration_secs: 10,
             ..Default::default()
         };
         let mysql_url = sm_cfg.mysql_url();
@@ -122,7 +126,11 @@ impl InteropCluster {
                 port: 0,
                 metrics_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
-                heartbeat_interval_ms: 500,
+                // StreamManager treats a node as dead after 1.5× this interval.
+                // 500ms (750ms expiry) false-fails both extent nodes on a loaded
+                // GitHub runner; the resulting failover stalls MQTT CONNACK past
+                // the Paho client's read deadline. Match the production default.
+                heartbeat_interval_ms: 5_000,
                 ..Default::default()
             })
             .await;
@@ -148,8 +156,8 @@ impl InteropCluster {
                 mesh_port: 0,
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
-                heartbeat_interval_ms: 400,
-                broker_ttl_ms: 2_500,
+                heartbeat_interval_ms: 1_000,
+                broker_ttl_ms: 10_000,
                 default_replication_factor: 2,
                 default_storage_class: 1, // Memory for fast hermetic tests
                 atg_generalize_thresholds: vec![100, 10],
@@ -224,7 +232,9 @@ async fn run_paho_python_suite(suite: &str, mqtt_addr: SocketAddr) {
         .join("run_paho_interop.py");
     assert!(runner.is_file(), "missing Paho runner {}", runner.display());
 
-    let output = Command::new("python3")
+    println!("--- Paho {suite} starting ---");
+    let mut child = Command::new("python3")
+        .arg("-u")
         .arg("-B")
         .arg(&runner)
         .arg("--host")
@@ -233,24 +243,32 @@ async fn run_paho_python_suite(suite: &str, mqtt_addr: SocketAddr) {
         .arg(mqtt_addr.port().to_string())
         .arg("--suite")
         .arg(suite)
-        .output()
-        .await
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
         .expect("failed to spawn python3 for Paho interop suite");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    println!("--- Paho {suite} stdout ---\n{stdout}");
-    if !stderr.is_empty() {
-        eprintln!("--- Paho {suite} stderr ---\n{stderr}");
-    }
+    let suite_timeout = Duration::from_secs(300);
+    let status = match tokio::time::timeout(suite_timeout, child.wait()).await {
+        Ok(res) => res.expect("failed waiting for Paho interop python3 process"),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            panic!(
+                "Eclipse Paho `{suite}` interoperability suite timed out after {}s",
+                suite_timeout.as_secs()
+            );
+        }
+    };
+
     assert!(
-        output.status.success(),
-        "Eclipse Paho `{suite}` interoperability suite failed with status {:?}",
-        output.status
+        status.success(),
+        "Eclipse Paho `{suite}` interoperability suite failed with status {status:?}",
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[ignore = "runs external Python Eclipse Paho MQTT 3.1.1 suite (~45s); invoke via `cargo test --test mqtt_interop -- --ignored --nocapture`"]
 async fn paho_mqtt_v311_conformance() {
@@ -269,7 +287,7 @@ async fn paho_mqtt_v311_conformance() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[ignore = "runs external Python Eclipse Paho MQTT 5.0 suite (~90s); invoke via `cargo test --test mqtt_interop -- --ignored --nocapture`"]
 async fn paho_mqtt_v5_conformance() {
@@ -288,14 +306,14 @@ async fn paho_mqtt_v5_conformance() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[ignore = "runs seeded Rust MQTT 3.1.1 & 5.0 Model-Based Testing suite; invoke via `cargo test --test mqtt_interop -- --ignored --nocapture`"]
 async fn rust_mbt_single_broker_v311_and_v5() {
     mbt::run_single_broker_suite().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[ignore = "runs seeded Rust MQTT 3.1.1 & 5.0 multi-broker Model-Based Testing suite; invoke via `cargo test --test mqtt_interop -- --ignored --nocapture`"]
 async fn rust_mbt_multi_broker_cluster() {

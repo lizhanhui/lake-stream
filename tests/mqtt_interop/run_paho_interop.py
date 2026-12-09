@@ -32,6 +32,24 @@ if PAHO_INTEROP_DIR not in sys.path:
     sys.path.insert(0, PAHO_INTEROP_DIR)
 
 
+def _relax_read_timeout(mqtt_mod, timeout_s: float) -> None:
+    """Replace upstream `getPacket` so its hard-coded 0.3s socket timeout is longer.
+
+    `socket.socket.settimeout` is read-only, so the deadline has to be baked into
+    a copy of the upstream function rather than wrapped.
+    """
+    import inspect
+
+    src = inspect.getsource(mqtt_mod.getPacket)
+    old = "aSocket.settimeout(.3)"
+    if old not in src:
+        raise RuntimeError("Paho getPacket() no longer sets a 0.3s socket timeout")
+    src = src.replace(old, f"aSocket.settimeout({timeout_s})", 1)
+    ns = dict(mqtt_mod.__dict__)
+    exec(src, ns)
+    mqtt_mod.getPacket = ns["getPacket"]
+
+
 def build_v311_suite(host: str, port: int) -> unittest.TestSuite:
     import client_test
 
@@ -56,6 +74,12 @@ def build_v5_suite(host: str, port: int) -> unittest.TestSuite:
     client_test5.port = port
     client_test5.topic_prefix = "client_test5/"
     client_test5.setData()
+
+    # Upstream getPacket() uses a 0.3s socket timeout. On a loaded CI runner a
+    # debug broker's CONNACK (MySQL session lease) regularly misses that, and
+    # unittest records TimeoutError. Flow-control tests still expect a timeout
+    # when the broker intentionally withholds data; they just wait a bit longer.
+    _relax_read_timeout(MQTTV5, 2.0)
 
     # Upstream Paho MQTTV5.Subacks.unpack left a v3.1.1 assertion allowing only
     # [0, 1, 2, 0x80], rejecting valid OASIS MQTT 5.0 Table 3-8 SUBACK codes like
