@@ -241,8 +241,8 @@ lake-stream/                           (Workspace root)
     ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client)
     │   └── src/
     │       ├── lib.rs                 -- run(): Extent Node bootstrap, heartbeat to Stream Manager
-    │       ├── extent.rs              -- Extent: in-memory buffer + SparseExtentIndex + state machine (Active/Sealed/Flushed)
-    │       ├── stream.rs              -- Stream: ordered extent list, active extent tracking, seal-and-new
+    │       ├── extent.rs & extent/    -- Split Extent (lock-free Sync reader) + !Sync ExtentWriter (zero Mutex), SparseExtentIndex, and encapsulated unsafe arena.rs
+    │       ├── stream.rs & stream/    -- Stream: decoupled StreamWriters (Mutex) + StreamInner (RwLock), extent pool recycling, seal-and-new
     │       ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /metrics server
     │       ├── store/                 -- ExtentNodeStore: split into focused submodules
     │       │   ├── mod.rs             -- ExtentNodeStore struct, construction, accessors, RequestHandler dispatch
@@ -451,9 +451,9 @@ Detailed steps:
 
 1. **Stream-level leader election**: `stream.in_flight.fetch_add(1, Acquire)`. If `prev == 0`, the thread is the **active writer** for the entire stream (fast path). If `prev > 0`, an active writer exists — push `AppendJob` to the stream's channel and return immediately (slow path).
 
-2. **Single-writer append** (`try_append_active` → `append_entry` / `append_entries_batch`): The leader uses plain `load`/`store` on `write_cursor` and `entry_count` (no `fetch_add`). Direct `store` of `committed_bytes`, timestamp bounds, `SparseExtentIndex` entries, and `committed_offset` (Release) — no spin-wait needed since there's only one writer.
+2. **Single-writer append** (`with_mutable_extent` / `try_append_active` → `ExtentWriter::append_entry` / `append_entries_batch_prevalidated`): `Extent` is structurally split into a lock-free `Clone + Send + Sync` reader (`Extent`) and a unique `!Sync` writer (`ExtentWriter`) owning the incremental `crc32fast::Hasher` with **zero `Mutex` inside `Extent`**. On `Stream`, `StreamWriters` (`parking_lot::Mutex`) lives outside `StreamInner`'s `RwLock` so Primary appends and Secondary replication never take `inner.read()` and never contend with concurrent readers. The writer uses plain `load`/`store` on `write_cursor` and `entry_count`, writes contiguously via `ArenaWriter`, and publishes `committed_bytes` → timestamp bounds → `SparseExtentIndex` → `committed_offset` (`Release`).
 
-3. **Extent-full transition** (inline, within leader's turn): If `append_entry` returns `ExtentFull`, the leader drops the shared RwLock ref, acquires an exclusive ref, calls `seal_and_create_next()`, re-acquires shared ref, retries. All within the same leader turn — no re-election, no race. Followers queued during the transition are processed on the new extent.
+3. **Extent-full transition** (inline, within leader's turn): If `append_entry` returns `ExtentFull`, the leader releases `Stream::writers`, calls `seal_and_create_next()` (which acquires `writers -> inner.write()` in strict lock order to seal, recycle or allocate a successor, and publish the new `(Extent, ExtentWriter)` pair), and retries. All within the same leader turn — no re-election, no race. Followers queued during the transition are processed on the new extent.
 
 4. **Replication / ACK**: After append, the leader checks `ReplicaInfo`:
    - **RF=1 / standalone / no replica**: Send immediate `AppendAck` via `response_tx`.
@@ -476,9 +476,10 @@ Why not AcqRel everywhere? The `fetch_sub` doesn't need Acquire — the draining
 Each extent maintains a compact, heap-allocated, lock-free **4 KiB byte-sparse dual index** mirroring Apache Kafka's `.index` / `.timeindex` and Lake Stream's S3 SST dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`).
 
 **Index structure (`INDEX_INTERVAL_BYTES = 4096`, `slots = capacity.div_ceil(4096) + 1`):**
-- `offset_index: Box<[AtomicU64]>` — slot `k` packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for the first entry starting sparse span `k`.
-- `time_index: Box<[AtomicU64]>` — slot `k` stores the **per-span maximum timestamp** of entries starting inside span `k` (supporting both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups lock-free while scanning at most 2 spans / `<= 8 KiB` with zero prefix-max inflation from earlier spans).
-- `len: AtomicU32` — count of committed sparse anchors (`0` on `Extent::reset()`, 1 ns reset, zero `memset`).
+- `entries: Box<[(AtomicU64, AtomicU64)]>` — interleaved pairs (100% safe initialization) so each 4 KiB anchor update touches a single cache line and TLB entry:
+  - `.0` (`offset_entry`) packs `(rel_offset: u32) << 32 | (byte_pos: u32)` for the first entry starting sparse span `k`.
+  - `.1` (`time_entry`) stores the **per-span maximum timestamp** of entries starting inside span `k` (supporting both monotonic `LogAppendTime` and out-of-order `CreateTime` lookups lock-free while scanning at most 2 spans / `<= 8 KiB` with zero prefix-max inflation from earlier spans).
+- `len: AtomicU32` — count of committed sparse anchors (`0` on `ExtentWriter::reset()`, 1 ns reset, zero `memset`).
 - **Memory & OS footprint**: 32 KiB total for an 8 MiB extent, 1 MiB max for a 256 MiB extent (0.4% of arena), eliminating per-extent `mmap`/`munmap` syscalls, kernel VMAs, and TLB shootdowns.
 
 **Write path:** Inside `append_entry()` / `append_entries_batch()`, after `committed_bytes.store(Release)`, the single writer appends a sparse anchor only when `len == 0 || byte_pos - last_byte_pos >= 4096` (otherwise updating the current tail span's per-span maximum `time_index[len - 1]` if `timestamp_ms` exceeds it), then publishes `committed_offset` with `Release`.
@@ -515,9 +516,10 @@ On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`),
 | Offset uniqueness | Single writer assigns contiguous logical offset ranges via plain `load`/`store` — no contention |
 | No overlap | Single writer advances `write_cursor` — each entry occupies a disjoint region |
 | Read consistency | `committed_bytes` and `committed_offset` advance in-order; readers see a gap-free prefix |
-| Zero-copy reads | `Bytes::slice` into the arena buffer; no allocation or copy |
+| Zero-copy reads | Bounded `OwnedArenaSlice` (`[start..end) <= committed_bytes`, isolated in `extent/arena.rs`); never aliases uninitialized tail bytes |
+| Safe arena recycling | `ExtentWriter::can_recycle()` / `reset()` assert `Arc::get_mut` (`Acquire`) on both `ExtentShared` and `ArenaBuffer` before reusing memory |
 | S3 flush | Sealed extent entries encoded into byte-targeted v4 SST format; uploaded by Primary (normal) or SM-delegated secondary (DR) |
-| No mutex on hot path | Leader election uses a single `fetch_add`; followers push to unbounded channel |
+| Zero `Mutex` in `Extent` | Compile-time `!Sync` `ExtentWriter` + decoupled `StreamWriters` (`Mutex`) vs. `StreamInner` (`RwLock`) eliminates reader/writer lock contention |
 | Fast random read | 4 KiB byte-sparse `SparseExtentIndex` resolves floor-aligned `offset → byte_pos` in `O(log S)` + `<= 4 KiB` walk (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) |
 | Scalable under contention | Followers delegate to leader, eliminating cache-line bouncing |
 
