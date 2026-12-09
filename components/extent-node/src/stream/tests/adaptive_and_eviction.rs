@@ -299,10 +299,10 @@ fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
     // Seed 1 standby arena in extent_pool so we verify TTL eviction drains
     // both expired extents AND idle standby pool arenas.
     stream
-        .inner
-        .write()
+        .writers
+        .lock()
         .extent_pool
-        .push_back(Extent::with_capacity(
+        .push_back(crate::extent::ExtentWriter::with_capacity(
             ExtentId(0),
             Offset(0),
             2048,
@@ -396,7 +396,7 @@ fn primary_seal_and_create_next_evicts_and_recycles_immediately() {
 
     // Mark extent 0 flushed; pool is still empty.
     stream.with_extent(ExtentId(0), |e| e.mark_flushed());
-    assert!(stream.inner.read().extent_pool.is_empty());
+    assert!(stream.writers.lock().extent_pool.is_empty());
 
     // Roll over to extent 2: pre_evict_before_push evicts extent 0 into
     // extent_pool and take_or_alloc_extent immediately recycles extent 0's arena!
@@ -426,14 +426,16 @@ async fn async_standby_prealloc_warms_extent_pool_off_lock() {
 
     // Wait briefly for the background spawn_blocking pre-allocation to populate extent_pool.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while stream.inner.read().extent_pool.is_empty() && Instant::now() < deadline {
+    while stream.writers.lock().extent_pool.is_empty() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(stream.inner.read().extent_pool.len(), 1);
-    assert_eq!(stream.inner.read().extent_pool[0].capacity(), 4096);
+    assert_eq!(stream.writers.lock().extent_pool.len(), 1);
+    assert_eq!(stream.writers.lock().extent_pool[0].capacity(), 4096);
 
     // Next register_extent_if_absent must consume that pre-warmed standby arena.
-    let standby_ptr = stream.inner.read().extent_pool[0].committed_data().as_ptr() as usize;
+    let standby_ptr = stream.writers.lock().extent_pool[0]
+        .committed_data()
+        .as_ptr() as usize;
     stream.register_extent_if_absent(ExtentId(1), Offset(10), Epoch(0), 4096);
     let ext1_ptr = stream
         .with_extent(ExtentId(1), |e| e.committed_data().as_ptr() as usize)
@@ -461,7 +463,7 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
     stream.register_extent(ExtentId(0), Offset(0), Epoch(0), 1024);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
-        stream.inner.read().extent_pool.is_empty(),
+        stream.writers.lock().extent_pool.is_empty(),
         "stage 1 (min capacity) must not pre-allocate a standby arena"
     );
 
@@ -476,7 +478,7 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
     assert_eq!(n1.new_extent_capacity, 2048);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
-        stream.inner.read().extent_pool.is_empty(),
+        stream.writers.lock().extent_pool.is_empty(),
         "stage 2 (ramping < max_capacity) must not pre-allocate a standby arena"
     );
 
@@ -490,15 +492,15 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
         .unwrap();
     assert_eq!(n2.new_extent_capacity, 4096);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while stream.inner.read().extent_pool.is_empty() && Instant::now() < deadline {
+    while stream.writers.lock().extent_pool.is_empty() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(
-        stream.inner.read().extent_pool.len(),
+        stream.writers.lock().extent_pool.len(),
         1,
         "stage 3 (at max_capacity) must pre-warm a standby arena heuristically"
     );
-    assert_eq!(stream.inner.read().extent_pool[0].capacity(), 4096);
+    assert_eq!(stream.writers.lock().extent_pool[0].capacity(), 4096);
 
     // Stage 4: Partial IdleShrink (4096 -> 2048 < max) — drains standby pool!
     stream
@@ -511,7 +513,7 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
     assert_eq!(n3.new_extent_capacity, 2048);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
-        stream.inner.read().extent_pool.is_empty(),
+        stream.writers.lock().extent_pool.is_empty(),
         "stage 4 (idle shrink below max_capacity) must drain standby pool"
     );
 }

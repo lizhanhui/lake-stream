@@ -4,7 +4,10 @@ use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{ExtentState, Offset, StreamRecord};
 
-use super::{ENTRY_HEADER_SIZE, Extent, FLAG_CHECKSUM_RECEIVED, LIMIT_OPEN, decode_entry_header};
+use super::{
+    ENTRY_HEADER_SIZE, Extent, ExtentWriter, FLAG_CHECKSUM_RECEIVED, LIMIT_OPEN,
+    decode_entry_header,
+};
 
 impl Extent {
     /// Resolve a logical `offset` within `[start_offset, readable_end_offset)` to
@@ -428,39 +431,18 @@ impl Extent {
     /// Seal this extent by setting `limit_offset` to the maximum exclusive logical
     /// offset it will accept.
     ///
-    /// - If `committed_offset` is `Some(offset)` (SM/secondary path): seals at
-    ///   `offset.max(self.start_offset.0)`.
-    /// - If `None` (primary path): seals at the current `committed_offset` under
-    ///   `writer_lock` and finalizes the incremental CRC32 atomically with respect
-    ///   to any concurrent append/replicate calls.
-    pub fn seal(&self, committed_offset: Option<u64>) -> u64 {
-        if let Some(offset) = committed_offset {
-            let target = offset.max(self.start_offset.0);
-            match self.limit_offset.compare_exchange(
-                LIMIT_OPEN,
-                target,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => target,
-                Err(existing) => existing,
-            }
-        } else {
-            let writer = self.arena.lock_writer();
-            let final_offset = self.committed_offset.load(Ordering::Acquire);
-            match self.limit_offset.compare_exchange(
-                LIMIT_OPEN,
-                final_offset,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {}
-                Err(existing) => return existing,
-            }
-
-            let crc = writer.hasher().clone().finalize();
-            self.finalized_crc32.store(crc, Ordering::Release);
-            final_offset
+    /// Seal this extent at an explicit exclusive logical `committed_offset`
+    /// (SM/secondary path — pure atomic CAS, never touches the CRC32 hasher).
+    pub fn seal_at(&self, committed_offset: u64) -> u64 {
+        let target = committed_offset.max(self.start_offset.0);
+        match self.limit_offset.compare_exchange(
+            LIMIT_OPEN,
+            target,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => target,
+            Err(existing) => existing,
         }
     }
 
@@ -507,45 +489,6 @@ impl Extent {
             .store(committed_bytes, Ordering::Release);
         self.flags
             .fetch_or(FLAG_CHECKSUM_RECEIVED, Ordering::Release);
-    }
-
-    /// Attempt to verify the CRC32 checksum against the primary's value.
-    pub fn try_verify_checksum(&self) -> Option<bool> {
-        let writer = self.arena.lock_writer();
-
-        let flags = self.flags.load(Ordering::Acquire);
-        if flags & FLAG_CHECKSUM_RECEIVED == 0 {
-            return None;
-        }
-
-        let mut limit = self.limit_offset.load(Ordering::Acquire);
-        let committed = self.committed_offset.load(Ordering::Acquire);
-        if limit == LIMIT_OPEN {
-            let expected_bytes = self.expected_committed_bytes.load(Ordering::Acquire);
-            if expected_bytes == u64::MAX {
-                return None;
-            }
-            let local_bytes = writer.committed_bytes();
-            if local_bytes < expected_bytes {
-                return None;
-            }
-            match self.limit_offset.compare_exchange(
-                LIMIT_OPEN,
-                committed,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => limit = committed,
-                Err(existing) => limit = existing,
-            }
-        }
-        if committed < limit {
-            return None;
-        }
-
-        let local_crc = writer.hasher().clone().finalize();
-        let primary_crc = self.finalized_crc32.load(Ordering::Acquire);
-        Some(local_crc == primary_crc)
     }
 
     /// The extent state (Mutable or Immutable).
@@ -651,5 +594,77 @@ impl Extent {
             return Bytes::new();
         }
         self.arena.committed_owned_slice(0, cb)
+    }
+}
+
+impl ExtentWriter {
+    /// Seal this extent by setting `limit_offset` to the maximum exclusive logical
+    /// offset it will accept.
+    ///
+    /// - If `committed_offset` is `Some(offset)` (SM/secondary path): seals at
+    ///   `offset.max(self.start_offset.0)`.
+    /// - If `None` (primary path): seals at the current `committed_offset` and
+    ///   finalizes the incremental CRC32 directly from `self.arena_writer.hasher()`
+    ///   with zero locking (exclusive `&mut self` proves no concurrent write).
+    pub fn seal(&mut self, committed_offset: Option<u64>) -> u64 {
+        if let Some(offset) = committed_offset {
+            self.reader.seal_at(offset)
+        } else {
+            let final_offset = self.reader.committed_offset.load(Ordering::Acquire);
+            match self.reader.limit_offset.compare_exchange(
+                LIMIT_OPEN,
+                final_offset,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {}
+                Err(existing) => return existing,
+            }
+
+            let crc = self.arena_writer.hasher().clone().finalize();
+            self.reader.finalized_crc32.store(crc, Ordering::Release);
+            final_offset
+        }
+    }
+
+    /// Attempt to verify the CRC32 checksum against the primary's value.
+    ///
+    /// Zero-`Mutex`: exclusive `&mut self` statically guarantees no concurrent
+    /// replication write is mutating `self.arena_writer.hasher()`.
+    pub fn try_verify_checksum(&mut self) -> Option<bool> {
+        let ext = &self.reader;
+        let flags = ext.flags.load(Ordering::Acquire);
+        if flags & FLAG_CHECKSUM_RECEIVED == 0 {
+            return None;
+        }
+
+        let mut limit = ext.limit_offset.load(Ordering::Acquire);
+        let committed = ext.committed_offset.load(Ordering::Acquire);
+        if limit == LIMIT_OPEN {
+            let expected_bytes = ext.expected_committed_bytes.load(Ordering::Acquire);
+            if expected_bytes == u64::MAX {
+                return None;
+            }
+            let local_bytes = self.arena_writer.committed_bytes();
+            if local_bytes < expected_bytes {
+                return None;
+            }
+            match ext.limit_offset.compare_exchange(
+                LIMIT_OPEN,
+                committed,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => limit = committed,
+                Err(existing) => limit = existing,
+            }
+        }
+        if committed < limit {
+            return None;
+        }
+
+        let local_crc = self.arena_writer.hasher().clone().finalize();
+        let primary_crc = ext.finalized_crc32.load(Ordering::Acquire);
+        Some(local_crc == primary_crc)
     }
 }

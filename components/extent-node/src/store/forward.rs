@@ -188,7 +188,7 @@ impl ExtentNodeStore {
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             stream.set_timestamp_type(timestamp_type);
             let mut crc_mismatch = false;
-            stream.with_extent(prev_eid, |ext| {
+            stream.with_extent_writer(prev_eid, |ext| {
                 if !ext.is_immutable() {
                     ext.seal(Some(start_offset.0));
                 }
@@ -421,7 +421,7 @@ impl ExtentNodeStore {
         // Check if deferred CRC32 verification can now complete.
         // Also read the contiguous watermark for the response.
         let mut crc_mismatch = false;
-        let watermark = stream.with_extent(extent_id, |extent| {
+        let watermark = stream.with_extent_writer(extent_id, |extent| {
             match extent.try_verify_checksum() {
                 Some(true) => {
                     info!(
@@ -856,7 +856,7 @@ impl ExtentNodeStore {
             }
         }
         let mut crc_mismatch = false;
-        let _ = stream.with_extent(extent_id, |extent| {
+        let _ = stream.with_extent_writer(extent_id, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             match extent.try_verify_checksum() {
                 Some(true) => {

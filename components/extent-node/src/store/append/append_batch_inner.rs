@@ -173,9 +173,8 @@ impl ExtentNodeStore {
             let primary_ri = self.primary_replica_at(stream_id, epoch);
             let mut batch_arena_slice: Option<Bytes> = None;
             let mut batch_total_span = 0u32;
-            let active_res = stream.with_mutable_extent(|extent| {
-                let eid = extent.id;
-                let mut writer = extent.writer();
+            let active_res = stream.with_mutable_extent(|writer| {
+                let eid = writer.id;
                 for frame in frames {
                     let request_id = frame.request_id();
                     let (offset_span, req_ts, sequence) = match frame.variable_header {
@@ -389,7 +388,7 @@ impl ExtentNodeStore {
                     let end_byte_pos = last.byte_pos
                         + crate::extent::ENTRY_HEADER_SIZE as u64
                         + last.payload_len as u64;
-                    batch_arena_slice = Some(extent.committed_slice(first_byte_pos, end_byte_pos));
+                    batch_arena_slice = Some(writer.committed_slice(first_byte_pos, end_byte_pos));
                 }
             });
             if let Err(e) = active_res {

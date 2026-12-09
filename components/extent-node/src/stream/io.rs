@@ -8,32 +8,29 @@ use rpc::frame::Frame;
 
 use super::{PrimaryTimestampLookup, ReplicateBatchResult, Stream, StreamInner};
 use crate::downstream::{DownstreamSendError, DownstreamSender};
-use crate::extent::{AppendResult, Extent};
+use crate::extent::{AppendResult, ExtentWriter};
 
 impl Stream {
-    // ── Read-lock methods ──────────────────────────────────────────────
+    // ── Exclusive writer methods (lock ONLY `self.writers`, never `self.inner`) ──
 
     /// Append a message to the specified extent. Returns the assigned
     /// offset and byte position within the extent arena.
     ///
-    /// Only requires a read lock -- the Extent is internally synchronized (lock-free).
-    /// The byte_pos is recorded in the extent's internal index automatically.
-    ///
-    /// Returns an error if the extent doesn't exist.
+    /// Locks only `self.writers` — lock-free readers on `self.inner.read()` are never blocked.
     pub fn append(
         &self,
         extent_id: ExtentId,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
         let ts = self.next_timestamp_ms();
-        let inner = self.inner.read();
-        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+        let mut writers = self.writers.lock();
+        let writer = writers.find_mut(extent_id).ok_or_else(|| {
             InternalSnafu {
                 message: format!("stream {}: extent {} not found", self.id, extent_id),
             }
             .build()
         })?;
-        extent.append_entry(payload, 1, ts)
+        writer.append_entry(payload, 1, ts)
     }
 
     /// Append a message to the specified extent with an explicit `timestamp_ms` (tests).
@@ -45,14 +42,14 @@ impl Stream {
         timestamp_ms: u64,
     ) -> Result<AppendResult, StorageError> {
         self.raise_timestamp_floor(timestamp_ms);
-        let inner = self.inner.read();
-        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+        let mut writers = self.writers.lock();
+        let writer = writers.find_mut(extent_id).ok_or_else(|| {
             InternalSnafu {
                 message: format!("stream {}: extent {} not found", self.id, extent_id),
             }
             .build()
         })?;
-        extent.append_entry(payload, 1, timestamp_ms)
+        writer.append_entry(payload, 1, timestamp_ms)
     }
 
     /// Append to the active extent (single-writer, called by stream-level leader)
@@ -66,55 +63,66 @@ impl Stream {
         offset_span: u32,
         timestamp_ms: u64,
     ) -> Result<(AppendResult, ExtentId), StorageError> {
-        let inner = self.inner.read();
-        let extent = inner.extents.last().ok_or_else(|| {
+        let mut writers = self.writers.lock();
+        let writer = writers.active_mut().ok_or_else(|| {
             InternalSnafu {
                 message: format!("stream {}: no active extent", self.id),
             }
             .build()
         })?;
-        let result = extent.append_entry(payload, offset_span, timestamp_ms)?;
-        Ok((result, extent.id))
+        let id = writer.id;
+        let result = writer.append_entry(payload, offset_span, timestamp_ms)?;
+        Ok((result, id))
     }
 
-    /// Execute a closure against the current active extent under a single read lock.
+    /// Execute a closure against the current active [`ExtentWriter`] under a single
+    /// `self.writers.lock()` (never touching `self.inner`).
     ///
-    /// Used by `handle_append_batch_inner` to amortize `stream.inner.read()` from
-    /// N lock acquisitions down to 1 across the entire batch.
+    /// Used by `handle_append_batch_inner` and `do_append_raw_batch_and_respond` to
+    /// amortize writer access across an entire drained batch with zero reader contention.
     pub fn with_mutable_extent<F, R>(&self, f: F) -> Result<R, StorageError>
     where
-        F: FnOnce(&Extent) -> R,
+        F: FnOnce(&mut ExtentWriter) -> R,
     {
-        let inner = self.inner.read();
-        let extent = inner.extents.last().ok_or_else(|| {
+        let mut writers = self.writers.lock();
+        let writer = writers.active_mut().ok_or_else(|| {
             InternalSnafu {
                 message: format!("stream {}: no active extent", self.id),
             }
             .build()
         })?;
-        Ok(f(extent))
+        Ok(f(writer))
+    }
+
+    /// Execute a closure against the [`ExtentWriter`] for `extent_id` (used for
+    /// Secondary checksum verification without acquiring `self.inner`).
+    pub fn with_extent_writer<F, R>(&self, extent_id: ExtentId, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut ExtentWriter) -> R,
+    {
+        let mut writers = self.writers.lock();
+        writers.find_mut(extent_id).map(f)
     }
 
     /// Replicate a batch of contiguous `Forward` entries targeting the same
-    /// `(extent_id, epoch)` under a single `stream.inner.read()` and a single
-    /// `extent.replication_lock`.
+    /// `(extent_id, epoch)` under a single `self.writers.lock()` (no `self.inner` lock).
     pub fn replicate_batch(
         &self,
         extent_id: ExtentId,
         expected_epoch: Epoch,
         entries: &[(Offset, u64, u32, u64, &[u8])],
     ) -> Result<Option<ReplicateBatchResult>, StorageError> {
-        let inner = self.inner.read();
-        let Some(extent) = inner.find_extent(extent_id) else {
+        let mut writers = self.writers.lock();
+        let Some(writer) = writers.find_mut(extent_id) else {
             return Ok(None);
         };
-        if extent.epoch != expected_epoch {
+        if writer.epoch != expected_epoch {
             return Ok(None);
         }
-        let (entry_count, offset_span, total_bytes, max_ts) = extent.replicate_batch(entries)?;
+        let (entry_count, offset_span, total_bytes, max_ts) = writer.replicate_batch(entries)?;
         self.raise_timestamp_floor(max_ts);
-        let checksum_status = extent.try_verify_checksum();
-        let last_offset = extent.last_offset();
+        let checksum_status = writer.try_verify_checksum();
+        let last_offset = writer.last_offset();
         Ok(Some(ReplicateBatchResult {
             entry_count,
             offset_span,
@@ -125,7 +133,7 @@ impl Stream {
     }
 
     /// Replicate a contiguous `ForwardBatch` payload targeting `(extent_id, expected_epoch)`
-    /// under a single `stream.inner.read()` and a single `extent.replication_lock`.
+    /// under a single `self.writers.lock()` (no `self.inner` lock).
     #[allow(clippy::too_many_arguments)]
     pub fn replicate_raw_batch(
         &self,
@@ -137,14 +145,14 @@ impl Stream {
         expected_offset_span: u32,
         raw_entries: &[u8],
     ) -> Result<Option<ReplicateBatchResult>, StorageError> {
-        let inner = self.inner.read();
-        let Some(extent) = inner.find_extent(extent_id) else {
+        let mut writers = self.writers.lock();
+        let Some(writer) = writers.find_mut(extent_id) else {
             return Ok(None);
         };
-        if extent.epoch != expected_epoch {
+        if writer.epoch != expected_epoch {
             return Ok(None);
         }
-        let (entry_count, offset_span, total_bytes, max_ts) = extent.replicate_raw_batch(
+        let (entry_count, offset_span, total_bytes, max_ts) = writer.replicate_raw_batch(
             start_offset,
             start_byte_pos,
             entry_count,
@@ -152,8 +160,8 @@ impl Stream {
             raw_entries,
         )?;
         self.raise_timestamp_floor(max_ts);
-        let checksum_status = extent.try_verify_checksum();
-        let last_offset = extent.last_offset();
+        let checksum_status = writer.try_verify_checksum();
+        let last_offset = writer.last_offset();
         Ok(Some(ReplicateBatchResult {
             entry_count,
             offset_span,
@@ -296,15 +304,15 @@ impl Stream {
         timestamp_ms: u64,
         payload: Bytes,
     ) -> Result<AppendResult, StorageError> {
-        let inner = self.inner.read();
-        let extent = inner.find_extent(extent_id).ok_or_else(|| {
+        let mut writers = self.writers.lock();
+        let writer = writers.find_mut(extent_id).ok_or_else(|| {
             error!("Stream: {}, Extent: {} is not found", self.id, extent_id);
             InternalSnafu {
                 message: format!("stream {}: extent {} not found", self.id, extent_id),
             }
             .build()
         })?;
-        let res = extent.replicate_entry(offset, byte_pos, offset_span, timestamp_ms, payload)?;
+        let res = writer.replicate_entry(offset, byte_pos, offset_span, timestamp_ms, payload)?;
         self.raise_timestamp_floor(timestamp_ms);
         Ok(res)
     }

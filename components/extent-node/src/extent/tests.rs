@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn append_and_read() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     let r0 = ext.append(Bytes::from_static(b"msg0")).unwrap();
     let r1 = ext.append(Bytes::from_static(b"msg1")).unwrap();
     let r2 = ext.append(Bytes::from_static(b"msg2")).unwrap();
@@ -32,7 +32,7 @@ fn append_and_read() {
 
 #[test]
 fn read_from_middle() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     let _r0 = ext.append(Bytes::from_static(b"aaa")).unwrap();
     let r1 = ext.append(Bytes::from_static(b"bbbbbb")).unwrap();
     let _r2 = ext.append(Bytes::from_static(b"cc")).unwrap();
@@ -45,7 +45,7 @@ fn read_from_middle() {
 
 #[test]
 fn read_out_of_range_returns_empty() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     let msgs = ext.read(0, 10).unwrap();
     assert!(msgs.is_empty());
 
@@ -56,7 +56,7 @@ fn read_out_of_range_returns_empty() {
 
 #[test]
 fn seal_rejects_append() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     ext.append(Bytes::from_static(b"before")).unwrap();
     assert_eq!(ext.state(), ExtentState::Mutable);
 
@@ -70,7 +70,7 @@ fn seal_rejects_append() {
 
 #[test]
 fn start_offset_nonzero() {
-    let ext = Extent::with_capacity(ExtentId(2), Offset(100), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(2), Offset(100), 4096, Epoch(0));
     let r0 = ext.append(Bytes::from_static(b"first")).unwrap();
     let r1 = ext.append(Bytes::from_static(b"second")).unwrap();
 
@@ -83,7 +83,7 @@ fn start_offset_nonzero() {
 #[test]
 fn extent_full_returns_error() {
     // 32 bytes fits 1 entry of 16 + 10 = 26 bytes, not 2.
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 32, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 32, Epoch(0));
     ext.append(Bytes::from_static(b"0123456789")).unwrap();
     let err = ext.append(Bytes::from_static(b"0123456789")).unwrap_err();
     assert!(matches!(err, StorageError::ExtentFull { .. }));
@@ -91,7 +91,7 @@ fn extent_full_returns_error() {
 
 #[test]
 fn committed_data_returns_arena_slice() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     assert!(ext.committed_data().is_empty());
 
     let r0 = ext.append(Bytes::from_static(b"hi")).unwrap();
@@ -121,7 +121,7 @@ fn committed_data_returns_arena_slice() {
 
 #[test]
 fn variable_stride_floor_lookup_and_reads() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(100), 64 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(100), 64 * 1024, Epoch(1));
     // Mixed strides: 1, 500, 10, 100_000 (> u16::MAX!).
     let r0 = ext
         .append_entry(Bytes::from_static(b"single"), 1, 1000)
@@ -195,7 +195,7 @@ fn variable_stride_floor_lookup_and_reads() {
 
 #[test]
 fn sparse_index_spans_across_multiple_4k_blocks_and_recycles() {
-    let mut ext = Extent::with_capacity(ExtentId(0), Offset(50), 32 * 1024, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(0), Offset(50), 32 * 1024, Epoch(0));
     assert_eq!(ext.index.capacity(), 32 * 1024 / 4096 + 1);
     assert_eq!(ext.index.len(), 0);
 
@@ -240,7 +240,7 @@ fn sparse_index_spans_across_multiple_4k_blocks_and_recycles() {
 
 #[test]
 fn out_of_order_create_time_lookup_across_sparse_spans() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(100), 32 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(100), 32 * 1024, Epoch(1));
     // Emit 3 spans (> 8 KiB) with out-of-order CreateTimes:
     // Span 0: entry 0 has ts=5000 (offset 100..110), entries 1..15 have ts=1000
     // Span 1: entries 16..31 have ts=2000..3500
@@ -295,7 +295,7 @@ fn out_of_order_create_time_lookup_across_sparse_spans() {
 
 #[test]
 fn replicate_basic() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     let r0 = ext
         .replicate_entry(Offset(0), 0, 5, 1000, Bytes::from_static(b"hello"))
         .unwrap();
@@ -317,7 +317,7 @@ fn replicate_basic() {
 
 #[test]
 fn replicate_rejects_offset_gap_without_advancing_frontier() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     let bp1 = (ENTRY_HEADER_SIZE + 5) as u64;
     let err = ext
         .replicate_entry(Offset(1), bp1, 1, 1000, Bytes::from_static(b"second"))
@@ -340,17 +340,22 @@ fn replicate_rejects_offset_gap_without_advancing_frontier() {
 
 #[test]
 fn concurrent_duplicate_forwards_have_one_writer() {
-    let ext = Arc::new(Extent::with_capacity(
-        ExtentId(1),
-        Offset(0),
-        4096,
-        Epoch(0),
-    ));
+    // Concurrent replication into the same extent is serialized at `Stream::writers`;
+    // `ExtentWriter` itself is `!Sync` and requires `&mut self` (zero Mutex inside `Extent`).
+    let stream = Arc::new(crate::stream::Stream::new(common::types::StreamId(7)));
+    stream.register_extent_simple(ExtentId(1), Offset(0), 4096, Epoch(0));
     let mut handles = Vec::new();
     for _ in 0..8 {
-        let ext = Arc::clone(&ext);
+        let stream = Arc::clone(&stream);
         handles.push(std::thread::spawn(move || {
-            ext.replicate_entry(Offset(0), 0, 1, 1000, Bytes::from_static(b"hello"))
+            stream.replicate(
+                ExtentId(1),
+                Offset(0),
+                0,
+                1,
+                1000,
+                Bytes::from_static(b"hello"),
+            )
         }));
     }
 
@@ -365,12 +370,17 @@ fn concurrent_duplicate_forwards_have_one_writer() {
     }
     assert_eq!(successes, 1);
     assert_eq!(gaps, 7);
-    assert_eq!(ext.committed_offset(), 1);
+    assert_eq!(
+        stream
+            .with_extent(ExtentId(1), |e| e.committed_offset())
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
 fn replicate_rejects_byte_position_gap_without_advancing_frontier() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
     ext.replicate_entry(Offset(0), 0, 1, 1000, Bytes::from_static(b"first"))
         .unwrap();
     let expected_bp = (ENTRY_HEADER_SIZE + 5) as u64;
@@ -396,8 +406,8 @@ fn replicate_rejects_byte_position_gap_without_advancing_frontier() {
 
 #[test]
 fn replicate_matches_append_layout() {
-    let primary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
-    let secondary = Extent::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut primary = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
+    let mut secondary = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 4096, Epoch(0));
 
     let r0 = primary
         .append_entry(Bytes::from_static(b"alpha"), 3, 1000)
@@ -437,7 +447,7 @@ fn replicate_matches_append_layout() {
 
 #[test]
 fn correct_seal_offset_clamps_committed_data_on_variable_stride() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
     let r0 = ext.append_entry(Bytes::from_static(b"a"), 4, 1000).unwrap();
     let r1 = ext
         .append_entry(Bytes::from_static(b"bb"), 6, 2000)
@@ -465,7 +475,7 @@ fn correct_seal_offset_clamps_committed_data_on_variable_stride() {
 #[test]
 fn empty_payloads_fit_without_tail_loss() {
     // Capacity = 400 bytes => 25 empty entries (16 bytes each).
-    let extent = Extent::with_capacity(ExtentId(1), Offset(0), 400, Epoch(0));
+    let mut extent = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 400, Epoch(0));
     for i in 0..25u64 {
         let res = extent
             .append(Bytes::new())
@@ -487,7 +497,7 @@ fn empty_payloads_fit_without_tail_loss() {
 
 #[test]
 fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
-    let primary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+    let mut primary = ExtentWriter::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
     let r0 = primary
         .append_entry(Bytes::from_static(b"alpha"), 5, 1000)
         .unwrap();
@@ -498,7 +508,7 @@ fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
     let crc = primary.finalized_crc32().unwrap();
     let bytes = primary.committed_data().len() as u64;
 
-    let secondary = Extent::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
+    let mut secondary = ExtentWriter::with_capacity(ExtentId(1), Offset(10), 4096, Epoch(0));
     secondary
         .replicate_entry(
             r0.offset,
@@ -528,7 +538,7 @@ fn autonomous_secondary_seals_and_verifies_via_forward_checksum_bytes() {
 
 #[test]
 fn timestamp_lookup_duplicate_bounds_and_seal_truncation() {
-    let mut ext = Extent::with_capacity(ExtentId(1), Offset(100), 4096, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(100), 4096, Epoch(1));
     assert_eq!(ext.timestamp_bounds(), None);
     assert_eq!(ext.lookup_timestamp_in_range(0, u64::MAX, 1000), None);
 
@@ -590,7 +600,7 @@ fn timestamp_lookup_duplicate_bounds_and_seal_truncation() {
 
 #[test]
 fn append_entries_batch_mixed_spans_and_timestamps() {
-    let ext = Extent::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
     let mut raw = Vec::new();
     // Entry 0: LogAppendTime (ts=0), span=1
     raw.extend_from_slice(&encode_entry_header(2, 0, 1));
@@ -627,7 +637,7 @@ fn append_entries_batch_mixed_spans_and_timestamps() {
     );
 
     // Verify Secondary replicate_raw_batch produces bit-identical arena & CRC32.
-    let sec = Extent::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
+    let mut sec = ExtentWriter::with_capacity(ExtentId(1), Offset(50), 4096, Epoch(1));
     let slice = ext.committed_slice(res.byte_pos, res.end_byte_pos);
     let (cnt, span, pbytes, max_ts) = sec
         .replicate_raw_batch(Offset(50), 0, 3, 15, &slice)
@@ -636,7 +646,7 @@ fn append_entries_batch_mixed_spans_and_timestamps() {
     assert_eq!(ext.committed_data(), sec.committed_data());
 
     // Verify LogAppendTime mode overwrites all entries (including non-zero client ts) with batch_ts.
-    let ext_lat = Extent::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(1));
+    let mut ext_lat = ExtentWriter::with_capacity(ExtentId(2), Offset(0), 4096, Epoch(1));
     let res_lat = ext_lat
         .append_entries_batch(&raw, 3, TimestampType::LogAppendTime, 9999)
         .unwrap();
@@ -652,7 +662,7 @@ fn out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
     // Span 0 starts with high CreateTime ts=5000 (which used to inflate a prefix-max
     // time_index across all subsequent spans), span 1 has only ts=1000, and span 2
     // has a match ts=3000.
-    let ext = Extent::with_capacity(ExtentId(9), Offset(0), 32 * 1024, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(9), Offset(0), 32 * 1024, Epoch(1));
     let payload = Bytes::from(vec![b'x'; 240]); // 16 + 240 = 256 bytes/entry
 
     // Span 0: offset 0..16 -> [5000, 1000 x15]
@@ -689,7 +699,7 @@ fn out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
 
     // Mid-batch min_offset inside a multi-offset batch must clamp the returned offset
     // to min_offset rather than returning the batch base (< min_offset).
-    let ext_batch = Extent::with_capacity(ExtentId(10), Offset(0), 4096, Epoch(1));
+    let mut ext_batch = ExtentWriter::with_capacity(ExtentId(10), Offset(0), 4096, Epoch(1));
     ext_batch
         .append_entry(Bytes::from_static(b"batch-0"), 100, 5000)
         .unwrap();
@@ -703,7 +713,7 @@ fn out_of_order_create_time_anchor_aligned_min_offset_across_spans() {
 #[test]
 fn timestamp_bounds_up_to_straddling_multi_offset_entry() {
     // Non-monotonic extent: Entry 0 [0..10) ts=5000, Entry 1 [10..20) ts=1000.
-    let ext_ooo = Extent::with_capacity(ExtentId(11), Offset(0), 4096, Epoch(1));
+    let mut ext_ooo = ExtentWriter::with_capacity(ExtentId(11), Offset(0), 4096, Epoch(1));
     ext_ooo
         .append_entry(Bytes::from_static(b"e0"), 10, 5000)
         .unwrap();
@@ -718,7 +728,7 @@ fn timestamp_bounds_up_to_straddling_multi_offset_entry() {
     assert_eq!(ext_ooo.complete_prefix_end_for_offset(15).unwrap().0, 10);
 
     // Monotonic extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
-    let ext_mono = Extent::with_capacity(ExtentId(12), Offset(0), 4096, Epoch(1));
+    let mut ext_mono = ExtentWriter::with_capacity(ExtentId(12), Offset(0), 4096, Epoch(1));
     ext_mono
         .append_entry(Bytes::from_static(b"e0"), 10, 1000)
         .unwrap();
@@ -732,55 +742,42 @@ fn timestamp_bounds_up_to_straddling_multi_offset_entry() {
 }
 
 #[test]
-fn concurrent_append_read_wire_slice_and_seal_soundness() {
+fn concurrent_writer_and_lock_free_readers_with_seal_soundness() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    let ext = Arc::new(Extent::with_capacity(
-        ExtentId(100),
-        Offset(0),
-        512 * 1024,
-        Epoch(1),
-    ));
+    // Compile-time structural split proofs:
+    // - `Extent` is `Send + Sync + Clone` (lock-free multi-reader handle, zero Mutex)
+    // - `ExtentWriter` is `Send` (and `!Sync`, `!Clone`)
+    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+    fn assert_send<T: Send>() {}
+    assert_send_sync_clone::<Extent>();
+    assert_send::<ExtentWriter>();
+
+    let mut writer = ExtentWriter::with_capacity(ExtentId(100), Offset(0), 512 * 1024, Epoch(1));
+    let reader = writer.reader();
     let done = Arc::new(AtomicBool::new(false));
 
-    // Spawn 2 concurrent writers racing through `&Extent::append_entry` (sound via `writer_lock`).
-    let mut writers = Vec::new();
-    for tid in 0u8..2 {
-        let ext_w = Arc::clone(&ext);
-        writers.push(thread::spawn(move || {
-            for seq in 0u32..400 {
-                let mut payload = vec![tid.wrapping_add((seq & 0xff) as u8); 48];
-                payload[0] = tid;
-                payload[1..5].copy_from_slice(&seq.to_be_bytes());
-                match ext_w.append_entry(Bytes::from(payload), 1, 1000 + seq as u64) {
-                    Ok(_) => {}
-                    Err(_) => break, // sealed mid-way
-                }
-            }
-        }));
-    }
-
-    // Spawn 2 concurrent lock-free readers calling `read_records`, `read_wire_slice`, and `committed_data`.
+    // Spawn 3 concurrent lock-free reader threads cloning `Extent` while the sole
+    // `ExtentWriter` thread appends and seals with ZERO Mutex overhead.
     let mut readers = Vec::new();
-    for _ in 0..2 {
-        let ext_r = Arc::clone(&ext);
+    for _ in 0..3 {
+        let ext_r = reader.clone();
         let done_r = Arc::clone(&done);
         readers.push(thread::spawn(move || {
             while !done_r.load(Ordering::Acquire) {
                 let records = ext_r.read_records(0, Offset(0), 0, 64).unwrap();
                 for rec in &records {
                     assert_eq!(rec.payload.len(), 48);
-                    let tid = rec.payload[0];
                     let seq = u32::from_be_bytes([
+                        rec.payload[0],
                         rec.payload[1],
                         rec.payload[2],
                         rec.payload[3],
-                        rec.payload[4],
                     ]);
-                    let fill = tid.wrapping_add((seq & 0xff) as u8);
-                    assert!(rec.payload[5..].iter().all(|&b| b == fill));
+                    let fill = (seq & 0xff) as u8;
+                    assert!(rec.payload[4..].iter().all(|&b| b == fill));
                 }
                 let (cnt, _, wire) = ext_r.read_wire_slice(0, Offset(0), 0, 64, 16 * 1024);
                 assert_eq!(wire.len(), cnt as usize * (ENTRY_HEADER_SIZE + 48));
@@ -790,32 +787,42 @@ fn concurrent_append_read_wire_slice_and_seal_soundness() {
         }));
     }
 
-    // Seal concurrently with active writers and readers.
-    thread::sleep(std::time::Duration::from_millis(2));
-    let sealed_end = ext.seal(None);
-
-    for w in writers {
-        w.join().unwrap();
+    // Sole writer thread appends 800 entries and seals with zero locking.
+    for seq in 0u32..800 {
+        let mut payload = vec![(seq & 0xff) as u8; 48];
+        payload[0..4].copy_from_slice(&seq.to_be_bytes());
+        writer
+            .append_entry(Bytes::from(payload), 1, 1000 + seq as u64)
+            .unwrap();
     }
+    let sealed_end = writer.seal(None);
+
     done.store(true, Ordering::Release);
     for r in readers {
         r.join().unwrap();
     }
 
-    assert_eq!(ext.readable_end_offset().0, sealed_end);
-    let data = ext.committed_data();
+    assert_eq!(sealed_end, 800);
+    assert_eq!(reader.readable_end_offset().0, sealed_end);
+    let data = reader.committed_data();
     assert_eq!(data.len(), sealed_end as usize * (ENTRY_HEADER_SIZE + 48));
-    assert_eq!(ext.finalized_crc32(), Some(crc32fast::hash(&data)));
+    assert_eq!(reader.finalized_crc32(), Some(crc32fast::hash(&data)));
 }
 
 #[test]
-fn can_recycle_tracks_live_owned_arena_slices() {
-    let mut ext = Extent::with_capacity(ExtentId(101), Offset(0), 4096, Epoch(1));
+fn can_recycle_tracks_live_reader_handles_and_owned_arena_slices() {
+    let mut ext = ExtentWriter::with_capacity(ExtentId(101), Offset(0), 4096, Epoch(1));
     assert!(ext.can_recycle());
 
     let res = ext
         .append_entry(Bytes::from_static(b"zero-copy-payload"), 1, 1000)
         .unwrap();
+    assert!(ext.can_recycle());
+
+    // 0. Holding an external `Extent` reader clone blocks recycling.
+    let reader = ext.reader();
+    assert!(!ext.can_recycle());
+    drop(reader);
     assert!(ext.can_recycle());
 
     // 1. Holding `committed_data()` blocks recycling.
@@ -842,7 +849,7 @@ fn can_recycle_tracks_live_owned_arena_slices() {
     drop(sub);
     assert!(ext.can_recycle());
 
-    // Once all slices are dropped, reset succeeds and arena can be reused cleanly.
+    // Once all readers and slices are dropped, reset succeeds and arena can be reused cleanly.
     ext.reset(ExtentId(102), Offset(50), Epoch(2));
     assert_eq!(ext.id, ExtentId(102));
     assert_eq!(ext.start_offset, Offset(50));
@@ -856,9 +863,19 @@ fn can_recycle_tracks_live_owned_arena_slices() {
 #[test]
 #[should_panic(expected = "cannot reset Extent while outstanding Bytes slices reference its arena")]
 fn reset_panics_while_owned_arena_slice_is_live() {
-    let mut ext = Extent::with_capacity(ExtentId(103), Offset(0), 4096, Epoch(1));
+    let mut ext = ExtentWriter::with_capacity(ExtentId(103), Offset(0), 4096, Epoch(1));
     ext.append_entry(Bytes::from_static(b"pinned"), 1, 1000)
         .unwrap();
     let _pinned = ext.committed_data();
     ext.reset(ExtentId(104), Offset(10), Epoch(2));
+}
+
+#[test]
+#[should_panic(
+    expected = "cannot reset Extent while outstanding Extent reader handles still exist"
+)]
+fn reset_panics_while_external_reader_handle_is_live() {
+    let mut ext = ExtentWriter::with_capacity(ExtentId(105), Offset(0), 4096, Epoch(1));
+    let _reader = ext.reader();
+    ext.reset(ExtentId(106), Offset(10), Epoch(2));
 }

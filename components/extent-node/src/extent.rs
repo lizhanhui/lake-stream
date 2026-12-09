@@ -5,6 +5,7 @@ mod read_and_seal;
 mod tests;
 mod write;
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -12,7 +13,7 @@ use std::time::Instant;
 pub use common::types::ENTRY_HEADER_SIZE;
 use common::types::{Epoch, ExtentId, Offset};
 
-use self::arena::ExtentArena;
+use self::arena::{ArenaShared, ArenaWriter};
 use self::index::SparseExtentIndex;
 
 /// Byte interval between sparse anchors in [`SparseExtentIndex`] (4 KiB, matching
@@ -207,6 +208,10 @@ pub fn encode_entry_header(
 /// A lock-free-read extent backed by a pre-allocated contiguous memory arena.
 ///
 /// # Memory Layout (Universal 16-Byte Entry Header)
+/// Shared lock-free state of an extent backed by a pre-allocated contiguous
+/// demand-paged memory arena (`Send + Sync`, zero `Mutex`).
+///
+/// # Memory Layout (Universal 16-Byte Entry Header)
 ///
 /// ```text
 ///   ┌─────────────────────────────────────────────────────────────────────┐
@@ -222,11 +227,15 @@ pub fn encode_entry_header(
 /// (`ENTRY_HEADER_SIZE = 16`). This identical format is shared by `AppendBatch`,
 /// `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks.
 ///
-/// Reads are 100% lock-free against `[0..committed_bytes)`. Writes and CRC32
-/// finalization serialize through `writer_lock` (`parking_lot::Mutex<Hasher>`,
-/// ~5–8 ns uncontended), making `Extent` automatically `Send + Sync` with no
-/// unsafe trait impls.
-pub struct Extent {
+/// # Structural API Split (Zero `Mutex`)
+///
+/// - [`Extent`] (`Clone + Send + Sync`): lock-free read-only handle + atomic
+///   lifecycle flags. Readers never block writers and never touch a `Mutex`.
+/// - [`ExtentWriter`] (`Send`, **`!Sync`**, **`!Clone`**): unique exclusive
+///   writer owning the incremental `crc32fast::Hasher` and arena tail cursor.
+///   All mutating, primary-seal, checksum-verification, and recycling operations
+///   require `&mut ExtentWriter`, enforcing single-writer exclusivity at compile time.
+pub struct ExtentShared {
     pub id: ExtentId,
 
     pub start_offset: Offset,
@@ -235,17 +244,16 @@ pub struct Extent {
     /// Used by `report_extents` to filter extents by epoch during SM recovery.
     pub epoch: Epoch,
 
-    /// Encapsulated demand-paged arena buffer, `committed_bytes` frontier, and
-    /// serialized `writer_lock` + incremental CRC32 hasher.
-    arena: ExtentArena,
+    /// Encapsulated demand-paged arena buffer and `committed_bytes` frontier.
+    arena: ArenaShared,
 
     /// Total capacity of the arena in bytes.
     capacity: u32,
 
-    /// Byte position of the next free slot. Updated under `arena.lock_writer()`.
+    /// Byte position of the next free slot. Updated exclusively by [`ExtentWriter`].
     write_cursor: AtomicU64,
 
-    /// Number of stored entries appended. Updated under `arena.lock_writer()`.
+    /// Number of stored entries appended. Updated exclusively by [`ExtentWriter`].
     entry_count: AtomicU64,
 
     /// Committed logical end offset (exclusive): `start_offset + sum(offset_span)`.
@@ -287,13 +295,49 @@ pub struct Extent {
     _budget_reservation: Option<ArenaReservation>,
 }
 
-impl Extent {
-    /// Create a new active extent with the specified capacity in bytes.
+/// Lock-free, read-only handle to an extent (`Clone + Send + Sync`, zero `Mutex`).
+///
+/// Dereferences to [`ExtentShared`] so callers can access `id`, `start_offset`,
+/// `epoch`, and all read / atomic-flag methods directly.
+#[derive(Clone)]
+pub struct Extent {
+    shared: Arc<ExtentShared>,
+}
+
+impl Deref for Extent {
+    type Target = ExtentShared;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+/// Unique exclusive writer handle for an extent (`Send`, **`!Sync`**, **`!Clone`**).
+///
+/// Owns the incremental `crc32fast::Hasher` and arena tail write frontier directly
+/// with **zero `Mutex` overhead**. Dereferences to [`Extent`] for read/getter access.
+pub struct ExtentWriter {
+    reader: Extent,
+    arena_writer: ArenaWriter,
+}
+
+impl Deref for ExtentWriter {
+    type Target = Extent;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.reader
+    }
+}
+
+impl ExtentWriter {
+    /// Create a new active extent writer with the specified capacity in bytes.
     pub fn with_capacity(id: ExtentId, start_offset: Offset, capacity: u32, epoch: Epoch) -> Self {
         Self::with_capacity_and_budget(id, start_offset, capacity, epoch, None)
     }
 
-    /// Create a new active extent backed by an optional RAII [`ArenaReservation`].
+    /// Create a new active extent writer backed by an optional RAII [`ArenaReservation`].
     pub fn with_capacity_and_budget(
         id: ExtentId,
         start_offset: Offset,
@@ -301,10 +345,10 @@ impl Extent {
         epoch: Epoch,
         reservation: Option<ArenaReservation>,
     ) -> Self {
-        let arena = ExtentArena::allocate(capacity);
+        let (arena, arena_writer) = ArenaShared::allocate(capacity);
         let index = SparseExtentIndex::new(capacity);
 
-        Self {
+        let shared = Arc::new(ExtentShared {
             id,
             start_offset,
             epoch,
@@ -322,9 +366,63 @@ impl Extent {
             expected_committed_bytes: AtomicU64::new(u64::MAX),
             flushed_at: OnceLock::new(),
             _budget_reservation: reservation,
+        });
+
+        Self {
+            reader: Extent { shared },
+            arena_writer,
         }
     }
 
+    /// Clone a lock-free read-only [`Extent`] handle backed by the same arena.
+    #[inline]
+    pub fn reader(&self) -> Extent {
+        self.reader.clone()
+    }
+
+    /// Whether this extent has no outstanding external [`Extent`] reader clones
+    /// AND no outstanding reader `Bytes` references, so its arena can be safely
+    /// recycled. Uses `Arc::get_mut` (`Acquire` fence) on both `ExtentShared` and
+    /// `ArenaBuffer` to synchronize with the last dropping reader.
+    pub fn can_recycle(&mut self) -> bool {
+        Arc::get_mut(&mut self.reader.shared).is_some_and(|shared| shared.arena.can_recycle())
+    }
+
+    /// Reset this extent for reuse with a new identity. O(1) cost — only resets
+    /// atomics and the owned CRC32 hasher; arena and sparse index memory are reused
+    /// as-is (stale entries beyond `index.len` are never read).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any external [`Extent`] reader clone or [`bytes::Bytes`] slice
+    /// still references this extent or its arena buffer.
+    pub fn reset(&mut self, id: ExtentId, start_offset: Offset, epoch: Epoch) {
+        let shared = Arc::get_mut(&mut self.reader.shared)
+            .expect("cannot reset Extent while outstanding Extent reader handles still exist");
+        shared.arena.reset();
+        shared.id = id;
+        shared.start_offset = start_offset;
+        shared.epoch = epoch;
+        shared.write_cursor.store(0, Ordering::Relaxed);
+        shared.entry_count.store(0, Ordering::Relaxed);
+        shared
+            .committed_offset
+            .store(start_offset.0, Ordering::Relaxed);
+        shared.limit_offset.store(LIMIT_OPEN, Ordering::Relaxed);
+        shared.max_timestamp_ms.store(0, Ordering::Relaxed);
+        shared.ts_monotonic.store(true, Ordering::Relaxed);
+        shared.index.reset();
+        shared.flags.store(FLAG_INIT_FORWARD, Ordering::Relaxed);
+        shared.finalized_crc32.store(0, Ordering::Relaxed);
+        shared
+            .expected_committed_bytes
+            .store(u64::MAX, Ordering::Relaxed);
+        shared.flushed_at = OnceLock::new();
+        self.arena_writer.reset();
+    }
+}
+
+impl Extent {
     /// Atomically check and clear the `FLAG_INIT_FORWARD` bit.
     /// Returns `true` if the flag was set (i.e., caller should prepend ForwardInitExtent).
     pub fn take_init_forward(&self) -> bool {
@@ -436,41 +534,6 @@ impl Extent {
     pub fn flushed_at(&self) -> Option<Instant> {
         self.flushed_at.get().copied()
     }
-
-    /// Whether this extent's arena buffer has no outstanding reader `Bytes` references
-    /// and can be safely recycled. Uses `Arc::get_mut` (`Acquire` fence) rather than
-    /// `Relaxed` `Arc::strong_count` to synchronize with the last dropping reader.
-    pub fn can_recycle(&mut self) -> bool {
-        self.arena.can_recycle()
-    }
-
-    /// Reset this extent for reuse with a new identity. O(1) cost — only resets
-    /// atomics and the CRC32 hasher; arena and sparse index memory are reused
-    /// as-is (stale entries beyond `index.len` are never read).
-    ///
-    /// # Panics
-    ///
-    /// Panics if any reader [`bytes::Bytes`] slice still references this extent's
-    /// arena buffer (preventing live immutable slices from being overwritten).
-    pub fn reset(&mut self, id: ExtentId, start_offset: Offset, epoch: Epoch) {
-        self.arena.reset();
-        self.id = id;
-        self.start_offset = start_offset;
-        self.epoch = epoch;
-        self.write_cursor.store(0, Ordering::Relaxed);
-        self.entry_count.store(0, Ordering::Relaxed);
-        self.committed_offset
-            .store(start_offset.0, Ordering::Relaxed);
-        self.limit_offset.store(LIMIT_OPEN, Ordering::Relaxed);
-        self.max_timestamp_ms.store(0, Ordering::Relaxed);
-        self.ts_monotonic.store(true, Ordering::Relaxed);
-        self.index.reset();
-        self.flags.store(FLAG_INIT_FORWARD, Ordering::Relaxed);
-        self.finalized_crc32.store(0, Ordering::Relaxed);
-        self.expected_committed_bytes
-            .store(u64::MAX, Ordering::Relaxed);
-        self.flushed_at = OnceLock::new();
-    }
 }
 
 impl std::fmt::Debug for Extent {
@@ -491,6 +554,14 @@ impl std::fmt::Debug for Extent {
                 &self.arena.committed_bytes(Ordering::Relaxed),
             )
             .field("limit_offset", &self.limit_offset.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ExtentWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtentWriter")
+            .field("extent", &self.reader)
             .finish()
     }
 }

@@ -478,7 +478,7 @@ impl ExtentNodeStore {
                             "FlushExtent: extent is not sealed (unexpected), sealing now: stream={} extent={} end_offset={}",
                             stream_id, extent_id, end_offset,
                         );
-                        ext.seal(Some(end_offset));
+                        ext.seal_at(end_offset);
                     } else {
                         // Defense-in-depth: verify local seal matches SM's offset.
                         let local_end = ext.committed_offset();
@@ -733,7 +733,7 @@ impl ExtentNodeStore {
             }
             if !ext.is_immutable() {
                 // Not yet sealed — seal with SM's authoritative offset.
-                ext.seal(Some(end_offset));
+                ext.seal_at(end_offset);
                 info!(
                     "SealCommit: sealed extent {} for stream {} at end_offset={}",
                     extent_id, stream_id, end_offset,

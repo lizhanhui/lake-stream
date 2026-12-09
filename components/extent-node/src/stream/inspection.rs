@@ -4,7 +4,7 @@ use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
 use rpc::frame::Frame;
 
 use super::{EvictedExtentMeta, Stream, StreamResourceStats, drop_extents_off_hot_path};
-use crate::extent::Extent;
+use crate::extent::{Extent, ExtentWriter};
 
 impl Stream {
     /// Whether this stream can accept appends (its last extent is active/unsealed).
@@ -217,7 +217,8 @@ impl Stream {
     /// with `id > max_sealed_extent_id` after SM's Phase 2 `SealExtentNodeCommit`
     /// finalizes `epoch` at `max_sealed_extent_id` (`CARBON-001`).
     pub fn prune_superseded_extents_in_epoch(&self, epoch: Epoch, max_sealed_extent_id: ExtentId) {
-        let removed: Vec<Extent> = {
+        let removed: Vec<ExtentWriter> = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             let mut dropped = Vec::new();
             let mut i = 0;
@@ -227,9 +228,13 @@ impl Stream {
                     && !inner.extents[i].is_flushed()
                 {
                     let ext = inner.extents.remove(i);
-                    self.flush_in_progress.pin().remove(&ext.id);
-                    self.partial_flushed_end.pin().remove(&ext.id);
-                    dropped.push(ext);
+                    let eid = ext.id;
+                    self.flush_in_progress.pin().remove(&eid);
+                    self.partial_flushed_end.pin().remove(&eid);
+                    drop(ext);
+                    if let Some(writer) = writers.remove(eid) {
+                        dropped.push(writer);
+                    }
                 } else {
                     i += 1;
                 }
@@ -331,18 +336,28 @@ impl Stream {
 
     /// Total arena bytes currently allocated by this stream (active/cached extents + pool).
     pub fn allocated_arena_bytes(&self) -> u64 {
+        let writers = self.writers.lock();
         let inner = self.inner.read();
         let active_bytes: u64 = inner.extents.iter().map(|e| e.capacity() as u64).sum();
-        let pool_bytes: u64 = inner.extent_pool.iter().map(|e| e.capacity() as u64).sum();
+        let pool_bytes: u64 = writers
+            .extent_pool
+            .iter()
+            .map(|e| e.capacity() as u64)
+            .sum();
         active_bytes + pool_bytes
     }
 
-    /// Detailed resource breakdown for this stream under a single `inner.read()`.
+    /// Detailed resource breakdown for this stream under strict `writers -> inner` lock order.
     pub fn resource_stats(&self) -> StreamResourceStats {
+        let writers = self.writers.lock();
         let inner = self.inner.read();
         let mut stats = StreamResourceStats {
-            pool_extents: inner.extent_pool.len() as u64,
-            arena_pool_bytes: inner.extent_pool.iter().map(|e| e.capacity() as u64).sum(),
+            pool_extents: writers.extent_pool.len() as u64,
+            arena_pool_bytes: writers
+                .extent_pool
+                .iter()
+                .map(|e| e.capacity() as u64)
+                .sum(),
             backpressured: inner.deferred_successor.is_some() || inner.is_s3_backpressured(),
             ..Default::default()
         };
@@ -417,6 +432,7 @@ impl Stream {
         expected_epoch: Option<Epoch>,
     ) -> Option<bool> {
         let (outcome, to_drop) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             let ext = inner.extents.iter().find(|e| e.id == extent_id)?;
             if let Some(expected) = expected_epoch
@@ -425,7 +441,7 @@ impl Stream {
                 return Some(false);
             }
             ext.mark_flushed();
-            let to_drop = inner.evict_oldest_extents(self.id);
+            let to_drop = inner.evict_oldest_extents(&mut writers, self.id);
             (Some(true), to_drop)
         };
         drop_extents_off_hot_path(to_drop);
@@ -444,6 +460,7 @@ impl Stream {
         }
         let now = Instant::now();
         let (evicted_count, to_drop) = {
+            let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             if inner.storage_class != StorageClass::S3 {
                 return 0;
@@ -460,13 +477,14 @@ impl Stream {
                     break;
                 }
                 let evicted = inner.extents.remove(0);
+                let evicted_id = evicted.id;
                 let start_offset = evicted.start_offset.0;
                 let end_offset = evicted.readable_end_offset().0;
                 let (first_timestamp_ms, max_timestamp_ms) =
                     evicted.timestamp_bounds().unwrap_or((0, 0));
                 inner.insert_evicted_meta(
                     EvictedExtentMeta {
-                        extent_id: evicted.id,
+                        extent_id: evicted_id,
                         start_offset,
                         end_offset,
                         first_timestamp_ms,
@@ -474,12 +492,15 @@ impl Stream {
                     },
                     evicted.epoch,
                 );
-                dropped.push(evicted);
+                drop(evicted);
+                if let Some(writer) = writers.remove(evicted_id) {
+                    dropped.push(writer);
+                }
             }
             let evicted_count = dropped.len();
             // If we reclaimed idle flushed extents, also release idle pooled arenas.
             if evicted_count > 0 {
-                dropped.extend(inner.extent_pool.drain(..));
+                dropped.extend(writers.extent_pool.drain(..));
             }
             (evicted_count, dropped)
         };
