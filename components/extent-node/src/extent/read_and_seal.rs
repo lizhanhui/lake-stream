@@ -1,14 +1,10 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{ExtentState, Offset, StreamRecord};
 
-use super::{
-    ENTRY_HEADER_SIZE, Extent, FLAG_CHECKSUM_RECEIVED, LIMIT_OPEN, OwnedArenaSlice,
-    decode_entry_header,
-};
+use super::{ENTRY_HEADER_SIZE, Extent, FLAG_CHECKSUM_RECEIVED, LIMIT_OPEN, decode_entry_header};
 
 impl Extent {
     /// Resolve a logical `offset` within `[start_offset, readable_end_offset)` to
@@ -22,7 +18,8 @@ impl Extent {
         if offset.0 < self.start_offset.0 || offset.0 >= readable_end {
             return None;
         }
-        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len();
         let idx_len = self.index.len();
         let target_rel = u32::try_from(offset.0 - self.start_offset.0).ok()?;
         let span_idx = self.index.floor_span(target_rel, idx_len)?;
@@ -30,9 +27,6 @@ impl Extent {
 
         let mut pos = anchor_byte_pos as usize;
         let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
-        // SAFETY: `committed_bytes <= self.capacity` and Acquire load on `committed_bytes`
-        // synchronizes with writer's Release store after arena copy.
-        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
 
         while pos + ENTRY_HEADER_SIZE <= committed_bytes && cur_offset < readable_end {
             let (payload_len, _ts, span) = decode_entry_header(&arena[pos..]);
@@ -64,7 +58,8 @@ impl Extent {
             return Some((self.start_offset.0, 0));
         }
         let committed_offset = self.committed_offset.load(Ordering::Acquire);
-        let committed_bytes = self.committed_bytes.load(Ordering::Acquire);
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len() as u64;
         if end_offset >= committed_offset {
             return Some((committed_offset, committed_bytes));
         }
@@ -76,8 +71,7 @@ impl Extent {
 
         let mut pos = anchor_byte_pos as usize;
         let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
-        let cb = committed_bytes as usize;
-        let arena = unsafe { std::slice::from_raw_parts(self.buf, cb) };
+        let cb = arena.len();
 
         while pos + ENTRY_HEADER_SIZE <= cb && cur_offset < end_offset {
             let (payload_len, _ts, span) = decode_entry_header(&arena[pos..]);
@@ -106,7 +100,8 @@ impl Extent {
     /// Read up to `max_entries` entries starting from `(start_byte_pos, base_offset)`,
     /// strictly bounded by `max_offset` (exclusive; `0` = extent's `readable_end_offset`).
     ///
-    /// Returns zero-copy `StreamRecord`s referencing the arena buffer.
+    /// Returns zero-copy `StreamRecord`s referencing only the committed `[start..committed_byte_pos)`
+    /// arena prefix (never materializing `&[u8]` over uninitialized or concurrently-written bytes).
     pub fn read_records(
         &self,
         start_byte_pos: u64,
@@ -119,22 +114,26 @@ impl Extent {
         } else {
             self.readable_end_offset().0
         };
-        let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
-        let mut pos = start_byte_pos as usize;
+        let committed_byte_pos = self.arena.committed_bytes(Ordering::Acquire) as usize;
+        let start_pos = start_byte_pos as usize;
+        let mut pos = start_pos;
         let mut cur_offset = base_offset.0;
 
-        if max_entries == 0 || pos >= committed_byte_pos || cur_offset >= effective_end {
+        if max_entries == 0 || start_pos >= committed_byte_pos || cur_offset >= effective_end {
             return Ok(Vec::new());
         }
 
         let mut result = Vec::with_capacity((max_entries as usize).min(1024));
-        let arena = self.arena_as_bytes();
+        let committed_window = self
+            .arena
+            .committed_owned_slice(start_pos, committed_byte_pos - start_pos);
 
         for _ in 0..max_entries {
             if pos + ENTRY_HEADER_SIZE > committed_byte_pos || cur_offset >= effective_end {
                 break;
             }
-            let (len, timestamp_ms, offset_span) = decode_entry_header(&arena[pos..]);
+            let rel = pos - start_pos;
+            let (len, timestamp_ms, offset_span) = decode_entry_header(&committed_window[rel..]);
             let next_offset = cur_offset.saturating_add(offset_span as u64);
             if next_offset > effective_end {
                 break;
@@ -149,7 +148,8 @@ impl Extent {
                 offset: Offset(cur_offset),
                 offset_span,
                 timestamp_ms,
-                payload: arena.slice(payload_start..payload_end),
+                payload: committed_window
+                    .slice((payload_start - start_pos)..(payload_end - start_pos)),
             });
             pos = payload_end;
             cur_offset = next_offset;
@@ -178,14 +178,14 @@ impl Extent {
         } else {
             self.readable_end_offset().0
         };
-        let committed_byte_pos = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let arena = self.arena.committed_slice();
+        let committed_byte_pos = arena.len();
         let start_pos = start_byte_pos as usize;
         let mut cur_offset = base_offset.0;
         if max_entries == 0 || start_pos >= committed_byte_pos || cur_offset >= effective_end {
             return (0, 0, Bytes::new());
         }
 
-        let arena = self.arena_as_bytes();
         let mut pos = start_pos;
         let mut emitted = 0u32;
         let mut payload_bytes = 0u64;
@@ -216,7 +216,8 @@ impl Extent {
         if emitted == 0 {
             (0, 0, Bytes::new())
         } else {
-            (emitted, payload_bytes, arena.slice(start_pos..pos))
+            let slice = self.arena.committed_owned_slice(start_pos, pos - start_pos);
+            (emitted, payload_bytes, slice)
         }
     }
 
@@ -235,7 +236,8 @@ impl Extent {
     /// Helper used only by `Extent::read(byte_pos, ...)` test wrapper to find the
     /// logical offset corresponding to `byte_pos`.
     pub(super) fn offset_at_byte_pos(&self, target_byte_pos: u64) -> Option<Offset> {
-        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len();
         let target = target_byte_pos as usize;
         if target >= committed_bytes {
             return None;
@@ -260,7 +262,6 @@ impl Extent {
         let (anchor_rel, anchor_bp) = self.index.offset_entry(span_idx);
         let mut pos = anchor_bp as usize;
         let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
-        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
         while pos < target && pos + ENTRY_HEADER_SIZE <= committed_bytes {
             let (len, _ts, span) = decode_entry_header(&arena[pos..]);
             pos += ENTRY_HEADER_SIZE + len;
@@ -280,11 +281,11 @@ impl Extent {
         if readable_end <= self.start_offset.0 {
             return None;
         }
-        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len();
         if committed_bytes < ENTRY_HEADER_SIZE {
             return None;
         }
-        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
         let (_, first_ts, first_span) = decode_entry_header(&arena[0..]);
         // If even entry 0 extends past `readable_end`, there are zero complete
         // entries in `[start_offset, readable_end)`.
@@ -366,7 +367,8 @@ impl Extent {
             return None;
         }
 
-        let committed_bytes = self.committed_bytes.load(Ordering::Acquire) as usize;
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len();
         let idx_len = self.index.len();
         if idx_len == 0 || committed_bytes < ENTRY_HEADER_SIZE {
             return None;
@@ -377,7 +379,6 @@ impl Extent {
         let first_span = self.index.floor_span(lo_rel, idx_len)?;
         let last_span = self.index.floor_span(last_rel, idx_len)?;
 
-        let arena = unsafe { std::slice::from_raw_parts(self.buf, committed_bytes) };
         let monotonic = self.ts_monotonic.load(Ordering::Acquire);
         let mut span_idx = first_span;
         while let Some(candidate_span) = self
@@ -424,25 +425,14 @@ impl Extent {
         None
     }
 
-    /// Create a `Bytes` view of the entire arena buffer.
-    pub(super) fn arena_as_bytes(&self) -> Bytes {
-        let arena = Arc::clone(&self.arena);
-        let ptr = arena.ptr.as_ptr() as *const u8;
-        let len = arena.capacity;
-        Bytes::from_owner(OwnedArenaSlice {
-            _arena: arena,
-            ptr,
-            len,
-        })
-    }
-
     /// Seal this extent by setting `limit_offset` to the maximum exclusive logical
     /// offset it will accept.
     ///
     /// - If `committed_offset` is `Some(offset)` (SM/secondary path): seals at
     ///   `offset.max(self.start_offset.0)`.
-    /// - If `None` (primary path, all writers drained): seals at the current
-    ///   `committed_offset` and finalizes the incremental CRC32.
+    /// - If `None` (primary path): seals at the current `committed_offset` under
+    ///   `writer_lock` and finalizes the incremental CRC32 atomically with respect
+    ///   to any concurrent append/replicate calls.
     pub fn seal(&self, committed_offset: Option<u64>) -> u64 {
         if let Some(offset) = committed_offset {
             let target = offset.max(self.start_offset.0);
@@ -456,10 +446,11 @@ impl Extent {
                 Err(existing) => existing,
             }
         } else {
-            let preliminary = self.committed_offset.load(Ordering::Acquire);
+            let writer = self.arena.lock_writer();
+            let final_offset = self.committed_offset.load(Ordering::Acquire);
             match self.limit_offset.compare_exchange(
                 LIMIT_OPEN,
-                preliminary,
+                final_offset,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
@@ -467,12 +458,8 @@ impl Extent {
                 Err(existing) => return existing,
             }
 
-            let final_offset = self.committed_offset.load(Ordering::Acquire);
-            if final_offset > preliminary {
-                self.limit_offset.store(final_offset, Ordering::Release);
-            }
-
-            self.finalize_crc32();
+            let crc = writer.hasher().clone().finalize();
+            self.finalized_crc32.store(crc, Ordering::Release);
             final_offset
         }
     }
@@ -512,12 +499,6 @@ impl Extent {
         Some(crc)
     }
 
-    /// Finalize the incremental CRC32 hasher and store the result.
-    pub(super) fn finalize_crc32(&self) {
-        let crc = unsafe { (*self.hasher.get()).clone().finalize() };
-        self.finalized_crc32.store(crc, Ordering::Release);
-    }
-
     /// Store the primary's CRC32 checksum and committed byte count from a
     /// `ForwardChecksum` frame.
     pub fn store_primary_checksum_with_bytes(&self, crc32: u32, committed_bytes: u64) {
@@ -530,10 +511,7 @@ impl Extent {
 
     /// Attempt to verify the CRC32 checksum against the primary's value.
     pub fn try_verify_checksum(&self) -> Option<bool> {
-        let _replication_guard = self
-            .replication_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let writer = self.arena.lock_writer();
 
         let flags = self.flags.load(Ordering::Acquire);
         if flags & FLAG_CHECKSUM_RECEIVED == 0 {
@@ -547,7 +525,7 @@ impl Extent {
             if expected_bytes == u64::MAX {
                 return None;
             }
-            let local_bytes = self.committed_bytes.load(Ordering::Acquire);
+            let local_bytes = writer.committed_bytes();
             if local_bytes < expected_bytes {
                 return None;
             }
@@ -565,12 +543,12 @@ impl Extent {
             return None;
         }
 
-        let local_crc = unsafe { (*self.hasher.get()).clone().finalize() };
+        let local_crc = writer.hasher().clone().finalize();
         let primary_crc = self.finalized_crc32.load(Ordering::Acquire);
         Some(local_crc == primary_crc)
     }
 
-    /// The extent state (Active or Sealed).
+    /// The extent state (Mutable or Immutable).
     pub fn state(&self) -> ExtentState {
         if self.is_immutable() {
             ExtentState::Immutable
@@ -642,13 +620,15 @@ impl Extent {
     }
 
     /// Return a contiguous `Bytes` view of all externally readable entry data in the arena.
-    /// Respects any downward seal-offset correction (WAS §4.3.2).
+    /// Respects any downward seal-offset correction (WAS §4.3.2) and never aliases
+    /// uninitialized or concurrently-written tail bytes.
     pub fn committed_data(&self) -> Bytes {
         let committed = self.committed_offset.load(Ordering::Acquire);
+        let committed_bytes = self.arena.committed_bytes(Ordering::Acquire) as usize;
         let limit = self.limit_offset.load(Ordering::Acquire);
         let cb = if limit != LIMIT_OPEN && limit < committed {
             match self.byte_end_for_offset(limit) {
-                Some(bp) => bp as usize,
+                Some(bp) => (bp as usize).min(committed_bytes),
                 None => {
                     log::error!(
                         "Extent::committed_data: byte_end_for_offset({}) returned None for extent={} (start={}, committed={}); failing closed",
@@ -665,12 +645,11 @@ impl Extent {
                 }
             }
         } else {
-            self.committed_bytes.load(Ordering::Acquire) as usize
+            committed_bytes
         };
         if cb == 0 {
             return Bytes::new();
         }
-        let arena = self.arena_as_bytes();
-        arena.slice(0..cb)
+        self.arena.committed_owned_slice(0, cb)
     }
 }

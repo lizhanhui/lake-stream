@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use client::StreamClient;
@@ -14,34 +13,32 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Resolve local S3 endpoint and region overrides when `AWS_ENDPOINT_URL` is not
+/// explicitly configured in the environment. Never mutates process env vars.
+pub(crate) fn s3_test_endpoint_and_region() -> (String, String) {
+    let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some();
+    if !explicit_s3 {
+        let region = std::env::var("AWS_REGION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var("AWS_DEFAULT_REGION")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| "us-east-1".to_string());
+        ("http://127.0.0.1:9000".to_string(), region)
+    } else {
+        (String::new(), String::new())
+    }
+}
+
 /// Default to a local S3 endpoint (`http://127.0.0.1:9000`, path-style, bucket
 /// `lake-stream-test`) when `AWS_ENDPOINT_URL` is not explicitly configured in the
 /// environment. Credentials are supplied via environment variables
 /// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or standard cloud credential providers.
 pub(crate) fn s3_test_config() -> (String, String, bool) {
-    static USING_LOCAL_DEFAULTS: OnceLock<bool> = OnceLock::new();
-    let using_local_defaults = *USING_LOCAL_DEFAULTS.get_or_init(|| {
-        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some();
-        if !explicit_s3 {
-            // SAFETY: All tests in this integration binary are `#[serial]`, and this runs once
-            // before any ExtentNode or S3Client is constructed.
-            unsafe {
-                std::env::set_var("AWS_ENDPOINT_URL", "http://127.0.0.1:9000");
-                if std::env::var_os("AWS_REGION").is_none() {
-                    std::env::set_var("AWS_REGION", "us-east-1");
-                }
-                if std::env::var_os("AWS_DEFAULT_REGION").is_none() {
-                    std::env::set_var("AWS_DEFAULT_REGION", "us-east-1");
-                }
-                if std::env::var_os("AWS_S3_ADDRESSING_STYLE").is_none() {
-                    std::env::set_var("AWS_S3_ADDRESSING_STYLE", "path");
-                }
-            }
-            true
-        } else {
-            false
-        }
-    });
+    let using_local_defaults = std::env::var_os("AWS_ENDPOINT_URL").is_none();
 
     let bucket = if using_local_defaults {
         std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string())

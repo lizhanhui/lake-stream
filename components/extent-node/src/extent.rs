@@ -1,19 +1,19 @@
+mod arena;
 mod index;
 mod read_and_seal;
 #[cfg(test)]
 mod tests;
 mod write;
 
-use std::alloc::{Layout, alloc, dealloc};
-use std::cell::UnsafeCell;
-use std::ops::Deref;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub use common::types::ENTRY_HEADER_SIZE;
 use common::types::{Epoch, ExtentId, Offset};
+
+use self::arena::ExtentArena;
+use self::index::SparseExtentIndex;
 
 /// Byte interval between sparse anchors in [`SparseExtentIndex`] (4 KiB, matching
 /// Apache Kafka's default `log.index.interval.bytes`).
@@ -68,58 +68,6 @@ pub const FLAG_FLUSH_AUTHORIZED: u16 = 0x80;
 /// Phase 1 (`SealExtentNodePrepare`), preserving standalone RF=1 shutdown
 /// durability even if a newer epoch is subsequently registered on this node.
 const FLAG_STANDALONE_PRIMARY: u16 = 0x0100;
-
-/// Owns the raw heap allocation for an extent's arena buffer.
-/// Wrapped in `Arc` so that `Bytes` slices keep the buffer alive
-/// even after the `Extent` is dropped.
-struct ArenaBuffer {
-    ptr: NonNull<u8>,
-    capacity: u32,
-    layout: Layout,
-}
-
-// SAFETY: The raw allocation is exclusively managed by ArenaBuffer via Arc.
-// No aliased mutable access is possible once shared.
-unsafe impl Send for ArenaBuffer {}
-unsafe impl Sync for ArenaBuffer {}
-
-impl Drop for ArenaBuffer {
-    fn drop(&mut self) {
-        // SAFETY: ptr and layout were produced by alloc() in Extent::with_capacity_and_budget().
-        unsafe {
-            dealloc(self.ptr.as_ptr(), self.layout);
-        }
-    }
-}
-
-/// A reference-counted slice into an `ArenaBuffer`.
-/// Implements `Deref<Target=[u8]>` so it can be passed to `Bytes::from_owner()`.
-struct OwnedArenaSlice {
-    _arena: Arc<ArenaBuffer>,
-    ptr: *const u8,
-    len: u32,
-}
-
-// SAFETY: The underlying memory is owned by Arc<ArenaBuffer> which is Send+Sync.
-// The ptr/len describe an immutable view into that allocation.
-unsafe impl Send for OwnedArenaSlice {}
-unsafe impl Sync for OwnedArenaSlice {}
-
-impl Deref for OwnedArenaSlice {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        // SAFETY: ptr is valid for len bytes as long as _arena is alive,
-        // and _arena is kept alive by the Arc clone in this struct.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
-    }
-}
-
-impl AsRef<[u8]> for OwnedArenaSlice {
-    fn as_ref(&self) -> &[u8] {
-        self.deref()
-    }
-}
 
 /// Result of a single-entry append: base logical offset, offset span, byte
 /// position within the arena, and stored timestamp (`LogAppendTime` or `CreateTime`).
@@ -230,8 +178,6 @@ impl Drop for ArenaReservation {
     }
 }
 
-use self::index::SparseExtentIndex;
-
 /// Decode a 16-byte universal entry header `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE]`.
 #[inline(always)]
 pub fn decode_entry_header(header: &[u8]) -> (usize, u64, u32) {
@@ -258,13 +204,13 @@ pub fn encode_entry_header(
     header
 }
 
-/// A lock-free extent backed by a pre-allocated contiguous memory arena.
+/// A lock-free-read extent backed by a pre-allocated contiguous memory arena.
 ///
 /// # Memory Layout (Universal 16-Byte Entry Header)
 ///
 /// ```text
 ///   ┌─────────────────────────────────────────────────────────────────────┐
-///   │  buf: pre-allocated contiguous arena (configurable size)            │
+///   │  arena: pre-allocated contiguous buffer (configurable size)         │
 ///   │                                                                     │
 ///   │  [len|ts|span|payload][len|ts|span|payload][...][   free space   ]  │
 ///   │  ^                                         ^                        │
@@ -275,6 +221,11 @@ pub fn encode_entry_header(
 /// Each entry is stored as `[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]`
 /// (`ENTRY_HEADER_SIZE = 16`). This identical format is shared by `AppendBatch`,
 /// `Extent` arenas, `ForwardBatch`, `ReadResp`, and S3 SST Data Blocks.
+///
+/// Reads are 100% lock-free against `[0..committed_bytes)`. Writes and CRC32
+/// finalization serialize through `writer_lock` (`parking_lot::Mutex<Hasher>`,
+/// ~5–8 ns uncontended), making `Extent` automatically `Send + Sync` with no
+/// unsafe trait impls.
 pub struct Extent {
     pub id: ExtentId,
 
@@ -284,29 +235,22 @@ pub struct Extent {
     /// Used by `report_extents` to filter extents by epoch during SM recovery.
     pub epoch: Epoch,
 
-    /// Reference-counted arena buffer. Shared with any outstanding `Bytes`
-    /// slices, so the memory is not freed until all readers are done.
-    arena: Arc<ArenaBuffer>,
-
-    /// Derived write pointer into the arena (for append writes).
-    buf: *mut u8,
+    /// Encapsulated demand-paged arena buffer, `committed_bytes` frontier, and
+    /// serialized `writer_lock` + incremental CRC32 hasher.
+    arena: ExtentArena,
 
     /// Total capacity of the arena in bytes.
     capacity: u32,
 
-    /// Byte position of the next free slot. Updated by the single active writer.
+    /// Byte position of the next free slot. Updated under `arena.lock_writer()`.
     write_cursor: AtomicU64,
 
-    /// Number of stored entries appended. Updated by the single active writer.
+    /// Number of stored entries appended. Updated under `arena.lock_writer()`.
     entry_count: AtomicU64,
 
     /// Committed logical end offset (exclusive): `start_offset + sum(offset_span)`.
     /// All offsets in `[start_offset, committed_offset)` are fully written and indexed.
     committed_offset: AtomicU64,
-
-    /// Committed byte position: contiguous byte frontier.
-    /// Byte offset up to which all entries are fully written.
-    committed_bytes: AtomicU64,
 
     /// Sealed exclusive logical end offset for this extent.
     ///
@@ -314,7 +258,7 @@ pub struct Extent {
     /// - Any other value `L`: extent is **sealed** at exclusive logical offset `L`
     ///   (always on an exact entry boundary). Appends fitting within `[start_offset, L)`
     ///   are still accepted (late forwarded writes within the primary's committed range);
-    ///   appends reaching or exceeding `L` are rejected with `ExtentSealed`.
+    ///   appends reaching or exceeding `L` are rejected with `ExtentImmutable`.
     limit_offset: AtomicU64,
 
     /// Maximum entry timestamp observed across all committed entries (`0` when empty).
@@ -327,14 +271,8 @@ pub struct Extent {
     /// timestamps to arena byte positions.
     index: SparseExtentIndex,
 
-    /// Bitmap of extent lifecycle flags (AtomicU16).
+    /// Bitmap of extent lifecycle flags (`AtomicU16`).
     flags: AtomicU16,
-
-    /// Serializes validation and mutation for Forward frames.
-    replication_lock: Mutex<()>,
-
-    /// Incremental CRC32 hasher.
-    hasher: UnsafeCell<crc32fast::Hasher>,
 
     /// Finalized CRC32 checksum.
     finalized_crc32: AtomicU32,
@@ -348,12 +286,6 @@ pub struct Extent {
     /// Optional RAII reservation against the node-level [`ArenaBudget`].
     _budget_reservation: Option<ArenaReservation>,
 }
-
-// SAFETY: The raw write pointer `buf` is derived from Arc<ArenaBuffer> and only
-// used for non-overlapping writes mediated by atomic cursors. The ArenaBuffer
-// itself is Send+Sync, and all concurrent access is bounded by atomic cursors.
-unsafe impl Send for Extent {}
-unsafe impl Sync for Extent {}
 
 impl Extent {
     /// Create a new active extent with the specified capacity in bytes.
@@ -369,23 +301,7 @@ impl Extent {
         epoch: Epoch,
         reservation: Option<ArenaReservation>,
     ) -> Self {
-        assert!(
-            capacity >= MIN_ENTRY_SIZE,
-            "extent capacity ({capacity}) must be >= MIN_ENTRY_SIZE ({MIN_ENTRY_SIZE})"
-        );
-        let layout = Layout::from_size_align(capacity as usize, 8).expect("invalid layout");
-        // SAFETY: layout is valid and guaranteed non-zero by the assertion above.
-        let ptr = unsafe { alloc(layout) };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-
-        let arena = Arc::new(ArenaBuffer {
-            ptr: NonNull::new(ptr).unwrap(),
-            capacity,
-            layout,
-        });
-        let buf = arena.ptr.as_ptr();
+        let arena = ExtentArena::allocate(capacity);
         let index = SparseExtentIndex::new(capacity);
 
         Self {
@@ -393,19 +309,15 @@ impl Extent {
             start_offset,
             epoch,
             arena,
-            buf,
             capacity,
             write_cursor: AtomicU64::new(0),
             entry_count: AtomicU64::new(0),
             committed_offset: AtomicU64::new(start_offset.0),
-            committed_bytes: AtomicU64::new(0),
             limit_offset: AtomicU64::new(LIMIT_OPEN),
             max_timestamp_ms: AtomicU64::new(0),
             ts_monotonic: AtomicBool::new(true),
             index,
             flags: AtomicU16::new(FLAG_INIT_FORWARD),
-            replication_lock: Mutex::new(()),
-            hasher: UnsafeCell::new(crc32fast::Hasher::new()),
             finalized_crc32: AtomicU32::new(0),
             expected_committed_bytes: AtomicU64::new(u64::MAX),
             flushed_at: OnceLock::new(),
@@ -525,16 +437,23 @@ impl Extent {
         self.flushed_at.get().copied()
     }
 
-    /// Whether this extent's arena buffer has no outstanding reader references
-    /// and can be safely recycled.
-    pub fn can_recycle(&self) -> bool {
-        Arc::strong_count(&self.arena) == 1
+    /// Whether this extent's arena buffer has no outstanding reader `Bytes` references
+    /// and can be safely recycled. Uses `Arc::get_mut` (`Acquire` fence) rather than
+    /// `Relaxed` `Arc::strong_count` to synchronize with the last dropping reader.
+    pub fn can_recycle(&mut self) -> bool {
+        self.arena.can_recycle()
     }
 
-    /// Reset this extent for reuse with a new identity. O(1) cost — only
-    /// resets atomics and the CRC32 hasher; arena and sparse index memory are reused
+    /// Reset this extent for reuse with a new identity. O(1) cost — only resets
+    /// atomics and the CRC32 hasher; arena and sparse index memory are reused
     /// as-is (stale entries beyond `index.len` are never read).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any reader [`bytes::Bytes`] slice still references this extent's
+    /// arena buffer (preventing live immutable slices from being overwritten).
     pub fn reset(&mut self, id: ExtentId, start_offset: Offset, epoch: Epoch) {
+        self.arena.reset();
         self.id = id;
         self.start_offset = start_offset;
         self.epoch = epoch;
@@ -542,7 +461,6 @@ impl Extent {
         self.entry_count.store(0, Ordering::Relaxed);
         self.committed_offset
             .store(start_offset.0, Ordering::Relaxed);
-        self.committed_bytes.store(0, Ordering::Relaxed);
         self.limit_offset.store(LIMIT_OPEN, Ordering::Relaxed);
         self.max_timestamp_ms.store(0, Ordering::Relaxed);
         self.ts_monotonic.store(true, Ordering::Relaxed);
@@ -552,10 +470,6 @@ impl Extent {
         self.expected_committed_bytes
             .store(u64::MAX, Ordering::Relaxed);
         self.flushed_at = OnceLock::new();
-        // SAFETY: exclusive access via &mut self — no concurrent readers/writers.
-        unsafe {
-            *self.hasher.get() = crc32fast::Hasher::new();
-        }
     }
 }
 
@@ -574,7 +488,7 @@ impl std::fmt::Debug for Extent {
             )
             .field(
                 "committed_bytes",
-                &self.committed_bytes.load(Ordering::Relaxed),
+                &self.arena.committed_bytes(Ordering::Relaxed),
             )
             .field("limit_offset", &self.limit_offset.load(Ordering::Relaxed))
             .finish()

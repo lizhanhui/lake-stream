@@ -413,20 +413,28 @@ fn build_object_store(
                 .with_client_options(client_options)
                 .with_retry(retry_config);
 
-            // Inspect explicit S3 endpoint env vars so we can:
+            if !config.s3_region.is_empty() {
+                builder = builder.with_region(&config.s3_region);
+            }
+
+            // Prefer explicit `config.s3_endpoint`, falling back to standard S3 endpoint env vars:
             // 1) enable plain HTTP automatically for local `http://` endpoints (MinIO/Silo),
             // 2) prepend `{bucket}.` when virtual-hosted style is enabled (Tencent COS).
-            let env_endpoint = std::env::var("AWS_ENDPOINT_URL_S3")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    std::env::var("AWS_ENDPOINT_URL")
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                })
-                .or_else(|| std::env::var("AWS_ENDPOINT").ok().filter(|v| !v.is_empty()));
+            let effective_endpoint = if !config.s3_endpoint.is_empty() {
+                Some(config.s3_endpoint.clone())
+            } else {
+                std::env::var("AWS_ENDPOINT_URL_S3")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        std::env::var("AWS_ENDPOINT_URL")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                    })
+                    .or_else(|| std::env::var("AWS_ENDPOINT").ok().filter(|v| !v.is_empty()))
+            };
 
-            if let Some(ep) = env_endpoint {
+            if let Some(ep) = effective_endpoint {
                 if ep.starts_with("http://") {
                     builder = builder.with_allow_http(true);
                 }

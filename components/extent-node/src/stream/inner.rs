@@ -259,7 +259,7 @@ impl StreamInner {
             if is_s3 && !self.extents[0].is_flushed() {
                 break;
             }
-            let evicted = self.extents.remove(0);
+            let mut evicted = self.extents.remove(0);
             if is_s3 && evicted.is_flushed() {
                 let start_offset = evicted.start_offset.0;
                 let end_offset = evicted.readable_end_offset().0;

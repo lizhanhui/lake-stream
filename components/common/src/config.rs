@@ -193,6 +193,14 @@ pub struct ExtentNodeConfig {
     /// `object_store_url = "s3://{s3_bucket}"`). Defaults to empty.
     pub s3_bucket: String,
 
+    /// Optional explicit S3 endpoint URL (overrides `AWS_ENDPOINT_URL_S3` /
+    /// `AWS_ENDPOINT_URL` / `AWS_ENDPOINT` env vars when non-empty).
+    pub s3_endpoint: String,
+
+    /// Optional explicit S3 region (overrides `AWS_REGION` / `AWS_DEFAULT_REGION`
+    /// env vars when non-empty).
+    pub s3_region: String,
+
     /// Use path-style S3 addressing (s3.amazonaws.com/bucket/key instead of
     /// bucket.s3.amazonaws.com/key). Set to true for AWS S3; false for COS and
     /// most other S3-compatible services that require virtual-hosted style.
@@ -321,6 +329,8 @@ impl Default for ExtentNodeConfig {
             worker_cores: Vec::new(),
             object_store_url: String::new(),
             s3_bucket: String::new(),
+            s3_endpoint: String::new(),
+            s3_region: String::new(),
             s3_path_style: false,
             s3_namespace: "default".to_string(),
             s3_compression: "none".to_string(),

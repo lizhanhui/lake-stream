@@ -730,3 +730,135 @@ fn timestamp_bounds_up_to_straddling_multi_offset_entry() {
     assert_eq!(ext_mono.timestamp_bounds_up_to(15), Some((1000, 1000)));
     assert_eq!(ext_mono.timestamp_bounds_up_to(20), Some((1000, 5000)));
 }
+
+#[test]
+fn concurrent_append_read_wire_slice_and_seal_soundness() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let ext = Arc::new(Extent::with_capacity(
+        ExtentId(100),
+        Offset(0),
+        512 * 1024,
+        Epoch(1),
+    ));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Spawn 2 concurrent writers racing through `&Extent::append_entry` (sound via `writer_lock`).
+    let mut writers = Vec::new();
+    for tid in 0u8..2 {
+        let ext_w = Arc::clone(&ext);
+        writers.push(thread::spawn(move || {
+            for seq in 0u32..400 {
+                let mut payload = vec![tid.wrapping_add((seq & 0xff) as u8); 48];
+                payload[0] = tid;
+                payload[1..5].copy_from_slice(&seq.to_be_bytes());
+                match ext_w.append_entry(Bytes::from(payload), 1, 1000 + seq as u64) {
+                    Ok(_) => {}
+                    Err(_) => break, // sealed mid-way
+                }
+            }
+        }));
+    }
+
+    // Spawn 2 concurrent lock-free readers calling `read_records`, `read_wire_slice`, and `committed_data`.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let ext_r = Arc::clone(&ext);
+        let done_r = Arc::clone(&done);
+        readers.push(thread::spawn(move || {
+            while !done_r.load(Ordering::Acquire) {
+                let records = ext_r.read_records(0, Offset(0), 0, 64).unwrap();
+                for rec in &records {
+                    assert_eq!(rec.payload.len(), 48);
+                    let tid = rec.payload[0];
+                    let seq = u32::from_be_bytes([
+                        rec.payload[1],
+                        rec.payload[2],
+                        rec.payload[3],
+                        rec.payload[4],
+                    ]);
+                    let fill = tid.wrapping_add((seq & 0xff) as u8);
+                    assert!(rec.payload[5..].iter().all(|&b| b == fill));
+                }
+                let (cnt, _, wire) = ext_r.read_wire_slice(0, Offset(0), 0, 64, 16 * 1024);
+                assert_eq!(wire.len(), cnt as usize * (ENTRY_HEADER_SIZE + 48));
+                let snap = ext_r.committed_data();
+                assert_eq!(snap.len() % (ENTRY_HEADER_SIZE + 48), 0);
+            }
+        }));
+    }
+
+    // Seal concurrently with active writers and readers.
+    thread::sleep(std::time::Duration::from_millis(2));
+    let sealed_end = ext.seal(None);
+
+    for w in writers {
+        w.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    assert_eq!(ext.readable_end_offset().0, sealed_end);
+    let data = ext.committed_data();
+    assert_eq!(data.len(), sealed_end as usize * (ENTRY_HEADER_SIZE + 48));
+    assert_eq!(ext.finalized_crc32(), Some(crc32fast::hash(&data)));
+}
+
+#[test]
+fn can_recycle_tracks_live_owned_arena_slices() {
+    let mut ext = Extent::with_capacity(ExtentId(101), Offset(0), 4096, Epoch(1));
+    assert!(ext.can_recycle());
+
+    let res = ext
+        .append_entry(Bytes::from_static(b"zero-copy-payload"), 1, 1000)
+        .unwrap();
+    assert!(ext.can_recycle());
+
+    // 1. Holding `committed_data()` blocks recycling.
+    let snap = ext.committed_data();
+    assert!(!ext.can_recycle());
+    drop(snap);
+    assert!(ext.can_recycle());
+
+    // 2. Holding a payload from `read_records()` blocks recycling.
+    let recs = ext.read_records(0, Offset(0), 0, 10).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].payload.as_ref(), b"zero-copy-payload");
+    assert!(!ext.can_recycle());
+    drop(recs);
+    assert!(ext.can_recycle());
+
+    // 3. Holding a wire slice from `read_wire_slice()` or `committed_slice()` blocks recycling.
+    let (cnt, _, wire) = ext.read_wire_slice(0, Offset(0), 0, 10, 4096);
+    assert_eq!(cnt, 1);
+    let sub = ext.committed_slice(res.byte_pos, res.byte_pos + ENTRY_HEADER_SIZE as u64 + 17);
+    assert!(!ext.can_recycle());
+    drop(wire);
+    assert!(!ext.can_recycle());
+    drop(sub);
+    assert!(ext.can_recycle());
+
+    // Once all slices are dropped, reset succeeds and arena can be reused cleanly.
+    ext.reset(ExtentId(102), Offset(50), Epoch(2));
+    assert_eq!(ext.id, ExtentId(102));
+    assert_eq!(ext.start_offset, Offset(50));
+    assert_eq!(ext.committed_data().len(), 0);
+    ext.append_entry(Bytes::from_static(b"reused"), 1, 2000)
+        .unwrap();
+    let recs = ext.read_records(0, Offset(50), 0, 10).unwrap();
+    assert_eq!(recs[0].payload.as_ref(), b"reused");
+}
+
+#[test]
+#[should_panic(expected = "cannot reset Extent while outstanding Bytes slices reference its arena")]
+fn reset_panics_while_owned_arena_slice_is_live() {
+    let mut ext = Extent::with_capacity(ExtentId(103), Offset(0), 4096, Epoch(1));
+    ext.append_entry(Bytes::from_static(b"pinned"), 1, 1000)
+        .unwrap();
+    let _pinned = ext.committed_data();
+    ext.reset(ExtentId(104), Offset(10), Epoch(2));
+}

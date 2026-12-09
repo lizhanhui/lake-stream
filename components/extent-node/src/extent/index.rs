@@ -14,13 +14,10 @@ fn unpack_offset_entry(packed: u64) -> (u32, u32) {
 
 #[inline]
 fn zeroed_atomic_u64_pair_slice(len: usize) -> Box<[(AtomicU64, AtomicU64)]> {
-    const {
-        assert!(std::mem::size_of::<(AtomicU64, AtomicU64)>() == std::mem::size_of::<[u64; 2]>());
-        assert!(std::mem::align_of::<(AtomicU64, AtomicU64)>() == std::mem::align_of::<[u64; 2]>());
-    }
-    let raw = vec![[0u64; 2]; len].into_boxed_slice();
-    // SAFETY: `(AtomicU64, AtomicU64)` has identical size, alignment, and bit validity to `[u64; 2]`.
-    unsafe { Box::from_raw(Box::into_raw(raw) as *mut [(AtomicU64, AtomicU64)]) }
+    (0..len)
+        .map(|_| (AtomicU64::new(0), AtomicU64::new(0)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 /// Heap-allocated, lock-free 4 KiB byte-sparse dual index backing an [`Extent`].
