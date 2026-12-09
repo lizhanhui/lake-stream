@@ -272,7 +272,7 @@ impl S3Client {
                     })?;
                 Ok(data.into())
             }
-            Err(e) if is_http_416_invalid_range(&e) => self.get_object(key).await,
+            Err(e) if should_fallback_suffix_to_full_get(&e) => self.get_object(key).await,
             Err(e) => Err(GetFailedSnafu {
                 key: key.to_string(),
             }
@@ -315,12 +315,21 @@ impl S3Client {
 }
 
 /// Detect HTTP 416 `Range Not Satisfiable` / S3 `InvalidRange` wrapped in `object_store::Error`.
-fn is_http_416_invalid_range(err: &object_store::Error) -> bool {
+/// Returns `true` when an S3-compatible store rejects or returns a non-206 full response for an
+/// oversized suffix range (`Range: bytes=-N` where `N >= object_size`):
+/// - MinIO / Silo return HTTP `416 Range Not Satisfiable` / `InvalidRange`.
+/// - Tencent COS returns HTTP `200 OK` with the full object, which `object_store` rejects with
+///   `GetResultError::NotPartial` (`"Received non-partial response when range requested"`).
+fn should_fallback_suffix_to_full_get(err: &object_store::Error) -> bool {
     if !matches!(err, object_store::Error::Generic { .. }) {
         return false;
     }
     let msg = err.to_string();
-    msg.contains("416") || msg.contains("Range Not Satisfiable") || msg.contains("InvalidRange")
+    msg.contains("416")
+        || msg.contains("Range Not Satisfiable")
+        || msg.contains("InvalidRange")
+        || msg.contains("non-partial response")
+        || msg.contains("Content-Range header not present")
 }
 
 /// Normalize an S3-compatible endpoint URL for virtual-hosted-style requests.
@@ -716,7 +725,7 @@ mod tests {
         PutPayload, PutResult,
     };
     use std::fmt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -754,19 +763,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let reject_oversized_with_416 = Arc::new(AtomicBool::new(false));
+        // 0 = normal 206, 1 = 416 InvalidRange (MinIO/Silo), 2 = 200 OK non-partial (Tencent COS)
+        let oversized_mode = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::new(AtomicUsize::new(0));
         let seen_ranges = Arc::new(parking_lot::Mutex::new(Vec::<Option<String>>::new()));
 
         let body_srv = body.clone();
-        let reject_flag = Arc::clone(&reject_oversized_with_416);
+        let mode_flag = Arc::clone(&oversized_mode);
         let req_cnt = Arc::clone(&request_count);
         let ranges_srv = Arc::clone(&seen_ranges);
 
         let server_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let body = body_srv.clone();
-                let reject_flag = Arc::clone(&reject_flag);
+                let mode_flag = Arc::clone(&mode_flag);
                 let req_cnt = Arc::clone(&req_cnt);
                 let ranges_srv = Arc::clone(&ranges_srv);
                 tokio::spawn(async move {
@@ -788,7 +798,8 @@ mod tests {
                         && let Some(suffix_str) = r.strip_prefix("bytes=-")
                         && let Ok(suffix_n) = suffix_str.parse::<usize>()
                     {
-                        if reject_flag.load(Ordering::Relaxed) && suffix_n > body.len() {
+                        let mode = mode_flag.load(Ordering::Relaxed);
+                        if mode == 1 && suffix_n > body.len() {
                             let err_xml = "<Error><Code>InvalidRange</Code></Error>";
                             let resp = format!(
                                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -796,6 +807,16 @@ mod tests {
                                 err_xml
                             );
                             let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        if mode == 2 && suffix_n > body.len() {
+                            // Tencent COS behavior: returns HTTP 200 OK without Content-Range.
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
                             return;
                         }
                         let start = body.len().saturating_sub(suffix_n);
@@ -837,12 +858,25 @@ mod tests {
 
         // 2. Oversized suffix rejected with HTTP 416 -> falls back cleanly to full GET.
         seen_ranges.lock().clear();
-        reject_oversized_with_416.store(true, Ordering::Relaxed);
+        oversized_mode.store(1, Ordering::Relaxed);
         let full = client
             .get_object_suffix("ns/data/1/0_1.dat", 65536)
             .await
             .unwrap();
         assert_eq!(full, body);
+        assert_eq!(
+            seen_ranges.lock().as_slice(),
+            &[Some("bytes=-65536".to_string()), None]
+        );
+
+        // 3. Oversized suffix returning HTTP 200 OK (Tencent COS) -> falls back cleanly to full GET.
+        seen_ranges.lock().clear();
+        oversized_mode.store(2, Ordering::Relaxed);
+        let full_cos = client
+            .get_object_suffix("ns/data/1/0_1.dat", 65536)
+            .await
+            .unwrap();
+        assert_eq!(full_cos, body);
         assert_eq!(
             seen_ranges.lock().as_slice(),
             &[Some("bytes=-65536".to_string()), None]
