@@ -23,14 +23,13 @@ pub(crate) async fn send_raw_frame(addr: &str, frame: Frame) -> Frame {
     framed.next().await.unwrap().unwrap()
 }
 
-/// Configure local S3 test endpoint defaults when neither `AWS_ENDPOINT_URL` nor
-/// `AWS_PROFILE` is set. Credentials are supplied via environment variables
-/// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or standard AWS credential providers.
-pub(crate) fn s3_test_config() -> (String, String, String, bool) {
+/// Configure local S3 test endpoint defaults when `AWS_ENDPOINT_URL` is not set.
+/// Credentials are supplied via environment variables (`AWS_ACCESS_KEY_ID` /
+/// `AWS_SECRET_ACCESS_KEY`) or standard cloud credential providers.
+pub(crate) fn s3_test_config() -> (String, String, bool) {
     static INIT: OnceLock<bool> = OnceLock::new();
     let using_local_defaults = *INIT.get_or_init(|| {
-        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some()
-            || std::env::var_os("AWS_PROFILE").is_some();
+        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some();
         if !explicit_s3 {
             // SAFETY: All tests in this integration binary are `#[serial]` and this runs
             // once before any ExtentNode or S3Client is constructed.
@@ -49,7 +48,6 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
         }
     });
 
-    let profile = std::env::var("AWS_PROFILE").unwrap_or_default();
     let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| {
         if using_local_defaults {
             "lake-stream-test".to_string()
@@ -65,7 +63,7 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
         .unwrap_or_default()
         .as_nanos();
     let namespace = format!("isolate-test-{nanos}");
-    (profile, bucket, namespace, path_style)
+    (bucket, namespace, path_style)
 }
 
 pub(crate) async fn ensure_s3_bucket(cfg: &ExtentNodeConfig) {
@@ -83,7 +81,7 @@ pub(crate) fn make_en_cfg(
     sm_addr: &str,
     node_id: &str,
     heartbeat_interval_ms: u32,
-    s3: Option<&(String, String, String, bool)>,
+    s3: Option<&(String, String, bool)>,
 ) -> ExtentNodeConfig {
     let mut cfg = ExtentNodeConfig {
         node_id: node_id.to_string(),
@@ -93,8 +91,7 @@ pub(crate) fn make_en_cfg(
         heartbeat_interval_ms,
         ..Default::default()
     };
-    if let Some((profile, bucket, ns, path_style)) = s3 {
-        cfg.s3_profile = profile.clone();
+    if let Some((bucket, ns, path_style)) = s3 {
         cfg.s3_bucket = bucket.clone();
         cfg.s3_namespace = ns.clone();
         cfg.s3_path_style = *path_style;

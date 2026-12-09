@@ -18,17 +18,15 @@ use tokio::time::sleep;
 use crate::support;
 
 /// Default to a local S3 endpoint (`http://127.0.0.1:9000`, path-style, bucket
-/// `lake-stream-test`) when neither `AWS_ENDPOINT_URL` nor `AWS_PROFILE` is
-/// explicitly configured in the environment. Credentials are supplied via
-/// environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or
-/// standard AWS credential providers.
+/// `lake-stream-test`) when `AWS_ENDPOINT_URL` is not explicitly configured in the
+/// environment. Credentials are supplied via environment variables
+/// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or standard cloud credential providers.
 ///
-/// Returns `(profile, bucket, namespace, path_style)`.
-pub(crate) fn s3_test_config() -> (String, String, String, bool) {
+/// Returns `(bucket, namespace, path_style)`.
+pub(crate) fn s3_test_config() -> (String, String, bool) {
     static USING_LOCAL_DEFAULTS: OnceLock<bool> = OnceLock::new();
     let using_local_defaults = *USING_LOCAL_DEFAULTS.get_or_init(|| {
-        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some()
-            || std::env::var_os("AWS_PROFILE").is_some();
+        let explicit_s3 = std::env::var_os("AWS_ENDPOINT_URL").is_some();
         if !explicit_s3 {
             // SAFETY: All tests in this integration binary are `#[serial]`, and this runs once
             // before any ExtentNode or S3Client is constructed.
@@ -50,7 +48,6 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
         }
     });
 
-    let profile = std::env::var("AWS_PROFILE").unwrap_or_default();
     let bucket = if using_local_defaults {
         std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string())
     } else {
@@ -66,7 +63,7 @@ pub(crate) fn s3_test_config() -> (String, String, String, bool) {
                 .unwrap_or(using_local_defaults)
         });
     let namespace = format!("s3-test-{}", std::process::id());
-    (profile, bucket, namespace, path_style)
+    (bucket, namespace, path_style)
 }
 
 /// Fail fast with the underlying S3 error if the endpoint, credentials, or bucket are unreachable.
@@ -99,7 +96,6 @@ pub(crate) fn sm_config_fast() -> StreamManagerConfig {
 /// EN config with S3 flush enabled.
 pub(crate) fn en_config_with_s3(
     sm_addrs: &[String],
-    profile: &str,
     bucket: &str,
     namespace: &str,
     path_style: bool,
@@ -109,7 +105,6 @@ pub(crate) fn en_config_with_s3(
         port: 0,
         stream_manager_addrs: sm_addrs.to_vec(),
         heartbeat_interval_ms: 1000,
-        s3_profile: profile.to_string(),
         s3_bucket: bucket.to_string(),
         s3_namespace: namespace.to_string(),
         s3_path_style: path_style,
@@ -119,13 +114,11 @@ pub(crate) fn en_config_with_s3(
 
 /// Create a direct S3 client for verification (outside the EN process).
 pub(crate) async fn s3_client_for_test(
-    profile: &str,
     bucket: &str,
     namespace: &str,
     path_style: bool,
 ) -> S3Client {
     let config = ExtentNodeConfig {
-        s3_profile: profile.to_string(),
         s3_bucket: bucket.to_string(),
         s3_namespace: namespace.to_string(),
         s3_path_style: path_style,
@@ -159,7 +152,6 @@ pub(crate) async fn wait_for_flushed(
 /// Start SM + N ENs (all with S3 enabled), wait for heartbeat registration.
 pub(crate) async fn setup_cluster_with_s3(
     en_count: usize,
-    profile: &str,
     bucket: &str,
     namespace: &str,
     path_style: bool,
@@ -180,10 +172,8 @@ pub(crate) async fn setup_cluster_with_s3(
     let sm_addrs = vec![sm_addr.clone()];
     let mut en_map = HashMap::new();
     for i in 0..en_count {
-        let en = ExtentNode::start(en_config_with_s3(
-            &sm_addrs, profile, bucket, namespace, path_style,
-        ))
-        .await;
+        let en =
+            ExtentNode::start(en_config_with_s3(&sm_addrs, bucket, namespace, path_style)).await;
         let addr = en.addr().to_string();
         info!("[setup] EN {i} started on {addr}");
         en_map.insert(addr, en);

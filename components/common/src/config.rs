@@ -176,13 +176,21 @@ pub struct ExtentNodeConfig {
     ///   `worker_cores = []`            — auto-detect: cores 1..num_cpus
     pub worker_cores: Vec<usize>,
 
-    /// AWS SDK profile name for S3 access. Reads region, endpoint_url, and
-    /// credentials from ~/.aws/config and ~/.aws/credentials under this profile.
-    /// Defaults to "dev".
-    pub s3_profile: String,
+    /// Unified object store URL for flushed extent storage.
+    ///
+    /// Supported schemes:
+    /// - `s3://<bucket>` (AWS S3, Tencent COS, MinIO, S3-compatible)
+    /// - `gs://<bucket>` (Google Cloud Storage)
+    /// - `az://<container>` or `abfs://<container>` (Azure Blob Storage)
+    /// - `file://<directory>` (local filesystem)
+    /// - `memory://` (in-memory store for hermetic tests)
+    ///
+    /// When empty, falls back to `s3://{s3_bucket}` if `s3_bucket` is non-empty
+    /// (empty `object_store_url` and empty `s3_bucket` disables object-store flush).
+    pub object_store_url: String,
 
-    /// S3 bucket name for flushed extent storage. Must be configured for S3 flush.
-    /// Defaults to empty.
+    /// Legacy S3 bucket name for flushed extent storage (shorthand for
+    /// `object_store_url = "s3://{s3_bucket}"`). Defaults to empty.
     pub s3_bucket: String,
 
     /// Use path-style S3 addressing (s3.amazonaws.com/bucket/key instead of
@@ -311,7 +319,7 @@ impl Default for ExtentNodeConfig {
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_SM_REQUEST_TIMEOUT_MS,
             worker_cores: Vec::new(),
-            s3_profile: "dev".to_string(),
+            object_store_url: String::new(),
             s3_bucket: String::new(),
             s3_path_style: false,
             s3_namespace: "default".to_string(),

@@ -66,7 +66,7 @@ data:
     shutdown_isolate_timeout_secs = {{ .Values.extentNode.shutdownIsolateTimeoutSecs | int64 }}
     secondary_heal_grace_secs = {{ .Values.extentNode.secondaryHealGraceSecs | int64 }}
     flushed_cache_ttl_secs = {{ .Values.extentNode.flushedCacheTtlSecs | int64 }}
-    s3_profile = {{ .Values.extentNode.s3.profile | quote }}
+    object_store_url = {{ .Values.extentNode.s3.objectStoreUrl | quote }}
     s3_bucket = {{ .Values.extentNode.s3.bucket | quote }}
     s3_path_style = {{ .Values.extentNode.s3.pathStyle }}
     s3_namespace = {{ .Values.extentNode.s3.namespace | quote }}

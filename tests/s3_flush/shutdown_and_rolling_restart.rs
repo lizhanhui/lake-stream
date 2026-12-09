@@ -30,15 +30,15 @@ use crate::support;
 #[serial]
 async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     // Single RF=1 S3 node so there is NO secondary DR fallback: the ONLY way
     // the sealed extents reach S3 and SM marks them Flushed is if Primary's
     // graceful `stop()` drains its S3 flusher + UpdateExtentFlushed before Disconnect.
     let (sm, sm_addr, mut en_map, _store) =
-        setup_cluster_with_s3(1, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(1, &bucket, &namespace, path_style).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
     let (stream_id, _eid, epoch, primary_addr) = sm_client
@@ -120,8 +120,8 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
 #[serial]
 async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     // Resolve upstream S3 host:port (e.g. "http://127.0.0.1:9000" -> "127.0.0.1:9000").
@@ -186,7 +186,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             std::env::set_var("AWS_ENDPOINT_URL", &proxy_url);
         }
         let en = ExtentNode::start(en_config_with_s3(
-            &sm_addrs, &profile, &bucket, &namespace, path_style,
+            &sm_addrs, &bucket, &namespace, path_style,
         ))
         .await;
         unsafe {
@@ -228,11 +228,11 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     // triggers under-replication seal while the primary is still writable,
     // and ClusterClient's Broken-pipe retry returns Offset(11) instead of 10.
     let en2 = ExtentNode::start(en_config_with_s3(
-        &sm_addrs, &profile, &bucket, &namespace, path_style,
+        &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
     let en3 = ExtentNode::start(en_config_with_s3(
-        &sm_addrs, &profile, &bucket, &namespace, path_style,
+        &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
     sleep(Duration::from_millis(700)).await;
@@ -393,8 +393,8 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     }
 
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let sm_health_port = alloc_ephemeral_port();
@@ -422,7 +422,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     let sm_addrs = vec![sm_addr.clone()];
     let sm_health_addrs = vec![sm_health_addr.to_string()];
     let start_en = |node_id: &str, metrics_port: u16| {
-        let mut cfg = en_config_with_s3(&sm_addrs, &profile, &bucket, &namespace, path_style);
+        let mut cfg = en_config_with_s3(&sm_addrs, &bucket, &namespace, path_style);
         cfg.node_id = node_id.to_string();
         cfg.metrics_port = metrics_port;
         cfg.stream_manager_health_addrs = sm_health_addrs.clone();

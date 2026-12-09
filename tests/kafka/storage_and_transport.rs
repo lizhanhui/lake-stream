@@ -35,7 +35,7 @@ use crate::support;
 #[serial]
 async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     support::init_logging("warn");
-    if std::env::var_os("AWS_ENDPOINT_URL").is_none() && std::env::var_os("AWS_PROFILE").is_none() {
+    if std::env::var_os("AWS_ENDPOINT_URL").is_none() {
         eprintln!("skipping S3 cold Kafka Fetch test: set AWS_ENDPOINT_URL + credentials to run");
         return;
     }

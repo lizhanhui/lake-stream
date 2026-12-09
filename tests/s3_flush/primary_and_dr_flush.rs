@@ -27,14 +27,14 @@ use crate::support;
 #[serial]
 async fn primary_flushes_sealed_extent_to_s3() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let (bucket, namespace, path_style) = s3_test_config();
 
     // Verify S3 is reachable before setting up cluster (fails fast on misconfiguration).
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, en_map, _store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2, StorageClass::S3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
@@ -103,12 +103,12 @@ async fn primary_flushes_sealed_extent_to_s3() {
 #[serial]
 async fn dr_flush_after_primary_killed() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, mut en_map, _store) =
-        setup_cluster_with_s3(3, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(3, &bucket, &namespace, path_style).await;
 
     // Create stream RF=3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
@@ -184,12 +184,12 @@ async fn dr_flush_after_primary_killed() {
 #[serial]
 async fn staleness_scan_triggers_dr_flush() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, mut en_map, _store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2 with tiny extent capacity to trigger extent-full quickly.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
@@ -275,8 +275,8 @@ async fn staleness_scan_triggers_dr_flush() {
 #[serial]
 async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let sm_cfg = StreamManagerConfig {
@@ -294,7 +294,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
 
     let sm_addrs = vec![sm_addr.clone()];
     let en = ExtentNode::start(en_config_with_s3(
-        &sm_addrs, &profile, &bucket, &namespace, path_style,
+        &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
     sleep(Duration::from_millis(700)).await;
@@ -373,7 +373,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
 async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     support::init_logging("info");
 
-    let (profile, bucket, namespace, path_style) = s3_test_config();
+    let (bucket, namespace, path_style) = s3_test_config();
     let mut cfg = sm_config_fast();
     // Prevent background heartbeat checker from racing with our manual `flush_stale_extents` calls.
     cfg.flush_staleness_threshold_ms = 600_000;
@@ -383,7 +383,6 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     let sm_addr = sm.addr().to_string();
     let en_cfg = en_config_with_s3(
         std::slice::from_ref(&sm_addr),
-        &profile,
         &bucket,
         &namespace,
         path_style,

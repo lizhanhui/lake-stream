@@ -27,12 +27,12 @@ use crate::support;
 #[serial]
 async fn cold_read_succeeds_after_all_original_replicas_replaced() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, en_map, store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // 1. Create RF=2 S3 stream, append 50 messages, seal, and wait until Flushed.
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -91,7 +91,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
     // 3. Start a brand-new replacement ExtentNode that has never owned this stream.
     let sm_addrs = vec![sm_addr.clone()];
     let replacement_en = ExtentNode::start(en_config_with_s3(
-        &sm_addrs, &profile, &bucket, &namespace, path_style,
+        &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
 
@@ -140,12 +140,12 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
 #[serial]
 async fn cold_read_succeeds_after_same_address_en_restart() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let (sm, sm_addr, en_map, store) =
-        setup_cluster_with_s3(2, &profile, &bucket, &namespace, path_style).await;
+        setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // 1. Create RF=2 S3 stream via ClusterClient and append 30 messages.
     //    This populates ClusterClient's en_pool with a TCP connection to `primary_addr`.
@@ -209,7 +209,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
     //    SM will report it as an `is_alive = true` historical replica, while its local
     //    memory is empty and ClusterClient's pooled TCP connection to that address is stale.
     let sm_addrs = vec![sm_addr.clone()];
-    let mut restart_cfg = en_config_with_s3(&sm_addrs, &profile, &bucket, &namespace, path_style);
+    let mut restart_cfg = en_config_with_s3(&sm_addrs, &bucket, &namespace, path_style);
     restart_cfg.port = primary_port;
     let restarted_en = ExtentNode::start(restart_cfg).await;
     assert_eq!(restarted_en.addr().to_string(), primary_addr);
@@ -256,8 +256,8 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
 #[serial]
 async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and_rf3() {
     support::init_logging("info");
-    let (profile, bucket, namespace, path_style) = s3_test_config();
-    let s3 = s3_client_for_test(&profile, &bucket, &namespace, path_style).await;
+    let (bucket, namespace, path_style) = s3_test_config();
+    let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
     let sm_cfg = StreamManagerConfig {
@@ -281,7 +281,6 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             heartbeat_interval_ms: 400, // drives system tick every 400ms
             flush_interval_secs: 1,     // TimeBasedFlush after ~1.0-1.25s idle
             flushed_cache_ttl_secs: 1,  // TTL memory eviction 1s after ForwardFlushed
-            s3_profile: profile.clone(),
             s3_bucket: bucket.clone(),
             s3_namespace: namespace.clone(),
             s3_path_style: path_style,
