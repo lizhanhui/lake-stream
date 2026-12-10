@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use common::types::{Epoch, TimestampType};
@@ -10,12 +10,59 @@ use super::Stream;
 use crate::ack_queue::AckQueue;
 use crate::store::AppendJob;
 
-/// Process-wide `fastant` wall-clock anchor (~5 ns `rdtsc` Unix epoch ms without syscalls).
+/// Recalibrate the TSC-backed wall clock against `SystemTime::now()` every 5 s
+/// so NTP steps/slews and long-term TSC frequency drift never accumulate.
+const WALL_CLOCK_RECALIBRATE_INTERVAL_NS: u64 = 5_000_000_000;
+
+struct CalibratedWallClock {
+    anchor: fastant::Anchor,
+    drift_ns: AtomicI64,
+    next_recalibrate_ns: AtomicU64,
+}
+
+#[cold]
+#[inline(never)]
+fn recalibrate_wall_clock(clock: &CalibratedWallClock, raw_ns: u64, expected_next: u64) {
+    let next = raw_ns.saturating_add(WALL_CLOCK_RECALIBRATE_INTERVAL_NS);
+    if clock
+        .next_recalibrate_ns
+        .compare_exchange(expected_next, next, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let real_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let fresh_raw_ns = fastant::Instant::now().as_unix_nanos(&clock.anchor);
+        let drift = (real_ns as i128 - fresh_raw_ns as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        clock.drift_ns.store(drift, Ordering::Relaxed);
+    }
+}
+
+/// Process-wide `fastant` wall-clock anchor (~5 ns `rdtsc` Unix epoch ms without
+/// syscalls on the hot path, periodically recalibrated against `SystemTime::now()`).
 #[inline(always)]
 fn fast_unix_now_ms() -> u64 {
-    static ANCHOR: OnceLock<fastant::Anchor> = OnceLock::new();
-    let anchor = ANCHOR.get_or_init(fastant::Anchor::new);
-    fastant::Instant::now().as_unix_nanos(anchor) / 1_000_000
+    static CLOCK: OnceLock<CalibratedWallClock> = OnceLock::new();
+    let clock = CLOCK.get_or_init(|| {
+        let anchor = fastant::Anchor::new();
+        let init_ns = fastant::Instant::now().as_unix_nanos(&anchor);
+        CalibratedWallClock {
+            anchor,
+            drift_ns: AtomicI64::new(0),
+            next_recalibrate_ns: AtomicU64::new(
+                init_ns.saturating_add(WALL_CLOCK_RECALIBRATE_INTERVAL_NS),
+            ),
+        }
+    });
+    let raw_ns = fastant::Instant::now().as_unix_nanos(&clock.anchor);
+    let next_recal = clock.next_recalibrate_ns.load(Ordering::Relaxed);
+    if raw_ns >= next_recal {
+        recalibrate_wall_clock(clock, raw_ns, next_recal);
+    }
+    let drift = clock.drift_ns.load(Ordering::Relaxed);
+    raw_ns.saturating_add_signed(drift) / 1_000_000
 }
 
 impl Stream {

@@ -517,6 +517,8 @@ impl ExtentWriter {
         let mut rel_offset = rel_base_u64 as u32;
         let base_off = byte_pos as usize;
 
+        let mut ts_mono_broke = false;
+        let mut ts_max_changed = false;
         let max_ts = match timestamp_type {
             TimestampType::LogAppendTime => {
                 // Single-pass copy + inline timestamp stamp: writes each entry's
@@ -558,7 +560,15 @@ impl ExtentWriter {
                     base_off,
                     raw_entries.len(),
                 );
-                self.track_and_publish_timestamp(log_append_ts_ms);
+                if log_append_ts_ms < self.max_timestamp_ms {
+                    if self.ts_monotonic {
+                        self.ts_monotonic = false;
+                        ts_mono_broke = true;
+                    }
+                } else if log_append_ts_ms > self.max_timestamp_ms {
+                    self.max_timestamp_ms = log_append_ts_ms;
+                    ts_max_changed = true;
+                }
                 log_append_ts_ms
             }
             TimestampType::CreateTime => {
@@ -569,7 +579,6 @@ impl ExtentWriter {
                 self.arena_writer.hasher_mut().update(raw_entries);
                 let mut prev_max = self.max_timestamp_ms;
                 let mut broke_monotonic = false;
-                let mut max_changed = false;
                 let mut rel = 0usize;
                 for _ in 0..entry_count {
                     let (payload_len, ts, span) = decode_entry_header(&raw_entries[rel..]);
@@ -577,7 +586,7 @@ impl ExtentWriter {
                         broke_monotonic = true;
                     } else if ts > prev_max {
                         prev_max = ts;
-                        max_changed = true;
+                        ts_max_changed = true;
                     }
                     self.reader.index.record_entry_batched(
                         &mut idx_len,
@@ -593,19 +602,17 @@ impl ExtentWriter {
                 }
                 if broke_monotonic && self.ts_monotonic {
                     self.ts_monotonic = false;
-                    self.reader.ts_monotonic.store(false, Ordering::Release);
+                    ts_mono_broke = true;
                 }
-                if max_changed {
+                if ts_max_changed {
                     self.max_timestamp_ms = prev_max;
-                    self.reader
-                        .max_timestamp_ms
-                        .store(prev_max, Ordering::Release);
                 }
                 client_max_ts
             }
         };
 
-        // 3. Publish cursors and sparse index (single Release per frontier).
+        // 3. Publish frontiers in strict reader-visible order:
+        //    bytes -> timestamp bounds -> sparse index -> committed_offset.
         self.idx_len = idx_len;
         self.idx_last_bp = idx_last_bp;
         self.idx_tail_max = idx_tail_max;
@@ -615,6 +622,14 @@ impl ExtentWriter {
             .store(self.entry_count, Ordering::Relaxed);
         self.arena_writer
             .commit_bytes(&self.reader.arena, new_byte_pos);
+        if ts_mono_broke {
+            self.reader.ts_monotonic.store(false, Ordering::Release);
+        }
+        if ts_max_changed {
+            self.reader
+                .max_timestamp_ms
+                .store(self.max_timestamp_ms, Ordering::Release);
+        }
         self.reader
             .index
             .commit_batch(orig_idx_len, idx_len, idx_tail_max, tail_dirty);
