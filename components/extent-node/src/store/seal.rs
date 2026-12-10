@@ -1,11 +1,12 @@
 use std::sync::atomic::Ordering;
 
-use common::types::{ErrorCode, ExtentId, ExtentSummary, StorageClass};
+use common::types::{Epoch, ErrorCode, ExtentId, ExtentSummary, StorageClass};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::ExtentNodeStore;
+use super::{ExtentNodeStore, StreamOps};
 use crate::s3_flusher::FlushRequest;
+use crate::stream::Stream;
 
 impl ExtentNodeStore {
     /// Handle REPORT_EXTENTS: SM queries this EN for all extents it holds for a stream.
@@ -98,10 +99,9 @@ impl ExtentNodeStore {
             };
 
         // Atomically check `rejecting_seal_prepare`, register this admitted Prepare
-        // in `active_seal_prepares`, and fence `epoch` under the same
-        // `role_transition.write()` lock so `ExtentNode::stop()` can never close
-        // ingress after `mark_epoch_sealed` runs but before `stream.seal()` completes
-        // (R2-1).
+        // in `active_seal_prepares`, fence `epoch`, and capture `Option<Arc<Stream>>`
+        // under `control_lock` so `ExtentNode::stop()` can never close ingress after
+        // `mark_epoch_sealed` runs but before `stream.seal()` completes (R2-1).
         struct ActivePrepareGuard<'a>(&'a ExtentNodeStore);
         impl Drop for ActivePrepareGuard<'_> {
             fn drop(&mut self) {
@@ -109,8 +109,8 @@ impl ExtentNodeStore {
             }
         }
 
-        let (stream_present, _prepare_guard) = {
-            let _transition = self.role_transition.write();
+        let (stream_opt, _prepare_guard) = {
+            let _control = self.control_lock.lock();
             if self.rejecting_seal_prepare.load(Ordering::Acquire) {
                 return Frame::seal_extent_node_resp_error(
                     request_id,
@@ -122,10 +122,10 @@ impl ExtentNodeStore {
             self.active_seal_prepares.fetch_add(1, Ordering::AcqRel);
             let prepare_guard = ActivePrepareGuard(self);
             self.mark_epoch_sealed(stream_id, epoch);
-            let present = self.streams.pin().get(&stream_id).is_some();
-            (present, prepare_guard)
+            let stream = self.streams.pin().get(&stream_id).cloned();
+            (stream, prepare_guard)
         };
-        if !stream_present {
+        let Some(stream) = stream_opt else {
             // Because SM eagerly registers Primary + all Secondaries via
             // `RegisterExtent` before making an epoch active, an absent stream
             // unambiguously indicates volatile restart/state loss (or a never-
@@ -141,40 +141,42 @@ impl ExtentNodeStore {
                 ErrorCode::UnknownStream,
                 "replica state missing for epoch (node restarted or uninitialized)",
             );
-        }
+        };
 
-        // Drain any already-active stream-level writers asynchronously without
-        // blocking a Tokio worker thread (papaya pin guard dropped across .await).
-        loop {
-            let inflight = {
-                let guard = self.streams.pin();
-                match guard.get(&stream_id) {
-                    Some(stream) => stream.in_flight().load(Ordering::Acquire),
-                    None => 0,
-                }
-            };
-            if inflight == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // Route sealing through the stream's single-writer `in_flight` pipeline
+        // (`admin_rx` drained with priority before `job_rx`), eliminating the
+        // `yield_now().await` spin-drain loop and guaranteeing zero race against
+        // concurrent appends or rollovers.
+        self.submit_stream_op(&stream, |reply| StreamOps::SealPrepare {
+            request_id,
+            epoch,
+            extent_id_from,
+            req_start_offset,
+            reply,
+        })
+        .await
+    }
 
-        let _transition = self.role_transition.write();
-        let primary_replica = self.primary_replica_at(stream_id, epoch);
+    /// Execute Phase 1 `SealExtentNodePrepare` with exclusive single-writer
+    /// ownership of `stream`.
+    pub(super) fn execute_seal_prepare_on_stream(
+        &self,
+        stream: &Stream,
+        request_id: u32,
+        epoch: Epoch,
+        extent_id_from: ExtentId,
+        req_start_offset: u64,
+    ) -> Frame {
+        let stream_id = stream.id;
+        // Fence `epoch` and synchronize with any in-flight Secondary `handle_forward*`
+        // holding `stream.writers.lock()` before inspecting or sealing extents.
+        stream.mark_epoch_sealed(epoch);
+        stream.barrier_writers();
+
+        let role = stream.role_state();
+        let primary_replica = role.primary_replica_at(epoch);
         let is_primary_for_epoch = primary_replica.is_some();
         let is_standalone_for_epoch = primary_replica.is_some_and(|r| r.is_standalone());
-        let guard = self.streams.pin();
-        let stream = match guard.get(&stream_id) {
-            Some(s) => s,
-            None => {
-                return Frame::seal_extent_node_resp_error(
-                    request_id,
-                    stream_id,
-                    ErrorCode::UnknownStream,
-                    "replica state missing for epoch (stream removed)",
-                );
-            }
-        };
 
         // Find the LAST MUTABLE extent for (stream_id, epoch).
         // Only seal extents at the requested epoch — newer epochs are untouched.
@@ -216,9 +218,8 @@ impl ExtentNodeStore {
                     crate::producer_state::unix_now_ms(),
                     self.producer_id_expiration_ms,
                 );
-                let _ = stream;
                 let predecessors =
-                    self.collect_seal_predecessors(stream_id, extent_id_from, extent_id);
+                    self.collect_seal_predecessors_on_stream(stream, extent_id_from, extent_id);
                 return Frame::new(
                     VariableHeader::SealExtentNodeResp {
                         request_id,
@@ -260,21 +261,20 @@ impl ExtentNodeStore {
                         }
                     });
                 }
-                drop(guard);
-                drop(_transition);
 
                 info!(
                     "sealed extent {} for stream {}, start_offset={start_offset}, end_offset={end_offset}",
                     sealed_extent_id, stream_id
                 );
                 // Primary seals finalize CRC32 — send checksum to secondaries inline.
-                // (Must run after releasing `role_transition.write()` because
-                // `send_forward_checksum` acquires `role_transition.read()`.)
-                self.send_forward_checksum(stream_id, sealed_extent_id);
+                self.send_forward_checksum_on_stream(stream, stream_id, sealed_extent_id);
 
                 // Collect predecessor extents (extent_id >= extent_id_from AND < sealed).
-                let predecessors =
-                    self.collect_seal_predecessors(stream_id, extent_id_from, sealed_extent_id);
+                let predecessors = self.collect_seal_predecessors_on_stream(
+                    stream,
+                    extent_id_from,
+                    sealed_extent_id,
+                );
 
                 Frame::new(
                     VariableHeader::SealExtentNodeResp {
@@ -316,14 +316,13 @@ impl ExtentNodeStore {
                     crate::producer_state::unix_now_ms(),
                     self.producer_id_expiration_ms,
                 );
-                let _ = stream;
                 info!(
                     "extent {} for stream {} already sealed, returning end_offset={end_offset} idempotently",
                     active_id, stream_id
                 );
 
                 let predecessors =
-                    self.collect_seal_predecessors(stream_id, extent_id_from, active_id);
+                    self.collect_seal_predecessors_on_stream(stream, extent_id_from, active_id);
 
                 Frame::new(
                     VariableHeader::SealExtentNodeResp {
@@ -346,6 +345,7 @@ impl ExtentNodeStore {
 
     /// Collect predecessor extent summaries (`extent_id_from <= eid < sealed_extent_id`)
     /// for inclusion in FlatBuffers `SealExtentNodeResp.predecessors`.
+    #[cfg(test)]
     pub(crate) fn collect_seal_predecessors(
         &self,
         stream_id: common::types::StreamId,
@@ -356,7 +356,15 @@ impl ExtentNodeStore {
         let Some(stream) = guard.get(&stream_id) else {
             return Vec::new();
         };
+        self.collect_seal_predecessors_on_stream(stream, extent_id_from, sealed_extent_id)
+    }
 
+    pub(crate) fn collect_seal_predecessors_on_stream(
+        &self,
+        stream: &Stream,
+        extent_id_from: ExtentId,
+        sealed_extent_id: ExtentId,
+    ) -> Vec<ExtentSummary> {
         let mut predecessors = Vec::new();
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
@@ -631,20 +639,26 @@ impl ExtentNodeStore {
             }
         }
 
-        // Fence and immediately drain in-memory arenas / replica metadata under
-        // the exclusive role transition lock so `ArenaBudget` is released before
-        // returning `DeleteStreamResp` (rather than waiting on `papaya` epoch GC).
-        let drained = {
-            let _transition = self.role_transition.write();
-            self.replicas.pin().remove(&stream_id);
+        // Permanently fence and remove `stream_id` from `self.streams` under
+        // `control_lock` first, then drain any in-flight writer and reclaim
+        // arena memory via `StreamOps::Delete` before returning `DeleteStreamResp`.
+        let removed_stream = {
+            let _control = self.control_lock.lock();
             self.forward_quarantine.pin().remove(&stream_id);
-            let streams = self.streams.pin();
-            let drained = streams.remove(&stream_id).map(|s| s.take_all_extents());
-            // Permanently fence any delayed frames for this stream_id.
             self.sealed_epochs.pin().insert(stream_id, u64::MAX);
-            drained
+            let streams = self.streams.pin();
+            let removed = streams.remove(&stream_id).cloned();
+            if let Some(ref s) = removed {
+                s.mark_deleted();
+            }
+            removed
         };
-        drop(drained);
+        if let Some(stream) = removed_stream {
+            let drained = self
+                .submit_stream_op(&stream, |reply| StreamOps::Delete { reply })
+                .await;
+            drop(drained);
+        }
 
         Frame::new(
             VariableHeader::DeleteStreamResp {
@@ -657,7 +671,7 @@ impl ExtentNodeStore {
 
     /// Handle SealExtentNode phase 2: commit local seal point to SM's
     /// authoritative committed offset. Returns SealExtentNodeCommitResp.
-    pub(crate) fn handle_seal_commit(&self, frame: Frame) -> Frame {
+    pub(crate) async fn handle_seal_commit(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, extent_id, epoch, start_offset, end_offset) =
             match &frame.variable_header {
                 VariableHeader::SealExtentNodeCommit {
@@ -687,41 +701,67 @@ impl ExtentNodeStore {
 
         // Always record the store-level epoch fence even when the stream is absent
         // so delayed ForwardInitExtent / Forward frames for this epoch are rejected.
-        let _transition = self.role_transition.write();
-        self.mark_epoch_sealed(stream_id, epoch);
-
-        let guard = self.streams.pin();
-        let stream = match guard.get(&stream_id) {
-            Some(s) => s,
-            None => {
-                return Frame::new(
-                    VariableHeader::SealExtentNodeCommitResp {
-                        request_id,
-                        stream_id,
-                        extent_id,
-                    },
-                    None,
-                );
-            }
+        let stream_opt = {
+            let _control = self.control_lock.lock();
+            self.mark_epoch_sealed(stream_id, epoch);
+            self.streams.pin().get(&stream_id).cloned()
         };
+
+        let Some(stream) = stream_opt else {
+            return Frame::new(
+                VariableHeader::SealExtentNodeCommitResp {
+                    request_id,
+                    stream_id,
+                    extent_id,
+                },
+                None,
+            );
+        };
+
+        self.submit_stream_op(&stream, |reply| StreamOps::SealCommit {
+            request_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+            reply,
+        })
+        .await
+    }
+
+    /// Execute Phase 2 `SealExtentNodeCommit` with exclusive single-writer
+    /// ownership of `stream`.
+    pub(super) fn execute_seal_commit_on_stream(
+        &self,
+        stream: &Stream,
+        request_id: u32,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+    ) -> Frame {
+        let stream_id = stream.id;
+        stream.mark_epoch_sealed(epoch);
+        stream.barrier_writers();
 
         // Explicit SM seal commit must cancel any deferred backpressure successor
         // so this sealed epoch can never auto-resume, discard any unquorumed
         // autonomous rollover extents beyond SM's authoritative `extent_id`, and
         // truncate uncommitted producer state entries above `end_offset`.
         stream.clear_deferred_successor();
-        if stream.epoch() == epoch {
+        let role = stream.role_state();
+        if role.epoch == epoch {
             stream.deactivate_ack_queue();
         }
         stream.prune_superseded_extents_in_epoch(epoch, extent_id);
-        if stream.epoch().0 <= epoch.0 {
+        if role.epoch.0 <= epoch.0 {
             stream.truncate_producer_state(end_offset);
         }
 
         let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;
         let mut flush_start_offset = start_offset;
-        let is_primary_now = self.primary_replica_at(stream_id, epoch).is_some();
+        let is_primary_now = role.primary_replica_at(epoch).is_some();
         let mut was_primary_for_epoch = is_primary_now;
         stream.with_extent(extent_id, |ext| {
             if ext.epoch != epoch {

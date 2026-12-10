@@ -458,7 +458,7 @@ impl ExtentNode {
                                         "proactive secondary heal: SM confirmed stale epoch {} (current={}) for stream {}; fencing stale epoch locally",
                                         epoch, new_epoch, stream_id
                                     );
-                                    heal_store.fence_stale_epoch(stream_id, epoch);
+                                    heal_store.fence_stale_epoch(stream_id, epoch).await;
                                     backoff_map.remove(&stream_id);
                                 } else {
                                     let next_backoff = match backoff_map.get(&stream_id) {

@@ -1,14 +1,15 @@
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::Guard;
 use bytes::Bytes;
 use common::types::{Epoch, TimestampType};
 use crossbeam_channel::{Receiver, Sender};
 
-use super::Stream;
+use super::{Stream, StreamRoleState};
 use crate::ack_queue::AckQueue;
-use crate::store::AppendJob;
+use crate::store::{AppendJob, ReplicaInfo, StreamOps};
 
 /// Recalibrate the TSC-backed wall clock against `SystemTime::now()` every 5 s
 /// so NTP steps/slews and long-term TSC frequency drift never accumulate.
@@ -67,13 +68,48 @@ fn fast_unix_now_ms() -> u64 {
 
 impl Stream {
     /// Current epoch of this stream (lock-free atomic load).
+    #[inline(always)]
     pub fn epoch(&self) -> Epoch {
         Epoch(self.epoch.load(Ordering::Acquire))
+    }
+
+    /// Borrow the current atomic `(epoch, sealed_epoch, replica)` snapshot with
+    /// zero lock acquisition and zero `Arc::clone`.
+    #[inline(always)]
+    pub(crate) fn role_state(&self) -> Guard<Arc<StreamRoleState>> {
+        self.role_state.load()
+    }
+
+    /// Clone an owned `Arc<StreamRoleState>` snapshot (for crossing `.await` or
+    /// returning from `snapshot_for_read`).
+    #[inline(always)]
+    pub(crate) fn role_state_full(&self) -> Arc<StreamRoleState> {
+        self.role_state.load_full()
+    }
+
+    /// Atomically publish a new `(epoch, replica)` while preserving any concurrent
+    /// monotonic `sealed_epoch` fence.
+    ///
+    /// Callers changing extent membership + role state together must hold
+    /// `self.inner.write()` (or `writers.lock()` -> `inner.write()`) so lock-free
+    /// `snapshot_for_read` readers never observe split epoch/extent state.
+    pub(crate) fn set_role_state(&self, epoch: Epoch, replica: Option<Arc<ReplicaInfo>>) {
+        self.epoch.store(epoch.0, Ordering::Release);
+        self.role_state.rcu(|prev| StreamRoleState {
+            epoch,
+            sealed_epoch: prev.sealed_epoch,
+            replica: replica.clone(),
+        });
     }
 
     /// Update the epoch (e.g., when RegisterExtent arrives for an already lazily-created extent).
     pub fn set_epoch(&self, epoch: Epoch) {
         self.epoch.store(epoch.0, Ordering::Release);
+        self.role_state.rcu(|prev| StreamRoleState {
+            epoch,
+            sealed_epoch: prev.sealed_epoch,
+            replica: prev.replica.clone(),
+        });
     }
 
     /// Lock-free read of `max_extent_capacity` for hot-path payload bounds validation.
@@ -278,6 +314,16 @@ impl Stream {
     /// Return the stream-level in_flight counter (for pipelined group commit).
     pub(crate) fn in_flight(&self) -> &AtomicU64 {
         &self.in_flight
+    }
+
+    /// Return a reference to the high-priority admin sender channel.
+    pub(crate) fn admin_tx(&self) -> &Sender<StreamOps> {
+        &self.admin_tx
+    }
+
+    /// Return a reference to the high-priority admin receiver channel.
+    pub(crate) fn admin_rx(&self) -> &Receiver<StreamOps> {
+        &self.admin_rx
     }
 
     /// Return a reference to the job sender channel.

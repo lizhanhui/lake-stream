@@ -449,7 +449,7 @@ async fn register_extent_rejects_corrupt_producer_state_snapshot() {
     assert!(resp.is_error_response());
     assert_eq!(resp.error_code(), ErrorCode::InternalError as u16);
     assert!(
-        store.replicas.pin().get(&stream_id).is_none(),
+        store.get_replica_info(stream_id).is_none(),
         "failed RegisterExtent must not publish ReplicaInfo"
     );
     assert!(

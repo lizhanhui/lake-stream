@@ -9,7 +9,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use types::{AppendJob, ShardedRwLock};
+pub(crate) use types::{AppendJob, StreamOps};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
 use std::sync::OnceLock;
@@ -22,7 +22,7 @@ use common::config::{
     DEFAULT_PRODUCER_ID_EXPIRATION_MS, DEFAULT_S3_FAILOVER_ERROR_THRESHOLD,
 };
 use common::hasher::IdentityBuildHasher;
-use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Opcode, StorageClass, StreamId};
+use common::types::{Epoch, ErrorCode, ExtentId, Opcode, StreamId};
 use log::warn;
 use rpc::frame::{Frame, VariableHeader};
 use server::handler::RequestHandler;
@@ -75,10 +75,7 @@ pub struct ExtentNodeStore {
     /// Per-stream data with fine-grained locking.
     /// Uses `IdentityBuildHasher` — StreamId is a server-assigned u32, so the
     /// identity hash (no mixing) is safe and eliminates ~15 ns of SipHash per lookup.
-    pub(crate) streams: papaya::HashMap<StreamId, Stream, IdentityBuildHasher>,
-    /// Replication info per stream_id (registered via RegisterExtent).
-    /// Immutable within an epoch — wrapped in Arc for cheap hot-path cloning.
-    pub(crate) replicas: papaya::HashMap<StreamId, Arc<ReplicaInfo>, IdentityBuildHasher>,
+    pub(crate) streams: papaya::HashMap<StreamId, Arc<Stream>, IdentityBuildHasher>,
     /// Epoch in which a Secondary rejected replication and must remain excluded.
     /// Lock-free `papaya::HashMap` with identity hashing so Secondary hot-path
     /// checks never contend on a global Mutex across streams/cores.
@@ -87,8 +84,11 @@ pub struct ExtentNodeStore {
     /// absent streams so fallback seals on uninitialized Secondaries permanently
     /// fence delayed old-epoch `ForwardInitExtent` / `Forward*` frames).
     pub(crate) sealed_epochs: papaya::HashMap<StreamId, u64, IdentityBuildHasher>,
-    /// Cold transitions take write ownership; runtime mutations take thread-sharded read ownership.
-    pub(crate) role_transition: ShardedRwLock,
+    /// Cold-path store mutex guarding stream-table creation/removal, absent-stream
+    /// `sealed_epochs` fencing, and graceful-shutdown `rejecting_seal_prepare` admission.
+    /// NEVER acquired by hot data paths (`handle_append`, `handle_read`, `handle_forward*`,
+    /// or `drain_follower_jobs`).
+    pub(crate) control_lock: parking_lot::Mutex<()>,
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
     /// Initialized via `set_downstream()` after construction (OnceLock breaks circular dep).
     pub(crate) downstream: OnceLock<Arc<DownstreamPool>>,
@@ -139,7 +139,7 @@ pub struct ExtentNodeStore {
     /// epoch whose Phase 2 `SealExtentNodeCommit` can no longer arrive.
     pub(crate) rejecting_seal_prepare: AtomicBool,
     /// Number of currently admitted `SealExtentNodePrepare` handlers in flight
-    /// (incremented atomically under `role_transition.write()` alongside
+    /// (incremented atomically under `control_lock` alongside
     /// `rejecting_seal_prepare` check — R2-1).
     pub(crate) active_seal_prepares: AtomicU64,
 }
@@ -149,10 +149,9 @@ impl ExtentNodeStore {
     pub fn new() -> Self {
         Self {
             streams: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            replicas: papaya::HashMap::with_hasher(IdentityBuildHasher),
             forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
             sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            role_transition: ShardedRwLock::new(),
+            control_lock: parking_lot::Mutex::new(()),
             downstream: OnceLock::new(),
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
@@ -305,50 +304,6 @@ impl ExtentNodeStore {
         self.downstream.set(pool).ok();
     }
 
-    /// Ensure a stream exists, creating it if needed.
-    ///
-    /// Always applies all stream-level configs (cache, storage_class, capacity
-    /// bounds) to the stream, whether existing or new.
-    /// Returns `true` if the stream was just created.
-    pub(crate) fn try_create_stream(
-        &self,
-        stream_id: StreamId,
-        storage_class: StorageClass,
-        timestamp_type: common::types::TimestampType,
-        policy: &ExtentPolicy,
-    ) -> bool {
-        let guard = self.streams.pin();
-        if let Some(stream) = guard.get(&stream_id) {
-            if policy.cache > 0 {
-                stream.set_max_extents(policy.cache as usize);
-            }
-            stream.set_storage_class(storage_class);
-            stream.set_timestamp_type(timestamp_type);
-            stream.set_enable_extent_pool(policy.enable_extent_pool);
-            stream.set_capacity_bounds(
-                policy.min_capacity,
-                policy.max_capacity,
-                policy.scale_factor,
-            );
-            false
-        } else {
-            let stream = Stream::with_budget(stream_id, Arc::clone(&self.arena_budget));
-            if policy.cache > 0 {
-                stream.set_max_extents(policy.cache as usize);
-            }
-            stream.set_storage_class(storage_class);
-            stream.set_timestamp_type(timestamp_type);
-            stream.set_enable_extent_pool(policy.enable_extent_pool);
-            stream.set_capacity_bounds(
-                policy.min_capacity,
-                policy.max_capacity,
-                policy.scale_factor,
-            );
-            guard.insert(stream_id, stream);
-            true
-        }
-    }
-
     /// Set the S3 client for flushed extent storage.
     /// Called once during ExtentNode bootstrap after async initialization.
     pub fn set_s3_client(&self, client: Arc<S3Client>) {
@@ -364,14 +319,10 @@ impl ExtentNodeStore {
     ) -> Option<Arc<ReplicaInfo>> {
         let streams = self.streams.pin();
         let stream = streams.get(&stream_id)?;
-        if stream.epoch() != expected_epoch {
-            return None;
-        }
-        self.replicas
-            .pin()
-            .get(&stream_id)
-            .filter(|replica| replica.is_primary_at(expected_epoch))
-            .map(Arc::clone)
+        stream
+            .role_state()
+            .primary_replica_at(expected_epoch)
+            .cloned()
     }
 
     pub(crate) fn quarantine_forwarding(&self, stream_id: StreamId, epoch: Epoch) {
@@ -429,16 +380,18 @@ impl ExtentNodeStore {
     /// superseded (e.g., `HealReplicaAction::SkippedStaleEpoch` after a
     /// partitioned Primary missed Phase 1/2 seal RPCs while marked `Dead`).
     ///
-    /// Marks `epoch` sealed and deactivates `ack_queue` only if the stream is
-    /// still at `epoch` (race-safe if `RegisterExtent(epoch + 1)` already landed).
-    /// Does not mutate extent bounds or authorize S3 flush uploads from this node.
-    pub fn fence_stale_epoch(&self, stream_id: StreamId, epoch: Epoch) {
-        let _transition = self.role_transition.write();
-        self.mark_epoch_sealed(stream_id, epoch);
-        if let Some(stream) = self.streams.pin().get(&stream_id)
-            && stream.epoch() == epoch
-        {
-            stream.deactivate_ack_queue();
+    /// Marks `epoch` sealed immediately and routes `AckQueue` deactivation through
+    /// the stream's single-writer admin pipeline (race-safe if `RegisterExtent(epoch + 1)`
+    /// already landed). Does not mutate extent bounds or authorize S3 flush uploads.
+    pub async fn fence_stale_epoch(&self, stream_id: StreamId, epoch: Epoch) {
+        let stream = {
+            let _control = self.control_lock.lock();
+            self.mark_epoch_sealed(stream_id, epoch);
+            self.streams.pin().get(&stream_id).cloned()
+        };
+        if let Some(stream) = stream {
+            self.submit_stream_op(&stream, |reply| StreamOps::FenceStaleEpoch { epoch, reply })
+                .await;
         }
     }
 
@@ -459,10 +412,13 @@ impl ExtentNodeStore {
 
     /// Get the replication info for a stream, if registered via RegisterExtent.
     pub fn get_replica_info(&self, stream_id: StreamId) -> Option<ReplicaInfo> {
-        self.replicas
+        self.streams
             .pin()
-            .get(&stream_id)
-            .map(|arc| (**arc).clone())
+            .get(&stream_id)?
+            .role_state()
+            .replica
+            .as_deref()
+            .cloned()
     }
 
     /// Set the urgent heal event channel (called during ExtentNode bootstrap).
@@ -490,12 +446,12 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            let _transition = self.role_transition.read();
-            let epoch = stream.epoch();
-            if self.is_epoch_sealed(*stream_id, epoch) {
+            let role = stream.role_state();
+            let epoch = role.epoch;
+            if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
                 continue;
             }
-            let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+            let Some(ri) = role.primary_replica_at(epoch) else {
                 continue;
             };
             let req = ri.required_secondary_acks() as usize;
@@ -516,11 +472,11 @@ impl ExtentNodeStore {
     pub fn expire_pending_acks(&self) {
         let mut urgent_timeouts: Vec<UrgentHealEvent> = Vec::new();
         {
-            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             for (stream_id, stream) in guard.iter() {
-                let epoch = stream.epoch();
-                let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
+                let role = stream.role_state();
+                let epoch = role.epoch;
+                let Some(ri) = role.primary_replica_at(epoch) else {
                     continue;
                 };
                 if let Some(aq) = stream.ack_queue() {
@@ -542,6 +498,7 @@ impl ExtentNodeStore {
                             .fetch_add(expired as u64, Ordering::Relaxed);
                         let req = ri.required_secondary_acks() as usize;
                         if req > 0
+                            && !role.is_epoch_sealed(epoch)
                             && !self.is_epoch_sealed(*stream_id, epoch)
                             && self.urgent_heal_tx.get().is_some()
                         {
@@ -584,41 +541,34 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            // Narrow `role_transition.read()` to one stream's role/epoch snapshot
-            // rather than holding it across the entire scan (L2), and avoid cloning
-            // `replica_addrs` unless a Secondary is actually stalled (M1).
-            let (epoch, num_secondaries) = {
-                let _transition = self.role_transition.read();
-                let epoch = stream.epoch();
-                if self.is_epoch_sealed(*stream_id, epoch) {
-                    continue;
-                }
-                let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
-                    continue;
-                };
-                if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
-                    continue;
-                }
-                (epoch, ri.replica_addrs.len())
+            let role = stream.role_state();
+            let epoch = role.epoch;
+            if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
+                continue;
+            }
+            let Some(ri) = role.primary_replica_at(epoch) else {
+                continue;
             };
+            if ri.replica_addrs.len() <= ri.required_secondary_acks() as usize {
+                continue;
+            }
+            let num_secondaries = ri.replica_addrs.len();
             let Some(aq) = stream.ack_queue() else {
                 continue;
             };
             let stalled_indices = aq.detect_stalled_secondaries(epoch, num_secondaries, grace);
             if !stalled_indices.is_empty() {
-                let stalled_addrs: Vec<String> = {
-                    let _transition = self.role_transition.read();
-                    if self.is_epoch_sealed(*stream_id, epoch) {
-                        continue;
-                    }
-                    let Some(ri) = self.primary_replica_at(*stream_id, epoch) else {
-                        continue;
-                    };
-                    stalled_indices
-                        .into_iter()
-                        .filter_map(|idx| ri.replica_addrs.get(idx as usize).cloned())
-                        .collect()
+                let fresh_role = stream.role_state();
+                if fresh_role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
+                    continue;
+                }
+                let Some(fresh_ri) = fresh_role.primary_replica_at(epoch) else {
+                    continue;
                 };
+                let stalled_addrs: Vec<String> = stalled_indices
+                    .into_iter()
+                    .filter_map(|idx| fresh_ri.replica_addrs.get(idx as usize).cloned())
+                    .collect();
                 if !stalled_addrs.is_empty() {
                     results.push((*stream_id, epoch, stalled_addrs));
                 }
@@ -636,8 +586,9 @@ impl ExtentNodeStore {
     /// Callers should cache the result per `(stream_id, addr)` pair — the mapping
     /// is immutable within an epoch.
     pub fn secondary_index(&self, stream_id: StreamId, addr: &str) -> Option<u8> {
-        let guard = self.replicas.pin();
-        let ri = guard.get(&stream_id)?;
+        let guard = self.streams.pin();
+        let role = guard.get(&stream_id)?.role_state();
+        let ri = role.replica.as_ref()?;
         ri.replica_addrs
             .iter()
             .position(|a| a == addr)
@@ -732,10 +683,11 @@ impl ExtentNodeStore {
         // Stream & extent inventory
         {
             let streams_guard = self.streams.pin();
-            let replicas_guard = self.replicas.pin();
-            for (stream_id, stream) in streams_guard.iter() {
-                if replicas_guard
-                    .get(stream_id)
+            for (_stream_id, stream) in streams_guard.iter() {
+                if stream
+                    .role_state()
+                    .replica
+                    .as_ref()
                     .is_some_and(|ri| ri.is_primary())
                 {
                     snap.streams_primary += 1;
@@ -796,11 +748,12 @@ impl ExtentNodeStore {
         guard
             .iter()
             .filter_map(|(k, stream)| {
-                let epoch = stream.epoch();
-                if self.is_epoch_sealed(*k, epoch) {
+                let role = stream.role_state();
+                let epoch = role.epoch;
+                if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*k, epoch) {
                     return None;
                 }
-                let replica = self.primary_replica_at(*k, epoch)?;
+                let replica = role.primary_replica_at(epoch)?;
                 let (extent_id, committed_offset) =
                     stream.mutable_extent_quorum_progress(epoch, replica.is_standalone())?;
                 Some((*k, extent_id, committed_offset, epoch))
@@ -816,12 +769,13 @@ impl ExtentNodeStore {
     ///    transiently full during `SealExtentNodeCommit` — `CARBON-005`), enqueuing
     ///    any not already in progress.
     pub fn reconcile_unflushed_extents(&self) {
-        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
-            let epoch = stream.epoch();
-            if !self.is_epoch_sealed(*stream_id, epoch)
-                && self.primary_replica_at(*stream_id, epoch).is_some()
+            let role = stream.role_state();
+            let epoch = role.epoch;
+            if !role.is_epoch_sealed(epoch)
+                && !self.is_epoch_sealed(*stream_id, epoch)
+                && role.primary_replica_at(epoch).is_some()
                 && let Some(ref update_tx) = self.update_tx
             {
                 for (
@@ -945,10 +899,12 @@ impl RequestHandler for ExtentNodeStore {
             Opcode::QueryOffset => Some(self.handle_query_offset(frame)),
             Opcode::LookupTimestamp => Some(self.handle_lookup_timestamp(frame).await),
             Opcode::SealExtentNode => match &frame.variable_header {
-                VariableHeader::SealExtentNodeCommit { .. } => Some(self.handle_seal_commit(frame)),
+                VariableHeader::SealExtentNodeCommit { .. } => {
+                    Some(self.handle_seal_commit(frame).await)
+                }
                 _ => Some(self.handle_seal(frame).await),
             },
-            Opcode::RegisterExtent => Some(self.handle_register_extent(frame)),
+            Opcode::RegisterExtent => Some(self.handle_register_extent(frame).await),
             Opcode::Connect => Some(Frame::new(
                 VariableHeader::ConnectAck {
                     request_id: frame.request_id(),

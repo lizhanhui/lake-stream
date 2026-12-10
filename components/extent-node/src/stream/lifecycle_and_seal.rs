@@ -1,14 +1,27 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::errors::StorageError;
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
+use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, TimestampType};
 
 use super::{
     DeferredSuccessor, SealNotification, SealOutcome, SealReason, Stream, drop_extents_off_hot_path,
 };
 use crate::downstream::DownstreamSender;
 use crate::extent::{ArenaReservation, ExtentWriter};
+use crate::store::ReplicaInfo;
+
+/// Outcome of atomically applying a within-epoch Secondary `ForwardInitExtent`
+/// under `writers.lock()` -> `inner.write()`.
+pub(crate) enum ForwardInitOutcome {
+    Sealed,
+    IgnoredStaleOrConflicting,
+    Duplicate,
+    Quarantine { reason: &'static str },
+    QuarantineCrcMismatch { prev_eid: ExtentId },
+    Applied { prev_eid: ExtentId },
+}
 
 impl Stream {
     /// Clear `FLAG_INIT_FORWARD` on `extent_id` (used when SM eagerly registers
@@ -252,10 +265,10 @@ impl Stream {
         epoch: Epoch,
         extent_capacity: u32,
     ) {
-        self.epoch.store(epoch.0, Ordering::Release);
         let (to_drop, prealloc_cap) = {
             let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
+            self.set_epoch(epoch);
             inner.deferred_successor = None;
             inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
             if inner.extents.is_empty() && start_offset.0 > 0 {
@@ -345,7 +358,7 @@ impl Stream {
                 .fail();
             };
 
-            self.epoch.store(epoch.0, Ordering::Release);
+            self.set_epoch(epoch);
             inner.deferred_successor = None;
             inner.latest_evicted_end_offset = inner.latest_evicted_end_offset.max(start_offset.0);
             if inner.extents.is_empty() && start_offset.0 > 0 {
@@ -369,6 +382,228 @@ impl Stream {
             self.maybe_prealloc_standby(cap);
         }
         Ok(None)
+    }
+
+    /// Atomically register `id` (if absent) AND publish the new `(epoch, replica)`
+    /// `StreamRoleState` under `writers.lock()` -> `inner.write()`, ensuring lock-free
+    /// `snapshot_for_read` readers and Secondary forwarders never observe split
+    /// epoch/extent/role state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_register_extent_with_role(
+        &self,
+        id: ExtentId,
+        start_offset: Offset,
+        epoch: Epoch,
+        extent_capacity: u32,
+        replica: Arc<ReplicaInfo>,
+        clear_init_forward: bool,
+        downstream_txs: Option<Vec<DownstreamSender>>,
+        timestamp_floor_ms: u64,
+        trim_offset: u64,
+    ) -> Result<Option<Offset>, StorageError> {
+        self.raise_timestamp_floor(timestamp_floor_ms);
+        let (existing_opt, to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
+            let mut inner = self.inner.write();
+
+            if let Some(existing_ext) = inner.extents.iter().find(|e| e.id == id) {
+                if existing_ext.epoch != epoch {
+                    return Err(common::errors::EpochStaleSnafu {
+                        stream_id: self.id,
+                        epoch,
+                    }
+                    .build());
+                }
+                let existing = existing_ext.start_offset;
+                if clear_init_forward {
+                    existing_ext.clear_init_forward();
+                }
+                inner.evicted_max_timestamp_ms =
+                    inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
+                inner.trim_offset = inner.trim_offset.max(trim_offset);
+                if let Some(txs) = downstream_txs {
+                    inner.downstream_txs = txs;
+                }
+                self.set_role_state(epoch, Some(replica));
+                (Some(existing), Vec::new(), None)
+            } else {
+                let mut dropped = inner.pre_evict_before_push(&mut writers, self.id);
+                let Some((writer, stale)) = inner.take_or_alloc_extent(
+                    &mut writers,
+                    id,
+                    start_offset,
+                    extent_capacity,
+                    epoch,
+                    &self.arena_budget,
+                    &mut dropped,
+                    None,
+                ) else {
+                    drop(inner);
+                    drop(writers);
+                    drop_extents_off_hot_path(dropped);
+                    return common::errors::ResourceExhaustedSnafu {
+                        message: "extent node memory budget exceeded",
+                    }
+                    .fail();
+                };
+
+                inner.deferred_successor = None;
+                inner.latest_evicted_end_offset =
+                    inner.latest_evicted_end_offset.max(start_offset.0);
+                if inner.extents.is_empty() && start_offset.0 > 0 {
+                    inner.has_evicted_history = true;
+                }
+                inner.evicted_max_timestamp_ms =
+                    inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
+                inner.trim_offset = inner.trim_offset.max(trim_offset);
+                inner.next_extent_capacity = extent_capacity;
+                inner.next_extent_id = ExtentId(id.0 + 1);
+                inner.active_extent_created_at = Some(Instant::now());
+                if clear_init_forward {
+                    writer.clear_init_forward();
+                }
+                dropped.extend(stale);
+                inner.extents.push(writer.reader());
+                writers.writers.push(writer);
+                dropped.extend(inner.evict_oldest_extents(&mut writers, self.id));
+                if let Some(txs) = downstream_txs {
+                    inner.downstream_txs = txs;
+                }
+                self.set_role_state(epoch, Some(replica));
+
+                let prealloc = inner
+                    .needs_standby_prealloc(&writers, extent_capacity)
+                    .then_some(extent_capacity);
+                (None, dropped, prealloc)
+            }
+        };
+        drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
+        Ok(existing_opt)
+    }
+
+    /// Atomically apply a within-epoch Secondary `ForwardInitExtent` rollover
+    /// under `writers.lock()` -> `inner.write()`, strictly serialized against
+    /// `SealPrepare`, `SealCommit`, `RegisterExtent`, and Secondary `Forward*`.
+    pub(crate) fn apply_forward_init_extent(
+        &self,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: Offset,
+        extent_capacity: u32,
+        timestamp_type: TimestampType,
+    ) -> ForwardInitOutcome {
+        let (outcome, to_drop, prealloc_cap) = {
+            let mut writers = self.writers.lock();
+            let mut inner = self.inner.write();
+            let role = self.role_state();
+            if role.is_epoch_sealed(epoch) {
+                return ForwardInitOutcome::Sealed;
+            }
+            let Some(existing) = role.replica.as_ref() else {
+                return ForwardInitOutcome::Quarantine {
+                    reason: "unregistered stream",
+                };
+            };
+            if existing.epoch.0 > epoch.0 || (existing.is_primary() && existing.epoch == epoch) {
+                return ForwardInitOutcome::IgnoredStaleOrConflicting;
+            }
+            if existing.epoch.0 < epoch.0 {
+                return ForwardInitOutcome::Quarantine {
+                    reason: "unregistered epoch",
+                };
+            }
+            if existing.extent_id == extent_id {
+                return ForwardInitOutcome::Duplicate;
+            }
+            if existing.extent_id.0 > extent_id.0 {
+                return ForwardInitOutcome::IgnoredStaleOrConflicting;
+            }
+
+            let prev_eid = existing.extent_id;
+            if extent_id.0 != prev_eid.0.saturating_add(1) || inner.max_end_offset() != start_offset
+            {
+                return ForwardInitOutcome::Quarantine {
+                    reason: "successor mismatch",
+                };
+            }
+            if inner
+                .find_extent(extent_id)
+                .is_some_and(|ext| ext.epoch != epoch)
+            {
+                return ForwardInitOutcome::Quarantine {
+                    reason: "extent epoch mismatch",
+                };
+            }
+
+            self.set_timestamp_type(timestamp_type);
+            if let Some(prev_writer) = writers.find_mut(prev_eid) {
+                if !prev_writer.is_immutable() {
+                    prev_writer.seal(Some(start_offset.0));
+                }
+                if prev_writer.try_verify_checksum() == Some(false) {
+                    prev_writer.mark_corrupt();
+                    return ForwardInitOutcome::QuarantineCrcMismatch { prev_eid };
+                }
+            }
+
+            let mut dropped = Vec::new();
+            let mut prealloc = None;
+            if !inner.extents.iter().any(|e| e.id == extent_id) {
+                dropped = inner.pre_evict_before_push(&mut writers, self.id);
+                let Some((writer, stale)) = inner.take_or_alloc_extent(
+                    &mut writers,
+                    extent_id,
+                    start_offset,
+                    extent_capacity,
+                    epoch,
+                    &self.arena_budget,
+                    &mut dropped,
+                    None,
+                ) else {
+                    drop(inner);
+                    drop(writers);
+                    drop_extents_off_hot_path(dropped);
+                    return ForwardInitOutcome::Quarantine {
+                        reason: "memory budget exceeded",
+                    };
+                };
+                inner.deferred_successor = None;
+                inner.latest_evicted_end_offset =
+                    inner.latest_evicted_end_offset.max(start_offset.0);
+                if inner.extents.is_empty() && start_offset.0 > 0 {
+                    inner.has_evicted_history = true;
+                }
+                inner.next_extent_capacity = extent_capacity;
+                inner.next_extent_id = ExtentId(extent_id.0 + 1);
+                inner.active_extent_created_at = Some(Instant::now());
+                dropped.extend(stale);
+                inner.extents.push(writer.reader());
+                writers.writers.push(writer);
+                dropped.extend(inner.evict_oldest_extents(&mut writers, self.id));
+                prealloc = inner
+                    .needs_standby_prealloc(&writers, extent_capacity)
+                    .then_some(extent_capacity);
+            }
+
+            let next_ri = Arc::new(ReplicaInfo {
+                stream_id: self.id,
+                extent_id,
+                epoch,
+                role: existing.role,
+                replication_factor: existing.replication_factor,
+                replica_addrs: Vec::new(),
+            });
+            self.set_role_state(epoch, Some(next_ri));
+            (ForwardInitOutcome::Applied { prev_eid }, dropped, prealloc)
+        };
+        drop_extents_off_hot_path(to_drop);
+        if let Some(cap) = prealloc_cap {
+            self.maybe_prealloc_standby(cap);
+        }
+        outcome
     }
 
     /// Convenience wrapper over [`Self::try_register_extent_if_absent`] used by unit tests.
@@ -727,11 +962,28 @@ impl Stream {
     /// backpressure clears. Returns `Some(SealNotification)` if created so the
     /// caller can report `ExtentUpdate::Sealed` to StreamManager.
     pub fn try_create_deferred_successor(&self) -> Option<SealNotification> {
+        self.try_create_deferred_successor_inner(false)
+    }
+
+    /// Store-level variant that additionally verifies active Primary role state
+    /// under `writers.lock()` -> `inner.write()` so off-leader resume callers
+    /// (`ForwardFlushed`, S3 flusher) never race with epoch seal or demotion.
+    pub(crate) fn try_create_deferred_successor_as_primary(&self) -> Option<SealNotification> {
+        self.try_create_deferred_successor_inner(true)
+    }
+
+    fn try_create_deferred_successor_inner(
+        &self,
+        require_primary_role: bool,
+    ) -> Option<SealNotification> {
         let (notif, to_drop, prealloc_cap) = {
             let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
             let deferred = inner.deferred_successor?;
-            if Epoch(self.epoch.load(Ordering::Acquire)) != deferred.epoch
+            let role = self.role_state();
+            if role.epoch != deferred.epoch
+                || role.is_epoch_sealed(deferred.epoch)
+                || (require_primary_role && role.primary_replica_at(deferred.epoch).is_none())
                 || inner.extents.last().map(|e| e.id) != Some(deferred.sealed_extent_id)
             {
                 inner.deferred_successor = None;
@@ -772,7 +1024,8 @@ impl Stream {
         Some(notif)
     }
 
-    /// Set cached downstream senders (Primary only, called at RegisterExtent time).
+    /// Set cached downstream senders (used by unit tests).
+    #[cfg(test)]
     pub(crate) fn set_downstream_txs(&self, txs: Vec<DownstreamSender>) {
         self.inner.write().downstream_txs = txs;
     }

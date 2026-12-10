@@ -60,20 +60,24 @@ pub(super) fn register_secondary_extent_sync(
     config.epoch = epoch;
     config.policy.min_capacity = min_capacity;
     config.policy.max_capacity = min_capacity.max(DEFAULT_MAX_EXTENT_CAPACITY);
-    store.handle_register_extent(Frame::new(
-        VariableHeader::RegisterExtent {
-            request_id: 1,
-            extent_id,
-            role: 1,
-            start_offset,
-            config,
-            replica_addrs: Vec::new(),
-            timestamp_floor_ms: 0,
-            trim_offset: 0,
-            producer_state: None,
-        },
-        None,
-    ))
+    use futures_util::FutureExt;
+    store
+        .handle_register_extent(Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 1,
+                extent_id,
+                role: 1,
+                start_offset,
+                config,
+                replica_addrs: Vec::new(),
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        ))
+        .now_or_never()
+        .expect("sync test registration completes without awaiting")
 }
 
 /// Register a stream on the ExtentNode via RegisterExtent (RF=1, Primary, no secondaries).

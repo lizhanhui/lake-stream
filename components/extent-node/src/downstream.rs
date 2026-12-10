@@ -601,10 +601,13 @@ async fn downstream_reader_inline(
             let mut ready_seals: smallvec::SmallVec<[crate::ack_queue::PendingSealBarrier; 4]> =
                 smallvec::SmallVec::new();
             {
-                let _transition = store.role_transition.read();
                 let streams_guard = store.streams.pin();
                 for &(stream_id, extent_id, epoch, acked_offset) in &coalesced {
-                    if store.primary_replica_at(stream_id, epoch).is_none() {
+                    let Some(stream) = streams_guard.get(&stream_id) else {
+                        warn!("received watermark for unknown stream {:?}", stream_id);
+                        continue;
+                    };
+                    if stream.role_state().primary_replica_at(epoch).is_none() {
                         warn!(
                             "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
                         );
@@ -627,36 +630,31 @@ async fn downstream_reader_inline(
                         },
                     };
 
-                    if let Some(stream) = streams_guard.get(&stream_id) {
-                        if let Some(ack_queue) = stream.ack_queue() {
-                            let (expired, barriers) = ack_queue.update_watermark(
-                                epoch,
-                                extent_id,
-                                secondary_index,
-                                acked_offset,
-                            );
-                            if expired > 0 {
-                                store
-                                    .metrics
-                                    .ack_timeouts_total
-                                    .fetch_add(expired as u64, Ordering::Relaxed);
-                            }
-                            if !barriers.is_empty() {
-                                ready_seals.extend(barriers);
-                            }
-                        } else {
-                            warn!(
-                                "received watermark for stream {:?} but no ack_queue exists",
-                                stream_id
-                            );
+                    if let Some(ack_queue) = stream.ack_queue() {
+                        let (expired, barriers) = ack_queue.update_watermark(
+                            epoch,
+                            extent_id,
+                            secondary_index,
+                            acked_offset,
+                        );
+                        if expired > 0 {
+                            store
+                                .metrics
+                                .ack_timeouts_total
+                                .fetch_add(expired as u64, Ordering::Relaxed);
+                        }
+                        if !barriers.is_empty() {
+                            ready_seals.extend(barriers);
                         }
                     } else {
-                        warn!("received watermark for unknown stream {:?}", stream_id);
+                        warn!(
+                            "received watermark for stream {:?} but no ack_queue exists",
+                            stream_id
+                        );
                     }
                 }
             }
-            // Complete quorum-satisfied seal barriers after dropping both
-            // `role_transition.read()` and `streams_guard`.
+            // Complete quorum-satisfied seal barriers after dropping `streams_guard`.
             for barrier in ready_seals {
                 store.complete_quorum_seal(barrier);
             }
