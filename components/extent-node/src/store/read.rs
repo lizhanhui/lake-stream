@@ -61,48 +61,72 @@ impl ExtentNodeStore {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
-                    // Single replicas.pin() lookup (zero ReplicaInfo/Arc clones).
-                    let cur_epoch = stream.epoch();
-                    let cur_primary_standalone = {
-                        let replicas = self.replicas.pin();
-                        replicas
-                            .get(&stream_id)
-                            .filter(|ri| ri.is_primary_at(cur_epoch))
-                            .map(|ri| ri.is_standalone())
-                    };
+                    // Take a consistent snapshot of `(cur_epoch, ReplicaInfo, HWM, target Extent)`
+                    // under the thread-sharded `role_transition.read()` lock so a concurrent
+                    // `RegisterExtent` / `Seal` epoch transition can never leave `cur_epoch` and
+                    // `extent` out of sync and bypass RF >= 2 active-Primary quorum clamping
+                    // (`CARBON-001`). Drop `_transition` and `StreamInner` before scanning the arena.
+                    let (
+                        hwm,
+                        extent,
+                        mut evicted,
+                        ext_sealed,
+                        active_primary_now,
+                        active_primary_quorum_end,
+                    ) = {
+                        let _transition = self.role_transition.read();
+                        let cur_epoch = stream.epoch();
+                        let cur_primary_standalone = {
+                            let replicas = self.replicas.pin();
+                            replicas
+                                .get(&stream_id)
+                                .filter(|ri| ri.is_primary_at(cur_epoch))
+                                .map(|ri| ri.is_standalone())
+                        };
 
-                    // Single short StreamInner read lock: snapshot HWM inputs and
-                    // Arc-clone the target Extent handle, then release immediately
-                    // before lock-free index lookup and arena header scan.
-                    let need_epoch_start = cur_primary_standalone == Some(false);
-                    let (local_max, cur_epoch_start, extent, mut evicted) =
-                        stream.snapshot_for_read(extent_id, cur_epoch, need_epoch_start);
+                        // Single short StreamInner read lock: snapshot HWM inputs and
+                        // Arc-clone the target Extent handle, then release immediately
+                        // before lock-free index lookup and arena header scan.
+                        let need_epoch_start = cur_primary_standalone == Some(false);
+                        let (local_max, cur_epoch_start, extent, evicted) =
+                            stream.snapshot_for_read(extent_id, cur_epoch, need_epoch_start);
 
-                    let hwm = match cur_primary_standalone {
-                        Some(standalone) => stream.quorum_committed_offset_from_snapshot(
-                            cur_epoch,
-                            standalone,
-                            local_max,
-                            cur_epoch_start,
-                        ),
-                        None => Offset(local_max),
-                    };
+                        let hwm = match cur_primary_standalone {
+                            Some(standalone) => stream.quorum_committed_offset_from_snapshot(
+                                cur_epoch,
+                                standalone,
+                                local_max,
+                                cur_epoch_start,
+                            ),
+                            None => Offset(local_max),
+                        };
 
-                    let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
-                    let is_cur_epoch_active_primary = !ext_sealed
-                        && cur_primary_standalone.is_some()
-                        && extent.as_ref().is_some_and(|e| e.epoch == cur_epoch);
-                    let active_primary_now =
-                        is_cur_epoch_active_primary && !stream.is_epoch_sealed(cur_epoch);
+                        let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
+                        let is_cur_epoch_active_primary = !ext_sealed
+                            && cur_primary_standalone.is_some()
+                            && extent.as_ref().is_some_and(|e| e.epoch == cur_epoch);
+                        let active_primary_now =
+                            is_cur_epoch_active_primary && !stream.is_epoch_sealed(cur_epoch);
 
-                    // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
-                    // so readers never observe un-quorumed local appends.
-                    let active_primary_quorum_end =
-                        if is_cur_epoch_active_primary && cur_primary_standalone == Some(false) {
+                        // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
+                        // so readers never observe un-quorumed local appends.
+                        let active_primary_quorum_end = if is_cur_epoch_active_primary
+                            && cur_primary_standalone == Some(false)
+                        {
                             Some(hwm.0)
                         } else {
                             None
                         };
+
+                        (
+                            hwm,
+                            extent,
+                            evicted,
+                            ext_sealed,
+                            active_primary_now,
+                            active_primary_quorum_end,
+                        )
+                    };
 
                     let mut res = if max_entries == 0 {
                         Ok((offset, 0, 0, bytes::Bytes::new()))

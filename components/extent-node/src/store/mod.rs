@@ -659,10 +659,10 @@ impl ExtentNodeStore {
                 .load(Ordering::Relaxed);
         let prev_appends = self
             .last_snapshot_appends
-            .swap(total_appends, Ordering::Relaxed);
+            .fetch_max(total_appends, Ordering::Relaxed);
         let prev_bytes = self
             .last_snapshot_bytes
-            .swap(total_bytes, Ordering::Relaxed);
+            .fetch_max(total_bytes, Ordering::Relaxed);
         let appends = total_appends.saturating_sub(prev_appends);
         let bytes = total_bytes.saturating_sub(prev_bytes);
 

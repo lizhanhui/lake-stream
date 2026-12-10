@@ -962,3 +962,96 @@ async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_second
         ))
     );
 }
+
+#[tokio::test]
+async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(777);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.epoch = epoch;
+    cfg.policy.min_capacity = 32 * 1024 * 1024;
+    cfg.policy.max_capacity = 32 * 1024 * 1024;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: vec!["10.0.0.2:9801".into()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=2 stream");
+    assert!(!reg.is_error_response());
+
+    let (fwd_tx, mut fwd_rx) = crate::downstream::DownstreamSender::test_channel(64);
+    let job_payload = Bytes::from(vec![0xABu8; 3 * 1024 * 1024]); // 3 MiB each -> 5 jobs = 15 MiB > 8 MiB cap
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        stream.set_downstream_txs(vec![fwd_tx]);
+        stream.in_flight().store(5, Ordering::Release);
+        for i in 0..5u32 {
+            stream
+                .job_tx()
+                .send(crate::store::AppendJob {
+                    request_id: 100 + i,
+                    stream_id,
+                    epoch,
+                    entry_count: 0,
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                    sequences: Vec::new(),
+                    payload: job_payload.clone(),
+                    response_tx: None,
+                })
+                .expect("enqueue follower job");
+        }
+    }
+
+    let seals = store.drain_follower_jobs(stream_id).await;
+    assert!(seals.is_empty());
+
+    let mut forward_batches = Vec::new();
+    while let Ok(qf) = fwd_rx.try_recv() {
+        let Some(ref frame) = qf.frame else {
+            continue;
+        };
+        if let VariableHeader::ForwardBatch {
+            start_offset,
+            entry_count,
+            offset_span,
+            ..
+        } = &frame.variable_header
+        {
+            let mut enc = bytes::BytesMut::new();
+            frame
+                .try_encode(&mut enc)
+                .expect("coalesced ForwardBatch must fit within MAX_FRAME_BODY_LEN");
+            assert!(
+                enc.len() <= 8 * 1024 * 1024,
+                "coalesced ForwardBatch should stay bounded (got {}B)",
+                enc.len()
+            );
+            forward_batches.push((*start_offset, *entry_count, *offset_span));
+        }
+    }
+
+    assert_eq!(
+        forward_batches,
+        vec![(Offset(0), 2, 2), (Offset(2), 2, 2), (Offset(4), 1, 1)],
+        "expected 5 x 3 MiB follower jobs to split into bounded ForwardBatch chunks"
+    );
+}

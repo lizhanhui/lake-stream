@@ -27,7 +27,7 @@ impl ExtentNodeStore {
     /// On ExtentFull, this method calls `seal_and_create` (which manages its own
     /// pin guard) and retries the remaining jobs on the new extent.
     /// Pin guards are scoped in blocks so they're dropped before `yield_now().await`.
-    pub(super) async fn drain_follower_jobs(
+    pub(crate) async fn drain_follower_jobs(
         &self,
         stream_id: StreamId,
     ) -> SmallVec<[SealOutcome; 1]> {
@@ -87,13 +87,30 @@ impl ExtentNodeStore {
                     while idx < batch_len {
                         let job = &batch[idx];
                         if job.entry_count == 0 && job.offset_span > 0 {
+                            // Cap coalesced run wire size well below both `DownstreamSender`'s
+                            // 32 MiB byte budget and `MAX_FRAME_BODY_LEN` (64 MiB), while always
+                            // admitting at least 1 job per run.
+                            const MAX_COALESCED_RUN_WIRE_BYTES: usize = 8 * 1024 * 1024;
+                            const PER_ENTRY_WIRE_OVERHEAD: usize =
+                                crate::extent::ENTRY_HEADER_SIZE + 32;
+
                             let run_epoch = job.epoch;
+                            let mut run_wire_bytes =
+                                PER_ENTRY_WIRE_OVERHEAD.saturating_add(job.payload.len());
                             let mut run_end = idx + 1;
                             while run_end < batch_len
                                 && batch[run_end].entry_count == 0
                                 && batch[run_end].offset_span > 0
                                 && batch[run_end].epoch == run_epoch
                             {
+                                let next_bytes = PER_ENTRY_WIRE_OVERHEAD
+                                    .saturating_add(batch[run_end].payload.len());
+                                if run_wire_bytes.saturating_add(next_bytes)
+                                    > MAX_COALESCED_RUN_WIRE_BYTES
+                                {
+                                    break;
+                                }
+                                run_wire_bytes += next_bytes;
                                 run_end += 1;
                             }
                             if let Some(replica) = self.primary_replica_at(stream_id, run_epoch) {
