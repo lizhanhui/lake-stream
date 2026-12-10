@@ -77,6 +77,12 @@ impl ExtentNodeStore {
             payload,
             request_id,
         ) = {
+            // Acquire the thread-sharded `role_transition.read()` guard BEFORE reading
+            // `stream.epoch()` and checking `is_epoch_sealed(epoch)` so a concurrent
+            // `handle_seal` / `fence_stale_epoch` (`role_transition.write()`) can never
+            // fence the epoch and pass its `in_flight == 0` drain barrier between the
+            // seal check and `in_flight.fetch_add(1)`.
+            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             let stream = match guard.get(&stream_id) {
                 Some(s) => s,
@@ -116,7 +122,6 @@ impl ExtentNodeStore {
             // can exist before ReplicaInfo is published when ForwardInitExtent wins
             // the race with RegisterExtent; that state is a lazy Secondary, not a
             // standalone Primary.
-            let _transition = self.role_transition.read();
             let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
                 let extent_id = self
                     .replicas
@@ -453,6 +458,25 @@ impl ExtentNodeStore {
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
         let _transition = self.role_transition.read();
+        if stream.is_epoch_sealed(epoch) {
+            let extent_id = stream
+                .last_immutable_extent_at_epoch(epoch)
+                .map(|(id, _, _, _, _)| id)
+                .unwrap_or(ExtentId(0));
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                extent_id,
+                ErrorCode::EpochSealed,
+                "epoch is sealed",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
         let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
             let err = Frame::append_ack_error(
                 request_id,
@@ -630,10 +654,7 @@ impl ExtentNodeStore {
         }
         let timestamp_ms = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
-            TimestampType::CreateTime => {
-                stream.raise_timestamp_floor(req_timestamp_ms);
-                req_timestamp_ms
-            }
+            TimestampType::CreateTime => req_timestamp_ms,
         };
 
         // Write locally via single-writer append on the active extent.
@@ -668,7 +689,7 @@ impl ExtentNodeStore {
                         stream_id,
                         epoch,
                         ExtentId(0),
-                        ErrorCode::InternalError,
+                        e.wire_error_code(),
                         &e.to_string(),
                     );
                     if let Some(tx) = response_tx {
@@ -678,6 +699,10 @@ impl ExtentNodeStore {
                     return (Some(err), false);
                 }
             };
+
+        if ts_type == TimestampType::CreateTime {
+            stream.raise_timestamp_floor(append_result.timestamp_ms);
+        }
 
         let offset = append_result.offset;
         let last_offset = offset.0 + (append_result.offset_span - 1) as u64;

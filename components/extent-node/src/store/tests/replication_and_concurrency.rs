@@ -1055,3 +1055,335 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
         "expected 5 x 3 MiB follower jobs to split into bounded ForwardBatch chunks"
     );
 }
+
+#[tokio::test]
+async fn drain_follower_jobs_caps_coalesced_run_job_count() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(778);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.epoch = epoch;
+    cfg.policy.min_capacity = 4 * 1024 * 1024;
+    cfg.policy.max_capacity = 4 * 1024 * 1024;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: vec!["10.0.0.2:9801".into()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=2 stream");
+    assert!(!reg.is_error_response());
+
+    let (fwd_tx, mut fwd_rx) = crate::downstream::DownstreamSender::test_channel(64);
+    const TOTAL_JOBS: u32 = 1050;
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        stream.set_downstream_txs(vec![fwd_tx]);
+        stream
+            .in_flight()
+            .store(TOTAL_JOBS as u64, Ordering::Release);
+        for i in 0..TOTAL_JOBS {
+            stream
+                .job_tx()
+                .send(crate::store::AppendJob {
+                    request_id: 100 + i,
+                    stream_id,
+                    epoch,
+                    entry_count: 0,
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                    sequences: Vec::new(),
+                    payload: Bytes::new(),
+                    response_tx: None,
+                })
+                .expect("enqueue tiny follower job");
+        }
+    }
+
+    let seals = store.drain_follower_jobs(stream_id).await;
+    assert!(seals.is_empty());
+
+    let mut counts = Vec::new();
+    while let Ok(qf) = fwd_rx.try_recv() {
+        let Some(ref frame) = qf.frame else {
+            continue;
+        };
+        if let VariableHeader::ForwardBatch { entry_count, .. } = &frame.variable_header {
+            counts.push(*entry_count);
+        }
+    }
+    assert_eq!(counts, vec![1024, 26]);
+}
+
+#[tokio::test]
+async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(779);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.epoch = epoch;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: vec!["10.0.0.2:9801".into()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=2 stream");
+    assert!(!reg.is_error_response());
+
+    let (resp_tx, mut resp_rx) = mpsc::channel(8);
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        stream.init_ack_queue(epoch, 1, Duration::from_secs(5));
+        stream.in_flight().store(1, Ordering::Release);
+        stream
+            .job_tx()
+            .send(crate::store::AppendJob {
+                request_id: 42,
+                stream_id,
+                epoch,
+                entry_count: 0,
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: common::types::EntrySequence::NONE,
+                sequences: Vec::new(),
+                payload: Bytes::from_static(b"after-fence"),
+                response_tx: Some(resp_tx),
+            })
+            .expect("enqueue follower job");
+    }
+
+    // Fence epoch without sealing the active extent (simulating SkippedStaleEpoch).
+    store.fence_stale_epoch(stream_id, epoch);
+
+    let seals = store.drain_follower_jobs(stream_id).await;
+    assert!(seals.is_empty());
+
+    let resp = resp_rx.try_recv().expect("fenced follower error response");
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error_code(), ErrorCode::EpochSealed as u16);
+
+    let guard = store.streams.pin();
+    let stream = guard.get(&stream_id).unwrap();
+    assert_eq!(stream.max_offset(), Offset(0));
+    assert!(
+        !stream.ack_queue().unwrap().is_active_at(epoch),
+        "AckQueue must remain deactivated after fence_stale_epoch"
+    );
+}
+
+#[tokio::test]
+async fn handle_read_clamps_unquorumed_autonomously_sealed_primary_extent() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(780);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.epoch = epoch;
+    cfg.policy.min_capacity = 64;
+    cfg.policy.max_capacity = 64;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: vec!["10.0.0.2:9801".into()],
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register RF=2 stream");
+    assert!(!reg.is_error_response());
+
+    // Append two 40B records (64B arena -> record 0 lands in extent 1, record 1 triggers
+    // autonomous rollover sealing extent 1 locally before Secondary watermarks arrive).
+    let (resp_tx, _resp_rx) = mpsc::channel(8);
+    let payload = Bytes::from(vec![b'x'; 40]);
+    for req_id in 2..=3u32 {
+        let _ = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id,
+                        epoch,
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: common::types::EntrySequence::NONE,
+                    },
+                    Some(payload.clone()),
+                ),
+                Some(&resp_tx),
+            )
+            .await;
+    }
+
+    // Extent 1 is locally immutable, but NOT yet quorum-sealed (hwm == 0).
+    // Reading extent 1 must stay clamped to hwm (0 entries), never exposing un-quorumed records.
+    let read_before = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 10,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    offset: Offset(0),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 0,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("read response before quorum");
+    assert!(!read_before.is_error_response());
+    assert_eq!(read_before.count(), 0);
+
+    // Once Secondary watermark satisfies the seal barrier, reading extent 1 succeeds.
+    {
+        let guard = store.streams.pin();
+        let stream = guard.get(&stream_id).unwrap();
+        let aq = stream.ack_queue().unwrap();
+        let (_, barriers) = aq.update_watermark(epoch, ExtentId(1), 0, 0);
+        assert_eq!(barriers.len(), 1);
+        for b in barriers {
+            store.complete_quorum_seal(b);
+        }
+    }
+
+    let read_after = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Read {
+                    request_id: 11,
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    offset: Offset(0),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 0,
+                    s3_key: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("read response after quorum");
+    assert!(!read_after.is_error_response());
+    assert_eq!(read_after.count(), 1);
+}
+
+#[tokio::test]
+async fn handle_append_batch_inner_rejects_zero_offset_span_without_raising_create_time_floor() {
+    let store = ExtentNodeStore::new();
+    let stream_id = StreamId(781);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 1);
+    cfg.epoch = epoch;
+    cfg.timestamp_type = common::types::TimestampType::CreateTime;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register CreateTime stream");
+    assert!(!reg.is_error_response());
+
+    let bad_frame = Frame::new(
+        VariableHeader::Append {
+            request_id: 2,
+            stream_id,
+            epoch,
+            offset_span: 0,
+            timestamp_ms: 999_999,
+            sequence: common::types::EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(b"invalid")),
+    );
+    let good_frame = Frame::new(
+        VariableHeader::Append {
+            request_id: 3,
+            stream_id,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 123_456,
+            sequence: common::types::EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(b"valid")),
+    );
+
+    let responses = store
+        .handle_append_batch_inner(&[bad_frame, good_frame], None)
+        .await;
+    assert_eq!(responses.len(), 2);
+    assert!(responses[0].is_error_response());
+    assert_eq!(responses[0].error_code(), ErrorCode::InvalidRequest as u16);
+    assert!(!responses[1].is_error_response());
+
+    let guard = store.streams.pin();
+    let stream = guard.get(&stream_id).unwrap();
+    assert_eq!(
+        stream.last_timestamp_ms(),
+        123_456,
+        "rejected offset_span=0 frame must not advance CreateTime timestamp floor"
+    );
+}

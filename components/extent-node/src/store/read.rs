@@ -101,16 +101,22 @@ impl ExtentNodeStore {
                             None => Offset(local_max),
                         };
 
+                        let ext_quorum_sealed =
+                            extent.as_ref().is_none_or(|e| e.is_quorum_sealed());
                         let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
-                        let is_cur_epoch_active_primary = !ext_sealed
-                            && cur_primary_standalone.is_some()
+                        let is_cur_epoch_primary_extent = cur_primary_standalone.is_some()
                             && extent.as_ref().is_some_and(|e| e.epoch == cur_epoch);
+                        let is_cur_epoch_active_primary =
+                            !ext_sealed && is_cur_epoch_primary_extent;
                         let active_primary_now =
                             is_cur_epoch_active_primary && !stream.is_epoch_sealed(cur_epoch);
 
-                        // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
-                        // so readers never observe un-quorumed local appends.
-                        let active_primary_quorum_end = if is_cur_epoch_active_primary
+                        // Bound Primary reads on RF >= 2 streams by quorum_committed_offset
+                        // while the extent is active OR autonomously sealed without yet
+                        // reaching write quorum (`!is_quorum_sealed()`), so readers never
+                        // observe un-quorumed local appends (`CARBON-001`).
+                        let active_primary_quorum_end = if is_cur_epoch_primary_extent
+                            && (!ext_sealed || !ext_quorum_sealed)
                             && cur_primary_standalone == Some(false)
                         {
                             Some(hwm.0)

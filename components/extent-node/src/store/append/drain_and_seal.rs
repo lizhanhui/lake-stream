@@ -87,10 +87,13 @@ impl ExtentNodeStore {
                     while idx < batch_len {
                         let job = &batch[idx];
                         if job.entry_count == 0 && job.offset_span > 0 {
-                            // Cap coalesced run wire size well below both `DownstreamSender`'s
-                            // 32 MiB byte budget and `MAX_FRAME_BODY_LEN` (64 MiB), while always
-                            // admitting at least 1 job per run.
+                            // Cap coalesced run wire size and job count (matching
+                            // `server/src/handler.rs`) so `ForwardBatch` frames stay
+                            // well below `DownstreamSender`'s 32 MiB byte budget and
+                            // `MAX_FRAME_BODY_LEN` (64 MiB), while bounding writer-lock
+                            // hold time and thread-local `FlatBufferBuilder` growth.
                             const MAX_COALESCED_RUN_WIRE_BYTES: usize = 8 * 1024 * 1024;
+                            const MAX_COALESCED_RUN_JOBS: usize = 1024;
                             const PER_ENTRY_WIRE_OVERHEAD: usize =
                                 crate::extent::ENTRY_HEADER_SIZE + 32;
 
@@ -99,6 +102,7 @@ impl ExtentNodeStore {
                                 PER_ENTRY_WIRE_OVERHEAD.saturating_add(job.payload.len());
                             let mut run_end = idx + 1;
                             while run_end < batch_len
+                                && run_end - idx < MAX_COALESCED_RUN_JOBS
                                 && batch[run_end].entry_count == 0
                                 && batch[run_end].offset_span > 0
                                 && batch[run_end].epoch == run_epoch
@@ -112,6 +116,30 @@ impl ExtentNodeStore {
                                 }
                                 run_wire_bytes += next_bytes;
                                 run_end += 1;
+                            }
+                            if self.is_epoch_sealed(stream_id, run_epoch)
+                                || stream.is_epoch_sealed(run_epoch)
+                            {
+                                let sealed_eid = stream
+                                    .last_immutable_extent_at_epoch(run_epoch)
+                                    .map(|(id, _, _, _, _)| id)
+                                    .unwrap_or(ExtentId(0));
+                                for failed in &batch[idx..run_end] {
+                                    let err = Frame::append_ack_error(
+                                        failed.request_id,
+                                        failed.stream_id,
+                                        failed.epoch,
+                                        sealed_eid,
+                                        ErrorCode::EpochSealed,
+                                        "epoch is sealed",
+                                    );
+                                    if let Some(ref tx) = failed.response_tx {
+                                        let _ = tx.try_send(err);
+                                    }
+                                }
+                                idx = run_end;
+                                just_sealed = false;
+                                continue;
                             }
                             if let Some(replica) = self.primary_replica_at(stream_id, run_epoch) {
                                 let full_offset = self.drain_single_append_run(
@@ -165,6 +193,29 @@ impl ExtentNodeStore {
                                 just_sealed = false;
                                 continue;
                             }
+                        }
+
+                        if self.is_epoch_sealed(stream_id, job.epoch)
+                            || stream.is_epoch_sealed(job.epoch)
+                        {
+                            let sealed_eid = stream
+                                .last_immutable_extent_at_epoch(job.epoch)
+                                .map(|(id, _, _, _, _)| id)
+                                .unwrap_or(ExtentId(0));
+                            let err = Frame::append_ack_error(
+                                job.request_id,
+                                job.stream_id,
+                                job.epoch,
+                                sealed_eid,
+                                ErrorCode::EpochSealed,
+                                "epoch is sealed",
+                            );
+                            if let Some(ref tx) = job.response_tx {
+                                let _ = tx.try_send(err);
+                            }
+                            idx += 1;
+                            just_sealed = false;
+                            continue;
                         }
 
                         let Some(replica) = self.primary_replica_at(stream_id, job.epoch) else {
@@ -463,10 +514,7 @@ impl ExtentNodeStore {
 
                 let effective_ts = match ts_type {
                     TimestampType::LogAppendTime => log_append_ts,
-                    TimestampType::CreateTime => {
-                        stream.raise_timestamp_floor(job.timestamp_ms);
-                        job.timestamp_ms
-                    }
+                    TimestampType::CreateTime => job.timestamp_ms,
                 };
 
                 match writer.append_entry_deferred(
@@ -476,6 +524,9 @@ impl ExtentNodeStore {
                     effective_ts,
                 ) {
                     Ok(result) => {
+                        if ts_type == TimestampType::CreateTime {
+                            stream.raise_timestamp_floor(result.timestamp_ms);
+                        }
                         if job.sequence.is_enabled() {
                             stream.record_producer_committed(
                                 job.sequence,
@@ -523,7 +574,7 @@ impl ExtentNodeStore {
                                 stream_id,
                                 epoch,
                                 ExtentId(0),
-                                ErrorCode::InternalError,
+                                e.wire_error_code(),
                                 &e.to_string(),
                             )),
                         });
@@ -837,7 +888,11 @@ impl ExtentNodeStore {
         if !stream.has_deferred_successor() {
             return false;
         }
-        if self.primary_replica_at(stream_id, stream.epoch()).is_none() {
+        let epoch = stream.epoch();
+        if self.is_epoch_sealed(stream_id, epoch) || stream.is_epoch_sealed(epoch) {
+            return false;
+        }
+        if self.primary_replica_at(stream_id, epoch).is_none() {
             return false;
         }
         // Admission is enforced atomically inside `try_create_deferred_successor`

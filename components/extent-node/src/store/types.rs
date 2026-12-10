@@ -122,9 +122,13 @@ struct CachePaddedRwLock(parking_lot::RwLock<()>);
 /// Read-mostly thread-sharded RwLock for `role_transition`.
 ///
 /// Hot-path readers acquire only their thread-local cache-line-aligned shard
-/// (`read_recursive`, zero cross-core cache-line contention even when all worker
-/// threads hammer the same stream). Cold writers (`RegisterExtent`, `Seal`,
-/// `ForwardInitExtent`, `Shutdown`) acquire all shards in ascending index order.
+/// (zero cross-core cache-line contention even when all worker threads hammer
+/// the same stream). Cold writers (`RegisterExtent`, `Seal`, `ForwardInitExtent`,
+/// `Shutdown`) acquire all shards in ascending index order.
+///
+/// Because each shard uses writer-preferring `parking_lot::RwLock`, `read()` is
+/// **non-recursive** and must never be nested on the same thread (pass resolved
+/// state or use `_with_replica` / `_locked` helpers instead).
 pub(crate) struct ShardedRwLock {
     shards: [CachePaddedRwLock; ROLE_LOCK_SHARDS],
 }
