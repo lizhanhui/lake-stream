@@ -564,9 +564,7 @@ fn s3_backpressure_sealed_only_auto_resumes_when_flush_completes() {
     assert!(!stream.has_deferred_successor());
 
     // Appends succeed immediately on extent 2.
-    let (res, eid) = stream
-        .try_append_active(Bytes::from_static(b"after-resume"), 1, 1000)
-        .unwrap();
+    let (res, eid) = stream.try_append_active(b"after-resume", 1, 1000).unwrap();
     assert_eq!(eid, ExtentId(2));
     assert_eq!(res.offset, Offset(2));
 }

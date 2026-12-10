@@ -61,82 +61,101 @@ impl ExtentNodeStore {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
+                    // Single replicas.pin() lookup (zero ReplicaInfo/Arc clones).
                     let cur_epoch = stream.epoch();
-                    let hwm = match self.primary_replica_at(stream_id, cur_epoch) {
-                        Some(replica) => {
-                            stream.quorum_committed_offset(cur_epoch, replica.is_standalone())
-                        }
-                        None => stream.max_offset(),
+                    let cur_primary_standalone = {
+                        let replicas = self.replicas.pin();
+                        replicas
+                            .get(&stream_id)
+                            .filter(|ri| ri.is_primary_at(cur_epoch))
+                            .map(|ri| ri.is_standalone())
                     };
-                    let extent_meta = stream
-                        .with_extent(extent_id, |e| (e.epoch, e.start_offset.0, e.is_immutable()));
-                    let ext_sealed = extent_meta.is_none_or(|(_, _, sealed)| sealed);
-                    let active_primary_now = extent_meta.is_some_and(|(ext_epoch, _, sealed)| {
-                        !sealed
-                            && self.primary_replica_at(stream_id, ext_epoch).is_some()
-                            && !stream.is_epoch_sealed(ext_epoch)
-                    });
+
+                    // Single short StreamInner read lock: snapshot HWM inputs and
+                    // Arc-clone the target Extent handle, then release immediately
+                    // before lock-free index lookup and arena header scan.
+                    let need_epoch_start = cur_primary_standalone == Some(false);
+                    let (local_max, cur_epoch_start, extent, mut evicted) =
+                        stream.snapshot_for_read(extent_id, cur_epoch, need_epoch_start);
+
+                    let hwm = match cur_primary_standalone {
+                        Some(standalone) => stream.quorum_committed_offset_from_snapshot(
+                            cur_epoch,
+                            standalone,
+                            local_max,
+                            cur_epoch_start,
+                        ),
+                        None => Offset(local_max),
+                    };
+
+                    let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
+                    let is_cur_epoch_active_primary = !ext_sealed
+                        && cur_primary_standalone.is_some()
+                        && extent.as_ref().is_some_and(|e| e.epoch == cur_epoch);
+                    let active_primary_now =
+                        is_cur_epoch_active_primary && !stream.is_epoch_sealed(cur_epoch);
 
                     // Bound Active Primary reads on RF >= 2 streams by quorum_committed_offset
                     // so readers never observe un-quorumed local appends.
-                    let active_primary_quorum_end = if let Some((ext_epoch, _, false)) = extent_meta
-                        && let Some(replica) = self.primary_replica_at(stream_id, ext_epoch)
-                        && !replica.is_standalone()
-                    {
-                        Some(stream.quorum_committed_offset(ext_epoch, false).0)
-                    } else {
-                        None
-                    };
-
-                    let mut res = if let Some(quorum_end) = active_primary_quorum_end {
-                        if offset.0 >= quorum_end {
-                            Ok((offset, 0, 0, bytes::Bytes::new()))
+                    let active_primary_quorum_end =
+                        if is_cur_epoch_active_primary && cur_primary_standalone == Some(false) {
+                            Some(hwm.0)
                         } else {
-                            let clamped_max = if max_offset == 0 {
-                                quorum_end
-                            } else {
-                                max_offset.min(quorum_end)
-                            };
-                            stream.read_wire_slice(
-                                extent_id,
-                                offset,
-                                max_entries,
-                                clamped_max,
-                                effective_max_bytes,
-                            )
-                        }
-                    } else {
-                        stream.read_wire_slice(
-                            extent_id,
+                            None
+                        };
+
+                    let mut res = if max_entries == 0 {
+                        Ok((offset, 0, 0, bytes::Bytes::new()))
+                    } else if let Some(quorum_end) = active_primary_quorum_end
+                        && offset.0 >= quorum_end
+                    {
+                        Ok((offset, 0, 0, bytes::Bytes::new()))
+                    } else if let Some(ref ext) = extent {
+                        let clamped_max = match active_primary_quorum_end {
+                            Some(quorum_end) if max_offset == 0 => quorum_end,
+                            Some(quorum_end) => max_offset.min(quorum_end),
+                            None => max_offset,
+                        };
+                        ext.read_wire_slice_from_offset(
+                            stream_id,
                             offset,
                             max_entries,
-                            max_offset,
+                            clamped_max,
                             effective_max_bytes,
                         )
+                    } else {
+                        Err(common::errors::InternalSnafu {
+                            message: format!(
+                                "stream {}: extent {} not found",
+                                stream_id, extent_id
+                            ),
+                        }
+                        .build())
                     };
                     // CARBON-002: On an Active extent whose Secondary is quarantined at
                     // that epoch, reading at/beyond the frozen local frontier must error
                     // instead of returning a false empty EOF `Ok(vec![])`.
                     if max_entries > 0
                         && matches!(res, Ok((_, 0, _, _)))
-                        && let Some((ext_epoch, start_off, is_sealed)) = extent_meta
-                        && !is_sealed
-                        && offset.0 >= start_off
+                        && let Some(ref ext) = extent
+                        && !ext_sealed
+                        && offset.0 >= ext.start_offset.0
                         && (max_offset == 0 || offset.0 < max_offset)
-                        && self.forwarding_quarantined(stream_id, ext_epoch)
+                        && self.forwarding_quarantined(stream_id, ext.epoch)
                     {
                         res = Err(common::errors::InternalSnafu {
                             message: format!(
-                                "stream {stream_id}: extent {extent_id} replica is quarantined at epoch {ext_epoch}"
+                                "stream {stream_id}: extent {extent_id} replica is quarantined at epoch {}",
+                                ext.epoch
                             ),
                         }
                         .build());
                     }
-                    let evicted = if res.is_err() {
-                        stream.evicted_extent_meta(extent_id)
-                    } else {
-                        None
-                    };
+                    if res.is_ok() {
+                        evicted = None;
+                    } else if evicted.is_none() {
+                        evicted = stream.evicted_extent_meta(extent_id);
+                    }
                     (
                         true,
                         hwm,

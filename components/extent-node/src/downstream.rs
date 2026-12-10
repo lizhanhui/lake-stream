@@ -601,7 +601,7 @@ async fn downstream_reader_inline(
             let mut ready_seals: smallvec::SmallVec<[crate::ack_queue::PendingSealBarrier; 4]> =
                 smallvec::SmallVec::new();
             {
-                let _transition = store.role_transition.read().unwrap();
+                let _transition = store.role_transition.read();
                 let streams_guard = store.streams.pin();
                 for &(stream_id, extent_id, epoch, acked_offset) in &coalesced {
                     if store.primary_replica_at(stream_id, epoch).is_none() {

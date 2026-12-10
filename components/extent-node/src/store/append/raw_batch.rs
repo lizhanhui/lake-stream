@@ -11,6 +11,7 @@ use tokio::sync::mpsc::Sender;
 use crate::ack_queue::PendingAck;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
 use crate::store::ExtentNodeStore;
+use crate::store::types::ReplicaInfo;
 use crate::stream::Stream;
 
 impl ExtentNodeStore {
@@ -21,6 +22,50 @@ impl ExtentNodeStore {
     pub(super) fn do_append_raw_batch_and_respond(
         &self,
         stream: &Stream,
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entry_count: u32,
+        sequences: &[EntrySequence],
+        raw_payload: Bytes,
+        response_tx: Option<Sender<Frame>>,
+    ) -> (Option<Frame>, bool) {
+        let _transition = self.role_transition.read();
+        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::NotPrimary,
+                "this extent node is not the stream primary",
+            );
+            if let Some(ref tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        };
+        self.do_append_raw_batch_and_respond_with_replica(
+            stream,
+            &replica,
+            request_id,
+            stream_id,
+            epoch,
+            entry_count,
+            sequences,
+            raw_payload,
+            response_tx,
+        )
+    }
+
+    /// Inner `AppendBatch` write when caller already holds `self.role_transition.read()`
+    /// and validated `replica` via `primary_replica_at(stream_id, epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn do_append_raw_batch_and_respond_with_replica(
+        &self,
+        stream: &Stream,
+        replica: &ReplicaInfo,
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
@@ -67,7 +112,7 @@ impl ExtentNodeStore {
         // the active extent so oversized entries fail immediately without triggering
         // unnecessary rollovers or non-atomic partial batch commits (CRB-003), while avoiding
         // duplicate header validation inside `append_entries_batch_prevalidated`.
-        let (_, max_cap, _) = stream.capacity_bounds();
+        let max_cap = stream.max_extent_capacity();
         let (total_span, client_max_ts) = match crate::extent::Extent::validate_batch_entry_sizes(
             &raw_payload,
             entry_count,
@@ -89,23 +134,6 @@ impl ExtentNodeStore {
                 }
                 return (Some(err), false);
             }
-        };
-
-        let _transition = self.role_transition.read().unwrap();
-        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
-            let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
-                ExtentId(0),
-                ErrorCode::NotPrimary,
-                "this extent node is not the stream primary",
-            );
-            if let Some(ref tx) = response_tx {
-                let _ = tx.try_send(err);
-                return (None, false);
-            }
-            return (Some(err), false);
         };
 
         let ts_type = stream.timestamp_type();
@@ -372,10 +400,6 @@ impl ExtentNodeStore {
             .len()
             .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * eff_entry_count as usize)
             as u64;
-        self.append_count
-            .fetch_add(eff_entry_count as u64, Ordering::Relaxed);
-        self.bytes_written
-            .fetch_add(payload_bytes, Ordering::Relaxed);
         self.metrics
             .primary_appends_total
             .fetch_add(eff_entry_count as u64, Ordering::Relaxed);

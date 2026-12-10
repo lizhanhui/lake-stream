@@ -110,7 +110,7 @@ impl ExtentNodeStore {
         }
 
         let (stream_present, _prepare_guard) = {
-            let _transition = self.role_transition.write().unwrap();
+            let _transition = self.role_transition.write();
             if self.rejecting_seal_prepare.load(Ordering::Acquire) {
                 return Frame::seal_extent_node_resp_error(
                     request_id,
@@ -159,7 +159,7 @@ impl ExtentNodeStore {
             tokio::task::yield_now().await;
         }
 
-        let _transition = self.role_transition.write().unwrap();
+        let _transition = self.role_transition.write();
         let primary_replica = self.primary_replica_at(stream_id, epoch);
         let is_primary_for_epoch = primary_replica.is_some();
         let is_standalone_for_epoch = primary_replica.is_some_and(|r| r.is_standalone());
@@ -635,7 +635,7 @@ impl ExtentNodeStore {
         // the exclusive role transition lock so `ArenaBudget` is released before
         // returning `DeleteStreamResp` (rather than waiting on `papaya` epoch GC).
         let drained = {
-            let _transition = self.role_transition.write().unwrap();
+            let _transition = self.role_transition.write();
             self.replicas.pin().remove(&stream_id);
             self.forward_quarantine.pin().remove(&stream_id);
             let streams = self.streams.pin();
@@ -687,7 +687,7 @@ impl ExtentNodeStore {
 
         // Always record the store-level epoch fence even when the stream is absent
         // so delayed ForwardInitExtent / Forward frames for this epoch are rejected.
-        let _transition = self.role_transition.write().unwrap();
+        let _transition = self.role_transition.write();
         self.mark_epoch_sealed(stream_id, epoch);
 
         let guard = self.streams.pin();

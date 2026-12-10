@@ -72,7 +72,7 @@ async fn small_extent_cold_read_hydrates_from_single_suffix_get_all_compressions
 async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
     for i in 0..80u64 {
-        ext.append_entry(Bytes::from(format!("small-ts-{i:03}")), 1, 50_000 + i * 10)
+        ext.append_entry(format!("small-ts-{i:03}").as_bytes(), 1, 50_000 + i * 10)
             .unwrap();
     }
     ext.seal(None);
@@ -164,12 +164,8 @@ async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
 async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
     for i in 0..200u64 {
-        ext.append_entry(
-            Bytes::from(format!("idx-overflow-{i:04}")),
-            1,
-            5_000 + i * 5,
-        )
-        .unwrap();
+        ext.append_entry(format!("idx-overflow-{i:04}").as_bytes(), 1, 5_000 + i * 5)
+            .unwrap();
     }
     ext.seal(None);
     let encoded = ExtentFlushSnapshot::from_extent(StreamId(12), &ext, 250)
@@ -310,7 +306,7 @@ async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(2), Offset(100), 64 * 1024, Epoch(1));
     for i in 0..150u64 {
         ext.append_entry(
-            Bytes::from(format!("small-concurrent-msg-{i:04}")),
+            format!("small-concurrent-msg-{i:04}").as_bytes(),
             1,
             100_000 + i * 10,
         )

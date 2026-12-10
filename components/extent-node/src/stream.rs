@@ -331,6 +331,10 @@ pub struct Stream {
     /// Stored as a lock-free `AtomicU8` for 0-ns reads on the append hot path.
     timestamp_type: AtomicU8,
 
+    /// Lock-free mirror of `StreamInner::max_extent_capacity` for hot-path payload
+    /// size validation without acquiring `self.inner.read()`.
+    max_extent_capacity: AtomicU32,
+
     /// Shared node-level atomic arena capacity budget.
     arena_budget: Arc<ArenaBudget>,
 
@@ -402,6 +406,7 @@ impl Stream {
             sealed_epoch: AtomicU64::new(u64::MAX),
             last_timestamp_ms: AtomicU64::new(0),
             timestamp_type: AtomicU8::new(TimestampType::LogAppendTime.as_u8()),
+            max_extent_capacity: AtomicU32::new(DEFAULT_MAX_EXTENT_CAPACITY),
             arena_budget,
             producer_state: parking_lot::Mutex::new(
                 crate::producer_state::ProducerStateTable::new(),

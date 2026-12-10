@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use common::errors::StorageError;
-use common::types::{ExtentState, Offset, StreamRecord};
+use common::errors::{InternalSnafu, StorageError};
+use common::types::{ExtentState, Offset, StreamId, StreamRecord};
 
 use super::{
     ENTRY_HEADER_SIZE, Extent, ExtentWriter, FLAG_CHECKSUM_RECEIVED, LIMIT_OPEN,
@@ -221,6 +221,126 @@ impl Extent {
         } else {
             let slice = self.arena.committed_owned_slice(start_pos, pos - start_pos);
             (emitted, payload_bytes, slice)
+        }
+    }
+
+    /// Fused floor-lookup + zero-copy wire slice read from a single atomic snapshot
+    /// of `(committed_offset, limit_offset, committed_slice)`.
+    ///
+    /// Eliminates redundant `Acquire` loads between `next_offset`,
+    /// `sealed_limit_end_offset`, `lookup_entry_floor`, and `read_wire_slice`.
+    pub fn read_wire_slice_from_offset(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        max_entries: u32,
+        max_offset: u64,
+        max_bytes: usize,
+    ) -> Result<(Offset, u32, u64, Bytes), StorageError> {
+        if max_entries == 0 {
+            return Ok((offset, 0, 0, Bytes::new()));
+        }
+        if self.is_corrupt() {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} failed CRC32 verification (corrupt)",
+                    stream_id, self.id
+                ),
+            }
+            .build());
+        }
+
+        let committed = self.committed_offset.load(Ordering::Acquire);
+        let limit = self.limit_offset.load(Ordering::Acquire);
+        let end_offset = committed.min(limit);
+        if limit != LIMIT_OPEN
+            && offset.0 >= self.start_offset.0
+            && offset.0 < limit
+            && offset.0 >= end_offset
+        {
+            return Err(InternalSnafu {
+                message: format!(
+                    "stream {}: extent {} replica incomplete at offset {} (local_end={}, sealed_end={})",
+                    stream_id, self.id, offset.0, end_offset, limit
+                ),
+            }
+            .build());
+        }
+        let effective_end = if max_offset > 0 {
+            end_offset.min(max_offset)
+        } else {
+            end_offset
+        };
+        if offset.0 < self.start_offset.0 || offset.0 >= effective_end {
+            return Ok((offset, 0, 0, Bytes::new()));
+        }
+
+        let arena = self.arena.committed_slice();
+        let committed_bytes = arena.len();
+        let idx_len = self.index.len();
+        let floor = u32::try_from(offset.0 - self.start_offset.0)
+            .ok()
+            .and_then(|rel| self.index.floor_span(rel, idx_len))
+            .and_then(|span_idx| {
+                let (anchor_rel, anchor_byte_pos) = self.index.offset_entry(span_idx);
+                let mut pos = anchor_byte_pos as usize;
+                let mut cur_offset = self.start_offset.0 + anchor_rel as u64;
+                while pos + ENTRY_HEADER_SIZE <= committed_bytes && cur_offset < end_offset {
+                    let (payload_len, _ts, span) = decode_entry_header(&arena[pos..]);
+                    let next_pos = pos + ENTRY_HEADER_SIZE + payload_len;
+                    if next_pos > committed_bytes {
+                        break;
+                    }
+                    let next_offset = cur_offset + span as u64;
+                    if offset.0 < next_offset {
+                        return Some((cur_offset, pos));
+                    }
+                    pos = next_pos;
+                    cur_offset = next_offset;
+                }
+                None
+            });
+
+        let Some((base_offset, start_pos)) = floor else {
+            return Err(InternalSnafu {
+                message: format!("index lookup failed for offset {}", offset.0),
+            }
+            .build());
+        };
+
+        let mut pos = start_pos;
+        let mut cur_offset = base_offset;
+        let mut emitted = 0u32;
+        let mut payload_bytes = 0u64;
+
+        for _ in 0..max_entries {
+            if pos + ENTRY_HEADER_SIZE > committed_bytes || cur_offset >= effective_end {
+                break;
+            }
+            let (len, _ts, offset_span) = decode_entry_header(&arena[pos..]);
+            let next_offset = cur_offset.saturating_add(offset_span as u64);
+            if next_offset > effective_end {
+                break;
+            }
+            let entry_end = pos + ENTRY_HEADER_SIZE + len;
+            if entry_end > committed_bytes {
+                break;
+            }
+            let next_total = entry_end - start_pos;
+            if emitted > 0 && next_total > max_bytes {
+                break;
+            }
+            emitted += 1;
+            payload_bytes += len as u64;
+            pos = entry_end;
+            cur_offset = next_offset;
+        }
+
+        if emitted == 0 {
+            Ok((Offset(base_offset), 0, 0, Bytes::new()))
+        } else {
+            let slice = self.arena.committed_owned_slice(start_pos, pos - start_pos);
+            Ok((Offset(base_offset), emitted, payload_bytes, slice))
         }
     }
 
@@ -552,9 +672,10 @@ impl Extent {
         self.committed_offset.load(Ordering::Acquire)
     }
 
-    /// Total bytes written (`write_cursor` position).
+    /// Total bytes written (committed byte frontier).
+    #[inline]
     pub fn bytes_written(&self) -> u64 {
-        self.write_cursor.load(Ordering::Relaxed)
+        self.arena.committed_bytes(Ordering::Relaxed)
     }
 
     /// Arena capacity in bytes.
@@ -610,7 +731,7 @@ impl ExtentWriter {
         if let Some(offset) = committed_offset {
             self.reader.seal_at(offset)
         } else {
-            let final_offset = self.reader.committed_offset.load(Ordering::Acquire);
+            let final_offset = self.committed_offset;
             match self.reader.limit_offset.compare_exchange(
                 LIMIT_OPEN,
                 final_offset,
@@ -639,7 +760,7 @@ impl ExtentWriter {
         }
 
         let mut limit = ext.limit_offset.load(Ordering::Acquire);
-        let committed = ext.committed_offset.load(Ordering::Acquire);
+        let committed = self.committed_offset;
         if limit == LIMIT_OPEN {
             let expected_bytes = ext.expected_committed_bytes.load(Ordering::Acquire);
             if expected_bytes == u64::MAX {

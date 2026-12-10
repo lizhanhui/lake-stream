@@ -219,7 +219,7 @@ pub fn encode_entry_header(
 ///   │                                                                     │
 ///   │  [len|ts|span|payload][len|ts|span|payload][...][   free space   ]  │
 ///   │  ^                                         ^                        │
-///   │  0                                   write_cursor                   │
+///   │  0                                   committed_bytes                │
 ///   └─────────────────────────────────────────────────────────────────────┘
 /// ```
 ///
@@ -249,9 +249,6 @@ pub struct ExtentShared {
 
     /// Total capacity of the arena in bytes.
     capacity: u32,
-
-    /// Byte position of the next free slot. Updated exclusively by [`ExtentWriter`].
-    write_cursor: AtomicU64,
 
     /// Number of stored entries appended. Updated exclusively by [`ExtentWriter`].
     entry_count: AtomicU64,
@@ -320,6 +317,20 @@ impl Deref for Extent {
 pub struct ExtentWriter {
     reader: Extent,
     arena_writer: ArenaWriter,
+    /// Cached committed entry count (mirrors `ExtentShared::entry_count`).
+    entry_count: u64,
+    /// Cached committed exclusive logical offset (mirrors `ExtentShared::committed_offset`).
+    committed_offset: u64,
+    /// Cached max entry timestamp observed (mirrors `ExtentShared::max_timestamp_ms`).
+    max_timestamp_ms: u64,
+    /// Cached monotonicity flag (mirrors `ExtentShared::ts_monotonic`).
+    ts_monotonic: bool,
+    /// Cached sparse index length (mirrors `SparseExtentIndex::len`).
+    idx_len: usize,
+    /// Byte offset of the last inserted sparse index anchor (writer-only).
+    idx_last_bp: u32,
+    /// Cached per-span max timestamp of the current tail sparse span.
+    idx_tail_max: u64,
 }
 
 impl Deref for ExtentWriter {
@@ -354,7 +365,6 @@ impl ExtentWriter {
             epoch,
             arena,
             capacity,
-            write_cursor: AtomicU64::new(0),
             entry_count: AtomicU64::new(0),
             committed_offset: AtomicU64::new(start_offset.0),
             limit_offset: AtomicU64::new(LIMIT_OPEN),
@@ -371,6 +381,13 @@ impl ExtentWriter {
         Self {
             reader: Extent { shared },
             arena_writer,
+            entry_count: 0,
+            committed_offset: start_offset.0,
+            max_timestamp_ms: 0,
+            ts_monotonic: true,
+            idx_len: 0,
+            idx_last_bp: 0,
+            idx_tail_max: 0,
         }
     }
 
@@ -403,7 +420,6 @@ impl ExtentWriter {
         shared.id = id;
         shared.start_offset = start_offset;
         shared.epoch = epoch;
-        shared.write_cursor.store(0, Ordering::Relaxed);
         shared.entry_count.store(0, Ordering::Relaxed);
         shared
             .committed_offset
@@ -419,6 +435,13 @@ impl ExtentWriter {
             .store(u64::MAX, Ordering::Relaxed);
         shared.flushed_at = OnceLock::new();
         self.arena_writer.reset();
+        self.entry_count = 0;
+        self.committed_offset = start_offset.0;
+        self.max_timestamp_ms = 0;
+        self.ts_monotonic = true;
+        self.idx_len = 0;
+        self.idx_last_bp = 0;
+        self.idx_tail_max = 0;
     }
 }
 
@@ -543,7 +566,6 @@ impl std::fmt::Debug for Extent {
             .field("start_offset", &self.start_offset)
             .field("epoch", &self.epoch)
             .field("capacity", &self.capacity)
-            .field("write_cursor", &self.write_cursor.load(Ordering::Relaxed))
             .field("entry_count", &self.entry_count.load(Ordering::Relaxed))
             .field(
                 "committed_offset",
