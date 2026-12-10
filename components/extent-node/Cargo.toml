@@ -25,6 +25,7 @@ opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 sysinfo = "0.39"
 papaya = { workspace = true }
+arc-swap = { workspace = true }
 parking_lot = { workspace = true }
 lru = { workspace = true }
 socket2 = "0.6"

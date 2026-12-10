@@ -10,6 +10,22 @@ use super::{PrimaryTimestampLookup, ReplicateBatchResult, Stream, StreamInner};
 use crate::downstream::{DownstreamSendError, DownstreamSender};
 use crate::extent::{AppendResult, ExtentWriter};
 
+/// Outcome of a single-entry Secondary replication applied under `Stream::writers.lock()`.
+pub(crate) struct SecondarySingleResult {
+    pub checksum_status: Option<bool>,
+    pub last_offset: Option<Offset>,
+}
+
+/// Gate outcome for Secondary replication operations validated inside `Stream::writers.lock()`.
+pub(crate) enum SecondaryGate<T> {
+    /// Target epoch has already been fenced — caller silently drops the frame.
+    Sealed,
+    /// Role/epoch mismatch or unknown/stale extent — caller quarantines the stream for `epoch`.
+    Mismatch,
+    /// Valid Secondary target — operation executed under `writers.lock()`.
+    Applied(T),
+}
+
 impl Stream {
     // ── Exclusive writer methods (lock ONLY `self.writers`, never `self.inner`) ──
 
@@ -92,6 +108,160 @@ impl Stream {
             .build()
         })?;
         Ok(f(writer))
+    }
+
+    /// Execute a closure against the [`ExtentWriter`] for `extent_id` only when
+    /// this stream is an active, unfenced Secondary at `expected_epoch`, validated
+    /// inside `self.writers.lock()` (strictly serialized against `SealPrepare` /
+    /// `SealCommit` / `RegisterExtent` with zero node-wide locking).
+    pub(crate) fn with_extent_writer_as_secondary<F, R>(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        f: F,
+    ) -> SecondaryGate<Option<R>>
+    where
+        F: FnOnce(&mut ExtentWriter) -> R,
+    {
+        let mut writers = self.writers.lock();
+        let role = self.role_state();
+        if role.is_epoch_sealed(expected_epoch) {
+            return SecondaryGate::Sealed;
+        }
+        if role.secondary_replica_at(expected_epoch).is_none() {
+            return SecondaryGate::Mismatch;
+        }
+        match writers.find_mut(extent_id) {
+            Some(w) if w.epoch != expected_epoch => SecondaryGate::Mismatch,
+            Some(w) => SecondaryGate::Applied(Some(f(w))),
+            None => SecondaryGate::Applied(None),
+        }
+    }
+
+    /// Replicate a single `Forward` entry under `self.writers.lock()` with atomic
+    /// Secondary role & epoch-fence verification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replicate_as_secondary(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        offset: Offset,
+        byte_pos: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        payload: &[u8],
+    ) -> Result<SecondaryGate<SecondarySingleResult>, StorageError> {
+        let mut writers = self.writers.lock();
+        let role = self.role_state();
+        if role.is_epoch_sealed(expected_epoch) {
+            return Ok(SecondaryGate::Sealed);
+        }
+        if role.secondary_replica_at(expected_epoch).is_none() {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let Some(writer) = writers.find_mut(extent_id) else {
+            return Ok(SecondaryGate::Mismatch);
+        };
+        if writer.epoch != expected_epoch {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let _res = writer.replicate_entry(offset, byte_pos, offset_span, timestamp_ms, payload)?;
+        self.raise_timestamp_floor(timestamp_ms);
+        let checksum_status = writer.try_verify_checksum();
+        let last_offset = writer.last_offset();
+        Ok(SecondaryGate::Applied(SecondarySingleResult {
+            checksum_status,
+            last_offset,
+        }))
+    }
+
+    /// Replicate a batch of contiguous `Forward` entries under `self.writers.lock()`
+    /// with atomic Secondary role & epoch-fence verification.
+    pub(crate) fn replicate_batch_as_secondary(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        entries: &[(Offset, u64, u32, u64, &[u8])],
+    ) -> Result<SecondaryGate<ReplicateBatchResult>, StorageError> {
+        let mut writers = self.writers.lock();
+        let role = self.role_state();
+        if role.is_epoch_sealed(expected_epoch) {
+            return Ok(SecondaryGate::Sealed);
+        }
+        if role.secondary_replica_at(expected_epoch).is_none() {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let Some(writer) = writers.find_mut(extent_id) else {
+            return Ok(SecondaryGate::Mismatch);
+        };
+        if writer.epoch != expected_epoch {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let (entry_count, offset_span, total_bytes, max_ts) = writer.replicate_batch(entries)?;
+        self.raise_timestamp_floor(max_ts);
+        let checksum_status = writer.try_verify_checksum();
+        let last_offset = writer.last_offset();
+        Ok(SecondaryGate::Applied(ReplicateBatchResult {
+            entry_count,
+            offset_span,
+            total_bytes,
+            checksum_status,
+            last_offset,
+        }))
+    }
+
+    /// Replicate a contiguous `ForwardBatch` payload under `self.writers.lock()`
+    /// with atomic Secondary role & epoch-fence verification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replicate_raw_batch_as_secondary(
+        &self,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+        start_offset: Offset,
+        start_byte_pos: u64,
+        entry_count: u32,
+        expected_offset_span: u32,
+        raw_entries: &[u8],
+    ) -> Result<SecondaryGate<ReplicateBatchResult>, StorageError> {
+        let mut writers = self.writers.lock();
+        let role = self.role_state();
+        if role.is_epoch_sealed(expected_epoch) {
+            return Ok(SecondaryGate::Sealed);
+        }
+        if role.secondary_replica_at(expected_epoch).is_none() {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let Some(writer) = writers.find_mut(extent_id) else {
+            return Ok(SecondaryGate::Mismatch);
+        };
+        if writer.epoch != expected_epoch {
+            return Ok(SecondaryGate::Mismatch);
+        }
+        let (entry_count, offset_span, total_bytes, max_ts) = writer.replicate_raw_batch(
+            start_offset,
+            start_byte_pos,
+            entry_count,
+            expected_offset_span,
+            raw_entries,
+        )?;
+        self.raise_timestamp_floor(max_ts);
+        let checksum_status = writer.try_verify_checksum();
+        let last_offset = writer.last_offset();
+        Ok(SecondaryGate::Applied(ReplicateBatchResult {
+            entry_count,
+            offset_span,
+            total_bytes,
+            checksum_status,
+            last_offset,
+        }))
+    }
+
+    /// Synchronize with any in-flight Secondary writer holding `self.writers.lock()`
+    /// after fencing `sealed_epoch` (ensures all prior Secondary forwards have finished
+    /// before `SealPrepare` / `SealCommit` inspects extent bounds or triggers S3 flush).
+    #[inline]
+    pub(crate) fn barrier_writers(&self) {
+        let _writers = self.writers.lock();
     }
 
     /// Execute a closure against the [`ExtentWriter`] for `extent_id` (used for

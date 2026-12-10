@@ -1185,9 +1185,13 @@ async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue
     }
 
     // Fence epoch without sealing the active extent (simulating SkippedStaleEpoch).
-    store.fence_stale_epoch(stream_id, epoch);
-
-    let seals = store.drain_follower_jobs(stream_id).await;
+    // `tokio::join!` polls `fence_stale_epoch` first (fencing and enqueueing onto
+    // `admin_tx` while `in_flight == 1`), then `drain_follower_jobs` drains
+    // `admin_rx` with priority ahead of the queued `AppendJob`.
+    let ((), seals) = tokio::join!(
+        store.fence_stale_epoch(stream_id, epoch),
+        store.drain_follower_jobs(stream_id),
+    );
     assert!(seals.is_empty());
 
     let resp = resp_rx.try_recv().expect("fenced follower error response");
@@ -1385,5 +1389,481 @@ async fn handle_append_batch_inner_rejects_zero_offset_span_without_raising_crea
         stream.last_timestamp_ms(),
         123_456,
         "rejected offset_span=0 frame must not advance CreateTime timestamp floor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_append_seal_commit_and_epoch_register() {
+    let store = Arc::new(ExtentNodeStore::new());
+    let stream_id = StreamId(782);
+    let mut cfg = test_config(stream_id.0, 1);
+    cfg.epoch = Epoch(1);
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register initial epoch");
+    assert!(!reg.is_error_response());
+
+    let current_epoch = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let epoch_max_acked: Arc<parking_lot::Mutex<std::collections::HashMap<u32, u64>>> =
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+    // Spawn 4 concurrent appender tasks continuously pushing on the current epoch.
+    let mut writers = Vec::new();
+    for worker in 0..4u32 {
+        let store = Arc::clone(&store);
+        let cur_ep = Arc::clone(&current_epoch);
+        let stop = Arc::clone(&stop);
+        let acked = Arc::clone(&epoch_max_acked);
+        writers.push(tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<Frame>(4096);
+            let mut req_id = worker * 100_000 + 1;
+            let mut in_flight_sent = 0usize;
+            let mut received = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                while in_flight_sent - received >= 512 {
+                    let resp = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("timed out waiting for backpressure response")
+                        .expect("response channel closed");
+                    received += 1;
+                    if let VariableHeader::AppendAck {
+                        epoch,
+                        offset,
+                        offset_span,
+                        ..
+                    } = resp.variable_header
+                    {
+                        let end = offset.0 + offset_span as u64;
+                        let mut m = acked.lock();
+                        let entry = m.entry(epoch.0).or_insert(0);
+                        *entry = (*entry).max(end);
+                    }
+                }
+                let ep = Epoch(cur_ep.load(Ordering::Acquire));
+                let frame = Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id,
+                        epoch: ep,
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: common::types::EntrySequence::NONE,
+                    },
+                    Some(Bytes::from_static(b"concurrent-write")),
+                );
+                req_id += 1;
+                in_flight_sent += 1;
+                if let Some(inline_resp) = store.handle_frame(frame, Some(&tx)).await {
+                    received += 1;
+                    if let VariableHeader::AppendAck {
+                        epoch,
+                        offset,
+                        offset_span,
+                        ..
+                    } = inline_resp.variable_header
+                    {
+                        let end = offset.0 + offset_span as u64;
+                        let mut m = acked.lock();
+                        let entry = m.entry(epoch.0).or_insert(0);
+                        *entry = (*entry).max(end);
+                    }
+                }
+                while let Ok(resp) = rx.try_recv() {
+                    received += 1;
+                    if let VariableHeader::AppendAck {
+                        epoch,
+                        offset,
+                        offset_span,
+                        ..
+                    } = resp.variable_header
+                    {
+                        let end = offset.0 + offset_span as u64;
+                        let mut m = acked.lock();
+                        let entry = m.entry(epoch.0).or_insert(0);
+                        *entry = (*entry).max(end);
+                    }
+                }
+            }
+            // Drain all deferred ACKs — must equal total sent (zero lost ACKs).
+            while received < in_flight_sent {
+                let resp = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("timed out waiting for deferred append response")
+                    .expect("response channel closed unexpectedly");
+                received += 1;
+                if let VariableHeader::AppendAck {
+                    epoch,
+                    offset,
+                    offset_span,
+                    ..
+                } = resp.variable_header
+                {
+                    let end = offset.0 + offset_span as u64;
+                    let mut m = acked.lock();
+                    let entry = m.entry(epoch.0).or_insert(0);
+                    *entry = (*entry).max(end);
+                }
+            }
+        }));
+    }
+
+    // Drive 10 consecutive SealPrepare -> SealCommit -> RegisterExtent(E+1) cycles
+    // while writers hammer the stream concurrently.
+    let mut sealed_ends = std::collections::HashMap::new();
+    let mut next_extent_id = 1u32;
+    let mut next_start_offset = 0u64;
+    for ep in 1..=10u32 {
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let prep = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::SealExtentNodePrepare {
+                        request_id: 9000 + ep,
+                        stream_id,
+                        extent_id_from: ExtentId(next_extent_id),
+                        epoch: Epoch(ep),
+                        start_offset: next_start_offset,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .expect("seal prepare response");
+        let (sealed_eid, start_off, end_off) = match prep.variable_header {
+            VariableHeader::SealExtentNodeResp {
+                extent_id,
+                start_offset,
+                end_offset,
+                ..
+            } => (extent_id, start_offset, end_offset),
+            other => panic!("unexpected SealExtentNodePrepare response: {other:?}"),
+        };
+        sealed_ends.insert(ep, end_off);
+
+        let commit = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::SealExtentNodeCommit {
+                        request_id: 9500 + ep,
+                        stream_id,
+                        extent_id: sealed_eid,
+                        epoch: Epoch(ep),
+                        start_offset: start_off,
+                        end_offset: end_off,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .expect("seal commit response");
+        assert!(!commit.is_error_response());
+
+        next_extent_id = sealed_eid.0 + 1;
+        next_start_offset = end_off;
+        if ep < 10 {
+            let mut next_cfg = test_config(stream_id.0, 1);
+            next_cfg.epoch = Epoch(ep + 1);
+            let reg_next = store
+                .handle_frame(
+                    Frame::new(
+                        VariableHeader::RegisterExtent {
+                            request_id: 9900 + ep,
+                            extent_id: ExtentId(next_extent_id),
+                            start_offset: Offset(next_start_offset),
+                            role: 0,
+                            config: next_cfg,
+                            replica_addrs: Vec::new(),
+                            timestamp_floor_ms: 0,
+                            trim_offset: 0,
+                            producer_state: None,
+                        },
+                        None,
+                    ),
+                    None,
+                )
+                .await
+                .expect("register next epoch");
+            assert!(!reg_next.is_error_response());
+            current_epoch.store(ep + 1, Ordering::Release);
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    for w in writers {
+        w.await.unwrap();
+    }
+
+    // No append acknowledged in epoch `ep` may ever exceed `SealPrepare`'s returned `end_offset`.
+    let max_acked = epoch_max_acked.lock();
+    for (ep, &sealed_end) in &sealed_ends {
+        let acked_end = max_acked.get(ep).copied().unwrap_or(0);
+        assert!(
+            acked_end <= sealed_end,
+            "epoch {ep}: acked end_offset {acked_end} exceeded sealed end_offset {sealed_end}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_append_and_delete_stream_reclaims_arena_budget() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(16 * 1024 * 1024);
+    let store = Arc::new(store);
+    let stream_id = StreamId(783);
+    let mut cfg = test_config(stream_id.0, 1);
+    cfg.epoch = Epoch(1);
+    cfg.policy.min_capacity = 64 * 1024;
+    cfg.policy.max_capacity = 64 * 1024;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 0,
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register stream");
+    assert!(!reg.is_error_response());
+    assert!(store.allocated_arena_bytes() >= 64 * 1024);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for worker in 0..4u32 {
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        writers.push(tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<Frame>(4096);
+            let mut req_id = worker * 100_000 + 1;
+            let mut sent = 0usize;
+            let mut recvd = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                while sent - recvd >= 512 {
+                    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("timed out waiting for backpressure response")
+                        .expect("response channel closed");
+                    recvd += 1;
+                }
+                let frame = Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id,
+                        epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: common::types::EntrySequence::NONE,
+                    },
+                    Some(Bytes::from_static(b"delete-race-payload")),
+                );
+                req_id += 1;
+                sent += 1;
+                if store.handle_frame(frame, Some(&tx)).await.is_some() {
+                    recvd += 1;
+                }
+                while rx.try_recv().is_ok() {
+                    recvd += 1;
+                }
+            }
+            while recvd < sent {
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("timed out draining append responses during DeleteStream")
+                    .expect("response channel closed");
+                recvd += 1;
+            }
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let del = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::DeleteStream {
+                    request_id: 999,
+                    stream_id,
+                    s3_keys: Vec::new(),
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("DeleteStreamResp");
+    assert!(!del.is_error_response());
+
+    stop.store(true, Ordering::Release);
+    for w in writers {
+        w.await.unwrap();
+    }
+
+    assert_eq!(
+        store.allocated_arena_bytes(),
+        0,
+        "DeleteStream must reclaim all arena reservations cleanly"
+    );
+
+    // Subsequent append sees UnknownStream.
+    let late = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 1000,
+                    stream_id,
+                    epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"late")),
+            ),
+            None,
+        )
+        .await
+        .expect("late append response");
+    assert!(late.is_error_response());
+    assert_eq!(late.error_code(), ErrorCode::UnknownStream as u16);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_secondary_forward_batch_and_seal_prepare() {
+    let store = Arc::new(ExtentNodeStore::new());
+    let stream_id = StreamId(784);
+    let epoch = Epoch(1);
+    let mut cfg = test_config(stream_id.0, 2);
+    cfg.epoch = epoch;
+    cfg.policy.min_capacity = 4 * 1024 * 1024;
+    cfg.policy.max_capacity = 4 * 1024 * 1024;
+
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    start_offset: Offset(0),
+                    role: 1, // Secondary
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("register secondary");
+    assert!(!reg.is_error_response());
+
+    let store_fwd = Arc::clone(&store);
+    let fwd_task = tokio::spawn(async move {
+        let mut next_offset = 0u64;
+        let mut next_bp = 0u64;
+        let mut last_watermark = None;
+        let payload_bytes = b"sec-fwd-item";
+        let mut entry = Vec::with_capacity(crate::extent::ENTRY_HEADER_SIZE + payload_bytes.len());
+        entry.extend_from_slice(&(payload_bytes.len() as u32).to_be_bytes());
+        entry.extend_from_slice(&1000u64.to_be_bytes());
+        entry.extend_from_slice(&1u32.to_be_bytes());
+        entry.extend_from_slice(payload_bytes);
+        let raw_entry = Bytes::from(entry);
+
+        for _ in 0..2000u64 {
+            let frame = Frame::new(
+                VariableHeader::ForwardBatch {
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    epoch,
+                    start_offset: Offset(next_offset),
+                    start_byte_pos: next_bp,
+                    entry_count: 1,
+                    offset_span: 1,
+                    sequences: Vec::new(),
+                },
+                Some(raw_entry.clone()),
+            );
+            match store_fwd.handle_frame(frame, None).await {
+                Some(resp) => {
+                    if let VariableHeader::Watermark { offset, .. } = resp.variable_header {
+                        last_watermark = Some(offset.0);
+                        next_offset += 1;
+                        next_bp += raw_entry.len() as u64;
+                    }
+                }
+                None => break, // Fenced by SealPrepare
+            }
+        }
+        last_watermark
+    });
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let seal_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 99,
+                    stream_id,
+                    extent_id_from: ExtentId(1),
+                    epoch,
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("secondary seal prepare resp");
+    let sealed_end = match seal_resp.variable_header {
+        VariableHeader::SealExtentNodeResp { end_offset, .. } => end_offset,
+        other => panic!("unexpected SealExtentNodePrepare resp: {other:?}"),
+    };
+
+    let last_wm = fwd_task.await.unwrap();
+    if let Some(wm) = last_wm {
+        assert!(
+            wm < sealed_end,
+            "secondary watermark {wm} must be strictly below sealed end_offset {sealed_end}"
+        );
+    }
+    let final_max = {
+        let guard = store.streams.pin();
+        guard.get(&stream_id).unwrap().max_offset().0
+    };
+    assert_eq!(
+        final_max, sealed_end,
+        "no Secondary ForwardBatch may advance extent past SealPrepare end_offset"
     );
 }

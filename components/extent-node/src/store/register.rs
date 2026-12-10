@@ -3,17 +3,23 @@ use std::sync::Arc;
 use common::config::{
     DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY, DEFAULT_MIN_EXTENT_CAPACITY,
 };
-use common::types::{ErrorCode, ExtentId, ExtentPolicy, ROLE_PRIMARY};
+use common::types::{
+    Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset, ROLE_PRIMARY, StorageClass, TimestampType,
+};
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::{ExtentNodeStore, ReplicaInfo};
+use super::{ExtentNodeStore, ReplicaInfo, StreamOps};
+use crate::producer_state::ProducerStateTable;
+use crate::stream::Stream;
 
 impl ExtentNodeStore {
     /// Handle RegisterExtent from StreamManager: assign this ExtentNode a role in broadcast replication.
     ///
-    /// Creates the stream locally (with the StreamManager-assigned stream_id) and stores replica info.
-    pub(crate) fn handle_register_extent(&self, frame: Frame) -> Frame {
+    /// Creates the stream locally under `control_lock` when absent, or routes epoch
+    /// transitions on an existing stream through its single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_register_extent(&self, frame: Frame) -> Frame {
+        let request_id = frame.request_id();
         let (
             extent_id,
             role,
@@ -97,25 +103,130 @@ impl ExtentNodeStore {
             enable_extent_pool: config.policy.enable_extent_pool,
         };
 
-        // Serialize role transitions with ForwardInitExtent. This is a cold path
-        // and must atomically publish the role/epoch together with extent state.
-        let _transition = self.role_transition.write();
-        if self.is_epoch_sealed(stream_id, epoch) {
-            return Frame::error_from_request(
-                &frame,
-                ErrorCode::EpochStale,
-                "epoch has already been sealed",
-                extent_id,
-            );
-        }
-        if let Some(existing) = self.replicas.pin().get(&stream_id) {
-            if existing.epoch.0 > epoch.0 {
+        // IDP-003: Validate & decode `producer_state` BEFORE mutating stream/replica state so
+        // a corrupt snapshot fails `RegisterExtent` cleanly instead of bringing the new epoch up
+        // with a silently wiped deduplication table.
+        let decoded_producer_state =
+            if let Some(bytes) = producer_state.as_deref().filter(|b| !b.is_empty()) {
+                match ProducerStateTable::decode_snapshot(bytes) {
+                    Ok(table) => Some(table),
+                    Err(e) => {
+                        return Frame::error_from_request(
+                            &frame,
+                            ErrorCode::InternalError,
+                            &format!("corrupt producer_state snapshot on RegisterExtent: {e}"),
+                            extent_id,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+
+        // Under `control_lock`, either create a brand-new stream atomically against
+        // absent-stream `Seal` / `DeleteStream`, or grab the existing `Arc<Stream>`
+        // and drop `control_lock` to serialize through the stream's admin pipeline.
+        let existing_stream = {
+            let _control = self.control_lock.lock();
+            if self.is_epoch_sealed(stream_id, epoch) {
                 return Frame::error_from_request(
                     &frame,
                     ErrorCode::EpochStale,
-                    "stale RegisterExtent epoch",
+                    "epoch has already been sealed",
                     extent_id,
                 );
+            }
+            let streams = self.streams.pin();
+            if let Some(stream) = streams.get(&stream_id) {
+                Some(Arc::clone(stream))
+            } else {
+                let stream = Arc::new(Stream::with_budget(
+                    stream_id,
+                    Arc::clone(&self.arena_budget),
+                ));
+                let resp = self.execute_register_extent_on_stream(
+                    &stream,
+                    request_id,
+                    extent_id,
+                    role,
+                    start_offset,
+                    epoch,
+                    replication_factor,
+                    config.storage_class,
+                    config.timestamp_type,
+                    &policy,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    decoded_producer_state,
+                );
+                if !resp.is_error_response() {
+                    streams.insert(stream_id, stream);
+                }
+                return resp;
+            }
+        };
+
+        let Some(stream) = existing_stream else {
+            unreachable!()
+        };
+        self.submit_stream_op(&stream, |reply| StreamOps::RegisterExtent {
+            request_id,
+            extent_id,
+            role,
+            start_offset,
+            epoch,
+            replication_factor,
+            storage_class: config.storage_class,
+            timestamp_type: config.timestamp_type,
+            policy,
+            replica_addrs,
+            timestamp_floor_ms,
+            trim_offset,
+            decoded_producer_state,
+            reply,
+        })
+        .await
+    }
+
+    /// Execute `RegisterExtent` on `stream` with exclusive ownership (either on a
+    /// freshly-created unpublished stream under `control_lock`, or inside the
+    /// stream's single-writer `in_flight` pipeline).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_register_extent_on_stream(
+        &self,
+        stream: &Stream,
+        request_id: u32,
+        extent_id: ExtentId,
+        role: u8,
+        start_offset: Offset,
+        epoch: Epoch,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: &ExtentPolicy,
+        replica_addrs: Vec<String>,
+        timestamp_floor_ms: u64,
+        trim_offset: u64,
+        decoded_producer_state: Option<ProducerStateTable>,
+    ) -> Frame {
+        let stream_id = stream.id;
+        let err_frame = |code: ErrorCode, msg: &str| {
+            Frame::register_extent_ack_error(request_id, stream_id, extent_id, code, msg)
+        };
+
+        if self.is_epoch_sealed(stream_id, epoch) || stream.is_epoch_sealed(epoch) {
+            return err_frame(ErrorCode::EpochStale, "epoch has already been sealed");
+        }
+
+        let prev_role = stream.role_state();
+        let existed_at_same_epoch = prev_role
+            .replica
+            .as_ref()
+            .is_some_and(|existing| existing.epoch == epoch);
+        if let Some(existing) = prev_role.replica.as_ref() {
+            if existing.epoch.0 > epoch.0 {
+                return err_frame(ErrorCode::EpochStale, "stale RegisterExtent epoch");
             }
             // Idempotent retry after this replica already autonomously rolled over
             // past `extent_id` within the same epoch: preserve newer extent state.
@@ -125,7 +236,7 @@ impl ExtentNodeStore {
             {
                 return Frame::new(
                     VariableHeader::RegisterExtentAck {
-                        request_id: frame.request_id(),
+                        request_id,
                         stream_id,
                         extent_id,
                     },
@@ -133,94 +244,22 @@ impl ExtentNodeStore {
                 );
             }
         }
+        drop(prev_role);
+
         self.clear_older_forward_quarantine(stream_id, epoch);
 
-        // Hard node-level memory budget is enforced atomically inside
-        // `Stream::try_register_extent_if_absent` AFTER eligible eviction and
-        // pool recycling (OPEN-001).
-        let existed_at_same_epoch = self
-            .replicas
-            .pin()
-            .get(&stream_id)
-            .is_some_and(|existing| existing.epoch == epoch);
-
-        // IDP-003: Validate & decode `producer_state` BEFORE mutating stream/replica state so
-        // a corrupt snapshot fails `RegisterExtent` cleanly instead of bringing the new epoch up
-        // with a silently wiped deduplication table.
-        let decoded_producer_state = if !existed_at_same_epoch
-            && let Some(bytes) = producer_state.as_deref().filter(|b| !b.is_empty())
-        {
-            match crate::producer_state::ProducerStateTable::decode_snapshot(bytes) {
-                Ok(table) => Some(table),
-                Err(e) => {
-                    return Frame::error_from_request(
-                        &frame,
-                        ErrorCode::InternalError,
-                        &format!("corrupt producer_state snapshot on RegisterExtent: {e}"),
-                        extent_id,
-                    );
-                }
-            }
-        } else {
-            None
-        };
-
-        let stream_existed = self.streams.pin().contains_key(&stream_id);
-        self.try_create_stream(
-            stream_id,
-            config.storage_class,
-            config.timestamp_type,
-            &policy,
-        );
-
-        let streams_guard = self.streams.pin();
-        if let Some(stream) = streams_guard.get(&stream_id) {
-            if stream
-                .with_extent(extent_id, |extent| extent.epoch != epoch)
-                .unwrap_or(false)
-            {
-                return Frame::error_from_request(
-                    &frame,
-                    ErrorCode::EpochStale,
-                    "extent id already belongs to another epoch",
-                    extent_id,
-                );
-            }
-            match stream.try_register_extent_if_absent(
-                extent_id,
-                start_offset,
-                epoch,
-                policy.min_capacity,
-            ) {
-                Ok(Some(existing)) => {
-                    if existing != start_offset {
-                        warn!(
-                            "RegisterExtent start_offset mismatch: stream={}, extent={}, existing={}, from_sm={} — keeping existing",
-                            stream_id, extent_id, existing.0, start_offset.0,
-                        );
-                    }
-                    stream.set_epoch(epoch);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if !stream_existed && stream.mutable_extent_id().is_none() {
-                        streams_guard.remove(&stream_id);
-                    }
-                    return Frame::error_from_request(
-                        &frame,
-                        e.wire_error_code(),
-                        &e.to_string(),
-                        extent_id,
-                    );
-                }
-            }
-            stream.apply_epoch_metadata(timestamp_floor_ms, trim_offset);
-            // Hydrate ProducerStateTable on initial creation or epoch transition without
-            // clobbering live state on an idempotent same-epoch RegisterExtent retry.
-            if !existed_at_same_epoch {
-                stream.set_producer_state_table(decoded_producer_state.unwrap_or_default());
-            }
+        // Apply stream-level configuration bounds.
+        if policy.cache > 0 {
+            stream.set_max_extents(policy.cache as usize);
         }
+        stream.set_storage_class(storage_class);
+        stream.set_timestamp_type(timestamp_type);
+        stream.set_enable_extent_pool(policy.enable_extent_pool);
+        stream.set_capacity_bounds(
+            policy.min_capacity,
+            policy.max_capacity,
+            policy.scale_factor,
+        );
 
         let role_name = if role == ROLE_PRIMARY {
             "Primary"
@@ -237,40 +276,27 @@ impl ExtentNodeStore {
         } else {
             effective_replica_addrs.join(", ")
         };
-        info!(
-            "RegisterExtent: stream={}, extent={}, role={role_name}, rf={}, secondaries=[{addrs_info}]",
-            stream_id, extent_id, replication_factor,
-        );
 
-        let ri = ReplicaInfo {
+        let ri = Arc::new(ReplicaInfo {
             stream_id,
             extent_id,
             epoch,
             role,
             replication_factor,
             replica_addrs: effective_replica_addrs,
-        };
+        });
 
-        // If this node is Primary, initialize an AckQueue and downstream topology.
-        // Because SM eagerly registers `extent_id` on all Secondaries before clients
-        // discover the epoch, clear `FLAG_INIT_FORWARD` so the first write skips
-        // sending a redundant `ForwardInitExtent`.
-        if ri.is_primary() {
-            if let Some(stream) = streams_guard.get(&stream_id) {
-                stream.init_ack_queue(
-                    epoch,
-                    ri.required_secondary_acks(),
-                    self.replication_timeout,
-                );
-                if replication_factor >= 2 {
-                    stream.clear_extent_init_forward(extent_id);
-                }
-            }
-
+        let downstream_txs = if ri.is_primary() {
+            // Prepare AckQueue before publishing Primary role_state so readers and
+            // watermark handlers immediately see an active AckQueue for `epoch`.
+            stream.init_ack_queue(
+                epoch,
+                ri.required_secondary_acks(),
+                self.replication_timeout,
+            );
             // Replace the cached topology even when RF=1 so sender handles from
             // an older Primary assignment cannot survive re-registration.
-            let txs = self
-                .downstream
+            self.downstream
                 .get()
                 .map(|pool| {
                     ri.replica_addrs
@@ -278,20 +304,54 @@ impl ExtentNodeStore {
                         .map(|addr| pool.get_or_create_sender(addr, stream_id))
                         .collect()
                 })
-                .unwrap_or_default();
-            if let Some(stream) = streams_guard.get(&stream_id) {
-                stream.set_downstream_txs(txs);
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let clear_init_forward = ri.is_primary() && replication_factor >= 2;
+        match stream.try_register_extent_with_role(
+            extent_id,
+            start_offset,
+            epoch,
+            policy.min_capacity,
+            Arc::clone(&ri),
+            clear_init_forward,
+            Some(downstream_txs),
+            timestamp_floor_ms,
+            trim_offset,
+        ) {
+            Ok(Some(existing)) => {
+                if existing != start_offset {
+                    warn!(
+                        "RegisterExtent start_offset mismatch: stream={}, extent={}, existing={}, from_sm={} — keeping existing",
+                        stream_id, extent_id, existing.0, start_offset.0,
+                    );
+                }
             }
-        } else if let Some(stream) = streams_guard.get(&stream_id) {
-            stream.deactivate_ack_queue();
-            stream.set_downstream_txs(Vec::new());
+            Ok(None) => {}
+            Err(e) => {
+                return err_frame(e.wire_error_code(), &e.to_string());
+            }
         }
 
-        self.replicas.pin().insert(stream_id, Arc::new(ri));
+        if !ri.is_primary() {
+            stream.deactivate_ack_queue();
+        }
+        // Hydrate ProducerStateTable on initial creation or epoch transition without
+        // clobbering live state on an idempotent same-epoch RegisterExtent retry.
+        if !existed_at_same_epoch {
+            stream.set_producer_state_table(decoded_producer_state.unwrap_or_default());
+        }
+
+        info!(
+            "RegisterExtent: stream={}, extent={}, role={role_name}, rf={}, secondaries=[{addrs_info}]",
+            stream_id, extent_id, replication_factor,
+        );
 
         Frame::new(
             VariableHeader::RegisterExtentAck {
-                request_id: frame.request_id(),
+                request_id,
                 stream_id,
                 extent_id,
             },

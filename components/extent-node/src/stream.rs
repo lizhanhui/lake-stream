@@ -6,11 +6,15 @@ mod metadata_and_producer;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use io::SecondaryGate;
+pub(crate) use lifecycle_and_seal::ForwardInitOutcome;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use common::config::{
     DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY,
     DEFAULT_MIN_EXTENT_CAPACITY,
@@ -22,7 +26,56 @@ use parking_lot::{Mutex, RwLock};
 use crate::ack_queue::AckQueue;
 use crate::downstream::DownstreamSender;
 use crate::extent::{ArenaBudget, Extent, ExtentWriter};
-use crate::store::AppendJob;
+use crate::store::{AppendJob, ReplicaInfo, StreamOps};
+
+/// Atomic per-stream snapshot of epoch, fence, and replica assignment.
+///
+/// Published via [`ArcSwap`] on [`Stream`] so hot-path appends, reads,
+/// secondary forwards, and watermark updates observe a mutually consistent
+/// `(epoch, sealed_epoch, replica)` without any node-wide lock or secondary
+/// `replicas` map lookup.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamRoleState {
+    pub epoch: Epoch,
+    /// Highest fenced epoch (`u64::MAX` = none).
+    pub sealed_epoch: u64,
+    pub replica: Option<Arc<ReplicaInfo>>,
+}
+
+impl StreamRoleState {
+    pub(crate) fn initial() -> Self {
+        Self {
+            epoch: Epoch(0),
+            sealed_epoch: u64::MAX,
+            replica: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_epoch_sealed(&self, epoch: Epoch) -> bool {
+        self.sealed_epoch != u64::MAX && (epoch.0 as u64) <= self.sealed_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn primary_replica_at(&self, expected_epoch: Epoch) -> Option<&Arc<ReplicaInfo>> {
+        if self.epoch != expected_epoch {
+            return None;
+        }
+        self.replica
+            .as_ref()
+            .filter(|ri| ri.is_primary_at(expected_epoch))
+    }
+
+    #[inline(always)]
+    pub(crate) fn secondary_replica_at(&self, expected_epoch: Epoch) -> Option<&Arc<ReplicaInfo>> {
+        if self.epoch != expected_epoch {
+            return None;
+        }
+        self.replica
+            .as_ref()
+            .filter(|ri| !ri.is_primary() && ri.epoch == expected_epoch)
+    }
+}
 
 /// Per-stream resource breakdown returned by [`Stream::resource_stats`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -272,12 +325,22 @@ pub struct Stream {
     pub id: StreamId,
 
     /// Current epoch assigned by Stream Manager. AtomicU32 for lock-free
-    /// hot-path reads; updated via `register_extent` / `set_epoch`.
+    /// hot-path reads; updated via `register_extent` / `set_epoch` / `set_role_state`.
     epoch: AtomicU32,
 
+    /// Atomic combined snapshot of `(epoch, sealed_epoch, Option<Arc<ReplicaInfo>>)`
+    /// updated via `ArcSwap::rcu` / `store` so hot paths never take a node-wide lock
+    /// or perform a second `replicas.pin()` map lookup.
+    role_state: ArcSwap<StreamRoleState>,
+
     /// Leader election counter for pipelined group commit (stream-level).
-    /// 0 = idle. The leader owns the entire stream, handling extent transitions inline.
+    /// 0 = idle. The leader owns the entire stream, handling extent transitions
+    /// and high-priority admin ops inline.
     in_flight: AtomicU64,
+
+    /// High-priority control channel drained by the active leader BEFORE `job_rx`.
+    admin_tx: Sender<StreamOps>,
+    admin_rx: Receiver<StreamOps>,
 
     /// Channel for followers to submit append jobs to the active writer.
     job_tx: Sender<AppendJob>,
@@ -367,11 +430,15 @@ impl Stream {
 
     /// Create a new stream bound to the node's shared [`ArenaBudget`].
     pub fn with_budget(id: StreamId, arena_budget: Arc<ArenaBudget>) -> Self {
+        let (admin_tx, admin_rx) = unbounded();
         let (job_tx, job_rx) = unbounded();
         Self {
             id,
             epoch: AtomicU32::new(0),
+            role_state: ArcSwap::from_pointee(StreamRoleState::initial()),
             in_flight: AtomicU64::new(0),
+            admin_tx,
+            admin_rx,
             job_tx,
             job_rx,
             ack_queue: OnceLock::new(),
@@ -423,7 +490,7 @@ impl Stream {
         let mut cur = self.sealed_epoch.load(Ordering::Acquire);
         loop {
             if cur != u64::MAX && cur >= target {
-                return;
+                break;
             }
             match self.sealed_epoch.compare_exchange_weak(
                 cur,
@@ -431,10 +498,33 @@ impl Stream {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => break,
                 Err(actual) => cur = actual,
             }
         }
+        self.role_state.rcu(|prev| {
+            let next_sealed = if prev.sealed_epoch == u64::MAX {
+                target
+            } else {
+                prev.sealed_epoch.max(target)
+            };
+            StreamRoleState {
+                epoch: prev.epoch,
+                sealed_epoch: next_sealed,
+                replica: prev.replica.clone(),
+            }
+        });
+    }
+
+    /// Permanently fence all epochs and clear replica info when a stream is deleted.
+    pub(crate) fn mark_deleted(&self) {
+        let max_ep = u32::MAX as u64;
+        self.sealed_epoch.store(max_ep, Ordering::Release);
+        self.role_state.rcu(|prev| StreamRoleState {
+            epoch: prev.epoch,
+            sealed_epoch: max_ep,
+            replica: None,
+        });
     }
 
     /// Whether `epoch` has been fenced by an explicit SM seal.

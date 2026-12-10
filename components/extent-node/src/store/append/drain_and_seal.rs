@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -9,65 +10,194 @@ use fastant::Instant;
 use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
+use tokio::sync::oneshot;
 
 use crate::ack_queue::{PendingAck, PendingSealBarrier};
 use crate::producer_state::{SequenceCheck, unix_now_ms};
-use crate::store::{AppendJob, ExtentNodeStore, ExtentUpdate, ReplicaInfo};
+use crate::store::{AppendJob, ExtentNodeStore, ExtentUpdate, ReplicaInfo, StreamOps};
 use crate::stream::{SealOutcome, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
-    /// Drain follower append jobs from the stream's channel and process them.
+    /// Submit a high-priority per-stream control operation through `stream`'s
+    /// single-writer `in_flight` pipeline (RocksDB WriteThread style).
     ///
-    /// Called by the active writer after its own append when `in_flight > 1`.
-    /// Loops until all followers have been processed.
-    ///
-    /// Forward frames are pushed inline by `do_append_and_respond` — this method
-    /// only returns seal notifications for the caller to send SM updates.
-    ///
-    /// On ExtentFull, this method calls `seal_and_create` (which manages its own
-    /// pin guard) and retries the remaining jobs on the new extent.
-    /// Pin guards are scoped in blocks so they're dropped before `yield_now().await`.
+    /// - If no writer is active (`prev == 0`), executes inline and drains any
+    ///   followers that arrived while executing.
+    /// - If a writer is active (`prev > 0`), enqueues on `stream.admin_tx()`
+    ///   (drained with priority BEFORE `job_rx`) and awaits the `oneshot` reply.
+    pub(crate) async fn submit_stream_op<T>(
+        &self,
+        stream: &Arc<Stream>,
+        build_op: impl FnOnce(oneshot::Sender<T>) -> StreamOps,
+    ) -> T {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let op = build_op(reply_tx);
+        let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
+        if prev == 0 {
+            self.execute_stream_op(stream, op);
+            let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+            if remaining > 1 {
+                let seals = self.drain_follower_jobs_on_stream(stream).await;
+                for outcome in &seals {
+                    self.dispatch_seal_outcome(stream.id, outcome);
+                }
+            }
+            reply_rx
+                .await
+                .expect("inline stream admin op always replies")
+        } else {
+            stream
+                .admin_tx()
+                .send(op)
+                .expect("stream admin channel is unbounded and open");
+            reply_rx
+                .await
+                .expect("stream leader always executes queued admin ops")
+        }
+    }
+
+    /// Execute one [`StreamOps`] with exclusive single-writer ownership of `stream`.
+    pub(super) fn execute_stream_op(&self, stream: &Stream, op: StreamOps) {
+        match op {
+            StreamOps::SealPrepare {
+                request_id,
+                epoch,
+                extent_id_from,
+                req_start_offset,
+                reply,
+            } => {
+                let frame = self.execute_seal_prepare_on_stream(
+                    stream,
+                    request_id,
+                    epoch,
+                    extent_id_from,
+                    req_start_offset,
+                );
+                let _ = reply.send(frame);
+            }
+            StreamOps::SealCommit {
+                request_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+                reply,
+            } => {
+                let frame = self.execute_seal_commit_on_stream(
+                    stream,
+                    request_id,
+                    extent_id,
+                    epoch,
+                    start_offset,
+                    end_offset,
+                );
+                let _ = reply.send(frame);
+            }
+            StreamOps::RegisterExtent {
+                request_id,
+                extent_id,
+                role,
+                start_offset,
+                epoch,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+                replica_addrs,
+                timestamp_floor_ms,
+                trim_offset,
+                decoded_producer_state,
+                reply,
+            } => {
+                let frame = self.execute_register_extent_on_stream(
+                    stream,
+                    request_id,
+                    extent_id,
+                    role,
+                    start_offset,
+                    epoch,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    &policy,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    decoded_producer_state,
+                );
+                let _ = reply.send(frame);
+            }
+            StreamOps::FenceStaleEpoch { epoch, reply } => {
+                stream.mark_epoch_sealed(epoch);
+                if stream.epoch() == epoch {
+                    stream.deactivate_ack_queue();
+                }
+                let _ = reply.send(());
+            }
+            StreamOps::Delete { reply } => {
+                stream.mark_deleted();
+                stream.deactivate_ack_queue();
+                let drained = stream.take_all_extents();
+                let _ = reply.send(drained);
+            }
+        }
+    }
+
+    /// Convenience wrapper looking up `stream_id` before draining followers (used by tests).
+    #[cfg(test)]
     pub(crate) async fn drain_follower_jobs(
         &self,
         stream_id: StreamId,
     ) -> SmallVec<[SealOutcome; 1]> {
+        let stream = { self.streams.pin().get(&stream_id).cloned() };
+        match stream {
+            Some(s) => self.drain_follower_jobs_on_stream(&s).await,
+            None => SmallVec::new(),
+        }
+    }
+
+    /// Drain high-priority admin ops and follower append jobs from `stream`'s channels
+    /// and process them sequentially under exclusive single-writer ownership.
+    ///
+    /// Called by the active writer after its own op when `in_flight > 1`.
+    /// Drains `admin_rx` BEFORE `job_rx` on every iteration so fencing/sealing ops
+    /// take effect immediately without waiting behind queued appends.
+    pub(crate) async fn drain_follower_jobs_on_stream(
+        &self,
+        stream: &Arc<Stream>,
+    ) -> SmallVec<[SealOutcome; 1]> {
+        let stream_id = stream.id;
         let mut notifications = SmallVec::with_capacity(1);
 
         loop {
-            // ── Phase 1: Drain jobs from the channel ──
+            // ── Phase 1: Drain priority admin ops and follower append jobs ──
+            let mut admin_batch: SmallVec<[StreamOps; 2]> = SmallVec::new();
             let mut batch: Vec<AppendJob> = Vec::new();
             loop {
-                // Scope pin guard — must be dropped before yield_now().await.
-                let need_yield = {
-                    let guard = self.streams.pin();
-                    let stream = match guard.get(&stream_id) {
-                        Some(s) => s,
-                        None => return notifications,
-                    };
-                    match stream.job_rx().try_recv() {
-                        Ok(job) => {
-                            batch.push(job);
-                            while let Ok(job) = stream.job_rx().try_recv() {
-                                batch.push(job);
-                            }
-                            false
-                        }
-                        Err(_) if !batch.is_empty() => false,
-                        Err(_) => {
-                            // Follower incremented in_flight but hasn't pushed yet.
-                            let delegated = stream.in_flight().load(Ordering::Acquire);
-                            delegated > 0
-                        }
-                    }
-                };
-                if need_yield {
+                while let Ok(op) = stream.admin_rx().try_recv() {
+                    admin_batch.push(op);
+                }
+                while let Ok(job) = stream.job_rx().try_recv() {
+                    batch.push(job);
+                }
+                if !admin_batch.is_empty() || !batch.is_empty() {
+                    break;
+                }
+                // Follower incremented in_flight but hasn't pushed to admin_tx/job_tx yet.
+                if stream.in_flight().load(Ordering::Acquire) > 0 {
                     tokio::task::yield_now().await;
                 } else {
-                    break;
+                    return notifications;
                 }
             }
 
-            // ── Phase 2: Process the batch ──
+            // ── Phase 2a: Execute high-priority admin ops first ──
+            let admin_len = admin_batch.len();
+            for op in admin_batch {
+                self.execute_stream_op(stream, op);
+            }
+
+            // ── Phase 2b: Process drained AppendJobs ──
             let batch_len = batch.len();
             let mut cursor = 0usize;
             let mut just_sealed = false;
@@ -75,14 +205,7 @@ impl ExtentNodeStore {
             while cursor < batch_len {
                 let mut extent_full_at: Option<usize> = None;
 
-                // Process jobs starting from `cursor` (scoped pin guard).
                 {
-                    let _transition = self.role_transition.read();
-                    let guard = self.streams.pin();
-                    let stream = match guard.get(&stream_id) {
-                        Some(s) => s,
-                        None => break,
-                    };
                     let mut idx = cursor;
                     while idx < batch_len {
                         let job = &batch[idx];
@@ -117,9 +240,8 @@ impl ExtentNodeStore {
                                 run_wire_bytes += next_bytes;
                                 run_end += 1;
                             }
-                            if self.is_epoch_sealed(stream_id, run_epoch)
-                                || stream.is_epoch_sealed(run_epoch)
-                            {
+                            let role = stream.role_state();
+                            if role.is_epoch_sealed(run_epoch) {
                                 let sealed_eid = stream
                                     .last_immutable_extent_at_epoch(run_epoch)
                                     .map(|(id, _, _, _, _)| id)
@@ -141,10 +263,10 @@ impl ExtentNodeStore {
                                 just_sealed = false;
                                 continue;
                             }
-                            if let Some(replica) = self.primary_replica_at(stream_id, run_epoch) {
+                            if let Some(replica) = role.primary_replica_at(run_epoch) {
                                 let full_offset = self.drain_single_append_run(
                                     stream,
-                                    &replica,
+                                    replica,
                                     stream_id,
                                     run_epoch,
                                     &batch[idx..run_end],
@@ -195,9 +317,8 @@ impl ExtentNodeStore {
                             }
                         }
 
-                        if self.is_epoch_sealed(stream_id, job.epoch)
-                            || stream.is_epoch_sealed(job.epoch)
-                        {
+                        let role = stream.role_state();
+                        if role.is_epoch_sealed(job.epoch) {
                             let sealed_eid = stream
                                 .last_immutable_extent_at_epoch(job.epoch)
                                 .map(|(id, _, _, _, _)| id)
@@ -218,7 +339,7 @@ impl ExtentNodeStore {
                             continue;
                         }
 
-                        let Some(replica) = self.primary_replica_at(stream_id, job.epoch) else {
+                        let Some(replica) = role.primary_replica_at(job.epoch) else {
                             let err = Frame::append_ack_error(
                                 job.request_id,
                                 job.stream_id,
@@ -238,7 +359,7 @@ impl ExtentNodeStore {
                         let (_, extent_full) = if job.entry_count > 0 {
                             self.do_append_raw_batch_and_respond_with_replica(
                                 stream,
-                                &replica,
+                                replica,
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
@@ -250,7 +371,7 @@ impl ExtentNodeStore {
                         } else {
                             self.do_append_and_respond_with_replica(
                                 stream,
-                                &replica,
+                                replica,
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
@@ -264,13 +385,10 @@ impl ExtentNodeStore {
                         if extent_full {
                             if just_sealed && idx == cursor {
                                 if job.entry_count > 1 {
-                                    // Will handle via split fallback outside pin guard.
+                                    // Will handle via split fallback below.
                                     extent_full_at = Some(idx);
                                     break;
                                 }
-                                // Still full immediately after seal+create: payload
-                                // cannot fit in the newly created extent. Fail it
-                                // explicitly instead of looping or dropping it.
                                 let err = Frame::append_ack_error(
                                     job.request_id,
                                     job.stream_id,
@@ -294,7 +412,6 @@ impl ExtentNodeStore {
                         just_sealed = false;
                     }
                 }
-                // Pin guard dropped.
 
                 if let Some(index) = extent_full_at {
                     if just_sealed && index == cursor && batch[index].entry_count > 1 {
@@ -364,21 +481,12 @@ impl ExtentNodeStore {
                 }
             }
 
-            let done = {
-                let guard = self.streams.pin();
-                if let Some(stream) = guard.get(&stream_id) {
-                    let remaining = stream
-                        .in_flight()
-                        .fetch_sub(batch_len as u64, Ordering::Release);
-                    remaining <= batch_len as u64
-                } else {
-                    true
-                }
-            };
-            if done {
+            let processed = (admin_len + batch_len) as u64;
+            let remaining = stream.in_flight().fetch_sub(processed, Ordering::Release);
+            if remaining <= processed {
                 break;
             }
-            // More followers arrived during processing — loop again.
+            // More followers or admin ops arrived during processing — loop again.
         }
 
         notifications
@@ -775,13 +883,10 @@ impl ExtentNodeStore {
     ///   memory budget prevented creating a successor,
     /// - `Skipped` if not eligible or a discretionary tick seal was deferred.
     pub(crate) fn seal_and_create(&self, stream_id: StreamId, reason: SealReason) -> SealOutcome {
-        let _transition = self.role_transition.read();
         if let Some(stream) = self.streams.pin().get(&stream_id) {
-            if stream.is_epoch_sealed(stream.epoch()) {
-                return SealOutcome::Skipped;
-            }
-            let epoch = stream.epoch();
-            if self.primary_replica_at(stream_id, epoch).is_none() {
+            let role = stream.role_state();
+            let epoch = role.epoch;
+            if role.is_epoch_sealed(epoch) || role.primary_replica_at(epoch).is_none() {
                 return SealOutcome::Skipped;
             }
             // Re-check tick eligibility under read guard before sealing.
@@ -813,7 +918,7 @@ impl ExtentNodeStore {
                     // CARBON-012: Emit ForwardChecksum immediately upon local seal so it
                     // travels on the FIFO downstream channel strictly ahead of successor
                     // ForwardInitExtent / ForwardBatch frames (`docs/design.md:47`).
-                    self.send_forward_checksum_locked(stream, stream_id, n.sealed_extent_id);
+                    self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
                     info!(
                         "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
                         stream_id,
@@ -829,7 +934,7 @@ impl ExtentNodeStore {
                     end_offset,
                     ..
                 } => {
-                    self.send_forward_checksum_locked(stream, stream_id, *sealed_extent_id);
+                    self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id);
                     warn!(
                         "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
                         stream_id, sealed_extent_id, end_offset, reason, seal_us,
@@ -848,7 +953,6 @@ impl ExtentNodeStore {
     /// `ExtentFull`. Returns `true` if a successor extent was created and
     /// reported to StreamManager.
     pub(crate) fn try_resume_deferred_successor(&self, stream_id: StreamId) -> bool {
-        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return false;
@@ -860,7 +964,6 @@ impl ExtentNodeStore {
     /// this ExtentNode waiting in `deferred_successor` after an S3 flush frees
     /// shared node-wide `ArenaBudget`.
     pub(crate) fn try_resume_deferred_successors_after_flush(&self, preferred_stream_id: StreamId) {
-        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         if let Some(stream) = guard.get(&preferred_stream_id) {
             let _ = self.try_resume_deferred_successor_on_stream(preferred_stream_id, stream);
@@ -876,10 +979,6 @@ impl ExtentNodeStore {
     }
 
     /// Resume a deferred backpressure successor on `stream`.
-    ///
-    /// **Caller must already hold `self.role_transition.read()`** — avoids
-    /// re-entrant `std::sync::RwLock::read()` deadlocks when a concurrent
-    /// `RegisterExtent` / `ForwardInitExtent` is waiting on `write()`.
     pub(crate) fn try_resume_deferred_successor_on_stream(
         &self,
         stream_id: StreamId,
@@ -888,16 +987,18 @@ impl ExtentNodeStore {
         if !stream.has_deferred_successor() {
             return false;
         }
-        let epoch = stream.epoch();
-        if self.is_epoch_sealed(stream_id, epoch) || stream.is_epoch_sealed(epoch) {
+        let role = stream.role_state();
+        let epoch = role.epoch;
+        if role.is_epoch_sealed(epoch)
+            || self.is_epoch_sealed(stream_id, epoch)
+            || role.primary_replica_at(epoch).is_none()
+        {
             return false;
         }
-        if self.primary_replica_at(stream_id, epoch).is_none() {
-            return false;
-        }
-        // Admission is enforced atomically inside `try_create_deferred_successor`
-        // after standby reuse and eviction (OPEN-001).
-        if let Some(n) = stream.try_create_deferred_successor() {
+        // Admission and active Primary role/seal checks are enforced atomically
+        // inside `try_create_deferred_successor_as_primary` under
+        // `writers.lock()` -> `inner.write()` (OPEN-001).
+        if let Some(n) = stream.try_create_deferred_successor_as_primary() {
             info!(
                 "resumed stream {} after backpressure: sealed={}, new={}, capacity={}, epoch={}",
                 stream_id, n.sealed_extent_id, n.new_extent_id, n.new_extent_capacity, n.epoch,
@@ -994,20 +1095,22 @@ impl ExtentNodeStore {
     ///   immediately if watermarks already cover `end_offset`).
     pub(super) fn gate_seal_on_quorum(&self, barrier: PendingSealBarrier) {
         let ready = {
-            let _transition = self.role_transition.read();
-            let Some(replica) = self.primary_replica_at(barrier.stream_id, barrier.epoch) else {
+            let guard = self.streams.pin();
+            let Some(stream) = guard.get(&barrier.stream_id) else {
                 return;
             };
-            if self.is_epoch_sealed(barrier.stream_id, barrier.epoch) {
+            let role = stream.role_state();
+            if role.is_epoch_sealed(barrier.epoch)
+                || self.is_epoch_sealed(barrier.stream_id, barrier.epoch)
+            {
                 return;
             }
+            let Some(replica) = role.primary_replica_at(barrier.epoch) else {
+                return;
+            };
             if replica.is_standalone() {
                 Some(barrier)
             } else {
-                let guard = self.streams.pin();
-                let Some(stream) = guard.get(&barrier.stream_id) else {
-                    return;
-                };
                 match stream.ack_queue() {
                     Some(aq) => aq.register_or_satisfy_seal_barrier(barrier),
                     None => None,
@@ -1027,20 +1130,17 @@ impl ExtentNodeStore {
     /// is absent (standalone EN unit tests), marks `FLAG_SM_SEAL_ACKED` and enqueues
     /// the S3 flush directly.
     pub(crate) fn complete_quorum_seal(&self, barrier: PendingSealBarrier) {
-        let _transition = self.role_transition.read();
-        if self
-            .primary_replica_at(barrier.stream_id, barrier.epoch)
-            .is_none()
-        {
-            return;
-        }
-        if self.is_epoch_sealed(barrier.stream_id, barrier.epoch) {
-            return;
-        }
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&barrier.stream_id) else {
             return;
         };
+        let role = stream.role_state();
+        if role.primary_replica_at(barrier.epoch).is_none()
+            || role.is_epoch_sealed(barrier.epoch)
+            || self.is_epoch_sealed(barrier.stream_id, barrier.epoch)
+        {
+            return;
+        }
         stream.mark_extent_quorum_sealed(barrier.sealed_extent_id);
 
         if let Some(ref tx) = self.update_tx {
@@ -1064,7 +1164,7 @@ impl ExtentNodeStore {
         } else {
             // Standalone store without SM: mark SM-acked and enqueue S3 flush directly.
             stream.mark_extent_sm_seal_acked(barrier.sealed_extent_id);
-            self.enqueue_acked_flush_locked(
+            self.enqueue_acked_flush_on_stream(
                 barrier.stream_id,
                 stream,
                 barrier.sealed_extent_id,
@@ -1093,18 +1193,18 @@ impl ExtentNodeStore {
         end_offset: u64,
         epoch: Epoch,
     ) {
-        let _transition = self.role_transition.read();
-        if self.primary_replica_at(stream_id, epoch).is_none() {
-            return;
-        }
-        if self.is_epoch_sealed(stream_id, epoch) {
-            return;
-        }
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return;
         };
-        self.enqueue_acked_flush_locked(
+        let role = stream.role_state();
+        if role.primary_replica_at(epoch).is_none()
+            || role.is_epoch_sealed(epoch)
+            || self.is_epoch_sealed(stream_id, epoch)
+        {
+            return;
+        }
+        self.enqueue_acked_flush_on_stream(
             stream_id,
             stream,
             extent_id,
@@ -1114,8 +1214,7 @@ impl ExtentNodeStore {
         );
     }
 
-    /// Caller must hold `self.role_transition.read()`.
-    pub(super) fn enqueue_acked_flush_locked(
+    pub(super) fn enqueue_acked_flush_on_stream(
         &self,
         stream_id: StreamId,
         stream: &Stream,
@@ -1153,16 +1252,14 @@ impl ExtentNodeStore {
     ///
     /// Fire-and-forget: the secondary defers verification via `try_verify_checksum()`.
     pub(crate) fn send_forward_checksum(&self, stream_id: StreamId, sealed_extent_id: ExtentId) {
-        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return;
         };
-        self.send_forward_checksum_locked(stream, stream_id, sealed_extent_id);
+        self.send_forward_checksum_on_stream(stream, stream_id, sealed_extent_id);
     }
 
-    /// Caller must already hold `self.role_transition.read()`.
-    pub(super) fn send_forward_checksum_locked(
+    pub(crate) fn send_forward_checksum_on_stream(
         &self,
         stream: &Stream,
         stream_id: StreamId,
@@ -1181,7 +1278,7 @@ impl ExtentNodeStore {
             Some(values) => values,
             None => return,
         };
-        if self.primary_replica_at(stream_id, epoch).is_none() {
+        if stream.role_state().primary_replica_at(epoch).is_none() {
             return;
         }
         debug!(

@@ -1,6 +1,10 @@
 use bytes::Bytes;
-use common::types::{EntrySequence, Epoch, ExtentId, ROLE_PRIMARY, StreamId};
+use common::types::{
+    EntrySequence, Epoch, ExtentId, ExtentPolicy, Offset, ROLE_PRIMARY, StorageClass, StreamId,
+    TimestampType,
+};
 use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 
 use rpc::frame::Frame;
 
@@ -114,54 +118,49 @@ pub(crate) struct AppendJob {
     pub response_tx: Option<Sender<Frame>>,
 }
 
-const ROLE_LOCK_SHARDS: usize = 64;
-
-#[repr(align(64))]
-struct CachePaddedRwLock(parking_lot::RwLock<()>);
-
-/// Read-mostly thread-sharded RwLock for `role_transition`.
-///
-/// Hot-path readers acquire only their thread-local cache-line-aligned shard
-/// (zero cross-core cache-line contention even when all worker threads hammer
-/// the same stream). Cold writers (`RegisterExtent`, `Seal`, `ForwardInitExtent`,
-/// `Shutdown`) acquire all shards in ascending index order.
-///
-/// Because each shard uses writer-preferring `parking_lot::RwLock`, `read()` is
-/// **non-recursive** and must never be nested on the same thread (pass resolved
-/// state or use `_with_replica` / `_locked` helpers instead).
-pub(crate) struct ShardedRwLock {
-    shards: [CachePaddedRwLock; ROLE_LOCK_SHARDS],
-}
-
-pub(crate) struct ShardedRwLockWriteGuard<'a> {
-    _guards: [parking_lot::RwLockWriteGuard<'a, ()>; ROLE_LOCK_SHARDS],
-}
-
-impl ShardedRwLock {
-    pub(crate) fn new() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| CachePaddedRwLock(parking_lot::RwLock::new(()))),
-        }
-    }
-
-    #[inline(always)]
-    fn shard_index() -> usize {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-        thread_local! {
-            static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (ROLE_LOCK_SHARDS - 1);
-        }
-        SHARD.with(|&idx| idx)
-    }
-
-    #[inline(always)]
-    pub(crate) fn read(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
-        self.shards[Self::shard_index()].0.read()
-    }
-
-    pub(crate) fn write(&self) -> ShardedRwLockWriteGuard<'_> {
-        ShardedRwLockWriteGuard {
-            _guards: std::array::from_fn(|i| self.shards[i].0.write()),
-        }
-    }
+/// High-priority per-stream control operation executed inside the stream's
+/// single-writer `in_flight` pipeline (drained ahead of queued `AppendJob`s).
+pub(crate) enum StreamOps {
+    SealPrepare {
+        request_id: u32,
+        epoch: Epoch,
+        extent_id_from: ExtentId,
+        req_start_offset: u64,
+        reply: oneshot::Sender<Frame>,
+    },
+    SealCommit {
+        request_id: u32,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        start_offset: u64,
+        end_offset: u64,
+        reply: oneshot::Sender<Frame>,
+    },
+    RegisterExtent {
+        request_id: u32,
+        extent_id: ExtentId,
+        role: u8,
+        start_offset: Offset,
+        epoch: Epoch,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        replica_addrs: Vec<String>,
+        timestamp_floor_ms: u64,
+        trim_offset: u64,
+        decoded_producer_state: Option<crate::producer_state::ProducerStateTable>,
+        reply: oneshot::Sender<Frame>,
+    },
+    FenceStaleEpoch {
+        epoch: Epoch,
+        reply: oneshot::Sender<()>,
+    },
+    Delete {
+        reply: oneshot::Sender<(
+            Vec<crate::extent::Extent>,
+            Vec<crate::extent::ExtentWriter>,
+            std::collections::VecDeque<crate::extent::ExtentWriter>,
+        )>,
+    },
 }

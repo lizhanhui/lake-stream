@@ -556,7 +556,7 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
         .unwrap();
     assert!(!del_resp.is_error_response());
     assert!(store.streams.pin().get(&stream_id).is_none());
-    assert!(store.replicas.pin().get(&stream_id).is_none());
+    assert!(store.get_replica_info(stream_id).is_none());
 }
 
 /// Regression test for `KBC-002`: `QueryOffset { require_active_primary: true }` returns

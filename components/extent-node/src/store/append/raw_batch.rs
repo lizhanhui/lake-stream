@@ -30,8 +30,8 @@ impl ExtentNodeStore {
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
-        let _transition = self.role_transition.read();
-        if stream.is_epoch_sealed(epoch) {
+        let role = stream.role_state();
+        if role.is_epoch_sealed(epoch) {
             let extent_id = stream
                 .last_immutable_extent_at_epoch(epoch)
                 .map(|(id, _, _, _, _)| id)
@@ -50,7 +50,7 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
-        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+        let Some(replica) = role.primary_replica_at(epoch) else {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
@@ -67,7 +67,7 @@ impl ExtentNodeStore {
         };
         self.do_append_raw_batch_and_respond_with_replica(
             stream,
-            &replica,
+            replica,
             request_id,
             stream_id,
             epoch,
@@ -78,7 +78,7 @@ impl ExtentNodeStore {
         )
     }
 
-    /// Inner `AppendBatch` write when caller already holds `self.role_transition.read()`
+    /// Inner `AppendBatch` write when caller owns the stream's `in_flight` pipeline
     /// and validated `replica` via `primary_replica_at(stream_id, epoch)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn do_append_raw_batch_and_respond_with_replica(

@@ -54,7 +54,7 @@ fn setup_store_with_sealed_extent(
         .append(extent_id, Bytes::from_static(b"hello"))
         .unwrap();
     stream.seal(extent_id, Some(1));
-    store.streams.pin().insert(stream_id, stream);
+    store.streams.pin().insert(stream_id, Arc::new(stream));
 
     (store, update_rx)
 }
@@ -204,7 +204,7 @@ async fn concurrent_flushes_run_in_parallel() {
             .append(ExtentId(1), Bytes::from_static(b"data"))
             .unwrap();
         stream.seal(ExtentId(1), Some(1));
-        store.streams.pin().insert(StreamId(s), stream);
+        store.streams.pin().insert(StreamId(s), Arc::new(stream));
         flush_tx
             .send(FlushRequest {
                 stream_id: StreamId(s),

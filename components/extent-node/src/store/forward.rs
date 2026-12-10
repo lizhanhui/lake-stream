@@ -1,15 +1,12 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
-use common::errors::StorageError;
-use common::types::{Epoch, ExtentId, Offset, StreamId};
+use common::types::{Epoch, ExtentId, Offset};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::{ExtentNodeStore, ReplicaInfo};
-use crate::extent::AppendResult;
-use crate::stream::Stream;
+use super::ExtentNodeStore;
+use crate::stream::{ForwardInitOutcome, SecondaryGate, Stream};
 
 impl ExtentNodeStore {
     /// Extract `(extent_id, optional_epoch)` from a replication frame that
@@ -101,12 +98,10 @@ impl ExtentNodeStore {
                 "invalid ForwardInitExtent extent_capacity={extent_capacity} for stream={}, extent={}, epoch={} — quarantining",
                 stream_id, extent_id, epoch,
             );
-            let _transition = self.role_transition.write();
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
 
-        let _transition = self.role_transition.write();
         if self.is_epoch_sealed(stream_id, epoch) {
             warn!(
                 "ignoring ForwardInitExtent for sealed epoch: stream={}, extent={}, epoch={}",
@@ -121,7 +116,9 @@ impl ExtentNodeStore {
             );
             return;
         }
-        let Some(existing) = self.replicas.pin().get(&stream_id).map(Arc::clone) else {
+
+        let streams = self.streams.pin();
+        let Some(stream) = streams.get(&stream_id) else {
             warn!(
                 "ignoring ForwardInitExtent for unregistered stream={}, extent={}, epoch={} — quarantining",
                 stream_id, extent_id, epoch,
@@ -130,149 +127,46 @@ impl ExtentNodeStore {
             return;
         };
 
-        // A stale init must never demote a newer assignment, and a current Primary
-        // ignores same-epoch init from a peer.
-        if existing.epoch.0 > epoch.0 || (existing.is_primary() && existing.epoch == epoch) {
-            warn!(
-                "ignoring stale/conflicting ForwardInitExtent: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            return;
-        }
-        // New epochs must be established eagerly via RegisterExtent, never via ForwardInitExtent.
-        if existing.epoch.0 < epoch.0 {
-            warn!(
-                "ignoring ForwardInitExtent for unregistered epoch: stream={}, extent={}, epoch={} (local epoch={}) — quarantining",
-                stream_id, extent_id, epoch, existing.epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-        if existing.extent_id == extent_id {
-            // Exact duplicate delivery is idempotent.
-            return;
-        }
-        if existing.extent_id.0 > extent_id.0 {
-            return;
-        }
-
-        let prev_eid = existing.extent_id;
-        let contiguous = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .is_some_and(|stream| stream.max_offset() == start_offset);
-        if extent_id.0 != prev_eid.0.saturating_add(1) || !contiguous {
-            warn!(
-                "ForwardInitExtent successor mismatch; quarantining stream={}, extent={}, prev={}, start_offset={}, epoch={}",
-                stream_id, extent_id, prev_eid, start_offset, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-
-        if self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .and_then(|stream| stream.with_extent(extent_id, |extent| extent.epoch != epoch))
-            .unwrap_or(false)
-        {
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-
-        // Seal the predecessor extent on autonomous same-epoch transitions so at
-        // most one extent remains Active per stream and any already-received
-        // ForwardChecksum can verify immediately.
-        if let Some(stream) = self.streams.pin().get(&stream_id) {
-            stream.set_timestamp_type(timestamp_type);
-            let mut crc_mismatch = false;
-            stream.with_extent_writer(prev_eid, |ext| {
-                if !ext.is_immutable() {
-                    ext.seal(Some(start_offset.0));
-                }
-                match ext.try_verify_checksum() {
-                    Some(true) => {
-                        info!(
-                            "CRC32 checksum verified (on successor init): stream={}, extent={}",
-                            stream_id, prev_eid,
-                        );
-                    }
-                    Some(false) => {
-                        error!(
-                            "CRC32 checksum mismatch (on successor init) — marking extent corrupt and quarantining: stream={}, extent={}",
-                            stream_id, prev_eid,
-                        );
-                        ext.mark_corrupt();
-                        crc_mismatch = true;
-                    }
-                    None => {}
-                }
-            });
-            if crc_mismatch {
+        match stream.apply_forward_init_extent(
+            extent_id,
+            epoch,
+            start_offset,
+            extent_capacity,
+            timestamp_type,
+        ) {
+            ForwardInitOutcome::Sealed => {
+                warn!(
+                    "ignoring ForwardInitExtent for sealed epoch: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+            }
+            ForwardInitOutcome::IgnoredStaleOrConflicting => {
+                warn!(
+                    "ignoring stale/conflicting ForwardInitExtent: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+            }
+            ForwardInitOutcome::Duplicate => {}
+            ForwardInitOutcome::Quarantine { reason } => {
+                warn!(
+                    "ForwardInitExtent rejected ({reason}); quarantining stream={}, extent={}, start_offset={}, epoch={}, capacity={}",
+                    stream_id, extent_id, start_offset, epoch, extent_capacity,
+                );
                 self.quarantine_forwarding(stream_id, epoch);
-                return;
             }
-        } else {
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-
-        if !self.try_register_extent(stream_id, extent_id, start_offset, epoch, extent_capacity) {
-            warn!(
-                "ForwardInitExtent rejected: memory budget exceeded for stream={}, extent={}, epoch={}, capacity={}",
-                stream_id, extent_id, epoch, extent_capacity,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-
-        self.replicas.pin().insert(
-            stream_id,
-            Arc::new(ReplicaInfo {
-                stream_id,
-                extent_id,
-                epoch,
-                role: existing.role,
-                replication_factor: existing.replication_factor,
-                replica_addrs: Vec::new(),
-            }),
-        );
-
-        info!(
-            "ForwardInitExtent (rollover): stream={}, prev={}, extent={}, start_offset={}, capacity={}",
-            stream_id, prev_eid, extent_id, start_offset, extent_capacity,
-        );
-    }
-
-    /// Register an extent on a stream if it doesn't already exist, enforcing the
-    /// node's atomic [`ArenaBudget`]. Returns `false` if memory budget was exceeded.
-    fn try_register_extent(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        start_offset: Offset,
-        epoch: Epoch,
-        extent_capacity: u32,
-    ) -> bool {
-        let guard = self.streams.pin();
-        let Some(stream) = guard.get(&stream_id) else {
-            return false;
-        };
-        match stream.try_register_extent_if_absent(extent_id, start_offset, epoch, extent_capacity)
-        {
-            Ok(Some(existing)) => {
-                if existing != start_offset {
-                    warn!(
-                        "ForwardInitExtent start_offset mismatch: stream={}, extent={}, existing={}, from_primary={} — keeping existing",
-                        stream_id, extent_id, existing.0, start_offset.0,
-                    );
-                }
-                true
+            ForwardInitOutcome::QuarantineCrcMismatch { prev_eid } => {
+                error!(
+                    "CRC32 checksum mismatch (on successor init) — marking extent corrupt and quarantining: stream={}, extent={}",
+                    stream_id, prev_eid,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
             }
-            Ok(None) => true,
-            Err(_) => false,
+            ForwardInitOutcome::Applied { prev_eid } => {
+                info!(
+                    "ForwardInitExtent (rollover): stream={}, prev={}, extent={}, start_offset={}, capacity={}",
+                    stream_id, prev_eid, extent_id, start_offset, extent_capacity,
+                );
+            }
         }
     }
 
@@ -309,24 +203,7 @@ impl ExtentNodeStore {
                 ),
                 _ => return None,
             };
-        let _transition = self.role_transition.read();
-
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
-            return None;
-        }
-
-        // Forward is accepted only by an explicit Secondary assignment for the
-        // same epoch. Missing/lost ForwardInitExtent therefore fails closed.
-        let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
-        if !replica
-            .as_ref()
-            .is_some_and(|replica| !replica.is_primary() && replica.epoch == epoch)
-        {
-            warn!(
-                "Forward rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
             return None;
         }
 
@@ -343,123 +220,88 @@ impl ExtentNodeStore {
             }
         };
 
-        if stream.epoch() != epoch
-            || !stream
-                .with_extent(extent_id, |extent| extent.epoch == epoch)
-                .unwrap_or(false)
-        {
-            warn!(
-                "Forward rejected for unknown/stale extent: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return None;
-        }
-
-        let replicate_result = stream.replicate(
+        let payload_slice = frame.payload.as_deref().unwrap_or(&[]);
+        match stream.replicate_as_secondary(
             extent_id,
+            epoch,
             offset,
             byte_pos,
             offset_span,
             timestamp_ms,
-            frame.payload.as_deref().unwrap_or(&[]),
-        );
-        if replicate_result.is_ok() && sequence.is_enabled() {
-            stream.record_producer_committed(
-                sequence,
-                offset.0,
-                offset_span,
-                timestamp_ms,
-                crate::producer_state::unix_now_ms(),
-                self.producer_id_expiration_ms,
-            );
-        }
+            payload_slice,
+        ) {
+            Ok(SecondaryGate::Sealed) => None,
+            Ok(SecondaryGate::Mismatch) => {
+                warn!(
+                    "Forward rejected for role/epoch/extent mismatch: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                None
+            }
+            Ok(SecondaryGate::Applied(res)) => {
+                if sequence.is_enabled() {
+                    stream.record_producer_committed(
+                        sequence,
+                        offset.0,
+                        offset_span,
+                        timestamp_ms,
+                        crate::producer_state::unix_now_ms(),
+                        self.producer_id_expiration_ms,
+                    );
+                }
+                self.metrics
+                    .secondary_appends_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .secondary_append_bytes_total
+                    .fetch_add(payload_slice.len() as u64, Ordering::Relaxed);
 
-        self.finish_forward(
-            stream,
-            stream_id,
-            extent_id,
-            epoch,
-            replicate_result,
-            &frame,
-        )
-    }
+                match res.checksum_status {
+                    Some(true) => {
+                        info!(
+                            "CRC32 checksum verified (deferred): stream={}, extent={}",
+                            stream_id, extent_id,
+                        );
+                    }
+                    Some(false) => {
+                        error!(
+                            "CRC32 checksum mismatch (deferred) — marking extent corrupt and quarantining: stream={}, extent={}",
+                            stream_id, extent_id,
+                        );
+                        stream.with_extent(extent_id, |ext| ext.mark_corrupt());
+                        self.quarantine_forwarding(stream_id, epoch);
+                        return None;
+                    }
+                    None => {}
+                }
 
-    /// Shared tail of handle_forward: process replicate result, update metrics, return watermark.
-    pub(crate) fn finish_forward(
-        &self,
-        stream: &Stream,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        replicate_result: Result<AppendResult, StorageError>,
-        frame: &Frame,
-    ) -> Option<Frame> {
-        match replicate_result {
-            Ok(_r) => {}
+                let watermark = res.last_offset?;
+                Some(Frame::new(
+                    VariableHeader::Watermark {
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        offset: watermark,
+                    },
+                    None,
+                ))
+            }
             Err(e) => {
                 warn!(
                     "Forward replicate failed for stream={}, extent={}: {}",
                     stream_id, extent_id, e,
                 );
                 self.quarantine_forwarding(stream_id, epoch);
-                return None;
+                None
             }
-        };
-
-        // Update metrics counters.
-        let payload_len = frame.payload.as_ref().map_or(0, |p| p.len()) as u64;
-        self.metrics
-            .secondary_appends_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .secondary_append_bytes_total
-            .fetch_add(payload_len, Ordering::Relaxed);
-
-        // Check if deferred CRC32 verification can now complete.
-        // Also read the contiguous watermark for the response.
-        let mut crc_mismatch = false;
-        let watermark = stream.with_extent_writer(extent_id, |extent| {
-            match extent.try_verify_checksum() {
-                Some(true) => {
-                    info!(
-                        "CRC32 checksum verified (deferred): stream={}, extent={}",
-                        stream_id, extent_id,
-                    );
-                }
-                Some(false) => {
-                    error!(
-                        "CRC32 checksum mismatch (deferred) — marking extent corrupt and quarantining: stream={}, extent={}",
-                        stream_id, extent_id,
-                    );
-                    extent.mark_corrupt();
-                    crc_mismatch = true;
-                }
-                None => {} // not ready yet
-            }
-            extent.last_offset()
-        })??;
-        if crc_mismatch {
-            self.quarantine_forwarding(stream_id, epoch);
-            return None;
         }
-
-        Some(Frame::new(
-            VariableHeader::Watermark {
-                stream_id,
-                extent_id,
-                epoch,
-                offset: watermark,
-            },
-            None,
-        ))
     }
 
     /// Handle a batch of `Forward` frames targeting the same `(stream_id, extent_id, epoch)`.
     ///
-    /// Amortizes role/quarantine/stream lookups, `stream.inner.read()`, and
-    /// `extent.replication_lock` from N acquisitions down to 1, and emits a single
-    /// cumulative `Watermark` frame for the entire batch.
+    /// Amortizes stream lookup and `stream.writers.lock()` from N acquisitions down to 1,
+    /// and emits a single cumulative `Watermark` frame for the entire batch.
     pub(crate) fn handle_forward_batch(&self, frames: &[Frame]) -> Option<Frame> {
         if frames.is_empty() {
             return None;
@@ -478,22 +320,7 @@ impl ExtentNodeStore {
             _ => return None,
         };
 
-        let _transition = self.role_transition.read();
-
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
-            return None;
-        }
-
-        let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
-        if !replica
-            .as_ref()
-            .is_some_and(|replica| !replica.is_primary() && replica.epoch == epoch)
-        {
-            warn!(
-                "Forward batch rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
             return None;
         }
 
@@ -509,15 +336,6 @@ impl ExtentNodeStore {
                 return None;
             }
         };
-
-        if stream.epoch() != epoch {
-            warn!(
-                "Forward batch rejected for stale stream epoch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return None;
-        }
 
         type ForwardEntry<'a> = (Offset, u64, u32, u64, &'a [u8]);
         let mut records: smallvec::SmallVec<[ForwardEntry<'_>; 32]> =
@@ -549,8 +367,17 @@ impl ExtentNodeStore {
             }
         }
 
-        match stream.replicate_batch(extent_id, epoch, &records) {
-            Ok(Some(res)) => {
+        match stream.replicate_batch_as_secondary(extent_id, epoch, &records) {
+            Ok(SecondaryGate::Sealed) => None,
+            Ok(SecondaryGate::Mismatch) => {
+                warn!(
+                    "Forward batch rejected for role/epoch/extent mismatch: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                None
+            }
+            Ok(SecondaryGate::Applied(res)) => {
                 if !seqs.is_empty() {
                     let now_ms = crate::producer_state::unix_now_ms();
                     for (seq, off, span, ts) in seqs {
@@ -601,14 +428,6 @@ impl ExtentNodeStore {
                     None,
                 ))
             }
-            Ok(None) => {
-                warn!(
-                    "Forward batch rejected for unknown/stale extent: stream={}, extent={}, epoch={}",
-                    stream_id, extent_id, epoch,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                None
-            }
             Err(e) => {
                 warn!(
                     "Forward batch replicate failed for stream={}, extent={}: {}",
@@ -622,8 +441,8 @@ impl ExtentNodeStore {
 
     /// Handle `ForwardBatch` — contiguous zero-copy arena slice replication from Primary.
     ///
-    /// Performs a single `memcpy` + single SIMD CRC32 update under one `stream.inner.read()`
-    /// and one `extent.replication_lock`, returning a single cumulative `Watermark`.
+    /// Performs a single `memcpy` + single SIMD CRC32 update under one `stream.writers.lock()`
+    /// with atomic Secondary role verification, returning a single cumulative `Watermark`.
     pub(crate) fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
         let (
             stream_id,
@@ -657,22 +476,7 @@ impl ExtentNodeStore {
             _ => return None,
         };
 
-        let _transition = self.role_transition.read();
-
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
-            return None;
-        }
-
-        let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
-        if !replica
-            .as_ref()
-            .is_some_and(|replica| !replica.is_primary() && replica.epoch == epoch)
-        {
-            warn!(
-                "ForwardBatch rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
             return None;
         }
 
@@ -689,17 +493,8 @@ impl ExtentNodeStore {
             }
         };
 
-        if stream.epoch() != epoch {
-            warn!(
-                "ForwardBatch rejected for stale stream epoch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return None;
-        }
-
         let raw_entries = frame.payload.as_deref().unwrap_or(&[]);
-        match stream.replicate_raw_batch(
+        match stream.replicate_raw_batch_as_secondary(
             extent_id,
             epoch,
             start_offset,
@@ -708,7 +503,16 @@ impl ExtentNodeStore {
             expected_offset_span,
             raw_entries,
         ) {
-            Ok(Some(res)) => {
+            Ok(SecondaryGate::Sealed) => None,
+            Ok(SecondaryGate::Mismatch) => {
+                warn!(
+                    "ForwardBatch rejected for role/epoch/extent mismatch: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                None
+            }
+            Ok(SecondaryGate::Applied(res)) => {
                 if !sequences.is_empty() {
                     // `raw_entries` already carries Primary's finalized entry timestamps in its
                     // 16-byte headers, so `TimestampType::CreateTime` reads each entry's exact ts.
@@ -760,14 +564,6 @@ impl ExtentNodeStore {
                     None,
                 ))
             }
-            Ok(None) => {
-                warn!(
-                    "ForwardBatch rejected for unknown/stale extent: stream={}, extent={}, epoch={}",
-                    stream_id, extent_id, epoch,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                None
-            }
             Err(e) => {
                 warn!(
                     "ForwardBatch replicate failed for stream={}, extent={}: {}",
@@ -792,21 +588,7 @@ impl ExtentNodeStore {
                 } => (*stream_id, *extent_id, *epoch, *checksum, *committed_bytes),
                 _ => return,
             };
-        let _transition = self.role_transition.read();
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
-            return;
-        }
-
-        let replica = self.replicas.pin().get(&stream_id).map(Arc::clone);
-        if !replica
-            .as_ref()
-            .is_some_and(|replica| !replica.is_primary() && replica.epoch == epoch)
-        {
-            warn!(
-                "ForwardChecksum rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
             return;
         }
 
@@ -823,30 +605,8 @@ impl ExtentNodeStore {
             }
         };
 
-        if stream.epoch() != epoch {
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
-        }
-        match stream.with_extent(extent_id, |extent| extent.epoch == epoch) {
-            Some(true) => {}
-            Some(false) => {
-                // Extent exists locally under a different epoch — quarantine.
-                self.quarantine_forwarding(stream_id, epoch);
-                return;
-            }
-            None => {
-                // CARBON-012: Extent was already legitimately evicted (e.g., fast
-                // ForwardFlushed or Memory cache_extents eviction) — ignore without
-                // falsely quarantining a healthy Secondary.
-                warn!(
-                    "ForwardChecksum for already-evicted/unknown extent {} on stream {} epoch {}; ignoring without quarantine",
-                    extent_id, stream_id, epoch,
-                );
-                return;
-            }
-        }
         let mut crc_mismatch = false;
-        let _ = stream.with_extent_writer(extent_id, |extent| {
+        match stream.with_extent_writer_as_secondary(extent_id, epoch, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             match extent.try_verify_checksum() {
                 Some(true) => {
@@ -872,9 +632,29 @@ impl ExtentNodeStore {
                     );
                 }
             }
-        });
-        if crc_mismatch {
-            self.quarantine_forwarding(stream_id, epoch);
+        }) {
+            SecondaryGate::Sealed => {}
+            SecondaryGate::Mismatch => {
+                warn!(
+                    "ForwardChecksum rejected for role/epoch mismatch: stream={}, extent={}, epoch={}",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+            }
+            SecondaryGate::Applied(None) => {
+                // CARBON-012: Extent was already legitimately evicted (e.g., fast
+                // ForwardFlushed or Memory cache_extents eviction) — ignore without
+                // falsely quarantining a healthy Secondary.
+                warn!(
+                    "ForwardChecksum for already-evicted/unknown extent {} on stream {} epoch {}; ignoring without quarantine",
+                    extent_id, stream_id, epoch,
+                );
+            }
+            SecondaryGate::Applied(Some(())) => {
+                if crc_mismatch {
+                    self.quarantine_forwarding(stream_id, epoch);
+                }
+            }
         }
     }
 

@@ -1,10 +1,25 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
 use rpc::frame::Frame;
 
-use super::{EvictedExtentMeta, Stream, StreamResourceStats, drop_extents_off_hot_path};
+use super::{
+    EvictedExtentMeta, Stream, StreamResourceStats, StreamRoleState, drop_extents_off_hot_path,
+};
 use crate::extent::{Extent, ExtentWriter};
+
+/// Atomic snapshot of per-stream read metadata captured under a single short
+/// `StreamInner::read()` lock so `handle_read` runs without any node-wide lock.
+pub(crate) struct ReadSnapshot {
+    pub role: Arc<StreamRoleState>,
+    pub local_max: u64,
+    pub cur_epoch_start: u64,
+    pub extent: Option<Extent>,
+    pub ext_quorum_sealed: bool,
+    pub ext_sealed: bool,
+    pub evicted: Option<EvictedExtentMeta>,
+}
 
 impl Stream {
     /// Whether this stream can accept appends (its last extent is active/unsealed).
@@ -148,19 +163,21 @@ impl Stream {
         Offset(quorum_end)
     }
 
-    /// Snapshot stream-level read state and clone the target `Extent` handle under
-    /// a **single** short `self.inner.read()` lock so callers can drop the lock
-    /// before performing lock-free index lookup and arena scanning.
+    /// Snapshot stream-level read state, `role_state`, and clone the target `Extent`
+    /// handle under a **single** short `self.inner.read()` lock so callers can drop
+    /// the lock before performing lock-free index lookup and arena scanning.
     #[inline]
-    pub(crate) fn snapshot_for_read(
-        &self,
-        extent_id: ExtentId,
-        cur_epoch: Epoch,
-        need_cur_epoch_start: bool,
-    ) -> (u64, u64, Option<Extent>, Option<EvictedExtentMeta>) {
+    pub(crate) fn snapshot_for_read(&self, extent_id: ExtentId) -> ReadSnapshot {
         let inner = self.inner.read();
+        let role = self.role_state_full();
+        let cur_epoch = role.epoch;
+        let need_cur_epoch_start = role
+            .primary_replica_at(cur_epoch)
+            .is_some_and(|ri| !ri.is_standalone());
         let local_max = inner.max_end_offset().0;
         let extent = inner.find_extent(extent_id).cloned();
+        let ext_quorum_sealed = extent.as_ref().is_none_or(|e| e.is_quorum_sealed());
+        let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
         let cur_epoch_start = if need_cur_epoch_start {
             inner
                 .extents
@@ -176,7 +193,15 @@ impl Stream {
         } else {
             None
         };
-        (local_max, cur_epoch_start, extent, evicted)
+        ReadSnapshot {
+            role,
+            local_max,
+            cur_epoch_start,
+            extent,
+            ext_quorum_sealed,
+            ext_sealed,
+            evicted,
+        }
     }
 
     /// Closure-based access to an extent by ID. Returns `None` if the extent

@@ -76,13 +76,8 @@ impl ExtentNodeStore {
             tick_seal_reason,
             payload,
             request_id,
+            stream_handle,
         ) = {
-            // Acquire the thread-sharded `role_transition.read()` guard BEFORE reading
-            // `stream.epoch()` and checking `is_epoch_sealed(epoch)` so a concurrent
-            // `handle_seal` / `fence_stale_epoch` (`role_transition.write()`) can never
-            // fence the epoch and pass its `in_flight == 0` drain barrier between the
-            // seal check and `in_flight.fetch_add(1)`.
-            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             let stream = match guard.get(&stream_id) {
                 Some(s) => s,
@@ -96,7 +91,10 @@ impl ExtentNodeStore {
                 }
             };
 
-            let epoch = stream.epoch();
+            // Lock-free pre-check via atomic `StreamRoleState` (zero node locks,
+            // zero `replicas.pin()` lookup).
+            let pre_role = stream.role_state();
+            let epoch = pre_role.epoch;
             if client_epoch != Epoch(0) && client_epoch != epoch {
                 return Some(Frame::error_from_request(
                     &frame,
@@ -105,7 +103,7 @@ impl ExtentNodeStore {
                     ExtentId(0),
                 ));
             }
-            if stream.is_epoch_sealed(epoch) {
+            if pre_role.is_epoch_sealed(epoch) {
                 let extent_id = stream
                     .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
@@ -117,16 +115,10 @@ impl ExtentNodeStore {
                     extent_id,
                 ));
             }
-
-            // Only an explicitly registered Primary may mutate stream data. A stream
-            // can exist before ReplicaInfo is published when ForwardInitExtent wins
-            // the race with RegisterExtent; that state is a lazy Secondary, not a
-            // standalone Primary.
-            let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
-                let extent_id = self
-                    .replicas
-                    .pin()
-                    .get(&stream_id)
+            if pre_role.primary_replica_at(epoch).is_none() {
+                let extent_id = pre_role
+                    .replica
+                    .as_ref()
                     .map_or(ExtentId(0), |ri| ri.extent_id);
                 return Some(Frame::error_from_request(
                     &frame,
@@ -134,7 +126,8 @@ impl ExtentNodeStore {
                     "this extent node is not the stream primary",
                     extent_id,
                 ));
-            };
+            }
+            drop(pre_role);
 
             let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
             let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
@@ -162,101 +155,171 @@ impl ExtentNodeStore {
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
-
-            if is_tick {
-                let shrink_threshold = jittered_threshold(stream_id, self.idle_shrink_threshold);
-                let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
-                let tick_reason = if stream.should_idle_shrink(shrink_threshold) {
-                    Some(SealReason::IdleShrink)
-                } else if stream.should_time_based_flush(flush_threshold) {
-                    Some(SealReason::TimeBasedFlush)
-                } else {
-                    None
-                };
+            // Re-verify `role_state` AFTER `in_flight.fetch_add(1, Acquire)` to establish
+            // happens-before with any prior `StreamOps` (`SealPrepare`, `FenceStaleEpoch`,
+            // `RegisterExtent`, `Delete`) that just exited `in_flight`.
+            let role = stream.role_state();
+            if role.is_epoch_sealed(epoch) {
+                let extent_id = stream
+                    .last_immutable_extent_at_epoch(epoch)
+                    .map(|(id, _, _, _, _)| id)
+                    .unwrap_or(ExtentId(0));
+                let err = Frame::error_from_request(
+                    &frame,
+                    ErrorCode::EpochSealed,
+                    "epoch is sealed",
+                    extent_id,
+                );
                 let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+                let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
                 (
                     epoch,
-                    None,
+                    Some(err),
                     false,
                     remaining,
-                    true,
-                    tick_reason,
+                    false,
+                    None,
                     Bytes::new(),
-                    0,
+                    frame.request_id(),
+                    handle,
                 )
-            } else {
-                let request_id = frame.request_id();
-                let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
-                    let payload = frame.payload.unwrap_or_default();
-                    let (res, full) = self.do_append_raw_batch_and_respond_with_replica(
-                        stream,
-                        &replica,
-                        request_id,
-                        stream_id,
-                        epoch,
-                        batch_entry_count,
-                        &batch_sequences,
-                        payload.clone(),
-                        response_tx.cloned(),
-                    );
-                    (res, full, if full { payload } else { Bytes::new() })
-                } else {
-                    let (res, full) = self.do_append_and_respond_with_replica(
-                        stream,
-                        &replica,
-                        request_id,
-                        stream_id,
-                        epoch,
-                        single_offset_span,
-                        single_timestamp_ms,
-                        single_sequence,
-                        frame.payload.as_ref(),
-                        response_tx,
-                    );
-                    (
-                        res,
-                        full,
-                        if full {
-                            frame.payload.unwrap_or_default()
-                        } else {
-                            Bytes::new()
-                        },
-                    )
-                };
-                if extent_full {
-                    // Don't decrement in_flight — we're still the leader.
-                    // Will decrement after seal+create+retry below.
-                    (
-                        epoch,
-                        own_result,
-                        true,
-                        0,
-                        false,
-                        None,
-                        retry_payload,
-                        request_id,
-                    )
-                } else {
+            } else if let Some(replica) = role.primary_replica_at(epoch) {
+                if is_tick {
+                    let shrink_threshold =
+                        jittered_threshold(stream_id, self.idle_shrink_threshold);
+                    let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
+                    let tick_reason = if stream.should_idle_shrink(shrink_threshold) {
+                        Some(SealReason::IdleShrink)
+                    } else if stream.should_time_based_flush(flush_threshold) {
+                        Some(SealReason::TimeBasedFlush)
+                    } else {
+                        None
+                    };
                     let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+                    let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
                     (
                         epoch,
-                        own_result,
+                        None,
                         false,
                         remaining,
-                        false,
-                        None,
+                        true,
+                        tick_reason,
                         Bytes::new(),
-                        request_id,
+                        0,
+                        handle,
                     )
+                } else {
+                    let request_id = frame.request_id();
+                    let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
+                        let payload = frame.payload.unwrap_or_default();
+                        let (res, full) = self.do_append_raw_batch_and_respond_with_replica(
+                            stream,
+                            replica,
+                            request_id,
+                            stream_id,
+                            epoch,
+                            batch_entry_count,
+                            &batch_sequences,
+                            payload.clone(),
+                            response_tx.cloned(),
+                        );
+                        (res, full, if full { payload } else { Bytes::new() })
+                    } else {
+                        let (res, full) = self.do_append_and_respond_with_replica(
+                            stream,
+                            replica,
+                            request_id,
+                            stream_id,
+                            epoch,
+                            single_offset_span,
+                            single_timestamp_ms,
+                            single_sequence,
+                            frame.payload.as_ref(),
+                            response_tx,
+                        );
+                        (
+                            res,
+                            full,
+                            if full {
+                                frame.payload.unwrap_or_default()
+                            } else {
+                                Bytes::new()
+                            },
+                        )
+                    };
+                    if extent_full {
+                        // Don't decrement in_flight — we're still the leader.
+                        // Will decrement after seal+create+retry below.
+                        (
+                            epoch,
+                            own_result,
+                            true,
+                            0,
+                            false,
+                            None,
+                            retry_payload,
+                            request_id,
+                            Some(std::sync::Arc::clone(stream)),
+                        )
+                    } else {
+                        let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+                        let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
+                        (
+                            epoch,
+                            own_result,
+                            false,
+                            remaining,
+                            false,
+                            None,
+                            Bytes::new(),
+                            request_id,
+                            handle,
+                        )
+                    }
                 }
+            } else {
+                let err = if client_epoch != Epoch(0) && client_epoch != role.epoch {
+                    Frame::error_from_request(
+                        &frame,
+                        ErrorCode::EpochStale,
+                        &format!(
+                            "epoch stale: client={}, current={}",
+                            client_epoch, role.epoch
+                        ),
+                        ExtentId(0),
+                    )
+                } else {
+                    let extent_id = role.replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
+                    Frame::error_from_request(
+                        &frame,
+                        ErrorCode::NotPrimary,
+                        "this extent node is not the stream primary",
+                        extent_id,
+                    )
+                };
+                let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+                let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
+                (
+                    epoch,
+                    Some(err),
+                    false,
+                    remaining,
+                    false,
+                    None,
+                    Bytes::new(),
+                    frame.request_id(),
+                    handle,
+                )
             }
         };
         // Pin guard dropped — safe to .await.
 
         // ── System tick path ──
         if is_tick {
-            if remaining > 1 {
-                let batch_seals = self.drain_follower_jobs(stream_id).await;
+            if remaining > 1
+                && let Some(ref stream) = stream_handle
+            {
+                let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -292,16 +355,14 @@ impl ExtentNodeStore {
                     } => sealed_extent_id,
                     _ => ExtentId(0),
                 };
-                let remaining = {
-                    let guard = self.streams.pin();
-                    if let Some(stream) = guard.get(&stream_id) {
-                        stream.in_flight().fetch_sub(1, Ordering::Release)
-                    } else {
-                        0
-                    }
+                let remaining = match stream_handle.as_ref() {
+                    Some(stream) => stream.in_flight().fetch_sub(1, Ordering::Release),
+                    None => 0,
                 };
-                if remaining > 1 {
-                    let batch_seals = self.drain_follower_jobs(stream_id).await;
+                if remaining > 1
+                    && let Some(ref stream) = stream_handle
+                {
+                    let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
                     for outcome in &batch_seals {
                         self.dispatch_seal_outcome(stream_id, outcome);
                     }
@@ -331,39 +392,37 @@ impl ExtentNodeStore {
                 return Some(err);
             }
 
-            // Re-acquire pin guard for retry on the new extent.
+            // Retry on the new extent using the leader's retained `stream_handle`
+            // so a concurrent `DeleteStream` never drops `in_flight` without draining.
             let mut extra_seals: SmallVec<[SealOutcome; 2]> = SmallVec::new();
-            let (mut retry_result, retry_full) = {
-                let guard = self.streams.pin();
-                match guard.get(&stream_id) {
-                    Some(stream) => {
-                        if batch_entry_count > 0 {
-                            self.do_append_raw_batch_and_respond(
-                                stream,
-                                request_id,
-                                stream_id,
-                                epoch,
-                                batch_entry_count,
-                                &batch_sequences,
-                                payload.clone(),
-                                response_tx.cloned(),
-                            )
-                        } else {
-                            self.do_append_and_respond(
-                                stream,
-                                request_id,
-                                stream_id,
-                                epoch,
-                                single_offset_span,
-                                single_timestamp_ms,
-                                single_sequence,
-                                payload.clone(),
-                                response_tx.cloned(),
-                            )
-                        }
+            let (mut retry_result, retry_full) = match stream_handle.as_ref() {
+                Some(stream) => {
+                    if batch_entry_count > 0 {
+                        self.do_append_raw_batch_and_respond(
+                            stream,
+                            request_id,
+                            stream_id,
+                            epoch,
+                            batch_entry_count,
+                            &batch_sequences,
+                            payload.clone(),
+                            response_tx.cloned(),
+                        )
+                    } else {
+                        self.do_append_and_respond(
+                            stream,
+                            request_id,
+                            stream_id,
+                            epoch,
+                            single_offset_span,
+                            single_timestamp_ms,
+                            single_sequence,
+                            payload.clone(),
+                            response_tx.cloned(),
+                        )
                     }
-                    None => return None,
                 }
+                None => (None, false),
             };
 
             if retry_full {
@@ -399,16 +458,15 @@ impl ExtentNodeStore {
                 }
             }
 
-            let remaining = {
-                let guard = self.streams.pin();
-                match guard.get(&stream_id) {
-                    Some(stream) => stream.in_flight().fetch_sub(1, Ordering::Release),
-                    None => return None,
-                }
+            let remaining = match stream_handle.as_ref() {
+                Some(stream) => stream.in_flight().fetch_sub(1, Ordering::Release),
+                None => return None,
             };
 
-            if remaining > 1 {
-                let batch_seals = self.drain_follower_jobs(stream_id).await;
+            if remaining > 1
+                && let Some(ref stream) = stream_handle
+            {
+                let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -421,8 +479,10 @@ impl ExtentNodeStore {
         }
 
         // ── Normal path: drain followers if any arrived ──
-        if remaining > 1 {
-            let batch_seals = self.drain_follower_jobs(stream_id).await;
+        if remaining > 1
+            && let Some(ref stream) = stream_handle
+        {
+            let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
             for outcome in &batch_seals {
                 self.dispatch_seal_outcome(stream_id, outcome);
             }
@@ -457,8 +517,8 @@ impl ExtentNodeStore {
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
-        let _transition = self.role_transition.read();
-        if stream.is_epoch_sealed(epoch) {
+        let role = stream.role_state();
+        if role.is_epoch_sealed(epoch) {
             let extent_id = stream
                 .last_immutable_extent_at_epoch(epoch)
                 .map(|(id, _, _, _, _)| id)
@@ -477,7 +537,7 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
-        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+        let Some(replica) = role.primary_replica_at(epoch) else {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
@@ -494,7 +554,7 @@ impl ExtentNodeStore {
         };
         self.do_append_and_respond_with_replica(
             stream,
-            &replica,
+            replica,
             request_id,
             stream_id,
             epoch,
@@ -506,7 +566,7 @@ impl ExtentNodeStore {
         )
     }
 
-    /// Inner fast-path append when caller already holds `self.role_transition.read()`
+    /// Inner fast-path append when caller owns the stream's `in_flight` pipeline
     /// and has validated `replica` for `(stream_id, epoch)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn do_append_and_respond_with_replica(
