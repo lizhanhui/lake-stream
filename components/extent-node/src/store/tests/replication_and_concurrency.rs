@@ -1867,3 +1867,148 @@ async fn concurrent_secondary_forward_batch_and_seal_prepare() {
         "no Secondary ForwardBatch may advance extent past SealPrepare end_offset"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_system_tick_append_and_seal_preserves_in_flight_exclusion() {
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_interval(Duration::from_millis(1));
+    let store = Arc::new(store);
+    let sid = StreamId(9104);
+
+    let mut cfg = test_config(sid.0, 1);
+    cfg.epoch = Epoch(1);
+    cfg.storage_class = StorageClass::S3;
+    cfg.policy.cache = 4;
+    cfg.policy.min_capacity = 64 * 1024;
+    cfg.policy.max_capacity = 64 * 1024;
+    cfg.policy.enable_extent_pool = false;
+    let reg = store
+        .handle_register_extent(Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 1,
+                extent_id: ExtentId(1),
+                start_offset: Offset(0),
+                role: 0,
+                config: cfg,
+                replica_addrs: vec![],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        ))
+        .await;
+    assert!(!reg.is_error_response());
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut appenders = Vec::new();
+    for worker in 0..3u32 {
+        let s = Arc::clone(&store);
+        let stop_flag = Arc::clone(&stop);
+        appenders.push(tokio::spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let mut ok_offsets = Vec::new();
+            let mut req_id = 1000 * (worker + 1);
+            while !stop_flag.load(Ordering::Acquire) {
+                req_id += 1;
+                let frame = Frame::new(
+                    VariableHeader::Append {
+                        request_id: req_id,
+                        stream_id: sid,
+                        epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: common::types::EntrySequence::NONE,
+                    },
+                    Some(Bytes::from_static(b"tick-race-payload")),
+                );
+                let resp = match s.handle_frame(frame, Some(&tx)).await {
+                    Some(r) => r,
+                    None => rx.recv().await.expect("follower append always replies"),
+                };
+                match resp.variable_header {
+                    VariableHeader::AppendAck { offset, .. } => ok_offsets.push(offset.0),
+                    VariableHeader::AppendAckError { error_code, .. } => {
+                        assert!(
+                            matches!(error_code, ErrorCode::EpochSealed | ErrorCode::EpochStale),
+                            "unexpected append error under tick+seal race: {error_code:?}"
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected append resp: {other:?}"),
+                }
+            }
+            ok_offsets
+        }));
+    }
+
+    // Hammer FLAG_SYSTEM_TICK concurrently to exercise both `compare_exchange(0, 1)`
+    // bailout and `seal_and_create_on_stream` held inside `in_flight`.
+    let mut tickers = Vec::new();
+    for _ in 0..2 {
+        let s = Arc::clone(&store);
+        let stop_flag = Arc::clone(&stop);
+        tickers.push(tokio::spawn(async move {
+            while !stop_flag.load(Ordering::Acquire) {
+                let tick = Frame::system_tick(sid, Epoch(1));
+                let _ = s.handle_frame(tick, None).await;
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let seal_resp = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::SealExtentNodePrepare {
+                    request_id: 9001,
+                    stream_id: sid,
+                    extent_id_from: ExtentId(1),
+                    epoch: Epoch(1),
+                    start_offset: 0,
+                },
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("seal prepare resp");
+    let sealed_end = match seal_resp.variable_header {
+        VariableHeader::SealExtentNodeResp { end_offset, .. } => end_offset,
+        other => panic!("unexpected SealExtentNodePrepare resp: {other:?}"),
+    };
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    stop.store(true, Ordering::Release);
+
+    let mut all_offsets = Vec::new();
+    for h in appenders {
+        all_offsets.extend(h.await.unwrap());
+    }
+    for h in tickers {
+        h.await.unwrap();
+    }
+
+    all_offsets.sort_unstable();
+    let unique_count = all_offsets.len();
+    all_offsets.dedup();
+    assert_eq!(
+        all_offsets.len(),
+        unique_count,
+        "concurrent tick+append must never assign duplicate offsets"
+    );
+    assert_eq!(
+        all_offsets.len() as u64,
+        sealed_end,
+        "all acknowledged epoch-1 appends must match SealPrepare end_offset"
+    );
+    let (final_max, final_in_flight) = {
+        let guard = store.streams.pin();
+        let st = guard.get(&sid).unwrap();
+        (st.max_offset().0, st.in_flight().load(Ordering::Acquire))
+    };
+    assert_eq!(final_max, sealed_end);
+    assert_eq!(final_in_flight, 0);
+}

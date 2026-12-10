@@ -616,7 +616,8 @@ impl ExtentNodeStore {
             let mut cursor = 0usize;
 
             while cursor < failed_frames.len() {
-                let outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                let outcome =
+                    self.seal_and_create_on_stream(&stream_handle, SealReason::ExtentFull);
                 match outcome {
                     SealOutcome::RolledOver(_) => {
                         seal_outcomes.push(outcome);
@@ -644,14 +645,22 @@ impl ExtentNodeStore {
                         break;
                     }
                     SealOutcome::Skipped => {
+                        let (err_code, err_msg) = if stream_handle.is_epoch_sealed(epoch) {
+                            (ErrorCode::EpochSealed, "epoch is sealed")
+                        } else {
+                            (
+                                ErrorCode::EpochSealed,
+                                "extent full: eviction blocked, seal required",
+                            )
+                        };
                         for ff in &failed_frames[cursor..] {
                             let err = Frame::append_ack_error(
                                 ff.request_id,
                                 stream_id,
                                 epoch,
                                 ExtentId(0),
-                                ErrorCode::EpochSealed,
-                                "extent full: eviction blocked, seal required",
+                                err_code,
+                                err_msg,
                             );
                             if let Some(tx) = response_tx {
                                 let _ = tx.try_send(err);
@@ -665,50 +674,44 @@ impl ExtentNodeStore {
 
                 let mut just_sealed = true;
                 let mut retry_full_at: Option<usize> = None;
-                {
-                    let guard = self.streams.pin();
-                    let Some(stream) = guard.get(&stream_id) else {
-                        break;
-                    };
-                    for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
-                        let (resp, retry_full) = self.do_append_and_respond(
-                            stream,
-                            ff.request_id,
-                            stream_id,
-                            epoch,
-                            ff.offset_span,
-                            ff.timestamp_ms,
-                            ff.sequence,
-                            ff.payload.clone(),
-                            response_tx.cloned(),
-                        );
-                        if let Some(frame) = resp {
-                            responses.push(frame);
-                        }
-                        if retry_full {
-                            if just_sealed && offset == 0 {
-                                let err = Frame::append_ack_error(
-                                    ff.request_id,
-                                    stream_id,
-                                    epoch,
-                                    ExtentId(0),
-                                    ErrorCode::PayloadTooLarge,
-                                    "payload exceeds extent capacity after seal and retry",
-                                );
-                                if let Some(tx) = response_tx {
-                                    let _ = tx.try_send(err);
-                                } else {
-                                    responses.push(err);
-                                }
-                                cursor += 1;
-                                just_sealed = false;
-                                continue;
-                            }
-                            retry_full_at = Some(cursor + offset);
-                            break;
-                        }
-                        just_sealed = false;
+                for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
+                    let (resp, retry_full) = self.do_append_and_respond(
+                        &stream_handle,
+                        ff.request_id,
+                        stream_id,
+                        epoch,
+                        ff.offset_span,
+                        ff.timestamp_ms,
+                        ff.sequence,
+                        ff.payload.clone(),
+                        response_tx.cloned(),
+                    );
+                    if let Some(frame) = resp {
+                        responses.push(frame);
                     }
+                    if retry_full {
+                        if just_sealed && offset == 0 {
+                            let err = Frame::append_ack_error(
+                                ff.request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::PayloadTooLarge,
+                                "payload exceeds extent capacity after seal and retry",
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                            } else {
+                                responses.push(err);
+                            }
+                            cursor += 1;
+                            just_sealed = false;
+                            continue;
+                        }
+                        retry_full_at = Some(cursor + offset);
+                        break;
+                    }
+                    just_sealed = false;
                 }
 
                 if let Some(idx) = retry_full_at {

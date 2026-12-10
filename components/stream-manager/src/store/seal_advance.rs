@@ -75,6 +75,34 @@ impl StreamManagerStore {
         .await
     }
 
+    /// Confirm primary readiness for an already-advanced epoch and compute
+    /// whether the winning epoch is running degraded (`replicas.len() < configured_rf`).
+    async fn confirm_already_advanced_epoch(
+        &self,
+        stream_id: StreamId,
+        current_epoch: Epoch,
+    ) -> Result<PlannedSealOutcome, StorageError> {
+        let (effective_epoch, primary_addr) = self
+            .ensure_epoch_primary_ready(stream_id, current_epoch)
+            .await?;
+        let degraded = match (
+            self.store.get_stream(stream_id).await,
+            self.store.get_replicas(stream_id, effective_epoch).await,
+        ) {
+            (Ok(Some(stream_row)), Ok(replicas)) => {
+                replicas.len() < stream_row.replication_factor as usize
+            }
+            _ => false,
+        };
+        Ok(PlannedSealOutcome::Sealed {
+            new_epoch: effective_epoch,
+            end_offset: Offset(0),
+            new_primary: primary_addr,
+            degraded,
+            already_advanced: true,
+        })
+    }
+
     pub(super) async fn seal_and_advance_epoch_with_mode(
         &self,
         stream_id: StreamId,
@@ -90,16 +118,9 @@ impl StreamManagerStore {
                 "Epoch seal: requested epoch {} is stale (current={}), confirming primary readiness",
                 expected_epoch, current_epoch
             );
-            let (effective_epoch, primary_addr) = self
-                .ensure_epoch_primary_ready(stream_id, current_epoch)
-                .await?;
-            return Ok(PlannedSealOutcome::Sealed {
-                new_epoch: effective_epoch,
-                end_offset: Offset(0),
-                new_primary: primary_addr,
-                degraded: false,
-                already_advanced: true,
-            });
+            return self
+                .confirm_already_advanced_epoch(stream_id, current_epoch)
+                .await;
         }
         if expected_epoch.0 > current_epoch.0 {
             return Err(common::errors::EpochStaleSnafu {
@@ -118,16 +139,9 @@ impl StreamManagerStore {
                 // Re-check epoch in case a concurrent seal just advanced it.
                 let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
                 if latest_epoch.0 > expected_epoch.0 {
-                    let (effective_epoch, primary_addr) = self
-                        .ensure_epoch_primary_ready(stream_id, latest_epoch)
-                        .await?;
-                    return Ok(PlannedSealOutcome::Sealed {
-                        new_epoch: effective_epoch,
-                        end_offset: Offset(0),
-                        new_primary: primary_addr,
-                        degraded: false,
-                        already_advanced: true,
-                    });
+                    return self
+                        .confirm_already_advanced_epoch(stream_id, latest_epoch)
+                        .await;
                 }
                 match self
                     .store
@@ -151,16 +165,9 @@ impl StreamManagerStore {
             // Active extent already belongs to a newer epoch; confirm readiness and return.
             let latest_epoch = self.store.get_stream_epoch(stream_id).await?;
             if latest_epoch.0 > expected_epoch.0 {
-                let (effective_epoch, primary_addr) = self
-                    .ensure_epoch_primary_ready(stream_id, latest_epoch)
-                    .await?;
-                return Ok(PlannedSealOutcome::Sealed {
-                    new_epoch: effective_epoch,
-                    end_offset: Offset(0),
-                    new_primary: primary_addr,
-                    degraded: false,
-                    already_advanced: true,
-                });
+                return self
+                    .confirm_already_advanced_epoch(stream_id, latest_epoch)
+                    .await;
             }
         } else if !active.primary_ready {
             // `expected_epoch` has never been published to clients (`primary_ready == 0`).
@@ -445,16 +452,8 @@ impl StreamManagerStore {
                     "Epoch seal: stream {} already advanced to epoch {} (concurrent seal); confirming primary readiness",
                     stream_id, current_epoch
                 );
-                let (effective_epoch, primary_addr) = self
-                    .ensure_epoch_primary_ready(stream_id, current_epoch)
-                    .await?;
-                Ok(PlannedSealOutcome::Sealed {
-                    new_epoch: effective_epoch,
-                    end_offset: Offset(0),
-                    new_primary: primary_addr,
-                    degraded: false,
-                    already_advanced: true,
-                })
+                self.confirm_already_advanced_epoch(stream_id, current_epoch)
+                    .await
             }
             EpochSealResult::ExtentAlreadyReady => {
                 unreachable!("bump_epoch_and_seal_allocate never returns ExtentAlreadyReady")

@@ -365,44 +365,64 @@ pub async fn check_expired_and_recover_with_lease(
         if draining_streams.contains(&(stream_id, epoch)) {
             let rf_quorum = configured_rf / 2 + 1;
             if cluster_alive_nodes >= rf_quorum {
-                let skip_secondary = if cluster_alive_nodes < configured_rf {
-                    match store.get_replicas_with_node_state(stream_id, epoch).await {
-                        Ok(replicas_with_state) => {
-                            sm_store
-                                .should_skip_draining_secondary_evacuation_verified(
-                                    &replicas_with_state,
-                                    configured_rf,
-                                    &alive_nodes,
-                                    &alive_by_addr,
-                                    &probe_cache,
-                                    None,
-                                )
-                                .await
-                        }
-                        Err(e) => {
-                            warn!(
-                                "heartbeat checker: get_replicas_with_node_state({}, {}) failed during drain check: {e}",
-                                stream_id, epoch
-                            );
-                            false
-                        }
+                let replicas_with_state = match store
+                    .get_replicas_with_node_state(stream_id, epoch)
+                    .await
+                {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        warn!(
+                            "heartbeat checker: get_replicas_with_node_state({}, {}) failed during drain check: {e}",
+                            stream_id, epoch
+                        );
+                        None
                     }
-                } else {
-                    false
                 };
-                if !skip_secondary {
-                    work.push(SweepItem {
-                        stream_id,
-                        epoch,
-                        primary_alive,
-                        alive_count,
-                        target_rf: configured_rf,
-                        quorum: rf_quorum,
-                        reason: SweepReason::DrainEvacuation,
-                    });
+                // Re-verify that at least one live replica is still `Draining`.
+                // `unisolate_node` may have flipped a Secondary back to `Alive`
+                // between `get_active_streams_on_draining_nodes()` and
+                // `get_alive_nodes()`; without this check `cluster_alive_nodes >= rf`
+                // would spuriously evacuate an already-healthy stream.
+                let still_has_draining_replica = replicas_with_state.as_ref().is_none_or(|list| {
+                    list.iter()
+                        .any(|(r, st)| r.is_alive && *st == common::types::NodeState::Draining)
+                });
+                if still_has_draining_replica {
+                    let skip_secondary = if cluster_alive_nodes < configured_rf {
+                        match replicas_with_state.as_deref() {
+                            Some(list) => {
+                                sm_store
+                                    .should_skip_draining_secondary_evacuation_verified(
+                                        list,
+                                        configured_rf,
+                                        &alive_nodes,
+                                        &alive_by_addr,
+                                        &probe_cache,
+                                        None,
+                                    )
+                                    .await
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !skip_secondary {
+                        work.push(SweepItem {
+                            stream_id,
+                            epoch,
+                            primary_alive,
+                            alive_count,
+                            target_rf: configured_rf,
+                            quorum: rf_quorum,
+                            reason: SweepReason::DrainEvacuation,
+                        });
+                    }
+                    continue;
                 }
+            } else {
+                continue;
             }
-            continue;
         }
 
         // Healthy degraded epoch (`alive_count < configured_rf` — covering both

@@ -11,18 +11,20 @@ pub mod store;
 pub mod stream;
 pub mod stream_manager_client;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::config::{ExtentNodeConfig, resolve_advertise_ip};
+use common::types::{Epoch, HealReplicaAction, StreamId};
 use log::info;
 use rpc::frame::Frame;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::interval;
+use tokio::time::{Instant, interval};
 
 use crate::downstream::DownstreamPool;
 use crate::metrics::{
@@ -34,6 +36,10 @@ use crate::s3_flusher::FlushRequest;
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 use crate::stream_manager_client::StreamManagerClient;
 use server::RequestHandler;
+
+const MAX_HEALS_PER_TICK: usize = 4;
+const MAX_URGENT_HEALS_PER_BATCH: usize = 16;
+const MAX_HEAL_BACKOFF: Duration = Duration::from_secs(60);
 
 /// A running ExtentNode with lifecycle management.
 ///
@@ -51,7 +57,7 @@ pub struct ExtentNode {
     /// JoinHandles for accept loop and periodic tick task.
     task_handles: Vec<JoinHandle<()>>,
     /// Dedicated shutdown trigger for the S3 flusher drain phase.
-    flusher_shutdown_tx: Option<oneshot::Sender<Option<tokio::time::Instant>>>,
+    flusher_shutdown_tx: Option<oneshot::Sender<Option<Instant>>>,
     /// JoinHandle for the S3 flusher task (drained before StreamManagerClient disconnects).
     flusher_handle: Option<JoinHandle<()>>,
     /// RAII client managing the StreamManager connection lifecycle.
@@ -301,15 +307,8 @@ impl ExtentNode {
             let initial_backoff = heal_grace.min(Duration::from_secs(5));
             let mut heal_shutdown = shutdown_tx.subscribe();
             task_handles.push(tokio::spawn(async move {
-                const MAX_HEALS_PER_TICK: usize = 4;
-                const MAX_URGENT_HEALS_PER_BATCH: usize = 16;
-                const MAX_HEAL_BACKOFF: Duration = Duration::from_secs(60);
-
                 let mut sweeper = interval(heal_poll_interval);
-                let mut backoff_map: std::collections::HashMap<
-                    common::types::StreamId,
-                    (common::types::Epoch, tokio::time::Instant, Duration),
-                > = std::collections::HashMap::new();
+                let mut backoff_map: HashMap<StreamId, (Epoch, Instant, Duration)> = HashMap::new();
 
                 loop {
                     let (candidates, max_batch) = tokio::select! {
@@ -377,7 +376,7 @@ impl ExtentNode {
                             && heal_store.primary_replica_at(*sid, *ep).is_some()
                     });
 
-                    let now = tokio::time::Instant::now();
+                    let now = Instant::now();
                     let mut to_dispatch = Vec::new();
                     for (stream_id, epoch, stalled_addrs) in candidates {
                         if to_dispatch.len() >= max_batch {
@@ -422,11 +421,11 @@ impl ExtentNode {
                         }
                     });
                     let outcomes = futures_util::future::join_all(futs).await;
-                    let after = tokio::time::Instant::now();
+                    let after = Instant::now();
 
                     for (stream_id, epoch, stalled_addrs, outcome) in outcomes {
                         match outcome {
-                            Some((new_epoch, common::types::HealReplicaAction::Healed)) => {
+                            Some((new_epoch, HealReplicaAction::Healed)) => {
                                 heal_store
                                     .metrics
                                     .secondary_heals_ok_total
@@ -445,7 +444,7 @@ impl ExtentNode {
                             }
                             Some((
                                 new_epoch,
-                                common::types::HealReplicaAction::SkippedStaleEpoch,
+                                HealReplicaAction::SkippedStaleEpoch,
                             )) => {
                                 if new_epoch.0 > epoch.0 {
                                     // SM authoritatively confirmed `epoch` is superseded
@@ -475,7 +474,7 @@ impl ExtentNode {
                                     );
                                 }
                             }
-                            Some((_, common::types::HealReplicaAction::SkippedNoSpare)) | None => {
+                            Some((_, HealReplicaAction::SkippedNoSpare)) | None => {
                                 let next_backoff = match backoff_map.get(&stream_id) {
                                     Some(&(prev_epoch, _, prev_backoff)) if prev_epoch == epoch => {
                                         (prev_backoff * 2).min(MAX_HEAL_BACKOFF)
@@ -561,12 +560,11 @@ impl ExtentNode {
         //    SealExtentNodePrepare / SealExtentNodeCommit RPCs. Because SM bounds
         //    each IsolateNode RPC pass to 5s on dense nodes, loop until all evacuable
         //    active streams have moved or `shutdown_isolate_timeout` expires.
-        let isolate_deadline = tokio::time::Instant::now() + self.shutdown_isolate_timeout;
+        let isolate_deadline = Instant::now() + self.shutdown_isolate_timeout;
         if !self.shutdown_isolate_timeout.is_zero() {
             let mut pass = 0usize;
             loop {
-                let remaining =
-                    isolate_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = isolate_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
@@ -596,12 +594,12 @@ impl ExtentNode {
         //    arrive once ingress closes (R2-1).
         self.store.reject_new_seal_prepares();
         if self.store.has_active_seal_prepares() || self.store.has_seal_flush_pending() {
-            let now = tokio::time::Instant::now();
+            let now = Instant::now();
             let remaining = isolate_deadline.saturating_duration_since(now);
             let grace = remaining.clamp(Duration::from_millis(500), Duration::from_secs(2));
             let commit_wait_deadline = now + grace;
             while (self.store.has_active_seal_prepares() || self.store.has_seal_flush_pending())
-                && tokio::time::Instant::now() < commit_wait_deadline
+                && Instant::now() < commit_wait_deadline
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -638,7 +636,7 @@ impl ExtentNode {
             self.store
                 .promote_standalone_pending_seal_flushes_for_shutdown(),
         );
-        let update_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let update_deadline = Instant::now() + Duration::from_secs(5);
         if !shutdown_updates.is_empty()
             && !self
                 .store
@@ -650,8 +648,7 @@ impl ExtentNode {
             );
         }
         self.store.reconcile_unflushed_extents();
-        let remaining_update_wait =
-            update_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining_update_wait = update_deadline.saturating_duration_since(Instant::now());
         if !self
             .stream_manager_client
             .flush_pending_updates(remaining_update_wait.max(Duration::from_secs(2)))
@@ -669,7 +666,7 @@ impl ExtentNode {
         //    `flush_rx`, then pass the SAME `flush_deadline` into `s3_flusher` so
         //    enqueue + drain share ONE bounded `shutdown_flush_timeout` budget (P2-2).
         let flush_deadline =
-            tokio::time::Instant::now() + self.shutdown_flush_timeout.max(Duration::from_secs(5));
+            Instant::now() + self.shutdown_flush_timeout.max(Duration::from_secs(5));
         self.store
             .enqueue_all_authorized_flushes_for_shutdown(flush_deadline)
             .await;
