@@ -126,6 +126,59 @@ impl Stream {
         Offset(quorum_end)
     }
 
+    /// Compute quorum-committed exclusive tail offset (HWM) from pre-snapshotted
+    /// `(local_max, epoch_start)` without re-acquiring `self.inner.read()`.
+    #[inline]
+    pub(crate) fn quorum_committed_offset_from_snapshot(
+        &self,
+        epoch: Epoch,
+        standalone: bool,
+        local_max: u64,
+        epoch_start: u64,
+    ) -> Offset {
+        if standalone {
+            return Offset(local_max);
+        }
+        let quorum_end = self
+            .ack_queue
+            .get()
+            .and_then(|aq| aq.committed_end_offset(epoch))
+            .map(|q| q.min(local_max))
+            .unwrap_or_else(|| epoch_start.min(local_max));
+        Offset(quorum_end)
+    }
+
+    /// Snapshot stream-level read state and clone the target `Extent` handle under
+    /// a **single** short `self.inner.read()` lock so callers can drop the lock
+    /// before performing lock-free index lookup and arena scanning.
+    #[inline]
+    pub(crate) fn snapshot_for_read(
+        &self,
+        extent_id: ExtentId,
+        cur_epoch: Epoch,
+        need_cur_epoch_start: bool,
+    ) -> (u64, u64, Option<Extent>, Option<EvictedExtentMeta>) {
+        let inner = self.inner.read();
+        let local_max = inner.max_end_offset().0;
+        let extent = inner.find_extent(extent_id).cloned();
+        let cur_epoch_start = if need_cur_epoch_start {
+            inner
+                .extents
+                .iter()
+                .find(|e| e.epoch == cur_epoch)
+                .map(|e| e.start_offset.0)
+                .unwrap_or(inner.latest_evicted_end_offset)
+        } else {
+            0
+        };
+        let evicted = if extent.is_none() {
+            inner.evicted_extents.get(&extent_id).copied()
+        } else {
+            None
+        };
+        (local_max, cur_epoch_start, extent, evicted)
+    }
+
     /// Closure-based access to an extent by ID. Returns `None` if the extent
     /// does not exist; otherwise applies `f` to the extent and returns `Some(R)`.
     ///

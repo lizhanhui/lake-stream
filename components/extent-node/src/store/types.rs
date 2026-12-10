@@ -113,3 +113,51 @@ pub(crate) struct AppendJob {
     /// `None` in test mode (no client connection).
     pub response_tx: Option<Sender<Frame>>,
 }
+
+const ROLE_LOCK_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct CachePaddedRwLock(parking_lot::RwLock<()>);
+
+/// Read-mostly thread-sharded RwLock for `role_transition`.
+///
+/// Hot-path readers acquire only their thread-local cache-line-aligned shard
+/// (`read_recursive`, zero cross-core cache-line contention even when all worker
+/// threads hammer the same stream). Cold writers (`RegisterExtent`, `Seal`,
+/// `ForwardInitExtent`, `Shutdown`) acquire all shards in ascending index order.
+pub(crate) struct ShardedRwLock {
+    shards: [CachePaddedRwLock; ROLE_LOCK_SHARDS],
+}
+
+pub(crate) struct ShardedRwLockWriteGuard<'a> {
+    _guards: [parking_lot::RwLockWriteGuard<'a, ()>; ROLE_LOCK_SHARDS],
+}
+
+impl ShardedRwLock {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePaddedRwLock(parking_lot::RwLock::new(()))),
+        }
+    }
+
+    #[inline(always)]
+    fn shard_index() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (ROLE_LOCK_SHARDS - 1);
+        }
+        SHARD.with(|&idx| idx)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.shards[Self::shard_index()].0.read()
+    }
+
+    pub(crate) fn write(&self) -> ShardedRwLockWriteGuard<'_> {
+        ShardedRwLockWriteGuard {
+            _guards: std::array::from_fn(|i| self.shards[i].0.write()),
+        }
+    }
+}

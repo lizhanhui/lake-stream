@@ -116,8 +116,8 @@ impl ExtentNodeStore {
             // can exist before ReplicaInfo is published when ForwardInitExtent wins
             // the race with RegisterExtent; that state is a lazy Secondary, not a
             // standalone Primary.
-            let replica = self.primary_replica_at(stream_id, epoch);
-            if replica.is_none() {
+            let _transition = self.role_transition.read();
+            let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
                 let extent_id = self
                     .replicas
                     .pin()
@@ -129,7 +129,7 @@ impl ExtentNodeStore {
                     "this extent node is not the stream primary",
                     extent_id,
                 ));
-            }
+            };
 
             let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
             let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
@@ -139,8 +139,9 @@ impl ExtentNodeStore {
                     stream.in_flight().fetch_sub(1, Ordering::Release);
                     return None;
                 }
+                let request_id = frame.request_id();
                 let job = AppendJob {
-                    request_id: frame.request_id(),
+                    request_id,
                     stream_id,
                     epoch,
                     entry_count: batch_entry_count,
@@ -148,7 +149,7 @@ impl ExtentNodeStore {
                     timestamp_ms: single_timestamp_ms,
                     sequence: single_sequence,
                     sequences: batch_sequences,
-                    payload: frame.payload.clone().unwrap_or_default(),
+                    payload: frame.payload.unwrap_or_default(),
                     response_tx: response_tx.cloned(),
                 };
                 let _ = stream.job_tx().send(job);
@@ -179,11 +180,12 @@ impl ExtentNodeStore {
                     0,
                 )
             } else {
-                let payload = frame.payload.clone().unwrap_or_default();
                 let request_id = frame.request_id();
-                let (own_result, extent_full) = if batch_entry_count > 0 {
-                    self.do_append_raw_batch_and_respond(
+                let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
+                    let payload = frame.payload.unwrap_or_default();
+                    let (res, full) = self.do_append_raw_batch_and_respond_with_replica(
                         stream,
+                        &replica,
                         request_id,
                         stream_id,
                         epoch,
@@ -191,28 +193,55 @@ impl ExtentNodeStore {
                         &batch_sequences,
                         payload.clone(),
                         response_tx.cloned(),
-                    )
+                    );
+                    (res, full, if full { payload } else { Bytes::new() })
                 } else {
-                    self.do_append_and_respond(
+                    let (res, full) = self.do_append_and_respond_with_replica(
                         stream,
+                        &replica,
                         request_id,
                         stream_id,
                         epoch,
                         single_offset_span,
                         single_timestamp_ms,
                         single_sequence,
-                        payload.clone(),
-                        response_tx.cloned(),
+                        frame.payload.as_ref(),
+                        response_tx,
+                    );
+                    (
+                        res,
+                        full,
+                        if full {
+                            frame.payload.unwrap_or_default()
+                        } else {
+                            Bytes::new()
+                        },
                     )
                 };
                 if extent_full {
                     // Don't decrement in_flight — we're still the leader.
                     // Will decrement after seal+create+retry below.
-                    (epoch, own_result, true, 0, false, None, payload, request_id)
+                    (
+                        epoch,
+                        own_result,
+                        true,
+                        0,
+                        false,
+                        None,
+                        retry_payload,
+                        request_id,
+                    )
                 } else {
                     let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                     (
-                        epoch, own_result, false, remaining, false, None, payload, request_id,
+                        epoch,
+                        own_result,
+                        false,
+                        remaining,
+                        false,
+                        None,
+                        Bytes::new(),
+                        request_id,
                     )
                 }
             }
@@ -423,6 +452,52 @@ impl ExtentNodeStore {
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
+        let _transition = self.role_transition.read();
+        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::NotPrimary,
+                "this extent node is not the stream primary",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        };
+        self.do_append_and_respond_with_replica(
+            stream,
+            &replica,
+            request_id,
+            stream_id,
+            epoch,
+            offset_span,
+            req_timestamp_ms,
+            sequence,
+            Some(&payload),
+            response_tx.as_ref(),
+        )
+    }
+
+    /// Inner fast-path append when caller already holds `self.role_transition.read()`
+    /// and has validated `replica` for `(stream_id, epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn do_append_and_respond_with_replica(
+        &self,
+        stream: &Stream,
+        replica: &crate::store::ReplicaInfo,
+        request_id: u32,
+        stream_id: StreamId,
+        epoch: Epoch,
+        offset_span: u32,
+        req_timestamp_ms: u64,
+        sequence: EntrySequence,
+        payload: Option<&Bytes>,
+        response_tx: Option<&Sender<Frame>>,
+    ) -> (Option<Frame>, bool) {
         if offset_span == 0 {
             let err = Frame::append_ack_error(
                 request_id,
@@ -438,28 +513,6 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
-
-        let _transition = self.role_transition.read().unwrap();
-        let replica = self.primary_replica_at(stream_id, epoch);
-        let replica = match replica {
-            Some(ri) => ri,
-            replica => {
-                let extent_id = replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
-                let err = Frame::append_ack_error(
-                    request_id,
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    ErrorCode::NotPrimary,
-                    "this extent node is not the stream primary",
-                );
-                if let Some(tx) = response_tx {
-                    let _ = tx.try_send(err);
-                    return (None, false);
-                }
-                return (Some(err), false);
-            }
-        };
 
         let ts_type = stream.timestamp_type();
         let trim_offset = stream.trim_offset();
@@ -521,7 +574,7 @@ impl ExtentNodeStore {
                         }
                         return (Some(ack), false);
                     }
-                    if let Some(ref resp_tx) = response_tx {
+                    if let Some(resp_tx) = response_tx {
                         let aq = stream.init_ack_queue(
                             epoch,
                             replica.required_secondary_acks(),
@@ -555,8 +608,9 @@ impl ExtentNodeStore {
             }
         }
 
-        let payload_len = payload.len();
-        let (_, max_cap, _) = stream.capacity_bounds();
+        let payload_slice: &[u8] = payload.map_or(&[], Bytes::as_ref);
+        let payload_len = payload_slice.len();
+        let max_cap = stream.max_extent_capacity();
         if max_cap > 0
             && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
         {
@@ -574,7 +628,6 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
-        let payload_for_forward = payload.clone();
         let timestamp_ms = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => {
@@ -585,16 +638,13 @@ impl ExtentNodeStore {
 
         // Write locally via single-writer append on the active extent.
         let (append_result, extent_id) =
-            match stream.try_append_active(payload, offset_span, timestamp_ms) {
+            match stream.try_append_active(payload_slice, offset_span, timestamp_ms) {
                 Ok(r) => r,
                 Err(StorageError::ExtentImmutable { extent_id, .. }) => {
                     if stream.has_deferred_successor()
                         && self.try_resume_deferred_successor_on_stream(stream_id, stream)
-                        && let Ok(r) = stream.try_append_active(
-                            payload_for_forward.clone(),
-                            offset_span,
-                            timestamp_ms,
-                        )
+                        && let Ok(r) =
+                            stream.try_append_active(payload_slice, offset_span, timestamp_ms)
                     {
                         r
                     } else {
@@ -644,10 +694,7 @@ impl ExtentNodeStore {
             );
         }
 
-        // Update metrics counters.
-        self.append_count.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written
-            .fetch_add(payload_len as u64, Ordering::Relaxed);
+        // Update metrics counters (heartbeat deltas are derived from cumulative totals).
         self.metrics
             .primary_appends_total
             .fetch_add(1, Ordering::Relaxed);
@@ -678,7 +725,7 @@ impl ExtentNodeStore {
         } else {
             // Enqueue PendingAck BEFORE pushing Forward so Secondary's Watermark
             // can never race ahead of `aq.enqueue()` and leave PendingAck stranded.
-            if let Some(ref resp_tx) = response_tx {
+            if let Some(resp_tx) = response_tx {
                 let aq = stream.init_ack_queue(
                     epoch,
                     replica.required_secondary_acks(),
@@ -713,7 +760,7 @@ impl ExtentNodeStore {
                         timestamp_ms: append_result.timestamp_ms,
                         sequence,
                     },
-                    Some(payload_for_forward),
+                    Some(payload.cloned().unwrap_or_default()),
                 );
                 self.send_forward_with_init(stream, forward_frame);
             }

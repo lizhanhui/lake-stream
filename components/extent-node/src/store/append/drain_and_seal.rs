@@ -1,13 +1,18 @@
 use std::sync::atomic::Ordering;
 
-use common::types::{Epoch, ErrorCode, ExtentId, StorageClass, StreamId};
+use bytes::Bytes;
+use common::errors::StorageError;
+use common::types::{
+    EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StorageClass, StreamId, TimestampType,
+};
+use fastant::Instant;
 use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 
-use crate::ack_queue::PendingSealBarrier;
-use crate::producer_state::unix_now_ms;
-use crate::store::{AppendJob, ExtentNodeStore, ExtentUpdate};
+use crate::ack_queue::{PendingAck, PendingSealBarrier};
+use crate::producer_state::{SequenceCheck, unix_now_ms};
+use crate::store::{AppendJob, ExtentNodeStore, ExtentUpdate, ReplicaInfo};
 use crate::stream::{SealOutcome, SealReason, Stream, jittered_threshold};
 
 impl ExtentNodeStore {
@@ -72,15 +77,100 @@ impl ExtentNodeStore {
 
                 // Process jobs starting from `cursor` (scoped pin guard).
                 {
+                    let _transition = self.role_transition.read();
                     let guard = self.streams.pin();
                     let stream = match guard.get(&stream_id) {
                         Some(s) => s,
                         None => break,
                     };
-                    for (offset, job) in batch[cursor..].iter().enumerate() {
+                    let mut idx = cursor;
+                    while idx < batch_len {
+                        let job = &batch[idx];
+                        if job.entry_count == 0 && job.offset_span > 0 {
+                            let run_epoch = job.epoch;
+                            let mut run_end = idx + 1;
+                            while run_end < batch_len
+                                && batch[run_end].entry_count == 0
+                                && batch[run_end].offset_span > 0
+                                && batch[run_end].epoch == run_epoch
+                            {
+                                run_end += 1;
+                            }
+                            if let Some(replica) = self.primary_replica_at(stream_id, run_epoch) {
+                                let full_offset = self.drain_single_append_run(
+                                    stream,
+                                    &replica,
+                                    stream_id,
+                                    run_epoch,
+                                    &batch[idx..run_end],
+                                );
+                                if let Some(rel_full) = full_offset {
+                                    let abs_full = idx + rel_full;
+                                    if just_sealed && abs_full == cursor {
+                                        let ff = &batch[abs_full];
+                                        let err = Frame::append_ack_error(
+                                            ff.request_id,
+                                            ff.stream_id,
+                                            ff.epoch,
+                                            ExtentId(0),
+                                            ErrorCode::PayloadTooLarge,
+                                            "payload exceeds extent capacity after seal and retry",
+                                        );
+                                        if let Some(ref tx) = ff.response_tx {
+                                            let _ = tx.try_send(err);
+                                        }
+                                        cursor = abs_full + 1;
+                                        idx = cursor;
+                                        just_sealed = false;
+                                        continue;
+                                    }
+                                    extent_full_at = Some(abs_full);
+                                    break;
+                                }
+                                idx = run_end;
+                                just_sealed = false;
+                                continue;
+                            } else {
+                                for failed in &batch[idx..run_end] {
+                                    let err = Frame::append_ack_error(
+                                        failed.request_id,
+                                        failed.stream_id,
+                                        failed.epoch,
+                                        ExtentId(0),
+                                        ErrorCode::NotPrimary,
+                                        "this extent node is not the stream primary",
+                                    );
+                                    if let Some(ref tx) = failed.response_tx {
+                                        let _ = tx.try_send(err);
+                                    }
+                                }
+                                idx = run_end;
+                                just_sealed = false;
+                                continue;
+                            }
+                        }
+
+                        let Some(replica) = self.primary_replica_at(stream_id, job.epoch) else {
+                            let err = Frame::append_ack_error(
+                                job.request_id,
+                                job.stream_id,
+                                job.epoch,
+                                ExtentId(0),
+                                ErrorCode::NotPrimary,
+                                "this extent node is not the stream primary",
+                            );
+                            if let Some(ref tx) = job.response_tx {
+                                let _ = tx.try_send(err);
+                            }
+                            idx += 1;
+                            just_sealed = false;
+                            continue;
+                        };
+
                         let (_, extent_full) = if job.entry_count > 0 {
-                            self.do_append_raw_batch_and_respond(
+                            self.do_append_raw_batch_and_respond_with_replica(
                                 stream,
+                                &replica,
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
@@ -90,23 +180,24 @@ impl ExtentNodeStore {
                                 job.response_tx.clone(),
                             )
                         } else {
-                            self.do_append_and_respond(
+                            self.do_append_and_respond_with_replica(
                                 stream,
+                                &replica,
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
                                 job.offset_span,
                                 job.timestamp_ms,
                                 job.sequence,
-                                job.payload.clone(),
-                                job.response_tx.clone(),
+                                Some(&job.payload),
+                                job.response_tx.as_ref(),
                             )
                         };
                         if extent_full {
-                            if just_sealed && offset == 0 {
+                            if just_sealed && idx == cursor {
                                 if job.entry_count > 1 {
                                     // Will handle via split fallback outside pin guard.
-                                    extent_full_at = Some(cursor + offset);
+                                    extent_full_at = Some(idx);
                                     break;
                                 }
                                 // Still full immediately after seal+create: payload
@@ -123,13 +214,15 @@ impl ExtentNodeStore {
                                 if let Some(ref tx) = job.response_tx {
                                     let _ = tx.try_send(err);
                                 }
-                                cursor += 1;
+                                cursor = idx + 1;
+                                idx = cursor;
                                 just_sealed = false;
                                 continue;
                             }
-                            extent_full_at = Some(cursor + offset);
+                            extent_full_at = Some(idx);
                             break;
                         }
+                        idx += 1;
                         just_sealed = false;
                     }
                 }
@@ -223,6 +316,389 @@ impl ExtentNodeStore {
         notifications
     }
 
+    /// Process a contiguous run of same-epoch single-`Append` follower jobs under
+    /// one `stream.with_mutable_extent`, one `LogAppendTime` sample, one deferred
+    /// frontier publish, and (for RF >= 2) one coalesced zero-copy `ForwardBatch`.
+    ///
+    /// Returns `Some(rel_idx)` if `jobs[rel_idx]` hit `ExtentFull` (all preceding
+    /// jobs in `0..rel_idx` have been published, forwarded, and ACKed).
+    fn drain_single_append_run(
+        &self,
+        stream: &Stream,
+        replica: &ReplicaInfo,
+        stream_id: StreamId,
+        epoch: Epoch,
+        jobs: &[AppendJob],
+    ) -> Option<usize> {
+        if stream.has_deferred_successor() {
+            let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
+        }
+        let max_cap = stream.max_extent_capacity();
+        let ts_type = stream.timestamp_type();
+        let trim_offset = stream.trim_offset();
+        let log_append_ts = match ts_type {
+            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
+            TimestampType::CreateTime => 0,
+        };
+        let any_seq_enabled = jobs.iter().any(|j| j.sequence.is_enabled());
+        let now_ms = if any_seq_enabled { unix_now_ms() } else { 0 };
+        let is_standalone = replica.is_standalone();
+        let (sealed_err_code, sealed_err_msg) = self.classify_immutable_append_error(stream);
+
+        struct CommittedJob {
+            job_idx: usize,
+            offset: Offset,
+            offset_span: u32,
+            byte_pos: u64,
+            timestamp_ms: u64,
+            payload_len: usize,
+            extent_id: ExtentId,
+            sequence: EntrySequence,
+        }
+        enum DeferredJobEvent {
+            Error {
+                job_idx: usize,
+                frame: Box<Frame>,
+            },
+            Duplicate {
+                job_idx: usize,
+                extent_id: ExtentId,
+                base_offset: u64,
+                last_offset: u64,
+                offset_span: u32,
+                timestamp_ms: u64,
+            },
+        }
+
+        let mut committed: SmallVec<[CommittedJob; 32]> = SmallVec::with_capacity(jobs.len());
+        let mut deferred_events: SmallVec<[DeferredJobEvent; 4]> = SmallVec::new();
+        let mut full_at: Option<usize> = None;
+        let mut batch_total_span = 0u32;
+        let mut batch_arena_slice: Option<Bytes> = None;
+
+        let active_res = stream.with_mutable_extent(|writer| {
+            let eid = writer.id;
+            let mut deferred = writer.begin_deferred_batch();
+
+            for (job_idx, job) in jobs.iter().enumerate() {
+                let payload_len = job.payload.len();
+
+                if job.sequence.is_enabled() {
+                    match stream.check_producer_sequence(
+                        job.sequence,
+                        job.offset_span,
+                        now_ms,
+                        self.producer_id_expiration_ms,
+                    ) {
+                        SequenceCheck::Reject { code, message } => {
+                            deferred_events.push(DeferredJobEvent::Error {
+                                job_idx,
+                                frame: Box::new(Frame::append_ack_error_with_trim(
+                                    job.request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    code,
+                                    trim_offset,
+                                    &message,
+                                )),
+                            });
+                            continue;
+                        }
+                        SequenceCheck::Duplicate(meta) => {
+                            self.metrics
+                                .idempotent_duplicates_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            deferred_events.push(DeferredJobEvent::Duplicate {
+                                job_idx,
+                                extent_id: eid,
+                                base_offset: meta.base_offset,
+                                last_offset: meta.last_offset(),
+                                offset_span: meta.offset_span,
+                                timestamp_ms: meta.timestamp_ms,
+                            });
+                            continue;
+                        }
+                        SequenceCheck::NonIdempotent
+                        | SequenceCheck::AcceptNew
+                        | SequenceCheck::AcceptNext
+                        | SequenceCheck::AcceptEpochBump => {}
+                    }
+                }
+
+                if max_cap > 0
+                    && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len)
+                        > max_cap as usize
+                {
+                    deferred_events.push(DeferredJobEvent::Error {
+                        job_idx,
+                        frame: Box::new(Frame::append_ack_error(
+                            job.request_id,
+                            stream_id,
+                            epoch,
+                            ExtentId(0),
+                            ErrorCode::PayloadTooLarge,
+                            "payload exceeds max_extent_capacity",
+                        )),
+                    });
+                    continue;
+                }
+
+                let effective_ts = match ts_type {
+                    TimestampType::LogAppendTime => log_append_ts,
+                    TimestampType::CreateTime => {
+                        stream.raise_timestamp_floor(job.timestamp_ms);
+                        job.timestamp_ms
+                    }
+                };
+
+                match writer.append_entry_deferred(
+                    &mut deferred,
+                    job.payload.as_ref(),
+                    job.offset_span,
+                    effective_ts,
+                ) {
+                    Ok(result) => {
+                        if job.sequence.is_enabled() {
+                            stream.record_producer_committed(
+                                job.sequence,
+                                result.offset.0,
+                                result.offset_span,
+                                result.timestamp_ms,
+                                now_ms,
+                                self.producer_id_expiration_ms,
+                            );
+                        }
+                        batch_total_span = batch_total_span.saturating_add(result.offset_span);
+                        committed.push(CommittedJob {
+                            job_idx,
+                            offset: result.offset,
+                            offset_span: result.offset_span,
+                            byte_pos: result.byte_pos,
+                            timestamp_ms: result.timestamp_ms,
+                            payload_len,
+                            extent_id: eid,
+                            sequence: job.sequence,
+                        });
+                    }
+                    Err(StorageError::ExtentFull { .. }) => {
+                        full_at = Some(job_idx);
+                        break;
+                    }
+                    Err(StorageError::ExtentImmutable { extent_id, .. }) => {
+                        deferred_events.push(DeferredJobEvent::Error {
+                            job_idx,
+                            frame: Box::new(Frame::append_ack_error(
+                                job.request_id,
+                                stream_id,
+                                epoch,
+                                extent_id,
+                                sealed_err_code,
+                                sealed_err_msg,
+                            )),
+                        });
+                    }
+                    Err(e) => {
+                        deferred_events.push(DeferredJobEvent::Error {
+                            job_idx,
+                            frame: Box::new(Frame::append_ack_error(
+                                job.request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::InternalError,
+                                &e.to_string(),
+                            )),
+                        });
+                    }
+                }
+            }
+
+            writer.publish_deferred(deferred);
+            if !is_standalone && !committed.is_empty() {
+                let first_bp = committed[0].byte_pos;
+                let last = committed.last().unwrap();
+                let end_bp = last.byte_pos
+                    + crate::extent::ENTRY_HEADER_SIZE as u64
+                    + last.payload_len as u64;
+                batch_arena_slice = Some(writer.committed_slice(first_bp, end_bp));
+            }
+        });
+
+        if let Err(e) = active_res {
+            let msg = e.to_string();
+            for job in jobs {
+                if let Some(ref tx) = job.response_tx {
+                    let err = Frame::append_ack_error(
+                        job.request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::InternalError,
+                        &msg,
+                    );
+                    let _ = tx.try_send(err);
+                }
+            }
+            return None;
+        }
+
+        // Deliver deferred errors and duplicate ACKs outside `self.writers`.
+        for ev in deferred_events {
+            match ev {
+                DeferredJobEvent::Error { job_idx, frame } => {
+                    if let Some(ref tx) = jobs[job_idx].response_tx {
+                        let _ = tx.try_send(*frame);
+                    }
+                }
+                DeferredJobEvent::Duplicate {
+                    job_idx,
+                    extent_id,
+                    base_offset,
+                    last_offset,
+                    offset_span,
+                    timestamp_ms,
+                } => {
+                    let job = &jobs[job_idx];
+                    let already_quorum = is_standalone
+                        || stream.quorum_committed_offset(epoch, false).0 > last_offset;
+                    if already_quorum {
+                        if let Some(ref tx) = job.response_tx {
+                            let ack = Frame::new(
+                                VariableHeader::AppendAck {
+                                    request_id: job.request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id,
+                                    offset: Offset(base_offset),
+                                    offset_span,
+                                    timestamp_ms,
+                                    trim_offset,
+                                },
+                                None,
+                            );
+                            let _ = tx.try_send(ack);
+                        }
+                    } else if let Some(ref resp_tx) = job.response_tx {
+                        let aq = stream.init_ack_queue(
+                            epoch,
+                            replica.required_secondary_acks(),
+                            self.replication_timeout,
+                        );
+                        aq.enqueue(PendingAck {
+                            request_id: job.request_id,
+                            stream_id,
+                            response_tx: resp_tx.clone(),
+                            assigned_offset: last_offset,
+                            override_base_offset: Some(base_offset),
+                            entry_count: 0,
+                            offset_span,
+                            timestamp_ms,
+                            timestamp_type: ts_type,
+                            trim_offset,
+                            extent_id,
+                            epoch,
+                            created_at: Instant::now(),
+                        });
+                        let mut inner = aq.lock_inner();
+                        inner.receive_pending();
+                        inner.drain_quorum();
+                    }
+                }
+            }
+        }
+
+        if !committed.is_empty() {
+            let total_bytes: u64 = committed.iter().map(|c| c.payload_len as u64).sum();
+            self.metrics
+                .primary_appends_total
+                .fetch_add(committed.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .primary_append_bytes_total
+                .fetch_add(total_bytes, Ordering::Relaxed);
+
+            if is_standalone {
+                for entry in &committed {
+                    let job = &jobs[entry.job_idx];
+                    if let Some(ref tx) = job.response_tx {
+                        let ack = Frame::new(
+                            VariableHeader::AppendAck {
+                                request_id: job.request_id,
+                                stream_id,
+                                epoch,
+                                extent_id: entry.extent_id,
+                                offset: entry.offset,
+                                offset_span: entry.offset_span,
+                                timestamp_ms: entry.timestamp_ms,
+                                trim_offset,
+                            },
+                            None,
+                        );
+                        let _ = tx.try_send(ack);
+                    }
+                }
+            } else {
+                let mut aq_opt = None;
+                let now = Instant::now();
+                for entry in &committed {
+                    let job = &jobs[entry.job_idx];
+                    if let Some(ref resp_tx) = job.response_tx {
+                        let aq = aq_opt.get_or_insert_with(|| {
+                            stream.init_ack_queue(
+                                epoch,
+                                replica.required_secondary_acks(),
+                                self.replication_timeout,
+                            )
+                        });
+                        aq.enqueue(PendingAck {
+                            request_id: job.request_id,
+                            stream_id,
+                            response_tx: resp_tx.clone(),
+                            assigned_offset: entry.offset.0 + (entry.offset_span - 1) as u64,
+                            override_base_offset: None,
+                            entry_count: 0,
+                            offset_span: entry.offset_span,
+                            timestamp_ms: entry.timestamp_ms,
+                            timestamp_type: ts_type,
+                            trim_offset,
+                            extent_id: entry.extent_id,
+                            epoch,
+                            created_at: now,
+                        });
+                    }
+                }
+                if stream.has_secondaries() {
+                    let batch_extent_id = committed[0].extent_id;
+                    let fwd_seqs = if committed.iter().any(|e| e.sequence.is_enabled()) {
+                        committed.iter().map(|e| e.sequence).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let forward_batch = Frame::new(
+                        VariableHeader::ForwardBatch {
+                            stream_id,
+                            extent_id: batch_extent_id,
+                            epoch,
+                            start_offset: committed[0].offset,
+                            start_byte_pos: committed[0].byte_pos,
+                            entry_count: committed.len() as u32,
+                            offset_span: batch_total_span,
+                            sequences: fwd_seqs,
+                        },
+                        batch_arena_slice,
+                    );
+                    stream.send_forward_batch_with_init(
+                        batch_extent_id,
+                        epoch,
+                        std::iter::once(forward_batch),
+                    );
+                }
+            }
+        }
+
+        full_at
+    }
+
     /// Seal the active extent and create a new one.
     ///
     /// Acquires write lock on the stream's inner RwLock. Returns the seal outcome:
@@ -231,7 +707,7 @@ impl ExtentNodeStore {
     ///   memory budget prevented creating a successor,
     /// - `Skipped` if not eligible or a discretionary tick seal was deferred.
     pub(crate) fn seal_and_create(&self, stream_id: StreamId, reason: SealReason) -> SealOutcome {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         if let Some(stream) = self.streams.pin().get(&stream_id) {
             if stream.is_epoch_sealed(stream.epoch()) {
                 return SealOutcome::Skipped;
@@ -304,7 +780,7 @@ impl ExtentNodeStore {
     /// `ExtentFull`. Returns `true` if a successor extent was created and
     /// reported to StreamManager.
     pub(crate) fn try_resume_deferred_successor(&self, stream_id: StreamId) -> bool {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return false;
@@ -316,7 +792,7 @@ impl ExtentNodeStore {
     /// this ExtentNode waiting in `deferred_successor` after an S3 flush frees
     /// shared node-wide `ArenaBudget`.
     pub(crate) fn try_resume_deferred_successors_after_flush(&self, preferred_stream_id: StreamId) {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         if let Some(stream) = guard.get(&preferred_stream_id) {
             let _ = self.try_resume_deferred_successor_on_stream(preferred_stream_id, stream);
@@ -446,7 +922,7 @@ impl ExtentNodeStore {
     ///   immediately if watermarks already cover `end_offset`).
     pub(super) fn gate_seal_on_quorum(&self, barrier: PendingSealBarrier) {
         let ready = {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let Some(replica) = self.primary_replica_at(barrier.stream_id, barrier.epoch) else {
                 return;
             };
@@ -479,7 +955,7 @@ impl ExtentNodeStore {
     /// is absent (standalone EN unit tests), marks `FLAG_SM_SEAL_ACKED` and enqueues
     /// the S3 flush directly.
     pub(crate) fn complete_quorum_seal(&self, barrier: PendingSealBarrier) {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         if self
             .primary_replica_at(barrier.stream_id, barrier.epoch)
             .is_none()
@@ -545,7 +1021,7 @@ impl ExtentNodeStore {
         end_offset: u64,
         epoch: Epoch,
     ) {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         if self.primary_replica_at(stream_id, epoch).is_none() {
             return;
         }
@@ -605,7 +1081,7 @@ impl ExtentNodeStore {
     ///
     /// Fire-and-forget: the secondary defers verification via `try_verify_checksum()`.
     pub(crate) fn send_forward_checksum(&self, stream_id: StreamId, sealed_extent_id: ExtentId) {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         let Some(stream) = guard.get(&stream_id) else {
             return;

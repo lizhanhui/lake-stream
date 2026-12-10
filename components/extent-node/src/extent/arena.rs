@@ -247,11 +247,12 @@ impl ArenaWriter {
         &mut self.hasher
     }
 
-    /// Write a 16-byte entry header + optional payload contiguously at `offset`,
-    /// update the incremental CRC32 hasher, and advance `written_end` with a single
-    /// bounds check.
+    /// Write a 16-byte entry header + optional payload contiguously at `offset`
+    /// and advance `written_end` with a single bounds check (without updating the
+    /// incremental CRC32 hasher — used by batched writes that hash the contiguous
+    /// written slice in a single SIMD pass).
     #[inline(always)]
-    pub(super) fn write_entry_and_hash(
+    pub(super) fn write_entry(
         &mut self,
         shared: &ArenaShared,
         offset: usize,
@@ -286,6 +287,20 @@ impl ArenaWriter {
         if end > self.written_end {
             self.written_end = end;
         }
+    }
+
+    /// Write a 16-byte entry header + optional payload contiguously at `offset`,
+    /// update the incremental CRC32 hasher, and advance `written_end` with a single
+    /// bounds check.
+    #[inline(always)]
+    pub(super) fn write_entry_and_hash(
+        &mut self,
+        shared: &ArenaShared,
+        offset: usize,
+        header: &[u8; ENTRY_HEADER_SIZE],
+        payload: &[u8],
+    ) {
+        self.write_entry(shared, offset, header, payload);
         self.hasher.update(header);
         if !payload.is_empty() {
             self.hasher.update(payload);

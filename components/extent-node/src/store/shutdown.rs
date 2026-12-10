@@ -51,7 +51,7 @@ impl ExtentNodeStore {
     /// admitted before this returns is guaranteed to be reflected in
     /// `active_seal_prepares` (R2-1).
     pub fn reject_new_seal_prepares(&self) {
-        let _transition = self.role_transition.write().unwrap();
+        let _transition = self.role_transition.write();
         self.rejecting_seal_prepare.store(true, Ordering::Release);
     }
 
@@ -83,7 +83,7 @@ impl ExtentNodeStore {
         if self.flush_tx.is_none() {
             return Vec::new();
         }
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         let mut updates = Vec::new();
         for (stream_id, stream) in guard.iter() {
@@ -127,7 +127,7 @@ impl ExtentNodeStore {
             return Vec::new();
         }
         let candidates: Vec<(StreamId, Epoch)> = {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             guard
                 .iter()
@@ -147,7 +147,7 @@ impl ExtentNodeStore {
         let mut updates = Vec::new();
         for (stream_id, epoch) in candidates {
             let outcome = {
-                let _transition = self.role_transition.read().unwrap();
+                let _transition = self.role_transition.read();
                 if self
                     .primary_replica_at(stream_id, epoch)
                     .is_none_or(|r| !r.is_standalone())
@@ -237,7 +237,7 @@ impl ExtentNodeStore {
             let deadline = tokio::time::Instant::now() + wait_budget;
             loop {
                 let any_pending = {
-                    let _transition = self.role_transition.read().unwrap();
+                    let _transition = self.role_transition.read();
                     let guard = self.streams.pin();
                     guard.iter().any(|(stream_id, stream)| {
                         let epoch = stream.epoch();
@@ -267,7 +267,7 @@ impl ExtentNodeStore {
         // stream creation so full `N = 2, RF = 2` graceful restarts cleanly transition
         // `[N, N)` to `Flushed` and reopen on restart — P1-2).
         let candidates: Vec<(StreamId, Epoch)> = {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             guard
                 .iter()
@@ -292,7 +292,7 @@ impl ExtentNodeStore {
         let mut updates = Vec::new();
         for (stream_id, epoch) in candidates {
             let (sealed_outcome, crc_finalized) = {
-                let _transition = self.role_transition.write().unwrap();
+                let _transition = self.role_transition.write();
                 if self.is_epoch_sealed(stream_id, epoch)
                     || self
                         .primary_replica_at(stream_id, epoch)
@@ -428,7 +428,7 @@ impl ExtentNodeStore {
         };
 
         let pending: Vec<FlushRequest> = {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             let mut reqs = Vec::new();
             for (stream_id, stream) in guard.iter() {

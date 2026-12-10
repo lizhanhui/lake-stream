@@ -286,8 +286,7 @@ impl ExtentNodeStore {
                             req_ts
                         }
                     };
-                    let rec_for_fwd = rec.clone();
-                    match stream.try_append_active(rec.clone(), span, effective_ts) {
+                    match stream.try_append_active(rec.as_ref(), span, effective_ts) {
                         Ok((res, eid)) => {
                             if seq.is_enabled() {
                                 stream.record_producer_committed(
@@ -300,15 +299,12 @@ impl ExtentNodeStore {
                                 );
                             }
                             max_ts = max_ts.max(res.timestamp_ms);
-                            self.append_count.fetch_add(1, Ordering::Relaxed);
-                            self.bytes_written
-                                .fetch_add(rec_for_fwd.len() as u64, Ordering::Relaxed);
                             self.metrics
                                 .primary_appends_total
                                 .fetch_add(1, Ordering::Relaxed);
                             self.metrics
                                 .primary_append_bytes_total
-                                .fetch_add(rec_for_fwd.len() as u64, Ordering::Relaxed);
+                                .fetch_add(rec.len() as u64, Ordering::Relaxed);
                             if !replica.is_standalone() {
                                 let fwd = Frame::new(
                                     VariableHeader::Forward {
@@ -321,7 +317,7 @@ impl ExtentNodeStore {
                                         timestamp_ms: res.timestamp_ms,
                                         sequence: seq,
                                     },
-                                    Some(rec_for_fwd),
+                                    Some(rec.clone()),
                                 );
                                 self.send_forward_with_init(stream, fwd);
                             }

@@ -30,7 +30,7 @@ impl Stream {
             }
             .build()
         })?;
-        writer.append_entry(payload, 1, ts)
+        writer.append_entry(payload.as_ref(), 1, ts)
     }
 
     /// Append a message to the specified extent with an explicit `timestamp_ms` (tests).
@@ -49,7 +49,7 @@ impl Stream {
             }
             .build()
         })?;
-        writer.append_entry(payload, 1, timestamp_ms)
+        writer.append_entry(payload.as_ref(), 1, timestamp_ms)
     }
 
     /// Append to the active extent (single-writer, called by stream-level leader)
@@ -59,7 +59,7 @@ impl Stream {
     /// caller should seal + create + retry.
     pub fn try_append_active(
         &self,
-        payload: Bytes,
+        payload: &[u8],
         offset_span: u32,
         timestamp_ms: u64,
     ) -> Result<(AppendResult, ExtentId), StorageError> {
@@ -302,7 +302,7 @@ impl Stream {
         byte_pos: u64,
         offset_span: u32,
         timestamp_ms: u64,
-        payload: Bytes,
+        payload: &[u8],
     ) -> Result<AppendResult, StorageError> {
         let mut writers = self.writers.lock();
         let writer = writers.find_mut(extent_id).ok_or_else(|| {
@@ -333,56 +333,16 @@ impl Stream {
         if max_entries == 0 {
             return Ok((offset, 0, 0, Bytes::new()));
         }
-        let inner = self.inner.read();
-        let extent = inner.find_extent(extent_id).ok_or_else(|| {
-            InternalSnafu {
-                message: format!("stream {}: extent {} not found", self.id, extent_id),
-            }
-            .build()
-        })?;
-
-        if extent.is_corrupt() {
-            return Err(InternalSnafu {
-                message: format!(
-                    "stream {}: extent {} failed CRC32 verification (corrupt)",
-                    self.id, extent_id
-                ),
-            }
-            .build());
-        }
-
-        let end_offset = extent.next_offset().0;
-        if let Some(sealed_end) = extent.sealed_limit_end_offset()
-            && offset.0 >= extent.start_offset.0
-            && offset.0 < sealed_end
-            && offset.0 >= end_offset
-        {
-            return Err(InternalSnafu {
-                message: format!(
-                    "stream {}: extent {} replica incomplete at offset {} (local_end={}, sealed_end={})",
-                    self.id, extent_id, offset.0, end_offset, sealed_end
-                ),
-            }
-            .build());
-        }
-        let effective_end = if max_offset > 0 {
-            end_offset.min(max_offset)
-        } else {
-            end_offset
+        let extent = {
+            let inner = self.inner.read();
+            inner.find_extent(extent_id).cloned().ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("stream {}: extent {} not found", self.id, extent_id),
+                }
+                .build()
+            })?
         };
-        if offset.0 < extent.start_offset.0 || offset.0 >= effective_end {
-            return Ok((offset, 0, 0, Bytes::new()));
-        }
-
-        let (base_offset, byte_pos) = extent.lookup_entry_floor(offset).ok_or_else(|| {
-            InternalSnafu {
-                message: format!("index lookup failed for offset {}", offset.0),
-            }
-            .build()
-        })?;
-        let (emitted, payload_bytes, slice) =
-            extent.read_wire_slice(byte_pos, base_offset, effective_end, max_entries, max_bytes);
-        Ok((base_offset, emitted, payload_bytes, slice))
+        extent.read_wire_slice_from_offset(self.id, offset, max_entries, max_offset, max_bytes)
     }
 
     /// Read up to `max_entries` entries (floor-aligned to the entry containing `offset`)
@@ -396,13 +356,15 @@ impl Stream {
         if max_entries == 0 {
             return Ok(Vec::new());
         }
-        let inner = self.inner.read();
-        let extent = inner.find_extent(extent_id).ok_or_else(|| {
-            InternalSnafu {
-                message: format!("stream {}: extent {} not found", self.id, extent_id),
-            }
-            .build()
-        })?;
+        let extent = {
+            let inner = self.inner.read();
+            inner.find_extent(extent_id).cloned().ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("stream {}: extent {} not found", self.id, extent_id),
+                }
+                .build()
+            })?
+        };
 
         if extent.is_corrupt() {
             return Err(InternalSnafu {

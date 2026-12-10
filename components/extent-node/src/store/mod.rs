@@ -9,11 +9,11 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use types::AppendJob;
+pub(crate) use types::{AppendJob, ShardedRwLock};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use common::config::{
@@ -87,8 +87,8 @@ pub struct ExtentNodeStore {
     /// absent streams so fallback seals on uninitialized Secondaries permanently
     /// fence delayed old-epoch `ForwardInitExtent` / `Forward*` frames).
     pub(crate) sealed_epochs: papaya::HashMap<StreamId, u64, IdentityBuildHasher>,
-    /// Cold transitions take write ownership; runtime mutations take read ownership.
-    pub(crate) role_transition: RwLock<()>,
+    /// Cold transitions take write ownership; runtime mutations take thread-sharded read ownership.
+    pub(crate) role_transition: ShardedRwLock,
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
     /// Initialized via `set_downstream()` after construction (OnceLock breaks circular dep).
     pub(crate) downstream: OnceLock<Arc<DownstreamPool>>,
@@ -103,11 +103,9 @@ pub struct ExtentNodeStore {
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
     /// Configurable timeout for replication quorum ACK expiry.
     pub(crate) replication_timeout: Duration,
-    // -- Metrics counters (reset on each heartbeat snapshot) --
-    /// Total appends since last snapshot (atomic, no lock needed).
-    pub(crate) append_count: AtomicU64,
-    /// Total bytes written since last snapshot (atomic, no lock needed).
-    pub(crate) bytes_written: AtomicU64,
+    // -- Heartbeat delta snapshot watermarks (updated only on heartbeat ticks) --
+    pub(crate) last_snapshot_appends: AtomicU64,
+    pub(crate) last_snapshot_bytes: AtomicU64,
     /// Monotonic counters & gauges for OTLP / Prometheus resource metrics.
     pub(crate) metrics: ExtentNodeMetrics,
     /// Channel to send sealed extent flush requests to the S3 flusher task.
@@ -154,14 +152,14 @@ impl ExtentNodeStore {
             replicas: papaya::HashMap::with_hasher(IdentityBuildHasher),
             forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
             sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            role_transition: RwLock::new(()),
+            role_transition: ShardedRwLock::new(),
             downstream: OnceLock::new(),
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
-            append_count: AtomicU64::new(0),
-            bytes_written: AtomicU64::new(0),
+            last_snapshot_appends: AtomicU64::new(0),
+            last_snapshot_bytes: AtomicU64::new(0),
             metrics: ExtentNodeMetrics::default(),
             flush_tx: None,
             s3_read_cache: S3ReadCache::default(),
@@ -435,7 +433,7 @@ impl ExtentNodeStore {
     /// still at `epoch` (race-safe if `RegisterExtent(epoch + 1)` already landed).
     /// Does not mutate extent bounds or authorize S3 flush uploads from this node.
     pub fn fence_stale_epoch(&self, stream_id: StreamId, epoch: Epoch) {
-        let _transition = self.role_transition.write().unwrap();
+        let _transition = self.role_transition.write();
         self.mark_epoch_sealed(stream_id, epoch);
         if let Some(stream) = self.streams.pin().get(&stream_id)
             && stream.epoch() == epoch
@@ -492,7 +490,7 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let epoch = stream.epoch();
             if self.is_epoch_sealed(*stream_id, epoch) {
                 continue;
@@ -518,7 +516,7 @@ impl ExtentNodeStore {
     pub fn expire_pending_acks(&self) {
         let mut urgent_timeouts: Vec<UrgentHealEvent> = Vec::new();
         {
-            let _transition = self.role_transition.read().unwrap();
+            let _transition = self.role_transition.read();
             let guard = self.streams.pin();
             for (stream_id, stream) in guard.iter() {
                 let epoch = stream.epoch();
@@ -590,7 +588,7 @@ impl ExtentNodeStore {
             // rather than holding it across the entire scan (L2), and avoid cloning
             // `replica_addrs` unless a Secondary is actually stalled (M1).
             let (epoch, num_secondaries) = {
-                let _transition = self.role_transition.read().unwrap();
+                let _transition = self.role_transition.read();
                 let epoch = stream.epoch();
                 if self.is_epoch_sealed(*stream_id, epoch) {
                     continue;
@@ -609,7 +607,7 @@ impl ExtentNodeStore {
             let stalled_indices = aq.detect_stalled_secondaries(epoch, num_secondaries, grace);
             if !stalled_indices.is_empty() {
                 let stalled_addrs: Vec<String> = {
-                    let _transition = self.role_transition.read().unwrap();
+                    let _transition = self.role_transition.read();
                     if self.is_epoch_sealed(*stream_id, epoch) {
                         continue;
                     }
@@ -646,11 +644,27 @@ impl ExtentNodeStore {
             .map(|i| i as u8)
     }
 
-    /// Snapshot current metrics and reset counters.
+    /// Snapshot current metrics delta since the previous snapshot.
     /// Returns (appends_since_last, bytes_written_since_last, active_extent_count).
     pub fn snapshot_metrics(&self) -> (u64, u64, u32) {
-        let appends = self.append_count.swap(0, Ordering::Relaxed);
-        let bytes = self.bytes_written.swap(0, Ordering::Relaxed);
+        let total_appends = self.metrics.primary_appends_total.load(Ordering::Relaxed)
+            + self.metrics.secondary_appends_total.load(Ordering::Relaxed);
+        let total_bytes = self
+            .metrics
+            .primary_append_bytes_total
+            .load(Ordering::Relaxed)
+            + self
+                .metrics
+                .secondary_append_bytes_total
+                .load(Ordering::Relaxed);
+        let prev_appends = self
+            .last_snapshot_appends
+            .swap(total_appends, Ordering::Relaxed);
+        let prev_bytes = self
+            .last_snapshot_bytes
+            .swap(total_bytes, Ordering::Relaxed);
+        let appends = total_appends.saturating_sub(prev_appends);
+        let bytes = total_bytes.saturating_sub(prev_bytes);
 
         // Count active extents: streams whose last extent is active (mutable).
         let active_count = self
@@ -802,7 +816,7 @@ impl ExtentNodeStore {
     ///    transiently full during `SealExtentNodeCommit` — `CARBON-005`), enqueuing
     ///    any not already in progress.
     pub fn reconcile_unflushed_extents(&self) {
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
             let epoch = stream.epoch();

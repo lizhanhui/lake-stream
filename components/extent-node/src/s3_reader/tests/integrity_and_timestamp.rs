@@ -361,7 +361,7 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
         };
         let mut payload = vec![b'M'; 1000];
         payload[..8].copy_from_slice(&i.to_be_bytes());
-        ext.append_entry(Bytes::from(payload), 1, ts).unwrap();
+        ext.append_entry(&payload, 1, ts).unwrap();
     }
     ext.seal(None);
 
@@ -493,16 +493,16 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     // Multi-block S3 extent with variable-stride Kafka-like RecordBatches and
     // out-of-order CreateTime timestamps across blocks.
     let mut ext = ExtentWriter::with_capacity(ExtentId(11), Offset(1000), 128 * 1024, Epoch(1));
-    let pad = |tag: &str| Bytes::from(format!("{tag}-{}", "x".repeat(400)));
+    let pad = |tag: &str| format!("{tag}-{}", "x".repeat(400)).into_bytes();
     // Block 0: [1000..1100) ts=5000 (out-of-order high!), [1100..1150) ts=1000
-    ext.append_entry(pad("b0-e0"), 100, 5000).unwrap();
-    ext.append_entry(pad("b0-e1"), 50, 1000).unwrap();
+    ext.append_entry(&pad("b0-e0"), 100, 5000).unwrap();
+    ext.append_entry(&pad("b0-e1"), 50, 1000).unwrap();
     // Block 1: [1150..1650) ts=2500, [1650..1660) ts=3000
-    ext.append_entry(pad("b1-e0"), 500, 2500).unwrap();
-    ext.append_entry(pad("b1-e1"), 10, 3000).unwrap();
+    ext.append_entry(&pad("b1-e0"), 500, 2500).unwrap();
+    ext.append_entry(&pad("b1-e1"), 10, 3000).unwrap();
     // Block 2: [1660..101660) ts=4500 (> u16::MAX span!), [101660..101670) ts=6000
-    ext.append_entry(pad("b2-e0"), 100_000, 4500).unwrap();
-    ext.append_entry(pad("b2-e1"), 10, 6000).unwrap();
+    ext.append_entry(&pad("b2-e0"), 100_000, 4500).unwrap();
+    ext.append_entry(&pad("b2-e1"), 10, 6000).unwrap();
     ext.seal(None);
 
     let end_off = ext.readable_end_offset().0;
@@ -606,7 +606,7 @@ async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() 
         5000u64, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 3000, 1000,
     ];
     for &ts in &timestamps {
-        ext.append_entry(payload.clone(), 1, ts).unwrap();
+        ext.append_entry(payload.as_ref(), 1, ts).unwrap();
     }
     ext.seal(None);
 

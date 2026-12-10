@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -8,6 +9,14 @@ use crossbeam_channel::{Receiver, Sender};
 use super::Stream;
 use crate::ack_queue::AckQueue;
 use crate::store::AppendJob;
+
+/// Process-wide `fastant` wall-clock anchor (~5 ns `rdtsc` Unix epoch ms without syscalls).
+#[inline(always)]
+fn fast_unix_now_ms() -> u64 {
+    static ANCHOR: OnceLock<fastant::Anchor> = OnceLock::new();
+    let anchor = ANCHOR.get_or_init(fastant::Anchor::new);
+    fastant::Instant::now().as_unix_nanos(anchor) / 1_000_000
+}
 
 impl Stream {
     /// Current epoch of this stream (lock-free atomic load).
@@ -20,23 +29,36 @@ impl Stream {
         self.epoch.store(epoch.0, Ordering::Release);
     }
 
+    /// Lock-free read of `max_extent_capacity` for hot-path payload bounds validation.
+    #[inline(always)]
+    pub fn max_extent_capacity(&self) -> u32 {
+        self.max_extent_capacity.load(Ordering::Acquire)
+    }
+
     /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms).
-    /// Uses atomic `fetch_max` so concurrent `raise_timestamp_floor` calls can
-    /// never be overwritten by a stale load-store pair.
+    ///
+    /// Uses `fastant` TSC wall-clock (~5 ns) and a read-mostly fast path so calls
+    /// within the same millisecond execute a single `Acquire` load (zero atomic
+    /// RMW / cache-line write) while still synchronizing via `fetch_max` whenever
+    /// the millisecond advances or `raise_timestamp_floor` raises the floor.
     #[inline]
     pub fn next_timestamp_ms(&self) -> u64 {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let prev = self.last_timestamp_ms.fetch_max(now_ms, Ordering::AcqRel);
-        now_ms.max(prev)
+        let now_ms = fast_unix_now_ms();
+        let prev = self.last_timestamp_ms.load(Ordering::Acquire);
+        if now_ms > prev {
+            let old = self.last_timestamp_ms.fetch_max(now_ms, Ordering::AcqRel);
+            now_ms.max(old)
+        } else {
+            prev
+        }
     }
 
     /// Monotonically raise the stream's `last_timestamp_ms` floor (safe from any thread).
     #[inline]
     pub fn raise_timestamp_floor(&self, floor_ms: u64) {
-        self.last_timestamp_ms.fetch_max(floor_ms, Ordering::AcqRel);
+        if floor_ms > self.last_timestamp_ms.load(Ordering::Relaxed) {
+            self.last_timestamp_ms.fetch_max(floor_ms, Ordering::AcqRel);
+        }
     }
 
     /// Current monotonic timestamp watermark on this stream.

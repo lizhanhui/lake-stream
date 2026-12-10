@@ -101,12 +101,12 @@ impl ExtentNodeStore {
                 "invalid ForwardInitExtent extent_capacity={extent_capacity} for stream={}, extent={}, epoch={} — quarantining",
                 stream_id, extent_id, epoch,
             );
-            let _transition = self.role_transition.write().unwrap();
+            let _transition = self.role_transition.write();
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
 
-        let _transition = self.role_transition.write().unwrap();
+        let _transition = self.role_transition.write();
         if self.is_epoch_sealed(stream_id, epoch) {
             warn!(
                 "ignoring ForwardInitExtent for sealed epoch: stream={}, extent={}, epoch={}",
@@ -309,7 +309,7 @@ impl ExtentNodeStore {
                 ),
                 _ => return None,
             };
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
 
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
@@ -362,7 +362,7 @@ impl ExtentNodeStore {
             byte_pos,
             offset_span,
             timestamp_ms,
-            frame.payload.clone().unwrap_or_default(),
+            frame.payload.as_deref().unwrap_or(&[]),
         );
         if replicate_result.is_ok() && sequence.is_enabled() {
             stream.record_producer_committed(
@@ -409,8 +409,6 @@ impl ExtentNodeStore {
 
         // Update metrics counters.
         let payload_len = frame.payload.as_ref().map_or(0, |p| p.len()) as u64;
-        self.append_count.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written.fetch_add(payload_len, Ordering::Relaxed);
         self.metrics
             .secondary_appends_total
             .fetch_add(1, Ordering::Relaxed);
@@ -480,7 +478,7 @@ impl ExtentNodeStore {
             _ => return None,
         };
 
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
 
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
@@ -566,10 +564,6 @@ impl ExtentNodeStore {
                         );
                     }
                 }
-                self.append_count
-                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
-                self.bytes_written
-                    .fetch_add(res.total_bytes, Ordering::Relaxed);
                 self.metrics
                     .secondary_appends_total
                     .fetch_add(res.entry_count as u64, Ordering::Relaxed);
@@ -663,7 +657,7 @@ impl ExtentNodeStore {
             _ => return None,
         };
 
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
 
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
@@ -729,10 +723,6 @@ impl ExtentNodeStore {
                         self.producer_id_expiration_ms,
                     );
                 }
-                self.append_count
-                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
-                self.bytes_written
-                    .fetch_add(res.total_bytes, Ordering::Relaxed);
                 self.metrics
                     .secondary_appends_total
                     .fetch_add(res.entry_count as u64, Ordering::Relaxed);
@@ -802,7 +792,7 @@ impl ExtentNodeStore {
                 } => (*stream_id, *extent_id, *epoch, *checksum, *committed_bytes),
                 _ => return,
             };
-        let _transition = self.role_transition.read().unwrap();
+        let _transition = self.role_transition.read();
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return;
         }

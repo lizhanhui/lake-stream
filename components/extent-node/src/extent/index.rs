@@ -36,7 +36,6 @@ pub(super) struct SparseExtentIndex {
     /// 512 KiB-apart arrays.
     entries: Box<[(AtomicU64, AtomicU64)]>,
     len: AtomicU32,
-    last_byte_pos: AtomicU32,
 }
 
 impl SparseExtentIndex {
@@ -45,7 +44,6 @@ impl SparseExtentIndex {
         Self {
             entries: zeroed_atomic_u64_pair_slice(slots),
             len: AtomicU32::new(0),
-            last_byte_pos: AtomicU32::new(0),
         }
     }
 
@@ -53,7 +51,6 @@ impl SparseExtentIndex {
     #[inline]
     pub(super) fn reset(&self) {
         self.len.store(0, Ordering::Relaxed);
-        self.last_byte_pos.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -67,61 +64,26 @@ impl SparseExtentIndex {
         self.entries.len()
     }
 
-    /// Record a committed entry into the sparse index (single-writer only).
-    ///
-    /// Inserts a new anchor when `len == 0` or `byte_pos - last_byte_pos >= 4096`,
-    /// otherwise updates the current tail span's per-span maximum `entries[len - 1].1`.
-    #[inline]
-    pub(super) fn record_entry(&self, rel_offset: u32, byte_pos: u32, timestamp_ms: u64) {
-        let len = self.len.load(Ordering::Relaxed) as usize;
-        if len == 0
-            || byte_pos.saturating_sub(self.last_byte_pos.load(Ordering::Relaxed))
-                >= INDEX_INTERVAL_BYTES
-        {
-            debug_assert!(len < self.entries.len());
-            self.entries[len]
-                .0
-                .store(pack_offset_entry(rel_offset, byte_pos), Ordering::Relaxed);
-            self.entries[len].1.store(timestamp_ms, Ordering::Relaxed);
-            self.last_byte_pos.store(byte_pos, Ordering::Relaxed);
-            self.len.store((len + 1) as u32, Ordering::Release);
-        } else {
-            let prev = self.entries[len - 1].1.load(Ordering::Relaxed);
-            if timestamp_ms > prev {
-                self.entries[len - 1]
-                    .1
-                    .store(timestamp_ms, Ordering::Release);
-            }
-        }
-    }
-
-    /// Begin a register-cached batch update of the sparse index (single-writer only).
-    /// Returns `(len, last_byte_pos, tail_span_max_ts)`.
+    /// Record one entry into a writer-cached batch update (single-writer only).
+    /// Defers both tail-span max timestamp flush and `len` `Release` publish until
+    /// [`Self::commit_batch`] (or anchor advancement).
     #[inline(always)]
-    pub(super) fn begin_batch(&self) -> (usize, u32, u64) {
-        let len = self.len.load(Ordering::Relaxed) as usize;
-        let last_bp = self.last_byte_pos.load(Ordering::Relaxed);
-        let tail_max = if len > 0 {
-            self.entries[len - 1].1.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        (len, last_bp, tail_max)
-    }
-
-    /// Record one entry into a register-cached batch update (single-writer only).
-    /// Defers the `len` `Release` publish until [`Self::commit_batch`].
-    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_entry_batched(
         &self,
         len: &mut usize,
         last_bp: &mut u32,
         tail_max: &mut u64,
+        tail_dirty: &mut bool,
         rel_offset: u32,
         byte_pos: u32,
         timestamp_ms: u64,
     ) {
         if *len == 0 || byte_pos.saturating_sub(*last_bp) >= INDEX_INTERVAL_BYTES {
+            if *tail_dirty && *len > 0 {
+                self.entries[*len - 1].1.store(*tail_max, Ordering::Relaxed);
+                *tail_dirty = false;
+            }
             debug_assert!(*len < self.entries.len());
             self.entries[*len]
                 .0
@@ -132,19 +94,56 @@ impl SparseExtentIndex {
             *len += 1;
         } else if timestamp_ms > *tail_max {
             *tail_max = timestamp_ms;
-            self.entries[*len - 1]
-                .1
-                .store(timestamp_ms, Ordering::Relaxed);
+            *tail_dirty = true;
         }
     }
 
-    /// Publish all entries recorded via [`Self::record_entry_batched`] with a single
-    /// `Release` store on `len` (plus `committed_offset` `Release` in caller).
+    /// Publish all entries recorded via [`Self::record_entry_batched`] with at most
+    /// one tail-span store and a single `Release` store on `len` (plus
+    /// `committed_offset` `Release` in caller).
     #[inline(always)]
-    pub(super) fn commit_batch(&self, orig_len: usize, new_len: usize, last_bp: u32) {
+    pub(super) fn commit_batch(
+        &self,
+        orig_len: usize,
+        new_len: usize,
+        tail_max: u64,
+        tail_dirty: bool,
+    ) {
+        if tail_dirty && new_len > 0 {
+            self.entries[new_len - 1]
+                .1
+                .store(tail_max, Ordering::Relaxed);
+        }
         if new_len != orig_len {
-            self.last_byte_pos.store(last_bp, Ordering::Relaxed);
             self.len.store(new_len as u32, Ordering::Release);
+        }
+    }
+
+    /// Apply pre-validated anchor updates staged during a single-pass batch
+    /// validation (e.g. `replicate_raw_batch`), publishing `len` with `Release`.
+    #[inline]
+    pub(super) fn apply_staged_anchors(
+        &self,
+        orig_len: usize,
+        orig_tail_max: u64,
+        orig_tail_dirty: bool,
+        new_anchors: &[(u32, u32, u64)],
+    ) {
+        if orig_tail_dirty && orig_len > 0 {
+            self.entries[orig_len - 1]
+                .1
+                .store(orig_tail_max, Ordering::Relaxed);
+        }
+        if !new_anchors.is_empty() {
+            debug_assert!(orig_len + new_anchors.len() <= self.entries.len());
+            for (i, &(rel_offset, byte_pos, span_max_ts)) in new_anchors.iter().enumerate() {
+                let slot = &self.entries[orig_len + i];
+                slot.0
+                    .store(pack_offset_entry(rel_offset, byte_pos), Ordering::Relaxed);
+                slot.1.store(span_max_ts, Ordering::Relaxed);
+            }
+            self.len
+                .store((orig_len + new_anchors.len()) as u32, Ordering::Release);
         }
     }
 

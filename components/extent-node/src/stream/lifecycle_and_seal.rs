@@ -224,6 +224,7 @@ impl Stream {
     /// Set the adaptive capacity bounds for this stream.
     /// Called by `try_create_stream` to apply SM-configured capacity policy.
     pub fn set_capacity_bounds(&self, min: u32, max: u32, growth_factor: u8) {
+        self.max_extent_capacity.store(max, Ordering::Release);
         let mut inner = self.inner.write();
         inner.min_extent_capacity = min;
         inner.max_extent_capacity = max;

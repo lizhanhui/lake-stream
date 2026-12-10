@@ -188,7 +188,7 @@ fn encode_multi_block_all_compressions_and_sparse_indices() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(100), 1024 * 1024, Epoch(0));
     for i in 0..300u64 {
         let payload = format!("record-{i:04}-compressible-payload-data-for-sst-block");
-        ext.append_entry(Bytes::from(payload), 1, 10_000 + i * 10)
+        ext.append_entry(payload.as_bytes(), 1, 10_000 + i * 10)
             .unwrap();
     }
     ext.seal(None);
@@ -589,7 +589,7 @@ fn compressed_index_blocks_round_trip_zstd_and_lz4() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 2 * 1024 * 1024, Epoch(0));
     for i in 0..400u64 {
         ext.append_entry(
-            Bytes::from(format!("compressed-idx-rec-{i:04}-payload-padding")),
+            format!("compressed-idx-rec-{i:04}-payload-padding").as_bytes(),
             1,
             1_764_580_000_000 + i,
         )
@@ -662,7 +662,7 @@ fn worst_case_256mib_tiny_records_index_fits_in_64kib_suffix() {
 fn encode_with_seal_limit_below_committed_count_does_not_panic() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(50), 64 * 1024, Epoch(0));
     for i in 0..10u64 {
-        ext.append_entry(Bytes::from(format!("rec-{i}")), 1, 1_000 + i * 10)
+        ext.append_entry(format!("rec-{i}").as_bytes(), 1, 1_000 + i * 10)
             .unwrap();
     }
     ext.seal(None);
@@ -718,10 +718,8 @@ fn decode_data_block_records_exact_rejects_count_mismatch() {
 fn snapshot_floor_aligns_straddling_end_offset() {
     // Multi-offset extent: Entry 0 [0..10) ts=1000, Entry 1 [10..20) ts=5000.
     let mut ext = ExtentWriter::with_capacity(ExtentId(20), Offset(0), 4096, Epoch(1));
-    ext.append_entry(Bytes::from_static(b"batch-a"), 10, 1000)
-        .unwrap();
-    ext.append_entry(Bytes::from_static(b"batch-b"), 10, 5000)
-        .unwrap();
+    ext.append_entry(b"batch-a", 10, 1000).unwrap();
+    ext.append_entry(b"batch-b", 10, 5000).unwrap();
     ext.seal(None);
 
     // Straddling end_offset = 15 must floor-align to complete entry boundary 10 so
@@ -754,10 +752,8 @@ fn meta_block_producer_state_round_trip_and_crc_validation() {
     use common::types::EntrySequence;
 
     let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(1));
-    ext.append_entry(Bytes::from_static(b"rec-0"), 3, 1000)
-        .unwrap();
-    ext.append_entry(Bytes::from_static(b"rec-1"), 2, 2000)
-        .unwrap();
+    ext.append_entry(b"rec-0", 3, 1000).unwrap();
+    ext.append_entry(b"rec-1", 2, 2000).unwrap();
     ext.seal(None);
 
     let mut tbl = crate::producer_state::ProducerStateTable::new();
