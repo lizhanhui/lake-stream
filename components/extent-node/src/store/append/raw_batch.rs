@@ -31,6 +31,25 @@ impl ExtentNodeStore {
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
         let _transition = self.role_transition.read();
+        if stream.is_epoch_sealed(epoch) {
+            let extent_id = stream
+                .last_immutable_extent_at_epoch(epoch)
+                .map(|(id, _, _, _, _)| id)
+                .unwrap_or(ExtentId(0));
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                extent_id,
+                ErrorCode::EpochSealed,
+                "epoch is sealed",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
         let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
             let err = Frame::append_ack_error(
                 request_id,

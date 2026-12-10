@@ -202,6 +202,20 @@ impl ExtentNodeStore {
                     let payload_bytes: &[u8] = frame.payload.as_deref().unwrap_or(&[]);
                     let payload_len = payload_bytes.len();
 
+                    if offset_span == 0 {
+                        deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
+                            Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::InvalidRequest,
+                                "Append requires offset_span >= 1",
+                            ),
+                        )));
+                        continue;
+                    }
+
                     if extent_full {
                         failed_frames.push(FailedFrame {
                             request_id,
@@ -274,10 +288,7 @@ impl ExtentNodeStore {
 
                     let effective_ts = match ts_type {
                         TimestampType::LogAppendTime => log_append_ts,
-                        TimestampType::CreateTime => {
-                            stream.raise_timestamp_floor(req_ts);
-                            req_ts
-                        }
+                        TimestampType::CreateTime => req_ts,
                     };
 
                     match writer.append_entry_deferred(
@@ -287,6 +298,9 @@ impl ExtentNodeStore {
                         effective_ts,
                     ) {
                         Ok(result) => {
+                            if ts_type == TimestampType::CreateTime {
+                                stream.raise_timestamp_floor(result.timestamp_ms);
+                            }
                             if sequence.is_enabled() {
                                 stream.record_producer_committed(
                                     sequence,
@@ -338,7 +352,7 @@ impl ExtentNodeStore {
                                     stream_id,
                                     epoch,
                                     ExtentId(0),
-                                    ErrorCode::InternalError,
+                                    e.wire_error_code(),
                                     &e.to_string(),
                                 ),
                             )));

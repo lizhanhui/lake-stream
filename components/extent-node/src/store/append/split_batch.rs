@@ -281,13 +281,13 @@ impl ExtentNodeStore {
                     };
                     let effective_ts = match ts_type {
                         TimestampType::LogAppendTime => log_append_ts,
-                        TimestampType::CreateTime => {
-                            stream.raise_timestamp_floor(req_ts);
-                            req_ts
-                        }
+                        TimestampType::CreateTime => req_ts,
                     };
                     match stream.try_append_active(rec.as_ref(), span, effective_ts) {
                         Ok((res, eid)) => {
+                            if ts_type == TimestampType::CreateTime {
+                                stream.raise_timestamp_floor(res.timestamp_ms);
+                            }
                             if seq.is_enabled() {
                                 stream.record_producer_committed(
                                     seq,
