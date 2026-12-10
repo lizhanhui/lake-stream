@@ -607,16 +607,22 @@ async fn downstream_reader_inline(
                         warn!("received watermark for unknown stream {:?}", stream_id);
                         continue;
                     };
-                    if stream.role_state().primary_replica_at(epoch).is_none() {
+                    let role = stream.role_state();
+                    let Some(replica) = role.primary_replica_at(epoch) else {
                         warn!(
                             "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
                         );
                         continue;
-                    }
+                    };
 
                     let secondary_index = match index_cache.get(&stream_id) {
                         Some(&(cached_epoch, idx)) if cached_epoch == epoch => idx,
-                        _ => match store.secondary_index(stream_id, &addr) {
+                        _ => match replica
+                            .replica_addrs
+                            .iter()
+                            .position(|a| a == &addr)
+                            .map(|i| i as u8)
+                        {
                             Some(idx) => {
                                 index_cache.insert(stream_id, (epoch, idx));
                                 idx

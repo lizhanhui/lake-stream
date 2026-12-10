@@ -130,28 +130,37 @@ impl ExtentNodeStore {
             drop(pre_role);
 
             let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
-            let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
-
-            if prev > 0 {
-                if is_tick {
-                    stream.in_flight().fetch_sub(1, Ordering::Release);
+            if is_tick {
+                // Acquire leadership ONLY if idle (`0 -> 1`). Never increment and
+                // decrement `in_flight` as a follower: a non-leader `fetch_sub(1)`
+                // could drop `in_flight` to 0 while an outgoing leader already
+                // entered `drain_follower_jobs_on_stream`, breaking mutual exclusion.
+                if stream
+                    .in_flight()
+                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
                     return None;
                 }
-                let request_id = frame.request_id();
-                let job = AppendJob {
-                    request_id,
-                    stream_id,
-                    epoch,
-                    entry_count: batch_entry_count,
-                    offset_span: single_offset_span,
-                    timestamp_ms: single_timestamp_ms,
-                    sequence: single_sequence,
-                    sequences: batch_sequences,
-                    payload: frame.payload.unwrap_or_default(),
-                    response_tx: response_tx.cloned(),
-                };
-                let _ = stream.job_tx().send(job);
-                return None;
+            } else {
+                let prev = stream.in_flight().fetch_add(1, Ordering::Acquire);
+                if prev > 0 {
+                    let request_id = frame.request_id();
+                    let job = AppendJob {
+                        request_id,
+                        stream_id,
+                        epoch,
+                        entry_count: batch_entry_count,
+                        offset_span: single_offset_span,
+                        timestamp_ms: single_timestamp_ms,
+                        sequence: single_sequence,
+                        sequences: batch_sequences,
+                        payload: frame.payload.unwrap_or_default(),
+                        response_tx: response_tx.cloned(),
+                    };
+                    let _ = stream.job_tx().send(job);
+                    return None;
+                }
             }
 
             // FAST PATH: I'm the active writer (prev == 0).
@@ -160,24 +169,28 @@ impl ExtentNodeStore {
             // `RegisterExtent`, `Delete`) that just exited `in_flight`.
             let role = stream.role_state();
             if role.is_epoch_sealed(epoch) {
-                let extent_id = stream
-                    .last_immutable_extent_at_epoch(epoch)
-                    .map(|(id, _, _, _, _)| id)
-                    .unwrap_or(ExtentId(0));
-                let err = Frame::error_from_request(
-                    &frame,
-                    ErrorCode::EpochSealed,
-                    "epoch is sealed",
-                    extent_id,
-                );
+                let err = if is_tick {
+                    None
+                } else {
+                    let extent_id = stream
+                        .last_immutable_extent_at_epoch(epoch)
+                        .map(|(id, _, _, _, _)| id)
+                        .unwrap_or(ExtentId(0));
+                    Some(Frame::error_from_request(
+                        &frame,
+                        ErrorCode::EpochSealed,
+                        "epoch is sealed",
+                        extent_id,
+                    ))
+                };
                 let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                 let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
                 (
                     epoch,
-                    Some(err),
+                    err,
                     false,
                     remaining,
-                    false,
+                    is_tick,
                     None,
                     Bytes::new(),
                     frame.request_id(),
@@ -195,19 +208,35 @@ impl ExtentNodeStore {
                     } else {
                         None
                     };
-                    let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
-                    let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
-                    (
-                        epoch,
-                        None,
-                        false,
-                        remaining,
-                        true,
-                        tick_reason,
-                        Bytes::new(),
-                        0,
-                        handle,
-                    )
+                    if tick_reason.is_some() {
+                        // Keep `in_flight` held across `seal_and_create_on_stream` so tick
+                        // rollovers are strictly serialized against `StreamOps` and appends.
+                        (
+                            epoch,
+                            None,
+                            false,
+                            0,
+                            true,
+                            tick_reason,
+                            Bytes::new(),
+                            0,
+                            Some(std::sync::Arc::clone(stream)),
+                        )
+                    } else {
+                        let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
+                        let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
+                        (
+                            epoch,
+                            None,
+                            false,
+                            remaining,
+                            true,
+                            None,
+                            Bytes::new(),
+                            0,
+                            handle,
+                        )
+                    }
                 } else {
                     let request_id = frame.request_id();
                     let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
@@ -278,8 +307,10 @@ impl ExtentNodeStore {
                     }
                 }
             } else {
-                let err = if client_epoch != Epoch(0) && client_epoch != role.epoch {
-                    Frame::error_from_request(
+                let err = if is_tick {
+                    None
+                } else if client_epoch != Epoch(0) && client_epoch != role.epoch {
+                    Some(Frame::error_from_request(
                         &frame,
                         ErrorCode::EpochStale,
                         &format!(
@@ -287,24 +318,24 @@ impl ExtentNodeStore {
                             client_epoch, role.epoch
                         ),
                         ExtentId(0),
-                    )
+                    ))
                 } else {
                     let extent_id = role.replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
-                    Frame::error_from_request(
+                    Some(Frame::error_from_request(
                         &frame,
                         ErrorCode::NotPrimary,
                         "this extent node is not the stream primary",
                         extent_id,
-                    )
+                    ))
                 };
                 let remaining = stream.in_flight().fetch_sub(1, Ordering::Release);
                 let handle = (remaining > 1).then(|| std::sync::Arc::clone(stream));
                 (
                     epoch,
-                    Some(err),
+                    err,
                     false,
                     remaining,
-                    false,
+                    is_tick,
                     None,
                     Bytes::new(),
                     frame.request_id(),
@@ -316,16 +347,23 @@ impl ExtentNodeStore {
 
         // ── System tick path ──
         if is_tick {
-            if remaining > 1
-                && let Some(ref stream) = stream_handle
-            {
-                let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
-                for outcome in &batch_seals {
-                    self.dispatch_seal_outcome(stream_id, outcome);
-                }
-            }
             if let Some(reason) = tick_seal_reason {
-                let outcome = self.seal_and_create(stream_id, reason);
+                let outcome = match stream_handle.as_ref() {
+                    Some(stream) => self.seal_and_create_on_stream(stream, reason),
+                    None => SealOutcome::Skipped,
+                };
+                let remaining = match stream_handle.as_ref() {
+                    Some(stream) => stream.in_flight().fetch_sub(1, Ordering::Release),
+                    None => 0,
+                };
+                if remaining > 1
+                    && let Some(ref stream) = stream_handle
+                {
+                    let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
+                    for outcome in &batch_seals {
+                        self.dispatch_seal_outcome(stream_id, outcome);
+                    }
+                }
                 if let SealOutcome::RolledOver(ref notification) = outcome {
                     self.dispatch_seal_outcome(stream_id, &outcome);
                     info!(
@@ -337,13 +375,23 @@ impl ExtentNodeStore {
                         notification.new_extent_capacity,
                     );
                 }
+            } else if remaining > 1
+                && let Some(ref stream) = stream_handle
+            {
+                let batch_seals = self.drain_follower_jobs_on_stream(stream).await;
+                for outcome in &batch_seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
+                }
             }
             return None;
         }
 
         // ── Extent-full path: seal+create, retry, then drain ──
         if extent_full {
-            let seal_outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+            let seal_outcome = match stream_handle.as_ref() {
+                Some(stream) => self.seal_and_create_on_stream(stream, SealReason::ExtentFull),
+                None => SealOutcome::Skipped,
+            };
 
             // Backpressure or memory budget: active extent was sealed (or already sealed)
             // without a successor. Dispatch ForwardChecksum + FlushRequest immediately and

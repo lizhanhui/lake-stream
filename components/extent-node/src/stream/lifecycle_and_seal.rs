@@ -668,9 +668,30 @@ impl Stream {
     /// Acquires the write lock internally, then drops any evicted or cleared
     /// pool extents outside the lock and off the hot append thread.
     pub fn seal_and_create_next(&self, reason: SealReason) -> SealOutcome {
+        self.seal_and_create_next_inner(reason, false)
+    }
+
+    /// Store-level variant that additionally verifies active Primary role state
+    /// under `writers.lock()` -> `inner.write()` so autonomous rollovers can
+    /// never race with an epoch seal or demotion.
+    pub(crate) fn seal_and_create_next_as_primary(&self, reason: SealReason) -> SealOutcome {
+        self.seal_and_create_next_inner(reason, true)
+    }
+
+    fn seal_and_create_next_inner(
+        &self,
+        reason: SealReason,
+        require_primary_role: bool,
+    ) -> SealOutcome {
         let (outcome, to_drop, prealloc_cap) = {
             let mut writers = self.writers.lock();
             let mut inner = self.inner.write();
+            let role = self.role_state();
+            if role.is_epoch_sealed(role.epoch)
+                || (require_primary_role && role.primary_replica_at(role.epoch).is_none())
+            {
+                return SealOutcome::Skipped;
+            }
             let Some(active_id) = inner.extents.last().map(|e| e.id) else {
                 return SealOutcome::Skipped;
             };
@@ -1042,6 +1063,7 @@ impl Stream {
     ) {
         let mut writers = self.writers.lock();
         let mut inner = self.inner.write();
+        inner.enable_extent_pool = false;
         inner.downstream_txs.clear();
         inner.deferred_successor = None;
         (

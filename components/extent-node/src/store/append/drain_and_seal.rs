@@ -298,14 +298,22 @@ impl ExtentNodeStore {
                                 just_sealed = false;
                                 continue;
                             } else {
+                                let (code, msg) = if role.epoch != run_epoch {
+                                    (ErrorCode::EpochStale, "epoch is stale")
+                                } else {
+                                    (
+                                        ErrorCode::NotPrimary,
+                                        "this extent node is not the stream primary",
+                                    )
+                                };
                                 for failed in &batch[idx..run_end] {
                                     let err = Frame::append_ack_error(
                                         failed.request_id,
                                         failed.stream_id,
                                         failed.epoch,
                                         ExtentId(0),
-                                        ErrorCode::NotPrimary,
-                                        "this extent node is not the stream primary",
+                                        code,
+                                        msg,
                                     );
                                     if let Some(ref tx) = failed.response_tx {
                                         let _ = tx.try_send(err);
@@ -340,13 +348,21 @@ impl ExtentNodeStore {
                         }
 
                         let Some(replica) = role.primary_replica_at(job.epoch) else {
+                            let (code, msg) = if role.epoch != job.epoch {
+                                (ErrorCode::EpochStale, "epoch is stale")
+                            } else {
+                                (
+                                    ErrorCode::NotPrimary,
+                                    "this extent node is not the stream primary",
+                                )
+                            };
                             let err = Frame::append_ack_error(
                                 job.request_id,
                                 job.stream_id,
                                 job.epoch,
                                 ExtentId(0),
-                                ErrorCode::NotPrimary,
-                                "this extent node is not the stream primary",
+                                code,
+                                msg,
                             );
                             if let Some(ref tx) = job.response_tx {
                                 let _ = tx.try_send(err);
@@ -432,7 +448,8 @@ impl ExtentNodeStore {
                         just_sealed = false;
                         continue;
                     }
-                    let seal_outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                    let seal_outcome =
+                        self.seal_and_create_on_stream(stream, SealReason::ExtentFull);
                     match seal_outcome {
                         SealOutcome::RolledOver(_) => {
                             notifications.push(seal_outcome);
@@ -884,68 +901,76 @@ impl ExtentNodeStore {
     /// - `Skipped` if not eligible or a discretionary tick seal was deferred.
     pub(crate) fn seal_and_create(&self, stream_id: StreamId, reason: SealReason) -> SealOutcome {
         if let Some(stream) = self.streams.pin().get(&stream_id) {
-            let role = stream.role_state();
-            let epoch = role.epoch;
-            if role.is_epoch_sealed(epoch) || role.primary_replica_at(epoch).is_none() {
-                return SealOutcome::Skipped;
-            }
-            // Re-check tick eligibility under read guard before sealing.
-            match reason {
-                SealReason::IdleShrink => {
-                    let shrink_threshold =
-                        jittered_threshold(stream_id, self.idle_shrink_threshold);
-                    if !stream.should_idle_shrink(shrink_threshold) {
-                        return SealOutcome::Skipped;
-                    }
-                }
-                SealReason::TimeBasedFlush => {
-                    let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
-                    if !stream.should_time_based_flush(flush_threshold) {
-                        return SealOutcome::Skipped;
-                    }
-                }
-                SealReason::ExtentFull => {}
-            }
-            // Admission against the node's hard `max_memory_bytes` budget is
-            // enforced atomically inside `Stream::seal_and_create_next` AFTER
-            // standby reuse and eviction so exact-budget rollovers never stall
-            // on a pre-eviction / pre-reuse check (OPEN-001).
-            let t0 = std::time::Instant::now();
-            let outcome = stream.seal_and_create_next(reason);
-            let seal_us = t0.elapsed().as_micros();
-            match &outcome {
-                SealOutcome::RolledOver(n) => {
-                    // CARBON-012: Emit ForwardChecksum immediately upon local seal so it
-                    // travels on the FIFO downstream channel strictly ahead of successor
-                    // ForwardInitExtent / ForwardBatch frames (`docs/design.md:47`).
-                    self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
-                    info!(
-                        "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
-                        stream_id,
-                        n.sealed_extent_id,
-                        n.new_extent_id,
-                        n.new_extent_capacity,
-                        reason,
-                        seal_us,
-                    );
-                }
-                SealOutcome::SealedOnly {
-                    sealed_extent_id,
-                    end_offset,
-                    ..
-                } => {
-                    self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id);
-                    warn!(
-                        "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
-                        stream_id, sealed_extent_id, end_offset, reason, seal_us,
-                    );
-                }
-                SealOutcome::Skipped => {}
-            }
-            outcome
+            self.seal_and_create_on_stream(stream, reason)
         } else {
             SealOutcome::Skipped
         }
+    }
+
+    pub(crate) fn seal_and_create_on_stream(
+        &self,
+        stream: &Stream,
+        reason: SealReason,
+    ) -> SealOutcome {
+        let stream_id = stream.id;
+        let role = stream.role_state();
+        let epoch = role.epoch;
+        if role.is_epoch_sealed(epoch) || role.primary_replica_at(epoch).is_none() {
+            return SealOutcome::Skipped;
+        }
+        // Re-check tick eligibility under read guard before sealing.
+        match reason {
+            SealReason::IdleShrink => {
+                let shrink_threshold = jittered_threshold(stream_id, self.idle_shrink_threshold);
+                if !stream.should_idle_shrink(shrink_threshold) {
+                    return SealOutcome::Skipped;
+                }
+            }
+            SealReason::TimeBasedFlush => {
+                let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
+                if !stream.should_time_based_flush(flush_threshold) {
+                    return SealOutcome::Skipped;
+                }
+            }
+            SealReason::ExtentFull => {}
+        }
+        // Admission against the node's hard `max_memory_bytes` budget and
+        // active Primary role/seal checks are enforced atomically inside
+        // `Stream::seal_and_create_next_as_primary` AFTER standby reuse and
+        // eviction so exact-budget rollovers never stall (OPEN-001).
+        let t0 = std::time::Instant::now();
+        let outcome = stream.seal_and_create_next_as_primary(reason);
+        let seal_us = t0.elapsed().as_micros();
+        match &outcome {
+            SealOutcome::RolledOver(n) => {
+                // CARBON-012: Emit ForwardChecksum immediately upon local seal so it
+                // travels on the FIFO downstream channel strictly ahead of successor
+                // ForwardInitExtent / ForwardBatch frames (`docs/design.md:47`).
+                self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
+                info!(
+                    "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
+                    stream_id,
+                    n.sealed_extent_id,
+                    n.new_extent_id,
+                    n.new_extent_capacity,
+                    reason,
+                    seal_us,
+                );
+            }
+            SealOutcome::SealedOnly {
+                sealed_extent_id,
+                end_offset,
+                ..
+            } => {
+                self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id);
+                warn!(
+                    "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
+                    stream_id, sealed_extent_id, end_offset, reason, seal_us,
+                );
+            }
+            SealOutcome::Skipped => {}
+        }
+        outcome
     }
 
     /// Attempt to create a deferred successor extent for a Primary stream that
