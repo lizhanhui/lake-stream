@@ -563,7 +563,7 @@ impl MetadataStore {
 
         let active_row = sqlx::query(
             "SELECT COUNT(*) AS cnt FROM ( \
-               SELECT e.stream_id, e.extent_id, s.replication_factor, \
+               SELECT e.stream_id, e.extent_id, e.epoch, s.replication_factor, \
                       COALESCE(SUM(CASE \
                         WHEN n.state = ? \
                          AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
@@ -575,7 +575,7 @@ impl MetadataStore {
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
                WHERE s.storage_class = 0 \
                  AND e.state = ? \
-               GROUP BY e.stream_id, e.extent_id, s.replication_factor \
+               GROUP BY e.stream_id, e.extent_id, e.epoch, s.replication_factor \
                HAVING NOT EXISTS ( \
                         SELECT 1 FROM epoch_transition t \
                         WHERE t.stream_id = e.stream_id AND t.epoch = e.epoch \
