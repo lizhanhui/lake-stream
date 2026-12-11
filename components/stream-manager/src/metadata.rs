@@ -1,5 +1,6 @@
 mod discovery;
 mod epoch_seal;
+mod epoch_transition;
 mod extent_lifecycle;
 mod node_metrics_and_lease;
 mod nodes;
@@ -87,7 +88,212 @@ pub struct ExtentRow {
     pub state: ExtentState,
     pub epoch: Epoch,
     pub s3_key: Option<String>,
-    pub primary_ready: bool,
+}
+
+/// Kind of an `epoch_transition` row (stored TINYINT, see V1 schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// Create a successor extent at `epoch + 1` (also used for initial creation,
+    /// where `prev_extent_id IS NULL` and Phase 2 is `NotApplicable`).
+    Advance,
+    /// Seal `epoch` in place (`SealedOnly`): no successor extent is allocated.
+    SealOnly,
+}
+
+impl TransitionKind {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Advance => 0,
+            Self::SealOnly => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Advance),
+            1 => Some(Self::SealOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Activation axis of an epoch transition: whether the successor extent is
+/// registered on all replicas and visible to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationState {
+    NotApplicable,
+    Allocated,
+    Registering,
+    RegisterFailed,
+    Ready,
+    Superseded,
+}
+
+impl ActivationState {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Allocated => 1,
+            Self::Registering => 2,
+            Self::RegisterFailed => 3,
+            Self::Ready => 4,
+            Self::Superseded => 5,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Allocated),
+            2 => Some(Self::Registering),
+            3 => Some(Self::RegisterFailed),
+            4 => Some(Self::Ready),
+            5 => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
+/// Phase 2 axis of an epoch transition: whether `SealExtentNodeCommit` has been
+/// delivered for the sealed predecessor extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase2State {
+    NotApplicable,
+    Pending,
+    Committed,
+}
+
+impl Phase2State {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Pending => 1,
+            Self::Committed => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Pending),
+            2 => Some(Self::Committed),
+            _ => None,
+        }
+    }
+}
+
+/// Which axis of an epoch transition changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionAxis {
+    Activation,
+    Phase2,
+}
+
+impl TransitionAxis {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Activation => 0,
+            Self::Phase2 => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Activation),
+            1 => Some(Self::Phase2),
+            _ => None,
+        }
+    }
+}
+
+/// Legal activation transitions. `Ready`/`Superseded`/`NotApplicable` are terminal
+/// on this axis; `Ready` is only reachable from `Registering` (a claimed
+/// registration attempt), never directly from `Allocated`.
+pub fn can_transition_activation(from: ActivationState, to: ActivationState) -> bool {
+    use ActivationState::*;
+    matches!(
+        (from, to),
+        (Allocated, Registering)
+            | (Allocated, Superseded)
+            | (Registering, Ready)
+            | (Registering, RegisterFailed)
+            | (Registering, Superseded)
+            | (RegisterFailed, Registering)
+            | (RegisterFailed, Superseded)
+    )
+}
+
+/// Legal Phase 2 transitions: `Pending -> Committed` only.
+pub fn can_transition_phase2(from: Phase2State, to: Phase2State) -> bool {
+    matches!((from, to), (Phase2State::Pending, Phase2State::Committed))
+}
+
+/// Raw-value dispatch over both axes (unknown stored values are never legal).
+pub fn can_transition(axis: TransitionAxis, from: u8, to: u8) -> bool {
+    match axis {
+        TransitionAxis::Activation => {
+            match (ActivationState::from_u8(from), ActivationState::from_u8(to)) {
+                (Some(f), Some(t)) => can_transition_activation(f, t),
+                _ => false,
+            }
+        }
+        TransitionAxis::Phase2 => match (Phase2State::from_u8(from), Phase2State::from_u8(to)) {
+            (Some(f), Some(t)) => can_transition_phase2(f, t),
+            _ => false,
+        },
+    }
+}
+
+/// A row from the `epoch_transition` table plus derived `updated_age_secs`.
+#[derive(Debug, Clone)]
+pub struct EpochTransitionRow {
+    pub id: u64,
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub kind: TransitionKind,
+    pub prev_extent_id: Option<ExtentId>,
+    pub prev_start_offset: Option<u64>,
+    pub prev_end_offset: Option<u64>,
+    pub new_extent_id: Option<ExtentId>,
+    pub activation: ActivationState,
+    pub phase2: Phase2State,
+    pub register_attempts: u32,
+    pub phase2_attempts: u32,
+    pub last_error: Option<String>,
+    pub owner: Option<String>,
+    pub version: u32,
+    pub updated_age_secs: i64,
+    pub updated_age_ms: i64,
+}
+
+impl EpochTransitionRow {
+    /// Terminal iff activation is Ready/Superseded/NotApplicable and Phase 2 is
+    /// Committed/NotApplicable.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.activation,
+            ActivationState::Ready | ActivationState::Superseded | ActivationState::NotApplicable
+        ) && matches!(
+            self.phase2,
+            Phase2State::Committed | Phase2State::NotApplicable
+        )
+    }
+
+    /// Whether the successor extent of this transition is visible to clients.
+    pub fn is_ready(&self) -> bool {
+        self.activation == ActivationState::Ready
+    }
+}
+
+/// A row from the `epoch_transition_event` table (append-only diagnosis log).
+#[derive(Debug, Clone)]
+pub struct EpochTransitionEventRow {
+    pub axis: TransitionAxis,
+    pub from_state: u8,
+    pub to_state: u8,
+    pub reason: Option<String>,
+    pub actor: Option<String>,
+    pub created_age_secs: i64,
 }
 
 /// Result of resolving a target millisecond timestamp against StreamManager metadata.
@@ -134,8 +340,9 @@ pub enum EpochSealResult {
         current_epoch: Epoch,
         primary_addr: String,
     },
-    /// Only returned by `bump_epoch_if_unready` when the target extent already
-    /// transitioned to `primary_ready = 1` before the transaction locked the stream.
+    /// Only returned by `bump_epoch_if_unready` when the target epoch's
+    /// transition already reached activation `Ready` (or no live transition
+    /// exists) before the transaction locked the stream.
     ExtentAlreadyReady,
 }
 
@@ -160,7 +367,7 @@ pub struct DrainSafetyStatus {
     /// Non-empty `Sealed` S3 extents that would have `<= 1` alive matching-incarnation
     /// replica (or `0` when excluding a target node), making another pod disruption unsafe.
     pub at_risk_sealed_s3_extents: u64,
-    /// `Active` S3 extents that are unready (`primary_ready = 0`) or have fewer than
+    /// `Active` S3 extents that are unready (activation != Ready) or have fewer than
     /// write quorum (`RF/2 + 1`) alive matching-incarnation replicas.
     pub under_replicated_active_s3_extents: u64,
 }
@@ -356,7 +563,7 @@ impl MetadataStore {
 
         let active_row = sqlx::query(
             "SELECT COUNT(*) AS cnt FROM ( \
-               SELECT e.stream_id, e.extent_id, e.primary_ready, s.replication_factor, \
+               SELECT e.stream_id, e.extent_id, s.replication_factor, \
                       COALESCE(SUM(CASE \
                         WHEN n.state = ? \
                          AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
@@ -368,8 +575,11 @@ impl MetadataStore {
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
                WHERE s.storage_class = 0 \
                  AND e.state = ? \
-               GROUP BY e.stream_id, e.extent_id, e.primary_ready, s.replication_factor \
-               HAVING e.primary_ready = 0 \
+               GROUP BY e.stream_id, e.extent_id, s.replication_factor \
+               HAVING NOT EXISTS ( \
+                        SELECT 1 FROM epoch_transition t \
+                        WHERE t.stream_id = e.stream_id AND t.epoch = e.epoch \
+                          AND t.kind = 0 AND t.activation_state = 4) \
                    OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
              ) AS degraded",
         )

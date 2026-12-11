@@ -50,6 +50,22 @@ pub struct StreamManagerMetrics {
     pub gc_extents_pruned_total: AtomicU64,
     pub gc_replicas_pruned_total: AtomicU64,
 
+    pub epoch_transition_drives_activated_total: AtomicU64,
+    pub epoch_transition_drives_failed_total: AtomicU64,
+    pub epoch_transition_drives_superseded_total: AtomicU64,
+    pub epoch_transition_drives_waiting_total: AtomicU64,
+    pub epoch_transition_cas_miss_activation_total: AtomicU64,
+    pub epoch_transition_cas_miss_phase2_total: AtomicU64,
+    pub epoch_transition_phase2_spawned_total: AtomicU64,
+    pub epoch_transition_phase2_completed_total: AtomicU64,
+    // Stuck-transition gauges (rows older than the sweep stuck threshold,
+    // refreshed by every reconciler sweep).
+    pub epoch_transition_stuck_total: AtomicU64,
+    pub epoch_transition_stuck_allocated: AtomicU64,
+    pub epoch_transition_stuck_registering: AtomicU64,
+    pub epoch_transition_stuck_register_failed: AtomicU64,
+    pub epoch_transition_stuck_phase2_pending: AtomicU64,
+
     pub rpc_requests_total: AtomicU64,
     pub mysql_errors_total: AtomicU64,
     pub active_tcp_connections: Arc<AtomicU64>,
@@ -81,6 +97,19 @@ impl Default for StreamManagerMetrics {
             gc_runs_err_total: AtomicU64::new(0),
             gc_extents_pruned_total: AtomicU64::new(0),
             gc_replicas_pruned_total: AtomicU64::new(0),
+            epoch_transition_drives_activated_total: AtomicU64::new(0),
+            epoch_transition_drives_failed_total: AtomicU64::new(0),
+            epoch_transition_drives_superseded_total: AtomicU64::new(0),
+            epoch_transition_drives_waiting_total: AtomicU64::new(0),
+            epoch_transition_cas_miss_activation_total: AtomicU64::new(0),
+            epoch_transition_cas_miss_phase2_total: AtomicU64::new(0),
+            epoch_transition_phase2_spawned_total: AtomicU64::new(0),
+            epoch_transition_phase2_completed_total: AtomicU64::new(0),
+            epoch_transition_stuck_total: AtomicU64::new(0),
+            epoch_transition_stuck_allocated: AtomicU64::new(0),
+            epoch_transition_stuck_registering: AtomicU64::new(0),
+            epoch_transition_stuck_register_failed: AtomicU64::new(0),
+            epoch_transition_stuck_phase2_pending: AtomicU64::new(0),
             rpc_requests_total: AtomicU64::new(0),
             mysql_errors_total: AtomicU64::new(0),
             active_tcp_connections: Arc::new(AtomicU64::new(0)),
@@ -268,6 +297,65 @@ impl StreamManagerMetrics {
              # TYPE sm_gc_replicas_pruned_total counter\n\
              sm_gc_replicas_pruned_total{{{base}}} {}",
             self.gc_replicas_pruned_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_epoch_transition_drives_total Epoch transition drives by outcome.\n\
+             # TYPE sm_epoch_transition_drives_total counter\n\
+             sm_epoch_transition_drives_total{{{base},outcome=\"activated\"}} {}\n\
+             sm_epoch_transition_drives_total{{{base},outcome=\"failed\"}} {}\n\
+             sm_epoch_transition_drives_total{{{base},outcome=\"superseded\"}} {}\n\
+             sm_epoch_transition_drives_total{{{base},outcome=\"waiting\"}} {}",
+            self.epoch_transition_drives_activated_total
+                .load(Ordering::Relaxed),
+            self.epoch_transition_drives_failed_total
+                .load(Ordering::Relaxed),
+            self.epoch_transition_drives_superseded_total
+                .load(Ordering::Relaxed),
+            self.epoch_transition_drives_waiting_total
+                .load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_epoch_transition_cas_miss_total Epoch transition CAS misses by axis.\n\
+             # TYPE sm_epoch_transition_cas_miss_total counter\n\
+             sm_epoch_transition_cas_miss_total{{{base},axis=\"activation\"}} {}\n\
+             sm_epoch_transition_cas_miss_total{{{base},axis=\"phase2\"}} {}",
+            self.epoch_transition_cas_miss_activation_total
+                .load(Ordering::Relaxed),
+            self.epoch_transition_cas_miss_phase2_total
+                .load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_epoch_transition_phase2_total Phase 2 deliveries for epoch transitions by outcome.\n\
+             # TYPE sm_epoch_transition_phase2_total counter\n\
+             sm_epoch_transition_phase2_total{{{base},outcome=\"spawned\"}} {}\n\
+             sm_epoch_transition_phase2_total{{{base},outcome=\"completed\"}} {}",
+            self.epoch_transition_phase2_spawned_total
+                .load(Ordering::Relaxed),
+            self.epoch_transition_phase2_completed_total
+                .load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_epoch_transition_stuck Non-terminal epoch transitions older than the stuck threshold, by state.\n\
+             # TYPE sm_epoch_transition_stuck gauge\n\
+             sm_epoch_transition_stuck{{{base},state=\"total\"}} {}\n\
+             sm_epoch_transition_stuck{{{base},state=\"allocated\"}} {}\n\
+             sm_epoch_transition_stuck{{{base},state=\"registering\"}} {}\n\
+             sm_epoch_transition_stuck{{{base},state=\"register_failed\"}} {}\n\
+             sm_epoch_transition_stuck{{{base},state=\"phase2_pending\"}} {}",
+            self.epoch_transition_stuck_total.load(Ordering::Relaxed),
+            self.epoch_transition_stuck_allocated
+                .load(Ordering::Relaxed),
+            self.epoch_transition_stuck_registering
+                .load(Ordering::Relaxed),
+            self.epoch_transition_stuck_register_failed
+                .load(Ordering::Relaxed),
+            self.epoch_transition_stuck_phase2_pending
+                .load(Ordering::Relaxed),
         );
 
         let _ = writeln!(
@@ -526,6 +614,35 @@ pub fn init_otlp_metrics(
         "sm.gc.replicas_pruned",
         "Orphaned stream_replica rows pruned by retention GC",
         |m| m.gc_replicas_pruned_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.epoch_transition.drives_activated",
+        "Epoch transition drives that activated",
+        |m| m
+            .epoch_transition_drives_activated_total
+            .load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.epoch_transition.drives_failed",
+        "Epoch transition drives that failed registration",
+        |m| m
+            .epoch_transition_drives_failed_total
+            .load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.epoch_transition.cas_miss",
+        "Epoch transition CAS misses (both axes)",
+        |m| {
+            m.epoch_transition_cas_miss_activation_total
+                .load(Ordering::Relaxed)
+                + m.epoch_transition_cas_miss_phase2_total
+                    .load(Ordering::Relaxed)
+        }
+    );
+    obs_gauge!(
+        "sm.epoch_transition.stuck",
+        "Non-terminal epoch transitions older than the stuck threshold",
+        |m| m.epoch_transition_stuck_total.load(Ordering::Relaxed)
     );
     obs_counter!("sm.rpc.requests", "Total RPC requests handled", |m| {
         m.rpc_requests_total.load(Ordering::Relaxed)

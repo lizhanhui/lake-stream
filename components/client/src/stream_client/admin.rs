@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::errors::{InternalSnafu, InvalidFrameSnafu, StorageError};
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode, IsolateNodeResult,
-    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
+    Epoch, EpochTransitionInfo, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode,
+    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
 };
 use rpc::frame::{Frame, VariableHeader};
 
@@ -319,6 +319,32 @@ impl StreamClient {
             VariableHeader::DescribeNodeResp { nodes, .. } => Ok(nodes),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected DescribeNodeResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Describe a stream's persisted epoch-transition rows (newest first,
+    /// capped at `limit`) for seal state-machine diagnosis.
+    pub async fn describe_transitions(
+        &self,
+        stream_id: StreamId,
+        limit: u32,
+    ) -> Result<Vec<EpochTransitionInfo>, StorageError> {
+        let req = Frame::new(
+            VariableHeader::DescribeTransitions {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                limit,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::DescribeTransitionsResp { transitions, .. } => Ok(transitions),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected DescribeTransitionsResp, got {:?}", other.opcode()),
             }
             .build()),
         }

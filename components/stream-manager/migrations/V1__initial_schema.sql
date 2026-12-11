@@ -10,7 +10,6 @@ CREATE TABLE stream (
     storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 0,
     timestamp_type       TINYINT UNSIGNED NOT NULL DEFAULT 0,
     epoch                INT NOT NULL DEFAULT 1,
-    epoch_sealed         TINYINT UNSIGNED NOT NULL DEFAULT 0,
     trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,
     producer_state       MEDIUMBLOB NULL,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
@@ -38,8 +37,6 @@ CREATE TABLE extent (
     first_timestamp BIGINT UNSIGNED NOT NULL DEFAULT 0,
     max_timestamp  BIGINT UNSIGNED NOT NULL DEFAULT 0,
     state          TINYINT NOT NULL DEFAULT 1,
-    primary_ready  TINYINT UNSIGNED NOT NULL DEFAULT 1,
-    commit_pending TINYINT UNSIGNED NOT NULL DEFAULT 0,
     s3_key         VARCHAR(1024),
     created_at     DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     immutable_at   DATETIME(3) NULL,
@@ -48,8 +45,6 @@ CREATE TABLE extent (
     INDEX idx_stream_state (stream_id, state),
     INDEX idx_state_immutable_at (state, immutable_at),
     INDEX idx_state_flushed_at (state, flushed_at),
-    INDEX idx_state_ready (state, primary_ready),
-    INDEX idx_commit_pending (commit_pending),
     INDEX idx_stream_end_offset (stream_id, end_offset),
     INDEX idx_stream_state_max_ts (stream_id, state, max_timestamp)
 );
@@ -81,6 +76,54 @@ CREATE TABLE node_metrics (
     active_extent_count    INT UNSIGNED NOT NULL DEFAULT 0,
     bytes_written_per_sec  BIGINT UNSIGNED NOT NULL DEFAULT 0,
     updated_at             DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+);
+
+-- Explicit persisted state machine for epoch transitions (replaces the former
+-- extent.primary_ready / extent.commit_pending / stream.epoch_sealed bits).
+-- kind: 0=Advance (includes initial creation), 1=SealOnly (epoch sealed in place).
+-- activation_state: 0=NotApplicable, 1=Allocated, 2=Registering, 3=RegisterFailed,
+--                   4=Ready, 5=Superseded.
+-- phase2_state: 0=NotApplicable, 1=Pending, 2=Committed.
+-- A transition is terminal iff activation_state IN (0, 4, 5)
+-- AND phase2_state IN (0, 2).
+CREATE TABLE epoch_transition (
+    id                 BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    stream_id          INT UNSIGNED NOT NULL,
+    epoch              INT NOT NULL,
+    kind               TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    prev_extent_id     BIGINT NULL,
+    prev_start_offset  BIGINT UNSIGNED NULL,
+    prev_end_offset    BIGINT UNSIGNED NULL,
+    new_extent_id      BIGINT NULL,
+    activation_state   TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    phase2_state       TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    register_attempts  INT UNSIGNED NOT NULL DEFAULT 0,
+    phase2_attempts    INT UNSIGNED NOT NULL DEFAULT 0,
+    last_error         VARCHAR(1024) NULL,
+    owner              VARCHAR(256) NULL,
+    version            INT UNSIGNED NOT NULL DEFAULT 0,
+    created_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    UNIQUE KEY uq_stream_epoch_kind (stream_id, epoch, kind),
+    INDEX idx_sweep (activation_state, phase2_state, updated_at),
+    INDEX idx_stream_epoch (stream_id, epoch)
+);
+
+-- Append-only per-transition timeline for diagnosis (one row per CAS transition,
+-- written in the same transaction as the state change).
+-- axis: 0=Activation, 1=Phase2.
+CREATE TABLE epoch_transition_event (
+    id         BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+    stream_id  INT UNSIGNED NOT NULL,
+    epoch      INT NOT NULL,
+    kind       TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    axis       TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    from_state TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    to_state   TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    reason     VARCHAR(512) NULL,
+    actor      VARCHAR(256) NULL,
+    created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
+    INDEX idx_stream_epoch_kind (stream_id, epoch, kind)
 );
 
 CREATE TABLE stream_manager_leadership (

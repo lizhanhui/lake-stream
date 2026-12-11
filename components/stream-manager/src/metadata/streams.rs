@@ -84,7 +84,7 @@ impl MetadataStore {
             })?;
 
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(stream_id.0)
         .bind(initial_extent_id.0 as i64)
@@ -116,6 +116,21 @@ impl MetadataStore {
             })?;
         }
 
+        // Initial Advance transition (prev NULL, Phase 2 NotApplicable); the
+        // reconciler drives Allocated -> Registering -> Ready for it.
+        Self::insert_transition_tx(
+            &mut tx,
+            stream_id,
+            epoch,
+            super::TransitionKind::Advance,
+            None,
+            Some(initial_extent_id),
+            super::ActivationState::Allocated,
+            super::Phase2State::NotApplicable,
+            "create_stream",
+        )
+        .await?;
+
         tx.commit()
             .await
             .context(DatabaseSnafu { message: "commit" })?;
@@ -134,6 +149,20 @@ impl MetadataStore {
             message: "begin transaction",
         })?;
 
+        sqlx::query("DELETE FROM epoch_transition_event WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete epoch_transition_event",
+            })?;
+        sqlx::query("DELETE FROM epoch_transition WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "delete epoch_transition",
+            })?;
         sqlx::query("DELETE FROM stream_replica WHERE stream_id = ?")
             .bind(stream_id.0)
             .execute(&mut *tx)
@@ -277,7 +306,9 @@ impl MetadataStore {
         &self,
     ) -> Result<Vec<SealedOnlyStreamInfo>, StorageError> {
         let rows = sqlx::query(
-            "SELECT s.stream_id, s.epoch, s.replication_factor, s.epoch_sealed, \
+            "SELECT s.stream_id, s.epoch, s.replication_factor, \
+                    EXISTS (SELECT 1 FROM epoch_transition t \
+                            WHERE t.stream_id = s.stream_id AND t.epoch = s.epoch AND t.kind = 1) AS epoch_sealed, \
                     (s.storage_class = 0 AND EXISTS ( \
                         SELECT 1 FROM extent es \
                         WHERE es.stream_id = s.stream_id AND es.state = ? \
@@ -313,7 +344,7 @@ impl MetadataStore {
                 stream_id: StreamId(r.get::<u32, _>("stream_id")),
                 epoch: Epoch(r.get::<i32, _>("epoch") as u32),
                 replication_factor: r.get::<u8, _>("replication_factor"),
-                epoch_sealed: r.get::<u8, _>("epoch_sealed") != 0,
+                epoch_sealed: r.get::<i64, _>("epoch_sealed") != 0,
                 has_immutable_s3: r.get::<i64, _>("has_immutable_s3") != 0,
                 last_activity_age_secs: r
                     .try_get::<Option<i64>, _>("last_activity_age_secs")

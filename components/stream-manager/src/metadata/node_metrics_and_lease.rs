@@ -268,7 +268,7 @@ impl MetadataStore {
         // `global_degraded_active > 0`.
         let degraded_active_row = sqlx::query(
             "SELECT COUNT(*) AS cnt FROM ( \
-               SELECT e.stream_id, e.extent_id, e.primary_ready, s.replication_factor, \
+               SELECT e.stream_id, e.extent_id, s.replication_factor, \
                       COALESCE(SUM(CASE \
                         WHEN n.state = ? \
                          AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
@@ -279,8 +279,11 @@ impl MetadataStore {
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
                WHERE s.storage_class = 0 \
                  AND e.state = ? \
-               GROUP BY e.stream_id, e.extent_id, e.primary_ready, s.replication_factor \
-               HAVING e.primary_ready = 0 \
+               GROUP BY e.stream_id, e.extent_id, s.replication_factor \
+               HAVING NOT EXISTS ( \
+                        SELECT 1 FROM epoch_transition t \
+                        WHERE t.stream_id = e.stream_id AND t.epoch = e.epoch \
+                          AND t.kind = 0 AND t.activation_state = 4) \
                    OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
              ) AS degraded",
         )

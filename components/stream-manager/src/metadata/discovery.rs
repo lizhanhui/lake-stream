@@ -79,6 +79,10 @@ impl MetadataStore {
 
     /// Describe extents for a stream with full replica info and node liveness.
     ///
+    /// Only extents whose epoch's `Advance` transition is activation `Ready`
+    /// (kind = 0, activation_state = 4 in the EXISTS predicates below) are
+    /// visible to clients; internal seal logic uses unfiltered extent queries.
+    ///
     /// Returns extents ordered by extent_id **descending** (latest first).
     /// - `count = 0`: return all extents.
     /// - `count = 1`: return just the latest (typically the active/mutable) extent.
@@ -90,16 +94,16 @@ impl MetadataStore {
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let extent_rows = if count == 0 {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
-                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC",
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) ORDER BY extent_id DESC",
             )
             .bind(stream_id.0)
             .fetch_all(&self.pool)
             .await
         } else {
             sqlx::query(
-                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
-                 FROM extent WHERE stream_id = ? AND primary_ready = 1 ORDER BY extent_id DESC LIMIT ?",
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) ORDER BY extent_id DESC LIMIT ?",
             )
             .bind(stream_id.0)
             .bind(count)
@@ -214,8 +218,8 @@ impl MetadataStore {
         extent_id: ExtentId,
     ) -> Result<Option<ExtentInfo>, StorageError> {
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
-             FROM extent WHERE stream_id = ? AND extent_id = ? AND primary_ready = 1",
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+             FROM extent WHERE stream_id = ? AND extent_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4)",
         )
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
@@ -361,9 +365,9 @@ impl MetadataStore {
 
         // Try sealed/flushed extents first: start_offset <= offset < end_offset.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
                AND start_offset <= ? AND ? < end_offset \
              ORDER BY extent_id ASC LIMIT 1",
         )
@@ -400,11 +404,11 @@ impl MetadataStore {
             }));
         }
 
-        // Fall back to the Active extent where start_offset <= offset and primary_ready = 1.
+        // Fall back to the Active extent where start_offset <= offset and activation is Ready.
         let row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state = ? AND primary_ready = 1 AND start_offset <= ? \
+             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) AND start_offset <= ? \
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
@@ -435,14 +439,14 @@ impl MetadataStore {
         }
 
         // EOF fallback for `SealedOnly` streams (strictly when NO `Active` extent
-        // exists, so unready `primary_ready = 0` Active successors remain hidden):
+        // exists, so not-yet-Ready Active successors remain hidden):
         // when `offset` sits exactly at the latest `Sealed`/`Flushed` extent's
         // `end_offset` (and `>= trim_offset`), return that extent so readers
         // observe a clean empty EOF rather than `InvalidOffset`.
         let tail_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
                AND NOT EXISTS ( \
                  SELECT 1 FROM extent a WHERE a.stream_id = ? AND a.state = ? \
                ) \
@@ -600,9 +604,9 @@ impl MetadataStore {
 
         // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
         let sealed_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND primary_ready = 1 \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
                AND end_offset > start_offset AND end_offset > ? \
                AND max_timestamp >= ? \
              ORDER BY extent_id ASC LIMIT 1",
@@ -658,9 +662,9 @@ impl MetadataStore {
 
         // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
         let active_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key, primary_ready \
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state = ? AND primary_ready = 1 \
+             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
@@ -700,7 +704,7 @@ impl MetadataStore {
         // 3. No active extent (e.g. SealedOnly backpressure or empty stream): resolve tail offset.
         let max_end: u64 = sqlx::query(
             "SELECT COALESCE(MAX(end_offset), 0) AS max_end \
-             FROM extent WHERE stream_id = ? AND primary_ready = 1",
+             FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4)",
         )
         .bind(stream_id.0)
         .fetch_one(&mut *tx)

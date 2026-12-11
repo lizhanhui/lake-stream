@@ -3,11 +3,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, ResourceExhaustedSnafu, StorageError, UnknownStreamSnafu};
-use common::types::{Epoch, ErrorCode, ExtentPolicy, Offset, StorageClass, StreamConfig, StreamId};
+use common::types::{Epoch, ErrorCode, Offset, StorageClass, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::{PlannedSealOutcome, RegisterRecovery, SealMode, SealResolution, StreamManagerStore};
+use super::epoch_reconciler::DriveOutcome;
+use super::{PlannedSealOutcome, SealMode, SealResolution, StreamManagerStore};
 use crate::metadata::EpochSealResult;
 
 impl StreamManagerStore {
@@ -21,11 +22,13 @@ impl StreamManagerStore {
     /// - Fences against `expected_epoch` inside the same MySQL transaction as
     ///   sealing, successor allocation, and replica insertion (Findings 5 & 6).
     /// - Reconciles any autonomous predecessor extents reported by the sealed EN.
-    /// - Keeps the successor hidden (`primary_ready = 0`) until Primary
-    ///   `RegisterExtent` ACKs, and ensures stale-seal / CAS-loser paths also
-    ///   confirm Primary readiness before returning a route.
-    /// - Dispatches Phase 2 `SealExtentNodeCommit` and immediate DR flush as soon
-    ///   as metadata commits so a `RegisterExtent` failure never skips them.
+    /// - Keeps the successor hidden (transition activation != Ready) until
+    ///   Primary `RegisterExtent` ACKs, and ensures stale-seal / CAS-loser paths
+    ///   also confirm Primary readiness before returning a route.
+    /// - Drives the epoch transition (claim → register → Ready) and only then
+    ///   dispatches Phase 2 `SealExtentNodeCommit`, so in-flight appends wake
+    ///   after the new route is visible; on failure the transition row stays
+    ///   non-terminal for the reconciler sweep (Phase 2 stays `Pending`).
     ///
     /// Returns `(effective_epoch, sealed_end_offset, primary_addr)`.
     pub async fn seal_and_advance_epoch(
@@ -169,12 +172,12 @@ impl StreamManagerStore {
                     .confirm_already_advanced_epoch(stream_id, latest_epoch)
                     .await;
             }
-        } else if !active.primary_ready {
-            // `expected_epoch` has never been published to clients (`primary_ready == 0`).
-            // Replace it atomically under `primary_ready = 0` fencing rather than sending
+        } else if !self.store.is_epoch_ready(stream_id, expected_epoch).await? {
+            // `expected_epoch` has never been published to clients (activation != Ready).
+            // Replace it atomically under not-Ready fencing rather than sending
             // `SealExtentNodePrepare` to replicas that may not have received `RegisterExtent`
             // yet (which would fence `expected_epoch` on the EN and wedge readiness if
-            // Phase 1 fails with `UnknownStream`). If `primary_ready` flipped to `1`
+            // Phase 1 fails with `UnknownStream`). If activation flipped to Ready
             // concurrently, `try_replace_unready_epoch` returns `Ok(None)` and we fall
             // through to normal Phase 1 sealing.
             if let Some((new_epoch, end_offset, new_primary)) = self
@@ -227,13 +230,7 @@ impl StreamManagerStore {
             .await?
             .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
         let replication_factor = stream_row.replication_factor as usize;
-        let cache_extents = stream_row.cache_extents;
-        let min_extent_capacity = stream_row.min_extent_capacity;
-        let max_extent_capacity = stream_row.max_extent_capacity;
-        let extent_growth_factor = stream_row.extent_growth_factor;
         let storage_class = stream_row.storage_class;
-        let timestamp_type = stream_row.timestamp_type;
-        let enable_extent_pool = stream_row.enable_extent_pool;
         let quorum = replication_factor / 2 + 1;
         // ISO-10: Check `get_alive_nodes()` once before Phase 1 (skipping the
         // expensive load-scoring `allocator.pick_nodes()` DB queries on the common
@@ -464,18 +461,6 @@ impl StreamManagerStore {
                 effective_sealed_extent_id,
                 effective_end_offset,
             } => {
-                // Phase 2: broadcast SealExtentNodeCommit to old replicas immediately
-                // after the authoritative seal commits so a RegisterExtent failure
-                // never skips finalizing the old epoch's seal point.
-                self.spawn_seal_phase2_commits(
-                    &old_replicas,
-                    stream_id,
-                    effective_sealed_extent_id,
-                    expected_epoch,
-                    sealed_start_offset,
-                    effective_end_offset,
-                );
-
                 // Immediate DR flush whenever the old Primary is unreachable OR restarted
                 // in-place without state (`primary_lost_state`), regardless of whether its
                 // node row is already Alive again (ISSUE3-001). Flush ALL sealed extents of
@@ -494,75 +479,34 @@ impl StreamManagerStore {
                 }
 
                 let new_primary_addr = new_replicas[0].0.clone();
-                let replica_pairs: Vec<(String, u8)> = new_replicas
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (addr, _))| (addr.clone(), i as u8))
-                    .collect();
-                let config = StreamConfig {
-                    stream_id,
-                    replication_factor: replica_pairs.len() as u8,
-                    epoch: new_epoch,
-                    storage_class,
-                    timestamp_type,
-                    policy: ExtentPolicy {
-                        cache: cache_extents,
-                        min_capacity: min_extent_capacity,
-                        max_capacity: max_extent_capacity,
-                        scale_factor: extent_growth_factor,
-                        enable_extent_pool,
-                    },
-                };
 
                 info!(
                     "new extent {} allocated for stream {} at epoch {}, primary={new_primary_addr} (pending eager replica registration)",
                     new_extent_id, stream_id, new_epoch
                 );
 
-                // Wait for RegisterExtent ACKs from Primary + all Secondaries before
-                // marking the successor ready for client discovery. On failure,
-                // primary_ready stays 0 and stale retries / leader repair re-drive it.
-                if let Err(e) = self
-                    .register_epoch_replicas(
-                        config,
-                        new_extent_id,
-                        effective_end_offset,
-                        &replica_pairs,
-                    )
-                    .await
-                {
-                    match self.classify_register_failure(stream_id, new_epoch).await? {
-                        RegisterRecovery::EpochAdvanced(latest) => {
-                            let (confirmed_epoch, primary_addr) =
-                                self.ensure_epoch_primary_ready(stream_id, latest).await?;
-                            return Ok(PlannedSealOutcome::Sealed {
-                                new_epoch: confirmed_epoch,
-                                end_offset: Offset(0),
-                                new_primary: primary_addr,
-                                degraded: false,
-                                already_advanced: false,
-                            });
-                        }
-                        RegisterRecovery::AlreadyReady => {
-                            return Ok(PlannedSealOutcome::Sealed {
-                                new_epoch,
-                                end_offset: Offset(effective_end_offset),
-                                new_primary: new_primary_addr,
-                                degraded,
-                                already_advanced: false,
-                            });
-                        }
-                        RegisterRecovery::StillUnready => return Err(e),
-                    }
-                }
-
-                if !self
+                // Drive the persisted transition: claim → RegisterExtent ACKs
+                // from Primary + all Secondaries → activation Ready, and only
+                // then Phase 2 (spawned by drive_transition). On failure the
+                // row stays RegisterFailed/Pending for the reconciler sweep —
+                // Phase 1 has already fenced the old epoch, so no appends are
+                // accepted into it during the wait.
+                let transition = self
                     .store
-                    .mark_extent_primary_ready_if_current(stream_id, new_extent_id, new_epoch)
+                    .get_advance_transition(stream_id, new_epoch)
+                    .await?
+                    .ok_or_else(|| InternalSnafu {
+                        message: format!(
+                            "missing epoch transition for stream {stream_id} epoch {new_epoch} after bump"
+                        ),
+                    }
+                    .build())?;
+                match self
+                    .drive_transition(&transition, "seal_and_advance_epoch")
                     .await?
                 {
-                    let latest = self.store.get_stream_epoch(stream_id).await?;
-                    if latest.0 > new_epoch.0 {
+                    DriveOutcome::Activated(_) => {}
+                    DriveOutcome::Superseded(latest) => {
                         let (confirmed_epoch, primary_addr) =
                             self.ensure_epoch_primary_ready(stream_id, latest).await?;
                         return Ok(PlannedSealOutcome::Sealed {
@@ -570,6 +514,25 @@ impl StreamManagerStore {
                             end_offset: Offset(0),
                             new_primary: primary_addr,
                             degraded: false,
+                            already_advanced: false,
+                        });
+                    }
+                    DriveOutcome::Failed(e) => return Err(e),
+                    DriveOutcome::Waiting => {
+                        // Another SM instance holds the registration claim;
+                        // wait for its Ready flip instead of duplicating work.
+                        let (confirmed_epoch, primary_addr) = self
+                            .ensure_epoch_primary_ready(stream_id, new_epoch)
+                            .await?;
+                        return Ok(PlannedSealOutcome::Sealed {
+                            new_epoch: confirmed_epoch,
+                            end_offset: if confirmed_epoch == new_epoch {
+                                Offset(effective_end_offset)
+                            } else {
+                                Offset(0)
+                            },
+                            new_primary: primary_addr,
+                            degraded: confirmed_epoch == new_epoch && degraded,
                             already_advanced: false,
                         });
                     }

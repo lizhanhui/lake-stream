@@ -46,6 +46,8 @@ pub async fn clean_database(mysql_url: &str) -> MetadataStore {
         "broker_node",
         "broker_schema_history",
         "stream_replica",
+        "epoch_transition_event",
+        "epoch_transition",
         "extent",
         "stream_sequence",
         "stream",

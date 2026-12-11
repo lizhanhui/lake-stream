@@ -1,8 +1,8 @@
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    EntrySequence, ErrorCode, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState,
-    ExtentSummary, HealReplicaAction, IsolateMode, NodeDetail, NodeMetrics, NodeState,
-    StorageClass, TimestampType,
+    EntrySequence, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentInfo,
+    ExtentPolicy, ExtentProgressEntry, ExtentState, ExtentSummary, HealReplicaAction, IsolateMode,
+    NodeDetail, NodeMetrics, NodeState, StorageClass, TimestampType,
 };
 use flatbuffers::FlatBufferBuilder;
 
@@ -124,6 +124,90 @@ pub(super) fn build_fb_node_details<'a>(
         return None;
     }
     let items: Vec<_> = nodes.iter().map(|n| build_fb_node_detail(fbb, n)).collect();
+    Some(fbb.create_vector(&items))
+}
+
+pub(super) fn build_fb_epoch_transition_event<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    ev: &EpochTransitionEventInfo,
+) -> flatbuffers::WIPOffset<fb::EpochTransitionEventInfo<'a>> {
+    let axis = fbb.create_string(&ev.axis);
+    let from_state = fbb.create_string(&ev.from_state);
+    let to_state = fbb.create_string(&ev.to_state);
+    let reason = fbb.create_string(ev.reason.as_deref().unwrap_or_default());
+    let actor = fbb.create_string(ev.actor.as_deref().unwrap_or_default());
+    fb::EpochTransitionEventInfo::create(
+        fbb,
+        &fb::EpochTransitionEventInfoArgs {
+            axis: Some(axis),
+            from_state: Some(from_state),
+            to_state: Some(to_state),
+            reason: Some(reason),
+            actor: Some(actor),
+            age_secs: ev.age_secs,
+        },
+    )
+}
+
+pub(super) fn build_fb_epoch_transition<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    t: &EpochTransitionInfo,
+) -> flatbuffers::WIPOffset<fb::EpochTransitionInfo<'a>> {
+    let kind = fbb.create_string(&t.kind);
+    let activation = fbb.create_string(&t.activation);
+    let phase2 = fbb.create_string(&t.phase2);
+    let last_error = fbb.create_string(t.last_error.as_deref().unwrap_or_default());
+    let owner = fbb.create_string(t.owner.as_deref().unwrap_or_default());
+    let events: Vec<_> = t
+        .events
+        .iter()
+        .map(|ev| build_fb_epoch_transition_event(fbb, ev))
+        .collect();
+    let events_off = if events.is_empty() {
+        None
+    } else {
+        Some(fbb.create_vector(&events))
+    };
+    fb::EpochTransitionInfo::create(
+        fbb,
+        &fb::EpochTransitionInfoArgs {
+            stream_id: t.stream_id,
+            epoch: t.epoch,
+            kind: Some(kind),
+            activation: Some(activation),
+            phase2: Some(phase2),
+            has_prev: t.prev_extent_id.is_some(),
+            prev_extent_id: t.prev_extent_id.unwrap_or(0) as u64,
+            prev_start_offset: t.prev_start_offset.unwrap_or(0),
+            prev_end_offset: t.prev_end_offset.unwrap_or(0),
+            has_new: t.new_extent_id.is_some(),
+            new_extent_id: t.new_extent_id.unwrap_or(0) as u64,
+            register_attempts: t.register_attempts,
+            phase2_attempts: t.phase2_attempts,
+            last_error: Some(last_error),
+            owner: Some(owner),
+            version: t.version,
+            updated_age_secs: t.updated_age_secs,
+            events: events_off,
+        },
+    )
+}
+
+pub(super) fn build_fb_epoch_transitions<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    transitions: &[EpochTransitionInfo],
+) -> Option<
+    flatbuffers::WIPOffset<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::EpochTransitionInfo<'a>>>,
+    >,
+> {
+    if transitions.is_empty() {
+        return None;
+    }
+    let items: Vec<_> = transitions
+        .iter()
+        .map(|t| build_fb_epoch_transition(fbb, t))
+        .collect();
     Some(fbb.create_vector(&items))
 }
 

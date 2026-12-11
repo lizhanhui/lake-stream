@@ -109,6 +109,17 @@ lsctl describe ext 12 3 -o json
 
 ---
 
+### 3b. `describe transitions` (aliases: `transition`, `tr`)
+
+Inspect a stream's persisted epoch-transition state machine (newest epoch first): activation (`Allocated`/`Registering`/`RegisterFailed`/`Ready`/`Superseded`), Phase 2 state, attempts, claim owner, last error, and the per-transition event timeline. This is the first stop when a failover appears stuck.
+
+```bash
+lsctl describe transitions orders-events
+lsctl describe transitions 12 --limit 5 -o json
+```
+
+---
+
 ### 4. `isolate`
 
 Isolate an Extent Node (`Alive -> Draining`) and trigger scheduled 1-RTT seal-and-new evacuation of all active streams hosted on that node (both Primary and Secondary roles).

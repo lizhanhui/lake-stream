@@ -2,8 +2,9 @@ use common::errors::StorageError;
 use flatbuffers::FlatBufferBuilder;
 
 use super::helpers::{
-    EncodedMessage, build_fb_extent_infos, build_fb_node_detail, build_fb_node_details,
-    checked_str, to_fb_error_code, to_fb_heal_replica_action, to_fb_isolate_mode, to_fb_node_state,
+    EncodedMessage, build_fb_epoch_transitions, build_fb_extent_infos, build_fb_node_detail,
+    build_fb_node_details, checked_str, to_fb_error_code, to_fb_heal_replica_action,
+    to_fb_isolate_mode, to_fb_node_state,
 };
 use crate::fb::lake_stream::rpc as fb;
 use crate::frame::VariableHeader;
@@ -285,6 +286,57 @@ pub(super) fn encode<'a>(
                 fbb,
                 &fb::DescribeNodeRespErrorArgs {
                     request_id: *request_id,
+                    error_code: to_fb_error_code(*error_code),
+                },
+            )
+            .as_union_value(),
+        ),
+        VariableHeader::DescribeTransitions {
+            request_id,
+            stream_id,
+            limit,
+        } => (
+            fb::Message::DescribeTransitions,
+            fb::DescribeTransitions::create(
+                fbb,
+                &fb::DescribeTransitionsArgs {
+                    request_id: *request_id,
+                    stream_id: stream_id.0,
+                    limit: *limit,
+                },
+            )
+            .as_union_value(),
+        ),
+        VariableHeader::DescribeTransitionsResp {
+            request_id,
+            stream_id,
+            transitions,
+        } => {
+            let transitions_off = build_fb_epoch_transitions(fbb, transitions);
+            (
+                fb::Message::DescribeTransitionsResp,
+                fb::DescribeTransitionsResp::create(
+                    fbb,
+                    &fb::DescribeTransitionsRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        transitions: transitions_off,
+                    },
+                )
+                .as_union_value(),
+            )
+        }
+        VariableHeader::DescribeTransitionsRespError {
+            request_id,
+            stream_id,
+            error_code,
+        } => (
+            fb::Message::DescribeTransitionsRespError,
+            fb::DescribeTransitionsRespError::create(
+                fbb,
+                &fb::DescribeTransitionsRespErrorArgs {
+                    request_id: *request_id,
+                    stream_id: stream_id.0,
                     error_code: to_fb_error_code(*error_code),
                 },
             )

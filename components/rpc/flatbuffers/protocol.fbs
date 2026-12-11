@@ -775,6 +775,54 @@ table DeleteStreamRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table EpochTransitionEventInfo {
+    axis: string;
+    from_state: string;
+    to_state: string;
+    reason: string;
+    actor: string;
+    age_secs: long;
+}
+
+table EpochTransitionInfo {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: string;
+    activation: string;
+    phase2: string;
+    has_prev: bool = false;
+    prev_extent_id: uint64;
+    prev_start_offset: uint64;
+    prev_end_offset: uint64;
+    has_new: bool = false;
+    new_extent_id: uint64;
+    register_attempts: uint32;
+    phase2_attempts: uint32;
+    last_error: string;
+    owner: string;
+    version: uint32;
+    updated_age_secs: long;
+    events: [EpochTransitionEventInfo];
+}
+
+table DescribeTransitions {
+    request_id: uint32;
+    stream_id: uint32;
+    limit: uint32;
+}
+
+table DescribeTransitionsResp {
+    request_id: uint32;
+    stream_id: uint32;
+    transitions: [EpochTransitionInfo];
+}
+
+table DescribeTransitionsRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -861,6 +909,9 @@ union Message {
     DeleteStream,
     DeleteStreamResp,
     DeleteStreamRespError,
+    DescribeTransitions,
+    DescribeTransitionsResp,
+    DescribeTransitionsRespError,
 }
 
 table FrameMetadata {

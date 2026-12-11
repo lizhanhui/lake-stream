@@ -507,9 +507,17 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     assert_eq!(r_after.epoch, Epoch(3));
     assert_eq!(r_after.offset, Offset(1));
 
-    // And `bump_epoch_if_unready` must refuse once the active extent is `primary_ready = 1`.
+    // And `bump_epoch_if_unready` must refuse once activation is `Ready`.
     let active_e3 = meta.get_mutable_extent(s3).await.unwrap().unwrap();
-    assert!(active_e3.primary_ready);
+    let transition_e3 = meta
+        .get_advance_transition(s3, Epoch(3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        transition_e3.is_ready(),
+        "epoch 3 transition must be Ready: {transition_e3:?}"
+    );
     let refused = meta
         .bump_epoch_if_unready(
             s3,
@@ -527,6 +535,276 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     let _ = e3_unready;
 
     mock_task.abort();
+    sm.stop().await;
+    en.stop().await;
+}
+
+/// Explicit epoch-transition state machine: a transition seeded in
+/// `RegisterFailed` (crashed claim owner) and one abandoned in `Registering`
+/// (expired lease) are both driven to `Ready` by the reconciler path taken
+/// on a stale seal, with the full timeline visible in the event log.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
+    use stream_manager::metadata::{ActivationState, Phase2State, TransitionAxis, TransitionKind};
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000, // disable background ticks; drive via stale seal
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg.clone()).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 5000,
+        ..Default::default()
+    })
+    .await;
+    let en_addr = en.addr().to_string();
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (s1, e1, _, _) = cluster
+        .create_stream(
+            "transition-reconciler",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let r0 = cluster
+        .append(s1, Bytes::from_static(b"rec0"))
+        .await
+        .unwrap();
+    assert_eq!(r0.offset, Offset(0));
+
+    // ── Case 1: Allocated -> claim -> RegisterFailed (crashed driver) ──
+    let res = meta
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            1,
+            0,
+            0,
+            &[(en_addr.clone(), 0)],
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    let e2 = match res {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            ..
+        } => {
+            assert_eq!(new_epoch, Epoch(2));
+            new_extent_id
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    let row = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.activation, ActivationState::Allocated);
+    assert_eq!(row.phase2, Phase2State::Pending);
+
+    let claimed = meta
+        .claim_activation(&row, "test-crashed-driver")
+        .await
+        .unwrap()
+        .expect("claim from Allocated must succeed");
+    assert_eq!(claimed.activation, ActivationState::Registering);
+    assert!(
+        meta.fail_activation(
+            &claimed,
+            "simulated register boom",
+            "register_failed",
+            "test-crashed-driver"
+        )
+        .await
+        .unwrap()
+    );
+    let failed = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.activation, ActivationState::RegisterFailed);
+    assert_eq!(failed.register_attempts, 1);
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("simulated register boom")
+    );
+
+    // Successor stays hidden while RegisterFailed.
+    let visible = sm_client.describe_stream(s1, 0).await.unwrap();
+    assert!(visible.iter().all(|e| e.extent_id != e2.0));
+
+    // Stale seal drives the reconciler: RegisterFailed -> Registering -> Ready.
+    let (ep2, pri2) = sm_client
+        .seal(s1, Epoch(1))
+        .await
+        .expect("stale seal must drive RegisterFailed transition to Ready");
+    assert_eq!(ep2, Epoch(2));
+    assert_eq!(pri2, en_addr);
+
+    let ready_row = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ready_row.is_ready(), "{ready_row:?}");
+
+    // Event timeline records the full path, including the failed attempt.
+    let events = meta
+        .get_transition_events(s1, Epoch(2), TransitionKind::Advance, 10)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|ev| {
+            ev.axis == TransitionAxis::Activation
+                && ev.from_state == ActivationState::RegisterFailed.as_u8()
+                && ev.to_state == ActivationState::Registering.as_u8()
+        }),
+        "events must show reclaim: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| {
+            ev.axis == TransitionAxis::Activation && ev.to_state == ActivationState::Ready.as_u8()
+        }),
+        "events must show Ready: {events:?}"
+    );
+
+    let r1 = cluster
+        .append(s1, Bytes::from_static(b"rec1"))
+        .await
+        .expect("append on recovered Epoch(2) must succeed");
+    assert_eq!(r1.epoch, Epoch(2));
+    assert_eq!(r1.offset, Offset(1));
+
+    // Phase 2 for epoch 1 was spawned by the drive and completes asynchronously.
+    let mut phase2_committed = false;
+    for _ in 0..50 {
+        let row = meta
+            .get_advance_transition(s1, Epoch(2))
+            .await
+            .unwrap()
+            .unwrap();
+        if row.phase2 == Phase2State::Committed {
+            phase2_committed = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        phase2_committed,
+        "phase2 must complete for epoch 2 transition"
+    );
+
+    // ── Case 2: abandoned Registering claim (expired lease) is reclaimed ──
+    let res3 = meta
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(2),
+            e2,
+            2,
+            0,
+            0,
+            &[(en_addr.clone(), 0)],
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    let e3 = match res3 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            ..
+        } => {
+            assert_eq!(new_epoch, Epoch(3));
+            new_extent_id
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    let row3 = meta
+        .get_advance_transition(s1, Epoch(3))
+        .await
+        .unwrap()
+        .unwrap();
+    let abandoned = meta
+        .claim_activation(&row3, "test-crashed-sm")
+        .await
+        .unwrap()
+        .expect("claim from Allocated must succeed");
+    assert_eq!(abandoned.activation, ActivationState::Registering);
+    let _ = e3;
+
+    // Stale seal waits out the lease, reclaims, registers, and readies epoch 3.
+    let (ep3, pri3) = sm_client
+        .seal(s1, Epoch(2))
+        .await
+        .expect("stale seal must reclaim expired claim and ready epoch 3");
+    assert_eq!(ep3, Epoch(3));
+    assert_eq!(pri3, en_addr);
+
+    let row3 = meta
+        .get_advance_transition(s1, Epoch(3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row3.is_ready(), "{row3:?}");
+
+    // Diagnosis RPC: transitions + events are visible newest-first.
+    let described = sm_client
+        .describe_transitions(s1, 10)
+        .await
+        .expect("describe_transitions must succeed");
+    assert!(
+        described
+            .iter()
+            .any(|t| t.epoch == 3 && t.activation == "Ready" && !t.events.is_empty()),
+        "describe_transitions must expose epoch 3 Ready row with events: {described:?}"
+    );
+    let events3 = meta
+        .get_transition_events(s1, Epoch(3), TransitionKind::Advance, 10)
+        .await
+        .unwrap();
+    assert!(
+        events3.iter().any(|ev| {
+            ev.axis == TransitionAxis::Activation
+                && ev.to_state == ActivationState::RegisterFailed.as_u8()
+                && ev.reason.as_deref() == Some("lease_expired")
+        }),
+        "events must show lease expiry reclaim: {events3:?}"
+    );
+
+    let r2 = cluster
+        .append(s1, Bytes::from_static(b"rec2"))
+        .await
+        .expect("append on recovered Epoch(3) must succeed");
+    assert_eq!(r2.epoch, Epoch(3));
+    assert_eq!(r2.offset, Offset(2));
+
     sm.stop().await;
     en.stop().await;
 }

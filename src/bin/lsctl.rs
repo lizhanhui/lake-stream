@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::StreamClient;
 use common::errors::StorageError;
 use common::types::{
-    ExtentId, ExtentInfo, ExtentState, IsolateMode, IsolateNodeResult, NodeDetail, NodeState,
-    StreamId,
+    EpochTransitionInfo, ExtentId, ExtentInfo, ExtentState, IsolateMode, IsolateNodeResult,
+    NodeDetail, NodeState, StreamId,
 };
 use protocol_kafka::admin_client::KafkaAdminClient;
 use serde::Serialize;
@@ -233,6 +233,15 @@ enum DescribeResource {
         stream: String,
         /// Numeric extent ID.
         extent_id: u32,
+    },
+    /// Describe a stream's persisted epoch-transition state machine rows and event timelines.
+    #[command(name = "transitions", visible_aliases = ["transition", "tr"])]
+    Transitions {
+        /// Stream ID (integer) or stream name.
+        stream: String,
+        /// Maximum number of transition rows to return (newest epoch first).
+        #[arg(long = "limit", short = 'n', default_value_t = 10)]
+        limit: u32,
     },
 }
 
@@ -580,6 +589,81 @@ fn print_stream_table(stream_id: StreamId, extents: &[ExtentInfo]) {
     print_table(&headers, &rows);
 }
 
+fn print_transitions_table(stream_id: StreamId, transitions: &[EpochTransitionInfo]) {
+    println!(
+        "Stream ID: {}  Epoch Transitions: {}",
+        stream_id.0,
+        transitions.len()
+    );
+    if transitions.is_empty() {
+        return;
+    }
+    let headers = [
+        "EPOCH",
+        "KIND",
+        "ACTIVATION",
+        "PHASE2",
+        "PREV_EXTENT",
+        "PREV_RANGE",
+        "NEW_EXTENT",
+        "REG_ATT",
+        "PHASE2_ATT",
+        "AGE_SECS",
+        "OWNER",
+        "LAST_ERROR",
+    ];
+    let rows: Vec<Vec<String>> = transitions
+        .iter()
+        .map(|t| {
+            vec![
+                t.epoch.to_string(),
+                t.kind.clone(),
+                t.activation.clone(),
+                t.phase2.clone(),
+                t.prev_extent_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                match (t.prev_start_offset, t.prev_end_offset) {
+                    (Some(s), Some(e)) => format!("[{s},{e})"),
+                    _ => "-".to_string(),
+                },
+                t.new_extent_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                t.register_attempts.to_string(),
+                t.phase2_attempts.to_string(),
+                t.updated_age_secs.to_string(),
+                t.owner.as_deref().unwrap_or("-").to_string(),
+                t.last_error.as_deref().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(&headers, &rows);
+
+    for t in transitions {
+        if t.events.is_empty() {
+            continue;
+        }
+        println!("\nEvents epoch {} kind {} (newest first):", t.epoch, t.kind);
+        let headers = ["AXIS", "FROM", "TO", "REASON", "ACTOR", "AGE_SECS"];
+        let rows: Vec<Vec<String>> = t
+            .events
+            .iter()
+            .map(|ev| {
+                vec![
+                    ev.axis.clone(),
+                    ev.from_state.clone(),
+                    ev.to_state.clone(),
+                    ev.reason.as_deref().unwrap_or("-").to_string(),
+                    ev.actor.as_deref().unwrap_or("-").to_string(),
+                    ev.age_secs.to_string(),
+                ]
+            })
+            .collect();
+        print_table(&headers, &rows);
+    }
+}
+
 fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
     println!("Stream ID:         {}", stream_id.0);
     println!("Extent ID:         {}", ext.extent_id);
@@ -786,6 +870,30 @@ async fn run(cli: Cli) -> Result<(), String> {
                         );
                     }
                     OutputFormat::Table => print_stream_table(stream_id, &extents),
+                }
+            }
+            DescribeResource::Transitions { stream, limit } => {
+                let stream_id = if let Ok(id) = stream.parse::<u32>() {
+                    StreamId(id)
+                } else {
+                    let (id, _) = client
+                        .describe_stream_by_name(&stream, 1)
+                        .await
+                        .map_err(|e| format!("resolve stream '{stream}' failed: {e}"))?;
+                    id
+                };
+                let transitions = client
+                    .describe_transitions(stream_id, limit)
+                    .await
+                    .map_err(|e| format!("describe transitions failed: {e}"))?;
+                match cli.output {
+                    OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&transitions).map_err(|e| e.to_string())?
+                        );
+                    }
+                    OutputFormat::Table => print_transitions_table(stream_id, &transitions),
                 }
             }
             DescribeResource::Extent { stream, extent_id } => {

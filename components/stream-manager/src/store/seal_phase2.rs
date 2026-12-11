@@ -2,18 +2,17 @@ use std::time::Duration;
 
 use common::types::{Epoch, ExtentId, StorageClass, StreamId};
 use futures_util::future;
-use log::warn;
 
 use super::{EnClientPool, StreamManagerStore};
 use crate::metadata::MetadataStore;
 
 impl StreamManagerStore {
     /// Deliver Phase 2 `SealExtentNodeCommit` to every live replica of a sealed
-    /// extent with up to `max_attempts` inline retries, clearing
-    /// `extent.commit_pending = 0` only once every still-live replica has
-    /// acknowledged (ISSUE5-001).
+    /// extent with up to `max_attempts` inline retries, marking the owning
+    /// transition's Phase 2 axis `Committed` only once every still-live
+    /// replica has acknowledged (ISSUE5-001).
     ///
-    /// Returns `true` if commit delivery is complete (and `commit_pending` cleared).
+    /// Returns `true` if commit delivery is complete (and Phase 2 committed).
     pub(super) async fn deliver_seal_phase2_commits(
         store: MetadataStore,
         pool: EnClientPool,
@@ -68,9 +67,7 @@ impl StreamManagerStore {
 
         if alive_addrs.is_empty() {
             // No live replicas remain from that epoch/incarnation — nothing left to commit.
-            let _ = store
-                .clear_extent_commit_pending(stream_id, extent_id)
-                .await;
+            let _ = store.complete_phase2_for_extent(stream_id, extent_id).await;
             return true;
         }
 
@@ -207,12 +204,9 @@ impl StreamManagerStore {
             }
         }
 
-        if let Err(e) = store
-            .clear_extent_commit_pending(stream_id, extent_id)
-            .await
-        {
+        if let Err(e) = store.complete_phase2_for_extent(stream_id, extent_id).await {
             log::warn!(
-                "clear_extent_commit_pending failed for stream={} extent={}: {e}",
+                "complete_phase2_for_extent failed for stream={} extent={}: {e}",
                 stream_id,
                 extent_id
             );
@@ -263,9 +257,9 @@ impl StreamManagerStore {
 
     /// Spawn durable Phase 2 `SealExtentNodeCommit` delivery for a sealed extent.
     ///
-    /// Runs inline retries and clears `extent.commit_pending = 0` once all live
-    /// replicas acknowledge; any surviving failure stays `commit_pending = 1` and
-    /// is automatically retried by [`repair_pending_seal_commits`].
+    /// Runs inline retries and marks the owning transition's Phase 2 axis
+    /// `Committed` once all live replicas acknowledge; any surviving failure
+    /// leaves the transition `Pending` for the epoch reconciler sweep.
     pub(crate) fn spawn_seal_phase2_commits(
         &self,
         _replicas: &[crate::metadata::StreamReplicaRow],
@@ -289,44 +283,5 @@ impl StreamManagerStore {
             )
             .await;
         });
-    }
-
-    /// Re-drive Phase 2 `SealExtentNodeCommit` for every extent with
-    /// `commit_pending = 1` until all live replicas acknowledge (ISSUE5-001).
-    ///
-    /// Runs in bounded concurrent batches with a single attempt per tick (the
-    /// heartbeat checker itself provides the retry cadence) so unreachable nodes
-    /// never block or drift the heartbeat checker loop.
-    /// Returns the number of extents whose pending commit completed.
-    pub async fn repair_pending_seal_commits(&self) -> usize {
-        const MAX_CONCURRENT_PHASE2_REPAIRS: usize = 16;
-        let pending = match self.store.get_commit_pending_extents().await {
-            Ok(list) => list,
-            Err(e) => {
-                warn!("repair_pending_seal_commits: query failed: {e}");
-                return 0;
-            }
-        };
-        if pending.is_empty() {
-            return 0;
-        }
-        let mut completed = 0usize;
-        for chunk in pending.chunks(MAX_CONCURRENT_PHASE2_REPAIRS) {
-            let futs = chunk.iter().map(|ext| {
-                Self::deliver_seal_phase2_commits_with_attempts(
-                    self.store.clone(),
-                    self.en_pool.clone(),
-                    ext.stream_id,
-                    ext.extent_id,
-                    ext.epoch,
-                    ext.start_offset,
-                    ext.end_offset,
-                    1,
-                )
-            });
-            let results = future::join_all(futs).await;
-            completed += results.into_iter().filter(|ok| *ok).count();
-        }
-        completed
     }
 }

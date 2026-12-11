@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use common::types::{
-    Epoch, ErrorCode, ExtentId, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_PROGRESS, FLAG_RESPONSE,
-    Offset, Opcode, StreamId,
+    Epoch, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentId,
+    FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_PROGRESS, FLAG_RESPONSE, Offset, Opcode, StreamId,
 };
 
 use super::super::{Frame, VariableHeader};
@@ -354,6 +354,71 @@ fn roundtrip_node_management_frames() {
     assert_eq!(dec.opcode(), Opcode::DescribeNode);
     assert_eq!(dec.flags(), FLAG_RESPONSE);
     assert_eq!(dec.variable_header, desc_resp.variable_header);
+
+    // DescribeTransitions round-trip (request, response with nested events, error constructor).
+    let tr_req = Frame::new(
+        VariableHeader::DescribeTransitions {
+            request_id: 703,
+            stream_id: StreamId(42),
+            limit: 5,
+        },
+        None,
+    );
+    tr_req.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::DescribeTransitions);
+    assert_eq!(dec.flags(), 0);
+    assert_eq!(dec.variable_header, tr_req.variable_header);
+
+    let tr_resp = Frame::new(
+        VariableHeader::DescribeTransitionsResp {
+            request_id: 703,
+            stream_id: StreamId(42),
+            transitions: vec![EpochTransitionInfo {
+                stream_id: 42,
+                epoch: 3,
+                kind: "Advance".to_string(),
+                activation: "RegisterFailed".to_string(),
+                phase2: "Pending".to_string(),
+                prev_extent_id: Some(7),
+                prev_start_offset: Some(100),
+                prev_end_offset: Some(140),
+                new_extent_id: Some(8),
+                register_attempts: 2,
+                phase2_attempts: 1,
+                last_error: Some("boom".to_string()),
+                owner: None,
+                version: 4,
+                updated_age_secs: 12,
+                events: vec![EpochTransitionEventInfo {
+                    axis: "Activation".to_string(),
+                    from_state: "Registering".to_string(),
+                    to_state: "RegisterFailed".to_string(),
+                    reason: Some("register_failed".to_string()),
+                    actor: Some("seal_and_advance_epoch".to_string()),
+                    age_secs: 12,
+                }],
+            }],
+        },
+        None,
+    );
+    tr_resp.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::DescribeTransitions);
+    assert_eq!(dec.flags(), FLAG_RESPONSE);
+    assert_eq!(dec.variable_header, tr_resp.variable_header);
+
+    let tr_err = Frame::describe_transitions_resp_error(
+        703,
+        StreamId(42),
+        ErrorCode::UnknownStream,
+        "no such stream",
+    );
+    tr_err.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::DescribeTransitions);
+    assert!(dec.is_error_response());
+    assert_eq!(dec.variable_header, tr_err.variable_header);
 
     for mode in [
         common::types::IsolateMode::Planned,
