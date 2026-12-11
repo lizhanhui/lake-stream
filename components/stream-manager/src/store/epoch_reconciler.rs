@@ -318,6 +318,15 @@ impl StreamManagerStore {
 
     /// Drive a transition as far as possible right now: activation first
     /// (Ready-before-Phase2 on the success path), then spawn Phase 2 delivery.
+    ///
+    /// Phase 2 is spawned on every outcome except `Waiting`: on `Failed` /
+    /// `Superseded` the predecessor epoch is already fenced by Phase 1 (or
+    /// superseded in metadata), so finalizing it immediately wakes blocked
+    /// appends to drive a retry instead of waiting for the sweep — and a
+    /// superseded row would otherwise never be driven again, leaving its
+    /// Phase 2 `Pending` forever. `Waiting` means another driver owns the
+    /// activation claim; spawning Phase 2 then could wake appends before
+    /// the successor is visible.
     pub async fn drive_transition(
         &self,
         row: &EpochTransitionRow,
@@ -346,10 +355,14 @@ impl StreamManagerStore {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if let DriveOutcome::Activated(ref activated) = outcome
-            && activated.phase2 == Phase2State::Pending
+        if !matches!(outcome, DriveOutcome::Waiting)
+            && let Ok(Some(fresh)) = self
+                .store
+                .get_transition(row.stream_id, row.epoch, row.kind)
+                .await
+            && fresh.phase2 == Phase2State::Pending
         {
-            self.spawn_phase2_for_transition(activated);
+            self.spawn_phase2_for_transition(&fresh);
         }
         Ok(outcome)
     }
