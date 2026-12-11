@@ -142,6 +142,23 @@ STREAM_MANAGER_ADDR=9.134.132.135:9800 \
 
 *(For the full 24-trial `b4480d8` matrix including multi-victim trials and idle `B3`/`B4` runs, see [docs/sla-history.md](sla-history.md).)*
 
+### 3.3 Post-Refactor Validation — Explicit Epoch State Machine (`2026-12-11`, **3 / 3 PASS**)
+
+Re-validation of A1/A3/A5 on the 3-host testbed (isolated bench cluster, SM `:19800` / ENs `:19801`, fast-failover profile, `RF = 2`, 6 streams, victim `en-tx2`) after replacing the `primary_ready` / `commit_pending` / `epoch_sealed` bits with the persisted `epoch_transition` state machine (activation `Ready` before Phase 2 `SealCommit` on the success path):
+
+| ID | RF | Outage & Restart Mode | Victim Role | Write RTO (min–max) | Client Write Errors | Read RTO (min–max) | Restart Write Gap (max) | Epoch Bumps (outage) | Result |
+|---|---:|---|---|---|---:|---|---:|---:|---|
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Primary** | **42–44 ms** | 0 | 19–20 ms | 5 ms | 1 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | **49–52 ms** *(Primary `HealReplica`)* | **0** | 19–20 ms | 5 ms | 1 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | *Unaffected* | 5 ms | 0 | 19–20 ms | 5 ms | 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Primary** | **40 ms** | 0 | 19 ms | 6 ms | 1 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Secondary** | **46–49 ms** | **0** | 18–19 ms | 6 ms | 1 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Primary** | **30–42 ms** | 0 | 19–20 ms | 5 ms | 1 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | **46–49 ms** | **0** | 20 ms | 5 ms | 1 | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | *Unaffected* | 5 ms | 0 | 19–20 ms | 5 ms | 0 | **PASS** |
+
+Aggregate: `27,975 + 17,489 + 25,796` verified ACKed records, `missing_acked = 0`, `corrupted = 0`, `gaps = 0` on every scenario; every sealed extent `Flushed` to S3. SM logs show exactly one `RegisterExtent` ACK batch and one transition-`Ready` per affected stream per scenario (stale-seal `confirming primary readiness` lines are waits on that single registration, not duplicate registrations). Write RTOs are unchanged from the same-day pre-refactor run on this testbed (A1 secondary `49–52 ms`, primary `42–43 ms`); the delta vs the `v0.17.0` baselines above predates this refactor.
+
 ---
 
 ## 4. Millisecond Anatomy of Failover Paths
