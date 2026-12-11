@@ -9,7 +9,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use types::{AppendJob, ForwardJob, StreamJob, StreamOps};
+pub(crate) use types::{AppendJob, ForwardJob, StreamJob, StreamOps, UrgentHealEvent};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
 use std::sync::OnceLock;
@@ -38,39 +38,13 @@ use crate::s3_flusher::FlushRequest;
 use crate::s3_reader::S3ReadCache;
 use crate::stream::Stream;
 
-/// Urgent Primary-side trigger for quorum-blocking `RF = 2` Secondary failures.
-///
-/// Delivered off the hot path via a bounded non-blocking channel to the
-/// ExtentNode heal sweeper task so `RF = 2` Secondary crashes (`Connection refused`)
-/// and silent freezes (`replication_timeout`) invoke `HealReplica` (`0x1D`)
-/// immediately instead of waiting `1.5 * heartbeat_interval_ms + check_interval`.
-#[derive(Debug, Clone)]
-pub(crate) enum UrgentHealEvent {
-    /// Downstream TCP session to `secondary_addr` broke and the immediate
-    /// reconnect attempt failed (e.g., peer crashed with `Connection refused`).
-    PeerConnectFailed { secondary_addr: String },
-    /// A replicated Primary stream (`RF >= 2`) expired at least one `PendingAck`
-    /// after `replication_timeout` because write quorum could not be reached
-    /// (e.g., `RF = 2` secondary lost or `RF >= 3` majority secondaries quarantined).
-    QuorumTimeout {
-        stream_id: StreamId,
-        epoch: Epoch,
-        secondary_addrs: Vec<String>,
-    },
-}
-
 // ── ExtentNodeStore ──────────────────────────────────────────────────────────
 
 /// The ExtentNode's in-memory store: holds all streams and their extents.
 ///
-/// Uses per-stream fine-grained concurrency via `papaya::HashMap` instead of a single global
-/// Mutex. This ensures:
-/// - **Different streams are fully concurrent**: requests to Stream A and Stream B
-///   never block each other.
-/// - **Reads within a stream don't block other streams**: each Stream has
-///   its own internal `RwLock` separating reads from lifecycle mutations.
-/// - **Writes to the same extent** use the lock-free arena (atomic CAS), so even
-///   within a stream, multiple appenders only synchronize on slot reservation.
+/// Uses lock-free `papaya::HashMap` per-stream dispatch, per-stream single-writer
+/// `StreamWriterCell` (`in_flight`) pipelines, and unified `ArcSwap<StreamView>`
+/// snapshots so hot data paths run with zero `Mutex`/`RwLock` synchronization.
 pub struct ExtentNodeStore {
     /// Per-stream data with fine-grained locking.
     /// Uses `IdentityBuildHasher` — StreamId is a server-assigned u32, so the
@@ -142,6 +116,10 @@ pub struct ExtentNodeStore {
     /// (incremented atomically under `control_lock` alongside
     /// `rejecting_seal_prepare` check — R2-1).
     pub(crate) active_seal_prepares: AtomicU64,
+    /// Weak self-reference wired when the store is wrapped in `Arc<ExtentNodeStore>`
+    /// (propagated to each created `Stream` so abnormal `LeaderGuard` /
+    /// `OwnedLeaderGuard` drops can spawn the real follower drainer).
+    pub(crate) self_ref: OnceLock<std::sync::Weak<Self>>,
 }
 
 impl ExtentNodeStore {
@@ -174,6 +152,21 @@ impl ExtentNodeStore {
             producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
             rejecting_seal_prepare: AtomicBool::new(false),
             active_seal_prepares: AtomicU64::new(0),
+            self_ref: OnceLock::new(),
+        }
+    }
+
+    /// Bind a weak self-reference once this store is wrapped in `Arc<ExtentNodeStore>`.
+    ///
+    /// Propagated to newly created and already-registered streams so abnormal
+    /// `LeaderGuard` / `OwnedLeaderGuard` drops recover by running the real
+    /// follower drainer instead of discarding queued work.
+    pub fn bind_self_arc(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let _ = self.self_ref.set(weak.clone());
+        let guard = self.streams.pin();
+        for (_, stream) in guard.iter() {
+            stream.set_recovery_store(weak.clone());
         }
     }
 
@@ -863,7 +856,8 @@ impl ExtentNodeStore {
                     |state| stream.evict_expired_flushed_extents_with_state(state, ttl),
                     |reply| StreamOps::EvictExpiredFlushed { ttl, reply },
                 )
-                .await;
+                .await
+                .unwrap_or(0);
         }
         total
     }

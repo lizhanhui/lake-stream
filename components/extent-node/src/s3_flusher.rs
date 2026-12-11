@@ -412,7 +412,8 @@ async fn flush<U: S3Uploader>(
                     reply,
                 },
             )
-            .await;
+            .await
+            .flatten();
         snapshot = snapshot.with_producer_state(ps);
     }
 

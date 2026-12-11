@@ -417,6 +417,11 @@ pub struct Stream {
     /// Rate-limiter state for `downstream channel full` drop logs (at most 1/sec per stream).
     last_drop_log_ms: AtomicU64,
     suppressed_drop_logs: AtomicU64,
+
+    /// Optional weak back-reference to the owning `ExtentNodeStore` so abnormal
+    /// `LeaderGuard` / `OwnedLeaderGuard` drops can spawn the real follower
+    /// drainer instead of discarding queued work (PL-001 / PL-002).
+    recovery_store: OnceLock<std::sync::Weak<crate::store::ExtentNodeStore>>,
 }
 
 // Compile-time assertion that Stream is Send + Sync.
@@ -464,7 +469,19 @@ impl Stream {
             arena_budget,
             last_drop_log_ms: AtomicU64::new(0),
             suppressed_drop_logs: AtomicU64::new(0),
+            recovery_store: OnceLock::new(),
         }
+    }
+
+    /// Attach a weak back-reference to the owning [`ExtentNodeStore`] so
+    /// abnormal leader-guard drops can spawn the real drainer.
+    pub(crate) fn set_recovery_store(&self, store: std::sync::Weak<crate::store::ExtentNodeStore>) {
+        let _ = self.recovery_store.set(store);
+    }
+
+    /// Upgrade the weak back-reference to the owning [`ExtentNodeStore`], if bound and alive.
+    pub(crate) fn recovery_store(&self) -> Option<Arc<crate::store::ExtentNodeStore>> {
+        self.recovery_store.get().and_then(|w| w.upgrade())
     }
 
     /// Try to acquire single-writer leadership by incrementing `in_flight` by `delta`.
@@ -473,7 +490,7 @@ impl Stream {
     /// or `Err(prev)` when another leader is already active (caller must enqueue
     /// `delta` items onto `admin_tx` / `job_tx`).
     #[inline(always)]
-    pub(crate) fn try_acquire_leader(&self, delta: u64) -> Result<LeaderGuard<'_>, u64> {
+    pub(crate) fn try_acquire_leader(self: &Arc<Self>, delta: u64) -> Result<LeaderGuard<'_>, u64> {
         let prev = self
             .writer_cell
             .in_flight
@@ -488,7 +505,7 @@ impl Stream {
     /// Acquire single-writer leadership ONLY if the stream is currently idle (`0 -> 1`).
     /// Used by non-blocking system ticks so they never increment `in_flight` as a follower.
     #[inline(always)]
-    pub(crate) fn try_acquire_leader_if_idle(&self) -> Option<LeaderGuard<'_>> {
+    pub(crate) fn try_acquire_leader_if_idle(self: &Arc<Self>) -> Option<LeaderGuard<'_>> {
         self.writer_cell
             .in_flight
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)

@@ -152,6 +152,14 @@ impl ExtentNodeStore {
             },
         )
         .await
+        .unwrap_or_else(|| {
+            Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                "stream leader cancelled or panicked",
+            )
+        })
     }
 
     /// Execute Phase 1 `SealExtentNodePrepare` with exclusive single-writer
@@ -717,6 +725,14 @@ impl ExtentNodeStore {
             },
         )
         .await
+        .unwrap_or_else(|| {
+            Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                "stream leader cancelled or panicked",
+            )
+        })
     }
 
     /// Execute Phase 2 `SealExtentNodeCommit` with exclusive single-writer

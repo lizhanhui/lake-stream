@@ -12,6 +12,27 @@ use rpc::frame::Frame;
 
 use crate::stream::{SealNotification, SealOutcome};
 
+/// Urgent Primary-side trigger for quorum-blocking `RF = 2` Secondary failures.
+///
+/// Delivered off the hot path via a bounded non-blocking channel to the
+/// ExtentNode heal sweeper task so `RF = 2` Secondary crashes (`Connection refused`)
+/// and silent freezes (`replication_timeout`) invoke `HealReplica` (`0x1D`)
+/// immediately instead of waiting `1.5 * heartbeat_interval_ms + check_interval`.
+#[derive(Debug, Clone)]
+pub(crate) enum UrgentHealEvent {
+    /// Downstream TCP session to `secondary_addr` broke and the immediate
+    /// reconnect attempt failed (e.g., peer crashed with `Connection refused`).
+    PeerConnectFailed { secondary_addr: String },
+    /// A replicated Primary stream (`RF >= 2`) expired at least one `PendingAck`
+    /// after `replication_timeout` because write quorum could not be reached
+    /// (e.g., `RF = 2` secondary lost or `RF >= 3` majority secondaries quarantined).
+    QuorumTimeout {
+        stream_id: StreamId,
+        epoch: Epoch,
+        secondary_addrs: Vec<String>,
+    },
+}
+
 /// Notification emitted by the Primary to update Stream Manager about extent state.
 /// Sent to the SM connection task which forwards it as an UPDATE_EXTENT frame.
 #[derive(Debug, Clone)]

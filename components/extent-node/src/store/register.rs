@@ -135,6 +135,9 @@ impl ExtentNodeStore {
                     stream_id,
                     Arc::clone(&self.arena_budget),
                 ));
+                if let Some(weak) = self.self_ref.get() {
+                    stream.set_recovery_store(weak.clone());
+                }
                 let mut leader = stream
                     .try_acquire_leader(1)
                     .expect("fresh unpublished stream is always idle");
@@ -157,7 +160,7 @@ impl ExtentNodeStore {
                         decoded_producer_state,
                     )
                 });
-                let _ = leader.finish(&stream);
+                let _ = leader.finish();
                 if !resp.is_error_response() {
                     streams.insert(stream_id, stream);
                 }
@@ -189,7 +192,7 @@ impl ExtentNodeStore {
                         decoded_producer_state,
                     )
                 });
-                if let Some(owned) = guard.finish(&stream) {
+                if let Some(owned) = guard.finish() {
                     let seals = self.drain_follower_jobs_on_stream(owned).await;
                     for outcome in &seals {
                         self.dispatch_seal_outcome(stream.id, outcome);
@@ -218,9 +221,15 @@ impl ExtentNodeStore {
                         reply: reply_tx,
                     })
                     .expect("stream admin channel is unbounded and open");
-                reply_rx
-                    .await
-                    .expect("stream leader always executes queued admin ops")
+                reply_rx.await.unwrap_or_else(|_| {
+                    Frame::register_extent_ack_error(
+                        request_id,
+                        stream_id,
+                        extent_id,
+                        ErrorCode::InternalError,
+                        "stream leader cancelled or panicked",
+                    )
+                })
             }
         }
     }

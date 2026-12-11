@@ -25,22 +25,25 @@ impl ExtentNodeStore {
     ///   any followers that arrived concurrently.
     /// - **Contended path (`prev > 0`)**: enqueues `build_op(reply_tx)` onto
     ///   `stream.admin_tx()` (drained with priority BEFORE `job_rx`) and awaits reply.
+    ///
+    /// Returns `None` only if the leader was cancelled/dropped during fallback
+    /// teardown and the `oneshot` sender was closed without a reply (never panics).
     pub(crate) async fn submit_stream_op_inline<T>(
         &self,
         stream: &Arc<Stream>,
         exec_inline: impl FnOnce(&mut StreamWriterState) -> T,
         build_op: impl FnOnce(oneshot::Sender<T>) -> StreamOps,
-    ) -> T {
+    ) -> Option<T> {
         match stream.try_acquire_leader(1) {
             Ok(mut guard) => {
                 let result = guard.with_state_mut(exec_inline);
-                if let Some(owned) = guard.finish(stream) {
+                if let Some(owned) = guard.finish() {
                     let seals = self.drain_follower_jobs_on_stream(owned).await;
                     for outcome in &seals {
                         self.dispatch_seal_outcome(stream.id, outcome);
                     }
                 }
-                result
+                Some(result)
             }
             Err(_) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
@@ -48,9 +51,7 @@ impl ExtentNodeStore {
                     .admin_tx()
                     .send(build_op(reply_tx))
                     .expect("stream admin channel is unbounded and open");
-                reply_rx
-                    .await
-                    .expect("stream leader always executes queued admin ops")
+                reply_rx.await.ok()
             }
         }
     }
@@ -120,11 +121,10 @@ impl ExtentNodeStore {
                 }
 
                 // Partition contiguous Primary Append runs from Secondary Forward jobs
-                // while preserving strict FIFO order across `jobs`.
-                let job_cursor = 0usize;
+                // while preserving strict FIFO order across `jobs` in O(N).
                 let mut append_run: Vec<AppendJob> = Vec::new();
-                while job_cursor < jobs.len() {
-                    match jobs.remove(0) {
+                for job in jobs {
+                    match job {
                         StreamJob::Forward(fwd) => {
                             if !append_run.is_empty() {
                                 self.process_drained_append_batch(
@@ -142,8 +142,6 @@ impl ExtentNodeStore {
                             append_run.push(aj);
                         }
                     }
-                    // Note: jobs.remove(0) shrinks `jobs`; keep `job_cursor = 0`.
-                    let _ = job_cursor;
                 }
                 if !append_run.is_empty() {
                     self.process_drained_append_batch(

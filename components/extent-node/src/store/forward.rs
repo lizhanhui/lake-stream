@@ -91,7 +91,7 @@ impl ExtentNodeStore {
                     guard.with_state_mut(|state| {
                         self.execute_forward_init_extent_on_stream(stream, state, &frame);
                     });
-                    guard.finish(stream)
+                    guard.finish()
                 }
                 Err(_) => {
                     let _ = stream
@@ -222,7 +222,7 @@ impl ExtentNodeStore {
                     let resp = guard.with_state_mut(|state| {
                         self.execute_forward_on_stream(stream, state, &frame)
                     });
-                    Step::Inline(resp, guard.finish(stream))
+                    Step::Inline(resp, guard.finish())
                 }
                 Err(_) => {
                     let (reply_tx, reply_rx) = oneshot::channel();
@@ -405,7 +405,7 @@ impl ExtentNodeStore {
                     let resp = guard.with_state_mut(|state| {
                         self.execute_forward_batch_on_stream(stream, state, frames)
                     });
-                    Step::Inline(resp, guard.finish(stream))
+                    Step::Inline(resp, guard.finish())
                 }
                 Err(_) => {
                     let (reply_tx, reply_rx) = oneshot::channel();
@@ -589,7 +589,7 @@ impl ExtentNodeStore {
                     let resp = guard.with_state_mut(|state| {
                         self.execute_forward_batch_frame_on_stream(stream, state, &frame)
                     });
-                    Step::Inline(resp, guard.finish(stream))
+                    Step::Inline(resp, guard.finish())
                 }
                 Err(_) => {
                     let (reply_tx, reply_rx) = oneshot::channel();
@@ -770,7 +770,7 @@ impl ExtentNodeStore {
                     leader.with_state_mut(|state| {
                         self.execute_forward_checksum_on_stream(stream, state, &frame);
                     });
-                    leader.finish(stream)
+                    leader.finish()
                 }
                 Err(_) => {
                     let _ = stream
@@ -910,7 +910,7 @@ impl ExtentNodeStore {
                     let resp = leader.with_state_mut(|state| {
                         self.execute_forward_flushed_on_stream(stream, state, &frame)
                     });
-                    Step::Inline(resp, leader.finish(stream))
+                    Step::Inline(resp, leader.finish())
                 }
                 Err(_) => {
                     let (reply_tx, reply_rx) = oneshot::channel();
@@ -934,7 +934,14 @@ impl ExtentNodeStore {
                 resp
             }
             Step::Inline(resp, None) => resp,
-            Step::Queued(rx) => rx.await.unwrap_or(ack),
+            Step::Queued(rx) => rx.await.unwrap_or_else(|_| {
+                Frame::update_extent_error(
+                    request_id,
+                    stream_id,
+                    common::types::ErrorCode::InternalError,
+                    "stream leader cancelled or panicked",
+                )
+            }),
         }
     }
 

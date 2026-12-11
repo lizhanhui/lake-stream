@@ -88,7 +88,7 @@ impl ExtentNodeStore {
         if let Ok(mut guard) = stream.try_acquire_leader(1) {
             let outcome = guard
                 .with_state_mut(|state| self.seal_and_create_on_stream(&stream, state, reason));
-            let _ = guard.finish(&stream);
+            let _ = guard.finish();
             outcome
         } else {
             SealOutcome::Skipped
@@ -205,7 +205,8 @@ impl ExtentNodeStore {
                     |state| self.resume_deferred_successor_inner(&stream, state),
                     |reply| StreamOps::ResumeDeferredSuccessor { reply },
                 )
-                .await;
+                .await
+                .flatten();
             if let Some(n) = notif {
                 self.dispatch_resumed_deferred_successor(sid, &stream, n);
             }
