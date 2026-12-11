@@ -162,7 +162,7 @@ impl ExtentNodeStore {
                     ))
                 };
                 drop(view);
-                let owned = leader.finish(stream);
+                let owned = leader.finish();
                 (
                     epoch,
                     err,
@@ -187,7 +187,7 @@ impl ExtentNodeStore {
                         None
                     };
                     if tick_reason.is_some() {
-                        let owned = leader.into_owned(stream);
+                        let owned = leader.into_owned();
                         (
                             epoch,
                             None,
@@ -199,7 +199,7 @@ impl ExtentNodeStore {
                             Some(owned),
                         )
                     } else {
-                        let owned = leader.finish(stream);
+                        let owned = leader.finish();
                         (epoch, None, false, true, None, Bytes::new(), 0, owned)
                     }
                 } else {
@@ -248,7 +248,7 @@ impl ExtentNodeStore {
                         )
                     };
                     if extent_full {
-                        let owned = leader.into_owned(stream);
+                        let owned = leader.into_owned();
                         (
                             epoch,
                             own_result,
@@ -260,7 +260,7 @@ impl ExtentNodeStore {
                             Some(owned),
                         )
                     } else {
-                        let owned = leader.finish(stream);
+                        let owned = leader.finish();
                         (
                             epoch,
                             own_result,
@@ -296,7 +296,7 @@ impl ExtentNodeStore {
                     ))
                 };
                 drop(view);
-                let owned = leader.finish(stream);
+                let owned = leader.finish();
                 (
                     epoch,
                     err,

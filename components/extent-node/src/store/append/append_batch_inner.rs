@@ -165,7 +165,7 @@ impl ExtentNodeStore {
                         responses.push(err);
                     }
                 }
-                (epoch, leader.finish(stream))
+                (epoch, leader.finish())
             } else if let Some(replica) = view.primary_replica_at(epoch).cloned() {
                 if view.deferred_successor.is_some()
                     && leader.with_state_mut(|state| {
@@ -576,9 +576,9 @@ impl ExtentNodeStore {
                 }
 
                 if extent_full {
-                    (epoch, Some(leader.into_owned(stream)))
+                    (epoch, Some(leader.into_owned()))
                 } else {
-                    (epoch, leader.finish(stream))
+                    (epoch, leader.finish())
                 }
             } else {
                 let extent_id = view.replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
@@ -607,7 +607,7 @@ impl ExtentNodeStore {
                         responses.push(err);
                     }
                 }
-                (epoch, leader.finish(stream))
+                (epoch, leader.finish())
             }
         };
         // Pin guard dropped — safe to .await.

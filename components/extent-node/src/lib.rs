@@ -138,6 +138,7 @@ impl ExtentNode {
         };
 
         let store = Arc::new(store_inner);
+        store.bind_self_arc();
 
         // Create DownstreamPool with back-reference to store (for inline watermark processing).
         let downstream = Arc::new(DownstreamPool::with_conns_per_peer(

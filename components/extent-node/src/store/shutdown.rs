@@ -234,13 +234,16 @@ impl ExtentNodeStore {
 
         let mut updates = Vec::new();
         for (stream_id, epoch, stream) in candidates {
-            let (outcome, ps) = self
+            let Some((outcome, ps)) = self
                 .submit_stream_op_inline(
                     &stream,
                     |state| self.execute_shutdown_seal_standalone(&stream, state, epoch),
                     |reply| StreamOps::ShutdownSealStandalone { epoch, reply },
                 )
-                .await;
+                .await
+            else {
+                continue;
+            };
             if let SealOutcome::SealedOnly {
                 sealed_extent_id,
                 start_offset,
@@ -377,7 +380,7 @@ impl ExtentNodeStore {
             let Some(target_end) = target_end else {
                 continue;
             };
-            let (sealed_outcome, crc_finalized, ps) = self
+            let Some((sealed_outcome, crc_finalized, ps)) = self
                 .submit_stream_op_inline(
                     &stream,
                     |state| {
@@ -389,7 +392,10 @@ impl ExtentNodeStore {
                         reply,
                     },
                 )
-                .await;
+                .await
+            else {
+                continue;
+            };
 
             if let SealOutcome::SealedOnly {
                 sealed_extent_id,

@@ -17,14 +17,15 @@ use common::config::{
     DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY,
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
-use common::types::{Epoch, ExtentId, StorageClass, TimestampType};
+use common::types::{Epoch, ErrorCode, ExtentId, StorageClass, TimestampType};
+use rpc::frame::Frame;
 use smallvec::SmallVec;
 
 use super::{DeferredSuccessor, EvictedHistory, Stream, StreamView};
 use crate::downstream::DownstreamSender;
 use crate::extent::{Extent, ExtentWriter};
 use crate::producer_state::ProducerStateTable;
-use crate::store::ReplicaInfo;
+use crate::store::{ForwardJob, ReplicaInfo, StreamJob, StreamOps};
 
 /// All exclusively mutated per-stream state owned by the active `in_flight`
 /// single-writer leader.
@@ -236,15 +237,19 @@ impl StreamWriterCell {
 /// Acquired on the uncontended `in_flight: 0 -> delta` transition with zero
 /// `Arc::clone` and zero heap allocation. Must not be held across `.await`;
 /// call [`Self::finish`] or [`Self::into_owned`] before awaiting.
+///
+/// If dropped abnormally (e.g., panic unwind inside `with_state_mut`) while
+/// followers or admin ops are already counted in `in_flight`, [`Drop`] hands
+/// leadership to [`recover_abandoned_leadership`] so the stream never wedges.
 pub(crate) struct LeaderGuard<'a> {
-    stream: &'a Stream,
+    stream: &'a Arc<Stream>,
     owned_slots: u64,
     active: bool,
 }
 
 impl<'a> LeaderGuard<'a> {
     #[inline(always)]
-    pub(super) fn new(stream: &'a Stream, owned_slots: u64) -> Self {
+    pub(super) fn new(stream: &'a Arc<Stream>, owned_slots: u64) -> Self {
         Self {
             stream,
             owned_slots,
@@ -267,7 +272,7 @@ impl<'a> LeaderGuard<'a> {
     /// - Returns `Some(OwnedLeaderGuard)` if followers/admin ops arrived while
     ///   this leader was executing, transferring leadership for async draining.
     #[inline(always)]
-    pub(crate) fn finish(mut self, stream_arc: &Arc<Stream>) -> Option<OwnedLeaderGuard> {
+    pub(crate) fn finish(mut self) -> Option<OwnedLeaderGuard> {
         let slots = self.owned_slots;
         self.owned_slots = 0;
         self.active = false;
@@ -278,9 +283,10 @@ impl<'a> LeaderGuard<'a> {
             .fetch_sub(slots, Ordering::Release);
         if prev > slots {
             Some(OwnedLeaderGuard {
-                stream: Arc::clone(stream_arc),
+                stream: Arc::clone(self.stream),
                 owned_slots: 0,
                 active: true,
+                recovering: false,
             })
         } else {
             None
@@ -291,29 +297,43 @@ impl<'a> LeaderGuard<'a> {
     /// retaining `owned_slots` (used when extent rollover or tick seal must
     /// proceed after dropping a `!Send` papaya pin guard).
     #[inline]
-    pub(crate) fn into_owned(mut self, stream_arc: &Arc<Stream>) -> OwnedLeaderGuard {
+    pub(crate) fn into_owned(mut self) -> OwnedLeaderGuard {
         let slots = self.owned_slots;
         self.owned_slots = 0;
         self.active = false;
         OwnedLeaderGuard {
-            stream: Arc::clone(stream_arc),
+            stream: Arc::clone(self.stream),
             owned_slots: slots,
             active: true,
+            recovering: false,
         }
     }
 }
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        if self.active && self.owned_slots > 0 {
-            let slots = self.owned_slots;
-            self.owned_slots = 0;
-            self.active = false;
-            self.stream
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let slots = self.owned_slots;
+        self.owned_slots = 0;
+        if slots > 0 {
+            let prev = self
+                .stream
                 .writer_cell
                 .in_flight
                 .fetch_sub(slots, Ordering::Release);
+            if prev <= slots {
+                return;
+            }
+        } else if self.stream.writer_cell.in_flight.load(Ordering::Acquire) == 0 {
+            return;
         }
+        // Abnormal drop (e.g., panic unwind inside `with_state_mut`) while
+        // followers/admin ops remain counted in `in_flight`: transfer
+        // leadership to recovery so the stream never wedges (PL-001).
+        recover_abandoned_leadership(Arc::clone(self.stream), false);
     }
 }
 
@@ -324,15 +344,26 @@ impl Drop for LeaderGuard<'_> {
 /// inside synchronous [`Self::with_state_mut`] closures.
 ///
 /// If an async caller is cancelled mid-drain (e.g., `JoinSet::abort_all`),
-/// [`Drop`] releases `owned_slots` and spawns a recovery drain task if
-/// followers remain queued so `in_flight` never deadlocks.
+/// [`Drop`] releases `owned_slots` and delegates remaining queued work to
+/// [`recover_abandoned_leadership`] (running the real store drainer if the
+/// store is still alive, or failing every queued item explicitly).
 pub(crate) struct OwnedLeaderGuard {
     stream: Arc<Stream>,
     owned_slots: u64,
     active: bool,
+    recovering: bool,
 }
 
 impl OwnedLeaderGuard {
+    fn new_recovery(stream: Arc<Stream>) -> Self {
+        Self {
+            stream,
+            owned_slots: 0,
+            active: true,
+            recovering: true,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn stream(&self) -> &Arc<Stream> {
         &self.stream
@@ -409,6 +440,7 @@ impl OwnedLeaderGuard {
             stream,
             owned_slots: 0,
             active: true,
+            recovering: false,
         }
     }
 }
@@ -434,35 +466,183 @@ impl Drop for OwnedLeaderGuard {
             return;
         }
 
-        // Cancelled mid-drain while followers/admin ops remain queued:
-        // drain queued channels on a recovery task so `in_flight` returns to 0
-        // and blocked `oneshot` callers receive cancellation instead of hanging.
-        let stream = Arc::clone(&self.stream);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                loop {
-                    let mut drained = 0u64;
-                    while stream.admin_rx().try_recv().is_ok() {
-                        drained += 1;
-                    }
-                    while stream.job_rx().try_recv().is_ok() {
-                        drained += 1;
-                    }
-                    if drained > 0 {
-                        let prev = stream
-                            .writer_cell
-                            .in_flight
-                            .fetch_sub(drained, Ordering::Release);
-                        if prev <= drained {
-                            break;
-                        }
-                    } else if stream.writer_cell.in_flight.load(Ordering::Acquire) == 0 {
-                        break;
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
+        recover_abandoned_leadership(Arc::clone(&self.stream), self.recovering);
+    }
+}
+
+/// Recover exclusive leadership after a `LeaderGuard` or `OwnedLeaderGuard` is
+/// dropped abnormally while `in_flight > 0` (PL-001 / PL-002).
+///
+/// 1. When the owning `ExtentNodeStore` is still alive and a Tokio runtime is
+///    available (and we are not already unwinding a recovery drainer), spawns a
+///    task that executes the real `drain_follower_jobs_on_stream` so queued
+///    appends, forwards, and admin ops complete normally without loss.
+/// 2. Otherwise (store already dropped, non-Tokio context, or recovery itself
+///    panicked/aborted), drains `admin_rx` and `job_rx` back to `in_flight == 0`
+///    while replying with explicit errors on every queued item so clients never
+///    hang silently and admin waiters never panic.
+fn recover_abandoned_leadership(stream: Arc<Stream>, already_recovering: bool) {
+    if !already_recovering
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+        && let Some(store) = stream.recovery_store()
+    {
+        let guard = OwnedLeaderGuard::new_recovery(Arc::clone(&stream));
+        handle.spawn(async move {
+            let sid = stream.id;
+            let seals = store.drain_follower_jobs_on_stream(guard).await;
+            for outcome in &seals {
+                store.dispatch_seal_outcome(sid, outcome);
+            }
+        });
+        return;
+    }
+
+    fail_abandoned_queue(stream);
+}
+
+fn fail_abandoned_admin_op(stream_id: common::types::StreamId, op: StreamOps) {
+    const MSG: &str = "stream leader cancelled or panicked";
+    match op {
+        StreamOps::SealPrepare {
+            request_id, reply, ..
+        } => {
+            let _ = reply.send(Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                MSG,
+            ));
+        }
+        StreamOps::SealCommit {
+            request_id, reply, ..
+        } => {
+            let _ = reply.send(Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::InternalError,
+                MSG,
+            ));
+        }
+        StreamOps::RegisterExtent {
+            request_id,
+            extent_id,
+            reply,
+            ..
+        } => {
+            let _ = reply.send(Frame::register_extent_ack_error(
+                request_id,
+                stream_id,
+                extent_id,
+                ErrorCode::InternalError,
+                MSG,
+            ));
+        }
+        // Internal `StreamOps` drop their oneshot sender cleanly; `submit_stream_op_inline`
+        // converts `Err(RecvError)` into `None` without panicking.
+        StreamOps::FenceStaleEpoch { .. }
+        | StreamOps::Delete { .. }
+        | StreamOps::MarkExtentFlushed { .. }
+        | StreamOps::ResumeDeferredSuccessor { .. }
+        | StreamOps::EvictExpiredFlushed { .. }
+        | StreamOps::CaptureProducerSnapshot { .. }
+        | StreamOps::ShutdownSealStandalone { .. }
+        | StreamOps::ShutdownSealReplicated { .. } => {}
+    }
+}
+
+fn fail_abandoned_job(job: StreamJob) {
+    const MSG: &str = "stream leader cancelled or panicked";
+    match job {
+        StreamJob::Append(aj) => {
+            if let Some(ref tx) = aj.response_tx {
+                let err = Frame::append_ack_error(
+                    aj.request_id,
+                    aj.stream_id,
+                    aj.epoch,
+                    ExtentId(0),
+                    ErrorCode::InternalError,
+                    MSG,
+                );
+                let _ = tx.try_send(err);
+            }
+        }
+        StreamJob::Forward(fwd) => match fwd {
+            ForwardJob::Single { reply, .. }
+            | ForwardJob::Batch { reply, .. }
+            | ForwardJob::BatchFrame { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            ForwardJob::Flushed { frame, reply } => {
+                let err = Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InternalError,
+                    MSG,
+                    frame.extent_id(),
+                );
+                let _ = reply.send(err);
+            }
+            ForwardJob::InitExtent { .. } | ForwardJob::Checksum { .. } => {}
+        },
+    }
+}
+
+fn fail_abandoned_queue(stream: Arc<Stream>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            loop {
+                let mut drained = 0u64;
+                while let Ok(op) = stream.admin_rx().try_recv() {
+                    fail_abandoned_admin_op(stream.id, op);
+                    drained += 1;
                 }
-            });
+                while let Ok(job) = stream.job_rx().try_recv() {
+                    fail_abandoned_job(job);
+                    drained += 1;
+                }
+                if drained > 0 {
+                    let prev = stream
+                        .writer_cell
+                        .in_flight
+                        .fetch_sub(drained, Ordering::Release);
+                    if prev <= drained {
+                        break;
+                    }
+                } else if stream.writer_cell.in_flight.load(Ordering::Acquire) == 0 {
+                    break;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+    } else {
+        // Synchronous fallback when no Tokio runtime is active (e.g., non-async tests).
+        loop {
+            let mut drained = 0u64;
+            while let Ok(op) = stream.admin_rx().try_recv() {
+                fail_abandoned_admin_op(stream.id, op);
+                drained += 1;
+            }
+            while let Ok(job) = stream.job_rx().try_recv() {
+                fail_abandoned_job(job);
+                drained += 1;
+            }
+            if drained > 0 {
+                let prev = stream
+                    .writer_cell
+                    .in_flight
+                    .fetch_sub(drained, Ordering::Release);
+                if prev <= drained {
+                    break;
+                }
+            } else if stream.writer_cell.in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod tests;
