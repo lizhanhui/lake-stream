@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, ResourceExhaustedSnafu, StorageError, UnknownStreamSnafu};
@@ -7,7 +7,7 @@ use common::types::{Epoch, ErrorCode, Offset, StorageClass, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::epoch_reconciler::DriveOutcome;
+use super::epoch_reconciler::{DriveOutcome, REGISTERING_LEASE_MS};
 use super::{PlannedSealOutcome, SealMode, SealResolution, StreamManagerStore};
 use crate::metadata::EpochSealResult;
 
@@ -174,28 +174,72 @@ impl StreamManagerStore {
             }
         } else if !self.store.is_epoch_ready(stream_id, expected_epoch).await? {
             // `expected_epoch` has never been published to clients (activation != Ready).
-            // Replace it atomically under not-Ready fencing rather than sending
-            // `SealExtentNodePrepare` to replicas that may not have received `RegisterExtent`
-            // yet (which would fence `expected_epoch` on the EN and wedge readiness if
-            // Phase 1 fails with `UnknownStream`). If activation flipped to Ready
-            // concurrently, `try_replace_unready_epoch` returns `Ok(None)` and we fall
-            // through to normal Phase 1 sealing.
-            if let Some((new_epoch, end_offset, new_primary)) = self
-                .try_replace_unready_epoch(
-                    stream_id,
-                    expected_epoch,
-                    active.extent_id,
-                    active.start_offset,
-                )
-                .await?
-            {
-                return Ok(PlannedSealOutcome::Sealed {
-                    new_epoch,
-                    end_offset,
-                    new_primary,
-                    degraded: false,
-                    already_advanced: false,
-                });
+            //
+            // Grace first: a freshly allocated epoch gets one eager
+            // registration attempt (REGISTERING_LEASE_MS since its last
+            // activation transition) before it may be sealed again. Driving
+            // or waiting on the existing row lets its allocated replicas
+            // finish registering; replacing it immediately makes writers race
+            // the stream manager through empty epochs at the same offset.
+            let grace_row = self
+                .store
+                .get_advance_transition(stream_id, expected_epoch)
+                .await?;
+            let within_grace = grace_row
+                .as_ref()
+                .is_some_and(|r| r.lease_age_ms < REGISTERING_LEASE_MS);
+            let mut became_ready = false;
+            if within_grace {
+                match self
+                    .ensure_epoch_primary_ready_until(
+                        stream_id,
+                        expected_epoch,
+                        seal_t0 + Duration::from_millis(1800),
+                    )
+                    .await
+                {
+                    Ok((epoch, _primary_addr)) if epoch == expected_epoch => {
+                        // Became Ready: fall through to normal Phase 1 sealing.
+                        became_ready = true;
+                    }
+                    Ok((epoch, primary_addr)) => {
+                        return Ok(PlannedSealOutcome::Sealed {
+                            new_epoch: epoch,
+                            end_offset: Offset(0),
+                            new_primary: primary_addr,
+                            degraded: false,
+                            already_advanced: false,
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !became_ready {
+                // The grace attempt finished (or expired) without reaching
+                // Ready. Replace it atomically under not-Ready fencing rather
+                // than sending `SealExtentNodePrepare` to replicas that may
+                // not have received `RegisterExtent` yet (which would fence
+                // `expected_epoch` on the EN and wedge readiness if Phase 1
+                // fails with `UnknownStream`). If activation flipped to Ready
+                // concurrently, `try_replace_unready_epoch` returns `Ok(None)`
+                // and we fall through to normal Phase 1 sealing.
+                if let Some((new_epoch, end_offset, new_primary)) = self
+                    .try_replace_unready_epoch(
+                        stream_id,
+                        expected_epoch,
+                        active.extent_id,
+                        active.start_offset,
+                    )
+                    .await?
+                {
+                    return Ok(PlannedSealOutcome::Sealed {
+                        new_epoch,
+                        end_offset,
+                        new_primary,
+                        degraded: false,
+                        already_advanced: false,
+                    });
+                }
             }
         }
 
@@ -502,13 +546,22 @@ impl StreamManagerStore {
                     }
                     .build())?;
                 match self
-                    .drive_transition(&transition, "seal_and_advance_epoch")
+                    .drive_transition_until(
+                        &transition,
+                        "seal_and_advance_epoch",
+                        seal_t0 + Duration::from_millis(1800),
+                    )
                     .await?
                 {
                     DriveOutcome::Activated(_) => {}
                     DriveOutcome::Superseded(latest) => {
-                        let (confirmed_epoch, primary_addr) =
-                            self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                        let (confirmed_epoch, primary_addr) = self
+                            .ensure_epoch_primary_ready_until(
+                                stream_id,
+                                latest,
+                                seal_t0 + Duration::from_millis(1800),
+                            )
+                            .await?;
                         return Ok(PlannedSealOutcome::Sealed {
                             new_epoch: confirmed_epoch,
                             end_offset: Offset(0),
@@ -522,7 +575,11 @@ impl StreamManagerStore {
                         // Another SM instance holds the registration claim;
                         // wait for its Ready flip instead of duplicating work.
                         let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready(stream_id, new_epoch)
+                            .ensure_epoch_primary_ready_until(
+                                stream_id,
+                                new_epoch,
+                                seal_t0 + Duration::from_millis(1800),
+                            )
                             .await?;
                         return Ok(PlannedSealOutcome::Sealed {
                             new_epoch: confirmed_epoch,

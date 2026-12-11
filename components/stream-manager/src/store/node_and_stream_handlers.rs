@@ -7,9 +7,7 @@ use common::config::{
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::StorageError;
-use common::types::{
-    ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, Offset, StreamConfig, StreamId,
-};
+use common::types::{ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, Offset, StreamId};
 use futures_util::future;
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
@@ -285,53 +283,27 @@ impl StreamManagerStore {
                 extent_id, stream_id, node_addrs
             );
 
-            // 3. Eagerly register Primary + all Secondaries in parallel and wait for ACKs.
-            //    If any replica registration fails, roll back the metadata so the
+            // 3. Drive the initial transition through the reconciler claim
+            //    protocol (claim -> eager RegisterExtent on all replicas ->
+            //    Ready), instead of registering outside a claim and marking
+            //    ready afterwards. The heartbeat sweep can claim the same
+            //    fresh Allocated row; the claim lease makes exactly one
+            //    driver register, and this call waits for that driver rather
+            //    than losing a CAS race and failing the creation. If
+            //    registration ultimately fails, roll back the metadata so the
             //    stream name is not left orphaned without a ready replica set.
             let primary_addr = node_addrs[0].clone();
-            let replicas: Vec<(String, u8)> = node_addrs
-                .iter()
-                .enumerate()
-                .map(|(i, addr)| (addr.clone(), i as u8))
-                .collect();
-            let config = StreamConfig {
-                stream_id,
-                replication_factor: node_addrs.len() as u8,
-                epoch: INITIAL_STREAM_EPOCH,
-                storage_class,
-                timestamp_type,
-                policy,
-            };
-
             if let Err(e) = self
-                .register_epoch_replicas(config, extent_id, 0, &replicas)
+                .ensure_epoch_primary_ready(stream_id, INITIAL_STREAM_EPOCH)
                 .await
             {
                 warn!(
-                    "register_epoch_replicas failed for initial extent {} of stream {}: {e}; cleaning up metadata",
+                    "initial epoch registration failed for extent {} of stream {}: {e}; cleaning up metadata",
                     extent_id, stream_id
                 );
                 if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
                     error!(
-                        "failed to clean up stream {} after RegisterExtent failure: {cleanup_err}",
-                        stream_id
-                    );
-                }
-                return Err(e);
-            }
-
-            if let Err(e) = self
-                .store
-                .mark_extent_primary_ready(stream_id, extent_id)
-                .await
-            {
-                warn!(
-                    "mark_extent_primary_ready failed for initial extent {} of stream {}: {e}; cleaning up metadata",
-                    extent_id, stream_id
-                );
-                if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
-                    error!(
-                        "failed to clean up stream {} after mark_extent_primary_ready failure: {cleanup_err}",
+                        "failed to clean up stream {} after registration failure: {cleanup_err}",
                         stream_id
                     );
                 }

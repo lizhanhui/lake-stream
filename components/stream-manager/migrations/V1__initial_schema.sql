@@ -86,6 +86,9 @@ CREATE TABLE node_metrics (
 -- phase2_state: 0=NotApplicable, 1=Pending, 2=Committed.
 -- A transition is terminal iff activation_state IN (0, 4, 5)
 -- AND phase2_state IN (0, 2).
+-- activation_version/phase2_version guard the two axes independently;
+-- lease_updated_at moves only on activation CAS updates (the registration
+-- lease), never on Phase 2 updates. `version` is their sum, for display.
 CREATE TABLE epoch_transition (
     id                 BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
     stream_id          INT UNSIGNED NOT NULL,
@@ -102,6 +105,9 @@ CREATE TABLE epoch_transition (
     last_error         VARCHAR(1024) NULL,
     owner              VARCHAR(256) NULL,
     version            INT UNSIGNED NOT NULL DEFAULT 0,
+    activation_version INT UNSIGNED NOT NULL DEFAULT 0,
+    phase2_version     INT UNSIGNED NOT NULL DEFAULT 0,
+    lease_updated_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     created_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     UNIQUE KEY uq_stream_epoch_kind (stream_id, epoch, kind),

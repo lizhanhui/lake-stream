@@ -10,12 +10,45 @@ use super::{
     can_transition_phase2,
 };
 
-fn map_transition_row(r: &sqlx::mysql::MySqlRow) -> EpochTransitionRow {
-    EpochTransitionRow {
+/// Bound free-form text to its column width (in characters). Registration
+/// errors flow through `e.to_string()` unbounded; storing an over-long value
+/// would fail the CAS update in strict mode and strand the row.
+fn truncate_to_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    value.chars().take(max_chars).collect()
+}
+
+fn map_transition_row(r: &sqlx::mysql::MySqlRow) -> Result<EpochTransitionRow, StorageError> {
+    // Unknown stored enum values fail the read instead of being coerced to a
+    // terminal state, which would silently drop the row from the sweep.
+    let kind_raw = r.get::<u8, _>("kind");
+    let kind = TransitionKind::from_u8(kind_raw).ok_or_else(|| {
+        InternalSnafu {
+            message: format!("unknown epoch_transition kind {kind_raw}"),
+        }
+        .build()
+    })?;
+    let activation_raw = r.get::<u8, _>("activation_state");
+    let activation = ActivationState::from_u8(activation_raw).ok_or_else(|| {
+        InternalSnafu {
+            message: format!("unknown epoch_transition activation_state {activation_raw}"),
+        }
+        .build()
+    })?;
+    let phase2_raw = r.get::<u8, _>("phase2_state");
+    let phase2 = Phase2State::from_u8(phase2_raw).ok_or_else(|| {
+        InternalSnafu {
+            message: format!("unknown epoch_transition phase2_state {phase2_raw}"),
+        }
+        .build()
+    })?;
+    Ok(EpochTransitionRow {
         id: r.get::<u64, _>("id"),
         stream_id: StreamId(r.get::<u32, _>("stream_id")),
         epoch: Epoch(r.get::<i32, _>("epoch") as u32),
-        kind: TransitionKind::from_u8(r.get::<u8, _>("kind")).unwrap_or(TransitionKind::Advance),
+        kind,
         prev_extent_id: r
             .try_get::<Option<i64>, _>("prev_extent_id")
             .ok()
@@ -34,18 +67,19 @@ fn map_transition_row(r: &sqlx::mysql::MySqlRow) -> EpochTransitionRow {
             .ok()
             .flatten()
             .map(|v| ExtentId(v.max(0) as u32)),
-        activation: ActivationState::from_u8(r.get::<u8, _>("activation_state"))
-            .unwrap_or(ActivationState::NotApplicable),
-        phase2: Phase2State::from_u8(r.get::<u8, _>("phase2_state"))
-            .unwrap_or(Phase2State::NotApplicable),
+        activation,
+        phase2,
         register_attempts: r.get::<u32, _>("register_attempts"),
         phase2_attempts: r.get::<u32, _>("phase2_attempts"),
         last_error: r.try_get::<Option<String>, _>("last_error").ok().flatten(),
         owner: r.try_get::<Option<String>, _>("owner").ok().flatten(),
         version: r.get::<u32, _>("version"),
+        activation_version: r.get::<u32, _>("activation_version"),
+        phase2_version: r.get::<u32, _>("phase2_version"),
         updated_age_secs: r.try_get::<i64, _>("updated_age_secs").unwrap_or(0).max(0),
         updated_age_ms: r.try_get::<i64, _>("updated_age_ms").unwrap_or(0).max(0),
-    }
+        lease_age_ms: r.try_get::<i64, _>("lease_age_ms").unwrap_or(0).max(0),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,8 +105,8 @@ async fn insert_event_tx(
     .bind(axis.as_u8())
     .bind(from_state)
     .bind(to_state)
-    .bind(reason)
-    .bind(actor)
+    .bind(truncate_to_chars(reason, 512))
+    .bind(truncate_to_chars(actor, 256))
     .execute(&mut **tx)
     .await
     .context(DatabaseSnafu {
@@ -192,8 +226,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND epoch = ? AND kind = ? FOR UPDATE",
         )
@@ -205,7 +241,7 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "lock epoch_transition row",
         })?;
-        Ok(row.as_ref().map(map_transition_row))
+        row.as_ref().map(map_transition_row).transpose()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,20 +269,23 @@ impl MetadataStore {
         }
         // `owner` / `last_error` use: flag 0 = keep, 1 = set to bound value (may be NULL).
         let (owner_flag, owner_val): (u8, Option<String>) = match &owner {
-            Some(v) => (1, v.clone()),
+            Some(Some(v)) => (1, Some(truncate_to_chars(v, 256))),
+            Some(None) => (1, None),
             None => (0, None),
         };
         let (error_flag, error_val): (u8, Option<String>) = match &last_error {
-            Some(v) => (1, v.clone()),
+            Some(Some(v)) => (1, Some(truncate_to_chars(v, 1024))),
+            Some(None) => (1, None),
             None => (0, None),
         };
         let res = sqlx::query(
             "UPDATE epoch_transition \
-             SET activation_state = ?, version = version + 1, \
+             SET activation_state = ?, activation_version = activation_version + 1, \
+                 version = version + 1, lease_updated_at = NOW(3), \
                  owner = IF(? = 1, ?, owner), \
                  last_error = IF(? = 1, ?, last_error), \
                  register_attempts = register_attempts + ? \
-             WHERE id = ? AND version = ? AND activation_state = ?",
+             WHERE id = ? AND activation_version = ? AND activation_state = ?",
         )
         .bind(to.as_u8())
         .bind(owner_flag)
@@ -255,7 +294,7 @@ impl MetadataStore {
         .bind(error_val)
         .bind(register_attempt_inc)
         .bind(locked.id)
-        .bind(locked.version)
+        .bind(locked.activation_version)
         .bind(locked.activation.as_u8())
         .execute(&mut **tx)
         .await
@@ -302,22 +341,26 @@ impl MetadataStore {
             return Ok(false);
         }
         let (error_flag, error_val): (u8, Option<String>) = match &last_error {
-            Some(v) => (1, v.clone()),
+            Some(Some(v)) => (1, Some(truncate_to_chars(v, 1024))),
+            Some(None) => (1, None),
             None => (0, None),
         };
+        // Phase 2 CAS guards on phase2_version only and never touches
+        // lease_updated_at, so it cannot disturb an in-flight registration.
         let res = sqlx::query(
             "UPDATE epoch_transition \
-             SET phase2_state = ?, version = version + 1, \
+             SET phase2_state = ?, phase2_version = phase2_version + 1, \
+                 version = version + 1, \
                  phase2_attempts = phase2_attempts + ?, \
                  last_error = IF(? = 1, ?, last_error) \
-             WHERE id = ? AND version = ? AND phase2_state = ?",
+             WHERE id = ? AND phase2_version = ? AND phase2_state = ?",
         )
         .bind(to.as_u8())
         .bind(attempt_inc)
         .bind(error_flag)
         .bind(error_val)
         .bind(locked.id)
-        .bind(locked.version)
+        .bind(locked.phase2_version)
         .bind(locked.phase2.as_u8())
         .execute(&mut **tx)
         .await
@@ -353,8 +396,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND epoch = ? AND kind = ?",
         )
@@ -366,7 +411,7 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "get epoch_transition",
         })?;
-        Ok(row.as_ref().map(map_transition_row))
+        row.as_ref().map(map_transition_row).transpose()
     }
 
     /// Fetch the `Advance` transition that created `epoch`, if any.
@@ -389,8 +434,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND new_extent_id = ? AND kind = 0 \
              ORDER BY epoch DESC LIMIT 1",
@@ -402,7 +449,7 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "get epoch_transition by new extent",
         })?;
-        Ok(row.as_ref().map(map_transition_row))
+        row.as_ref().map(map_transition_row).transpose()
     }
 
     /// List non-terminal transitions oldest-first (reconciler sweep).
@@ -414,8 +461,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE NOT (activation_state IN (0, 4, 5) AND phase2_state IN (0, 2)) \
              ORDER BY updated_at ASC LIMIT ?",
@@ -426,7 +475,11 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "list non-terminal epoch_transitions",
         })?;
-        Ok(rows.iter().map(map_transition_row).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(map_transition_row(r)?);
+        }
+        Ok(out)
     }
 
     /// List transitions for a stream, newest epoch first (diagnosis/lsctl).
@@ -439,8 +492,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? ORDER BY epoch DESC, kind ASC LIMIT ?",
         )
@@ -451,7 +506,11 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "list epoch_transitions for stream",
         })?;
-        Ok(rows.iter().map(map_transition_row).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(map_transition_row(r)?);
+        }
+        Ok(out)
     }
 
     /// Recent events for one transition, newest first.
@@ -559,7 +618,7 @@ impl MetadataStore {
             })?;
             return Ok(None);
         };
-        if locked.version != row.version
+        if locked.activation_version != row.activation_version
             || !matches!(
                 locked.activation,
                 ActivationState::Allocated | ActivationState::RegisterFailed
@@ -593,8 +652,10 @@ impl MetadataStore {
         claimed.last_error = None;
         claimed.register_attempts += 1;
         claimed.version += 1;
+        claimed.activation_version += 1;
         claimed.updated_age_secs = 0;
         claimed.updated_age_ms = 0;
+        claimed.lease_age_ms = 0;
         Ok(Some(claimed))
     }
 
@@ -621,7 +682,9 @@ impl MetadataStore {
             })?;
             return Ok(false);
         };
-        if locked.version != row.version || locked.activation != ActivationState::Registering {
+        if locked.activation_version != row.activation_version
+            || locked.activation != ActivationState::Registering
+        {
             tx.commit().await.context(DatabaseSnafu {
                 message: "fail_activation commit",
             })?;
@@ -666,7 +729,7 @@ impl MetadataStore {
             })?;
             return Ok(false);
         };
-        if locked.version != row.version {
+        if locked.activation_version != row.activation_version {
             tx.commit().await.context(DatabaseSnafu {
                 message: "supersede_activation commit",
             })?;
@@ -734,7 +797,7 @@ impl MetadataStore {
                 ActivationState::Allocated
                     | ActivationState::Registering
                     | ActivationState::RegisterFailed
-            ) && locked.version == row.version
+            ) && locked.activation_version == row.activation_version
             {
                 let _ = Self::apply_activation_cas_tx(
                     &mut tx,
@@ -760,7 +823,9 @@ impl MetadataStore {
             })?;
             return Ok(true);
         }
-        if locked.version != row.version || locked.activation != ActivationState::Registering {
+        if locked.activation_version != row.activation_version
+            || locked.activation != ActivationState::Registering
+        {
             tx.commit().await.context(DatabaseSnafu {
                 message: "mark_ready_if_current commit",
             })?;
@@ -800,7 +865,7 @@ impl MetadataStore {
             })?;
             return Ok(false);
         };
-        if locked.version != row.version || locked.phase2 != Phase2State::Pending {
+        if locked.phase2_version != row.phase2_version || locked.phase2 != Phase2State::Pending {
             tx.commit().await.context(DatabaseSnafu {
                 message: "complete_phase2 commit",
             })?;
@@ -843,7 +908,7 @@ impl MetadataStore {
             })?;
             return Ok(false);
         };
-        if locked.version != row.version || locked.phase2 != Phase2State::Pending {
+        if locked.phase2_version != row.phase2_version || locked.phase2 != Phase2State::Pending {
             tx.commit().await.context(DatabaseSnafu {
                 message: "note_phase2_failure commit",
             })?;
@@ -876,8 +941,10 @@ impl MetadataStore {
             "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
                     prev_end_offset, new_extent_id, activation_state, phase2_state, \
                     register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
-                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND prev_extent_id = ? AND phase2_state = 1 \
              ORDER BY epoch DESC LIMIT 1",
@@ -889,7 +956,7 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "get pending phase2 transition for extent",
         })?;
-        Ok(row.as_ref().map(map_transition_row))
+        row.as_ref().map(map_transition_row).transpose()
     }
 
     /// Complete Phase 2 for `(stream_id, prev_extent_id)` by identity (used by
@@ -965,6 +1032,21 @@ impl MetadataStore {
             ActivationState::Ready => Ok(()),
             ActivationState::Registering => {
                 if self.mark_ready_if_current(&row).await? {
+                    return Ok(());
+                }
+                // A concurrent driver (creation path or the sweep) may have
+                // finished the registration first; that is success, not a miss.
+                let fresh = self
+                    .get_advance_transition(stream_id, row.epoch)
+                    .await?
+                    .ok_or_else(|| InternalSnafu {
+                        message: format!(
+                            "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
+                            row.epoch
+                        ),
+                    }
+                    .build())?;
+                if fresh.is_ready() {
                     Ok(())
                 } else {
                     Err(InternalSnafu {
@@ -980,13 +1062,29 @@ impl MetadataStore {
                 let claimed = self.claim_activation(&row, "mark_extent_primary_ready").await?;
                 match claimed {
                     Some(claimed) if self.mark_ready_if_current(&claimed).await? => Ok(()),
-                    _ => Err(InternalSnafu {
-                        message: format!(
-                            "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {}",
-                            row.epoch
-                        ),
+                    _ => {
+                        let fresh = self
+                            .get_advance_transition(stream_id, row.epoch)
+                            .await?
+                            .ok_or_else(|| InternalSnafu {
+                                message: format!(
+                                    "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
+                                    row.epoch
+                                ),
+                            }
+                            .build())?;
+                        if fresh.is_ready() {
+                            Ok(())
+                        } else {
+                            Err(InternalSnafu {
+                                message: format!(
+                                    "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {}",
+                                    row.epoch
+                                ),
+                            }
+                            .build())
+                        }
                     }
-                    .build()),
                 }
             }
             other => Err(InternalSnafu {
@@ -1099,6 +1197,18 @@ mod tests {
                 "{from:?} -> {to:?}"
             );
         }
+    }
+
+    #[test]
+    fn truncate_bounds_free_form_text_to_column_width() {
+        use super::truncate_to_chars;
+        assert_eq!(truncate_to_chars("short", 512), "short");
+        let long = "x".repeat(5000);
+        let bounded = truncate_to_chars(&long, 1024);
+        assert_eq!(bounded.chars().count(), 1024);
+        // Multibyte characters are cut on a char boundary, never mid-codepoint.
+        let wide = "é".repeat(2000);
+        assert_eq!(truncate_to_chars(&wide, 10).chars().count(), 10);
     }
 
     #[test]

@@ -67,8 +67,7 @@ impl StreamManagerStore {
 
         if alive_addrs.is_empty() {
             // No live replicas remain from that epoch/incarnation — nothing left to commit.
-            let _ = store.complete_phase2_for_extent(stream_id, extent_id).await;
-            return true;
+            return Self::complete_phase2_strict(&store, stream_id, extent_id).await;
         }
 
         let futs = alive_addrs.into_iter().map(|addr| {
@@ -204,15 +203,58 @@ impl StreamManagerStore {
             }
         }
 
-        if let Err(e) = store.complete_phase2_for_extent(stream_id, extent_id).await {
-            log::warn!(
-                "complete_phase2_for_extent failed for stream={} extent={}: {e}",
-                stream_id,
-                extent_id
-            );
-            return false;
+        Self::complete_phase2_strict(&store, stream_id, extent_id).await
+    }
+
+    /// CAS the owning transition's Phase 2 to `Committed`. A lost CAS is only
+    /// success when no `Pending` owner remains (a concurrent delivery already
+    /// committed it); a still-`Pending` row means this delivery did not
+    /// record completion and must report failure so the sweep retries.
+    async fn complete_phase2_strict(
+        store: &MetadataStore,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> bool {
+        match store.complete_phase2_for_extent(stream_id, extent_id).await {
+            Ok(true) => true,
+            Ok(false) => match store
+                .get_pending_phase2_for_extent(stream_id, extent_id)
+                .await
+            {
+                Ok(None) => {
+                    log::debug!(
+                        "seal phase 2 already committed for stream={} extent={}",
+                        stream_id,
+                        extent_id
+                    );
+                    true
+                }
+                Ok(Some(_)) => {
+                    log::warn!(
+                        "complete_phase2_for_extent CAS miss with Phase 2 still Pending for stream={} extent={}; will retry",
+                        stream_id,
+                        extent_id
+                    );
+                    false
+                }
+                Err(e) => {
+                    log::warn!(
+                        "complete_phase2_for_extent recheck failed for stream={} extent={}: {e}",
+                        stream_id,
+                        extent_id
+                    );
+                    false
+                }
+            },
+            Err(e) => {
+                log::warn!(
+                    "complete_phase2_for_extent failed for stream={} extent={}: {e}",
+                    stream_id,
+                    extent_id
+                );
+                false
+            }
         }
-        true
     }
 
     /// Deliver Phase 2 `SealExtentNodeCommit` inline up to `inline_budget`,
