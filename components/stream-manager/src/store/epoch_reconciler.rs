@@ -527,6 +527,19 @@ impl StreamManagerStore {
 
         let mut repaired = 0usize;
         for row in rows {
+            // Ownership grace: a freshly Allocated epoch belongs to its
+            // creator (stream creation or the seal that just bumped it),
+            // which is registering it right now. The sweep must not claim
+            // it concurrently — competing registrars double EN register
+            // load and can push each other past the 1 s register timeout
+            // on loaded hosts. After the grace window the sweep drives it
+            // like any other abandoned row.
+            if row.kind == TransitionKind::Advance
+                && row.activation == ActivationState::Allocated
+                && row.lease_age_ms < REGISTERING_LEASE_MS
+            {
+                continue;
+            }
             // Pre-step (from the former repair_unready_extents): never activate
             // an epoch onto a draining/dead replica set — supersede it onto
             // surviving nodes via try_replace_unready_epoch instead. A freshly
