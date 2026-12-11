@@ -808,3 +808,150 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
     sm.stop().await;
     en.stop().await;
 }
+
+/// Regression: a superseded transition's Phase 2 must still be driven to
+/// `Committed` (by the heartbeat sweep). Superseded activation is terminal,
+/// so without an explicit Phase 2 drive for that outcome the row would stay
+/// `Pending` forever.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn superseded_transition_phase2_eventually_commits_via_sweep() {
+    use stream_manager::metadata::{ActivationState, Phase2State};
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 300,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg.clone()).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 5000,
+        ..Default::default()
+    })
+    .await;
+    let en_addr = en.addr().to_string();
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let (s1, e1, _, _) = cluster
+        .create_stream(
+            "transition-superseded-phase2",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster
+        .append(s1, Bytes::from_static(b"rec0"))
+        .await
+        .unwrap();
+
+    // Epoch 2: Allocated transition (prev = e1), never driven.
+    let res2 = meta
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            1,
+            0,
+            0,
+            &[(en_addr.clone(), 0)],
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    let e2 = match res2 {
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            ..
+        } => {
+            assert_eq!(new_epoch, Epoch(2));
+            new_extent_id
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+
+    // Supersede epoch 2: bump_epoch_if_unready marks its transition
+    // Superseded (same tx) and creates the epoch 3 transition.
+    let res3 = meta
+        .bump_epoch_if_unready(s1, Epoch(2), e2, 1, &[(en_addr.clone(), 0)])
+        .await
+        .unwrap();
+    match res3 {
+        stream_manager::metadata::EpochSealResult::Sealed { new_epoch, .. } => {
+            assert_eq!(new_epoch, Epoch(3));
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    }
+    let row2 = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.activation, ActivationState::Superseded, "{row2:?}");
+    assert_eq!(
+        row2.phase2,
+        Phase2State::Pending,
+        "superseded row keeps its Phase 2 pending: {row2:?}"
+    );
+
+    // Heartbeat sweep must drive row2's Phase 2 to Committed (and row3 to Ready).
+    let mut done = false;
+    for _ in 0..100 {
+        let row2 = meta
+            .get_advance_transition(s1, Epoch(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let row3 = meta
+            .get_advance_transition(s1, Epoch(3))
+            .await
+            .unwrap()
+            .unwrap();
+        if row2.phase2 == Phase2State::Committed && row3.is_ready() {
+            done = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        done,
+        "superseded epoch 2 phase2 must commit and epoch 3 must become Ready via sweep"
+    );
+
+    let described = sm_client
+        .describe_transitions(s1, 10)
+        .await
+        .expect("describe_transitions must succeed");
+    assert!(
+        described
+            .iter()
+            .any(|t| { t.epoch == 2 && t.activation == "Superseded" && t.phase2 == "Committed" }),
+        "{described:?}"
+    );
+
+    let r1 = cluster
+        .append(s1, Bytes::from_static(b"rec1"))
+        .await
+        .expect("append on Epoch(3) must succeed");
+    assert_eq!(r1.epoch, Epoch(3));
+    assert_eq!(r1.offset, Offset(1));
+
+    sm.stop().await;
+    en.stop().await;
+}
