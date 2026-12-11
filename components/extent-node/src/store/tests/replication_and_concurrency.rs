@@ -916,7 +916,7 @@ async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_second
     {
         let streams = store.streams.pin();
         let aq5 = streams.get(&sid_rf5).unwrap().ack_queue().unwrap();
-        aq5.lock_inner().update_watermark(0, ExtentId(1), 0);
+        aq5.update_watermark(Epoch(1), ExtentId(1), 0, 0);
     }
 
     tokio::time::sleep(Duration::from_millis(35)).await;
@@ -1005,7 +1005,7 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
         for i in 0..5u32 {
             stream
                 .job_tx()
-                .send(crate::store::AppendJob {
+                .send(crate::store::StreamJob::Append(crate::store::AppendJob {
                     request_id: 100 + i,
                     stream_id,
                     epoch,
@@ -1016,7 +1016,7 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
                     sequences: Vec::new(),
                     payload: job_payload.clone(),
                     response_tx: None,
-                })
+                }))
                 .expect("enqueue follower job");
         }
     }
@@ -1100,7 +1100,7 @@ async fn drain_follower_jobs_caps_coalesced_run_job_count() {
         for i in 0..TOTAL_JOBS {
             stream
                 .job_tx()
-                .send(crate::store::AppendJob {
+                .send(crate::store::StreamJob::Append(crate::store::AppendJob {
                     request_id: 100 + i,
                     stream_id,
                     epoch,
@@ -1111,7 +1111,7 @@ async fn drain_follower_jobs_caps_coalesced_run_job_count() {
                     sequences: Vec::new(),
                     payload: Bytes::new(),
                     response_tx: None,
-                })
+                }))
                 .expect("enqueue tiny follower job");
         }
     }
@@ -1169,7 +1169,7 @@ async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue
         stream.in_flight().store(1, Ordering::Release);
         stream
             .job_tx()
-            .send(crate::store::AppendJob {
+            .send(crate::store::StreamJob::Append(crate::store::AppendJob {
                 request_id: 42,
                 stream_id,
                 epoch,
@@ -1180,7 +1180,7 @@ async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"after-fence"),
                 response_tx: Some(resp_tx),
-            })
+            }))
             .expect("enqueue follower job");
     }
 

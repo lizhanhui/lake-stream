@@ -1,34 +1,47 @@
-//! Per-stream ACK queue for quorum-based broadcast replication.
+//! Per-stream lock-free ACK queue for quorum-based broadcast replication.
 //!
-//! Split into a lock-free producer half ([`AckQueue::enqueue`]) and a
-//! Mutex-protected consumer half ([`AckQueue::drain_quorum`]).
-//!
-//! The append leader pushes `PendingAck` entries via a crossbeam unbounded
-//! channel — **no Mutex, no contention** with the watermark reader.
-//! The watermark reader locks `AckQueue.inner` to drain the channel,
-//! update per-secondary offsets, and send AppendAck frames back to clients.
+//! Architecture:
+//! - **Producer** ([`AckQueue::enqueue`]): lock-free unbounded crossbeam channel.
+//! - **Wait-free readers** ([`AckQueue::committed_end_offset`], [`AckQueue::quorum_offset`]):
+//!   read published `AtomicU64` quorum state with zero locks and zero atomic RMWs.
+//! - **Flat-combining consumer** (`drainer_in_flight: AtomicU64` + `UnsafeCell<AckQueueConsumer>`):
+//!   - Uncontended watermark updates execute inline on the caller's stack with zero
+//!     heap allocation and zero channel hop.
+//!   - Contended `RF >= 3` watermark readers hand off via `ctrl_tx` to the active
+//!     watermark drainer without blocking.
+//!   - `try_drain_quorum` and `sweep_expired_nonblocking` (100ms `ack_sweeper`) are
+//!     strictly non-blocking and return immediately if another drainer is active,
+//!     eliminating `parking_lot::RawMutex::lock_slow` contention completely.
 
+mod consumer;
+#[cfg(test)]
+mod tests;
+
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::config::{DEFAULT_REPLICATION_TIMEOUT_MS, MAX_REPLICATION_FACTOR};
-use common::types::{Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
-use crossbeam_channel::Receiver;
+use common::types::{Epoch, ErrorCode, ExtentId, StreamId, TimestampType};
+use crossbeam_channel::Sender as CrossbeamSender;
 use fastant::Instant;
-use log::warn;
-use parking_lot::{Mutex, MutexGuard};
-use rpc::frame::{Frame, VariableHeader};
+use rpc::frame::Frame;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
+
+use consumer::AckQueueConsumer;
 
 /// Default replication timeout used when no config is provided (e.g., in tests).
 pub(crate) const DEFAULT_REPLICATION_TIMEOUT: Duration =
     Duration::from_millis(DEFAULT_REPLICATION_TIMEOUT_MS);
 
 /// Maximum number of secondaries (MAX_REPLICATION_FACTOR - 1, excluding the Primary).
-const MAX_SECONDARIES: usize = MAX_REPLICATION_FACTOR - 1;
+pub(super) const MAX_SECONDARIES: usize = MAX_REPLICATION_FACTOR - 1;
+
+/// Sentinel value indicating "no offset reported" / "no quorum yet" / "inactive epoch".
+pub(super) const NONE_U64: u64 = u64::MAX;
 
 /// A pending client ACK waiting for quorum replication.
 #[derive(Debug)]
@@ -63,7 +76,7 @@ pub struct PendingAck {
 }
 
 /// Cold-path seal barrier registered when the Primary autonomously seals an
-/// extent under RF >= 2. Held in `AckQueueInner` until write quorum covers
+/// extent under RF >= 2. Held in `AckQueueConsumer` until write quorum covers
 /// `[start_offset, end_offset)` before emitting `UpdateExtentSealed` and
 /// allowing S3 flush.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,59 +92,123 @@ pub struct PendingSealBarrier {
     pub new_extent_capacity: u32,
 }
 
-/// Per-stream ACK queue on the Primary with cumulative quorum tracking.
-///
-/// Split into two halves to eliminate lock contention between the append
-/// hot path (producer) and watermark readers (consumer):
-///
-/// - **Producer** ([`enqueue`]): pushes `PendingAck` via a lock-free
-///   crossbeam channel. The append leader never acquires a Mutex.
-///
-/// - **Consumer** ([`lock_inner`]): watermark readers lock `inner` to
-///   drain the channel, update `acked[]`, and send AppendAck frames.
-///
-/// `acked` is a fixed-size array indexed by secondary ordinal (role - 1).
-/// Entries are `u64::MAX` (sentinel = "never reported").
-pub struct AckQueue {
-    /// Lock-free producer channel. Append leaders push PendingAcks here.
-    tx: crossbeam_channel::Sender<PendingAck>,
-
-    /// Epoch for which this queue is active; u64::MAX means inactive.
-    active_epoch: AtomicU64,
-
-    /// Consumer state, protected by Mutex. Only watermark readers touch this.
-    inner: Mutex<AckQueueInner>,
+/// Control/piggybacked work items processed by the active flat-combining drainer.
+pub(super) enum AckCtrl {
+    Watermark {
+        epoch: Epoch,
+        extent_id: ExtentId,
+        secondary_index: u8,
+        offset: u64,
+    },
+    DrainOnly,
 }
 
-/// Consumer-side state, protected by the Mutex inside [`AckQueue`].
-pub struct AckQueueInner {
-    /// Receiver end of the lock-free channel.
-    rx: Receiver<PendingAck>,
+/// Per-stream lock-free ACK queue on the Primary with cumulative quorum tracking.
+pub struct AckQueue {
+    /// Lock-free producer channel. Append leaders push PendingAcks here.
+    tx: CrossbeamSender<PendingAck>,
 
-    /// Pending client ACKs, ordered by offset (front = lowest).
-    /// Populated by [`receive_pending`] which drains `rx`.
-    pub(crate) pending: VecDeque<PendingAck>,
+    /// Lock-free piggyback channel for contended watermark/drain handoffs.
+    ctrl_tx: CrossbeamSender<AckCtrl>,
 
-    /// Cold-path autonomous seal barriers waiting for write quorum, ordered by
-    /// `end_offset` (front = lowest). Empty 99.999% of the time on the hot path.
-    pending_seals: VecDeque<PendingSealBarrier>,
+    /// Epoch for which this queue is active; `u64::MAX` means inactive.
+    active_epoch: AtomicU64,
 
-    /// Extent being acknowledged by each secondary.
-    extents: [Option<ExtentId>; MAX_SECONDARIES],
+    /// Published inclusive quorum offset (`u64::MAX` = no quorum yet).
+    /// Read wait-free by `committed_end_offset` and `quorum_offset`.
+    quorum_offset_atomic: AtomicU64,
 
-    // Highest offset acknowledged by each secondary.
-    /// `u64::MAX` = never reported for the corresponding extent.
-    acked: [u64; MAX_SECONDARIES],
+    /// Published `required_acks` for wait-free checks.
+    required_acks_atomic: AtomicU32,
 
-    /// Cold-path stall tracker per secondary (`(observed_acked, first_seen_lagging_at)`),
-    /// touched ONLY by the periodic `detect_stalled_secondaries` sweep (0 ns hot-path cost).
-    stall_observed_at: [Option<(u64, Instant)>; MAX_SECONDARIES],
+    /// Per-secondary published acknowledged offsets (`u64::MAX` = never reported).
+    acked_atomic: [AtomicU64; MAX_SECONDARIES],
 
-    /// Number of secondary ACKs needed for quorum.
-    pub required_acks: u32,
+    /// Number of queued `PendingSealBarrier`s (0 on the hot path 99.999% of the time).
+    pending_seals_count: AtomicUsize,
 
-    /// Timeout for expiring stale PendingAcks.
-    replication_timeout: Duration,
+    /// Flat-combining drainer counter (`0` = idle, `> 0` = active drainer + queued work).
+    drainer_in_flight: AtomicU64,
+
+    /// `true` while the active drainer is an `update_watermark` caller that will
+    /// return any satisfied `PendingSealBarrier`s to its caller.
+    active_drainer_is_watermark: AtomicBool,
+
+    /// Exclusive consumer state, accessed ONLY by the holder of `drainer_in_flight`.
+    consumer: UnsafeCell<AckQueueConsumer>,
+
+    #[cfg(debug_assertions)]
+    consumer_borrowed: AtomicBool,
+}
+
+// SAFETY: `consumer` is accessed exclusively by the single thread that transitions
+// `drainer_in_flight` from `0 -> >0` (with Acquire/Release ordering). All other fields
+// are atomic or `Send + Sync` crossbeam channels.
+unsafe impl Send for AckQueue {}
+unsafe impl Sync for AckQueue {}
+
+struct DrainerGuard<'a> {
+    queue: &'a AckQueue,
+    claimed: u64,
+    is_watermark: bool,
+}
+
+impl<'a> DrainerGuard<'a> {
+    #[inline]
+    fn consumer_mut(&mut self) -> &mut AckQueueConsumer {
+        // SAFETY: `DrainerGuard` is only constructed when `drainer_in_flight`
+        // transitioned `0 -> claimed`, guaranteeing exclusive access.
+        unsafe { &mut *self.queue.consumer.get() }
+    }
+
+    /// Release exclusive ownership of the consumer. If additional piggybacked work
+    /// arrived while we held the drainer, returns `Some(more)` and stays active;
+    /// otherwise releases to `0` and returns `None`.
+    #[inline]
+    fn try_release_or_continue(&mut self) -> Option<u64> {
+        if self.is_watermark {
+            self.queue
+                .active_drainer_is_watermark
+                .store(false, Ordering::Release);
+        }
+        let prev = self
+            .queue
+            .drainer_in_flight
+            .fetch_sub(self.claimed, Ordering::AcqRel);
+        let remaining = prev - self.claimed;
+        if remaining == 0 {
+            self.claimed = 0;
+            #[cfg(debug_assertions)]
+            self.queue.consumer_borrowed.store(false, Ordering::Release);
+            None
+        } else {
+            self.claimed = remaining;
+            if self.is_watermark {
+                self.queue
+                    .active_drainer_is_watermark
+                    .store(true, Ordering::Release);
+            }
+            Some(remaining)
+        }
+    }
+}
+
+impl Drop for DrainerGuard<'_> {
+    fn drop(&mut self) {
+        if self.claimed > 0 {
+            // Unwind safety: release our claimed count.
+            if self.is_watermark {
+                self.queue
+                    .active_drainer_is_watermark
+                    .store(false, Ordering::Release);
+            }
+            #[cfg(debug_assertions)]
+            self.queue.consumer_borrowed.store(false, Ordering::Release);
+            self.queue
+                .drainer_in_flight
+                .fetch_sub(self.claimed, Ordering::AcqRel);
+        }
+    }
 }
 
 impl AckQueue {
@@ -141,26 +218,136 @@ impl AckQueue {
 
     pub fn with_timeout(required_secondary_acks: u32, replication_timeout: Duration) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
         Self {
             tx,
+            ctrl_tx,
             active_epoch: AtomicU64::new(0),
-            inner: Mutex::new(AckQueueInner {
+            quorum_offset_atomic: AtomicU64::new(NONE_U64),
+            required_acks_atomic: AtomicU32::new(required_secondary_acks),
+            acked_atomic: std::array::from_fn(|_| AtomicU64::new(NONE_U64)),
+            pending_seals_count: AtomicUsize::new(0),
+            drainer_in_flight: AtomicU64::new(0),
+            active_drainer_is_watermark: AtomicBool::new(false),
+            consumer: UnsafeCell::new(AckQueueConsumer {
                 rx,
+                ctrl_rx,
                 pending: VecDeque::new(),
                 pending_seals: VecDeque::new(),
                 extents: [None; MAX_SECONDARIES],
-                acked: [u64::MAX; MAX_SECONDARIES],
+                acked: [NONE_U64; MAX_SECONDARIES],
                 stall_observed_at: [None; MAX_SECONDARIES],
                 required_acks: required_secondary_acks,
                 replication_timeout,
             }),
+            #[cfg(debug_assertions)]
+            consumer_borrowed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn try_acquire_drainer(&self, is_watermark: bool) -> Option<DrainerGuard<'_>> {
+        if self
+            .drainer_in_flight
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            #[cfg(debug_assertions)]
+            assert!(
+                !self.consumer_borrowed.swap(true, Ordering::AcqRel),
+                "AckQueue consumer double-borrowed"
+            );
+            if is_watermark {
+                self.active_drainer_is_watermark
+                    .store(true, Ordering::Release);
+            }
+            Some(DrainerGuard {
+                queue: self,
+                claimed: 1,
+                is_watermark,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Acquire exclusive consumer access for cold-path control ops (or contended
+    /// watermark updates while a seal barrier is armed). Short sub-microsecond
+    /// spin without OS mutex syscalls.
+    #[inline]
+    fn acquire_drainer_spin(&self, is_watermark: bool) -> DrainerGuard<'_> {
+        let mut spins = 0u32;
+        loop {
+            if let Some(guard) = self.try_acquire_drainer(is_watermark) {
+                return guard;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Publish `consumer.acked` and `quorum_offset` into wait-free atomics.
+    #[inline]
+    fn publish_quorum_state(&self, consumer: &AckQueueConsumer) -> Option<u64> {
+        let q = consumer.compute_quorum_offset();
+        self.quorum_offset_atomic
+            .store(q.unwrap_or(NONE_U64), Ordering::Release);
+        q
+    }
+
+    /// Drain all queued `AckCtrl` items onto `consumer`, returning whether any
+    /// watermark advanced.
+    fn drain_ctrl_ops(&self, consumer: &mut AckQueueConsumer) -> bool {
+        let mut wm_updated = false;
+        while let Ok(op) = consumer.ctrl_rx.try_recv() {
+            match op {
+                AckCtrl::Watermark {
+                    epoch,
+                    extent_id,
+                    secondary_index,
+                    offset,
+                } => {
+                    if self.is_active_at(epoch)
+                        && consumer.apply_watermark(secondary_index, extent_id, offset)
+                    {
+                        let idx = secondary_index as usize;
+                        if idx < MAX_SECONDARIES {
+                            self.acked_atomic[idx].store(consumer.acked[idx], Ordering::Release);
+                        }
+                        wm_updated = true;
+                    }
+                }
+                AckCtrl::DrainOnly => {}
+            }
+        }
+        if wm_updated {
+            self.publish_quorum_state(consumer);
+        }
+        wm_updated
+    }
+
+    /// Finish a non-watermark drainer pass: process any piggybacked `AckCtrl`
+    /// items that arrived while we held `drainer_in_flight` and release to `0`.
+    fn release_non_watermark_drainer(&self, mut guard: DrainerGuard<'_>) {
+        loop {
+            if guard.try_release_or_continue().is_none() {
+                break;
+            }
+            let consumer = guard.consumer_mut();
+            self.drain_ctrl_ops(consumer);
+            consumer.receive_pending();
+            let q = consumer.compute_quorum_offset();
+            self.quorum_offset_atomic
+                .store(q.unwrap_or(NONE_U64), Ordering::Release);
+            let _ = consumer.drain_quorum_with_max_expired(q);
         }
     }
 
     /// Enqueue a PendingAck from the append leader — **lock-free**.
-    ///
-    /// Uses crossbeam's unbounded channel internally, so this never blocks
-    /// and never contends with the watermark reader's Mutex.
     pub fn enqueue(&self, ack: PendingAck) {
         if !self.is_active_at(ack.epoch) {
             let frame = Frame::append_ack_error(
@@ -177,20 +364,30 @@ impl AckQueue {
         let _ = self.tx.send(ack);
     }
 
+    #[inline]
     pub fn is_active_at(&self, epoch: Epoch) -> bool {
         self.active_epoch.load(Ordering::Acquire) == epoch.0 as u64
     }
 
-    /// Exclusive upper bound (`quorum_offset + 1`) confirmed by write quorum
-    /// at `epoch`, or `None` if inactive or quorum has not yet reported.
+    /// Wait-free inclusive quorum offset (`None` if quorum has not yet reported).
+    #[inline]
+    pub fn quorum_offset(&self) -> Option<u64> {
+        let q = self.quorum_offset_atomic.load(Ordering::Acquire);
+        (q != NONE_U64).then_some(q)
+    }
+
+    /// Wait-free exclusive upper bound (`quorum_offset + 1`) confirmed by write
+    /// quorum at `epoch`, or `None` if inactive or quorum has not yet reported.
+    #[inline]
     pub fn committed_end_offset(&self, epoch: Epoch) -> Option<u64> {
         if !self.is_active_at(epoch) {
             return None;
         }
-        self.inner
-            .lock()
-            .quorum_offset()
-            .map(|q| q.saturating_add(1))
+        let q = self.quorum_offset_atomic.load(Ordering::Acquire);
+        if q == NONE_U64 || !self.is_active_at(epoch) {
+            return None;
+        }
+        Some(q.saturating_add(1))
     }
 
     /// Return whether there are unresolved client `PendingAck`s awaiting
@@ -199,45 +396,147 @@ impl AckQueue {
         if !self.is_active_at(epoch) {
             return false;
         }
-        let mut inner = self.inner.lock();
-        inner.receive_pending();
-        !inner.pending.is_empty()
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        self.drain_ctrl_ops(consumer);
+        consumer.receive_pending();
+        let has = !consumer.pending.is_empty();
+        self.release_non_watermark_drainer(guard);
+        has
+    }
+
+    /// Non-blocking drain of already-satisfied `PendingAck`s (used when an
+    /// idempotent duplicate ACK is enqueued at an offset already covered by
+    /// `quorum_offset`). Never blocks if another drainer is already active.
+    pub fn try_drain_quorum(&self) {
+        if let Some(mut guard) = self.try_acquire_drainer(false) {
+            loop {
+                let consumer = guard.consumer_mut();
+                self.drain_ctrl_ops(consumer);
+                consumer.receive_pending();
+                let q = self.publish_quorum_state(consumer);
+                let _ = consumer.drain_quorum_with_max_expired(q);
+                if guard.try_release_or_continue().is_none() {
+                    break;
+                }
+            }
+            return;
+        }
+        // Contended: piggyback a `DrainOnly` token so the active drainer runs one
+        // more `receive_pending` + `drain_quorum` pass before releasing.
+        let _ = self.ctrl_tx.send(AckCtrl::DrainOnly);
+        let prev = self.drainer_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            #[cfg(debug_assertions)]
+            assert!(
+                !self.consumer_borrowed.swap(true, Ordering::AcqRel),
+                "AckQueue consumer double-borrowed"
+            );
+            let mut guard = DrainerGuard {
+                queue: self,
+                claimed: 1,
+                is_watermark: false,
+            };
+            loop {
+                let consumer = guard.consumer_mut();
+                self.drain_ctrl_ops(consumer);
+                consumer.receive_pending();
+                let q = self.publish_quorum_state(consumer);
+                let _ = consumer.drain_quorum_with_max_expired(q);
+                if guard.try_release_or_continue().is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Non-blocking timeout sweep for the periodic 100ms `ack_sweeper`.
+    ///
+    /// Returns `(expired_count, lagging_secondary_indices)`. If a watermark reader
+    /// is currently draining this `AckQueue`, returns `(0, empty)` immediately
+    /// without blocking — the active drainer already runs the timeout sweep!
+    pub fn sweep_expired_nonblocking(
+        &self,
+        num_secondaries: usize,
+    ) -> (usize, SmallVec<[usize; MAX_SECONDARIES]>) {
+        let Some(mut guard) = self.try_acquire_drainer(false) else {
+            return (0, SmallVec::new());
+        };
+        let mut total_expired = 0usize;
+        let mut max_expired_offset: Option<u64> = None;
+        let mut lagging = SmallVec::new();
+        loop {
+            let consumer = guard.consumer_mut();
+            self.drain_ctrl_ops(consumer);
+            consumer.receive_pending();
+            let q = self.publish_quorum_state(consumer);
+            let (exp, max_off) = consumer.drain_quorum_with_max_expired(q);
+            total_expired += exp;
+            if let Some(off) = max_off {
+                max_expired_offset = Some(max_expired_offset.map_or(off, |p| p.max(off)));
+            }
+            if guard.try_release_or_continue().is_none() {
+                break;
+            }
+        }
+        if total_expired > 0
+            && let Some(off) = max_expired_offset
+        {
+            let n = num_secondaries.min(MAX_SECONDARIES);
+            for (idx, slot) in self.acked_atomic.iter().enumerate().take(n) {
+                let w = slot.load(Ordering::Acquire);
+                if w == NONE_U64 || w < off {
+                    lagging.push(idx);
+                }
+            }
+        }
+        (total_expired, lagging)
     }
 
     /// Activate this queue for a Primary assignment. A new epoch or quorum
     /// topology invalidates all old pending acknowledgments and watermarks.
     pub fn activate(&self, epoch: Epoch, required_acks: u32) {
-        if self.is_active_at(epoch) {
-            let inner = self.inner.lock();
-            if inner.required_acks == required_acks {
-                return;
-            }
-            drop(inner);
+        if self.is_active_at(epoch)
+            && self.required_acks_atomic.load(Ordering::Acquire) == required_acks
+        {
+            return;
         }
 
-        self.active_epoch.store(u64::MAX, Ordering::Release);
-        let mut inner = self.inner.lock();
-        inner.fail_all_pending("Primary assignment changed");
-        inner.extents = [None; MAX_SECONDARIES];
-        inner.acked = [u64::MAX; MAX_SECONDARIES];
-        inner.stall_observed_at = [None; MAX_SECONDARIES];
-        inner.required_acks = required_acks;
+        self.active_epoch.store(NONE_U64, Ordering::Release);
+        self.quorum_offset_atomic.store(NONE_U64, Ordering::Release);
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        // Discard any stale queued control ops from the previous epoch.
+        while consumer.ctrl_rx.try_recv().is_ok() {}
+        consumer.fail_all_pending("Primary assignment changed");
+        self.pending_seals_count.store(0, Ordering::Release);
+        consumer.extents = [None; MAX_SECONDARIES];
+        consumer.acked = [NONE_U64; MAX_SECONDARIES];
+        for slot in &self.acked_atomic {
+            slot.store(NONE_U64, Ordering::Release);
+        }
+        consumer.stall_observed_at = [None; MAX_SECONDARIES];
+        consumer.required_acks = required_acks;
+        self.required_acks_atomic
+            .store(required_acks, Ordering::Release);
         self.active_epoch.store(epoch.0 as u64, Ordering::Release);
+        self.release_non_watermark_drainer(guard);
     }
 
     /// Deactivate the queue when this node becomes a Secondary.
     pub fn deactivate(&self) {
-        self.active_epoch.store(u64::MAX, Ordering::Release);
-        self.inner
-            .lock()
-            .fail_all_pending("this extent node is not the stream primary");
+        self.active_epoch.store(NONE_U64, Ordering::Release);
+        self.quorum_offset_atomic.store(NONE_U64, Ordering::Release);
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        while consumer.ctrl_rx.try_recv().is_ok() {}
+        consumer.fail_all_pending("this extent node is not the stream primary");
+        self.pending_seals_count.store(0, Ordering::Release);
+        self.release_non_watermark_drainer(guard);
     }
 
     /// Register a cold-path seal barrier, or return `Some(barrier)` immediately
     /// if write quorum has already covered `[start_offset, end_offset)`.
-    ///
-    /// Returns `None` if the barrier was queued awaiting watermarks or if this
-    /// queue is no longer active at `barrier.epoch`.
     pub fn register_or_satisfy_seal_barrier(
         &self,
         barrier: PendingSealBarrier,
@@ -245,23 +544,31 @@ impl AckQueue {
         if !self.is_active_at(barrier.epoch) {
             return None;
         }
-        let mut inner = self.inner.lock();
+        let mut guard = self.acquire_drainer_spin(false);
         if !self.is_active_at(barrier.epoch) {
+            self.release_non_watermark_drainer(guard);
             return None;
         }
-        inner.receive_pending();
-        if inner.pending_seals.is_empty() && inner.is_seal_barrier_satisfied(&barrier) {
-            return Some(barrier);
-        }
-        inner.pending_seals.push_back(barrier);
-        None
+        let consumer = guard.consumer_mut();
+        self.drain_ctrl_ops(consumer);
+        consumer.receive_pending();
+        let q = self.publish_quorum_state(consumer);
+        let result =
+            if consumer.pending_seals.is_empty() && is_seal_barrier_satisfied_at(q, &barrier) {
+                Some(barrier)
+            } else {
+                consumer.pending_seals.push_back(barrier);
+                self.pending_seals_count
+                    .store(consumer.pending_seals.len(), Ordering::Release);
+                None
+            };
+        self.release_non_watermark_drainer(guard);
+        result
     }
 
     /// If a `SealedOnly` barrier for `(epoch, sealed_extent_id)` is still queued
     /// awaiting write quorum, attach its newly resumed successor metadata so the
     /// eventual `UpdateExtentSealed` carries both sealed and new extents.
-    ///
-    /// Returns `true` if updated in-place, `false` if the barrier already drained.
     pub fn attach_deferred_successor(
         &self,
         epoch: Epoch,
@@ -272,20 +579,27 @@ impl AckQueue {
         if !self.is_active_at(epoch) {
             return false;
         }
-        let mut inner = self.inner.lock();
+        let mut guard = self.acquire_drainer_spin(false);
         if !self.is_active_at(epoch) {
+            self.release_non_watermark_drainer(guard);
             return false;
         }
-        for barrier in &mut inner.pending_seals {
+        let consumer = guard.consumer_mut();
+        let mut updated = false;
+        for barrier in &mut consumer.pending_seals {
             if barrier.sealed_extent_id == sealed_extent_id {
                 barrier.new_extent_id = Some(new_extent_id);
                 barrier.new_extent_capacity = new_extent_capacity;
-                return true;
+                updated = true;
+                break;
             }
         }
-        false
+        self.release_non_watermark_drainer(guard);
+        updated
     }
 
+    /// Record a cumulative watermark from a secondary, drain satisfied client
+    /// ACKs, and return `(expired_count, ready_seal_barriers)`.
     pub fn update_watermark(
         &self,
         epoch: Epoch,
@@ -296,22 +610,88 @@ impl AckQueue {
         if !self.is_active_at(epoch) {
             return (0, SmallVec::new());
         }
-        let mut inner = self.inner.lock();
-        if !self.is_active_at(epoch) {
+
+        // Fast path (99.9%): acquire drainer inline with zero alloc & zero channel.
+        if let Some(guard) = self.try_acquire_drainer(true) {
+            return self
+                .run_watermark_drainer(guard, Some((epoch, extent_id, secondary_index, offset)));
+        }
+
+        // Contended hot path: if another `update_watermark` is actively draining
+        // and no seal barrier is armed, hand off via `ctrl_tx` without spinning.
+        if self.pending_seals_count.load(Ordering::Acquire) == 0
+            && self.active_drainer_is_watermark.load(Ordering::Acquire)
+        {
+            let _ = self.ctrl_tx.send(AckCtrl::Watermark {
+                epoch,
+                extent_id,
+                secondary_index,
+                offset,
+            });
+            let prev = self.drainer_in_flight.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                #[cfg(debug_assertions)]
+                assert!(
+                    !self.consumer_borrowed.swap(true, Ordering::AcqRel),
+                    "AckQueue consumer double-borrowed"
+                );
+                self.active_drainer_is_watermark
+                    .store(true, Ordering::Release);
+                let guard = DrainerGuard {
+                    queue: self,
+                    claimed: 1,
+                    is_watermark: true,
+                };
+                return self.run_watermark_drainer(guard, None);
+            }
             return (0, SmallVec::new());
         }
-        inner.update_watermark(secondary_index, extent_id, offset);
-        let expired = inner.drain_quorum();
-        let ready_seals = inner.drain_seal_barriers();
-        (expired, ready_seals)
+
+        // Contended against a non-watermark op or with a seal barrier armed:
+        // acquire drainer (sub-microsecond spin) so `ready_seals` are never stranded.
+        let guard = self.acquire_drainer_spin(true);
+        self.run_watermark_drainer(guard, Some((epoch, extent_id, secondary_index, offset)))
+    }
+
+    fn run_watermark_drainer(
+        &self,
+        mut guard: DrainerGuard<'_>,
+        mut initial: Option<(Epoch, ExtentId, u8, u64)>,
+    ) -> (usize, SmallVec<[PendingSealBarrier; 2]>) {
+        let mut total_expired = 0usize;
+        let mut ready_seals: SmallVec<[PendingSealBarrier; 2]> = SmallVec::new();
+
+        loop {
+            let consumer = guard.consumer_mut();
+            if let Some((epoch, extent_id, secondary_index, offset)) = initial.take()
+                && self.is_active_at(epoch)
+                && consumer.apply_watermark(secondary_index, extent_id, offset)
+            {
+                let idx = secondary_index as usize;
+                if idx < MAX_SECONDARIES {
+                    self.acked_atomic[idx].store(consumer.acked[idx], Ordering::Release);
+                }
+            }
+            self.drain_ctrl_ops(consumer);
+            consumer.receive_pending();
+            let q = self.publish_quorum_state(consumer);
+            let (exp, _) = consumer.drain_quorum_with_max_expired(q);
+            total_expired += exp;
+            if !consumer.pending_seals.is_empty() {
+                consumer.drain_seal_barriers_into(q, &mut ready_seals);
+                self.pending_seals_count
+                    .store(consumer.pending_seals.len(), Ordering::Release);
+            }
+            if guard.try_release_or_continue().is_none() {
+                break;
+            }
+        }
+        (total_expired, ready_seals)
     }
 
     /// Detect minority Secondaries on an `RF >= 3` stream whose cumulative
     /// watermark has remained strictly behind the quorum frontier (`acked[idx] < q`
     /// or `u64::MAX`) with zero forward progress for at least `grace`.
-    ///
-    /// Called off the hot path from the periodic heal sweeper. Zero cost on
-    /// `enqueue`, `update_watermark`, and `drain_quorum`.
     pub fn detect_stalled_secondaries(
         &self,
         epoch: Epoch,
@@ -322,309 +702,92 @@ impl AckQueue {
         if !self.is_active_at(epoch) {
             return stalled;
         }
-        let mut inner = self.inner.lock();
+        if num_secondaries <= self.required_acks_atomic.load(Ordering::Acquire) as usize {
+            return stalled;
+        }
+        let mut guard = self.acquire_drainer_spin(false);
         if !self.is_active_at(epoch) {
+            self.release_non_watermark_drainer(guard);
             return stalled;
         }
-        // Only applicable when there is a minority Secondary beyond write quorum
-        // (`RF >= 3`, i.e., `num_secondaries > required_acks`). On `RF = 2`, a
-        // stalled Secondary already blocks quorum and trips `replication_timeout`.
-        if num_secondaries <= inner.required_acks as usize {
-            return stalled;
-        }
-        let Some(quorum_off) = inner.quorum_offset() else {
-            return stalled;
-        };
-        let now = Instant::now();
-        debug_assert!(
-            num_secondaries <= MAX_SECONDARIES,
-            "num_secondaries {num_secondaries} exceeds MAX_SECONDARIES {MAX_SECONDARIES}"
-        );
-        let limit = num_secondaries.min(MAX_SECONDARIES);
-        for idx in 0..limit {
-            let acked = inner.acked[idx];
-            if acked != u64::MAX && acked >= quorum_off {
-                inner.stall_observed_at[idx] = None;
-                continue;
-            }
-            match inner.stall_observed_at[idx] {
-                Some((prev_acked, since)) if prev_acked == acked => {
-                    if now.saturating_duration_since(since) >= grace {
-                        stalled.push(idx as u8);
+        let consumer = guard.consumer_mut();
+        self.drain_ctrl_ops(consumer);
+        let q = self.publish_quorum_state(consumer);
+        if num_secondaries > consumer.required_acks as usize
+            && let Some(quorum_off) = q
+        {
+            let now = Instant::now();
+            debug_assert!(
+                num_secondaries <= MAX_SECONDARIES,
+                "num_secondaries {num_secondaries} exceeds MAX_SECONDARIES {MAX_SECONDARIES}"
+            );
+            let limit = num_secondaries.min(MAX_SECONDARIES);
+            for idx in 0..limit {
+                let acked = consumer.acked[idx];
+                if acked != NONE_U64 && acked >= quorum_off {
+                    consumer.stall_observed_at[idx] = None;
+                    continue;
+                }
+                match consumer.stall_observed_at[idx] {
+                    Some((prev_acked, since)) if prev_acked == acked => {
+                        if now.saturating_duration_since(since) >= grace {
+                            stalled.push(idx as u8);
+                        }
+                    }
+                    _ => {
+                        consumer.stall_observed_at[idx] = Some((acked, now));
                     }
                 }
-                _ => {
-                    // First observation of lag, OR secondary strictly advanced since
-                    // the last sweep (actively catching up) — reset timer.
-                    inner.stall_observed_at[idx] = Some((acked, now));
-                }
             }
         }
+        self.release_non_watermark_drainer(guard);
         stalled
     }
 
-    /// Lock the consumer-side state for watermark processing.
-    ///
-    /// Call [`AckQueueInner::receive_pending`] first to drain the channel,
-    /// then [`AckQueueInner::ack_from_secondary`] and [`AckQueueInner::drain_quorum`].
-    pub fn lock_inner(&self) -> MutexGuard<'_, AckQueueInner> {
-        self.inner.lock()
+    /// Test-only helper: return `required_acks` configured on this queue.
+    #[cfg(test)]
+    pub(crate) fn required_acks(&self) -> u32 {
+        self.required_acks_atomic.load(Ordering::Acquire)
+    }
+
+    /// Test-only helper: receive pending ACKs and return the number currently queued.
+    #[cfg(test)]
+    pub(crate) fn pending_len_for_test(&self) -> usize {
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        self.drain_ctrl_ops(consumer);
+        consumer.receive_pending();
+        let len = consumer.pending.len();
+        self.release_non_watermark_drainer(guard);
+        len
+    }
+
+    /// Test-only helper: return `(expired_count, pending_len_after)` after draining quorum.
+    #[cfg(test)]
+    pub(crate) fn drain_quorum_for_test(&self) -> (usize, usize) {
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        self.drain_ctrl_ops(consumer);
+        consumer.receive_pending();
+        let q = self.publish_quorum_state(consumer);
+        let (exp, _) = consumer.drain_quorum_with_max_expired(q);
+        let rem = consumer.pending.len();
+        self.release_non_watermark_drainer(guard);
+        (exp, rem)
     }
 }
 
-impl AckQueueInner {
-    fn fail_all_pending(&mut self, message: &str) {
-        self.receive_pending();
-        self.pending_seals.clear();
-        self.stall_observed_at = [None; MAX_SECONDARIES];
-        while let Some(ack) = self.pending.pop_front() {
-            let frame = Frame::append_ack_error(
-                ack.request_id,
-                ack.stream_id,
-                ack.epoch,
-                ack.extent_id,
-                ErrorCode::NotPrimary,
-                message,
-            );
-            let _ = ack.response_tx.try_send(frame);
-        }
+#[inline]
+pub(super) fn is_seal_barrier_satisfied_at(
+    quorum_offset: Option<u64>,
+    barrier: &PendingSealBarrier,
+) -> bool {
+    if barrier.end_offset == 0 {
+        return true;
     }
-
-    /// Drain all available PendingAcks from the lock-free channel into
-    /// the local `pending` VecDeque. Call this before `drain_quorum`.
-    pub(crate) fn receive_pending(&mut self) {
-        while let Ok(ack) = self.rx.try_recv() {
-            self.pending.push_back(ack);
-        }
-    }
-
-    /// Compute the quorum offset: the highest offset where at least
-    /// `required_acks` secondaries have confirmed.
-    ///
-    /// Returns None if quorum cannot be met (not enough secondaries have reported).
-    pub fn quorum_offset(&self) -> Option<u64> {
-        if self.required_acks == 0 {
-            return None; // RF=1, no quorum needed
-        }
-        let required = self.required_acks as usize;
-
-        // Collect offsets from secondaries that have reported (not u64::MAX).
-        let mut offsets = [0u64; MAX_SECONDARIES];
-        let mut count = 0;
-        for &value in self.acked.iter() {
-            if value != u64::MAX {
-                offsets[count] = value;
-                count += 1;
-            }
-        }
-        if count < required {
-            return None;
-        }
-
-        // Fast path for RF=2 (required=1): return the max.
-        if required == 1 {
-            return Some(offsets[..count].iter().copied().max().unwrap_or(0));
-        }
-
-        // General case: sort descending, pick the required-th highest.
-        let slice = &mut offsets[..count];
-        slice.sort_unstable_by(|a, b| b.cmp(a));
-        slice.get(required - 1).copied()
-    }
-
-    /// Record a cumulative ACK from a secondary at the given index and offset.
-    ///
-    /// `secondary_index` is the secondary's ordinal (role - 1): secondary-1 → 0,
-    /// secondary-2 → 1, etc. Callers resolve this once per (stream, connection)
-    /// pair and cache it locally.
-    pub fn update_watermark(&mut self, secondary: u8, extent_id: ExtentId, offset: u64) {
-        self.receive_pending();
-
-        let idx = secondary as usize;
-        debug_assert!(
-            idx < MAX_SECONDARIES,
-            "secondary_index {} exceeds MAX_SECONDARIES {}",
-            idx,
-            MAX_SECONDARIES,
-        );
-        if idx >= MAX_SECONDARIES {
-            return;
-        }
-        if let Some(prev_extent) = self.extents[idx]
-            && extent_id.0 < prev_extent.0
-        {
-            // Delayed watermark from an older extent must never regress `acked[idx]`.
-            return;
-        }
-        let current = self.acked[idx];
-        if current != u64::MAX && offset <= current {
-            // Within an epoch, logical stream offsets are strictly monotonic across extents.
-            if self.extents[idx].is_none_or(|prev| extent_id.0 > prev.0) {
-                self.extents[idx] = Some(extent_id);
-            }
-            return;
-        }
-        self.extents[idx] = Some(extent_id);
-        self.acked[idx] = offset;
-    }
-
-    /// Drain all pending ACKs that have reached quorum, sending AppendAck
-    /// frames back to the client connections.
-    ///
-    /// Call [`receive_pending`] first to transfer PendingAcks from the
-    /// lock-free channel into the local VecDeque.
-    ///
-    /// After the normal quorum drain, sweeps the front of the queue for expired
-    /// entries (older than the configured replication timeout) and sends error responses.
-    pub fn drain_quorum(&mut self) -> usize {
-        self.drain_quorum_with_max_expired().0
-    }
-
-    /// Like [`Self::drain_quorum`], also returning the highest `assigned_offset`
-    /// among expired entries (if any) so callers can identify exactly which
-    /// secondaries failed to acknowledge it.
-    pub fn drain_quorum_with_max_expired(&mut self) -> (usize, Option<u64>) {
-        let mut expired = 0usize;
-        let mut max_expired_offset: Option<u64> = None;
-        while let Some(front) = self.pending.front() {
-            let Some(quorum_offset) = self.quorum_offset() else {
-                break;
-            };
-            if front.assigned_offset > quorum_offset {
-                break;
-            }
-            let ack = self.pending.pop_front().unwrap();
-            let base_offset = ack.override_base_offset.unwrap_or_else(|| {
-                ack.assigned_offset
-                    .saturating_sub(ack.offset_span.saturating_sub(1) as u64)
-            });
-            let frame = if ack.entry_count > 0 {
-                Frame::new(
-                    VariableHeader::AppendBatchAck {
-                        request_id: ack.request_id,
-                        stream_id: ack.stream_id,
-                        epoch: ack.epoch,
-                        extent_id: ack.extent_id,
-                        base_offset: Offset(base_offset),
-                        entry_count: ack.entry_count,
-                        offset_span: ack.offset_span,
-                        timestamp_ms: ack.timestamp_ms,
-                        timestamp_type: ack.timestamp_type,
-                        trim_offset: ack.trim_offset,
-                    },
-                    None,
-                )
-            } else {
-                Frame::new(
-                    VariableHeader::AppendAck {
-                        request_id: ack.request_id,
-                        stream_id: ack.stream_id,
-                        epoch: ack.epoch,
-                        extent_id: ack.extent_id,
-                        offset: Offset(base_offset),
-                        offset_span: ack.offset_span,
-                        timestamp_ms: ack.timestamp_ms,
-                        trim_offset: ack.trim_offset,
-                    },
-                    None,
-                )
-            };
-            // Log explicit warning on response queue overflow instead of silently
-            // dropping ACKs (#10); Closed simply means the client disconnected.
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                ack.response_tx.try_send(frame)
-            {
-                log::warn!(
-                    "response channel full for stream={} extent={} request_id={}, dropping deferred AppendAck",
-                    ack.stream_id,
-                    ack.extent_id,
-                    ack.request_id,
-                );
-            }
-        }
-
-        // Timeout sweep: only check clock when unresolved PendingAcks remain.
-        if !self.pending.is_empty() {
-            let now = Instant::now();
-            while let Some(front) = self.pending.front() {
-                if now.saturating_duration_since(front.created_at) > self.replication_timeout {
-                    let ack = self.pending.pop_front().unwrap();
-                    warn!(
-                        "PendingAck expired after replication timeout: request_id={}, stream_id={}, extent_id={}, offset={}",
-                        ack.request_id, ack.stream_id, ack.extent_id, ack.assigned_offset,
-                    );
-                    let frame = Frame::append_ack_error(
-                        ack.request_id,
-                        ack.stream_id,
-                        ack.epoch,
-                        ack.extent_id,
-                        ErrorCode::ReplicationTimeout,
-                        "replication timeout",
-                    );
-                    let _ = ack.response_tx.try_send(frame);
-                    max_expired_offset = Some(
-                        max_expired_offset
-                            .map_or(ack.assigned_offset, |prev| prev.max(ack.assigned_offset)),
-                    );
-                    expired += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        (expired, max_expired_offset)
-    }
-
-    /// Return the secondary indices (`0..num_secondaries`) that have not yet
-    /// acknowledged `min_offset` (`acked[idx] == u64::MAX || acked[idx] < min_offset`).
-    pub fn lagging_secondaries(
-        &self,
-        num_secondaries: usize,
-        min_offset: u64,
-    ) -> SmallVec<[usize; MAX_SECONDARIES]> {
-        let mut lagging = SmallVec::new();
-        let n = num_secondaries.min(MAX_SECONDARIES);
-        for (idx, &w) in self.acked.iter().enumerate().take(n) {
-            if w == u64::MAX || w < min_offset {
-                lagging.push(idx);
-            }
-        }
-        lagging
-    }
-
-    /// Check whether write quorum covers the exclusive `end_offset` of `barrier`.
-    ///
-    /// `Watermark.offset` / `quorum_offset()` is inclusive (`last_offset`),
-    /// whereas `end_offset` is exclusive (`start_offset + count`).
-    #[inline]
-    fn is_seal_barrier_satisfied(&self, barrier: &PendingSealBarrier) -> bool {
-        if barrier.end_offset == 0 {
-            return true;
-        }
-        self.quorum_offset()
-            .is_some_and(|q| q >= barrier.end_offset - 1)
-    }
-
-    /// Drain all queued seal barriers whose range `[start_offset, end_offset)`
-    /// has reached write quorum.
-    #[inline]
-    pub fn drain_seal_barriers(&mut self) -> SmallVec<[PendingSealBarrier; 2]> {
-        let mut ready = SmallVec::new();
-        if self.pending_seals.is_empty() {
-            return ready;
-        }
-        while let Some(front) = self.pending_seals.front() {
-            if !self.is_seal_barrier_satisfied(front) {
-                break;
-            }
-            ready.push(self.pending_seals.pop_front().unwrap());
-        }
-        ready
-    }
+    quorum_offset.is_some_and(|q| q >= barrier.end_offset - 1)
 }
 
-// AckQueue must be Send + Sync for papaya::HashMap storage.
-// crossbeam Sender/Receiver are Send + Sync, Mutex<AckQueueInner> is Send + Sync.
 const _: () = {
     fn _assert_send<T: Send>() {}
     fn _assert_sync<T: Sync>() {}
@@ -637,177 +800,15 @@ const _: () = {
 impl Debug for AckQueue {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("AckQueue")
-            .field("inner", &"<locked>")
+            .field("active_epoch", &self.active_epoch.load(Ordering::Relaxed))
+            .field(
+                "quorum_offset",
+                &self.quorum_offset_atomic.load(Ordering::Relaxed),
+            )
+            .field(
+                "required_acks",
+                &self.required_acks_atomic.load(Ordering::Relaxed),
+            )
             .finish()
-    }
-}
-
-impl Debug for AckQueueInner {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        f.debug_struct("AckQueueInner")
-            .field("pending_len", &self.pending.len())
-            .field("acked", &self.acked)
-            .field("required_acks", &self.required_acks)
-            .finish()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn watermark_is_monotonic_across_extents() {
-        let aq = AckQueue::new(1);
-        aq.activate(Epoch(0), 1);
-
-        // Advance on extent 5 to offset 5000.
-        aq.update_watermark(Epoch(0), ExtentId(5), 0, 5000);
-        assert_eq!(aq.lock_inner().quorum_offset(), Some(5000));
-
-        // Delayed watermark from older extent 4 must NOT regress acked offset.
-        aq.update_watermark(Epoch(0), ExtentId(4), 0, 3000);
-        assert_eq!(aq.lock_inner().quorum_offset(), Some(5000));
-
-        // Advance onto successor extent 6 at offset 5001.
-        aq.update_watermark(Epoch(0), ExtentId(6), 0, 5001);
-        assert_eq!(aq.lock_inner().quorum_offset(), Some(5001));
-
-        // Duplicate/lower offset on extent 6 must NOT regress acked offset.
-        aq.update_watermark(Epoch(0), ExtentId(6), 0, 5000);
-        assert_eq!(aq.lock_inner().quorum_offset(), Some(5001));
-    }
-
-    #[test]
-    fn seal_barrier_gates_until_quorum_and_clears_on_epoch_change() {
-        let aq = AckQueue::new(1);
-        aq.activate(Epoch(0), 1);
-
-        // Empty extent at offset 0 is satisfied immediately without watermarks.
-        let empty0 = PendingSealBarrier {
-            stream_id: StreamId(1),
-            epoch: Epoch(0),
-            sealed_extent_id: ExtentId(1),
-            start_offset: 0,
-            end_offset: 0,
-            first_timestamp_ms: 0,
-            max_timestamp_ms: 0,
-            new_extent_id: Some(ExtentId(2)),
-            new_extent_capacity: 4096,
-        };
-        assert_eq!(
-            aq.register_or_satisfy_seal_barrier(empty0.clone()),
-            Some(empty0)
-        );
-
-        // Non-empty extent [0, 5) requires inclusive watermark >= 4.
-        let b1 = PendingSealBarrier {
-            stream_id: StreamId(1),
-            epoch: Epoch(0),
-            sealed_extent_id: ExtentId(1),
-            start_offset: 0,
-            end_offset: 5,
-            first_timestamp_ms: 1000,
-            max_timestamp_ms: 1004,
-            new_extent_id: Some(ExtentId(2)),
-            new_extent_capacity: 8192,
-        };
-        assert!(aq.register_or_satisfy_seal_barrier(b1.clone()).is_none());
-
-        // Watermark at 3 does NOT satisfy end_offset=5.
-        let (_, ready) = aq.update_watermark(Epoch(0), ExtentId(1), 0, 3);
-        assert!(ready.is_empty());
-
-        // Watermark at 4 satisfies end_offset=5!
-        let (_, ready) = aq.update_watermark(Epoch(0), ExtentId(1), 0, 4);
-        assert_eq!(ready.as_slice(), &[b1]);
-
-        // Already-acked range (e.g. TimeBasedFlush / IdleShrink) satisfies immediately.
-        let b2 = PendingSealBarrier {
-            stream_id: StreamId(1),
-            epoch: Epoch(0),
-            sealed_extent_id: ExtentId(2),
-            start_offset: 5,
-            end_offset: 5,
-            first_timestamp_ms: 0,
-            max_timestamp_ms: 0,
-            new_extent_id: Some(ExtentId(3)),
-            new_extent_capacity: 4096,
-        };
-        assert_eq!(aq.register_or_satisfy_seal_barrier(b2.clone()), Some(b2));
-
-        // Queued barrier for [5, 10) is discarded when epoch advances.
-        let b3 = PendingSealBarrier {
-            stream_id: StreamId(1),
-            epoch: Epoch(0),
-            sealed_extent_id: ExtentId(3),
-            start_offset: 5,
-            end_offset: 10,
-            first_timestamp_ms: 2000,
-            max_timestamp_ms: 2004,
-            new_extent_id: Some(ExtentId(4)),
-            new_extent_capacity: 4096,
-        };
-        assert!(aq.register_or_satisfy_seal_barrier(b3).is_none());
-        aq.activate(Epoch(1), 1);
-        let (_, ready_after_bump) = aq.update_watermark(Epoch(1), ExtentId(4), 0, 100);
-        assert!(ready_after_bump.is_empty());
-    }
-
-    #[test]
-    fn detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine() {
-        // RF=2 (required_acks=1, num_secondaries=1) never reports minority stalls.
-        let aq_rf2 = AckQueue::new(1);
-        aq_rf2.activate(Epoch(1), 1);
-        aq_rf2.update_watermark(Epoch(1), ExtentId(1), 0, 10);
-        assert!(
-            aq_rf2
-                .detect_stalled_secondaries(Epoch(1), 1, Duration::ZERO)
-                .is_empty()
-        );
-
-        // RF=3 (required_acks=1, num_secondaries=2):
-        let aq = AckQueue::new(1);
-        aq.activate(Epoch(1), 1);
-
-        // Before any quorum watermark arrives, nothing is stalled.
-        assert!(
-            aq.detect_stalled_secondaries(Epoch(1), 2, Duration::ZERO)
-                .is_empty()
-        );
-
-        // Secondary 0 advances to 10; Secondary 1 has never reported (u64::MAX).
-        aq.update_watermark(Epoch(1), ExtentId(1), 0, 10);
-        let grace = Duration::from_millis(30);
-
-        // First observation only starts the stall timer (avoids idle-to-active false positive).
-        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
-
-        // If Secondary 1 makes progress (even while still behind quorum 20), timer resets.
-        aq.update_watermark(Epoch(1), ExtentId(1), 0, 20);
-        aq.update_watermark(Epoch(1), ExtentId(1), 1, 5);
-        std::thread::sleep(Duration::from_millis(35));
-        assert!(
-            aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty(),
-            "advancing lagging secondary must reset stall timer"
-        );
-
-        // Now Secondary 1 freezes at 5 (quarantined) while quorum stays at 20.
-        std::thread::sleep(Duration::from_millis(35));
-        let stalled = aq.detect_stalled_secondaries(Epoch(1), 2, grace);
-        assert_eq!(stalled.as_slice(), &[1u8]);
-
-        // Once Secondary 1 catches up to quorum 20, stall clears immediately.
-        aq.update_watermark(Epoch(1), ExtentId(1), 1, 20);
-        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
-
-        // Re-activating for a new epoch resets stall state cleanly.
-        aq.update_watermark(Epoch(1), ExtentId(1), 0, 30);
-        assert!(aq.detect_stalled_secondaries(Epoch(1), 2, grace).is_empty());
-        aq.activate(Epoch(2), 1);
-        assert!(
-            aq.detect_stalled_secondaries(Epoch(2), 2, Duration::ZERO)
-                .is_empty()
-        );
     }
 }

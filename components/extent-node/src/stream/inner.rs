@@ -1,38 +1,18 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::types::{Epoch, ExtentId, Offset, StorageClass, StreamId};
+use common::types::{Epoch, ExtentId, Offset, StorageClass};
 
+use super::pipeline::StreamWriterState;
 use super::{
-    EvictedExtentMeta, MAX_EVICTED_EXTENT_META, MAX_TRACKED_EVICTED_EPOCHS, StreamInner,
-    StreamWriters, drop_extents_off_hot_path,
+    EvictedExtentMeta, MAX_EVICTED_EXTENT_META, MAX_TRACKED_EVICTED_EPOCHS, Stream,
+    drop_extents_off_hot_path,
 };
-use crate::extent::{ArenaBudget, ArenaReservation, Extent, ExtentWriter};
+use crate::extent::{ArenaBudget, ArenaReservation, ExtentWriter};
 
-impl StreamInner {
-    /// Find an extent by its ID.
-    pub(super) fn find_extent(&self, extent_id: ExtentId) -> Option<&Extent> {
-        self.extents.iter().find(|e| e.id == extent_id)
-    }
-
-    /// Try to create the next extent (write lock must be held by caller).
-    ///
-    /// Uses `next_extent_capacity` for the new extent (adaptive sizing).
-    /// Extent ID is incremented locally — no SM round-trip needed.
-    ///
-    /// **S3 backpressure**: Before allocating, checks if the stream is at or
-    /// over its extent limit with the oldest extent not yet flushed to S3.
-    /// In that case, eviction is blocked and creating another extent would
-    /// grow memory without bound. Returns `None` — the caller propagates
-    /// this as an error so the client seals via SM and gets a new replica
-    /// set on different nodes.
-    ///
-    /// **Memory streams**: Allocation always proceeds; eviction runs after
-    /// allocation and cleans up oldest extents unconditionally.
-    ///
-    /// Returns `Some((new_extent_id, start_offset))` on success, `None` on
-    /// backpressure.
+impl StreamWriterState {
     /// Returns true if S3 flush backlog currently blocks allocating another extent.
+    #[inline]
     pub(super) fn is_s3_backpressured(&self) -> bool {
         self.max_extents > 0
             && self.extents.len() >= self.max_extents
@@ -41,6 +21,7 @@ impl StreamInner {
     }
 
     /// Predicted capacity of the next extent if the active extent fills up.
+    #[inline]
     pub(super) fn predicted_growth_capacity(&self) -> u32 {
         if self.max_extent_capacity > 0 && self.growth_factor > 1 {
             self.next_extent_capacity
@@ -53,13 +34,7 @@ impl StreamInner {
 
     /// Whether this stream should currently use `extent_pool` recycling and
     /// background standby pre-allocation.
-    ///
-    /// - Always `true` when explicitly requested via `ExtentPolicy::enable_extent_pool`.
-    /// - Otherwise heuristic: off while starting small or ramping up
-    ///   (`next_extent_capacity < max_extent_capacity`, avoiding standby memory
-    ///   overhead on warm/low-rate streams), and automatically engaged once the
-    ///   stream scales up to `max_extent_capacity` (and automatically disengaged
-    ///   if `IdleShrink` shrinks it back below `max_extent_capacity`).
+    #[inline]
     pub(super) fn extent_pool_active(&self) -> bool {
         self.enable_extent_pool
             || (self.max_extent_capacity > self.min_extent_capacity
@@ -67,30 +42,33 @@ impl StreamInner {
     }
 
     /// Whether the stream should asynchronously pre-warm one standby arena of
-    /// `target_capacity` in `writers.extent_pool`.
-    pub(super) fn needs_standby_prealloc(
-        &self,
-        writers: &StreamWriters,
-        target_capacity: u32,
-    ) -> bool {
+    /// `target_capacity`.
+    pub(super) fn needs_standby_prealloc(&self, stream: &Stream, target_capacity: u32) -> bool {
         self.extent_pool_active()
             && self.max_extents > 0
             && target_capacity > 0
-            && !writers
+            && stream
+                .standby
+                .count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            && !self
                 .extent_pool
                 .iter()
                 .any(|e| e.capacity() == target_capacity)
     }
 
-    /// Recycle a matching-capacity extent from `writers.extent_pool` in O(1), or
+    /// Recycle a matching-capacity extent from `self.extent_pool` in O(1), or
     /// reserve capacity from `budget` and allocate a fresh extent.
     ///
-    /// Returns `None` if `budget` cannot accommodate `target_capacity` (after
-    /// dropping any stale pool entries and `evicted_candidates`).
+    /// Checks [`ExtentWriter::can_recycle`] at **allocation time** rather than
+    /// eviction time so a transient zero-copy `ForwardBatch` `Bytes` slice or
+    /// reader `StreamView` guard at eviction time does not force permanent
+    /// `munmap`/`mmap` page-fault churn on 256 MiB arenas.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn take_or_alloc_extent(
         &mut self,
-        writers: &mut StreamWriters,
+        stream: &Stream,
         id: ExtentId,
         start_offset: Offset,
         target_capacity: u32,
@@ -99,33 +77,34 @@ impl StreamInner {
         evicted_candidates: &mut Vec<ExtentWriter>,
         pre_reservation: Option<ArenaReservation>,
     ) -> Option<(ExtentWriter, Vec<ExtentWriter>)> {
-        if let Some(pos) = writers
+        let mut stale = stream.drain_standby_into_pool(self);
+
+        if let Some(pos) = self
             .extent_pool
-            .iter()
-            .position(|e| e.capacity() == target_capacity)
+            .iter_mut()
+            .position(|e| e.capacity() == target_capacity && e.can_recycle())
         {
-            // Release any pre-acquired reservation since we're recycling an
-            // already-budgeted arena from the pool.
             drop(pre_reservation);
-            let mut recycled = writers.extent_pool.remove(pos).unwrap();
+            let mut recycled = self.extent_pool.remove(pos).unwrap();
             recycled.reset(id, start_offset, epoch);
-            return Some((recycled, Vec::new()));
+            stream.sync_pool_stats(self);
+            return Some((recycled, stale));
         }
 
         // Drop stale pool entries whose capacity no longer matches the active
         // target or predicted next growth size so memory isn't retained across
         // ramp-up transitions.
         let predicted = self.predicted_growth_capacity();
-        let mut stale = Vec::new();
         let mut idx = 0;
-        while idx < writers.extent_pool.len() {
-            let cap = writers.extent_pool[idx].capacity();
+        while idx < self.extent_pool.len() {
+            let cap = self.extent_pool[idx].capacity();
             if cap != target_capacity && cap != predicted {
-                stale.push(writers.extent_pool.remove(idx).unwrap());
+                stale.push(self.extent_pool.remove(idx).unwrap());
             } else {
                 idx += 1;
             }
         }
+        stream.sync_pool_stats(self);
 
         let reservation =
             match pre_reservation.or_else(|| budget.try_reserve(target_capacity as u64)) {
@@ -135,8 +114,11 @@ impl StreamInner {
                     // so freed budget is immediately available for this allocation.
                     stale.clear();
                     evicted_candidates.clear();
-                    // Also release any remaining pooled arenas on this stream if tight.
-                    writers.extent_pool.clear();
+                    // Also release any remaining pooled arenas (including transiently
+                    // unrecyclable ones) on this stream if budget is tight.
+                    self.extent_pool.clear();
+                    stream.standby.drain(drop);
+                    stream.sync_pool_stats(self);
                     budget.try_reserve(target_capacity as u64)?
                 }
             };
@@ -156,34 +138,29 @@ impl StreamInner {
     /// Evict oldest eligible extents BEFORE pushing a new extent so that a
     /// freshly-flushed matching extent can be recycled immediately on this
     /// rollover rather than allocating a new arena.
-    pub(super) fn pre_evict_before_push(
-        &mut self,
-        writers: &mut StreamWriters,
-        stream_id: StreamId,
-    ) -> Vec<ExtentWriter> {
+    pub(super) fn pre_evict_before_push(&mut self, stream: &Stream) -> Vec<ExtentWriter> {
         if self.max_extents == 0 {
             return Vec::new();
         }
-        self.evict_oldest_extents_to(writers, stream_id, self.max_extents.saturating_sub(1))
+        self.evict_oldest_extents_to(stream, self.max_extents.saturating_sub(1))
     }
 
+    #[inline]
     pub(super) fn max_end_offset(&self) -> Offset {
         if let Some(last) = self.extents.last() {
             last.next_offset()
         } else {
-            Offset(self.latest_evicted_end_offset)
+            Offset(self.evicted.latest_evicted_end_offset)
         }
     }
 
     pub(super) fn try_create_next_extent(
         &mut self,
-        writers: &mut StreamWriters,
-        stream_id: StreamId,
+        stream: &Stream,
         epoch: Epoch,
         budget: &Arc<ArenaBudget>,
         pre_reservation: Option<ArenaReservation>,
     ) -> Option<(ExtentId, Offset, Vec<ExtentWriter>)> {
-        // S3 backpressure: refuse to allocate if eviction is blocked.
         if self.is_s3_backpressured() {
             return None;
         }
@@ -192,11 +169,12 @@ impl StreamInner {
         let new_id = self.next_extent_id;
         let target_capacity = self.next_extent_capacity;
 
-        // Evict oldest flushed extent into `extent_pool` first so it can be
-        // recycled immediately on this rollover.
-        let mut to_drop = self.pre_evict_before_push(writers, stream_id);
+        // Evict oldest flushed extent into `extent_pool` first and publish
+        // `StreamView` so the old view releases its `Extent` clone before
+        // `take_or_alloc_extent` checks `can_recycle()`.
+        let mut to_drop = self.pre_evict_before_push(stream);
         let Some((writer, stale)) = self.take_or_alloc_extent(
-            writers,
+            stream,
             new_id,
             end_offset,
             target_capacity,
@@ -211,30 +189,30 @@ impl StreamInner {
         self.next_extent_id = ExtentId(new_id.0 + 1);
         to_drop.extend(stale);
         self.extents.push(writer.reader());
-        writers.writers.push(writer);
+        self.writers.push(writer);
 
         self.active_extent_created_at = Some(Instant::now());
-        to_drop.extend(self.evict_oldest_extents(writers, stream_id));
+        to_drop.extend(self.evict_oldest_extents(stream));
         Some((new_id, end_offset, to_drop))
     }
 
     /// Recycle oldest extents into the pool when count exceeds `max_extents`.
     /// Returns any non-recycled evicted extents so the caller can drop them
-    /// AFTER releasing locks and off the hot append thread.
-    pub(super) fn evict_oldest_extents(
-        &mut self,
-        writers: &mut StreamWriters,
-        stream_id: StreamId,
-    ) -> Vec<ExtentWriter> {
-        self.evict_oldest_extents_to(writers, stream_id, self.max_extents)
+    /// off the hot append thread.
+    pub(super) fn evict_oldest_extents(&mut self, stream: &Stream) -> Vec<ExtentWriter> {
+        self.evict_oldest_extents_to(stream, self.max_extents)
     }
 
     /// Recycle oldest extents into the pool while `extents.len() > max_after`
     /// (preserving at least one extent).
+    ///
+    /// Publishes `StreamView` (dropping the previous `Arc<StreamView>`) right
+    /// after removing evicted readers so `ExtentWriter::can_recycle()` succeeds
+    /// immediately on the next `take_or_alloc_extent`, and pools matching-capacity
+    /// writers even if a transient `Bytes` slice is still in flight.
     pub(super) fn evict_oldest_extents_to(
         &mut self,
-        writers: &mut StreamWriters,
-        stream_id: StreamId,
+        stream: &Stream,
         max_after: usize,
     ) -> Vec<ExtentWriter> {
         let mut to_drop = Vec::new();
@@ -243,17 +221,15 @@ impl StreamInner {
                 log::warn!(
                     "stream {} has {} extents but max_extents=0 (no eviction); \
                      memory will grow unbounded",
-                    stream_id,
+                    stream.id,
                     self.extents.len(),
                 );
             }
             return to_drop;
         }
         let is_s3 = self.storage_class == StorageClass::S3;
+        let mut evicted_writers = Vec::new();
         while self.extents.len() > max_after && self.extents.len() > 1 {
-            // For S3 streams, only evict extents that have been flushed to S3.
-            // The oldest extent is at index 0; if it's not eligible, stop —
-            // we can't skip it and evict a newer one (ordering matters).
             if is_s3 && !self.extents[0].is_flushed() {
                 break;
             }
@@ -275,36 +251,41 @@ impl StreamInner {
                     evicted_reader.epoch,
                 );
             }
-            // Drop StreamInner's `Extent` reader clone BEFORE checking `can_recycle()`,
-            // so `Arc::get_mut(&mut writer.reader.shared)` succeeds iff no external
-            // reader clone or live `Bytes` slice still holds a reference.
             drop(evicted_reader);
-
-            let Some(mut evicted_writer) = writers.remove(evicted_id) else {
-                continue;
-            };
-            // Only pool extents that already match the target capacity.
-            // Mismatched extents (from growth transitions) are dropped off the
-            // hot path to avoid blocking resize or TLB shootdowns while holding
-            // locks.
-            if self.extent_pool_active()
-                && evicted_writer.can_recycle()
-                && writers.extent_pool.len() < 2
-                && evicted_writer.capacity() == self.next_extent_capacity
-            {
-                writers.extent_pool.push_back(evicted_writer);
-            } else {
-                to_drop.push(evicted_writer);
+            if let Some(evicted_writer) = self.remove_writer(evicted_id) {
+                evicted_writers.push(evicted_writer);
             }
+        }
+
+        if !evicted_writers.is_empty() {
+            // Publish updated `StreamView` and drop the old `Arc<StreamView>` so
+            // its `Extent` reader clones release BEFORE pooling / allocation-time
+            // `can_recycle()` checks.
+            stream.publish_view(self);
+
+            let pool_active = self.extent_pool_active();
+            let target_cap = self.next_extent_capacity;
+            for evicted_writer in evicted_writers {
+                if pool_active
+                    && self.extent_pool.len() < 2
+                    && evicted_writer.capacity() == target_cap
+                {
+                    self.extent_pool.push_back(evicted_writer);
+                } else {
+                    to_drop.push(evicted_writer);
+                }
+            }
+            stream.sync_pool_stats(self);
         }
         to_drop
     }
 
     pub(super) fn insert_evicted_meta(&mut self, meta: EvictedExtentMeta, epoch: Epoch) {
-        self.latest_evicted_end_offset = self.latest_evicted_end_offset.max(meta.end_offset);
-        self.has_evicted_history = true;
-        self.evicted_max_timestamp_ms = self.evicted_max_timestamp_ms.max(meta.max_timestamp_ms);
-        if let Some((_, existing)) = self
+        let hist = Arc::make_mut(&mut self.evicted);
+        hist.latest_evicted_end_offset = hist.latest_evicted_end_offset.max(meta.end_offset);
+        hist.has_evicted_history = true;
+        hist.evicted_max_timestamp_ms = hist.evicted_max_timestamp_ms.max(meta.max_timestamp_ms);
+        if let Some((_, existing)) = hist
             .latest_evicted_by_epoch
             .iter_mut()
             .find(|(ep, _)| *ep == epoch)
@@ -313,17 +294,17 @@ impl StreamInner {
                 *existing = meta;
             }
         } else {
-            self.latest_evicted_by_epoch.push_back((epoch, meta));
-            while self.latest_evicted_by_epoch.len() > MAX_TRACKED_EVICTED_EPOCHS {
-                self.latest_evicted_by_epoch.pop_front();
+            hist.latest_evicted_by_epoch.push_back((epoch, meta));
+            while hist.latest_evicted_by_epoch.len() > MAX_TRACKED_EVICTED_EPOCHS {
+                hist.latest_evicted_by_epoch.pop_front();
             }
         }
 
-        if self.evicted_extents.insert(meta.extent_id, meta).is_none() {
-            self.evicted_extents_order.push_back(meta.extent_id);
-            while self.evicted_extents.len() > MAX_EVICTED_EXTENT_META {
-                if let Some(oldest) = self.evicted_extents_order.pop_front() {
-                    self.evicted_extents.remove(&oldest);
+        if hist.evicted_extents.insert(meta.extent_id, meta).is_none() {
+            hist.evicted_extents_order.push_back(meta.extent_id);
+            while hist.evicted_extents.len() > MAX_EVICTED_EXTENT_META {
+                if let Some(oldest) = hist.evicted_extents_order.pop_front() {
+                    hist.evicted_extents.remove(&oldest);
                 } else {
                     break;
                 }

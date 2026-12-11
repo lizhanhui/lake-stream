@@ -9,7 +9,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use types::{AppendJob, StreamOps};
+pub(crate) use types::{AppendJob, ForwardJob, StreamJob, StreamOps};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
 use std::sync::OnceLock;
@@ -244,14 +244,14 @@ impl ExtentNodeStore {
     ///   drive `seal-and-new` failover onto healthy ExtentNodes.
     /// - **Explicitly sealed (`ErrorCode::EpochSealed`)**: when no `deferred_successor`
     ///   is pending (e.g. an SM-fenced epoch).
-    pub(crate) fn classify_immutable_append_error(
+    pub(crate) fn classify_immutable_append_error_view(
         &self,
-        stream: &Stream,
+        view: &crate::stream::StreamView,
     ) -> (ErrorCode, &'static str) {
-        if let Some(elapsed) = stream.deferred_successor_elapsed() {
+        if let Some(d) = view.deferred_successor {
             if !self.backpressure_failover_grace.is_zero()
                 && !self.is_s3_impaired()
-                && elapsed < self.backpressure_failover_grace
+                && d.deferred_at.elapsed() < self.backpressure_failover_grace
             {
                 return (
                     ErrorCode::ResourceExhausted,
@@ -319,10 +319,7 @@ impl ExtentNodeStore {
     ) -> Option<Arc<ReplicaInfo>> {
         let streams = self.streams.pin();
         let stream = streams.get(&stream_id)?;
-        stream
-            .role_state()
-            .primary_replica_at(expected_epoch)
-            .cloned()
+        stream.view().primary_replica_at(expected_epoch).cloned()
     }
 
     pub(crate) fn quarantine_forwarding(&self, stream_id: StreamId, epoch: Epoch) {
@@ -390,8 +387,17 @@ impl ExtentNodeStore {
             self.streams.pin().get(&stream_id).cloned()
         };
         if let Some(stream) = stream {
-            self.submit_stream_op(&stream, |reply| StreamOps::FenceStaleEpoch { epoch, reply })
-                .await;
+            self.submit_stream_op_inline(
+                &stream,
+                |_state| {
+                    stream.mark_epoch_sealed(epoch);
+                    if stream.epoch() == epoch {
+                        stream.deactivate_ack_queue();
+                    }
+                },
+                |reply| StreamOps::FenceStaleEpoch { epoch, reply },
+            )
+            .await;
         }
     }
 
@@ -415,7 +421,7 @@ impl ExtentNodeStore {
         self.streams
             .pin()
             .get(&stream_id)?
-            .role_state()
+            .view()
             .replica
             .as_deref()
             .cloned()
@@ -446,7 +452,7 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            let role = stream.role_state();
+            let role = stream.view();
             let epoch = role.epoch;
             if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
                 continue;
@@ -474,24 +480,14 @@ impl ExtentNodeStore {
         {
             let guard = self.streams.pin();
             for (stream_id, stream) in guard.iter() {
-                let role = stream.role_state();
+                let role = stream.view();
                 let epoch = role.epoch;
                 let Some(ri) = role.primary_replica_at(epoch) else {
                     continue;
                 };
                 if let Some(aq) = stream.ack_queue() {
-                    let (expired, lagging_indices) = {
-                        let mut inner = aq.lock_inner();
-                        inner.receive_pending();
-                        let (expired, max_expired_offset) = inner.drain_quorum_with_max_expired();
-                        let lagging = match max_expired_offset {
-                            Some(off) if expired > 0 => {
-                                inner.lagging_secondaries(ri.replica_addrs.len(), off)
-                            }
-                            _ => smallvec::SmallVec::new(),
-                        };
-                        (expired, lagging)
-                    };
+                    let (expired, lagging_indices) =
+                        aq.sweep_expired_nonblocking(ri.replica_addrs.len());
                     if expired > 0 {
                         self.metrics
                             .ack_timeouts_total
@@ -541,7 +537,7 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut results = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            let role = stream.role_state();
+            let role = stream.view();
             let epoch = role.epoch;
             if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
                 continue;
@@ -558,7 +554,7 @@ impl ExtentNodeStore {
             };
             let stalled_indices = aq.detect_stalled_secondaries(epoch, num_secondaries, grace);
             if !stalled_indices.is_empty() {
-                let fresh_role = stream.role_state();
+                let fresh_role = stream.view();
                 if fresh_role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*stream_id, epoch) {
                     continue;
                 }
@@ -587,7 +583,7 @@ impl ExtentNodeStore {
     /// is immutable within an epoch.
     pub fn secondary_index(&self, stream_id: StreamId, addr: &str) -> Option<u8> {
         let guard = self.streams.pin();
-        let role = guard.get(&stream_id)?.role_state();
+        let role = guard.get(&stream_id)?.view();
         let ri = role.replica.as_ref()?;
         ri.replica_addrs
             .iter()
@@ -685,7 +681,7 @@ impl ExtentNodeStore {
             let streams_guard = self.streams.pin();
             for (_stream_id, stream) in streams_guard.iter() {
                 if stream
-                    .role_state()
+                    .view()
                     .replica
                     .as_ref()
                     .is_some_and(|ri| ri.is_primary())
@@ -748,7 +744,7 @@ impl ExtentNodeStore {
         guard
             .iter()
             .filter_map(|(k, stream)| {
-                let role = stream.role_state();
+                let role = stream.view();
                 let epoch = role.epoch;
                 if role.is_epoch_sealed(epoch) || self.is_epoch_sealed(*k, epoch) {
                     return None;
@@ -771,11 +767,11 @@ impl ExtentNodeStore {
     pub fn reconcile_unflushed_extents(&self) {
         let guard = self.streams.pin();
         for (stream_id, stream) in guard.iter() {
-            let role = stream.role_state();
-            let epoch = role.epoch;
-            if !role.is_epoch_sealed(epoch)
+            let view = stream.view();
+            let epoch = view.epoch;
+            if !view.is_epoch_sealed(epoch)
                 && !self.is_epoch_sealed(*stream_id, epoch)
-                && role.primary_replica_at(epoch).is_some()
+                && view.primary_replica_at(epoch).is_some()
                 && let Some(ref update_tx) = self.update_tx
             {
                 for (
@@ -788,11 +784,9 @@ impl ExtentNodeStore {
                     max_timestamp_ms,
                 ) in stream.unacked_quorum_sealed_extents(epoch)
                 {
-                    let producer_state = stream.encode_producer_state_snapshot(
-                        Some(end_offset),
-                        crate::producer_state::unix_now_ms(),
-                        self.producer_id_expiration_ms,
-                    );
+                    let producer_state = stream
+                        .cached_sealed_producer_state(sealed_extent_id, end_offset)
+                        .flatten();
                     if update_tx
                         .try_send(ExtentUpdate::Sealed {
                             stream_id: *stream_id,
@@ -841,14 +835,35 @@ impl ExtentNodeStore {
 
     /// Evict flushed S3 extents across all streams whose in-memory age exceeds
     /// `flushed_cache_ttl`, reclaiming arena memory on idle streams.
-    pub fn evict_expired_flushed_extents(&self) -> usize {
+    ///
+    /// Pre-checks each stream lock-free via [`Stream::has_expired_flushed_extent`]
+    /// (0 ns for active/unexpired streams) and routes actual evictions through
+    /// each candidate stream's single-writer `in_flight` pipeline.
+    pub async fn evict_expired_flushed_extents(&self) -> usize {
         if self.flushed_cache_ttl.is_zero() {
             return 0;
         }
-        let guard = self.streams.pin();
+        let now = std::time::Instant::now();
+        let candidates: Vec<Arc<Stream>> = {
+            let guard = self.streams.pin();
+            guard
+                .iter()
+                .filter(|(_, stream)| {
+                    stream.has_expired_flushed_extent(self.flushed_cache_ttl, now)
+                })
+                .map(|(_, stream)| Arc::clone(stream))
+                .collect()
+        };
+        let ttl = self.flushed_cache_ttl;
         let mut total = 0usize;
-        for (_, stream) in guard.iter() {
-            total += stream.evict_expired_flushed_extents(self.flushed_cache_ttl);
+        for stream in candidates {
+            total += self
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| stream.evict_expired_flushed_extents_with_state(state, ttl),
+                    |reply| StreamOps::EvictExpiredFlushed { ttl, reply },
+                )
+                .await;
         }
         total
     }
@@ -880,19 +895,21 @@ impl RequestHandler for ExtentNodeStore {
             Opcode::Forward => {
                 // Forward, ForwardBatch, ForwardInitExtent, ForwardChecksum, and ForwardFlushed share opcode 0x0B.
                 match &frame.variable_header {
-                    VariableHeader::ForwardBatch { .. } => self.handle_forward_batch_frame(frame),
+                    VariableHeader::ForwardBatch { .. } => {
+                        self.handle_forward_batch_frame(frame).await
+                    }
                     VariableHeader::ForwardInitExtent { .. } => {
-                        self.handle_forward_init_extent(frame);
+                        self.handle_forward_init_extent(frame).await;
                         None // fire-and-forget, no response
                     }
                     VariableHeader::ForwardChecksum { .. } => {
-                        self.handle_forward_checksum(frame);
+                        self.handle_forward_checksum(frame).await;
                         None // fire-and-forget, no response
                     }
                     VariableHeader::ForwardFlushed { .. } => {
-                        Some(self.handle_forward_flushed(frame))
+                        Some(self.handle_forward_flushed(frame).await)
                     }
-                    _ => self.handle_forward(frame),
+                    _ => self.handle_forward(frame).await,
                 }
             }
             Opcode::Read => Some(self.handle_read(frame).await),
@@ -974,6 +991,6 @@ impl RequestHandler for ExtentNodeStore {
     }
 
     async fn handle_forward_batch(&self, frames: &[Frame]) -> Option<Frame> {
-        self.handle_forward_batch(frames)
+        self.handle_forward_batch(frames).await
     }
 }

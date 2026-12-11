@@ -4,12 +4,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::Guard;
 use bytes::Bytes;
-use common::types::{Epoch, TimestampType};
+use common::types::{Epoch, ExtentId, TimestampType};
 use crossbeam_channel::{Receiver, Sender};
 
-use super::{Stream, StreamRoleState};
+use super::pipeline::StreamWriterState;
+use super::{Stream, StreamView};
 use crate::ack_queue::AckQueue;
-use crate::store::{AppendJob, ReplicaInfo, StreamOps};
+use crate::store::{StreamJob, StreamOps};
 
 /// Recalibrate the TSC-backed wall clock against `SystemTime::now()` every 5 s
 /// so NTP steps/slews and long-term TSC frequency drift never accumulate.
@@ -73,42 +74,25 @@ impl Stream {
         Epoch(self.epoch.load(Ordering::Acquire))
     }
 
-    /// Borrow the current atomic `(epoch, sealed_epoch, replica)` snapshot with
-    /// zero lock acquisition and zero `Arc::clone`.
+    /// Borrow the unified immutable [`StreamView`] snapshot with zero locks and
+    /// zero atomic RMWs.
     #[inline(always)]
-    pub(crate) fn role_state(&self) -> Guard<Arc<StreamRoleState>> {
-        self.role_state.load()
+    pub(crate) fn view(&self) -> Guard<Arc<StreamView>> {
+        self.view.load()
     }
 
-    /// Clone an owned `Arc<StreamRoleState>` snapshot (for crossing `.await` or
+    /// Clone an owned `Arc<StreamView>` snapshot (for crossing `.await` or
     /// returning from `snapshot_for_read`).
     #[inline(always)]
-    pub(crate) fn role_state_full(&self) -> Arc<StreamRoleState> {
-        self.role_state.load_full()
+    pub(crate) fn view_full(&self) -> Arc<StreamView> {
+        self.view.load_full()
     }
 
-    /// Atomically publish a new `(epoch, replica)` while preserving any concurrent
-    /// monotonic `sealed_epoch` fence.
-    ///
-    /// Callers changing extent membership + role state together must hold
-    /// `self.inner.write()` (or `writers.lock()` -> `inner.write()`) so lock-free
-    /// `snapshot_for_read` readers never observe split epoch/extent state.
-    pub(crate) fn set_role_state(&self, epoch: Epoch, replica: Option<Arc<ReplicaInfo>>) {
-        self.epoch.store(epoch.0, Ordering::Release);
-        self.role_state.rcu(|prev| StreamRoleState {
-            epoch,
-            sealed_epoch: prev.sealed_epoch,
-            replica: replica.clone(),
-        });
-    }
-
-    /// Update the epoch (e.g., when RegisterExtent arrives for an already lazily-created extent).
+    /// Update the epoch (standalone wrapper for tests).
     pub fn set_epoch(&self, epoch: Epoch) {
-        self.epoch.store(epoch.0, Ordering::Release);
-        self.role_state.rcu(|prev| StreamRoleState {
-            epoch,
-            sealed_epoch: prev.sealed_epoch,
-            replica: prev.replica.clone(),
+        self.with_standalone_state(|state| {
+            state.epoch = epoch;
+            self.publish_view(state);
         });
     }
 
@@ -119,11 +103,6 @@ impl Stream {
     }
 
     /// Allocate the next monotonic server `LogAppendTime` (Unix epoch ms).
-    ///
-    /// Uses `fastant` TSC wall-clock (~5 ns) and a read-mostly fast path so calls
-    /// within the same millisecond execute a single `Acquire` load (zero atomic
-    /// RMW / cache-line write) while still synchronizing via `fetch_max` whenever
-    /// the millisecond advances or `raise_timestamp_floor` raises the floor.
     #[inline]
     pub fn next_timestamp_ms(&self) -> u64 {
         let now_ms = fast_unix_now_ms();
@@ -157,31 +136,60 @@ impl Stream {
             .unwrap_or(TimestampType::LogAppendTime)
     }
 
-    /// Set the per-stream timestamp assignment policy (`LogAppendTime` or `CreateTime`).
+    /// Set the per-stream timestamp assignment policy under single-writer state.
+    pub(crate) fn set_timestamp_type_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        timestamp_type: TimestampType,
+    ) {
+        if state.timestamp_type != timestamp_type {
+            state.timestamp_type = timestamp_type;
+            self.publish_view(state);
+        }
+    }
+
+    /// Set the per-stream timestamp assignment policy (standalone wrapper).
     #[inline]
     pub fn set_timestamp_type(&self, timestamp_type: TimestampType) {
-        self.timestamp_type
-            .store(timestamp_type.as_u8(), Ordering::Release);
+        self.with_standalone_state(|state| {
+            self.set_timestamp_type_with_state(state, timestamp_type);
+        });
     }
 
     /// Apply SM-authoritative epoch metadata (`timestamp_floor_ms`, `trim_offset`)
-    /// propagated via `RegisterExtent`.
-    pub fn apply_epoch_metadata(&self, timestamp_floor_ms: u64, trim_offset: u64) {
+    /// under single-writer state.
+    pub(crate) fn apply_epoch_metadata_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        timestamp_floor_ms: u64,
+        trim_offset: u64,
+    ) {
         self.raise_timestamp_floor(timestamp_floor_ms);
-        let mut inner = self.inner.write();
-        inner.evicted_max_timestamp_ms = inner.evicted_max_timestamp_ms.max(timestamp_floor_ms);
-        inner.trim_offset = inner.trim_offset.max(trim_offset);
+        let hist = Arc::make_mut(&mut state.evicted);
+        hist.evicted_max_timestamp_ms = hist.evicted_max_timestamp_ms.max(timestamp_floor_ms);
+        state.trim_offset = state.trim_offset.max(trim_offset);
+        self.publish_view(state);
     }
 
-    /// Return the current SM-propagated `trim_offset` floor for this stream.
+    /// Apply SM-authoritative epoch metadata (standalone wrapper).
+    pub fn apply_epoch_metadata(&self, timestamp_floor_ms: u64, trim_offset: u64) {
+        self.with_standalone_state(|state| {
+            self.apply_epoch_metadata_with_state(state, timestamp_floor_ms, trim_offset);
+        });
+    }
+
+    /// Return the current SM-propagated `trim_offset` floor for this stream (lock-free).
     #[inline]
     pub fn trim_offset(&self) -> u64 {
-        self.inner.read().trim_offset
+        self.view.load().trim_offset
     }
 
-    /// Check a single entry's idempotent producer sequence without mutating state.
-    pub fn check_producer_sequence(
+    // ── Single-writer ProducerStateTable methods (zero Mutex) ──────────
+
+    #[inline]
+    pub(crate) fn check_producer_sequence_with_state(
         &self,
+        state: &mut StreamWriterState,
         seq: common::types::EntrySequence,
         offset_span: u32,
         now_ms: u64,
@@ -190,14 +198,15 @@ impl Stream {
         if !seq.is_enabled() {
             return crate::producer_state::SequenceCheck::NonIdempotent;
         }
-        self.producer_state
-            .lock()
+        state
+            .producer_state
             .check_entry(seq, offset_span, now_ms, expiration_ms)
     }
 
-    /// Atomically pre-validate all entries in a multi-entry `AppendBatch` without mutating state.
-    pub fn plan_producer_batch(
+    #[inline]
+    pub(crate) fn plan_producer_batch_with_state(
         &self,
+        state: &mut StreamWriterState,
         items: &[(u32, common::types::EntrySequence)],
         now_ms: u64,
         expiration_ms: u64,
@@ -205,14 +214,16 @@ impl Stream {
         if items.is_empty() || items.iter().all(|(_, s)| !s.is_enabled()) {
             return Ok(crate::producer_state::BatchSequencePlan::AllNew);
         }
-        self.producer_state
-            .lock()
+        state
+            .producer_state
             .plan_batch(items, now_ms, expiration_ms)
     }
 
-    /// Record a committed (or replicated) single entry into this stream's `ProducerStateTable`.
-    pub fn record_producer_committed(
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn record_producer_committed_with_state(
         &self,
+        state: &mut StreamWriterState,
         seq: common::types::EntrySequence,
         base_offset: u64,
         offset_span: u32,
@@ -223,7 +234,10 @@ impl Stream {
         if !seq.is_enabled() {
             return;
         }
-        self.producer_state.lock().record_committed(
+        if !self.has_producers.load(Ordering::Relaxed) {
+            self.has_producers.store(true, Ordering::Release);
+        }
+        state.producer_state.record_committed(
             seq,
             base_offset,
             offset_span,
@@ -233,10 +247,10 @@ impl Stream {
         );
     }
 
-    /// Record a committed (or replicated) batch of 16-byte-framed entries into `ProducerStateTable`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_producer_batch_committed(
+    pub(crate) fn record_producer_batch_committed_with_state(
         &self,
+        state: &mut StreamWriterState,
         sequences: &[common::types::EntrySequence],
         base_offset: u64,
         raw_payload: &[u8],
@@ -252,7 +266,9 @@ impl Stream {
         {
             return;
         }
-        let mut tbl = self.producer_state.lock();
+        if !self.has_producers.load(Ordering::Relaxed) {
+            self.has_producers.store(true, Ordering::Release);
+        }
         let mut pos = 0usize;
         let mut cur_offset = base_offset;
         for &seq in sequences {
@@ -270,50 +286,156 @@ impl Stream {
                 TimestampType::CreateTime => entry_ts,
             };
             if seq.is_enabled() {
-                tbl.record_committed(seq, cur_offset, span, effective_ts, now_ms, expiration_ms);
+                state.producer_state.record_committed(
+                    seq,
+                    cur_offset,
+                    span,
+                    effective_ts,
+                    now_ms,
+                    expiration_ms,
+                );
             }
             cur_offset = cur_offset.saturating_add(span as u64);
         }
     }
 
-    /// Truncate uncommitted producer state entries above `committed_end_offset` (fallback seal).
-    pub fn truncate_producer_state(&self, committed_end_offset: u64) {
-        self.producer_state
-            .lock()
+    pub(crate) fn truncate_producer_state_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        committed_end_offset: u64,
+    ) {
+        state
+            .producer_state
             .truncate_from_offset(committed_end_offset);
     }
 
-    /// Hydrate `ProducerStateTable` from a pre-validated snapshot (used on `RegisterExtent`).
-    pub fn set_producer_state_table(&self, table: crate::producer_state::ProducerStateTable) {
-        *self.producer_state.lock() = table;
+    pub(crate) fn set_producer_state_table_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        table: crate::producer_state::ProducerStateTable,
+    ) {
+        self.has_producers
+            .store(!table.is_empty(), Ordering::Release);
+        state.producer_state = table;
     }
 
-    /// Decode and hydrate `ProducerStateTable` from an SM-provided `RegisterExtent` snapshot blob,
-    /// returning `Err` on corrupt magic/version/CRC (`IDP-003`).
+    pub(crate) fn encode_producer_state_snapshot_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        max_end_offset: Option<u64>,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Option<Bytes> {
+        if !self.has_producers.load(Ordering::Acquire) {
+            return None;
+        }
+        state
+            .producer_state
+            .encode_snapshot(max_end_offset, now_ms, expiration_ms)
+    }
+
+    /// Capture and cache `ProducerStateTable` snapshot on a sealed extent while
+    /// holding exclusive single-writer ownership. Returns `None` in ~1 ns when
+    /// no idempotent producers exist on this stream.
+    pub(crate) fn cache_sealed_producer_state_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        extent_id: ExtentId,
+        end_offset: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> Option<Bytes> {
+        let ps = self.encode_producer_state_snapshot_with_state(
+            state,
+            Some(end_offset),
+            now_ms,
+            expiration_ms,
+        );
+        if let Some(ext) = state.find_extent(extent_id) {
+            ext.set_sealed_producer_state(end_offset, ps.clone());
+        }
+        ps
+    }
+
+    /// Return the cached sealed producer state for `extent_id` at `end_offset`
+    /// with zero locking (returns `Some(None)` if no producers exist on this stream).
+    pub(crate) fn cached_sealed_producer_state(
+        &self,
+        extent_id: ExtentId,
+        end_offset: u64,
+    ) -> Option<Option<Bytes>> {
+        if !self.has_producers.load(Ordering::Acquire) {
+            return Some(None);
+        }
+        let view = self.view.load();
+        view.find_extent(extent_id)
+            .and_then(|ext| ext.sealed_producer_state_at(end_offset))
+    }
+
+    // ── Standalone wrappers (unit tests) ───────────────────────────────
+
+    pub fn check_producer_sequence(
+        &self,
+        seq: common::types::EntrySequence,
+        offset_span: u32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> crate::producer_state::SequenceCheck {
+        self.with_standalone_state(|state| {
+            self.check_producer_sequence_with_state(state, seq, offset_span, now_ms, expiration_ms)
+        })
+    }
+
+    pub fn record_producer_committed(
+        &self,
+        seq: common::types::EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        self.with_standalone_state(|state| {
+            self.record_producer_committed_with_state(
+                state,
+                seq,
+                base_offset,
+                offset_span,
+                timestamp_ms,
+                now_ms,
+                expiration_ms,
+            );
+        });
+    }
+
     pub fn load_producer_state_snapshot(&self, blob: Option<&[u8]>) -> Result<(), String> {
         let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
             return Ok(());
         };
         let table = crate::producer_state::ProducerStateTable::decode_snapshot(bytes)?;
-        *self.producer_state.lock() = table;
+        self.with_standalone_state(|state| self.set_producer_state_table_with_state(state, table));
         Ok(())
     }
 
-    /// Encode a snapshot of this stream's `ProducerStateTable` (optionally clamped at `max_end_offset`).
     pub fn encode_producer_state_snapshot(
         &self,
         max_end_offset: Option<u64>,
         now_ms: u64,
         expiration_ms: u64,
     ) -> Option<Bytes> {
-        self.producer_state
-            .lock()
-            .encode_snapshot(max_end_offset, now_ms, expiration_ms)
+        self.with_standalone_state(|state| {
+            self.encode_producer_state_snapshot_with_state(
+                state,
+                max_end_offset,
+                now_ms,
+                expiration_ms,
+            )
+        })
     }
 
     /// Return the stream-level in_flight counter (for pipelined group commit).
     pub(crate) fn in_flight(&self) -> &AtomicU64 {
-        &self.in_flight
+        &self.writer_cell.in_flight
     }
 
     /// Return a reference to the high-priority admin sender channel.
@@ -326,13 +448,13 @@ impl Stream {
         &self.admin_rx
     }
 
-    /// Return a reference to the job sender channel.
-    pub(crate) fn job_tx(&self) -> &Sender<AppendJob> {
+    /// Return a reference to the FIFO data job sender channel.
+    pub(crate) fn job_tx(&self) -> &Sender<StreamJob> {
         &self.job_tx
     }
 
-    /// Return a reference to the job receiver channel.
-    pub(crate) fn job_rx(&self) -> &Receiver<AppendJob> {
+    /// Return a reference to the FIFO data job receiver channel.
+    pub(crate) fn job_rx(&self) -> &Receiver<StreamJob> {
         &self.job_rx
     }
 
@@ -342,7 +464,6 @@ impl Stream {
     }
 
     /// Initialize the AckQueue for this stream (Primary only, idempotent).
-    /// Returns a reference to the (possibly pre-existing) AckQueue.
     pub(crate) fn init_ack_queue(
         &self,
         epoch: Epoch,
@@ -360,5 +481,76 @@ impl Stream {
         if let Some(queue) = self.ack_queue.get() {
             queue.deactivate();
         }
+    }
+
+    /// Drain all live extents and pooled standby arenas for a deleted stream under
+    /// exclusive single-writer ownership so [`ArenaBudget`] reservations are
+    /// reclaimed immediately upon drop.
+    pub(crate) fn take_all_extents_with_state(
+        &self,
+        state: &mut StreamWriterState,
+    ) -> (
+        Vec<crate::extent::Extent>,
+        Vec<crate::extent::ExtentWriter>,
+        std::collections::VecDeque<crate::extent::ExtentWriter>,
+    ) {
+        state.enable_extent_pool = false;
+        state.downstream_txs.clear();
+        state.deferred_successor = None;
+        let extents: Vec<crate::extent::Extent> = state.extents.drain(..).collect();
+        let writers = std::mem::take(&mut state.writers);
+        let mut pool = std::mem::take(&mut state.extent_pool);
+        self.standby.drain(|spare| pool.push_back(spare));
+        self.sync_pool_stats(state);
+        self.publish_view(state);
+        (extents, writers, pool)
+    }
+
+    // ── Test helpers ───────────────────────────────────────────────────
+
+    #[cfg(test)]
+    pub(crate) fn set_downstream_txs(&self, txs: Vec<crate::downstream::DownstreamSender>) {
+        self.with_standalone_state(|state| {
+            state.downstream_txs = smallvec::SmallVec::from_vec(txs);
+            self.publish_view(state);
+        });
+    }
+
+    #[cfg(test)]
+    pub fn set_active_extent_created_at(&self, time: Option<std::time::Instant>) {
+        self.with_standalone_state(|state| {
+            state.active_extent_created_at = time;
+            self.publish_view(state);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_pool_writer(&self, writer: crate::extent::ExtentWriter) {
+        self.with_standalone_state(|state| {
+            state.extent_pool.push_back(writer);
+            self.sync_pool_stats(state);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_len_for_test(&self) -> usize {
+        self.with_standalone_state(|state| {
+            let stale = self.drain_standby_into_pool(state);
+            super::drop_extents_off_hot_path(stale);
+            state.extent_pool.len()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_snapshot_for_test(&self) -> Vec<(u32, usize)> {
+        self.with_standalone_state(|state| {
+            let stale = self.drain_standby_into_pool(state);
+            super::drop_extents_off_hot_path(stale);
+            state
+                .extent_pool
+                .iter()
+                .map(|w| (w.capacity(), w.committed_data().as_ptr() as usize))
+                .collect()
+        })
     }
 }

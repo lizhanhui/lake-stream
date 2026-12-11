@@ -242,11 +242,8 @@ async fn register_extent_creates_stream() {
     {
         let streams = store.streams.pin();
         let stream = streams.get(&StreamId(42)).unwrap();
-        let aq = stream
-            .ack_queue()
-            .expect("Primary should have AckQueue")
-            .lock_inner();
-        assert_eq!(aq.required_acks, 1);
+        let aq = stream.ack_queue().expect("Primary should have AckQueue");
+        assert_eq!(aq.required_acks(), 1);
     }
 }
 
@@ -269,23 +266,25 @@ async fn forward_init_extent_creates_secondary_extent() {
     assert!(!reg.is_error_response());
 
     // Within-epoch autonomous rollover via ForwardInitExtent creates successor extent 101.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(42),
-            extent_id: ExtentId(101),
-            epoch: Epoch(1),
-            start_offset: Offset(1_000),
-            extent_capacity: 8 * 1024 * 1024,
-            cache_extents: 4,
-            min_extent_capacity: 8 * 1024 * 1024,
-            max_extent_capacity: 256 * 1024 * 1024,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id: StreamId(42),
+                extent_id: ExtentId(101),
+                epoch: Epoch(1),
+                start_offset: Offset(1_000),
+                extent_capacity: 8 * 1024 * 1024,
+                cache_extents: 4,
+                min_extent_capacity: 8 * 1024 * 1024,
+                max_extent_capacity: 256 * 1024 * 1024,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
 
     // The rolled-over extent exists at the wire start_offset with no AckQueue.
     {
@@ -297,23 +296,25 @@ async fn forward_init_extent_creates_secondary_extent() {
     }
 
     // ForwardInitExtent for an unknown/unregistered stream must NOT create a stream.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(999),
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id: StreamId(999),
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                start_offset: Offset(0),
+                extent_capacity: 4096,
+                cache_extents: 4,
+                min_extent_capacity: 4096,
+                max_extent_capacity: 8192,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
     assert!(store.streams.pin().get(&StreamId(999)).is_none());
 }
 
@@ -449,23 +450,25 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
     let store = ExtentNodeStore::new();
 
     // Primary's ForwardInitExtent arrives first and creates the extent at 1000.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: StreamId(42),
-            extent_id: ExtentId(7),
-            epoch: Epoch(1),
-            start_offset: Offset(1_000),
-            extent_capacity: 8 * 1024 * 1024,
-            cache_extents: 4,
-            min_extent_capacity: 8 * 1024 * 1024,
-            max_extent_capacity: 256 * 1024 * 1024,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id: StreamId(42),
+                extent_id: ExtentId(7),
+                epoch: Epoch(1),
+                start_offset: Offset(1_000),
+                extent_capacity: 8 * 1024 * 1024,
+                cache_extents: 4,
+                min_extent_capacity: 8 * 1024 * 1024,
+                max_extent_capacity: 256 * 1024 * 1024,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
 
     // Late RegisterExtent with the matching value: no-op.
     let mut config = test_config(42, 1);
@@ -669,7 +672,7 @@ async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
     let streams = store.streams.pin();
     let stream = streams.get(&stream_id).unwrap();
     assert_eq!(stream.max_offset(), Offset(20));
-    assert!(!stream.has_secondaries());
+    assert!(stream.view().downstream_txs.is_empty());
     assert!(!stream.ack_queue().unwrap().is_active_at(Epoch(4)));
     drop(streams);
     assert!(
@@ -686,19 +689,21 @@ async fn forward_rejects_primary_role_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = register_stream(&store, 45, 1).await;
 
-    let resp = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            offset: Offset(0),
-            byte_pos: 0,
-            offset_span: 1,
-            timestamp_ms: 1000,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"must not replicate into primary")),
-    ));
+    let resp = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                offset: Offset(0),
+                byte_pos: 0,
+                offset_span: 1,
+                timestamp_ms: 1000,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"must not replicate into primary")),
+        ))
+        .await;
 
     assert!(resp.is_none());
     let streams = store.streams.pin();
@@ -733,23 +738,25 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
         .unwrap();
 
     for (init_epoch, init_extent) in [(Epoch(4), ExtentId(19)), (Epoch(5), ExtentId(21))] {
-        store.handle_forward_init_extent(Frame::new(
-            VariableHeader::ForwardInitExtent {
-                stream_id,
-                extent_id: init_extent,
-                epoch: init_epoch,
-                start_offset: Offset(0),
-                extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-                cache_extents: DEFAULT_CACHE_EXTENTS,
-                min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-                max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-                extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-                storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
-                enable_extent_pool: false,
-            },
-            None,
-        ));
+        store
+            .handle_forward_init_extent(Frame::new(
+                VariableHeader::ForwardInitExtent {
+                    stream_id,
+                    extent_id: init_extent,
+                    epoch: init_epoch,
+                    start_offset: Offset(0),
+                    extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                    cache_extents: DEFAULT_CACHE_EXTENTS,
+                    min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                    max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
+                    extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
+                    enable_extent_pool: false,
+                },
+                None,
+            ))
+            .await;
 
         let replica = store.get_replica_info(stream_id).unwrap();
         assert!(replica.is_primary());

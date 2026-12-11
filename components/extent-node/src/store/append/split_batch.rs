@@ -11,15 +11,18 @@ use tokio::sync::mpsc::Sender;
 use crate::ack_queue::PendingAck;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
 use crate::store::ExtentNodeStore;
-use crate::stream::{SealOutcome, SealReason};
+use crate::stream::{SealOutcome, SealReason, Stream, StreamWriterState};
 
 impl ExtentNodeStore {
     /// Fallback when an `AppendBatch` payload exceeds a single fresh extent's capacity
     /// (e.g. small test extents): unpack universal 16-byte-framed entries and append
-    /// them across extent rollovers while returning a single `AppendBatchAck`.
+    /// them across extent rollovers under exclusive single-writer ownership while
+    /// returning a single `AppendBatchAck`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_split_raw_batch(
         &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
@@ -104,20 +107,13 @@ impl ExtentNodeStore {
             pos += len;
         }
 
-        let (ts_type, log_append_ts, trim_offset) = {
-            let guard = self.streams.pin();
-            guard
-                .get(&stream_id)
-                .map(|s| {
-                    let tt = s.timestamp_type();
-                    let ts = match tt {
-                        TimestampType::LogAppendTime => s.next_timestamp_ms(),
-                        TimestampType::CreateTime => 0,
-                    };
-                    (tt, ts, s.trim_offset())
-                })
-                .unwrap_or((TimestampType::LogAppendTime, 0, 0))
+        let view = stream.view_full();
+        let ts_type = view.timestamp_type;
+        let log_append_ts = match ts_type {
+            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
+            TimestampType::CreateTime => 0,
         };
+        let trim_offset = view.trim_offset;
 
         let has_idempotent_seqs = entries.iter().any(|(_, _, _, s)| s.is_enabled());
         let now_ms = if has_idempotent_seqs {
@@ -132,9 +128,12 @@ impl ExtentNodeStore {
         if has_idempotent_seqs {
             let items: SmallVec<[(u32, EntrySequence); 32]> =
                 entries.iter().map(|(_, _, sp, sq)| (*sp, *sq)).collect();
-            let guard = self.streams.pin();
-            let stream = guard.get(&stream_id)?;
-            match stream.plan_producer_batch(&items, now_ms, self.producer_id_expiration_ms) {
+            match stream.plan_producer_batch_with_state(
+                state,
+                &items,
+                now_ms,
+                self.producer_id_expiration_ms,
+            ) {
                 Err((code, msg)) => {
                     let err = Frame::append_ack_error_with_trim(
                         request_id,
@@ -160,10 +159,9 @@ impl ExtentNodeStore {
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let dup_extent_id = stream.mutable_extent_id().unwrap_or(ExtentId(0));
-                    let standalone = self
-                        .primary_replica_at(stream_id, epoch)
-                        .is_none_or(|r| r.is_standalone());
+                    let dup_extent_id = view.extents.last().map(|e| e.id).unwrap_or(ExtentId(0));
+                    let replica = view.primary_replica_at(epoch);
+                    let standalone = replica.is_none_or(|r| r.is_standalone());
                     let already_quorum =
                         standalone || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum || response_tx.is_none() {
@@ -189,7 +187,7 @@ impl ExtentNodeStore {
                         return Some(ack);
                     }
                     if let Some(resp_tx) = response_tx
-                        && let Some(replica) = self.primary_replica_at(stream_id, epoch)
+                        && let Some(replica) = replica
                     {
                         let aq = stream.init_ack_queue(
                             epoch,
@@ -211,9 +209,7 @@ impl ExtentNodeStore {
                             epoch,
                             created_at: Instant::now(),
                         });
-                        let mut inner = aq.lock_inner();
-                        inner.receive_pending();
-                        inner.drain_quorum();
+                        aq.try_drain_quorum();
                     }
                     return None;
                 }
@@ -224,8 +220,7 @@ impl ExtentNodeStore {
                     prefix_max_ts,
                     ..
                 }) => {
-                    // IDP-004: Reject non-contiguous prefix-duplicate split batch before writing.
-                    let current_tail = stream.max_offset().0;
+                    let current_tail = view.max_end_offset().0;
                     if current_tail != prefix_end_offset {
                         let err = Frame::append_ack_error_with_trim(
                             request_id,
@@ -261,83 +256,77 @@ impl ExtentNodeStore {
         for (rec, req_ts, span, seq) in entries.into_iter().skip(skip_count) {
             let mut retried_after_seal = false;
             loop {
-                let step = {
-                    let guard = self.streams.pin();
-                    let stream = guard.get(&stream_id)?;
-                    let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
-                        let err = Frame::append_ack_error(
-                            request_id,
-                            stream_id,
-                            epoch,
-                            ExtentId(0),
-                            ErrorCode::NotPrimary,
-                            "this extent node is not the stream primary",
-                        );
-                        if let Some(tx) = response_tx {
-                            let _ = tx.try_send(err);
-                            return None;
-                        }
-                        return Some(err);
-                    };
-                    let effective_ts = match ts_type {
-                        TimestampType::LogAppendTime => log_append_ts,
-                        TimestampType::CreateTime => req_ts,
-                    };
-                    match stream.try_append_active(rec.as_ref(), span, effective_ts) {
-                        Ok((res, eid)) => {
-                            if ts_type == TimestampType::CreateTime {
-                                stream.raise_timestamp_floor(res.timestamp_ms);
-                            }
-                            if seq.is_enabled() {
-                                stream.record_producer_committed(
-                                    seq,
-                                    res.offset.0,
-                                    res.offset_span,
-                                    res.timestamp_ms,
-                                    now_ms,
-                                    self.producer_id_expiration_ms,
-                                );
-                            }
-                            max_ts = max_ts.max(res.timestamp_ms);
-                            self.metrics
-                                .primary_appends_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            self.metrics
-                                .primary_append_bytes_total
-                                .fetch_add(rec.len() as u64, Ordering::Relaxed);
-                            if !replica.is_standalone() {
-                                let fwd = Frame::new(
-                                    VariableHeader::Forward {
-                                        stream_id,
-                                        extent_id: eid,
-                                        epoch,
-                                        offset: res.offset,
-                                        byte_pos: res.byte_pos,
-                                        offset_span: res.offset_span,
-                                        timestamp_ms: res.timestamp_ms,
-                                        sequence: seq,
-                                    },
-                                    Some(rec.clone()),
-                                );
-                                self.send_forward_with_init(stream, fwd);
-                            }
-                            Ok((res.offset, res.offset_span, eid))
-                        }
-                        Err(e) => Err(e),
+                let cur_view = stream.view();
+                let Some(replica) = cur_view.primary_replica_at(epoch).cloned() else {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::NotPrimary,
+                        "this extent node is not the stream primary",
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return None;
                     }
+                    return Some(err);
                 };
+                drop(cur_view);
 
-                match step {
-                    Ok((off, sp, eid)) => {
-                        if base_offset.is_none() {
-                            base_offset = Some(off);
+                let effective_ts = match ts_type {
+                    TimestampType::LogAppendTime => log_append_ts,
+                    TimestampType::CreateTime => req_ts,
+                };
+                match stream.try_append_active_with_state(state, rec.as_ref(), span, effective_ts) {
+                    Ok((res, eid)) => {
+                        if ts_type == TimestampType::CreateTime {
+                            stream.raise_timestamp_floor(res.timestamp_ms);
                         }
-                        last_offset = Offset(off.0 + (sp - 1) as u64);
+                        if seq.is_enabled() {
+                            stream.record_producer_committed_with_state(
+                                state,
+                                seq,
+                                res.offset.0,
+                                res.offset_span,
+                                res.timestamp_ms,
+                                now_ms,
+                                self.producer_id_expiration_ms,
+                            );
+                        }
+                        max_ts = max_ts.max(res.timestamp_ms);
+                        self.metrics
+                            .primary_appends_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .primary_append_bytes_total
+                            .fetch_add(rec.len() as u64, Ordering::Relaxed);
+                        if !replica.is_standalone() {
+                            let fwd = Frame::new(
+                                VariableHeader::Forward {
+                                    stream_id,
+                                    extent_id: eid,
+                                    epoch,
+                                    offset: res.offset,
+                                    byte_pos: res.byte_pos,
+                                    offset_span: res.offset_span,
+                                    timestamp_ms: res.timestamp_ms,
+                                    sequence: seq,
+                                },
+                                Some(rec.clone()),
+                            );
+                            self.send_forward_with_init(stream, fwd);
+                        }
+                        if base_offset.is_none() {
+                            base_offset = Some(res.offset);
+                        }
+                        last_offset = Offset(res.offset.0 + (res.offset_span - 1) as u64);
                         last_extent_id = eid;
                         break;
                     }
                     Err(StorageError::ExtentFull { .. }) if !retried_after_seal => {
-                        let outcome = self.seal_and_create(stream_id, SealReason::ExtentFull);
+                        let outcome =
+                            self.seal_and_create_on_stream(stream, state, SealReason::ExtentFull);
                         match outcome {
                             SealOutcome::RolledOver(_) => {
                                 extra_seals.push(outcome);
@@ -407,23 +396,8 @@ impl ExtentNodeStore {
         }
 
         let base_offset = base_offset.unwrap_or(Offset(0));
-        let guard = self.streams.pin();
-        let Some(stream) = guard.get(&stream_id) else {
-            let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
-                ExtentId(0),
-                ErrorCode::UnknownStream,
-                "stream not found",
-            );
-            if let Some(tx) = response_tx {
-                let _ = tx.try_send(err);
-                return None;
-            }
-            return Some(err);
-        };
-        let Some(replica) = self.primary_replica_at(stream_id, epoch) else {
+        let cur_view = stream.view();
+        let Some(replica) = cur_view.primary_replica_at(epoch) else {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
@@ -482,9 +456,7 @@ impl ExtentNodeStore {
                     epoch,
                     created_at: Instant::now(),
                 });
-                let mut inner = aq.lock_inner();
-                inner.receive_pending();
-                inner.drain_quorum();
+                aq.try_drain_quorum();
             }
             None
         }

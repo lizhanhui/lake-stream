@@ -1,6 +1,7 @@
 mod arena;
 mod index;
 mod read_and_seal;
+mod replicate;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -10,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
+use bytes::Bytes;
 pub use common::types::ENTRY_HEADER_SIZE;
 use common::types::{Epoch, ExtentId, Offset};
 
@@ -288,8 +291,20 @@ pub struct ExtentShared {
     /// Monotonic timestamp when this extent was marked flushed to S3 (set once).
     flushed_at: OnceLock<Instant>,
 
+    /// Cached idempotent producer state snapshot captured by the single writer
+    /// at seal time so `complete_quorum_seal`, `reconcile_unflushed_extents`,
+    /// `s3_flusher`, and shutdown never need to lock `ProducerStateTable`.
+    sealed_producer_state: ArcSwapOption<SealedProducerState>,
+
     /// Optional RAII reservation against the node-level [`ArenaBudget`].
     _budget_reservation: Option<ArenaReservation>,
+}
+
+/// Cached producer state snapshot captured for a sealed extent at `end_offset`.
+#[derive(Debug, Clone)]
+pub(crate) struct SealedProducerState {
+    pub end_offset: u64,
+    pub snapshot: Option<Bytes>,
 }
 
 /// Lock-free, read-only handle to an extent (`Clone + Send + Sync`, zero `Mutex`).
@@ -375,6 +390,7 @@ impl ExtentWriter {
             finalized_crc32: AtomicU32::new(0),
             expected_committed_bytes: AtomicU64::new(u64::MAX),
             flushed_at: OnceLock::new(),
+            sealed_producer_state: ArcSwapOption::empty(),
             _budget_reservation: reservation,
         });
 
@@ -434,6 +450,7 @@ impl ExtentWriter {
             .expected_committed_bytes
             .store(u64::MAX, Ordering::Relaxed);
         shared.flushed_at = OnceLock::new();
+        shared.sealed_producer_state.store(None);
         self.arena_writer.reset();
         self.entry_count = 0;
         self.committed_offset = start_offset.0;
@@ -556,6 +573,29 @@ impl Extent {
     /// Timestamp when this extent was marked flushed to S3, if flushed.
     pub fn flushed_at(&self) -> Option<Instant> {
         self.flushed_at.get().copied()
+    }
+
+    /// Cache the producer state snapshot captured by the single writer when
+    /// sealing this extent at `end_offset`.
+    pub(crate) fn set_sealed_producer_state(&self, end_offset: u64, snapshot: Option<Bytes>) {
+        self.sealed_producer_state
+            .store(Some(Arc::new(SealedProducerState {
+                end_offset,
+                snapshot,
+            })));
+    }
+
+    /// Return the cached sealed producer state snapshot if one was recorded at
+    /// `expected_end_offset`.
+    pub(crate) fn sealed_producer_state_at(
+        &self,
+        expected_end_offset: u64,
+    ) -> Option<Option<Bytes>> {
+        let guard = self.sealed_producer_state.load();
+        guard
+            .as_ref()
+            .filter(|entry| entry.end_offset == expected_end_offset)
+            .map(|entry| entry.snapshot.clone())
     }
 }
 

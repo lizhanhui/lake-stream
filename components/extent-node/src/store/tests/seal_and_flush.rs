@@ -226,9 +226,9 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
     // Run both deliveries concurrently; ordering is nondeterministic.
     let (init_res, fwd_res) = tokio::join!(
         async {
-            store.handle_forward_init_extent(init);
+            store.handle_forward_init_extent(init).await;
         },
-        async { store.handle_forward(forward).is_some() },
+        async { store.handle_forward(forward).await.is_some() },
     );
     let _ = (init_res, fwd_res);
 
@@ -524,7 +524,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
         },
         Some(Bytes::from_static(b"hello")),
     );
-    assert!(store.handle_forward(fwd).is_some());
+    assert!(store.handle_forward(fwd).await.is_some());
 
     // Autonomous successor init for extent 2 at start_offset=1.
     let init2 = Frame::new(
@@ -544,7 +544,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
         },
         None,
     );
-    store.handle_forward_init_extent(init2);
+    store.handle_forward_init_extent(init2).await;
 
     let streams = store.streams.pin();
     let stream = streams.get(&stream_id).unwrap();

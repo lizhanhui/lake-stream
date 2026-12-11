@@ -69,40 +69,44 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
     assert_eq!(prep2.error_code(), ErrorCode::UnknownStream as u16);
 
     // 2. Delayed ForwardInitExtent + Forward for sealed epoch 0 MUST be rejected.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            start_offset: Offset(0),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id,
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                start_offset: Offset(0),
+                extent_capacity: 4096,
+                cache_extents: 4,
+                min_extent_capacity: 4096,
+                max_extent_capacity: 8192,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
     assert!(
         store.streams.pin().get(&stream_id).is_none(),
         "delayed ForwardInitExtent for sealed epoch 0 must not create stream"
     );
-    let wm = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            offset: Offset(0),
-            byte_pos: 0,
-            offset_span: 1,
-            timestamp_ms: 1000,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"stale-write")),
-    ));
+    let wm = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(1),
+                epoch: Epoch(0),
+                offset: Offset(0),
+                byte_pos: 0,
+                offset_span: 1,
+                timestamp_ms: 1000,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"stale-write")),
+        ))
+        .await;
     assert!(
         wm.is_none(),
         "delayed Forward for sealed epoch 0 must never produce a Watermark ACK"
@@ -112,19 +116,21 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
     let reg1 =
         register_secondary_extent_sync(&store, stream_id, ExtentId(2), Epoch(1), Offset(0), 4096);
     assert!(!reg1.is_error_response());
-    let wm1 = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(2),
-            epoch: Epoch(1),
-            offset: Offset(0),
-            byte_pos: 0,
-            offset_span: 1,
-            timestamp_ms: 1000,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"epoch1-write")),
-    ));
+    let wm1 = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(2),
+                epoch: Epoch(1),
+                offset: Offset(0),
+                byte_pos: 0,
+                offset_span: 1,
+                timestamp_ms: 1000,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"epoch1-write")),
+        ))
+        .await;
     assert!(
         wm1.is_some(),
         "epoch 1 Forward must succeed after epoch 0 seal"
@@ -142,19 +148,21 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     let reg3 =
         register_secondary_extent_sync(&store, stream_id, ExtentId(10), Epoch(3), Offset(0), 4096);
     assert!(!reg3.is_error_response());
-    let wm0 = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(10),
-            epoch: Epoch(3),
-            offset: Offset(0),
-            byte_pos: 0,
-            offset_span: 1,
-            timestamp_ms: 1000,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"ok")),
-    ));
+    let wm0 = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(10),
+                epoch: Epoch(3),
+                offset: Offset(0),
+                byte_pos: 0,
+                offset_span: 1,
+                timestamp_ms: 1000,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"ok")),
+        ))
+        .await;
     assert!(wm0.is_some());
 
     // Seal epoch 3 on this Secondary.
@@ -176,23 +184,25 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
         .unwrap();
 
     // Delayed same-epoch successor ForwardInitExtent(extent 11, epoch 3) must be ignored.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(11),
-            epoch: Epoch(3),
-            start_offset: Offset(1),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 8192,
-            extent_growth_factor: 2,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id,
+                extent_id: ExtentId(11),
+                epoch: Epoch(3),
+                start_offset: Offset(1),
+                extent_capacity: 4096,
+                cache_extents: 4,
+                min_extent_capacity: 4096,
+                max_extent_capacity: 8192,
+                extent_growth_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
     assert!(
         store
             .streams
@@ -205,38 +215,42 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     );
 
     // Further Forward for sealed epoch 3 must return no Watermark.
-    let wm_stale = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(10),
-            epoch: Epoch(3),
-            offset: Offset(1),
-            byte_pos: 14,
-            offset_span: 1,
-            timestamp_ms: 1001,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"late")),
-    ));
+    let wm_stale = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(10),
+                epoch: Epoch(3),
+                offset: Offset(1),
+                byte_pos: 14,
+                offset_span: 1,
+                timestamp_ms: 1001,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"late")),
+        ))
+        .await;
     assert!(wm_stale.is_none());
 
     // Epoch 4 registered eagerly via SM succeeds.
     let reg4 =
         register_secondary_extent_sync(&store, stream_id, ExtentId(12), Epoch(4), Offset(1), 4096);
     assert!(!reg4.is_error_response());
-    let wm4 = store.handle_forward(Frame::new(
-        VariableHeader::Forward {
-            stream_id,
-            extent_id: ExtentId(12),
-            epoch: Epoch(4),
-            offset: Offset(1),
-            byte_pos: 0,
-            offset_span: 1,
-            timestamp_ms: 1000,
-            sequence: common::types::EntrySequence::NONE,
-        },
-        Some(Bytes::from_static(b"new-epoch")),
-    ));
+    let wm4 = store
+        .handle_forward(Frame::new(
+            VariableHeader::Forward {
+                stream_id,
+                extent_id: ExtentId(12),
+                epoch: Epoch(4),
+                offset: Offset(1),
+                byte_pos: 0,
+                offset_span: 1,
+                timestamp_ms: 1000,
+                sequence: common::types::EntrySequence::NONE,
+            },
+            Some(Bytes::from_static(b"new-epoch")),
+        ))
+        .await;
     assert!(wm4.is_some());
 }
 
@@ -308,7 +322,8 @@ async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby()
                     enable_extent_pool: true,
                 },
                 None,
-            ));
+            ))
+            .await;
         }));
     }
     for h in handles {
@@ -624,23 +639,25 @@ async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
         (StreamId(711), 3u32),
         (StreamId(712), 512 * 1024 * 1024),
     ] {
-        store.handle_forward_init_extent(Frame::new(
-            VariableHeader::ForwardInitExtent {
-                stream_id: sid,
-                extent_id: ExtentId(1),
-                epoch: Epoch(0),
-                start_offset: Offset(0),
-                extent_capacity: bad_cap,
-                cache_extents: 4,
-                min_extent_capacity: 4096,
-                max_extent_capacity: 4096,
-                extent_growth_factor: 2,
-                storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
-                enable_extent_pool: false,
-            },
-            None,
-        ));
+        store
+            .handle_forward_init_extent(Frame::new(
+                VariableHeader::ForwardInitExtent {
+                    stream_id: sid,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    start_offset: Offset(0),
+                    extent_capacity: bad_cap,
+                    cache_extents: 4,
+                    min_extent_capacity: 4096,
+                    max_extent_capacity: 4096,
+                    extent_growth_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: common::types::TimestampType::LogAppendTime,
+                    enable_extent_pool: false,
+                },
+                None,
+            ))
+            .await;
         assert!(
             store.forwarding_quarantined(sid, Epoch(0)),
             "invalid extent_capacity={bad_cap} must quarantine stream {sid}"

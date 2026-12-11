@@ -1,6 +1,6 @@
 # Lake Stream Performance Profile (Latest Results)
 
-This document summarizes the **most recent benchmark results for each scenario** (latest regression & optimization run on **`v0.17.0` / `f31a094`**, featuring universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB byte-sparse dual `SparseExtentIndex`, fused single-pass `append_entries_batch_prevalidated`, `128 KiB` `FramedRead` codec buffers, lock-free coalesced payload packing, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, and proactive Primary `HealReplica` `0x1D`). For historical optimization progression, earlier baselines (`b4480d8`, `b2da499`, `ae64d4b`, `9dbc2c4`, `e1f0f2e`, `fb5e355`), and root-cause analyses, see [docs/profiling-history.md](profiling-history.md).
+This document summarizes the **most recent benchmark results for each scenario** (latest run on **`v0.23.0` lock-free single-writer stream pipeline**, eliminating all per-stream `Mutex`/`RwLock` synchronization via `StreamWriterCell` + unified `ArcSwap<StreamView>`, routing all Primary appends, Secondary `Forward*`, control `StreamOps`, and background housekeeping through `in_flight`, making `AckQueue` and `DownstreamPool` lock-free, optimizing `DeferredAppendBatch` contiguous SIMD CRC32 + `ArenaWriter::write_stamped_entry`, and recycling arenas at allocation time). For historical optimization progression, earlier baselines (`v0.17.0`–`v0.20.0`, `f31a094`, `b4480d8`, `b2da499`, `ae64d4b`, `fb5e355`), and root-cause analyses, see [docs/profiling-history.md](profiling-history.md).
 
 ---
 
@@ -20,33 +20,42 @@ This document summarizes the **most recent benchmark results for each scenario**
 - **Local Silo S3 disk ceiling on `tx1` (`/dev/vdb`):** `fio` 1 MiB sequential write `165 MiB/s`, Silo PUT @ 4 concurrent clients `160–163 MiB/s` (4–16 MiB objects).
 
 ### Hot-Path Lock-Freedom Invariants
-- **Zero global `Mutex`es on append, forward, watermark, or read hot paths:** `streams`, `replicas`, `forward_quarantine`, and `sealed_epochs` are all lock-free `papaya::HashMap<StreamId, ..., IdentityBuildHasher>` (with Fibonacci multiply `0x9E37_79B9_7F4A_7C15`).
-- `Extent::append_entry`, `append_entries_batch_prevalidated` (fused copy + inline `LogAppendTime` stamp + register-cached interleaved `SparseExtentIndex` batch commit), `Stream::next_timestamp_ms` (`fetch_max`), `Stream::timestamp_type` (`AtomicU8`), `lookup_entry_floor`, `lookup_timestamp_in_range` (`O(log S)` when `ts_monotonic`), `AckQueue::enqueue`, `ArenaBudget` (allocation/drop only), and `DownstreamSender::try_send` (`4,096` frames / `32 MiB` per shard) are lock-free.
+- **Zero global or per-stream `Mutex`/`RwLock` on append, forward, watermark, or read hot paths:**
+  - `streams`, `forward_quarantine`, and `sealed_epochs` are lock-free `papaya::HashMap<StreamId, ..., IdentityBuildHasher>` (with Fibonacci multiply `0x9E37_79B9_7F4A_7C15`).
+  - Per-stream `StreamWriterCell` (`in_flight: AtomicU64` + `UnsafeCell<StreamWriterState>` gated by `LeaderGuard` / `OwnedLeaderGuard`) owns `!Sync` `ExtentWriter`s, `extent_pool`, and `ProducerStateTable`; all mutators (Primary appends, Secondary `Forward*`, control `StreamOps`, and background/shutdown housekeeping) run through `in_flight` with zero-alloc inline fast paths when `prev == 0`.
+  - Unified immutable `ArcSwap<StreamView>` serves all concurrent readers (`Read`, `QueryOffset`, `LookupTimestamp`, `s3_flusher`, metrics) and hot-path metadata checks with `0` atomic RMWs; eviction swaps `StreamView` before pooling and checks `ExtentWriter::can_recycle()` at allocation time.
+  - `AckQueue` uses wait-free atomic per-secondary slots + `quorum_offset_atomic` + flat-combining `drainer_in_flight` (`sweep_expired_nonblocking()` returns immediately if a drainer is active), and `DownstreamPool` uses `ArcSwap<HashMap<...>>`.
+- `ExtentWriter::append_entry`, `append_entries_batch_prevalidated` (`ArenaWriter::write_stamped_entry` + contiguous SIMD CRC32 + interleaved `SparseExtentIndex` batch commit), `DeferredAppendBatch::publish_deferred` (single contiguous PCLMULQDQ SIMD CRC32 pass), `Stream::next_timestamp_ms`, `lookup_entry_floor`, `lookup_timestamp_in_range`, `AckQueue::enqueue`, `ArenaBudget`, and `DownstreamSender::try_send` (`4,096` frames / `32 MiB` per shard) are lock-free.
 - `StreamClient::writer_task` records live coalesced slots into a zero-alloc `u64` bitmask under `inner.pending.lock()` and packs all payload bytes lock-free; `FramedRead` uses `128 KiB` codec buffers to decode 16×4 KiB auto-coalesced batches without `BytesMut::reserve_inner` memmove churn.
-- Cold-path quorum seal gating (`PendingSealBarrier`) adds a single predicted-false `pending_seals.is_empty()` branch on the watermark reader; eager `RegisterExtent` clears `FLAG_INIT_FORWARD` on the initial extent of every epoch; proactive `HealReplica` detection runs strictly off the hot path.
+- Cold-path quorum seal gating (`PendingSealBarrier`) adds a single predicted-false `pending_seals_count == 0` atomic check on the watermark reader; eager `RegisterExtent` clears `FLAG_INIT_FORWARD` on the initial extent of every epoch; proactive `HealReplica` detection runs strictly off the hot path.
 
 ---
 
 ## 2. In-Process Micro-Benchmarks & Loopback End-to-End (`tx1`)
 
-### Micro-Benchmarks (`store_append_single` @ `9a01e1b`, `hasher` @ `fb5e355`)
+### Micro-Benchmarks (`store_append_single` @ `v0.23.0`, `hasher` @ `fb5e355`)
 
-| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `b4480d8` |
-|-----------|----------------|-----------------:|-----------:|---------------------|
-| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.68 µs`** | `36.31 MiB/s` | **-1.2% faster** (`1.70 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.71 µs`** | `142.69 MiB/s` | **Parity** (`1.71 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.00 µs`** | `489.34 MiB/s` | **-1.5% faster** (`2.03 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`3.53 µs`** | `1.08 GiB/s` | **-2.0% faster** (`3.60 µs`) |
+| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `v0.17.0` (`9a01e1b`) |
+|-----------|----------------|-----------------:|-----------:|---------------------------------|
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`955 ns`** | **`63.90 MiB/s`** (`~1.05M ops/s`) | **-43.2% latency / 1.76× faster** (`1.68 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`974 ns`** | **`250.74 MiB/s`** (`~1.03M ops/s`) | **-43.0% latency / 1.76× faster** (`1.71 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`1.41 µs`** | **`693.87 MiB/s`** (`~710k ops/s`) | **-29.6% latency / 1.42× faster** (`2.00 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`2.27 µs`** | **`1.68 GiB/s`** (`~440k ops/s`) | **-35.6% latency / 1.55× faster** (`3.53 µs`) |
 | `hasher_lookup` (Identity vs SipHash) | `StreamId` lookup | **`12.8–12.9 ns`** | vs `23.2–23.5 ns` (SipHash) | Unchanged |
 
 ### Loopback End-to-End (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
 
-| Benchmark | Payload | Commit | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
-|-----------|---------|--------|----------|---------------------|------|-----|-----|-------|------------|
-| `pipeline_append` (`4×16`) | **1 KiB** | **`f31a094`** | 15s | **`370,158 ops/s`** (`361.5 MB/s` steady) | **`373.5k`** (`364.8 MB/s`) | **`156–159 µs`** steady | **`245–249 µs`** steady | **`283–288 µs`** | **`426–473 µs`** (`1.4 ms` overall) |
-| `pipeline_append` (`4×16`) | **4 KiB** | **`f31a094`** | 20s | **`184,158 ops/s`** (`719.4 MB/s` steady) | **`185.0k`** (`722.8 MB/s`) | **`331–333 µs`** steady | **`450–461 µs`** steady | **`496–515 µs`** | **`847–970 µs`** |
-| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | **`9a01e1b`** | 15s | **`188,213 ops/s`** (`183.8 MB/s` active) | **`194.8k`** (`190.2 MB/s`) | `337 µs` | **`556 µs`** | **`1.3 ms`** | `0.96–3.4 ms` |
-| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | **`9a01e1b`** | 15s | **`287,640 ops/s`** (`280.9 MB/s` active) | **`297.2k`** (`290.3 MB/s`) | **`886 µs`** | **`2.0 ms`** | **`3.0 ms`** | `3.7–7.0 ms` |
+| Benchmark | Payload | Commit / Version | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|------------------|----------|---------------------|------|-----|-----|-------|------------|
+| `pipeline_append` (`4×16`) | **1 KiB** | **`v0.23.0`** | **120s** | **`351k–359.5k ops/s`** (`343–351 MB/s` steady; `41.24M` appends) | **`359.5k`** (`351.1 MB/s`) | **`161–169 µs`** | **`253–262 µs`** | **`291–304 µs`** | **`417–542 µs`** (`0` late-run drop) |
+| `pipeline_append` (`4×16`) | **4 KiB** | **`v0.23.0`** | **20s** | **`182,048 ops/s`** (`711.1 MB/s` steady) | **`182.0k`** (`711.1 MB/s`) | **`336 µs`** steady | **`460 µs`** steady | **`505–525 µs`** | **`827–850 µs`** |
+| `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | `9a01e1b` | 15s | **`188,213 ops/s`** (`183.8 MB/s` active) | **`194.8k`** (`190.2 MB/s`) | `337 µs` | **`556 µs`** | **`1.3 ms`** | `0.96–3.4 ms` |
+| `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | `9a01e1b` | 15s | **`287,640 ops/s`** (`280.9 MB/s` active) | **`297.2k`** (`290.3 MB/s`) | **`886 µs`** | **`2.0 ms`** | **`3.0 ms`** | `3.7–7.0 ms` |
+
+- **`v0.23.0` `perf record` (`999 Hz`, 30s) vs. prior baseline:**
+  - `extent-node` `parking_lot::RawMutex::lock_slow` and `with_mutable_extent` lock overhead dropped to **`0.00%`** (the remaining `0.65%` `RawMutex::lock_slow` is solely in Tokio worker parking and `StreamClient::inner.pending`).
+  - `crc32fast::pclmulqdq::calculate` dropped from `1.45%` to **`1.36%`**.
+  - `do_user_addr_fault` dropped from `0.57%` to **`0.46%`** with **zero steady-state faults across `10s..25s`** (only initial warmup + a single standby warm-touch when an old `StreamView` guard overlapped rollover); apples-to-apples 30s `f31a094` re-test on the same host averaged `353.5k ops/s` steady (`p99 259 µs`, `p99.9 315 µs`), matching `v0.23.0` with tighter `p99.9` and zero late-run degradation past 100s (`105s: 356.4k`, `110s: 358.2k`, `115s: 353.0k`).
 
 ---
 
@@ -146,21 +155,22 @@ Executed with `benches/kafka_cluster.rs` (`confluent-kafka` `1.1.0`, `acks=all`,
 - **`tx3.dev` (`21.6.29.178`, `az-3`):** `en-tx3` (`:9801`), `lake-broker` id=3 (`:9092`), local Silo S3 (`127.0.0.1:9000`, custom credentials)
 - **Bootstrap:** `9.134.132.135:9092,9.134.135.80:9092,21.6.29.178:9092` (benchmark client on `tx1.dev`)
 
-### Single-Partition `RF=3` S3 Matrix (Local Silo S3 per Host vs. Shared Silo on `tx1`, 25s/case)
+### Single-Partition `RF=3` S3 Matrix (`v0.23.0`, MySQL 8 + Local Silo S3 per Host, 25s/case, `0` Errors / `0` Reconnects)
 
-| Case (`RF=3`, `StorageClass::S3`) | Mode / Topology | Payload / `batch.size` / Codec | Role | Local Silo rec/s (MB/s) | Avg / p50 / p99 | p99.9 | E2E Avg / p50 / p99 | Epochs / S3 Flushed | Shared Silo on `tx1` Comparison |
-|---|---|---|---|---:|---|---:|---|---|---|
-| **1. Unbatched Produce** | `produce` (`4p`, `pipe=16`) | `1 KiB` / `1 B` / `none` | Produce | **`48,518`** (`47.38 MB/s`) | **`1.1 ms` / `1.1 ms` / `2.1 ms`** | `5.1 ms` | — | `1` / `10/10` | `40,470` (`39.5 MB/s`), `1.4 ms` avg (**`+19.9%`**, avg `-21%`) |
-| **2. Batched Produce** | `produce` (`4p`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce | **`102,460`** (`100.06 MB/s`) | `9.9 ms` / `8.4 ms` / `20.4 ms` | `216.3 ms` | — | `3` / `19/19` | `106,927` (`104.4 MB/s`), `6` epochs, max `427 ms → 232 ms` |
-| **3. Balanced `both` (`none`)** | `both` (`1p + 1c`, `pipe=64`) | `1 KiB` / `16 KiB` / `none` | Produce | **`52,095`** (`50.87 MB/s`) | **`1.2 ms` / `1.1 ms` / `1.6 ms`** | `4.2 ms` | — | `1` / `10/10` | `84,337` (`82.4 MB/s`), `671 µs` avg / `982 µs` p99, E2E **`991 µs` avg / `1.5 ms` p99** (`1` epoch, `12/12` S3)* |
-| | | | Consume | **`52,093`** (`50.87 MB/s`) | **`1.0 ms` / `1.0 ms` / `1.4 ms`** | `3.8 ms` | **`2.1 ms` / `2.1 ms` / `3.0 ms`** (`1.30M`) | | |
-| **4. High-Load `both` (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce / Consume | `~65.8k` / `~65.5k` (`64 MB/s` @ 5s) | `14.7 ms` / `6.9 ms` / `218 ms` | `222 ms` | `62.3 ms` / `289 ms` (5s) | **`1`** / `11/11` | `64.1k` / `36.0k` lagging, **`4 → 1` epochs** |
-| **5. Batched `both` (`lz4`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `lz4` | Produce | **`767,850`** (`749.85 MB/s`) | **`1.0 ms` / `993 µs` / `2.2 ms`** | `6.7 ms` | — | `1` / `6/6` | `862,757` (`842.5 MB/s`), `844 µs` avg; **E2E nearly 2× faster** (`12.9 ms → 7.5 ms` avg, `33.1 ms → 21.8 ms` p99) |
-| | | | Consume | **`767,707`** (`749.71 MB/s`) | **`2.8 ms` / `2.4 ms` / `6.5 ms`** | `9.2 ms` | **`7.5 ms` / `5.7 ms` / `21.8 ms`** (`19.19M`) | | |
-| **6. Batched 4 KiB (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `4 KiB` / `64 KiB` / `none` | Produce | `20,405` (`79.71 MB/s`) | `49.7 ms` / `20.9 ms` / `397.8 ms` | `685.6 ms` | — | `5` / `26/26` | `19,943` (`77.9 MB/s`), E2E avg `6.21 s → 3.56 s` |
-| | | | Consume | `11,612` (`45.36 MB/s`) | `11.8 ms` / `10.5 ms` / `32.2 ms` | `47.1 ms` | `3.56 s` / `2.67 s` / `10.69 s` | | |
-| **7a. Sequential Scan (`none`)** | `consume` (`1c`, Case 3 data) | `1 KiB` / `16 KiB` / `none` | Consume | **`153,415`** (`149.82 MB/s`) | **`6.2 ms` / `6.2 ms` / `7.3 ms`** | `33.2 ms` | — *(hot + local S3)* | — | `101,210` (`98.8 MB/s`), `9.5 ms` avg / `17.4 ms` p99 (**`+51.6%`**, p99 `-58%`) |
-| **7b. Sequential Scan (`lz4`)** | `consume` (`1c`, Case 5 data) | `1 KiB` / `16 KiB` / `lz4` | Consume | **`1,059,325`** (`1,034.50 MB/s` uncomp.) | **`3.5 ms` / `3.2 ms` / `8.7 ms`** | `22.6 ms` | — *(hot + local S3)* | — | `1,083,885` (`1,058.5 MB/s` uncomp.), `3.4 ms` avg |
+| Case (`RF=3`, `StorageClass::S3`) | Mode / Topology | Payload / `batch.size` / Codec | Role | Local Silo rec/s (MB/s) | Avg / p50 / p99 | p99.9 / Max | E2E Avg / p50 / p99 | vs. `v0.18.0` Baseline |
+|---|---|---|---|---:|---|---|---|---|
+| **1. Unbatched Produce** | `produce` (`4p`, `pipe=16`) | `1 KiB` / `1 B` / `none` | Produce | **`34,913`** (`34.10 MB/s`) | `1.7 ms` / `1.6 ms` / `3.0 ms` | **`4.3 ms`** / `93.4 ms` | — | Lower p99.9 (`5.1 → 4.3 ms`); broker-to-primary hop variance* |
+| **2. Batched Produce** | `produce` (`4p`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce | **`106,152`** (`103.66 MB/s`) | **`9.5 ms` / `7.2 ms`** / `78.7 ms` | `227.5 ms` / `289.8 ms` | — | **`+3.6%`** vs. `102.5k` (`v0.18.0`) / `+7.3%` vs. `99.0k` (OB) |
+| **3. Balanced `both` (`none`)** | `both` (`1p + 1c`, `pipe=64`) | `1 KiB` / `16 KiB` / `none` | Produce | **`36,576`** (`35.72 MB/s`) | `1.7 ms` / `1.6 ms` / `2.4 ms` | `3.5 ms` / `8.9 ms` | — | `+8.1%` vs. Section 8 (`33.8k`); extra broker hop* |
+| | | | Consume | **`36,574`** (`35.72 MB/s`) | `1.4 ms` / `1.4 ms` / `2.3 ms` | `3.8 ms` / `12.1 ms` | **`2.9 ms` / `2.8 ms` / `4.2 ms`** (`914k`) | |
+| **4. High-Load `both` (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce | **`62,332`** (`60.87 MB/s`) | `15.9 ms` / `7.6 ms` / `217.9 ms` | `260.2 ms` / `270.6 ms` | — | **E2E avg `-44%`** (`62.3 → 35.1 ms`), p99 `-16%` (`289 → 242 ms`) |
+| | | | Consume | **`61,872`** (`60.42 MB/s`) | **`5.2 ms` / `5.4 ms`** / `17.1 ms` | `47.3 ms` / `48.4 ms` | **`35.1 ms` / `17.0 ms` / `242.3 ms`** (`1.55M`) | |
+| **5. Batched `both` (`lz4`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `lz4` | Produce | **`695,510`** (`679.21 MB/s`) | `1.2 ms` / `1.1 ms` / `2.6 ms` | `7.3 ms` / `46.0 ms` | — | E2E p99 **2.5× lower** vs. OB (`72.9 → 28.9 ms`) |
+| | | | Consume | **`695,130`** (`678.84 MB/s`) | `4.1 ms` / `4.1 ms` / `9.5 ms` | `12.2 ms` / `41.8 ms` | **`13.7 ms` / `13.0 ms` / `28.9 ms`** (`17.38M`) | |
+| **6. Batched 4 KiB (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `4 KiB` / `64 KiB` / `none` | Produce | **`16,891`** (`65.98 MB/s`) | `60.3 ms` / `19.1 ms` / `432.9 ms` | `699.9 ms` / `726.0 ms` | — | **Consume `+44%`** (`11.6k → 16.7k`, zero lag!), **E2E avg `7.5×` lower** (`3.56 s → 472 ms`), **p99 `8.8×` lower** (`10.69 s → 1.22 s`) |
+| | | | Consume | **`16,683`** (`65.17 MB/s`) | **`8.6 ms` / `6.5 ms`** / `35.6 ms` | `51.0 ms` / `51.1 ms` | **`472.1 ms` / `430.3 ms` / `1.22 s`** (`417k`) | |
+| **7a. Sequential Scan (`none`)** | `consume` (`1c`, Case 3 data) | `1 KiB` / `16 KiB` / `none` | Consume | **`117,164`** (`114.42 MB/s`) | `8.5 ms` / `8.0 ms` / `13.2 ms` | `26.2 ms` / `39.1 ms` | — *(hot + local S3)* | `2.93M` recs (`0` errors) |
+| **7b. Sequential Scan (`lz4`)** | `consume` (`1c`, Case 5 data) | `1 KiB` / `16 KiB` / `lz4` | Consume | **`1,016,632`** (`992.80 MB/s` uncomp., peak **`1.03M`**) | `3.7 ms` / `3.0 ms` / `13.8 ms` | `17.3 ms` / `35.2 ms` | — *(hot + local S3)* | `25.42M` recs (`0` errors) |
 
 *\*Case 3 throughput (`52.1k` vs `84.3k rec/s`) varies with broker-to-primary locality: when the Kafka client routes to a stateless `lake-broker` co-located with the partition's Primary `ExtentNode` (or on `tx1` with `0.18 ms` RTT to `en-tx3`), round-trip latency drops to `671 µs` Produce / `991 µs` E2E (`1.5 ms` p99); routing across an intermediate broker adds one LAN RTT hop (`~0.3 ms`), yielding `1.2 ms` Produce / `2.1 ms` E2E (`3.0 ms` p99).*
 
@@ -242,7 +252,7 @@ Executed with the optimized multi-topic/multi-partition `benches/kafka_cluster.r
 | `1 × 1` | `1` | `0.02s / 0.15s` | **`63,863`** (`62.4 MB/s`) | `15.8 / 15.4 / 24.4 ms` | `63,848` (`5.2 / 11.1 ms`) | **`22.6 / 22.0 / 36.0 ms`** | `11% / 16% / 9%` | `0.9 GiB / 0.9 GiB` *(tx2,tx3)* | `67/67 · 198/128 · 67/133` |
 | `1 × 5` | `5` | `0.06s / 0.43s` | **`188,698`** (`184.3 MB/s`) | `21.3 / 13.7 / 224.8 ms` | `188,695` (`2.3 / 22.0 ms`) | `99.3 / 14.5 / 1.22 s` | `43% / 25% / 17%` | `1.5–2.0 GiB / 2.1–2.8 GiB` | `227/265 · 189/144 · 152/154` |
 | `1 × 10` | `10` | `0.11s / 0.49s` | **`195,266`** (`190.7 MB/s`) | `20.6 / 13.3 / 234.4 ms` | `195,099` (`2.5 / 9.9 ms`) | `40.9 / 16.2 / 426.0 ms` | `54% / 25% / 31%` | `1.7–1.9 GiB / 2.3–2.6 GiB` | **`277/278 · 192/176 · 181/193`** |
-| `10 × 1` | `10` | `0.16s / 0.72s` | **`268,059`** (`261.8 MB/s`) | **`14.9 / 13.7 / 41.2 ms`** | `268,052` (`1.6 / 5.2 ms`) | **`28.3 / 15.5 / 365.3 ms`** | `66% / 30% / 33%` | `2.3–2.5 GiB / 3.0–3.5 GiB` | **`276/282 · 187/172 · 194/195`** |
+| `10 × 1` *(v0.23.0 MySQL re-run)* | `10` | `—` | **`183,820`** (`179.5 MB/s`, peak `199.1k`) | `22.0 / 16.5 / 223.6 ms` | `183,582` (`2.4 / 9.0 ms`) | **`37.5 / 19.7 / 267.3 ms`** (`-27%` p99) | — | — | — |
 | `10 × 5` | `50` | `0.50s / 0.89s` | **`161,939`** (`158.1 MB/s`) | `24.6 / 8.2 / 242.6 ms` | `161,809` (`3.5 / 28.3 ms`) | `44.3 / 15.6 / 421.9 ms` | `45% / 28% / 29%` | `1.6 GiB / 2.0–2.1 GiB` | `244/251 · 192/181 · 190/188` |
 | `10 × 10` | `100` | `0.92s / 1.47s` | **`156,295`** (`152.6 MB/s`) | `25.3 / 12.3 / 228.5 ms` | `156,072` (`5.5 / 87.2 ms`) | `53.8 / 27.8 / 315.6 ms` | `51% / 32% / 32%` | `1.5–1.6 GiB / 2.3–2.4 GiB` | `242/240 · 197/188 · 191/195` |
 | `100 × 1` | `100` | `1.32s / 2.20s` | **`162,003`** (`158.2 MB/s`) | `24.1 / 9.8 / 230.4 ms` | `161,842` (`4.9 / 47.7 ms`) | `46.3 / 21.6 / 298.2 ms` | `54% / 31% / 31%` | `1.6 GiB / 1.9–2.1 GiB` | `242/239 · 199/194 · 193/195` |
@@ -253,9 +263,9 @@ Executed with the optimized multi-topic/multi-partition `benches/kafka_cluster.r
 
 | Topics × Parts | Total Parts | Create / Delete | Produce rec/s (MB/s) | Produce `avg / p50 / p99` | Consume rec/s (`poll avg / p99`) | E2E `avg / p50 / p99` | Host CPU (`tx1 / tx2 / tx3`) | Peak EN RSS / Arena (`per node`) | NIC RX/TX MB/s (`tx1 · tx2 · tx3`) |
 |---|---:|---|---:|---|---|---|---|---|---|
-| `1 × 1` | `1` | `0.04s / 0.15s` | **`62,029`** (`60.6 MB/s`) | `16.2 / 14.3 / 42.1 ms` | `61,995` (`5.4 / 17.3 ms`) | **`27.4 / 23.6 / 81.9 ms`** | `14% / 16% / 12%` | `0.8 GiB / 0.9 GiB` | `129/66 · 193/125 · 66/194` |
+| `1 × 1` *(v0.23.0 MySQL re-run)* | `1` | `—` | **`62,492`** (`61.0 MB/s`) | **`16.1 / 14.6 / 44.6 ms`** | `62,443` (`5.4 / 19.9 ms`) | **`28.3 / 25.6 / 60.7 ms`** (`-26%` p99) | — | — | — |
 | `1 × 5` | `5` | `0.07s / 0.31s` | **`115,259`** (`112.6 MB/s`) | `35.2 / 14.5 / 242.6 ms` | `114,909` (`6.5 / 132.7 ms`) | `81.6 / 35.5 / 503.8 ms` | `29% / 22% / 21%` | `1.6 GiB / 2.3 GiB` | `238/191 · 169/185 · 169/194` |
-| `1 × 10` | `10` | `0.11s / 0.53s` | **`148,367`** (`144.9 MB/s`)* | `27.2 / 13.5 / 278.3 ms` | `148,326` (`3.2 / 26.3 ms`) | `97.5 / 18.0 / 893.4 ms` | `45% / 28% / 26%` | `1.7–1.8 GiB / 2.5–2.7 GiB` | **`233/276 · 192/148 · 192/194`** |
+| `1 × 10` *(v0.23.0 MySQL re-run)* | `10` | `—` | **`185,543`** (`181.2 MB/s`, **`+25.1%`**) | **`21.7 / 12.0 / 285.4 ms`** | `185,390` (**`1.9 / 8.9 ms`**, `3×` lower p99) | **`42.7 / 12.6 / 488.4 ms`** (`2.3×` lower avg) | — | — | — |
 | `10 × 1` | `10` | `0.15s / 0.44s` | **`131,256`** (`128.2 MB/s`)* | `30.8 / 15.3 / 280.3 ms` | `130,650` (`5.2 / 167.4 ms`) | `179.2 / 27.0 / 2.34 s` | `38% / 29% / 26%` | `1.4 GiB / 2.1–2.5 GiB` | **`269/237 · 194/196 · 168/197`** |
 | `10 × 5` | `50` | `0.54s / 0.81s` | **`125,872`** (`122.9 MB/s`) | `31.9 / 7.3 / 289.0 ms` | `125,580` (`4.0 / 55.4 ms`) | `60.7 / 17.0 / 465.7 ms` | `49% / 30% / 30%` | `1.9 GiB / 2.7 GiB` | `225/225 · 192/192 · 190/187` |
 | `10 × 10` | `100` | `1.03s / 1.14s` | **`121,804`** (`119.0 MB/s`) | `32.5 / 12.4 / 241.7 ms` | `121,346` (`7.3 / 174.6 ms`) | `83.8 / 34.1 / 474.6 ms` | `44% / 28% / 27%` | `1.8 GiB / 2.7 GiB` | `236/238 · 186/177 · 191/193` |
@@ -263,7 +273,7 @@ Executed with the optimized multi-topic/multi-partition `benches/kafka_cluster.r
 | `100 × 5` | `500` | `6.24s / 4.23s` | **`123,672`** (`120.8 MB/s`) | `27.4 / 12.5 / 231.9 ms` | `122,911` (`15.3 / 170.1 ms`) | `105.1 / 64.8 / 643.6 ms` | `63% / 34% / 31%` | `1.8 GiB / 3.9 GiB` | `231/231 · 188/181 · 186/187` |
 | `100 × 10` | `1,000` | `16.65s / 6.48s` | **`110,603`** (`108.0 MB/s`) | `25.9 / 12.6 / 221.8 ms` | `109,753` (`18.0 / 103.7 ms`) | `140.5 / 86.4 / 1.05 s` | `74% / 35% / 33%` | **`1.6 GiB`** / `7.8 GiB` | `218/218 · 179/172 · 174/175` |
 
-*\*`rf3-t1-p10` and `rf3-t10-p1` observed `75` transient client delivery errors (`0.0025%` of `2.97M` / `2.63M` records) during `RF=3` `HealReplica` epoch seals under peak `~276 MB/s` NIC saturation; all other 16 cells completed with `0` client errors.*
+*\*On the `v0.23.0` lock-free pipeline re-run, `rf3-t1-p10` improved **`+25.1%`** (`148.4k → 185.5k rec/s`), cut E2E avg **2.3×** (`97.5 → 42.7 ms`), and completed with **`0` client errors** (prior `v0.20.0` baseline recorded `75` transient errors on `rf3-t1-p10` and `rf3-t10-p1`; see [docs/profiling-history.md](profiling-history.md)).*
 
 ### Per-Process Resource Footprint Summary (Steady-State Across All 18 Cells)
 

@@ -16,6 +16,7 @@
 //! Each connection also spawns a reader task that processes Watermark ACKs
 //! inline, calling `ack_queue.drain_quorum()` directly on the store.
 
+use arc_swap::ArcSwap;
 use bytes::BytesMut;
 use common::types::{Epoch, ExtentId, StreamId};
 use futures_util::{FutureExt, StreamExt};
@@ -25,8 +26,8 @@ use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
@@ -123,7 +124,7 @@ pub(crate) enum DownstreamSendError {
 }
 
 /// Frame- and byte-bounded sender handle to a dedicated per-(peer, shard) writer task.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct DownstreamSender {
     tx: mpsc::Sender<QueuedFrame>,
     queued_bytes: Arc<AtomicUsize>,
@@ -204,6 +205,7 @@ impl DownstreamSender {
 }
 
 /// Handle to a dedicated per-address writer task.
+#[derive(Clone)]
 struct WriterHandle {
     /// Bounded sender — leader pushes frames via try_send (never blocks).
     tx: DownstreamSender,
@@ -217,18 +219,39 @@ struct WriterHandle {
 /// `ForwardBatch` -> `ForwardChecksum`) is strictly preserved while multiple
 /// concurrent streams parallelize across multiple TCP flows.
 ///
-/// Uses `std::sync::Mutex` (not tokio) because the critical section is a
-/// HashMap lookup + Sender::clone — sub-microsecond, never awaits.
+/// Uses `ArcSwap<HashMap<...>>` so `stats()` and steady-state `get_or_create_sender`
+/// lookups are wait-free and lock-free.
 pub struct DownstreamPool {
-    /// Per-(address, shard) writer handles. Mutex protects the map for
-    /// get-or-create atomicity.
-    writers: Mutex<HashMap<(String, usize), WriterHandle>>,
+    /// Lock-free read-mostly map of `(address, shard) -> WriterHandle`.
+    writers: ArcSwap<HashMap<(String, usize), WriterHandle>>,
+    /// Cold-path creation guard ensuring each `(address, shard)` spawns at most one writer task.
+    create_guard: AtomicBool,
     /// Number of sharded TCP connections per secondary address (>= 1).
     conns_per_peer: usize,
     /// Shutdown signal for all spawned tasks (reader + writer).
     shutdown_tx: broadcast::Sender<()>,
     /// Back-reference to the store for inline watermark processing.
     store: Arc<ExtentNodeStore>,
+}
+
+struct ColdSpinGuard<'a>(&'a AtomicBool);
+
+impl<'a> ColdSpinGuard<'a> {
+    fn lock(flag: &'a AtomicBool) -> Self {
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for ColdSpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Reconnect backoff: start at 100ms, double each attempt, cap at 5s.
@@ -254,7 +277,8 @@ impl DownstreamPool {
     pub fn with_conns_per_peer(store: Arc<ExtentNodeStore>, conns_per_peer: usize) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         Self {
-            writers: Mutex::new(HashMap::new()),
+            writers: ArcSwap::from_pointee(HashMap::new()),
+            create_guard: AtomicBool::new(false),
             conns_per_peer: conns_per_peer.max(1),
             shutdown_tx,
             store,
@@ -263,7 +287,7 @@ impl DownstreamPool {
 
     /// Snapshot current downstream buffer usage across all active `(peer, shard)` writers.
     pub fn stats(&self) -> DownstreamPoolStats {
-        let map = self.writers.lock().unwrap();
+        let map = self.writers.load();
         let mut stats = DownstreamPoolStats {
             active_shards: map.len(),
             queued_bytes: 0,
@@ -285,8 +309,8 @@ impl DownstreamPool {
     /// Shut down the pool: signal all tasks and clear writer handles.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
-        let mut map = self.writers.lock().unwrap();
-        map.clear(); // Drops senders, causing writer tasks to exit on next recv().
+        let _guard = ColdSpinGuard::lock(&self.create_guard);
+        self.writers.store(Arc::new(HashMap::new())); // Drops senders, causing writer tasks to exit on next recv().
     }
 
     /// Compute the deterministic shard index for a stream.
@@ -306,15 +330,25 @@ impl DownstreamPool {
     pub(crate) fn get_or_create_sender(&self, addr: &str, stream_id: StreamId) -> DownstreamSender {
         let shard = self.shard_for_stream(stream_id);
         let key = (addr.to_string(), shard);
-        let mut map = self.writers.lock().unwrap();
 
-        // Return existing sender if alive.
-        if let Some(handle) = map.get(&key)
+        // Lock-free fast path: return existing alive sender.
+        {
+            let map = self.writers.load();
+            if let Some(handle) = map.get(&key)
+                && !handle.tx.is_closed()
+            {
+                return handle.tx.clone();
+            }
+        }
+
+        // Cold path: serialize first-time creation for this `(addr, shard)` and publish new map.
+        let _guard = ColdSpinGuard::lock(&self.create_guard);
+        let current = self.writers.load();
+        if let Some(handle) = current.get(&key)
             && !handle.tx.is_closed()
         {
             return handle.tx.clone();
         }
-        // Channel closed (shouldn't happen unless shutdown) — recreate.
 
         // Create frame- and byte-bounded channel + spawn writer task.
         let (tx, rx, queued_bytes) = DownstreamSender::channel(
@@ -330,7 +364,9 @@ impl DownstreamPool {
         });
 
         let sender = tx.clone();
-        map.insert(key, WriterHandle { tx });
+        let mut next = (**current).clone();
+        next.insert(key, WriterHandle { tx });
+        self.writers.store(Arc::new(next));
         info!("created downstream channel for secondary at {addr} (shard={shard})");
         sender
     }
@@ -607,8 +643,8 @@ async fn downstream_reader_inline(
                         warn!("received watermark for unknown stream {:?}", stream_id);
                         continue;
                     };
-                    let role = stream.role_state();
-                    let Some(replica) = role.primary_replica_at(epoch) else {
+                    let view = stream.view();
+                    let Some(replica) = view.primary_replica_at(epoch) else {
                         warn!(
                             "ignoring stale watermark update from {addr}: stream={stream_id}, epoch={epoch}",
                         );
@@ -694,7 +730,7 @@ mod tests {
         // Streams 1 and 5 share shard 1 (same channel); stream 2 uses shard 2.
         assert!(tx1.same_channel(&tx5));
         assert!(!tx1.same_channel(&tx2));
-        assert_eq!(pool.writers.lock().unwrap().len(), 2);
+        assert_eq!(pool.writers.load().len(), 2);
 
         pool.shutdown();
     }

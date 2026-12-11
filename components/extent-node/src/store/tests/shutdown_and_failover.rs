@@ -662,7 +662,9 @@ async fn shutdown_seals_fenced_but_still_active_rf1_extent_and_rejects_late_prep
     assert!(rej.is_error_response());
 
     // Post-ingress RF=1 shutdown seal MUST still seal the fenced-but-Active extent.
-    let updates = store.seal_standalone_s3_active_extents_for_shutdown_updates();
+    let updates = store
+        .seal_standalone_s3_active_extents_for_shutdown_updates()
+        .await;
     assert_eq!(updates.len(), 1);
     match &updates[0] {
         ExtentUpdate::Sealed {

@@ -15,8 +15,8 @@ use common::types::{Epoch, ExtentId, StorageClass, StreamId};
 use log::{error, warn};
 
 use crate::s3_flusher::FlushRequest;
-use crate::store::{ExtentNodeStore, ExtentUpdate};
-use crate::stream::SealOutcome;
+use crate::store::{ExtentNodeStore, ExtentUpdate, StreamOps};
+use crate::stream::{SealOutcome, Stream, StreamWriterState};
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -89,18 +89,16 @@ impl ExtentNodeStore {
             if stream.storage_class() != StorageClass::S3 {
                 continue;
             }
-            let role = stream.role_state();
-            let current_epoch_standalone = role
-                .primary_replica_at(role.epoch)
+            let view = stream.view();
+            let current_epoch_standalone = view
+                .primary_replica_at(view.epoch)
                 .is_some_and(|r| r.is_standalone());
             let promoted =
                 stream.promote_pending_seal_flushes_for_shutdown(current_epoch_standalone);
             for (eid, start_offset, end_offset, min_ts, max_ts, ext_epoch) in promoted {
-                let ps = stream.encode_producer_state_snapshot(
-                    Some(end_offset),
-                    crate::producer_state::unix_now_ms(),
-                    self.producer_id_expiration_ms,
-                );
+                let ps = stream
+                    .cached_sealed_producer_state(eid, end_offset)
+                    .flatten();
                 updates.push(sealed_only_update(
                     *stream_id,
                     eid,
@@ -116,50 +114,133 @@ impl ExtentNodeStore {
         updates
     }
 
+    pub(crate) fn execute_shutdown_seal_standalone(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        epoch: Epoch,
+    ) -> (SealOutcome, Option<bytes::Bytes>) {
+        let view = stream.view();
+        if view
+            .primary_replica_at(epoch)
+            .is_none_or(|r| !r.is_standalone())
+        {
+            return (SealOutcome::Skipped, None);
+        }
+        let outcome =
+            stream.seal_active_only_with_state(state, None, false, self.producer_id_expiration_ms);
+        if let SealOutcome::SealedOnly {
+            sealed_extent_id,
+            end_offset,
+            ..
+        } = &outcome
+        {
+            stream.mark_extent_quorum_sealed(*sealed_extent_id);
+            // Authorize local S3 upload unconditionally (P1-1) so Step 6
+            // always uploads acknowledged data even if SM is unreachable or
+            // rejects `UpdateExtentSealed`. Do NOT falsely set
+            // `FLAG_SM_SEAL_ACKED` when `update_tx` is present.
+            stream.mark_extent_flush_authorized(*sealed_extent_id);
+            if self.update_tx.is_none() {
+                stream.mark_extent_sm_seal_acked(*sealed_extent_id);
+            }
+            let ps = stream.encode_producer_state_snapshot_with_state(
+                state,
+                Some(*end_offset),
+                crate::producer_state::unix_now_ms(),
+                self.producer_id_expiration_ms,
+            );
+            (outcome, ps)
+        } else {
+            (outcome, None)
+        }
+    }
+
+    pub(crate) fn execute_shutdown_seal_replicated(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        epoch: Epoch,
+        target_end: u64,
+    ) -> (SealOutcome, bool, Option<bytes::Bytes>) {
+        let view = stream.view();
+        if view.is_epoch_sealed(epoch)
+            || self.is_epoch_sealed(stream.id, epoch)
+            || view
+                .primary_replica_at(epoch)
+                .is_none_or(|r| r.is_standalone())
+        {
+            return (SealOutcome::Skipped, false, None);
+        }
+        let (outcome, full_match) = stream.seal_active_only_at_offset_with_state(
+            state,
+            target_end,
+            self.producer_id_expiration_ms,
+        );
+        if let SealOutcome::SealedOnly {
+            sealed_extent_id,
+            start_offset,
+            end_offset,
+            ..
+        } = &outcome
+        {
+            stream.mark_extent_quorum_sealed(*sealed_extent_id);
+            if end_offset > start_offset {
+                stream.mark_extent_flush_authorized(*sealed_extent_id);
+            }
+            if self.update_tx.is_none() {
+                stream.mark_extent_sm_seal_acked(*sealed_extent_id);
+            }
+            let ps = stream.encode_producer_state_snapshot_with_state(
+                state,
+                Some(*end_offset),
+                crate::producer_state::unix_now_ms(),
+                self.producer_id_expiration_ms,
+            );
+            (outcome, full_match, ps)
+        } else {
+            (outcome, full_match, None)
+        }
+    }
+
     /// Locally seal all non-empty standalone (`RF = 1`) `StorageClass::S3` Primary
     /// active extents on graceful shutdown (`CARBON-004` + R2-1) — including any
     /// standalone RF=1 active extent whose epoch was fenced by an interrupted
     /// Phase 1 Prepare before ingress closed — and return their `ExtentUpdate::Sealed`
     /// notifications for backpressure-aware delivery to SM.
-    pub fn seal_standalone_s3_active_extents_for_shutdown_updates(&self) -> Vec<ExtentUpdate> {
+    pub async fn seal_standalone_s3_active_extents_for_shutdown_updates(
+        &self,
+    ) -> Vec<ExtentUpdate> {
         if self.flush_tx.is_none() {
             return Vec::new();
         }
-        let candidates: Vec<(StreamId, Epoch)> = {
+        let candidates: Vec<(StreamId, Epoch, std::sync::Arc<Stream>)> = {
             let guard = self.streams.pin();
             guard
                 .iter()
                 .filter_map(|(stream_id, stream)| {
-                    let role = stream.role_state();
-                    let epoch = role.epoch;
-                    let replica = role.primary_replica_at(epoch)?;
+                    let view = stream.view();
+                    let epoch = view.epoch;
+                    let replica = view.primary_replica_at(epoch)?;
                     if !replica.is_standalone() || stream.storage_class() != StorageClass::S3 {
                         return None;
                     }
                     stream
                         .has_non_empty_mutable_extent_at_epoch(epoch)
-                        .then_some((*stream_id, epoch))
+                        .then(|| (*stream_id, epoch, std::sync::Arc::clone(stream)))
                 })
                 .collect()
         };
 
         let mut updates = Vec::new();
-        for (stream_id, epoch) in candidates {
-            let outcome = {
-                if let Some(stream) = self.streams.pin().get(&stream_id) {
-                    if stream
-                        .role_state()
-                        .primary_replica_at(epoch)
-                        .is_none_or(|r| !r.is_standalone())
-                    {
-                        SealOutcome::Skipped
-                    } else {
-                        stream.seal_active_only()
-                    }
-                } else {
-                    SealOutcome::Skipped
-                }
-            };
+        for (stream_id, epoch, stream) in candidates {
+            let (outcome, ps) = self
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| self.execute_shutdown_seal_standalone(&stream, state, epoch),
+                    |reply| StreamOps::ShutdownSealStandalone { epoch, reply },
+                )
+                .await;
             if let SealOutcome::SealedOnly {
                 sealed_extent_id,
                 start_offset,
@@ -170,24 +251,6 @@ impl ExtentNodeStore {
                 ..
             } = outcome
             {
-                let ps = if let Some(stream) = self.streams.pin().get(&stream_id) {
-                    stream.mark_extent_quorum_sealed(sealed_extent_id);
-                    // Authorize local S3 upload unconditionally (P1-1) so Step 6
-                    // always uploads acknowledged data even if SM is unreachable or
-                    // rejects `UpdateExtentSealed`. Do NOT falsely set
-                    // `FLAG_SM_SEAL_ACKED` when `update_tx` is present.
-                    stream.mark_extent_flush_authorized(sealed_extent_id);
-                    if self.update_tx.is_none() {
-                        stream.mark_extent_sm_seal_acked(sealed_extent_id);
-                    }
-                    stream.encode_producer_state_snapshot(
-                        Some(end_offset),
-                        crate::producer_state::unix_now_ms(),
-                        self.producer_id_expiration_ms,
-                    )
-                } else {
-                    None
-                };
                 updates.push(sealed_only_update(
                     stream_id,
                     sealed_extent_id,
@@ -203,11 +266,13 @@ impl ExtentNodeStore {
         updates
     }
 
-    /// Synchronous convenience wrapper over
+    /// Convenience wrapper over
     /// [`Self::seal_standalone_s3_active_extents_for_shutdown_updates`] that best-effort
     /// enqueues updates via `try_send` and returns the count sealed.
-    pub fn seal_standalone_s3_active_extents_for_shutdown(&self) -> usize {
-        let updates = self.seal_standalone_s3_active_extents_for_shutdown_updates();
+    pub async fn seal_standalone_s3_active_extents_for_shutdown(&self) -> usize {
+        let updates = self
+            .seal_standalone_s3_active_extents_for_shutdown_updates()
+            .await;
         let count = updates.len();
         if let Some(ref update_tx) = self.update_tx {
             for upd in updates {
@@ -240,15 +305,15 @@ impl ExtentNodeStore {
                 let any_pending = {
                     let guard = self.streams.pin();
                     guard.iter().any(|(stream_id, stream)| {
-                        let role = stream.role_state();
-                        let epoch = role.epoch;
-                        if role.is_epoch_sealed(epoch)
+                        let view = stream.view();
+                        let epoch = view.epoch;
+                        if view.is_epoch_sealed(epoch)
                             || self.is_epoch_sealed(*stream_id, epoch)
                             || stream.storage_class() != StorageClass::S3
                         {
                             return false;
                         }
-                        let Some(replica) = role.primary_replica_at(epoch) else {
+                        let Some(replica) = view.primary_replica_at(epoch) else {
                             return false;
                         };
                         !replica.is_standalone()
@@ -268,94 +333,63 @@ impl ExtentNodeStore {
         // (including 0-record tail extents `[N, N)` left by `TimeBasedFlush` or fresh
         // stream creation so full `N = 2, RF = 2` graceful restarts cleanly transition
         // `[N, N)` to `Flushed` and reopen on restart — P1-2).
-        let candidates: Vec<(StreamId, Epoch)> = {
+        let candidates: Vec<(StreamId, Epoch, std::sync::Arc<Stream>)> = {
             let guard = self.streams.pin();
             guard
                 .iter()
                 .filter_map(|(stream_id, stream)| {
-                    let role = stream.role_state();
-                    let epoch = role.epoch;
-                    if role.is_epoch_sealed(epoch)
+                    let view = stream.view();
+                    let epoch = view.epoch;
+                    if view.is_epoch_sealed(epoch)
                         || self.is_epoch_sealed(*stream_id, epoch)
                         || stream.storage_class() != StorageClass::S3
                     {
                         return None;
                     }
-                    let replica = role.primary_replica_at(epoch)?;
+                    let replica = view.primary_replica_at(epoch)?;
                     if replica.is_standalone() {
                         return None;
                     }
                     stream
                         .mutable_extent_bounds_at_epoch(epoch)
-                        .map(|_| (*stream_id, epoch))
+                        .map(|_| (*stream_id, epoch, std::sync::Arc::clone(stream)))
                 })
                 .collect()
         };
 
         let mut updates = Vec::new();
-        for (stream_id, epoch) in candidates {
-            let (sealed_outcome, crc_finalized) = {
-                if let Some(stream) = self.streams.pin().get(&stream_id) {
-                    let role = stream.role_state();
-                    if role.is_epoch_sealed(epoch)
-                        || self.is_epoch_sealed(stream_id, epoch)
-                        || role
-                            .primary_replica_at(epoch)
-                            .is_none_or(|r| r.is_standalone())
-                    {
-                        (SealOutcome::Skipped, false)
-                    } else {
-                        let bounds = stream.mutable_extent_bounds_at_epoch(epoch);
-                        let committed = stream
-                            .ack_queue()
-                            .and_then(|aq| aq.committed_end_offset(epoch));
-                        let target_end = match (bounds, committed) {
-                            (Some((start_offset, next_offset)), Some(committed_end))
-                                if next_offset > start_offset && committed_end > start_offset =>
-                            {
-                                Some(committed_end.clamp(start_offset, next_offset))
-                            }
-                            (Some((start_offset, next_offset)), _)
-                                if next_offset == start_offset =>
-                            {
-                                Some(start_offset)
-                            }
-                            _ => None,
-                        };
-                        if let Some(target_end) = target_end {
-                            let (outcome, full_match) =
-                                stream.seal_active_only_at_offset(target_end);
-                            if let SealOutcome::SealedOnly {
-                                sealed_extent_id,
-                                start_offset,
-                                end_offset,
-                                ..
-                            } = &outcome
-                            {
-                                // Do NOT call `mark_epoch_sealed` here: TCP ingress is
-                                // already closed (no writers can enter), and leaving the
-                                // epoch unfenced locally lets SM's `UpdateExtentAck`
-                                // confirm `FLAG_SM_SEAL_ACKED` when SM is reachable.
-                                // Authorize local S3 upload unconditionally for non-empty
-                                // sealed extents (P1-1) so Step 6 still uploads even when
-                                // SM is unreachable during shutdown.
-                                stream.mark_extent_quorum_sealed(*sealed_extent_id);
-                                if end_offset > start_offset {
-                                    stream.mark_extent_flush_authorized(*sealed_extent_id);
-                                }
-                                if self.update_tx.is_none() {
-                                    stream.mark_extent_sm_seal_acked(*sealed_extent_id);
-                                }
-                            }
-                            (outcome, full_match)
-                        } else {
-                            (SealOutcome::Skipped, false)
-                        }
-                    }
-                } else {
-                    (SealOutcome::Skipped, false)
+        for (stream_id, epoch, stream) in candidates {
+            let bounds = stream.mutable_extent_bounds_at_epoch(epoch);
+            let committed = stream
+                .ack_queue()
+                .and_then(|aq| aq.committed_end_offset(epoch));
+            let target_end = match (bounds, committed) {
+                (Some((start_offset, next_offset)), Some(committed_end))
+                    if next_offset > start_offset && committed_end > start_offset =>
+                {
+                    Some(committed_end.clamp(start_offset, next_offset))
                 }
+                (Some((start_offset, next_offset)), _) if next_offset == start_offset => {
+                    Some(start_offset)
+                }
+                _ => None,
             };
+            let Some(target_end) = target_end else {
+                continue;
+            };
+            let (sealed_outcome, crc_finalized, ps) = self
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| {
+                        self.execute_shutdown_seal_replicated(&stream, state, epoch, target_end)
+                    },
+                    |reply| StreamOps::ShutdownSealReplicated {
+                        epoch,
+                        target_end,
+                        reply,
+                    },
+                )
+                .await;
 
             if let SealOutcome::SealedOnly {
                 sealed_extent_id,
@@ -370,13 +404,6 @@ impl ExtentNodeStore {
                     // Send finalized CRC32 to secondaries while downstream is still open.
                     self.send_forward_checksum(stream_id, sealed_extent_id);
                 }
-                let ps = self.streams.pin().get(&stream_id).and_then(|s| {
-                    s.encode_producer_state_snapshot(
-                        Some(end_offset),
-                        crate::producer_state::unix_now_ms(),
-                        self.producer_id_expiration_ms,
-                    )
-                });
                 updates.push(sealed_only_update(
                     stream_id,
                     sealed_extent_id,

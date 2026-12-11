@@ -381,3 +381,49 @@ Profiled at `b4480d8` (including `CARBON-015`, 12-byte monotonic `LogAppendTime`
 | **1 KiB** | **2** | `b4480d8` | `tx1, tx2` | **`70.9k` (`69.2 MB/s`)** | **`69.1k` (`67.5 MB/s`)** | **`907 µs`** | **`1.2 ms`** | **`1.6 ms`** | `10 / 10` (`100%`) | `0` errors; bounded by `tx1→tx2` RTT (`0.29 ms`) |
 | **1 KiB** | **3** | `b4480d8` | `tx1, tx2, tx3` | **`140.4k` (`137.1 MB/s`)** | **`133.8k` (`130.6 MB/s`)** | **`462 µs`** | **`753 µs`** | **`1.0 ms`** | `16 / 16` (`100%`) | `0` errors; ~2× faster vs RF=2 via hedged quorum |
 | **4 KiB** | **3** | `b4480d8` | `tx1, tx2, tx3` | **`52.7k` (`205.8 MB/s`)** | `39.1k` (`152.6 MB/s`) | **`1.2 ms`** | **`5.4 ms`** | **`12.4 ms`** | `30 / 30` (`100%`) | Hits single-flow `tx1→tx2` & local Silo ~163 MiB/s ceiling |
+
+---
+
+## `v0.17.0`–`v0.20.0` Baselines (Superseded by `v0.23.0` Lock-Free Single-Writer Stream Pipeline)
+
+Archived prior to the `v0.23.0` lock-free single-writer stream refactor (`StreamWriterCell` + `ArcSwap<StreamView>` + lock-free `AckQueue` & `DownstreamPool` + contiguous SIMD CRC32 + allocation-time `can_recycle()` arena reuse).
+
+### Micro-Benchmarks (`store_append_single` @ `9a01e1b`)
+
+| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `b4480d8` |
+|-----------|----------------|-----------------:|-----------:|---------------------|
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.68 µs`** | `36.31 MiB/s` | -1.2% faster (`1.70 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.71 µs`** | `142.69 MiB/s` | Parity (`1.71 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`2.00 µs`** | `489.34 MiB/s` | -1.5% faster (`2.03 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`3.53 µs`** | `1.08 GiB/s` | -2.0% faster (`3.60 µs`) |
+
+### Loopback End-to-End (`pipeline_append` @ `f31a094`, `RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
+
+| Benchmark | Payload | Commit | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|--------|----------|---------------------|------|-----|-----|-------|------------|
+| `pipeline_append` (`4×16`) | **1 KiB** | `f31a094` | 15s | **`370,158 ops/s`** (`361.5 MB/s` steady; `353.5k` 30s re-test) | **`373.5k`** (`364.8 MB/s`) | `156–159 µs` steady | `245–249 µs` steady | `283–288 µs` | `426–473 µs` (`1.4 ms` overall) |
+| `pipeline_append` (`4×16`) | **4 KiB** | `f31a094` | 20s | **`184,158 ops/s`** (`719.4 MB/s` steady) | **`185.0k`** (`722.8 MB/s`) | `331–333 µs` steady | `450–461 µs` steady | `496–515 µs` | `847–970 µs` |
+
+### 3-Node Cross-AZ Kafka `RF=3` S3 Matrix (`v0.18.0`, Local Silo S3 per Host vs. Shared Silo on `tx1`, 25s/case)
+
+| Case (`RF=3`, `StorageClass::S3`) | Mode / Topology | Payload / `batch.size` / Codec | Role | Local Silo rec/s (MB/s) | Avg / p50 / p99 | p99.9 | E2E Avg / p50 / p99 | Epochs / S3 Flushed | Shared Silo on `tx1` Comparison |
+|---|---|---|---|---:|---|---:|---|---|---|
+| **1. Unbatched Produce** | `produce` (`4p`, `pipe=16`) | `1 KiB` / `1 B` / `none` | Produce | **`48,518`** (`47.38 MB/s`) | `1.1 ms` / `1.1 ms` / `2.1 ms` | `5.1 ms` | — | `1` / `10/10` | `40,470` (`39.5 MB/s`), `1.4 ms` avg |
+| **2. Batched Produce** | `produce` (`4p`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce | **`102,460`** (`100.06 MB/s`) | `9.9 ms` / `8.4 ms` / `20.4 ms` | `216.3 ms` | — | `3` / `19/19` | `106,927` (`104.4 MB/s`), `6` epochs |
+| **3. Balanced `both` (`none`)** | `both` (`1p + 1c`, `pipe=64`) | `1 KiB` / `16 KiB` / `none` | Produce | **`52,095`** (`50.87 MB/s`) | `1.2 ms` / `1.1 ms` / `1.6 ms` | `4.2 ms` | — | `1` / `10/10` | `84,337` (`82.4 MB/s`), `671 µs` avg, E2E `991 µs` avg |
+| | | | Consume | **`52,093`** (`50.87 MB/s`) | `1.0 ms` / `1.0 ms` / `1.4 ms` | `3.8 ms` | `2.1 ms` / `2.1 ms` / `3.0 ms` (`1.30M`) | | |
+| **4. High-Load `both` (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `none` | Produce / Consume | `~65.8k` / `~65.5k` (`64 MB/s` @ 5s) | `14.7 ms` / `6.9 ms` / `218 ms` | `222 ms` | `62.3 ms` / `289 ms` (5s) | `1` / `11/11` | `64.1k` / `36.0k` lagging, `4 → 1` epochs |
+| **5. Batched `both` (`lz4`)** | `both` (`4p + 1c`, `pipe=256`) | `1 KiB` / `16 KiB` / `lz4` | Produce | **`767,850`** (`749.85 MB/s`) | `1.0 ms` / `993 µs` / `2.2 ms` | `6.7 ms` | — | `1` / `6/6` | `862,757` (`842.5 MB/s`), `844 µs` avg |
+| | | | Consume | **`767,707`** (`749.71 MB/s`) | `2.8 ms` / `2.4 ms` / `6.5 ms` | `9.2 ms` | `7.5 ms` / `5.7 ms` / `21.8 ms` (`19.19M`) | | |
+| **6. Batched 4 KiB (`none`)** | `both` (`4p + 1c`, `pipe=256`) | `4 KiB` / `64 KiB` / `none` | Produce | `20,405` (`79.71 MB/s`) | `49.7 ms` / `20.9 ms` / `397.8 ms` | `685.6 ms` | — | `5` / `26/26` | `19,943` (`77.9 MB/s`), E2E avg `6.21 s → 3.56 s` |
+| | | | Consume | `11,612` (`45.36 MB/s`) | `11.8 ms` / `10.5 ms` / `32.2 ms` | `47.1 ms` | `3.56 s` / `2.67 s` / `10.69 s` | | |
+| **7a. Sequential Scan (`none`)** | `consume` (`1c`, Case 3 data) | `1 KiB` / `16 KiB` / `none` | Consume | **`153,415`** (`149.82 MB/s`) | `6.2 ms` / `6.2 ms` / `7.3 ms` | `33.2 ms` | — *(hot + local S3)* | — | `101,210` (`98.8 MB/s`), `9.5 ms` avg |
+| **7b. Sequential Scan (`lz4`)** | `consume` (`1c`, Case 5 data) | `1 KiB` / `16 KiB` / `lz4` | Consume | **`1,059,325`** (`1,034.50 MB/s` uncomp.) | `3.5 ms` / `3.2 ms` / `8.7 ms` | `22.6 ms` | — *(hot + local S3)* | — | `1,083,885` (`1,058.5 MB/s` uncomp.), `3.4 ms` avg |
+
+### 3-Node Multi-Partition Cells Superseded in Section 9 (`v0.20.0`, OceanBase CE `4.3.5.2`, 20s/cell)
+
+| Cell | Produce rec/s (MB/s) | Produce `avg / p50 / p99` | Consume rec/s (`poll avg / p99`) | E2E `avg / p50 / p99` | Errors |
+|---|---:|---|---|---|---|
+| `RF=2, 10 × 1` | `268,059` (`261.8 MB/s`) | `14.9 / 13.7 / 41.2 ms` | `268,052` (`1.6 / 5.2 ms`) | `28.3 / 15.5 / 365.3 ms` | `0` |
+| `RF=3, 1 × 1` | `62,029` (`60.6 MB/s`) | `16.2 / 14.3 / 42.1 ms` | `61,995` (`5.4 / 17.3 ms`) | `27.4 / 23.6 / 81.9 ms` | `0` |
+| `RF=3, 1 × 10` | `148,367` (`144.9 MB/s`) | `27.2 / 13.5 / 278.3 ms` | `148,326` (`3.2 / 26.3 ms`) | `97.5 / 18.0 / 893.4 ms` | `75` |

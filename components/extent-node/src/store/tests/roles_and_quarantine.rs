@@ -88,8 +88,8 @@ async fn mixed_epoch_batch_validates_each_frame() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(1));
 }
 
-#[test]
-fn replication_gap_quarantines_secondary_until_new_epoch() {
+#[tokio::test]
+async fn replication_gap_quarantines_secondary_until_new_epoch() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(49);
     let reg = register_secondary_extent_sync(
@@ -116,27 +116,30 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
                 },
                 Some(Bytes::from_static(b"gap")),
             ))
+            .await
             .is_none()
     );
 
     // A successor in the same epoch must not let the gapped replica rejoin.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(41),
-            epoch: Epoch(7),
-            start_offset: Offset(3),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id,
+                extent_id: ExtentId(41),
+                epoch: Epoch(7),
+                start_offset: Offset(3),
+                extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                cache_extents: DEFAULT_CACHE_EXTENTS,
+                min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
+                extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
     {
         let streams = store.streams.pin();
         assert!(
@@ -168,8 +171,8 @@ fn replication_gap_quarantines_secondary_until_new_epoch() {
     );
 }
 
-#[test]
-fn same_epoch_successor_rejects_missing_predecessor_tail() {
+#[tokio::test]
+async fn same_epoch_successor_rejects_missing_predecessor_tail() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(51);
     let reg = register_secondary_extent_sync(
@@ -196,27 +199,30 @@ fn same_epoch_successor_rejects_missing_predecessor_tail() {
                 },
                 Some(Bytes::from_static(b"only-prefix")),
             ))
+            .await
             .is_some()
     );
 
     // start_offset 2 proves offset 1 was committed on the Primary but absent here.
-    store.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id,
-            extent_id: ExtentId(51),
-            epoch: Epoch(7),
-            start_offset: Offset(2),
-            extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            cache_extents: DEFAULT_CACHE_EXTENTS,
-            min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
-            max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
-            extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id,
+                extent_id: ExtentId(51),
+                epoch: Epoch(7),
+                start_offset: Offset(2),
+                extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                cache_extents: DEFAULT_CACHE_EXTENTS,
+                min_extent_capacity: DEFAULT_MIN_EXTENT_CAPACITY,
+                max_extent_capacity: DEFAULT_MAX_EXTENT_CAPACITY,
+                extent_growth_factor: DEFAULT_EXTENT_GROWTH_FACTOR,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
 
     assert!(store.forwarding_quarantined(stream_id, Epoch(7)));
     let streams = store.streams.pin();
@@ -392,21 +398,12 @@ async fn primary_append_defers_and_broadcasts() {
     let aq = stream.ack_queue().expect("Primary should have AckQueue");
 
     // PendingAck should be in the ack_queue.
-    {
-        let mut inner = aq.lock_inner();
-        inner.receive_pending();
-        assert_eq!(inner.pending.len(), 1);
-        assert_eq!(inner.pending[0].assigned_offset, 0);
-        // RF=3 requires 1 secondary ACK.
-        assert_eq!(inner.required_acks, 1);
-    }
+    assert_eq!(aq.pending_len_for_test(), 1);
+    // RF=3 requires 1 secondary ACK.
+    assert_eq!(aq.required_acks(), 1);
 
     // Simulate watermark from first secondary (quorum met with 1 ACK for RF=3).
-    {
-        let mut inner = aq.lock_inner();
-        inner.update_watermark(0, ExtentId(50), 0);
-        inner.drain_quorum();
-    }
+    aq.update_watermark(Epoch(0), ExtentId(50), 0, 0);
 
     // The client response channel should now have the AppendAck.
     let ack = resp_rx.try_recv().unwrap();
@@ -546,11 +543,7 @@ async fn cumulative_ack_drains_multiple_pending() {
     }
 
     // Single cumulative ACK at offset 2 from one secondary.
-    let mut inner = ack_queue.lock_inner();
-    inner.receive_pending();
-    inner.update_watermark(0, ExtentId(0), 2);
-    inner.drain_quorum();
-    drop(inner);
+    ack_queue.update_watermark(Epoch(0), ExtentId(0), 0, 2);
 
     // All 3 should be drained.
     let ack0 = resp_rx.try_recv().unwrap();
@@ -565,21 +558,20 @@ async fn cumulative_ack_drains_multiple_pending() {
 #[tokio::test]
 async fn quorum_offset_with_multiple_secondaries() {
     let aq = AckQueue::new(2); // RF=4: need 2 secondary ACKs
-    let mut inner = aq.lock_inner();
 
     // Only 1 secondary has reported — not enough for quorum.
-    inner.update_watermark(0, ExtentId(0), 5);
-    assert!(inner.quorum_offset().is_none());
+    aq.update_watermark(Epoch(0), ExtentId(0), 0, 5);
+    assert!(aq.quorum_offset().is_none());
 
     // Second secondary reports — now we have quorum.
-    inner.update_watermark(1, ExtentId(0), 3);
+    aq.update_watermark(Epoch(0), ExtentId(0), 1, 3);
     // quorum_offset = min of top-2 = 3
-    assert_eq!(inner.quorum_offset(), Some(3));
+    assert_eq!(aq.quorum_offset(), Some(3));
 
     // Third secondary reports higher.
-    inner.update_watermark(2, ExtentId(0), 10);
+    aq.update_watermark(Epoch(0), ExtentId(0), 2, 10);
     // top-2 descending: [10, 5], so quorum_offset = 5
-    assert_eq!(inner.quorum_offset(), Some(5));
+    assert_eq!(aq.quorum_offset(), Some(5));
 }
 
 #[tokio::test]
@@ -625,9 +617,8 @@ async fn pending_ack_timeout() {
     });
 
     // No quorum (no secondary has acked), but timeout sweep should fire.
-    let mut inner = ack_queue.lock_inner();
-    inner.receive_pending();
-    inner.drain_quorum();
+    let (expired, remaining) = ack_queue.drain_quorum_for_test();
+    assert_eq!(expired, 1);
 
     // First PendingAck should have been expired with an error.
     let err_frame = resp_rx.try_recv().unwrap();
@@ -637,8 +628,7 @@ async fn pending_ack_timeout() {
 
     // Second PendingAck should still be pending (not expired).
     assert!(resp_rx.try_recv().is_err());
-    assert_eq!(inner.pending.len(), 1);
-    assert_eq!(inner.pending[0].request_id, 43);
+    assert_eq!(remaining, 1);
 }
 
 // ── Concurrent multi-stream benchmark ────────────────────────────────────

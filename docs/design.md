@@ -241,22 +241,22 @@ lake-stream/                           (Workspace root)
     ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client)
     │   └── src/
     │       ├── lib.rs                 -- run(): Extent Node bootstrap, heartbeat to Stream Manager
-    │       ├── extent.rs & extent/    -- Split Extent (lock-free Sync reader) + !Sync ExtentWriter (zero Mutex), SparseExtentIndex, and encapsulated unsafe arena.rs
-    │       ├── stream.rs & stream/    -- Stream: decoupled StreamWriters (Mutex) + StreamInner (RwLock), extent pool recycling, seal-and-new
+    │       ├── extent.rs & extent/    -- Split Extent (lock-free Sync reader) + !Sync ExtentWriter (zero Mutex), write.rs, replicate.rs, SparseExtentIndex, and encapsulated unsafe arena.rs
+    │       ├── stream.rs & stream/    -- Stream: lock-free single-writer StreamWriterCell (pipeline.rs) + unified ArcSwap<StreamView>, extent pool recycling, seal-and-new
     │       ├── metrics.rs             -- Prometheus & OTLP metrics + HTTP /healthz, /readyz, /metrics server
     │       ├── store/                 -- ExtentNodeStore: split into focused submodules
     │       │   ├── mod.rs             -- ExtentNodeStore struct, construction, accessors, RequestHandler dispatch
-    │       │   ├── types.rs           -- ExtentUpdate, ReplicaInfo, AppendJob
-    │       │   ├── append.rs          -- Write/append path, pipelined group commit, seal_and_create
-    │       │   ├── forward.rs         -- Replication receive: Forward, ForwardBatch, ForwardInitExtent, ForwardChecksum, ForwardFlushed
+    │       │   ├── types.rs           -- ExtentUpdate, ReplicaInfo, StreamJob, StreamOps
+    │       │   ├── append.rs & append/ -- Write/append path, pipelined group commit (drain.rs), rollover.rs, raw_batch.rs, append_batch_inner.rs, split_batch.rs
+    │       │   ├── forward.rs         -- Async single-writer replication receive: Forward, ForwardBatch, ForwardInitExtent, ForwardChecksum, ForwardFlushed
     │       │   ├── register.rs        -- RegisterExtent handler (SM → EN)
-    │       │   ├── read.rs            -- Read (hot memory + S3 cold fallback), QueryOffset, and LookupTimestamp handlers
-    │       │   ├── seal.rs            -- Seal, ReportExtents, FlushExtent, build_seal_predecessor_payload
-    │       │   ├── shutdown.rs        -- SIGTERM self-isolation, quorum-safe local seal, and S3 flush drain
-    │       │   └── tests.rs           -- Unit tests for store operations
+    │       │   ├── read.rs            -- Lock-free StreamView Read (hot memory + S3 cold fallback), QueryOffset, and LookupTimestamp handlers
+    │       │   ├── seal.rs            -- Seal, ReportExtents, FlushExtent, DeleteStream, build_seal_predecessor_payload
+    │       │   ├── shutdown.rs        -- SIGTERM self-isolation, quorum-safe local seal via StreamOps, and S3 flush drain
+    │       │   └── tests/             -- Unit tests for store operations
     │       ├── stream_manager_client.rs -- StreamManagerClient: RAII heartbeat + ordered request-response UpdateExtent* RPCs (with UpdateExtentAck retry & shutdown barrier)
-    │       ├── downstream.rs          -- DownstreamPool: sharded per-node-addr TCP for broadcast forwarding & off-lock PendingSealBarrier completion
-    │       ├── ack_queue.rs           -- AckQueue: per-stream quorum tracking (lives on Stream via OnceLock), PendingAck, PendingSealBarrier, timeout expiry
+    │       ├── downstream.rs          -- DownstreamPool: ArcSwap-backed sharded per-node-addr TCP for broadcast forwarding & off-lock PendingSealBarrier completion
+    │       ├── ack_queue.rs & ack_queue/ -- Lock-free AckQueue: atomic per-secondary watermarks & quorum_offset + flat-combining consumer drainer, PendingAck, PendingSealBarrier, timeout expiry
     │       ├── s3.rs                  -- S3Client: object_store wrapper (S3/COS/MinIO, GCS, Azure, file, memory) with range/suffix reads and multipart upload
     │       ├── s3_codec.rs            -- S3 extent file codec (v4 SST): byte-targeted Data Blocks + dual sparse indices + 128B footer
     │       ├── s3_flusher.rs          -- Background S3 flusher: uploads sealed extents (indefinite retry, S3 HEAD dedup on retry), handles DR flush from SM, notifies SM on completion
@@ -318,8 +318,8 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `bytes` | Zero-copy byte buffers for broadcast replication forwarding |
 | `object_store` | Unified cloud/local object storage client (AWS S3/COS/MinIO, GCS, Azure Blob, local FS, memory) |
 | `sqlx` | Async MySQL client for Stream Manager metadata |
-| `papaya` | Lock-free epoch-reclaimed concurrent `HashMap` for `ExtentNodeStore` streams & replicas |
-| `parking_lot` | Low-overhead RwLock / Mutex for `Stream` internals, `AckQueue`, client pending map, and S3 read cache |
+| `papaya` | Lock-free epoch-reclaimed concurrent `HashMap` for `ExtentNodeStore` streams, `forward_quarantine`, and `sealed_epochs` |
+| `parking_lot` | Low-overhead Mutex for cold `ExtentNodeStore::control_lock`, client pending map, metrics, and S3 read cache (zero `Mutex`/`RwLock` on `Stream`, `AckQueue`, or `DownstreamPool` hot paths) |
 | `lru` | O(1) bounded LRU cache backing `S3ReadCache` headers and decompressed chunks |
 | `fastant` | Low-overhead TSC monotonic clock for `AckQueue` timeouts and `fastrace` spans |
 | `tokio-util` | Codec framework for TCP frame decoding (`FramedRead`) |
@@ -332,7 +332,7 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `zstd` | Zstandard compression for S3 extent chunks |
 | `lz4` | LZ4 compression for S3 extent chunks (alternative to zstd) |
 | `kafka-protocol` + `crc32c` | Kafka TCP wire protocol framing and hardware-accelerated `RecordBatch v2` CRC32C validation/patching |
-| `arc-swap` + `sha2` | Lock-free `AdaptiveTrieGeneralization` RAM snapshots and deterministic 64-bit route hashing |
+| `arc-swap` + `sha2` | Lock-free `StreamView` snapshots, `DownstreamPool` shard map, `ExtentShared::sealed_producer_state`, `AdaptiveTrieGeneralization` RAM snapshots, and deterministic 64-bit route hashing |
 
 ## Replication: Broadcast Replication
 
@@ -411,57 +411,59 @@ Extent Arena (pre-allocated contiguous buffer, configurable size):
   committed_bytes  : AtomicU64 — byte position up to which all entries are fully written
   limit_offset     : AtomicU64 — sealed exclusive logical end offset (LIMIT_OPEN = u64::MAX)
 
-Stream-level (not per-extent):
-  in_flight       : AtomicU64 — leader election counter (0 = idle)
-  job_tx/job_rx   : crossbeam unbounded channel for follower delegation
+Stream-level (not per-extent, zero Mutex / RwLock):
+  StreamWriterCell : in_flight (AtomicU64) + UnsafeCell<StreamWriterState>
+                     gated by LeaderGuard / OwnedLeaderGuard (owns ExtentWriter Vec,
+                     extent_pool, ProducerStateTable, and mutable lifecycle metadata)
+  admin_tx/admin_rx: priority channel for control & housekeeping StreamOps
+                     (SealPrepare, SealCommit, RegisterExtent, Delete, InstallStandby,
+                      MarkExtentFlushed, ResumeDeferredSuccessor, EvictExpiredFlushed, ShutdownSeal*)
+  job_tx/job_rx    : FIFO crossbeam channel for PrimaryAppend & SecondaryForward delegation
+  view             : ArcSwap<StreamView> — unified immutable snapshot for zero-RMW reads
 ```
 
-#### Append Path (Stream-Level Pipelined Group Commit)
+#### Append & Single-Writer Pipeline Path (Stream-Level Pipelined Group Commit)
 
 ```
-Writer A arrives at stream: in_flight.fetch_add(1) → prev=0 → LEADER
-  ├─ try_append_active(payload_A)
-  │   ├─ append_entry on active extent → OK
-  │   └─ return (AppendResult, extent_id)
-  ├─ broadcast Forward (if RF≥2) or send AppendAck (if RF=1)
-  ├─ in_flight.fetch_sub(1) → remaining=3 → drain batch
+Mutator A arrives at stream: in_flight.fetch_add(1) → prev=0 → LEADER (holds LeaderGuard)
+  ├─ access &mut StreamWriterState directly (zero Mutex, zero RwLock)
+  ├─ try_append_active / replicate_as_secondary / execute StreamOp inline (zero oneshot alloc)
+  ├─ broadcast Forward / ForwardBatch (if RF≥2 Primary) or send AppendAck (if RF=1)
+  ├─ in_flight.fetch_sub(1) → remaining=3 → drain loop
   │
-  │  Writer B arrives: in_flight.fetch_add(1) → prev=1 → FOLLOWER
-  │  ├─ push AppendJob to stream.job_tx
-  │  └─ return None (deferred)
+  │  Writer B / Forward F arrives: in_flight.fetch_add(1) → prev=1 → FOLLOWER
+  │  ├─ push StreamJob::{Append, Forward} to stream.job_tx
+  │  └─ return None (deferred) or await oneshot
   │
-  │  Writer C arrives: in_flight.fetch_add(1) → prev=2 → FOLLOWER
-  │  ├─ push AppendJob to stream.job_tx
-  │  └─ return None (deferred)
+  │  Control/Housekeeping Op C arrives: in_flight.fetch_add(1) → prev=2 → FOLLOWER
+  │  ├─ push StreamOps to stream.admin_tx (drained with priority ahead of job_rx)
+  │  └─ await oneshot (or fire-and-forget for InstallStandby)
   │
-  └─ drain loop:
-     ├─ recv jobs [B, C] from stream.job_rx
-     ├─ try_append_active(payload_B) → ExtentFull!
-     │   ├─ seal current extent, create_next_extent()
-     │   ├─ retry append on new extent → OK
-     │   └─ return (AppendResult, new_extent_id, SealNotification)
-     ├─ send Forward for B with new_extent_id
-     ├─ try_append_active(payload_C) → OK (on new extent)
-     ├─ send Forward for C with new_extent_id
-     ├─ in_flight.fetch_sub(2) → remaining=0 → done
+  └─ drain loop (while LeaderGuard held):
+     ├─ drain priority admin_rx first (SealPrepare fences ahead of queued data jobs)
+     ├─ batch contiguous single-Append jobs into DeferredAppendBatch (one SIMD CRC32 pass
+     │  in publish_deferred + one coalesced zero-copy ForwardBatch)
+     ├─ handle ExtentFull inline: evict + publish_view (releasing old StreamView clone) →
+     │  check can_recycle() at allocation time in take_or_alloc_extent → retry on new extent
+     ├─ in_flight.fetch_sub(batch_size) → remaining=0 → release LeaderGuard & done
      └─ break
 ```
 
 Detailed steps:
 
-1. **Stream-level leader election**: `stream.in_flight.fetch_add(1, Acquire)`. If `prev == 0`, the thread is the **active writer** for the entire stream (fast path). If `prev > 0`, an active writer exists — push `AppendJob` to the stream's channel and return immediately (slow path).
+1. **Stream-level leader election (`StreamWriterCell`)**: `stream.in_flight.fetch_add(1, Acquire)`. If `prev == 0`, the caller acquires an exclusive `LeaderGuard` (`&mut StreamWriterState`, zero `Mutex`/`RwLock`, with a debug-mode `AtomicBool` exclusivity assertion and async-cancellation `Drop` drain recovery). If `prev > 0`, an active leader already owns `StreamWriterState` — data jobs (`PrimaryAppend`, `SecondaryForward`) push onto FIFO `job_tx`, and control/housekeeping ops (`StreamOps`) push onto priority `admin_tx` and return immediately.
 
-2. **Single-writer append** (`with_mutable_extent` / `try_append_active` → `ExtentWriter::append_entry` / `append_entries_batch_prevalidated`): `Extent` is structurally split into a lock-free `Clone + Send + Sync` reader (`Extent`) and a unique `!Sync` writer (`ExtentWriter`) owning the incremental `crc32fast::Hasher` with **zero `Mutex` inside `Extent`**. On `Stream`, `StreamWriters` (`parking_lot::Mutex`) lives outside `StreamInner`'s `RwLock` so Primary appends and Secondary replication never take `inner.read()` and never contend with concurrent readers. The writer uses plain `load`/`store` on `write_cursor` and `entry_count`, writes contiguously via `ArenaWriter`, and publishes `committed_bytes` → timestamp bounds → `SparseExtentIndex` → `committed_offset` (`Release`).
+2. **Zero-lock single-writer mutation (`StreamWriterState` → `ExtentWriter`)**: `Extent` is structurally split into a lock-free `Clone + Send + Sync` reader (`Extent`) and a unique `!Sync` writer (`ExtentWriter`) owning the incremental `crc32fast::Hasher` with **zero `Mutex` inside `Extent`**. All per-stream mutable state (`writers: Vec<ExtentWriter>`, `extent_pool`, `producer_state: ProducerStateTable`, and lifecycle metadata) lives exclusively inside `StreamWriterCell`. Writers load `stream.view()` (`ArcSwap<StreamView>`, 0 atomic RMWs) once per request, write directly via `ArenaWriter::write_entry` / `write_stamped_entry` (single-pass PCLMULQDQ SIMD CRC32 on batches and coalesced `DeferredAppendBatch` runs), and publish `committed_bytes` → timestamp bounds → `SparseExtentIndex` → `committed_offset` (`Release`).
 
-3. **Extent-full transition** (inline, within leader's turn): If `append_entry` returns `ExtentFull`, the leader releases `Stream::writers`, calls `seal_and_create_next()` (which acquires `writers -> inner.write()` in strict lock order to seal, recycle or allocate a successor, and publish the new `(Extent, ExtentWriter)` pair), and retries. All within the same leader turn — no re-election, no race. Followers queued during the transition are processed on the new extent.
+3. **Extent-full transition & allocation-time arena recycling** (inline, within leader's turn): If `append_entry` returns `ExtentFull`, the leader executes `seal_and_create_next()` directly on `&mut StreamWriterState` — evicting the oldest eligible extent and swapping `ArcSwap<StreamView>` (`drop(old_view)`) **before** pooling/recycling so `StreamView`'s `Extent` clone is already released, checking `ExtentWriter::can_recycle()` at **allocation time** in `take_or_alloc_extent` (eliminating transient `256 MiB` arena `munmap`/`mmap`/page-fault stalls), and retrying on the new extent within the same leader turn.
 
-4. **Replication / ACK**: After append, the leader checks `ReplicaInfo`:
+4. **Replication / Lock-free `AckQueue`**: After append, the leader inspects `&view.replica`:
    - **RF=1 / standalone / no replica**: Send immediate `AppendAck` via `response_tx`.
-   - **RF≥2 Primary**: Enqueue `PendingAck` in `AckQueue` **first** (so a fast Secondary `Watermark` cannot race ahead of enqueue), then broadcast `Forward` / `ForwardBatch` to all secondaries with the **actual extent_id** the record landed on (may differ from the client's request if transition happened).
+   - **RF≥2 Primary**: Enqueue `PendingAck` in `AckQueue` **first** (so a fast Secondary `Watermark` cannot race ahead of enqueue), then broadcast `Forward` / `ForwardBatch` to all secondaries via `&view.downstream_txs` with the **actual extent_id** the record landed on. `AckQueue` tracks per-secondary progress and `quorum_offset` in wait-free atomics (zero-lock `committed_end_offset` on reads) and drains `PendingAck` / `PendingSealBarrier` via a flat-combining `drainer_in_flight: AtomicU64` + `UnsafeCell<AckQueueConsumer>` (`sweep_expired_nonblocking()` returns immediately if a drainer is active).
 
-5. **Batch drain**: After own append, `in_flight.fetch_sub(1, Release)`. If `remaining > 1`, drain `stream.job_rx` and process each follower's payload through `try_append_active` (which handles extent-full inline). `in_flight.fetch_sub(batch_size, Release)` after each batch. Loop until `remaining ≤ batch_size`.
+5. **Batch drain**: After own work, `in_flight.fetch_sub(1, Release)`. If `remaining > 1`, the leader loops draining priority `admin_rx` first, then coalescing FIFO `job_rx` (`PrimaryAppend` & `SecondaryForward`), calling `in_flight.fetch_sub(drained, Release)` after each batch until `remaining == 0`.
 
-6. **Follower return**: Followers return `None` immediately. Their ACK (or error) is sent via `response_tx` by the leader.
+6. **Follower return**: Followers return `None` immediately (or await `oneshot` for `StreamOps`/contended `Forward`). Their ACK (or error) is sent via `response_tx` by the leader.
 
 #### Atomic Ordering Analysis
 
@@ -505,7 +507,7 @@ See [adaptive-capacity.md](adaptive-capacity.md) for the full scaling model, dec
 
 #### Seal
 
-Sealing sets `limit_offset` atomically. On explicit SM `SealExtentNodePrepare`, the store layer waits for `in_flight == 0` (leader has finished draining), reads the final `committed_offset`, and defers S3 flush until Phase 2 `SealExtentNodeCommit` delivers SM's authoritative offset.
+Sealing sets `limit_offset` atomically. On explicit SM `SealExtentNodePrepare`, `StreamOps::SealPrepare` executes directly inside `stream`'s `in_flight` pipeline (via priority `admin_rx` or inline when idle) with exclusive ownership of `StreamWriterState`, reads the final `committed_offset` and caches any `ProducerStateTable` snapshot on `ExtentShared`, and defers S3 flush until Phase 2 `SealExtentNodeCommit` delivers SM's authoritative offset.
 
 On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`), local rollover remains non-blocking (~20 µs) so hot writes proceed immediately onto the successor extent; however, emitting `UpdateExtentImmutable` to Stream Manager and enqueuing the immutable extent to `s3_flusher` are gated off the hot path by `AckQueue`'s `PendingSealBarrier` until write quorum (`Primary + RF/2 Secondaries`) covers `[start_offset, end_offset)` and SM returns `UpdateExtentAck { epoch_active: true }`. Consequently, every autonomously `Immutable` or `Flushed` extent recorded in MySQL is guaranteed by quorum intersection to exist on surviving Secondaries. When the Primary is unavailable during recovery, Stream Manager derives the recoverable seal offset from Secondary responses using intersecting quorum order statistics.
 
@@ -517,9 +519,9 @@ On autonomous within-epoch seals (`ExtentFull`, `TimeBasedFlush`, `IdleShrink`),
 | No overlap | Single writer advances `write_cursor` — each entry occupies a disjoint region |
 | Read consistency | `committed_bytes` and `committed_offset` advance in-order; readers see a gap-free prefix |
 | Zero-copy reads | Bounded `OwnedArenaSlice` (`[start..end) <= committed_bytes`, isolated in `extent/arena.rs`); never aliases uninitialized tail bytes |
-| Safe arena recycling | `ExtentWriter::can_recycle()` / `reset()` assert `Arc::get_mut` (`Acquire`) on both `ExtentShared` and `ArenaBuffer` before reusing memory |
+| Safe arena recycling | Eviction swaps `ArcSwap<StreamView>` before pooling and checks `ExtentWriter::can_recycle()` at allocation time; `reset()` asserts `Arc::get_mut` (`Acquire`) on both `ExtentShared` and `ArenaBuffer` before reusing memory |
 | S3 flush | Sealed extent entries encoded into byte-targeted v4 SST format; uploaded by Primary (normal) or SM-delegated secondary (DR) |
-| Zero `Mutex` in `Extent` | Compile-time `!Sync` `ExtentWriter` + decoupled `StreamWriters` (`Mutex`) vs. `StreamInner` (`RwLock`) eliminates reader/writer lock contention |
+| Zero per-stream locks | Compile-time `!Sync` `ExtentWriter` + `StreamWriterCell` (`in_flight` + `UnsafeCell<StreamWriterState>`) + `ArcSwap<StreamView>` + lock-free `AckQueue`/`DownstreamPool` eliminate all `Mutex`/`RwLock` synchronization on stream hot paths |
 | Fast random read | 4 KiB byte-sparse `SparseExtentIndex` resolves floor-aligned `offset → byte_pos` in `O(log S)` + `<= 4 KiB` walk (`0` scan steps for >= 4 KiB Kafka `RecordBatch`es) |
 | Scalable under contention | Followers delegate to leader, eliminating cache-line bouncing |
 
@@ -777,7 +779,7 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 
 ### Phase 3: S3 Flush and Read
 - S3 extent codec: v4 RocksDB-style SST format with byte-targeted `128 KiB` Data Blocks, 5-byte block trailers, dual sparse indices (`OffsetIndexBlock` + `TimeIndexBlock`), and a fixed 128-byte EOF footer (`zstd`/`lz4`/`none`)
-- S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents in ~20 µs under `stream.inner.read()`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `object_store` with indefinite retry (exponential backoff capped at 30s, HEAD check on retry to skip if peer already uploaded). Also handles DR flush from SM.
+- S3 Flusher: concurrent background task (`s3_flush_concurrency`, default 4) on Primary snapshots sealed extents lock-free via `stream.view()` (`ArcSwap<StreamView>`) and cached `ExtentShared::sealed_producer_state`, encodes off-lock via `tokio::task::spawn_blocking`, and uploads zero-copy `Bytes` via `object_store` with indefinite retry (exponential backoff capped at 30s, HEAD check on retry to skip if peer already uploaded). Flush completion routes `MarkExtentFlushed` / `ResumeDeferredSuccessor` through `StreamOps`. Also handles DR flush from SM.
 - S3 multipart upload: objects above `s3_multipart_threshold` (default 64 MiB) are split into `s3_multipart_part_size` chunks (default 8 MiB) and uploaded concurrently (up to `s3_multipart_concurrency` parts in flight, default 8). Each part has independent retry with exponential backoff. On failure, uploaded parts are cleaned up via `abort_multipart_upload`.
 - UpdateExtentFlushed RPC: uploader (Primary on normal flush, or Secondary on DR flush) → SM after successful upload (request-response with `UpdateExtentAck`); SM enforces strict `Immutable → Flushed` in MySQL
 - ForwardFlushed RPC: Stream Manager → all alive replicas after committing `UpdateExtentFlushed` in MySQL (request-response with `ForwardFlushedAck` and bounded retries), enabling coordinated memory eviction across all replicas
@@ -793,7 +795,7 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 - **Kafka Protocol (`components/protocol-kafka`)** (see [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md)): Stateless Apache Kafka TCP wire protocol (`ApiVersions` v0–v4, `Metadata` v0–v12, `InitProducerId` v0–v5, `Produce` v3–v12, `Fetch` v4–v13 with `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup, `ListOffsets` v1–v9, `CreateTopics`/`DeleteTopics`/`DescribeConfigs`/`AlterConfigs`/`IncrementalAlterConfigs`, Classic Consumer Groups with MySQL persistence and 1-hop VIP coordinator forwarding, plus reusable `KafkaAdminClient`).
 - **Native Primary `ExtentNode` Idempotent Producer Deduplication** (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)):
   - `ProducerIdAllocator` (`broker_producer_id_block` in MySQL) dispenses monotonic `producer_id >= 1000` in amortized 1,000-ID blocks on any stateless broker pod; `ProduceEnqueueGate` preserves per-connection TCP arrival order onto `StreamClient`'s FIFO writer without blocking 1-RTT pipelining.
-  - Each `Stream` holds a `ProducerStateTable` (`components/common/src/producer_state.rs`, protected by its own uncontended `parking_lot::Mutex` outside `StreamInner`'s `RwLock`) retaining 5 recent batches per producer (`NUM_BATCHES_TO_RETAIN = 5`), modulo-`2^31` sequence wraparound (`i32::MAX -> 0`), KIP-360 client-side epoch bumps with a multi-epoch `prev_epochs` rollback stack, idle TTL + bounded cap eviction, and quorum-gated duplicate ACKs in `AckQueue` under `RF >= 2`.
+  - Each `Stream` owns a `ProducerStateTable` (`components/common/src/producer_state.rs`, directly inside `StreamWriterState` with zero `Mutex` locking, caching sealed snapshots lock-free on `ExtentShared::sealed_producer_state`) retaining 5 recent batches per producer (`NUM_BATCHES_TO_RETAIN = 5`), modulo-`2^31` sequence wraparound (`i32::MAX -> 0`), KIP-360 client-side epoch bumps with a multi-epoch `prev_epochs` rollback stack, idle TTL + bounded cap eviction, and quorum-gated duplicate ACKs in `AckQueue` under `RF >= 2`.
   - Secondaries replicate sequence entries in lockstep via `Forward`/`ForwardBatch`; `SealExtentNodeResp` and `UpdateExtentImmutable` persist CRC32-protected `ProducerStateTable` snapshots to `stream.producer_state` (`ProducerStateUpdate::{Preserve, Replace}` fails closed on corrupt blobs and clears stale blobs on truncate-to-empty), `RegisterExtent` validates and hydrates all `Epoch + 1` replicas atomically, and S3 v4 SST `meta_block_handle` stores the extent-end snapshot (`decode_producer_state_meta_block`).
 - **Stateless MQTT 3.1.1 / 5.0 & Exchange-Like Kafka Forwarding (`components/broker-core`, `components/protocol-mqtt`)** (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)):
   - Custom bounds-checked zero-copy MQTT 3.1.1 / 5.0 codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, two-tier broker-aggregated subscription routing over `BrokerMesh` with live-incarnation fencing and verified CRC32 anti-entropy snapshot sync, and unified MySQL / OceanBase `MqttStateStore` for wildcard Retained messages, crash-safe Wills, cross-node ClientID takeover, Persistent Sessions, QoS 2 failover dedup, and `$share` subscriptions.

@@ -1,18 +1,21 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
 use rpc::frame::Frame;
 
+use super::pipeline::StreamWriterState;
 use super::{
-    EvictedExtentMeta, Stream, StreamResourceStats, StreamRoleState, drop_extents_off_hot_path,
+    EvictedExtentMeta, Stream, StreamResourceStats, StreamView, drop_extents_off_hot_path,
 };
 use crate::extent::{Extent, ExtentWriter};
 
-/// Atomic snapshot of per-stream read metadata captured under a single short
-/// `StreamInner::read()` lock so `handle_read` runs without any node-wide lock.
+/// Atomic lock-free snapshot of per-stream read metadata captured from a single
+/// [`ArcSwap<StreamView>`] load so `handle_read` runs with zero locks and zero
+/// atomic RMWs.
 pub(crate) struct ReadSnapshot {
-    pub role: Arc<StreamRoleState>,
+    pub view: Arc<StreamView>,
     pub local_max: u64,
     pub cur_epoch_start: u64,
     pub extent: Option<Extent>,
@@ -24,8 +27,8 @@ pub(crate) struct ReadSnapshot {
 impl Stream {
     /// Whether this stream can accept appends (its last extent is active/unsealed).
     pub fn is_mutable(&self) -> bool {
-        let inner = self.inner.read();
-        inner
+        self.view
+            .load()
             .extents
             .last()
             .map(|e| e.state() == ExtentState::Mutable)
@@ -34,15 +37,13 @@ impl Stream {
 
     /// The extent ID of the active (last) extent, or None if no extents.
     pub fn mutable_extent_id(&self) -> Option<ExtentId> {
-        let inner = self.inner.read();
-        inner.extents.last().map(|e| e.id)
+        self.view.load().extents.last().map(|e| e.id)
     }
 
     /// The extent ID of the last mutable extent at the given epoch.
-    /// Returns None if no unsealed extent exists at that epoch.
     pub fn mutable_extent_at_epoch(&self, epoch: Epoch) -> Option<ExtentId> {
-        let inner = self.inner.read();
-        inner
+        self.view
+            .load()
             .extents
             .iter()
             .rev()
@@ -53,35 +54,17 @@ impl Stream {
     /// Whether the active (last) extent belongs to `epoch`, is unsealed, and
     /// holds at least one committed record (`readable_offset_span() > 0`).
     pub fn has_non_empty_mutable_extent_at_epoch(&self, epoch: Epoch) -> bool {
-        let inner = self.inner.read();
-        inner.extents.last().is_some_and(|e| {
+        self.view.load().extents.last().is_some_and(|e| {
             e.epoch == epoch && e.state() == ExtentState::Mutable && e.readable_offset_span() > 0
         })
     }
 
     /// The last sealed extent at the given epoch.
-    /// Returns `(extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms)`
-    /// or None if no sealed extent exists at that epoch.
     pub fn last_immutable_extent_at_epoch(
         &self,
         epoch: Epoch,
     ) -> Option<(ExtentId, u64, u64, u64, u64)> {
-        let inner = self.inner.read();
-        inner
-            .extents
-            .iter()
-            .rev()
-            .find(|e| e.epoch == epoch && e.is_immutable())
-            .map(|e| {
-                let (min_ts, max_ts) = e.timestamp_bounds().unwrap_or((0, 0));
-                (
-                    e.id,
-                    e.start_offset.0,
-                    e.start_offset.0 + e.readable_offset_span(),
-                    min_ts,
-                    max_ts,
-                )
-            })
+        self.view.load().last_immutable_extent_at_epoch(epoch)
     }
 
     /// The highest flushed+evicted extent recorded for `epoch`, if any (`CARBON-003`).
@@ -89,8 +72,9 @@ impl Stream {
         &self,
         epoch: Epoch,
     ) -> Option<(ExtentId, u64, u64, u64, u64)> {
-        let inner = self.inner.read();
-        inner
+        self.view
+            .load()
+            .evicted
             .latest_evicted_by_epoch
             .iter()
             .rev()
@@ -107,30 +91,23 @@ impl Stream {
     }
 
     /// The maximum offset (exclusive): the next offset that would be assigned.
-    /// Preserves the stream's last evicted offset when all flushed extents have
-    /// been reclaimed by `flushed_cache_ttl_secs` (`CARBON-003`).
     pub fn max_offset(&self) -> Offset {
-        self.inner.read().max_end_offset()
+        self.view.load().max_end_offset()
     }
 
     /// Quorum-committed exclusive tail offset (High Watermark) for `epoch` on a Primary.
-    ///
-    /// For standalone (`RF = 1`) streams, equals `max_offset()`. For `RF >= 2`, bounds the
-    /// local frontier by `AckQueue::committed_end_offset(epoch)` (falling back to the epoch's
-    /// authoritative `start_offset` before any append in `epoch` reaches quorum), ensuring
-    /// readers and `QueryOffset` never expose un-quorumed local appends (`CARBON-001`).
     pub fn quorum_committed_offset(&self, epoch: Epoch, standalone: bool) -> Offset {
-        let inner = self.inner.read();
-        let local_max = inner.max_end_offset().0;
+        let view = self.view.load();
+        let local_max = view.max_end_offset().0;
         if standalone {
             return Offset(local_max);
         }
-        let epoch_start = inner
+        let epoch_start = view
             .extents
             .iter()
             .find(|e| e.epoch == epoch)
             .map(|e| e.start_offset.0)
-            .unwrap_or(inner.latest_evicted_end_offset);
+            .unwrap_or(view.evicted.latest_evicted_end_offset);
 
         let quorum_end = self
             .ack_queue
@@ -142,7 +119,7 @@ impl Stream {
     }
 
     /// Compute quorum-committed exclusive tail offset (HWM) from pre-snapshotted
-    /// `(local_max, epoch_start)` without re-acquiring `self.inner.read()`.
+    /// `(local_max, epoch_start)` without reloading `StreamView`.
     #[inline]
     pub(crate) fn quorum_committed_offset_from_snapshot(
         &self,
@@ -163,38 +140,35 @@ impl Stream {
         Offset(quorum_end)
     }
 
-    /// Snapshot stream-level read state, `role_state`, and clone the target `Extent`
-    /// handle under a **single** short `self.inner.read()` lock so callers can drop
-    /// the lock before performing lock-free index lookup and arena scanning.
+    /// Snapshot stream-level read state, role/epoch, and target `Extent` handle
+    /// from a single lock-free `ArcSwap<StreamView>` load.
     #[inline]
     pub(crate) fn snapshot_for_read(&self, extent_id: ExtentId) -> ReadSnapshot {
-        let inner = self.inner.read();
-        let role = self.role_state_full();
-        let cur_epoch = role.epoch;
-        let need_cur_epoch_start = role
+        let view = self.view.load_full();
+        let cur_epoch = view.epoch;
+        let need_cur_epoch_start = view
             .primary_replica_at(cur_epoch)
             .is_some_and(|ri| !ri.is_standalone());
-        let local_max = inner.max_end_offset().0;
-        let extent = inner.find_extent(extent_id).cloned();
+        let local_max = view.max_end_offset().0;
+        let extent = view.find_extent(extent_id).cloned();
         let ext_quorum_sealed = extent.as_ref().is_none_or(|e| e.is_quorum_sealed());
         let ext_sealed = extent.as_ref().is_none_or(|e| e.is_immutable());
         let cur_epoch_start = if need_cur_epoch_start {
-            inner
-                .extents
+            view.extents
                 .iter()
                 .find(|e| e.epoch == cur_epoch)
                 .map(|e| e.start_offset.0)
-                .unwrap_or(inner.latest_evicted_end_offset)
+                .unwrap_or(view.evicted.latest_evicted_end_offset)
         } else {
             0
         };
         let evicted = if extent.is_none() {
-            inner.evicted_extents.get(&extent_id).copied()
+            view.evicted.evicted_extents.get(&extent_id).copied()
         } else {
             None
         };
         ReadSnapshot {
-            role,
+            view,
             local_max,
             cur_epoch_start,
             extent,
@@ -204,34 +178,22 @@ impl Stream {
         }
     }
 
-    /// Closure-based access to an extent by ID. Returns `None` if the extent
-    /// does not exist; otherwise applies `f` to the extent and returns `Some(R)`.
-    ///
-    /// Use this instead of the old `find_extent(&self) -> Option<&Extent>` pattern,
-    /// which cannot return a reference from behind the RwLock guard.
+    /// Closure-based lock-free access to an extent by ID.
     pub fn with_extent<F, R>(&self, extent_id: ExtentId, f: F) -> Option<R>
     where
         F: FnOnce(&Extent) -> R,
     {
-        let inner = self.inner.read();
-        inner.find_extent(extent_id).map(f)
+        let view = self.view.load();
+        view.find_extent(extent_id).map(f)
     }
 
     /// Report extents for this stream that belong to the specified epoch.
-    ///
-    /// During recovery, SM only cares about extents created in the specified epoch
-    /// (extents from prior epochs are already reconciled in MySQL metadata).
-    /// Only extents that have passed the write-quorum gate (`is_quorum_sealed()`)
-    /// are reported as `Sealed`; unsealed or unquorumed extents are reported as
-    /// `Active` with `end_offset = start_offset` so non-quorum offsets never
-    /// leak into MySQL metadata (`CARBON-001`).
     pub fn report_extents(
         &self,
         epoch: Epoch,
     ) -> Vec<(ExtentId, Offset, u64, ExtentState, u64, u64)> {
-        let inner = self.inner.read();
-        inner
-            .extents
+        let view = self.view.load();
+        view.extents
             .iter()
             .filter(|e| e.epoch == epoch)
             .map(|e| {
@@ -263,18 +225,14 @@ impl Stream {
     /// Return `(extent_id, quorum_committed_end_offset)` for this stream's
     /// active extent at `epoch` when at least one quorum-committed record exists
     /// beyond `start_offset`.
-    ///
-    /// For `RF >= 2` (`!standalone`), bounds the reported progress by `AckQueue`'s
-    /// write-quorum frontier so unacknowledged local appends never advance
-    /// `extent.end_offset` in MySQL (`CARBON-001`).
     pub fn mutable_extent_quorum_progress(
         &self,
         epoch: Epoch,
         standalone: bool,
     ) -> Option<(ExtentId, u64)> {
         let (extent_id, start_offset, local_end) = {
-            let inner = self.inner.read();
-            let ext = inner.extents.last()?;
+            let view = self.view.load();
+            let ext = view.extents.last()?;
             if ext.epoch != epoch || ext.state() != ExtentState::Mutable {
                 return None;
             }
@@ -291,44 +249,51 @@ impl Stream {
         (committed_end > start_offset).then_some((extent_id, committed_end))
     }
 
-    /// Remove and drop off-lock any non-flushed extents belonging to `epoch`
-    /// with `id > max_sealed_extent_id` after SM's Phase 2 `SealExtentNodeCommit`
-    /// finalizes `epoch` at `max_sealed_extent_id` (`CARBON-001`).
-    pub fn prune_superseded_extents_in_epoch(&self, epoch: Epoch, max_sealed_extent_id: ExtentId) {
-        let removed: Vec<ExtentWriter> = {
-            let mut writers = self.writers.lock();
-            let mut inner = self.inner.write();
-            let mut dropped = Vec::new();
-            let mut i = 0;
-            while i < inner.extents.len() {
-                if inner.extents[i].epoch == epoch
-                    && inner.extents[i].id.0 > max_sealed_extent_id.0
-                    && !inner.extents[i].is_flushed()
-                {
-                    let ext = inner.extents.remove(i);
-                    let eid = ext.id;
-                    self.flush_in_progress.pin().remove(&eid);
-                    self.partial_flushed_end.pin().remove(&eid);
-                    drop(ext);
-                    if let Some(writer) = writers.remove(eid) {
-                        dropped.push(writer);
-                    }
-                } else {
-                    i += 1;
+    /// Remove and drop off-hot-path any non-flushed extents belonging to `epoch`
+    /// with `id > max_sealed_extent_id` under single-writer ownership (`CARBON-001`).
+    pub(crate) fn prune_superseded_extents_in_epoch_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        epoch: Epoch,
+        max_sealed_extent_id: ExtentId,
+    ) {
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < state.extents.len() {
+            if state.extents[i].epoch == epoch
+                && state.extents[i].id.0 > max_sealed_extent_id.0
+                && !state.extents[i].is_flushed()
+            {
+                let ext = state.extents.remove(i);
+                let eid = ext.id;
+                self.flush_in_progress.pin().remove(&eid);
+                self.partial_flushed_end.pin().remove(&eid);
+                drop(ext);
+                if let Some(writer) = state.remove_writer(eid) {
+                    dropped.push(writer);
                 }
+            } else {
+                i += 1;
             }
-            dropped
-        };
-        drop_extents_off_hot_path(removed);
+        }
+        if !dropped.is_empty() {
+            self.publish_view(state);
+            drop_extents_off_hot_path(dropped);
+        }
     }
 
-    /// The end_offset of the specified sealed extent.
-    /// Used by handle_seal to return committed offset idempotently when the
-    /// extent was already sealed (e.g., primary already sealed via extent-full path).
-    /// Returns 0 if the extent is not found or not sealed.
+    /// Standalone wrapper for `prune_superseded_extents_in_epoch` (unit tests).
+    #[cfg(test)]
+    pub fn prune_superseded_extents_in_epoch(&self, epoch: Epoch, max_sealed_extent_id: ExtentId) {
+        self.with_standalone_state(|state| {
+            self.prune_superseded_extents_in_epoch_with_state(state, epoch, max_sealed_extent_id);
+        });
+    }
+
+    /// The end_offset of the specified sealed extent, or 0 if not found or not sealed.
     pub fn sealed_end_offset(&self, extent_id: ExtentId) -> u64 {
-        let inner = self.inner.read();
-        if let Some(extent) = inner.find_extent(extent_id)
+        let view = self.view.load();
+        if let Some(extent) = view.find_extent(extent_id)
             && extent.is_immutable()
         {
             return extent.committed_offset();
@@ -336,111 +301,78 @@ impl Stream {
         0
     }
 
-    /// Whether this stream has secondary senders (i.e., is Primary with RF >= 2).
-    pub(crate) fn has_secondaries(&self) -> bool {
-        let inner = self.inner.read();
-        !inner.downstream_txs.is_empty()
-    }
-
     /// Push a frame to all secondary channels. Fire-and-forget.
-    ///
-    /// Called inline from the leader's append path while `in_flight > 0`,
-    /// guaranteeing FIFO ordering — no frame from a subsequent leader can
-    /// appear in the channel before frames from the current leader.
     pub(crate) fn send_forward(&self, frame: Frame) {
-        let inner = self.inner.read();
-        self.send_frame_to_all(&inner.downstream_txs, frame, "forward frame");
+        let view = self.view.load();
+        self.send_frame_to_all(&view.downstream_txs, frame, "forward frame");
     }
 
     /// Whether this stream's active extent should be idle-shrunk.
-    ///
-    /// Returns `true` if:
-    /// - The active extent has been alive longer than `threshold`
-    /// - The active extent is less than 50% full
-    /// - NOT already at min capacity with zero bytes written (nothing to reclaim)
     pub fn should_idle_shrink(&self, threshold: std::time::Duration) -> bool {
-        let inner = self.inner.read();
-        let extent = match inner.extents.last() {
+        let view = self.view.load();
+        let extent = match view.extents.last() {
             Some(e) if e.state() == ExtentState::Mutable => e,
             _ => return false,
         };
-
-        // Already at min and empty — nothing to reclaim.
-        if inner.next_extent_capacity <= inner.min_extent_capacity && extent.bytes_written() == 0 {
+        if view.next_extent_capacity <= view.min_extent_capacity && extent.bytes_written() == 0 {
             return false;
         }
-
-        // min_extent_capacity == 0 means adaptive sizing not configured (legacy).
-        if inner.min_extent_capacity == 0 {
+        if view.min_extent_capacity == 0 {
             return false;
         }
-
-        let created_at = match inner.active_extent_created_at {
+        let created_at = match view.active_extent_created_at {
             Some(t) => t,
             None => return false,
         };
-
         if created_at.elapsed() < threshold {
             return false;
         }
-
         extent.bytes_written() < (extent.capacity() as u64) / 2
     }
 
     /// Whether this stream's active extent should be sealed for a time-based S3 flush.
-    ///
-    /// Returns `true` when the stream uses `StorageClass::S3`, has a non-empty
-    /// active extent, and the extent's age has reached `threshold` (bounds RPO
-    /// per `docs/design.md`).
     pub fn should_time_based_flush(&self, threshold: Duration) -> bool {
         if threshold.is_zero() {
             return false;
         }
-        let inner = self.inner.read();
-        if inner.storage_class != StorageClass::S3 {
+        let view = self.view.load();
+        if view.storage_class != StorageClass::S3 {
             return false;
         }
-        let extent = match inner.extents.last() {
+        let extent = match view.extents.last() {
             Some(e) if e.state() == ExtentState::Mutable => e,
             _ => return false,
         };
         if extent.bytes_written() == 0 {
             return false;
         }
-        inner
-            .active_extent_created_at
+        view.active_extent_created_at
             .is_some_and(|t| t.elapsed() >= threshold)
     }
 
     /// Total arena bytes currently allocated by this stream (active/cached extents + pool).
+    /// 100% lock-free.
     pub fn allocated_arena_bytes(&self) -> u64 {
-        let writers = self.writers.lock();
-        let inner = self.inner.read();
-        let active_bytes: u64 = inner.extents.iter().map(|e| e.capacity() as u64).sum();
-        let pool_bytes: u64 = writers
-            .extent_pool
-            .iter()
-            .map(|e| e.capacity() as u64)
-            .sum();
+        let view = self.view.load();
+        let active_bytes: u64 = view.extents.iter().map(|e| e.capacity() as u64).sum();
+        let pool_bytes = self.arena_pool_bytes.load(Ordering::Relaxed)
+            + self.standby.bytes.load(Ordering::Relaxed);
         active_bytes + pool_bytes
     }
 
-    /// Detailed resource breakdown for this stream under strict `writers -> inner` lock order.
+    /// Detailed resource breakdown for this stream (100% lock-free).
     pub fn resource_stats(&self) -> StreamResourceStats {
-        let writers = self.writers.lock();
-        let inner = self.inner.read();
+        let view = self.view.load();
         let mut stats = StreamResourceStats {
-            pool_extents: writers.extent_pool.len() as u64,
-            arena_pool_bytes: writers
-                .extent_pool
-                .iter()
-                .map(|e| e.capacity() as u64)
-                .sum(),
-            backpressured: inner.deferred_successor.is_some() || inner.is_s3_backpressured(),
+            pool_extents: self.pool_extents.load(Ordering::Relaxed)
+                + self.standby.count.load(Ordering::Relaxed),
+            arena_pool_bytes: self.arena_pool_bytes.load(Ordering::Relaxed)
+                + self.standby.bytes.load(Ordering::Relaxed),
+            backpressured: view.deferred_successor.is_some() || view.is_s3_backpressured(),
             ..Default::default()
         };
-        let is_s3 = inner.storage_class == StorageClass::S3;
-        for ext in &inner.extents {
+        let is_s3 = view.storage_class == StorageClass::S3;
+        for ext in &view.extents {
             stats.arena_active_bytes = stats
                 .arena_active_bytes
                 .saturating_add(ext.capacity() as u64);
@@ -468,140 +400,166 @@ impl Stream {
 
     /// The planned arena capacity for the next autonomously created extent.
     pub fn next_extent_capacity(&self) -> u32 {
-        self.inner.read().next_extent_capacity
+        self.view.load().next_extent_capacity
     }
 
     /// Return the maximum number of extents to retain (0 = no limit).
     pub fn max_extents(&self) -> usize {
-        self.inner.read().max_extents
+        self.view.load().max_extents
     }
 
     /// Return (min_extent_capacity, max_extent_capacity, growth_factor) for this stream.
     pub fn capacity_bounds(&self) -> (u32, u32, u8) {
-        let inner = self.inner.read();
+        let view = self.view.load();
         (
-            inner.min_extent_capacity,
-            inner.max_extent_capacity,
-            inner.growth_factor,
+            view.min_extent_capacity,
+            view.max_extent_capacity,
+            view.growth_factor,
         )
     }
 
     /// Return metadata for a flushed S3 extent that has been evicted from memory.
     pub fn evicted_extent_meta(&self, extent_id: ExtentId) -> Option<EvictedExtentMeta> {
-        self.inner.read().evicted_extents.get(&extent_id).copied()
+        self.view
+            .load()
+            .evicted
+            .evicted_extents
+            .get(&extent_id)
+            .copied()
     }
 
     /// Record metadata for an evicted S3 extent (used by recovery/tests).
     pub fn record_evicted_extent(&self, meta: EvictedExtentMeta) {
         let epoch = self.epoch();
-        self.inner.write().insert_evicted_meta(meta, epoch);
+        self.with_standalone_state(|state| {
+            state.insert_evicted_meta(meta, epoch);
+            self.publish_view(state);
+        });
     }
 
-    /// Mark `extent_id` as flushed to S3 (optionally validating `expected_epoch`)
-    /// and immediately evict any oldest flushed extents exceeding `max_extents`.
-    ///
-    /// Returns:
-    /// - `Some(true)` if the extent was found, epoch matched (or wasn't checked), and marked flushed
-    /// - `Some(false)` if the extent was found but its epoch did not match `expected_epoch`
-    /// - `None` if `extent_id` does not exist on this stream
+    /// Mark `extent_id` as flushed to S3 under single-writer ownership and
+    /// immediately evict any oldest flushed extents exceeding `max_extents`.
+    pub(crate) fn mark_extent_flushed_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        extent_id: ExtentId,
+        expected_epoch: Option<Epoch>,
+    ) -> Option<bool> {
+        let ext = state.extents.iter().find(|e| e.id == extent_id)?;
+        if let Some(expected) = expected_epoch
+            && ext.epoch != expected
+        {
+            return Some(false);
+        }
+        ext.mark_flushed();
+        let to_drop = state.evict_oldest_extents(self);
+        drop_extents_off_hot_path(to_drop);
+        Some(true)
+    }
+
+    /// Standalone wrapper for `mark_extent_flushed` (unit tests).
     pub fn mark_extent_flushed(
         &self,
         extent_id: ExtentId,
         expected_epoch: Option<Epoch>,
     ) -> Option<bool> {
-        let (outcome, to_drop) = {
-            let mut writers = self.writers.lock();
-            let mut inner = self.inner.write();
-            let ext = inner.extents.iter().find(|e| e.id == extent_id)?;
-            if let Some(expected) = expected_epoch
-                && ext.epoch != expected
-            {
-                return Some(false);
-            }
-            ext.mark_flushed();
-            let to_drop = inner.evict_oldest_extents(&mut writers, self.id);
-            (Some(true), to_drop)
-        };
-        drop_extents_off_hot_path(to_drop);
-        outcome
+        self.with_standalone_state(|state| {
+            self.mark_extent_flushed_with_state(state, extent_id, expected_epoch)
+        })
     }
 
-    /// Evict leading flushed S3 extents whose `flushed_at` age is at least `ttl`,
-    /// reclaiming arena memory on idle streams even when `extents.len() <= max_extents`.
-    ///
-    /// Never evicts `Active` or unflushed `Sealed` extents, and drops evicted arenas
-    /// directly off-lock (not re-pooling them) so memory is returned to the allocator.
-    /// Returns the number of extents evicted.
-    pub fn evict_expired_flushed_extents(&self, ttl: Duration) -> usize {
+    /// Lock-free pre-check returning `true` iff this stream currently has a
+    /// leading flushed S3 extent whose `flushed_at` age is at least `ttl`.
+    #[inline]
+    pub(crate) fn has_expired_flushed_extent(&self, ttl: Duration, now: Instant) -> bool {
         if ttl.is_zero() {
+            return false;
+        }
+        let view = self.view.load();
+        if view.storage_class != StorageClass::S3 {
+            return false;
+        }
+        let Some(oldest) = view.extents.first() else {
+            return false;
+        };
+        if !oldest.is_flushed() || oldest.state() == ExtentState::Mutable {
+            return false;
+        }
+        oldest
+            .flushed_at()
+            .is_some_and(|at| now.saturating_duration_since(at) >= ttl)
+    }
+
+    /// Evict leading flushed S3 extents whose `flushed_at` age is at least `ttl`
+    /// under single-writer ownership.
+    pub(crate) fn evict_expired_flushed_extents_with_state(
+        &self,
+        state: &mut StreamWriterState,
+        ttl: Duration,
+    ) -> usize {
+        if ttl.is_zero() || state.storage_class != StorageClass::S3 {
             return 0;
         }
         let now = Instant::now();
-        let (evicted_count, to_drop) = {
-            let mut writers = self.writers.lock();
-            let mut inner = self.inner.write();
-            if inner.storage_class != StorageClass::S3 {
-                return 0;
+        let mut dropped: Vec<ExtentWriter> = Vec::new();
+        while let Some(oldest) = state.extents.first() {
+            if !oldest.is_flushed() || oldest.state() == ExtentState::Mutable {
+                break;
             }
-            let mut dropped = Vec::new();
-            while let Some(oldest) = inner.extents.first() {
-                if !oldest.is_flushed() || oldest.state() == ExtentState::Mutable {
-                    break;
-                }
-                let Some(flushed_at) = oldest.flushed_at() else {
-                    break;
-                };
-                if now.saturating_duration_since(flushed_at) < ttl {
-                    break;
-                }
-                let evicted = inner.extents.remove(0);
-                let evicted_id = evicted.id;
-                let start_offset = evicted.start_offset.0;
-                let end_offset = evicted.readable_end_offset().0;
-                let (first_timestamp_ms, max_timestamp_ms) =
-                    evicted.timestamp_bounds().unwrap_or((0, 0));
-                inner.insert_evicted_meta(
-                    EvictedExtentMeta {
-                        extent_id: evicted_id,
-                        start_offset,
-                        end_offset,
-                        first_timestamp_ms,
-                        max_timestamp_ms,
-                    },
-                    evicted.epoch,
-                );
-                drop(evicted);
-                if let Some(writer) = writers.remove(evicted_id) {
-                    dropped.push(writer);
-                }
+            let Some(flushed_at) = oldest.flushed_at() else {
+                break;
+            };
+            if now.saturating_duration_since(flushed_at) < ttl {
+                break;
             }
-            let evicted_count = dropped.len();
-            // If we reclaimed idle flushed extents, also release idle pooled arenas.
-            if evicted_count > 0 {
-                dropped.extend(writers.extent_pool.drain(..));
+            let evicted = state.extents.remove(0);
+            let evicted_id = evicted.id;
+            let start_offset = evicted.start_offset.0;
+            let end_offset = evicted.readable_end_offset().0;
+            let (first_timestamp_ms, max_timestamp_ms) =
+                evicted.timestamp_bounds().unwrap_or((0, 0));
+            state.insert_evicted_meta(
+                EvictedExtentMeta {
+                    extent_id: evicted_id,
+                    start_offset,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                },
+                evicted.epoch,
+            );
+            drop(evicted);
+            if let Some(writer) = state.remove_writer(evicted_id) {
+                dropped.push(writer);
             }
-            (evicted_count, dropped)
-        };
-        drop_extents_off_hot_path(to_drop);
+        }
+        let evicted_count = dropped.len();
+        if evicted_count > 0 {
+            self.publish_view(state);
+            dropped.extend(state.extent_pool.drain(..));
+            self.standby.drain(|spare| dropped.push(spare));
+            self.sync_pool_stats(state);
+            drop_extents_off_hot_path(dropped);
+        }
         evicted_count
+    }
+
+    /// Standalone wrapper for `evict_expired_flushed_extents` (unit tests).
+    pub fn evict_expired_flushed_extents(&self, ttl: Duration) -> usize {
+        self.with_standalone_state(|state| {
+            self.evict_expired_flushed_extents_with_state(state, ttl)
+        })
     }
 
     /// Return all sealed extents created in `epoch` on this stream that have
     /// reached write quorum, been acknowledged by SM, and have not yet been
     /// flushed to S3: `(extent_id, start_offset, end_offset)`.
-    ///
-    /// Scoped to `e.epoch == epoch` so a newly promoted Primary never flushes an
-    /// older-epoch extent where this node may have been a lagging Secondary
-    /// (older-epoch DR flushes are driven exclusively by SM's `FlushExtent` with
-    /// SM's authoritative `end_offset`). Also skips corrupt extents and extents
-    /// that have not yet passed both quorum-drain and SM-seal-ACK gates.
     pub fn unflushed_immutable_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
-        let inner = self.inner.read();
-        if inner.storage_class != StorageClass::S3 {
+        let view = self.view.load();
+        if view.storage_class != StorageClass::S3 {
             return Vec::new();
         }
-        inner
-            .extents
+        view.extents
             .iter()
             .filter(|e| {
                 e.epoch == epoch
@@ -622,19 +580,14 @@ impl Stream {
     }
 
     /// Return all sealed extents created in `epoch` that have reached write
-    /// quorum (`FLAG_QUORUM_SEALED`) but have not yet been acknowledged by SM
-    /// (`!FLAG_SM_SEAL_ACKED`), together with their successor `(new_extent_id,
-    /// new_extent_capacity)` if one was already opened in the same epoch.
-    ///
-    /// Used by `reconcile_unflushed_extents()` so an `ExtentUpdate::Sealed`
-    /// dropped during a transient `update_tx` channel saturation is retried.
+    /// quorum (`FLAG_QUORUM_SEALED`) but have not yet been acknowledged by SM.
     pub fn unacked_quorum_sealed_extents(
         &self,
         epoch: Epoch,
     ) -> Vec<(ExtentId, u64, u64, ExtentId, u32, u64, u64)> {
-        let inner = self.inner.read();
+        let view = self.view.load();
         let mut out = Vec::new();
-        for (i, e) in inner.extents.iter().enumerate() {
+        for (i, e) in view.extents.iter().enumerate() {
             if e.epoch == epoch
                 && e.is_immutable()
                 && e.is_quorum_sealed()
@@ -642,7 +595,7 @@ impl Stream {
                 && !e.is_flushed()
                 && !e.is_corrupt()
             {
-                let (new_id, new_cap) = inner
+                let (new_id, new_cap) = view
                     .extents
                     .get(i + 1)
                     .filter(|next| next.epoch == epoch && next.id.0 == e.id.0 + 1)
@@ -663,16 +616,13 @@ impl Stream {
         out
     }
 
-    /// Return all sealed unflushed extents in `epoch` regardless of quorum/SM-ACK
-    /// flags, used by `handle_seal_commit` where SM has already reconciled and
-    /// durably recorded predecessor extents under its authoritative commit.
+    /// Return all sealed unflushed extents in `epoch` regardless of quorum/SM-ACK flags.
     pub fn sm_reconciled_unflushed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
-        let inner = self.inner.read();
-        if inner.storage_class != StorageClass::S3 {
+        let view = self.view.load();
+        if view.storage_class != StorageClass::S3 {
             return Vec::new();
         }
-        inner
-            .extents
+        view.extents
             .iter()
             .filter(|e| e.epoch == epoch && e.is_immutable() && !e.is_flushed() && !e.is_corrupt())
             .map(|e| {
