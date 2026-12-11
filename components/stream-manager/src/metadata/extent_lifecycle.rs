@@ -245,17 +245,20 @@ impl MetadataStore {
         // Pending for the sealed tail) atomically with the seal above. This
         // replaces the former `stream.epoch_sealed = 1` bit: heartbeat checks
         // for a SealOnly transition row for the current epoch instead.
+        // Same as the bump path: a pruned or never-inserted sealed extent has no
+        // row left to read, so Phase 2 redelivers the point range at the seal offset.
         let prev_start_offset: u64 =
             sqlx::query("SELECT start_offset FROM extent WHERE stream_id = ? AND extent_id = ?")
                 .bind(stream_id.0)
                 .bind(effective_sealed_eid.0 as i64)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
                     message: "read sealed extent start for SealOnly transition insert",
                 })?
-                .get::<i64, _>("start_offset")
-                .max(0) as u64;
+                .map(|row| row.get::<i64, _>("start_offset").max(0) as u64)
+                .unwrap_or(effective_end_offset)
+                .min(effective_end_offset);
         Self::insert_transition_tx(
             &mut tx,
             stream_id,
