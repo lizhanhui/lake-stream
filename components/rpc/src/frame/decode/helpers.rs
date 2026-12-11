@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use common::errors::{InvalidFrameSnafu, StorageError};
 use common::types::{
-    EntrySequence, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentState,
-    ExtentSummary, HealReplicaAction, IsolateMode, NodeDetail, NodeMetrics, NodeState,
-    ReplicaDetail, StorageClass, TimestampType,
+    EntrySequence, Epoch, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentId,
+    ExtentInfo, ExtentPolicy, ExtentState, ExtentSummary, HealReplicaAction, IsolateMode,
+    NodeDetail, NodeMetrics, NodeState, ReplicaDetail, StorageClass, TimestampType,
 };
 
 use crate::fb::lake_stream::rpc as fb;
@@ -103,6 +103,50 @@ pub(super) fn from_fb_node_details(
         Some(v) => v.iter().map(from_fb_node_detail).collect(),
         None => Vec::new(),
     }
+}
+
+pub(super) fn from_fb_epoch_transitions(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::EpochTransitionInfo<'_>>>>,
+) -> Vec<EpochTransitionInfo> {
+    let Some(vec) = vec else {
+        return Vec::new();
+    };
+    vec.iter()
+        .map(|t| {
+            let events = match t.events() {
+                Some(evs) => evs
+                    .iter()
+                    .map(|ev| EpochTransitionEventInfo {
+                        axis: ev.axis().unwrap_or_default().to_string(),
+                        from_state: ev.from_state().unwrap_or_default().to_string(),
+                        to_state: ev.to_state().unwrap_or_default().to_string(),
+                        reason: ev.reason().filter(|s| !s.is_empty()).map(str::to_string),
+                        actor: ev.actor().filter(|s| !s.is_empty()).map(str::to_string),
+                        age_secs: ev.age_secs(),
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            EpochTransitionInfo {
+                stream_id: t.stream_id(),
+                epoch: t.epoch(),
+                kind: t.kind().unwrap_or_default().to_string(),
+                activation: t.activation().unwrap_or_default().to_string(),
+                phase2: t.phase2().unwrap_or_default().to_string(),
+                prev_extent_id: t.has_prev().then(|| t.prev_extent_id() as u32),
+                prev_start_offset: t.has_prev().then(|| t.prev_start_offset()),
+                prev_end_offset: t.has_prev().then(|| t.prev_end_offset()),
+                new_extent_id: t.has_new().then(|| t.new_extent_id() as u32),
+                register_attempts: t.register_attempts(),
+                phase2_attempts: t.phase2_attempts(),
+                last_error: t.last_error().filter(|s| !s.is_empty()).map(str::to_string),
+                owner: t.owner().filter(|s| !s.is_empty()).map(str::to_string),
+                version: t.version(),
+                updated_age_secs: t.updated_age_secs(),
+                events,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn from_fb_extent_summaries(

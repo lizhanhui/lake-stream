@@ -1,3 +1,4 @@
+mod epoch_reconciler;
 mod extent_updates_and_flush;
 mod heal_replica;
 mod node_and_stream_handlers;
@@ -96,18 +97,6 @@ pub struct SealResolution {
     pub failed_addrs: Vec<String>,
     /// Truncated `ProducerStateTable` update directive at `end_offset` for `Epoch + 1` handoff (`IDP-002`).
     pub producer_state: common::producer_state::ProducerStateUpdate,
-}
-
-/// Classification of a `register_epoch_replicas` failure against authoritative
-/// MySQL state.
-enum RegisterRecovery {
-    /// Another SM already bumped `stream.epoch` past the epoch we tried to register.
-    EpochAdvanced(Epoch),
-    /// Another SM already confirmed all replicas of this epoch (`primary_ready = 1`);
-    /// our redundant `RegisterExtent` raced with a subsequent seal of the same epoch.
-    AlreadyReady,
-    /// The epoch is still current and still unready — propagate the registration error.
-    StillUnready,
 }
 
 /// Persistent per-ExtentNode TCP connection pool for StreamManager control RPCs.
@@ -482,6 +471,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::Seek => self.handle_seek(frame).await,
             Opcode::SeekTimestamp => self.handle_seek_timestamp(frame).await,
             Opcode::DescribeNode => self.handle_describe_node(frame).await,
+            Opcode::DescribeTransitions => self.handle_describe_transitions(frame).await,
             Opcode::IsolateNode => self.handle_isolate_node(frame).await,
             Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
             Opcode::HealReplica => self.handle_heal_replica(frame).await,

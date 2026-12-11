@@ -198,6 +198,10 @@ pub enum Opcode {
     /// Delete a stream and its metadata from StreamManager.
     /// Flags: 0x00=request, 0x01=response, 0x80=error.
     DeleteStream = 0x3E,
+    /// Describe a stream's persisted epoch-transition state machine rows
+    /// (diagnosis: activation/Phase 2 states + event timeline).
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    DescribeTransitions = 0x40,
 }
 
 impl Opcode {
@@ -231,6 +235,7 @@ impl Opcode {
             0x3A => Some(Opcode::IsolateNode),
             0x3C => Some(Opcode::UnisolateNode),
             0x3E => Some(Opcode::DeleteStream),
+            0x40 => Some(Opcode::DescribeTransitions),
             _ => None,
         }
     }
@@ -429,6 +434,41 @@ pub struct NodeDetail {
     pub unflushed_immutable_s3_count: u32,
     pub at_risk_immutable_s3_count: u64,
     pub drain_safe: bool,
+}
+
+/// One event from a stream's epoch-transition timeline (`DescribeTransitions`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EpochTransitionEventInfo {
+    pub axis: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub reason: Option<String>,
+    pub actor: Option<String>,
+    pub age_secs: i64,
+}
+
+/// Persisted epoch-transition state for one epoch, as returned by
+/// `DescribeTransitions` (diagnosis surface for the SM seal state machine).
+/// State fields are the Rust debug names of the SM-side enums (e.g.
+/// `activation = "Ready"`, `phase2 = "Pending"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EpochTransitionInfo {
+    pub stream_id: u32,
+    pub epoch: u32,
+    pub kind: String,
+    pub activation: String,
+    pub phase2: String,
+    pub prev_extent_id: Option<u32>,
+    pub prev_start_offset: Option<u64>,
+    pub prev_end_offset: Option<u64>,
+    pub new_extent_id: Option<u32>,
+    pub register_attempts: u32,
+    pub phase2_attempts: u32,
+    pub last_error: Option<String>,
+    pub owner: Option<String>,
+    pub version: u32,
+    pub updated_age_secs: i64,
+    pub events: Vec<EpochTransitionEventInfo>,
 }
 
 /// Isolation policy for `IsolateNode` RPC (`0x3A`).

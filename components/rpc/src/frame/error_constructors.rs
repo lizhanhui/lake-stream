@@ -286,6 +286,22 @@ impl Frame {
         )
     }
 
+    pub fn describe_transitions_resp_error(
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::DescribeTransitionsRespError {
+                request_id,
+                stream_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn isolate_node_resp_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
         Frame::with_error_message(
             VariableHeader::IsolateNodeRespError {
@@ -522,6 +538,13 @@ impl Frame {
             ),
             VariableHeader::DescribeNode { request_id, .. } => {
                 Self::describe_node_resp_error(*request_id, error_code, message)
+            }
+            VariableHeader::DescribeTransitions {
+                request_id,
+                stream_id,
+                ..
+            } => {
+                Self::describe_transitions_resp_error(*request_id, *stream_id, error_code, message)
             }
             VariableHeader::IsolateNode { request_id, .. } => {
                 Self::isolate_node_resp_error(*request_id, error_code, message)

@@ -197,6 +197,9 @@ impl Frame {
             | VariableHeader::DeleteStream { request_id, .. }
             | VariableHeader::DeleteStreamResp { request_id, .. }
             | VariableHeader::DeleteStreamRespError { request_id, .. }
+            | VariableHeader::DescribeTransitions { request_id, .. }
+            | VariableHeader::DescribeTransitionsResp { request_id, .. }
+            | VariableHeader::DescribeTransitionsRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -281,7 +284,10 @@ impl Frame {
             | VariableHeader::HealReplicaRespError { stream_id, .. }
             | VariableHeader::DeleteStream { stream_id, .. }
             | VariableHeader::DeleteStreamResp { stream_id, .. }
-            | VariableHeader::DeleteStreamRespError { stream_id, .. } => *stream_id,
+            | VariableHeader::DeleteStreamRespError { stream_id, .. }
+            | VariableHeader::DescribeTransitions { stream_id, .. }
+            | VariableHeader::DescribeTransitionsResp { stream_id, .. }
+            | VariableHeader::DescribeTransitionsRespError { stream_id, .. } => *stream_id,
             VariableHeader::RegisterExtent { config, .. } => config.stream_id,
             _ => StreamId(0),
         }
@@ -463,6 +469,7 @@ impl Frame {
             | VariableHeader::UnisolateNodeRespError { error_code, .. }
             | VariableHeader::HealReplicaRespError { error_code, .. }
             | VariableHeader::DeleteStreamRespError { error_code, .. }
+            | VariableHeader::DescribeTransitionsRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -501,6 +508,7 @@ impl Frame {
             | VariableHeader::UnisolateNodeRespError { .. }
             | VariableHeader::HealReplicaRespError { .. }
             | VariableHeader::DeleteStreamRespError { .. }
+            | VariableHeader::DescribeTransitionsRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -526,6 +534,7 @@ impl Frame {
             | VariableHeader::UnisolateNodeResp { .. }
             | VariableHeader::HealReplicaResp { .. }
             | VariableHeader::DeleteStreamResp { .. }
+            | VariableHeader::DescribeTransitionsResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

@@ -77,8 +77,8 @@ impl MetadataStore {
         // Upsert the sealed extent with its explicit authoritative [start_offset, end_offset)
         // and [first_timestamp, max_timestamp]. Idempotent: never regresses Flushed -> Sealed.
         sqlx::query(
-            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, primary_ready, immutable_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NOW(3)) \
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, immutable_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3)) \
              ON DUPLICATE KEY UPDATE \
                start_offset = VALUES(start_offset), \
                end_offset = IF(state = ?, end_offset, VALUES(end_offset)), \
@@ -108,8 +108,8 @@ impl MetadataStore {
         // Insert new active successor extent when provided (new_extent_id == 0 means SealedOnly).
         if new_extent_id.0 > 0 {
             sqlx::query(
-                "INSERT IGNORE INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch, primary_ready) \
-                 VALUES (?, ?, ?, ?, ?, ?, 1)",
+                "INSERT IGNORE INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(stream_id.0)
             .bind(new_extent_id.0 as i64)
@@ -160,7 +160,7 @@ impl MetadataStore {
     /// than `RF/2 + 1` Alive peers remain to allocate a replacement replica set.
     ///
     /// Reconciles any autonomous predecessor extents, seals `sealed_extent_id`
-    /// with `commit_pending = 1` (clamping against any already-`Flushed` S3
+    /// (Phase 2 recorded as a `Pending` SealOnly transition, clamping against any already-`Flushed` S3
     /// extent or `trim_offset`), and marks 0-record sealed extents `Flushed`.
     /// Returns `Ok(None)` if `stream.epoch` already advanced past `expected_epoch`.
     #[allow(clippy::too_many_arguments)]
@@ -231,25 +231,47 @@ impl MetadataStore {
                 }
                 _ => None,
             };
-            sqlx::query(
-                "UPDATE stream SET producer_state = ?, epoch_sealed = 1 WHERE stream_id = ?",
-            )
-            .bind(truncated.as_deref())
-            .bind(stream_id.0)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "update stream producer_state and epoch_sealed on seal_epoch_only",
-            })?;
-        } else {
-            sqlx::query("UPDATE stream SET epoch_sealed = 1 WHERE stream_id = ?")
+            sqlx::query("UPDATE stream SET producer_state = ? WHERE stream_id = ?")
+                .bind(truncated.as_deref())
                 .bind(stream_id.0)
                 .execute(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
-                    message: "mark stream epoch_sealed on seal_epoch_only",
+                    message: "update stream producer_state on seal_epoch_only",
                 })?;
         }
+
+        // Persist the SealOnly transition (activation NotApplicable, Phase 2
+        // Pending for the sealed tail) atomically with the seal above. This
+        // replaces the former `stream.epoch_sealed = 1` bit: heartbeat checks
+        // for a SealOnly transition row for the current epoch instead.
+        let prev_start_offset: u64 =
+            sqlx::query("SELECT start_offset FROM extent WHERE stream_id = ? AND extent_id = ?")
+                .bind(stream_id.0)
+                .bind(effective_sealed_eid.0 as i64)
+                .fetch_one(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "read sealed extent start for SealOnly transition insert",
+                })?
+                .get::<i64, _>("start_offset")
+                .max(0) as u64;
+        Self::insert_transition_tx(
+            &mut tx,
+            stream_id,
+            expected_epoch,
+            super::TransitionKind::SealOnly,
+            Some((
+                effective_sealed_eid,
+                prev_start_offset,
+                effective_end_offset,
+            )),
+            None,
+            super::ActivationState::NotApplicable,
+            super::Phase2State::Pending,
+            "seal_epoch_only",
+        )
+        .await?;
 
         tx.commit().await.context(DatabaseSnafu {
             message: "seal_epoch_only commit",
@@ -265,7 +287,8 @@ impl MetadataStore {
     /// - Reconciles autonomous predecessors at or before `effective_sealed_eid`.
     /// - Prunes superseded non-`Flushed` extents beyond `effective_sealed_eid` /
     ///   `effective_end_offset` (Step 3a).
-    /// - Seals target & remaining extents, marks `commit_pending = 1`, and marks
+    /// - Seals target & remaining extents (Phase 2 pending is persisted by the
+    ///   caller's transition row), and marks
     ///   0-record sealed extents `Flushed` (Steps 3b–3d).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn seal_epoch_extents_tx(
@@ -454,7 +477,8 @@ impl MetadataStore {
         })?;
 
         // Step 3b: Seal the resolved target extent (`extent_id`) at `clamped_end`
-        // and mark `commit_pending = 1` on `effective_sealed_eid` (even if already
+        // (Phase 2 pending for `effective_sealed_eid` is persisted by the caller's
+        // transition row, even if already
         // Flushed) so Phase 2 `SealExtentNodeCommit` is durably retried until every
         // live old replica fences the epoch and prunes superseded extents.
         sqlx::query(
@@ -482,14 +506,8 @@ impl MetadataStore {
             message: "seal target extent",
         })?;
 
-        sqlx::query("UPDATE extent SET commit_pending = 1 WHERE stream_id = ? AND extent_id = ?")
-            .bind(stream_id.0)
-            .bind(effective_sealed_eid.0 as i64)
-            .execute(&mut **tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "mark commit_pending on effective sealed extent",
-            })?;
+        // Phase 2 pending delivery is recorded by the caller's epoch_transition
+        // row (created in the same tx), not on the extent row.
 
         // Step 3c: Seal any remaining Active extents in `expected_epoch` and clamp
         // all non-Flushed extents in `expected_epoch` to `<= effective_end_offset`

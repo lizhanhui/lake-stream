@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::types::{
-    EntrySequence, Epoch, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry,
-    ExtentSummary, HealReplicaAction, IsolateMode, IsolateNodeResult, NodeDetail, NodeMetrics,
-    Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
+    EntrySequence, Epoch, EpochTransitionInfo, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy,
+    ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode, IsolateNodeResult,
+    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -576,6 +576,21 @@ pub enum VariableHeader {
         request_id: u32,
         error_code: ErrorCode,
     },
+    DescribeTransitions {
+        request_id: u32,
+        stream_id: StreamId,
+        limit: u32,
+    },
+    DescribeTransitionsResp {
+        request_id: u32,
+        stream_id: StreamId,
+        transitions: Vec<EpochTransitionInfo>,
+    },
+    DescribeTransitionsRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
     IsolateNode {
         request_id: u32,
         target: String,
@@ -732,6 +747,9 @@ impl VariableHeader {
             VariableHeader::DeleteStream { .. }
             | VariableHeader::DeleteStreamResp { .. }
             | VariableHeader::DeleteStreamRespError { .. } => Opcode::DeleteStream,
+            VariableHeader::DescribeTransitions { .. }
+            | VariableHeader::DescribeTransitionsResp { .. }
+            | VariableHeader::DescribeTransitionsRespError { .. } => Opcode::DescribeTransitions,
         }
     }
 }

@@ -6,10 +6,11 @@ use common::types::{
 };
 
 use super::helpers::{
-    from_fb_bytes, from_fb_error_code, from_fb_extent_infos, from_fb_extent_summaries,
-    from_fb_heal_replica_action, from_fb_isolate_mode, from_fb_node_detail, from_fb_node_details,
-    from_fb_node_metrics, from_fb_node_state, from_fb_policy, from_fb_sequences,
-    from_fb_storage_class, from_fb_timestamp_type, missing_table,
+    from_fb_bytes, from_fb_epoch_transitions, from_fb_error_code, from_fb_extent_infos,
+    from_fb_extent_summaries, from_fb_heal_replica_action, from_fb_isolate_mode,
+    from_fb_node_detail, from_fb_node_details, from_fb_node_metrics, from_fb_node_state,
+    from_fb_policy, from_fb_sequences, from_fb_storage_class, from_fb_timestamp_type,
+    missing_table,
 };
 use crate::fb::lake_stream::rpc as fb;
 use crate::frame::VariableHeader;
@@ -498,6 +499,34 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 .ok_or_else(missing)?;
             VariableHeader::DescribeNodeRespError {
                 request_id: m.request_id(),
+                error_code: from_fb_error_code(m.error_code())?,
+            }
+        }
+        fb::Message::DescribeTransitions => {
+            let m = meta.message_as_describe_transitions().ok_or_else(missing)?;
+            VariableHeader::DescribeTransitions {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                limit: m.limit(),
+            }
+        }
+        fb::Message::DescribeTransitionsResp => {
+            let m = meta
+                .message_as_describe_transitions_resp()
+                .ok_or_else(missing)?;
+            VariableHeader::DescribeTransitionsResp {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                transitions: from_fb_epoch_transitions(m.transitions()),
+            }
+        }
+        fb::Message::DescribeTransitionsRespError => {
+            let m = meta
+                .message_as_describe_transitions_resp_error()
+                .ok_or_else(missing)?;
+            VariableHeader::DescribeTransitionsRespError {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
                 error_code: from_fb_error_code(m.error_code())?,
             }
         }

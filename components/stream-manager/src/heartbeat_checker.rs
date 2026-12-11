@@ -69,7 +69,7 @@ pub struct MetadataGcConfig {
 /// 2. Scans all active streams and fails over unhealthy streams with bounded
 ///    concurrency while renewing its leadership lease continuously on a scoped
 ///    background task (stopping immediately if leadership is lost — ISSUE4-004).
-/// 3. Repairs any unready active extents (`primary_ready = 0`).
+/// 3. Drives any non-terminal epoch transitions (registration / Phase 2).
 /// 4. Scans for stale sealed extents and delegates DR flush to secondaries.
 /// 5. Periodically runs metadata retention GC (`CARBON-015`) when configured.
 ///
@@ -695,23 +695,15 @@ pub async fn check_expired_and_recover_with_lease(
         return Ok((dead_count, recovered_count, 0, false));
     }
 
-    // Step 4: Re-drive Primary registration for any active extent whose metadata
-    // committed but whose Primary has not yet acknowledged RegisterExtent, and
-    // retry any pending Phase 2 SealExtentNodeCommit deliveries (ISSUE5-001).
-    let repaired_count = sm_store.repair_unready_extents().await;
-    let committed_count = sm_store.repair_pending_seal_commits().await;
+    // Step 4: Drive any non-terminal epoch transitions (registration claims,
+    // ready flips, pending Phase 2 deliveries) oldest-first (ISSUE5-001).
+    let repaired_count = sm_store.reconcile_sweep(16).await;
     if repaired_count > 0 {
         sm_store
             .metrics()
             .unready_extents_repaired_total
             .fetch_add(repaired_count as u64, Ordering::Relaxed);
-    }
-    if committed_count > 0 {
-        sm_store
-            .metrics()
-            .phase2_commits_repaired_total
-            .fetch_add(committed_count as u64, Ordering::Relaxed);
-        info!("heartbeat checker: completed {committed_count} pending Phase 2 seal commit(s)");
+        info!("heartbeat checker: repaired {repaired_count} epoch transition(s)");
     }
 
     Ok((dead_count, recovered_count, repaired_count, true))
