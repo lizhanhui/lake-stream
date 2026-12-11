@@ -332,7 +332,23 @@ impl StreamManagerStore {
         row: &EpochTransitionRow,
         actor: &str,
     ) -> Result<DriveOutcome, StorageError> {
-        let outcome = self.drive_activation(row, actor).await?;
+        let outcome = match self.drive_activation(row, actor).await {
+            Ok(o) => o,
+            Err(e) => {
+                // DB-error exits must not skip finalizing the predecessor
+                // epoch either (failover-latency §1): best-effort spawn from
+                // a fresh row read, then propagate the original error.
+                if let Ok(Some(fresh)) = self
+                    .store
+                    .get_transition(row.stream_id, row.epoch, row.kind)
+                    .await
+                    && fresh.phase2 == Phase2State::Pending
+                {
+                    self.spawn_phase2_for_transition(&fresh);
+                }
+                return Err(e);
+            }
+        };
         match &outcome {
             DriveOutcome::Activated(_) => {
                 self.metrics
