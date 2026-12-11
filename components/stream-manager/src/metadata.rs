@@ -262,8 +262,17 @@ pub struct EpochTransitionRow {
     pub last_error: Option<String>,
     pub owner: Option<String>,
     pub version: u32,
+    /// CAS guard for the activation axis only. Phase 2 updates never bump it,
+    /// so a Phase 2 CAS cannot invalidate an in-flight registration claim.
+    pub activation_version: u32,
+    /// CAS guard for the Phase 2 axis only.
+    pub phase2_version: u32,
     pub updated_age_secs: i64,
     pub updated_age_ms: i64,
+    /// Age of the last activation-axis transition (`lease_updated_at`).
+    /// Phase 2 updates do not refresh it, so it is the registration lease age
+    /// while `Registering` (and the allocation age while `Allocated`).
+    pub lease_age_ms: i64,
 }
 
 impl EpochTransitionRow {

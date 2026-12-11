@@ -29,8 +29,10 @@ pub enum DriveOutcome {
 /// GRACE period after which a `Registering` claim is considered abandoned.
 /// The register RPC itself times out at 1 s, and stale-seal callers are bound
 /// by the 2 s SM request timeout, so the lease must expire shortly after a
-/// legitimate claim would have finished registering.
-const REGISTERING_LEASE_MS: i64 = 1200;
+/// legitimate claim would have finished registering. The same window is the
+/// minimum lifetime of a freshly allocated epoch: it gets one eager
+/// registration attempt before it may be sealed/superseded again.
+pub(super) const REGISTERING_LEASE_MS: i64 = 1200;
 
 fn prev_epoch_of(row: &EpochTransitionRow) -> Option<Epoch> {
     match row.kind {
@@ -102,14 +104,16 @@ impl StreamManagerStore {
             .await
     }
 
-    /// Drive only the activation axis of a transition: wait on a fresh claim,
+    /// Drive only the activation axis of a transition: wait on a fresh claim
+    /// until `deadline` (an already-past deadline returns `Waiting` at once,
+    /// which is how the heartbeat sweep skips claims another driver owns),
     /// reclaim an expired one, claim + register + mark Ready otherwise.
     pub async fn drive_activation(
         &self,
         row: &EpochTransitionRow,
         actor: &str,
+        deadline: Instant,
     ) -> Result<DriveOutcome, StorageError> {
-        let deadline = Instant::now() + Duration::from_millis(700);
         loop {
             let fresh = match self
                 .store
@@ -138,14 +142,14 @@ impl StreamManagerStore {
                     return Ok(DriveOutcome::Superseded(latest));
                 }
                 ActivationState::Registering => {
-                    if fresh.updated_age_ms >= REGISTERING_LEASE_MS {
+                    if fresh.lease_age_ms >= REGISTERING_LEASE_MS {
                         warn!(
                             "epoch transition lease expired: stream {} epoch {} kind {:?} owner {:?} age {}ms; reclaiming",
                             fresh.stream_id,
                             fresh.epoch,
                             fresh.kind,
                             fresh.owner,
-                            fresh.updated_age_ms
+                            fresh.lease_age_ms
                         );
                         if !self
                             .store
@@ -166,7 +170,7 @@ impl StreamManagerStore {
                     if Instant::now() >= deadline {
                         return Ok(DriveOutcome::Waiting);
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 ActivationState::Allocated | ActivationState::RegisterFailed => {
                     let Some(claimed) = self.store.claim_activation(&fresh, actor).await? else {
@@ -266,6 +270,56 @@ impl StreamManagerStore {
         self.spawn_seal_phase2_commits(&[], row.stream_id, prev_eid, prev_epoch, start, end);
     }
 
+    /// Whether clients can already be routed to a successor at or after this
+    /// row's epoch. `SealCommit` deactivates the predecessor primary's ack
+    /// queue and fails its blocked appends with `NotPrimary`; those appends
+    /// only avoid a redundant `sm.seal()` when `DescribeStream` already
+    /// returns the successor epoch. `SealOnly` rows have no successor and
+    /// always qualify. For `Advance` rows that is this epoch `Ready`, or a
+    /// later epoch `Ready` (the row was superseded by an empty epoch chain
+    /// whose final successor is now published).
+    async fn successor_visible(&self, row: &EpochTransitionRow) -> bool {
+        if row.kind == TransitionKind::SealOnly || row.is_ready() {
+            return true;
+        }
+        match self.store.get_stream_epoch(row.stream_id).await {
+            Ok(latest) if latest.0 > row.epoch.0 => self
+                .store
+                .is_epoch_ready(row.stream_id, latest)
+                .await
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Spawn Phase 2 delivery iff it is still `Pending` and a successor is
+    /// client-visible (see `successor_visible`). Otherwise the row stays
+    /// `Pending` for the sweep/ensure path that publishes the successor.
+    async fn maybe_spawn_phase2(&self, row: &EpochTransitionRow) {
+        if row.phase2 == Phase2State::Pending && self.successor_visible(row).await {
+            self.spawn_phase2_for_transition(row);
+        }
+    }
+
+    /// Best-effort: spawn Phase 2 owned by a superseded predecessor of a
+    /// just-`Ready` epoch. The pending owner for the predecessor extent may
+    /// be an earlier superseded row (empty-epoch chain), which the `Ready`
+    /// row's own drive does not spawn.
+    async fn spawn_ready_predecessor_phase2(&self, ready_row: &EpochTransitionRow) {
+        let Some(prev_eid) = ready_row.prev_extent_id else {
+            return;
+        };
+        if let Ok(Some(owner)) = self
+            .store
+            .get_pending_phase2_for_extent(ready_row.stream_id, prev_eid)
+            .await
+            && owner.id != ready_row.id
+            && owner.phase2 == Phase2State::Pending
+        {
+            self.spawn_phase2_for_transition(&owner);
+        }
+    }
+
     /// Drive one awaited Phase 2 delivery attempt for a transition (sweep path).
     pub async fn drive_phase2_attempt(&self, row: &EpochTransitionRow) -> bool {
         if row.phase2 != Phase2State::Pending {
@@ -277,7 +331,13 @@ impl StreamManagerStore {
             row.prev_start_offset,
             row.prev_end_offset,
         ) else {
-            return true;
+            // No seal point to deliver: report incomplete so the sweep does
+            // not count the row as repaired while it stays Pending.
+            warn!(
+                "epoch transition phase2 has no seal point: stream {} epoch {} kind {:?}; leaving Pending",
+                row.stream_id, row.epoch, row.kind
+            );
+            return false;
         };
         let completed = Self::deliver_seal_phase2_commits_with_attempts(
             self.store.clone(),
@@ -316,35 +376,47 @@ impl StreamManagerStore {
         completed
     }
 
-    /// Drive a transition as far as possible right now: activation first
-    /// (Ready-before-Phase2 on the success path), then spawn Phase 2 delivery.
-    ///
-    /// Phase 2 is spawned on every outcome except `Waiting`: on `Failed` /
-    /// `Superseded` the predecessor epoch is already fenced by Phase 1 (or
-    /// superseded in metadata), so finalizing it immediately wakes blocked
-    /// appends to drive a retry instead of waiting for the sweep — and a
-    /// superseded row would otherwise never be driven again, leaving its
-    /// Phase 2 `Pending` forever. `Waiting` means another driver owns the
-    /// activation claim; spawning Phase 2 then could wake appends before
-    /// the successor is visible.
+    /// Drive a transition as far as possible right now, waiting on a fresh
+    /// claim for up to 700 ms. See `drive_transition_until` for the ordering
+    /// guarantees.
     pub async fn drive_transition(
         &self,
         row: &EpochTransitionRow,
         actor: &str,
     ) -> Result<DriveOutcome, StorageError> {
-        let outcome = match self.drive_activation(row, actor).await {
+        self.drive_transition_until(row, actor, Instant::now() + Duration::from_millis(700))
+            .await
+    }
+
+    /// Drive a transition as far as possible right now: activation first,
+    /// then spawn Phase 2 delivery — but only once a successor epoch is
+    /// client-visible (`successor_visible`).
+    ///
+    /// `SealCommit` fails the predecessor primary's blocked appends; if no
+    /// successor is `Ready` yet those appends merely issue redundant
+    /// `sm.seal()` calls. So `Waiting` and `Failed` never spawn, and
+    /// `Superseded` / DB-error exits spawn only when a later epoch is already
+    /// `Ready`. Rows that stay `Pending` are driven again by the sweep (and
+    /// by `ensure_epoch_primary_ready`, which also spawns a superseded
+    /// predecessor's Phase 2 once its successor publishes).
+    pub async fn drive_transition_until(
+        &self,
+        row: &EpochTransitionRow,
+        actor: &str,
+        deadline: Instant,
+    ) -> Result<DriveOutcome, StorageError> {
+        let outcome = match self.drive_activation(row, actor, deadline).await {
             Ok(o) => o,
             Err(e) => {
-                // DB-error exits must not skip finalizing the predecessor
-                // epoch either (failover-latency §1): best-effort spawn from
-                // a fresh row read, then propagate the original error.
+                // Best-effort spawn on DB-error exits too, but only under the
+                // same visibility gate; a fresh `Registering` claim (or any
+                // not-yet-visible successor) must not wake appends early.
                 if let Ok(Some(fresh)) = self
                     .store
                     .get_transition(row.stream_id, row.epoch, row.kind)
                     .await
-                    && fresh.phase2 == Phase2State::Pending
                 {
-                    self.spawn_phase2_for_transition(&fresh);
+                    self.maybe_spawn_phase2(&fresh).await;
                 }
                 return Err(e);
             }
@@ -371,14 +443,18 @@ impl StreamManagerStore {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if !matches!(outcome, DriveOutcome::Waiting)
-            && let Ok(Some(fresh)) = self
-                .store
-                .get_transition(row.stream_id, row.epoch, row.kind)
-                .await
-            && fresh.phase2 == Phase2State::Pending
+        // Activated (successor visible by construction) and Superseded
+        // (visible iff a later epoch is Ready) may spawn; Waiting/Failed
+        // leave Phase 2 Pending for the next driver.
+        if matches!(
+            outcome,
+            DriveOutcome::Activated(_) | DriveOutcome::Superseded(_)
+        ) && let Ok(Some(fresh)) = self
+            .store
+            .get_transition(row.stream_id, row.epoch, row.kind)
+            .await
         {
-            self.spawn_phase2_for_transition(&fresh);
+            self.maybe_spawn_phase2(&fresh).await;
         }
         Ok(outcome)
     }
@@ -453,8 +529,14 @@ impl StreamManagerStore {
         for row in rows {
             // Pre-step (from the former repair_unready_extents): never activate
             // an epoch onto a draining/dead replica set — supersede it onto
-            // surviving nodes via try_replace_unready_epoch instead.
+            // surviving nodes via try_replace_unready_epoch instead. A freshly
+            // allocated epoch first gets its grace window (one eager
+            // registration attempt, REGISTERING_LEASE_MS since its last
+            // activation transition); superseding younger than that just makes
+            // writers chase empty epochs at the same offset.
+            let grace_expired = row.lease_age_ms >= REGISTERING_LEASE_MS;
             if row.kind == TransitionKind::Advance
+                && grace_expired
                 && matches!(
                     row.activation,
                     ActivationState::Allocated | ActivationState::RegisterFailed
@@ -500,7 +582,13 @@ impl StreamManagerStore {
                 continue;
             }
 
-            match self.drive_transition(&row, "reconcile_sweep").await {
+            // Non-waiting drive: a fresh claim owned by a seal/create driver
+            // is skipped at once instead of polling it inside the heartbeat
+            // tick (which would delay the next dead-node sweep).
+            match self
+                .drive_transition_until(&row, "reconcile_sweep", Instant::now())
+                .await
+            {
                 Ok(DriveOutcome::Activated(activated)) => {
                     if activated.is_ready() {
                         repaired += 1;
@@ -542,15 +630,32 @@ impl StreamManagerStore {
     pub async fn ensure_epoch_primary_ready(
         &self,
         stream_id: StreamId,
-        mut epoch: Epoch,
+        epoch: Epoch,
     ) -> Result<(Epoch, String), StorageError> {
         // Bounded inside the 2 s SM request timeout: stale-seal RPC callers
         // must get an answer (Ready route or a retryable error) within it.
-        let deadline = Instant::now() + Duration::from_millis(1800);
+        self.ensure_epoch_primary_ready_until(
+            stream_id,
+            epoch,
+            Instant::now() + Duration::from_millis(1800),
+        )
+        .await
+    }
+
+    /// `ensure_epoch_primary_ready` against a caller-supplied deadline, so a
+    /// seal RPC that already spent time driving a transition shares one
+    /// budget instead of stacking a fresh one per helper.
+    pub(super) async fn ensure_epoch_primary_ready_until(
+        &self,
+        stream_id: StreamId,
+        mut epoch: Epoch,
+        deadline: Instant,
+    ) -> Result<(Epoch, String), StorageError> {
         loop {
             let row = self.store.get_advance_transition(stream_id, epoch).await?;
             match row {
                 Some(row) if row.is_ready() => {
+                    self.spawn_ready_predecessor_phase2(&row).await;
                     let replicas = self.store.get_replicas(stream_id, epoch).await?;
                     return Ok((epoch, Self::primary_addr_for_transition(&replicas)));
                 }
@@ -559,11 +664,12 @@ impl StreamManagerStore {
                 }
                 Some(row) => {
                     match self
-                        .drive_transition(&row, "ensure_epoch_primary_ready")
+                        .drive_transition_until(&row, "ensure_epoch_primary_ready", deadline)
                         .await?
                     {
                         DriveOutcome::Activated(activated) => {
                             let effective = activated.epoch;
+                            self.spawn_ready_predecessor_phase2(&activated).await;
                             let replicas = self.store.get_replicas(stream_id, effective).await?;
                             return Ok((effective, Self::primary_addr_for_transition(&replicas)));
                         }

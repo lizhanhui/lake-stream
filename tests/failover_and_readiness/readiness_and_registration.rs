@@ -955,3 +955,140 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
     sm.stop().await;
     en.stop().await;
 }
+
+/// The two axes CAS independently: a Phase 2 completion must neither
+/// invalidate an in-flight registration claim (activation version unchanged)
+/// nor refresh the registration lease timestamp. Registration errors are
+/// bounded to the `last_error` column width instead of failing the CAS.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
+    use stream_manager::metadata::{ActivationState, Phase2State};
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg.clone()).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 5000,
+        ..Default::default()
+    })
+    .await;
+    let en_addr = en.addr().to_string();
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (s1, e1, _, _) = cluster
+        .create_stream(
+            "transition-axis-cas",
+            1,
+            StorageClass::S3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster
+        .append(s1, Bytes::from_static(b"rec0"))
+        .await
+        .unwrap();
+
+    let res = meta
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            1,
+            0,
+            0,
+            &[(en_addr.clone(), 0)],
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res,
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch: Epoch(2),
+            ..
+        }
+    ));
+
+    // A 5000-char registration error is stored bounded to VARCHAR(1024)
+    // instead of failing the fail_activation CAS in strict mode.
+    let row = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let claimed = meta
+        .claim_activation(&row, "test-driver")
+        .await
+        .unwrap()
+        .expect("claim must succeed");
+    let long_error = "x".repeat(5000);
+    assert!(
+        meta.fail_activation(&claimed, &long_error, "register_failed", "test-driver")
+            .await
+            .unwrap()
+    );
+    let failed = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.activation, ActivationState::RegisterFailed);
+    let stored = failed.last_error.as_deref().unwrap_or_default();
+    assert!(
+        stored.chars().count() <= 1024,
+        "last_error must be bounded to the column width, got {} chars",
+        stored.chars().count()
+    );
+
+    // Re-claim, wait, then complete Phase 2: the activation CAS guard and
+    // the lease timestamp must be untouched by the Phase 2 update.
+    let claimed2 = meta
+        .claim_activation(&failed, "test-driver")
+        .await
+        .unwrap()
+        .expect("reclaim must succeed");
+    sleep(Duration::from_millis(300)).await;
+    assert!(meta.complete_phase2(&claimed2).await.unwrap());
+    let after_phase2 = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_phase2.phase2, Phase2State::Committed);
+    assert!(
+        after_phase2.lease_age_ms >= 200,
+        "Phase 2 CAS must not refresh the registration lease, lease_age_ms={}",
+        after_phase2.lease_age_ms
+    );
+    assert!(
+        meta.mark_ready_if_current(&claimed2).await.unwrap(),
+        "Phase 2 CAS must not invalidate the claimed activation version"
+    );
+    let ready = meta
+        .get_advance_transition(s1, Epoch(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ready.is_ready(), "{ready:?}");
+
+    sm.stop().await;
+    en.stop().await;
+}
