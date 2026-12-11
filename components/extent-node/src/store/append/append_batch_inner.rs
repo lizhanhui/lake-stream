@@ -10,18 +10,14 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::PendingAck;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
-use crate::store::{AppendJob, ExtentNodeStore};
-use crate::stream::{SealOutcome, SealReason};
+use crate::store::{AppendJob, ExtentNodeStore, StreamJob};
+use crate::stream::{OwnedLeaderGuard, SealOutcome, SealReason};
 
 impl ExtentNodeStore {
     /// Optimized batch append: all frames share the same stream_id/epoch.
     ///
-    /// Amortizes map lookups (3N → 3), leader elections (N → 1),
-    /// ReplicaInfo access (N clones → 0, borrow within guard), and
-    /// atomic operations (2N → 2).
-    ///
-    /// Pin guards are scoped in blocks so they're dropped before `.await` points
-    /// (papaya pin guards are non-Send).
+    /// Amortizes map lookups, leader election, `StreamView` load (once per batch,
+    /// 0 atomic RMWs), and `ForwardBatch` creation.
     #[fastrace::trace(name = "en.append_batch")]
     pub(crate) async fn handle_append_batch_inner(
         &self,
@@ -54,7 +50,7 @@ impl ExtentNodeStore {
         let mut extent_full = false;
 
         // ── Validation + leader election + batch appends (scoped pin guard) ──
-        let (epoch, batch_len, stream_handle, early_done) = {
+        let (epoch, leader_opt): (Epoch, Option<OwnedLeaderGuard>) = {
             let guard = self.streams.pin();
             let stream = match guard.get(&stream_id) {
                 Some(s) => s,
@@ -71,8 +67,8 @@ impl ExtentNodeStore {
                 }
             };
 
-            let pre_role = stream.role_state();
-            let epoch = pre_role.epoch;
+            let pre_view = stream.view();
+            let epoch = pre_view.epoch;
             let client_epoch = frames[0].epoch();
             if client_epoch != Epoch(0) && client_epoch != epoch {
                 for frame in frames {
@@ -85,8 +81,8 @@ impl ExtentNodeStore {
                 }
                 return responses;
             }
-            if pre_role.is_epoch_sealed(epoch) {
-                let extent_id = stream
+            if pre_view.is_epoch_sealed(epoch) {
+                let extent_id = pre_view
                     .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
                     .unwrap_or(ExtentId(0));
@@ -100,8 +96,8 @@ impl ExtentNodeStore {
                 }
                 return responses;
             }
-            if pre_role.primary_replica_at(epoch).is_none() {
-                let extent_id = pre_role
+            if pre_view.primary_replica_at(epoch).is_none() {
+                let extent_id = pre_view
                     .replica
                     .as_ref()
                     .map_or(ExtentId(0), |replica| replica.extent_id);
@@ -115,45 +111,44 @@ impl ExtentNodeStore {
                 }
                 return responses;
             }
-            drop(pre_role);
+            drop(pre_view);
 
             let batch_len = frames.len() as u64;
-            let prev = stream.in_flight().fetch_add(batch_len, Ordering::Acquire);
-
-            if prev > 0 {
-                // SLOW PATH: active writer exists. Push all as AppendJobs.
-                for frame in frames {
-                    let (offset_span, timestamp_ms, sequence) = match frame.variable_header {
-                        VariableHeader::Append {
+            let mut leader = match stream.try_acquire_leader(batch_len) {
+                Ok(g) => g,
+                Err(_) => {
+                    for frame in frames {
+                        let (offset_span, timestamp_ms, sequence) = match frame.variable_header {
+                            VariableHeader::Append {
+                                offset_span,
+                                timestamp_ms,
+                                sequence,
+                                ..
+                            } => (offset_span, timestamp_ms, sequence),
+                            _ => (1, 0, EntrySequence::NONE),
+                        };
+                        let job = AppendJob {
+                            request_id: frame.request_id(),
+                            stream_id,
+                            epoch,
+                            entry_count: 0,
                             offset_span,
                             timestamp_ms,
                             sequence,
-                            ..
-                        } => (offset_span, timestamp_ms, sequence),
-                        _ => (1, 0, EntrySequence::NONE),
-                    };
-                    let job = AppendJob {
-                        request_id: frame.request_id(),
-                        stream_id,
-                        epoch,
-                        entry_count: 0,
-                        offset_span,
-                        timestamp_ms,
-                        sequence,
-                        sequences: Vec::new(),
-                        payload: frame.payload.clone().unwrap_or_default(),
-                        response_tx: response_tx.cloned(),
-                    };
-                    let _ = stream.job_tx().send(job);
+                            sequences: Vec::new(),
+                            payload: frame.payload.clone().unwrap_or_default(),
+                            response_tx: response_tx.cloned(),
+                        };
+                        let _ = stream.job_tx().send(StreamJob::Append(job));
+                    }
+                    return responses;
                 }
-                return responses; // All deferred — empty responses.
-            }
+            };
 
-            // FAST PATH: I'm the active writer (prev == 0).
-            // Re-verify `role_state` AFTER `in_flight.fetch_add(batch_len, Acquire)`.
-            let role = stream.role_state();
-            if role.is_epoch_sealed(epoch) {
-                let extent_id = stream
+            // FAST PATH: Active single writer (prev == 0). Load `StreamView` ONCE.
+            let mut view = stream.view_full();
+            if view.is_epoch_sealed(epoch) {
+                let extent_id = view
                     .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
                     .unwrap_or(ExtentId(0));
@@ -170,16 +165,20 @@ impl ExtentNodeStore {
                         responses.push(err);
                     }
                 }
-                (epoch, batch_len, std::sync::Arc::clone(stream), true)
-            } else if let Some(replica) = role.primary_replica_at(epoch) {
-                if stream.has_deferred_successor() {
-                    let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream);
+                (epoch, leader.finish(stream))
+            } else if let Some(replica) = view.primary_replica_at(epoch).cloned() {
+                if view.deferred_successor.is_some()
+                    && leader.with_state_mut(|state| {
+                        self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
+                    })
+                {
+                    view = stream.view_full();
                 }
                 let (sealed_err_code, sealed_err_msg) =
-                    self.classify_immutable_append_error(stream);
-                let max_cap = stream.max_extent_capacity();
-                let ts_type = stream.timestamp_type();
-                let trim_offset = stream.trim_offset();
+                    self.classify_immutable_append_error_view(&view);
+                let max_cap = view.max_extent_capacity;
+                let ts_type = view.timestamp_type;
+                let trim_offset = view.trim_offset;
                 let log_append_ts = match ts_type {
                     TimestampType::LogAppendTime => stream.next_timestamp_ms(),
                     TimestampType::CreateTime => 0,
@@ -207,9 +206,16 @@ impl ExtentNodeStore {
                 let mut deferred_non_success: SmallVec<[DeferredNonSuccess; 4]> = SmallVec::new();
                 let mut batch_arena_slice: Option<Bytes> = None;
                 let mut batch_total_span = 0u32;
-                let active_res = stream.with_mutable_extent(|writer| {
-                    let eid = writer.id;
-                    let mut deferred = writer.begin_deferred_batch();
+
+                let active_res: Result<(), StorageError> = leader.with_state_mut(|state| {
+                    let Some(eid) = state.active_writer_mut().map(|w| w.id) else {
+                        return Err(common::errors::InternalSnafu {
+                            message: format!("stream {}: no active extent", stream.id),
+                        }
+                        .build());
+                    };
+                    let mut deferred = state.active_writer_mut().unwrap().begin_deferred_batch();
+
                     for frame in frames {
                         let request_id = frame.request_id();
                         let (offset_span, req_ts, sequence) = match frame.variable_header {
@@ -250,7 +256,8 @@ impl ExtentNodeStore {
                         }
 
                         if sequence.is_enabled() {
-                            match stream.check_producer_sequence(
+                            match stream.check_producer_sequence_with_state(
+                                state,
                                 sequence,
                                 offset_span,
                                 now_ms,
@@ -313,18 +320,20 @@ impl ExtentNodeStore {
                             TimestampType::CreateTime => req_ts,
                         };
 
-                        match writer.append_entry_deferred(
+                        let append_res = state.active_writer_mut().unwrap().append_entry_deferred(
                             &mut deferred,
                             payload_bytes,
                             offset_span,
                             effective_ts,
-                        ) {
+                        );
+                        match append_res {
                             Ok(result) => {
                                 if ts_type == TimestampType::CreateTime {
                                     stream.raise_timestamp_floor(result.timestamp_ms);
                                 }
                                 if sequence.is_enabled() {
-                                    stream.record_producer_committed(
+                                    stream.record_producer_committed_with_state(
+                                        state,
                                         sequence,
                                         result.offset.0,
                                         result.offset_span,
@@ -382,6 +391,8 @@ impl ExtentNodeStore {
                             }
                         }
                     }
+
+                    let writer = state.active_writer_mut().unwrap();
                     writer.publish_deferred(deferred);
                     if !is_standalone && !entries.is_empty() {
                         let first_byte_pos = entries[0].byte_pos;
@@ -392,9 +403,9 @@ impl ExtentNodeStore {
                         batch_arena_slice =
                             Some(writer.committed_slice(first_byte_pos, end_byte_pos));
                     }
+                    Ok(())
                 });
 
-                // Deliver deferred errors and duplicate ACKs after releasing `self.writers`.
                 for item in deferred_non_success {
                     match item {
                         DeferredNonSuccess::Error(err) => {
@@ -454,9 +465,7 @@ impl ExtentNodeStore {
                                     epoch,
                                     created_at: Instant::now(),
                                 });
-                                let mut inner = aq.lock_inner();
-                                inner.receive_pending();
-                                inner.drain_quorum();
+                                aq.try_drain_quorum();
                             }
                         }
                     }
@@ -479,7 +488,6 @@ impl ExtentNodeStore {
                     }
                 }
 
-                // Process successful entries: metrics, forwards, ACKs (reusing `replica` under `_transition`).
                 if !entries.is_empty() {
                     let total_bytes: u64 = entries.iter().map(|e| e.payload_len as u64).sum();
                     self.metrics
@@ -537,44 +545,51 @@ impl ExtentNodeStore {
                                 });
                             }
                         }
-                        let batch_extent_id = entries[0].extent_id;
-                        let fwd_seqs = if entries.iter().any(|e| e.sequence.is_enabled()) {
-                            entries.iter().map(|e| e.sequence).collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let forward_batch = Frame::new(
-                            VariableHeader::ForwardBatch {
-                                stream_id,
-                                extent_id: batch_extent_id,
+                        if view.has_secondaries() {
+                            let batch_extent_id = entries[0].extent_id;
+                            let fwd_seqs = if entries.iter().any(|e| e.sequence.is_enabled()) {
+                                entries.iter().map(|e| e.sequence).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let forward_batch = Frame::new(
+                                VariableHeader::ForwardBatch {
+                                    stream_id,
+                                    extent_id: batch_extent_id,
+                                    epoch,
+                                    start_offset: entries[0].offset,
+                                    start_byte_pos: entries[0].byte_pos,
+                                    entry_count: entries.len() as u32,
+                                    offset_span: batch_total_span,
+                                    sequences: fwd_seqs,
+                                },
+                                batch_arena_slice,
+                            );
+                            stream.send_forward_batch_with_init_view(
+                                &view,
+                                batch_extent_id,
                                 epoch,
-                                start_offset: entries[0].offset,
-                                start_byte_pos: entries[0].byte_pos,
-                                entry_count: entries.len() as u32,
-                                offset_span: batch_total_span,
-                                sequences: fwd_seqs,
-                            },
-                            batch_arena_slice,
-                        );
-                        stream.send_forward_batch_with_init(
-                            batch_extent_id,
-                            epoch,
-                            std::iter::once(forward_batch),
-                        );
+                                std::iter::once(forward_batch),
+                            );
+                        }
                     }
                 }
 
-                (epoch, batch_len, std::sync::Arc::clone(stream), false)
+                if extent_full {
+                    (epoch, Some(leader.into_owned(stream)))
+                } else {
+                    (epoch, leader.finish(stream))
+                }
             } else {
-                let extent_id = role.replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
+                let extent_id = view.replica.as_ref().map_or(ExtentId(0), |ri| ri.extent_id);
                 for frame in frames {
-                    let err = if client_epoch != Epoch(0) && client_epoch != role.epoch {
+                    let err = if client_epoch != Epoch(0) && client_epoch != view.epoch {
                         Frame::error_from_request(
                             frame,
                             ErrorCode::EpochStale,
                             &format!(
                                 "epoch stale: client={}, current={}",
-                                client_epoch, role.epoch
+                                client_epoch, view.epoch
                             ),
                             ExtentId(0),
                         )
@@ -592,141 +607,130 @@ impl ExtentNodeStore {
                         responses.push(err);
                     }
                 }
-                (epoch, batch_len, std::sync::Arc::clone(stream), true)
+                (epoch, leader.finish(stream))
             }
         };
         // Pin guard dropped — safe to .await.
 
-        if early_done {
-            let remaining = stream_handle
-                .in_flight()
-                .fetch_sub(batch_len, Ordering::Release);
-            if remaining > batch_len {
-                let batch_seals = self.drain_follower_jobs_on_stream(&stream_handle).await;
-                for outcome in &batch_seals {
-                    self.dispatch_seal_outcome(stream_id, outcome);
-                }
-            }
-            return responses;
-        }
-
-        // ── Extent-full: seal+create, retry failed frames, then drain ──
         if extent_full {
+            let Some(mut leader) = leader_opt else {
+                return responses;
+            };
+            let stream = std::sync::Arc::clone(leader.stream());
             let mut seal_outcomes: SmallVec<[SealOutcome; 1]> = SmallVec::new();
             let mut cursor = 0usize;
 
-            while cursor < failed_frames.len() {
-                let outcome =
-                    self.seal_and_create_on_stream(&stream_handle, SealReason::ExtentFull);
-                match outcome {
-                    SealOutcome::RolledOver(_) => {
-                        seal_outcomes.push(outcome);
-                    }
-                    SealOutcome::SealedOnly {
-                        sealed_extent_id, ..
-                    } => {
-                        seal_outcomes.push(outcome);
-                        let (err_code, err_msg) = self.sealed_only_append_error();
-                        for ff in &failed_frames[cursor..] {
-                            let err = Frame::append_ack_error(
-                                ff.request_id,
-                                stream_id,
-                                epoch,
-                                sealed_extent_id,
-                                err_code,
-                                err_msg,
-                            );
-                            if let Some(tx) = response_tx {
-                                let _ = tx.try_send(err);
-                            } else {
-                                responses.push(err);
-                            }
+            leader.with_state_mut(|state| {
+                while cursor < failed_frames.len() {
+                    let outcome =
+                        self.seal_and_create_on_stream(&stream, state, SealReason::ExtentFull);
+                    match outcome {
+                        SealOutcome::RolledOver(_) => {
+                            seal_outcomes.push(outcome);
                         }
-                        break;
-                    }
-                    SealOutcome::Skipped => {
-                        let (err_code, err_msg) = if stream_handle.is_epoch_sealed(epoch) {
-                            (ErrorCode::EpochSealed, "epoch is sealed")
-                        } else {
-                            (
-                                ErrorCode::EpochSealed,
-                                "extent full: eviction blocked, seal required",
-                            )
-                        };
-                        for ff in &failed_frames[cursor..] {
-                            let err = Frame::append_ack_error(
-                                ff.request_id,
-                                stream_id,
-                                epoch,
-                                ExtentId(0),
-                                err_code,
-                                err_msg,
-                            );
-                            if let Some(tx) = response_tx {
-                                let _ = tx.try_send(err);
-                            } else {
-                                responses.push(err);
+                        SealOutcome::SealedOnly {
+                            sealed_extent_id, ..
+                        } => {
+                            seal_outcomes.push(outcome);
+                            let (err_code, err_msg) = self.sealed_only_append_error();
+                            for ff in &failed_frames[cursor..] {
+                                let err = Frame::append_ack_error(
+                                    ff.request_id,
+                                    stream_id,
+                                    epoch,
+                                    sealed_extent_id,
+                                    err_code,
+                                    err_msg,
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                } else {
+                                    responses.push(err);
+                                }
                             }
+                            break;
                         }
+                        SealOutcome::Skipped => {
+                            let (err_code, err_msg) = if stream.is_epoch_sealed(epoch) {
+                                (ErrorCode::EpochSealed, "epoch is sealed")
+                            } else {
+                                (
+                                    ErrorCode::EpochSealed,
+                                    "extent full: eviction blocked, seal required",
+                                )
+                            };
+                            for ff in &failed_frames[cursor..] {
+                                let err = Frame::append_ack_error(
+                                    ff.request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    err_code,
+                                    err_msg,
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                } else {
+                                    responses.push(err);
+                                }
+                            }
+                            break;
+                        }
+                    }
+
+                    let mut just_sealed = true;
+                    let mut retry_full_at: Option<usize> = None;
+                    for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
+                        let (resp, retry_full) = self.do_append_and_respond(
+                            &stream,
+                            state,
+                            ff.request_id,
+                            stream_id,
+                            epoch,
+                            ff.offset_span,
+                            ff.timestamp_ms,
+                            ff.sequence,
+                            ff.payload.clone(),
+                            response_tx.cloned(),
+                        );
+                        if let Some(frame) = resp {
+                            responses.push(frame);
+                        }
+                        if retry_full {
+                            if just_sealed && offset == 0 {
+                                let err = Frame::append_ack_error(
+                                    ff.request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    ErrorCode::PayloadTooLarge,
+                                    "payload exceeds extent capacity after seal and retry",
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                } else {
+                                    responses.push(err);
+                                }
+                                cursor += 1;
+                                just_sealed = false;
+                                continue;
+                            }
+                            retry_full_at = Some(cursor + offset);
+                            break;
+                        }
+                        just_sealed = false;
+                    }
+
+                    if let Some(idx) = retry_full_at {
+                        cursor = idx;
+                    } else {
                         break;
                     }
                 }
+            });
 
-                let mut just_sealed = true;
-                let mut retry_full_at: Option<usize> = None;
-                for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
-                    let (resp, retry_full) = self.do_append_and_respond(
-                        &stream_handle,
-                        ff.request_id,
-                        stream_id,
-                        epoch,
-                        ff.offset_span,
-                        ff.timestamp_ms,
-                        ff.sequence,
-                        ff.payload.clone(),
-                        response_tx.cloned(),
-                    );
-                    if let Some(frame) = resp {
-                        responses.push(frame);
-                    }
-                    if retry_full {
-                        if just_sealed && offset == 0 {
-                            let err = Frame::append_ack_error(
-                                ff.request_id,
-                                stream_id,
-                                epoch,
-                                ExtentId(0),
-                                ErrorCode::PayloadTooLarge,
-                                "payload exceeds extent capacity after seal and retry",
-                            );
-                            if let Some(tx) = response_tx {
-                                let _ = tx.try_send(err);
-                            } else {
-                                responses.push(err);
-                            }
-                            cursor += 1;
-                            just_sealed = false;
-                            continue;
-                        }
-                        retry_full_at = Some(cursor + offset);
-                        break;
-                    }
-                    just_sealed = false;
-                }
-
-                if let Some(idx) = retry_full_at {
-                    cursor = idx;
-                } else {
-                    break;
-                }
-            }
-
-            let remaining = stream_handle
-                .in_flight()
-                .fetch_sub(batch_len, Ordering::Release);
-
-            if remaining > batch_len {
-                let batch_seals = self.drain_follower_jobs_on_stream(&stream_handle).await;
+            if leader.release_own_slots() {
+                let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -737,13 +741,9 @@ impl ExtentNodeStore {
             return responses;
         }
 
-        // ── Normal path: decrement in_flight and drain followers if any ──
-        let remaining = stream_handle
-            .in_flight()
-            .fetch_sub(batch_len, Ordering::Release);
-
-        if remaining > batch_len {
-            let batch_seals = self.drain_follower_jobs_on_stream(&stream_handle).await;
+        // ── Normal path: drain followers if any arrived ──
+        if let Some(leader) = leader_opt {
+            let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
             for outcome in &batch_seals {
                 self.dispatch_seal_outcome(stream_id, outcome);
             }

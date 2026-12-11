@@ -20,23 +20,25 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
     for eid in 1..=1050u32 {
         let off = (eid - 1) as u64;
         if eid > 1 {
-            store.handle_forward_init_extent(Frame::new(
-                VariableHeader::ForwardInitExtent {
-                    stream_id,
-                    extent_id: ExtentId(eid),
-                    epoch: Epoch(0),
-                    start_offset: Offset(off),
-                    extent_capacity: 4096,
-                    cache_extents: 4,
-                    min_extent_capacity: 4096,
-                    max_extent_capacity: 4096,
-                    extent_growth_factor: 1,
-                    storage_class: StorageClass::S3,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    enable_extent_pool: false,
-                },
-                None,
-            ));
+            store
+                .handle_forward_init_extent(Frame::new(
+                    VariableHeader::ForwardInitExtent {
+                        stream_id,
+                        extent_id: ExtentId(eid),
+                        epoch: Epoch(0),
+                        start_offset: Offset(off),
+                        extent_capacity: 4096,
+                        cache_extents: 4,
+                        min_extent_capacity: 4096,
+                        max_extent_capacity: 4096,
+                        extent_growth_factor: 1,
+                        storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        enable_extent_pool: false,
+                    },
+                    None,
+                ))
+                .await;
         }
         let wm = store
             .handle_frame(
@@ -65,29 +67,33 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
             s.with_extent(ExtentId(eid), |e| crc32fast::hash(&e.committed_data()))
                 .unwrap()
         };
-        store.handle_forward_checksum(Frame::new(
-            VariableHeader::ForwardChecksum {
-                stream_id,
-                extent_id: ExtentId(eid),
-                epoch: Epoch(0),
-                checksum: crc,
-                committed_bytes: 5,
-            },
-            None,
-        ));
-        store.handle_forward_flushed(Frame::new(
-            VariableHeader::ForwardFlushed {
-                request_id: eid,
-                stream_id,
-                extent_id: ExtentId(eid),
-                epoch: Epoch(0),
-            },
-            None,
-        ));
+        store
+            .handle_forward_checksum(Frame::new(
+                VariableHeader::ForwardChecksum {
+                    stream_id,
+                    extent_id: ExtentId(eid),
+                    epoch: Epoch(0),
+                    checksum: crc,
+                    committed_bytes: 5,
+                },
+                None,
+            ))
+            .await;
+        store
+            .handle_forward_flushed(Frame::new(
+                VariableHeader::ForwardFlushed {
+                    request_id: eid,
+                    stream_id,
+                    extent_id: ExtentId(eid),
+                    epoch: Epoch(0),
+                },
+                None,
+            ))
+            .await;
     }
 
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let evicted_count = store.evict_expired_flushed_extents();
+    let evicted_count = store.evict_expired_flushed_extents().await;
     assert!(evicted_count > 0);
     {
         let g = store.streams.pin();
@@ -147,23 +153,25 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
         assert_eq!(s.evict_expired_flushed_extents(Duration::from_millis(1)), 1);
         assert_eq!(s.mutable_extent_id(), None);
     }
-    store_resume.handle_forward_init_extent(Frame::new(
-        VariableHeader::ForwardInitExtent {
-            stream_id: sid_resume,
-            extent_id: ExtentId(2),
-            epoch: Epoch(0),
-            start_offset: Offset(1),
-            extent_capacity: 4096,
-            cache_extents: 4,
-            min_extent_capacity: 4096,
-            max_extent_capacity: 4096,
-            extent_growth_factor: 1,
-            storage_class: StorageClass::S3,
-            timestamp_type: common::types::TimestampType::LogAppendTime,
-            enable_extent_pool: false,
-        },
-        None,
-    ));
+    store_resume
+        .handle_forward_init_extent(Frame::new(
+            VariableHeader::ForwardInitExtent {
+                stream_id: sid_resume,
+                extent_id: ExtentId(2),
+                epoch: Epoch(0),
+                start_offset: Offset(1),
+                extent_capacity: 4096,
+                cache_extents: 4,
+                min_extent_capacity: 4096,
+                max_extent_capacity: 4096,
+                extent_growth_factor: 1,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                enable_extent_pool: false,
+            },
+            None,
+        ))
+        .await;
     assert!(
         !store_resume.forwarding_quarantined(sid_resume, Epoch(0)),
         "resumed ForwardInitExtent after TTL eviction must not quarantine Secondary"
@@ -350,7 +358,7 @@ async fn shutdown_seals_only_non_empty_standalone_s3_active_extents() {
             .await;
     }
 
-    let sealed_count = store.seal_standalone_s3_active_extents_for_shutdown();
+    let sealed_count = store.seal_standalone_s3_active_extents_for_shutdown().await;
     assert_eq!(
         sealed_count, 1,
         "only non-empty standalone RF=1 S3 active extent must be sealed on shutdown"

@@ -654,19 +654,21 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
         register_secondary_extent_sync(&store, stream_id, ExtentId(1), Epoch(0), Offset(0), 4096);
     assert!(!reg0.is_error_response());
     for i in 0..2u64 {
-        let _ = store.handle_forward(Frame::new(
-            VariableHeader::Forward {
-                stream_id,
-                extent_id: ExtentId(1),
-                epoch: Epoch(0),
-                offset: Offset(i),
-                byte_pos: i * 20,
-                offset_span: 1,
-                timestamp_ms: 1000 + i,
-                sequence: common::types::EntrySequence::NONE,
-            },
-            Some(Bytes::from_static(b"1234")),
-        ));
+        let _ = store
+            .handle_forward(Frame::new(
+                VariableHeader::Forward {
+                    stream_id,
+                    extent_id: ExtentId(1),
+                    epoch: Epoch(0),
+                    offset: Offset(i),
+                    byte_pos: i * 20,
+                    offset_span: 1,
+                    timestamp_ms: 1000 + i,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"1234")),
+            ))
+            .await;
     }
     // SM seals epoch-0 extent 1 (suppose Primary actually committed 5 records).
     {
@@ -863,7 +865,9 @@ async fn deferred_successor_two_stage_grace_s3_escalation_and_proactive_resume()
     // 4. Proactive resume: marking extent 1 flushed (and raising budget / evicting)
     //    allows `try_resume_deferred_successors_after_flush` to create extent 2 in epoch 0.
     store.arena_budget.set_max_bytes(16_384);
-    store.try_resume_deferred_successors_after_flush(stream_id);
+    store
+        .try_resume_deferred_successors_after_flush(stream_id)
+        .await;
     assert!(
         !store
             .streams

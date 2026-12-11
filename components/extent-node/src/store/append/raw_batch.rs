@@ -12,16 +12,16 @@ use crate::ack_queue::PendingAck;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
 use crate::store::ExtentNodeStore;
 use crate::store::types::ReplicaInfo;
-use crate::stream::Stream;
+use crate::stream::{Stream, StreamWriterState};
 
 impl ExtentNodeStore {
     /// Perform a contiguous `AppendBatch` write (universal 16-byte entry framing) into
-    /// the active extent, forward a single zero-copy `ForwardBatch` to secondaries, and
-    /// enqueue a single batch `PendingAck` (or send `AppendBatchAck` immediately for RF=1).
+    /// the active extent under exclusive single-writer ownership.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn do_append_raw_batch_and_respond(
         &self,
         stream: &Stream,
+        state: &mut StreamWriterState,
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,
@@ -30,9 +30,9 @@ impl ExtentNodeStore {
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
     ) -> (Option<Frame>, bool) {
-        let role = stream.role_state();
-        if role.is_epoch_sealed(epoch) {
-            let extent_id = stream
+        let view = stream.view();
+        if view.is_epoch_sealed(epoch) {
+            let extent_id = view
                 .last_immutable_extent_at_epoch(epoch)
                 .map(|(id, _, _, _, _)| id)
                 .unwrap_or(ExtentId(0));
@@ -50,7 +50,7 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
-        let Some(replica) = role.primary_replica_at(epoch) else {
+        let Some(replica) = view.primary_replica_at(epoch).cloned() else {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
@@ -65,9 +65,11 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         };
+        drop(view);
         self.do_append_raw_batch_and_respond_with_replica(
             stream,
-            replica,
+            state,
+            &replica,
             request_id,
             stream_id,
             epoch,
@@ -79,11 +81,12 @@ impl ExtentNodeStore {
     }
 
     /// Inner `AppendBatch` write when caller owns the stream's `in_flight` pipeline
-    /// and validated `replica` via `primary_replica_at(stream_id, epoch)`.
+    /// and validated `replica`. Loads `StreamView` ONCE (0 RMWs).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn do_append_raw_batch_and_respond_with_replica(
         &self,
         stream: &Stream,
+        state: &mut StreamWriterState,
         replica: &ReplicaInfo,
         request_id: u32,
         stream_id: StreamId,
@@ -127,11 +130,8 @@ impl ExtentNodeStore {
             return (Some(err), false);
         }
 
-        // Pre-validate batch framing and per-entry max_extent_capacity once before touching
-        // the active extent so oversized entries fail immediately without triggering
-        // unnecessary rollovers or non-atomic partial batch commits (CRB-003), while avoiding
-        // duplicate header validation inside `append_entries_batch_prevalidated`.
-        let max_cap = stream.max_extent_capacity();
+        let mut view = stream.view_full();
+        let max_cap = view.max_extent_capacity;
         let (total_span, client_max_ts) = match crate::extent::Extent::validate_batch_entry_sizes(
             &raw_payload,
             entry_count,
@@ -155,8 +155,8 @@ impl ExtentNodeStore {
             }
         };
 
-        let ts_type = stream.timestamp_type();
-        let trim_offset = stream.trim_offset();
+        let ts_type = view.timestamp_type;
+        let trim_offset = view.trim_offset;
         let is_standalone = replica.is_standalone();
         let has_idempotent_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
         let now_ms = if has_idempotent_seqs {
@@ -165,7 +165,6 @@ impl ExtentNodeStore {
             0
         };
 
-        // Atomic pre-validation of all idempotent entries in the batch before mutating extent/state.
         let mut eff_payload = raw_payload;
         let mut eff_entry_count = entry_count;
         let mut eff_total_span = total_span;
@@ -189,7 +188,12 @@ impl ExtentNodeStore {
                 pos += crate::extent::ENTRY_HEADER_SIZE + len;
             }
 
-            match stream.plan_producer_batch(&items, now_ms, self.producer_id_expiration_ms) {
+            match stream.plan_producer_batch_with_state(
+                state,
+                &items,
+                now_ms,
+                self.producer_id_expiration_ms,
+            ) {
                 Err((code, msg)) => {
                     let err = Frame::append_ack_error_with_trim(
                         request_id,
@@ -215,7 +219,11 @@ impl ExtentNodeStore {
                     self.metrics
                         .idempotent_duplicates_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let dup_extent_id = stream.mutable_extent_id().unwrap_or(replica.extent_id);
+                    let dup_extent_id = view
+                        .extents
+                        .last()
+                        .map(|e| e.id)
+                        .unwrap_or(replica.extent_id);
                     let already_quorum = is_standalone
                         || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum || response_tx.is_none() {
@@ -261,9 +269,7 @@ impl ExtentNodeStore {
                             epoch,
                             created_at: Instant::now(),
                         });
-                        let mut inner = aq.lock_inner();
-                        inner.receive_pending();
-                        inner.drain_quorum();
+                        aq.try_drain_quorum();
                     }
                     return (None, false);
                 }
@@ -274,10 +280,7 @@ impl ExtentNodeStore {
                     prefix_end_offset,
                     prefix_max_ts,
                 }) => {
-                    // IDP-004: Ensure the newly appended suffix will sit immediately adjacent to
-                    // the duplicate prefix so AppendBatchAck's `[base_offset, base_offset+span)`
-                    // never spans across another producer's interleaved records.
-                    let current_tail = stream.max_offset().0;
+                    let current_tail = view.max_end_offset().0;
                     if current_tail != prefix_end_offset {
                         let err = Frame::append_ack_error_with_trim(
                             request_id,
@@ -319,7 +322,14 @@ impl ExtentNodeStore {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => 0,
         };
-        let append_res = stream.with_mutable_extent(|ext| {
+
+        let try_write = |state: &mut StreamWriterState| {
+            let Some(ext) = state.active_writer_mut() else {
+                return Err(common::errors::InternalSnafu {
+                    message: format!("stream {}: no active extent", stream.id),
+                }
+                .build());
+            };
             let eid = ext.id;
             match ext.append_entries_batch_prevalidated(
                 &eff_payload,
@@ -335,43 +345,37 @@ impl ExtentNodeStore {
                     } else {
                         Some(ext.committed_slice(res.byte_pos, res.end_byte_pos))
                     };
-                    (eid, Ok((res, arena_slice)))
+                    Ok((eid, res, arena_slice))
                 }
-                Err(e) => (eid, Err(e)),
+                Err(e) => Err(e),
             }
-        });
+        };
 
-        let (extent_id, batch_result, arena_slice) = match append_res {
-            Ok((eid, Ok((res, slice)))) => (eid, res, slice),
-            Ok((_, Err(StorageError::ExtentFull { .. }))) => return (None, true),
-            Ok((_, Err(StorageError::ExtentImmutable { extent_id, .. }))) => {
-                if stream.has_deferred_successor()
-                    && self.try_resume_deferred_successor_on_stream(stream_id, stream)
-                    && let Ok((eid, Ok((res, slice)))) = stream.with_mutable_extent(|ext| {
-                        let eid = ext.id;
-                        match ext.append_entries_batch_prevalidated(
-                            &eff_payload,
-                            eff_entry_count,
-                            eff_total_span,
-                            eff_client_max_ts,
-                            ts_type,
-                            log_append_ts,
-                        ) {
-                            Ok(res) => {
-                                let arena_slice = if is_standalone {
-                                    None
-                                } else {
-                                    Some(ext.committed_slice(res.byte_pos, res.end_byte_pos))
-                                };
-                                (eid, Ok((res, arena_slice)))
-                            }
-                            Err(e) => (eid, Err(e)),
-                        }
-                    })
+        let (extent_id, batch_result, arena_slice) = match try_write(state) {
+            Ok(v) => v,
+            Err(StorageError::ExtentFull { .. }) => return (None, true),
+            Err(StorageError::ExtentImmutable { extent_id, .. }) => {
+                if view.deferred_successor.is_some()
+                    && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
                 {
-                    (eid, res, slice)
+                    view = stream.view_full();
+                    match try_write(state) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let (err_code, err_msg) =
+                                self.classify_immutable_append_error_view(&view);
+                            let err = Frame::append_ack_error(
+                                request_id, stream_id, epoch, extent_id, err_code, err_msg,
+                            );
+                            if let Some(ref tx) = response_tx {
+                                let _ = tx.try_send(err);
+                                return (None, false);
+                            }
+                            return (Some(err), false);
+                        }
+                    }
                 } else {
-                    let (err_code, err_msg) = self.classify_immutable_append_error(stream);
+                    let (err_code, err_msg) = self.classify_immutable_append_error_view(&view);
                     let err = Frame::append_ack_error(
                         request_id, stream_id, epoch, extent_id, err_code, err_msg,
                     );
@@ -382,7 +386,7 @@ impl ExtentNodeStore {
                     return (Some(err), false);
                 }
             }
-            Ok((_, Err(e))) | Err(e) => {
+            Err(e) => {
                 let err = Frame::append_ack_error(
                     request_id,
                     stream_id,
@@ -401,9 +405,9 @@ impl ExtentNodeStore {
 
         stream.raise_timestamp_floor(batch_result.max_timestamp_ms);
 
-        // Commit newly appended entries into ProducerStateTable ONLY AFTER extent write succeeds.
         if has_idempotent_seqs {
-            stream.record_producer_batch_committed(
+            stream.record_producer_batch_committed_with_state(
+                state,
                 eff_sequences,
                 batch_result.base_offset.0,
                 &eff_payload,
@@ -507,7 +511,12 @@ impl ExtentNodeStore {
                 },
                 arena_slice,
             );
-            stream.send_forward_batch_with_init(extent_id, epoch, std::iter::once(forward_batch));
+            stream.send_forward_batch_with_init_view(
+                &view,
+                extent_id,
+                epoch,
+                std::iter::once(forward_batch),
+            );
 
             (None, false)
         }

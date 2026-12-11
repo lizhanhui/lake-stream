@@ -266,7 +266,7 @@ impl ExtentNode {
                         // was dropped due to transient channel backpressure (Finding 13).
                         tick_store.reconcile_unflushed_extents();
                         // Reclaim flushed S3 extents past `flushed_cache_ttl_secs` on idle streams.
-                        tick_store.evict_expired_flushed_extents();
+                        tick_store.evict_expired_flushed_extents().await;
                         // Snapshot (StreamId, Epoch) pairs — lightweight read-only scan.
                         let streams = tick_store.stream_epochs();
                         for (stream_id, epoch) in streams {
@@ -622,7 +622,8 @@ impl ExtentNode {
         //    confirm SM ACKs before disconnecting.
         let mut shutdown_updates = self
             .store
-            .seal_standalone_s3_active_extents_for_shutdown_updates();
+            .seal_standalone_s3_active_extents_for_shutdown_updates()
+            .await;
         let quorum_wait = self
             .store
             .replication_timeout

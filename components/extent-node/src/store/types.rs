@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use common::types::{
     EntrySequence, Epoch, ExtentId, ExtentPolicy, Offset, ROLE_PRIMARY, StorageClass, StreamId,
@@ -7,6 +9,8 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 use rpc::frame::Frame;
+
+use crate::stream::{SealNotification, SealOutcome};
 
 /// Notification emitted by the Primary to update Stream Manager about extent state.
 /// Sent to the SM connection task which forwards it as an UPDATE_EXTENT frame.
@@ -118,8 +122,42 @@ pub(crate) struct AppendJob {
     pub response_tx: Option<Sender<Frame>>,
 }
 
-/// High-priority per-stream control operation executed inside the stream's
-/// single-writer `in_flight` pipeline (drained ahead of queued `AppendJob`s).
+/// Secondary replication job queued onto `job_tx` only when `in_flight > 0`
+/// (preserving strict FIFO order across `ForwardInitExtent -> Forward* ->
+/// ForwardChecksum -> ForwardFlushed` while letting `admin_rx` fence ahead).
+pub(crate) enum ForwardJob {
+    InitExtent {
+        frame: Frame,
+    },
+    Single {
+        frame: Frame,
+        reply: oneshot::Sender<Option<Frame>>,
+    },
+    Batch {
+        frames: Vec<Frame>,
+        reply: oneshot::Sender<Option<Frame>>,
+    },
+    BatchFrame {
+        frame: Frame,
+        reply: oneshot::Sender<Option<Frame>>,
+    },
+    Checksum {
+        frame: Frame,
+    },
+    Flushed {
+        frame: Frame,
+        reply: oneshot::Sender<Frame>,
+    },
+}
+
+/// FIFO data-plane job drained by the stream's single-writer `in_flight` leader.
+pub(crate) enum StreamJob {
+    Append(AppendJob),
+    Forward(ForwardJob),
+}
+
+/// High-priority per-stream control and housekeeping operation executed inside
+/// the stream's single-writer `in_flight` pipeline (drained ahead of `job_rx`).
 pub(crate) enum StreamOps {
     SealPrepare {
         request_id: u32,
@@ -162,5 +200,32 @@ pub(crate) enum StreamOps {
             Vec<crate::extent::ExtentWriter>,
             std::collections::VecDeque<crate::extent::ExtentWriter>,
         )>,
+    },
+    MarkExtentFlushed {
+        extent_id: ExtentId,
+        expected_epoch: Option<Epoch>,
+        reply: oneshot::Sender<Option<bool>>,
+    },
+    ResumeDeferredSuccessor {
+        reply: oneshot::Sender<Option<SealNotification>>,
+    },
+    EvictExpiredFlushed {
+        ttl: Duration,
+        reply: oneshot::Sender<usize>,
+    },
+    CaptureProducerSnapshot {
+        max_end_offset: Option<u64>,
+        now_ms: u64,
+        expiration_ms: u64,
+        reply: oneshot::Sender<Option<Bytes>>,
+    },
+    ShutdownSealStandalone {
+        epoch: Epoch,
+        reply: oneshot::Sender<(SealOutcome, Option<Bytes>)>,
+    },
+    ShutdownSealReplicated {
+        epoch: Epoch,
+        target_end: u64,
+        reply: oneshot::Sender<(SealOutcome, bool, Option<Bytes>)>,
     },
 }

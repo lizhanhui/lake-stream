@@ -348,13 +348,13 @@ async fn flush<U: S3Uploader>(
         extent_id: req.extent_id,
     };
 
-    // Capture a lightweight zero-copy snapshot under `stream.inner.read()` (~20 µs),
-    // release the lock immediately, and run the CPU/memory-heavy S3 encoding + CRC32
-    // on Tokio's blocking pool so async worker threads and rollovers are never stalled.
-    let snapshot = {
+    // Capture a lightweight zero-copy snapshot lock-free via `StreamView`,
+    // then run the CPU/memory-heavy S3 encoding + CRC32 on Tokio's blocking
+    // pool so async worker threads and rollovers are never stalled.
+    let (stream_arc, mut snapshot, needs_live_ps) = {
         let guard = store.streams.pin();
         let stream = match guard.get(&req.stream_id) {
-            Some(s) => s,
+            Some(s) => std::sync::Arc::clone(s),
             None => {
                 warn!(
                     "flush: stream {} not found, skipping extent {}",
@@ -367,16 +367,19 @@ async fn flush<U: S3Uploader>(
             ExtentFlushSnapshot::from_extent(req.stream_id, ext, req.end_offset)
         }) {
             Some(snapshot) => {
-                let ps = if snapshot.offset_span > 0 {
-                    stream.encode_producer_state_snapshot(
-                        Some(snapshot.actual_end_offset),
-                        crate::producer_state::unix_now_ms(),
-                        store.producer_id_expiration_ms(),
-                    )
+                if snapshot.offset_span > 0 {
+                    if let Some(cached_ps) = stream
+                        .cached_sealed_producer_state(req.extent_id, snapshot.actual_end_offset)
+                    {
+                        (stream, snapshot.with_producer_state(cached_ps), false)
+                    } else if !stream.has_producers() {
+                        (stream, snapshot, false)
+                    } else {
+                        (stream, snapshot, true)
+                    }
                 } else {
-                    None
-                };
-                snapshot.with_producer_state(ps)
+                    (stream, snapshot, false)
+                }
             }
             None => {
                 warn!(
@@ -387,6 +390,31 @@ async fn flush<U: S3Uploader>(
             }
         }
     };
+    if needs_live_ps {
+        let end_off = snapshot.actual_end_offset;
+        let now_ms = crate::producer_state::unix_now_ms();
+        let exp_ms = store.producer_id_expiration_ms();
+        let ps = store
+            .submit_stream_op_inline(
+                &stream_arc,
+                |state| {
+                    stream_arc.encode_producer_state_snapshot_with_state(
+                        state,
+                        Some(end_off),
+                        now_ms,
+                        exp_ms,
+                    )
+                },
+                |reply| crate::store::StreamOps::CaptureProducerSnapshot {
+                    max_end_offset: Some(end_off),
+                    now_ms,
+                    expiration_ms: exp_ms,
+                    reply,
+                },
+            )
+            .await;
+        snapshot = snapshot.with_producer_state(ps);
+    }
 
     let actual_end_offset = snapshot.actual_end_offset;
     let first_timestamp_ms = snapshot.first_timestamp_ms;
@@ -684,13 +712,27 @@ async fn flush<U: S3Uploader>(
                 .await;
         }
 
-        if let Some(stream) = store.streams.pin().get(&req.stream_id) {
+        let stream_for_mark = store.streams.pin().get(&req.stream_id).cloned();
+        if let Some(stream) = stream_for_mark {
             stream.clear_partial_flushed(req.extent_id);
-            let _ = stream.mark_extent_flushed(req.extent_id, None);
+            let eid = req.extent_id;
+            let _ = store
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| stream.mark_extent_flushed_with_state(state, eid, None),
+                    |reply| crate::store::StreamOps::MarkExtentFlushed {
+                        extent_id: eid,
+                        expected_epoch: None,
+                        reply,
+                    },
+                )
+                .await;
         }
         // Evicting a flushed extent frees shared node-wide ArenaBudget; wake
         // this stream and any peer streams waiting in `deferred_successor`.
-        store.try_resume_deferred_successors_after_flush(req.stream_id);
+        store
+            .try_resume_deferred_successors_after_flush(req.stream_id)
+            .await;
     } else {
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
             stream.mark_partial_flushed(req.extent_id, actual_end_offset);

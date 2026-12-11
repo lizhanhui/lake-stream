@@ -289,6 +289,42 @@ impl ArenaWriter {
         }
     }
 
+    /// Copy a universally framed raw entry (`[payload_len: 4B][ts: 8B][span: 4B][payload]`)
+    /// directly into `[offset..offset + raw_entry.len())` and stamp `ts_bytes` into
+    /// `[offset + 4..offset + 12)` in-place inside the arena with zero intermediate
+    /// stack header buffer copy.
+    #[inline(always)]
+    pub(super) fn write_stamped_entry(
+        &mut self,
+        shared: &ArenaShared,
+        offset: usize,
+        raw_entry: &[u8],
+        ts_bytes: &[u8; 8],
+    ) {
+        let len = raw_entry.len();
+        debug_assert!(len >= ENTRY_HEADER_SIZE);
+        let end = offset
+            .checked_add(len)
+            .expect("arena write offset overflow");
+        assert!(
+            offset >= self.committed && offset <= self.written_end && end <= shared.capacity,
+            "invalid arena stamped entry write [{offset}..{end}) (committed={}, written_end={}, capacity={})",
+            self.committed,
+            self.written_end,
+            shared.capacity
+        );
+        // SAFETY: `[offset..end)` lies within `[committed..capacity)` and `len >= 16`.
+        // `&mut self` proves exclusive writer access to `[committed..capacity)`.
+        unsafe {
+            let dst = shared.ptr.as_ptr().add(offset);
+            std::ptr::copy_nonoverlapping(raw_entry.as_ptr(), dst, len);
+            std::ptr::copy_nonoverlapping(ts_bytes.as_ptr(), dst.add(4), 8);
+        }
+        if end > self.written_end {
+            self.written_end = end;
+        }
+    }
+
     /// Write a 16-byte entry header + optional payload contiguously at `offset`,
     /// update the incremental CRC32 hasher, and advance `written_end` with a single
     /// bounds check.

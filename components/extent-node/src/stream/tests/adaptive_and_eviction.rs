@@ -246,21 +246,21 @@ fn mark_extent_flushed_triggers_immediate_count_eviction() {
     stream.seal(ExtentId(1), None);
 
     stream.register_extent_simple(ExtentId(2), Offset(2), 1024, Epoch(0));
-    assert_eq!(stream.inner.read().extents.len(), 3);
+    assert_eq!(stream.view().extents.len(), 3);
 
     // Epoch mismatch must be rejected without mutating or evicting.
     assert_eq!(
         stream.mark_extent_flushed(ExtentId(0), Some(Epoch(99))),
         Some(false)
     );
-    assert_eq!(stream.inner.read().extents.len(), 3);
+    assert_eq!(stream.view().extents.len(), 3);
 
     // Marking extent 0 flushed immediately evicts it (len 3 -> 2) without needing a new extent.
     assert_eq!(
         stream.mark_extent_flushed(ExtentId(0), Some(Epoch(0))),
         Some(true)
     );
-    assert_eq!(stream.inner.read().extents.len(), 2);
+    assert_eq!(stream.view().extents.len(), 2);
     assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());
     let ev = stream.evicted_extent_meta(ExtentId(0)).unwrap();
     assert_eq!(ev.extent_id, ExtentId(0));
@@ -298,16 +298,12 @@ fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
 
     // Seed 1 standby arena in extent_pool so we verify TTL eviction drains
     // both expired extents AND idle standby pool arenas.
-    stream
-        .writers
-        .lock()
-        .extent_pool
-        .push_back(crate::extent::ExtentWriter::with_capacity(
-            ExtentId(0),
-            Offset(0),
-            2048,
-            Epoch(0),
-        ));
+    stream.push_test_pool_writer(crate::extent::ExtentWriter::with_capacity(
+        ExtentId(0),
+        Offset(0),
+        2048,
+        Epoch(0),
+    ));
 
     // 3 extents + 1 standby arena in extent_pool = 4 * 2048 bytes.
     let bytes_before = stream.allocated_arena_bytes();
@@ -315,13 +311,13 @@ fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
 
     // TTL = 0 disables TTL eviction.
     assert_eq!(stream.evict_expired_flushed_extents(Duration::ZERO), 0);
-    assert_eq!(stream.inner.read().extents.len(), 3);
+    assert_eq!(stream.view().extents.len(), 3);
 
     // TTL = 300s evicts extent 0 and drains the idle pool arena,
     // preserving extent 1 (fresh) and extent 2 (active).
     let evicted = stream.evict_expired_flushed_extents(Duration::from_secs(300));
     assert_eq!(evicted, 1);
-    assert_eq!(stream.inner.read().extents.len(), 2);
+    assert_eq!(stream.view().extents.len(), 2);
     assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());
     assert!(stream.with_extent(ExtentId(1), |_| ()).is_some());
     assert!(stream.with_extent(ExtentId(2), |_| ()).is_some());
@@ -369,7 +365,7 @@ fn secondary_register_extent_if_absent_recycles_flushed_extent_from_pool() {
         ext2_ptr, ext0_ptr,
         "Secondary must recycle flushed extent 0's arena instead of allocating fresh"
     );
-    assert_eq!(stream.inner.read().extents.len(), 2);
+    assert_eq!(stream.view().extents.len(), 2);
     assert!(stream.evicted_extent_meta(ExtentId(0)).is_some());
 }
 
@@ -396,7 +392,7 @@ fn primary_seal_and_create_next_evicts_and_recycles_immediately() {
 
     // Mark extent 0 flushed; pool is still empty.
     stream.with_extent(ExtentId(0), |e| e.mark_flushed());
-    assert!(stream.writers.lock().extent_pool.is_empty());
+    assert_eq!(stream.pool_len_for_test(), 0);
 
     // Roll over to extent 2: pre_evict_before_push evicts extent 0 into
     // extent_pool and take_or_alloc_extent immediately recycles extent 0's arena!
@@ -426,16 +422,15 @@ async fn async_standby_prealloc_warms_extent_pool_off_lock() {
 
     // Wait briefly for the background spawn_blocking pre-allocation to populate extent_pool.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while stream.writers.lock().extent_pool.is_empty() && Instant::now() < deadline {
+    while stream.pool_len_for_test() == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(stream.writers.lock().extent_pool.len(), 1);
-    assert_eq!(stream.writers.lock().extent_pool[0].capacity(), 4096);
+    let snap = stream.pool_snapshot_for_test();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, 4096);
 
     // Next register_extent_if_absent must consume that pre-warmed standby arena.
-    let standby_ptr = stream.writers.lock().extent_pool[0]
-        .committed_data()
-        .as_ptr() as usize;
+    let standby_ptr = snap[0].1;
     stream.register_extent_if_absent(ExtentId(1), Offset(10), Epoch(0), 4096);
     let ext1_ptr = stream
         .with_extent(ExtentId(1), |e| e.committed_data().as_ptr() as usize)
@@ -462,8 +457,9 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
     // Stage 1: Initial 1024B extent — no standby pool.
     stream.register_extent(ExtentId(0), Offset(0), Epoch(0), 1024);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        stream.writers.lock().extent_pool.is_empty(),
+    assert_eq!(
+        stream.pool_len_for_test(),
+        0,
         "stage 1 (min capacity) must not pre-allocate a standby arena"
     );
 
@@ -477,8 +473,9 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
         .unwrap();
     assert_eq!(n1.new_extent_capacity, 2048);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        stream.writers.lock().extent_pool.is_empty(),
+    assert_eq!(
+        stream.pool_len_for_test(),
+        0,
         "stage 2 (ramping < max_capacity) must not pre-allocate a standby arena"
     );
 
@@ -492,15 +489,16 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
         .unwrap();
     assert_eq!(n2.new_extent_capacity, 4096);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while stream.writers.lock().extent_pool.is_empty() && Instant::now() < deadline {
+    while stream.pool_len_for_test() == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let snap = stream.pool_snapshot_for_test();
     assert_eq!(
-        stream.writers.lock().extent_pool.len(),
+        snap.len(),
         1,
         "stage 3 (at max_capacity) must pre-warm a standby arena heuristically"
     );
-    assert_eq!(stream.writers.lock().extent_pool[0].capacity(), 4096);
+    assert_eq!(snap[0].0, 4096);
 
     // Stage 4: Partial IdleShrink (4096 -> 2048 < max) — drains standby pool!
     stream
@@ -512,8 +510,9 @@ async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shri
         .unwrap();
     assert_eq!(n3.new_extent_capacity, 2048);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        stream.writers.lock().extent_pool.is_empty(),
+    assert_eq!(
+        stream.pool_len_for_test(),
+        0,
         "stage 4 (idle shrink below max_capacity) must drain standby pool"
     );
 }

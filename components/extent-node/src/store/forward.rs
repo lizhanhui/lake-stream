@@ -4,13 +4,12 @@ use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
 use common::types::{Epoch, ExtentId, Offset};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
+use tokio::sync::oneshot;
 
-use super::ExtentNodeStore;
-use crate::stream::{ForwardInitOutcome, SecondaryGate, Stream};
+use super::{ExtentNodeStore, ForwardJob, StreamJob};
+use crate::stream::{ForwardInitOutcome, SecondaryGate, Stream, StreamWriterState};
 
 impl ExtentNodeStore {
-    /// Extract `(extent_id, optional_epoch)` from a replication frame that
-    /// may require a preceding one-shot `ForwardInitExtent`.
     fn init_forward_target(frame: &Frame) -> Option<(ExtentId, Option<Epoch>)> {
         match &frame.variable_header {
             VariableHeader::Forward {
@@ -24,11 +23,7 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Send the one-shot init before the first replication event for an extent.
-    /// Both frames use the same per-secondary FIFO channels under a single
-    /// `stream.inner.read()` acquisition (no nested lock acquisitions, avoiding
-    /// writer-preference deadlocks against concurrent `stream.inner.write()`
-    /// callers such as standby pre-allocation or eviction).
+    /// Send the one-shot init before the first replication event for an extent (lock-free).
     pub(crate) fn send_forward_with_init(&self, stream: &Stream, event: Frame) {
         if let Some((extent_id, epoch)) = Self::init_forward_target(&event) {
             stream.send_forward_with_init(extent_id, epoch, event);
@@ -37,60 +32,25 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle ForwardInitExtent (0x05, flag=0x01) — within-epoch autonomous rollover
-    /// notification sent from Primary to already-registered Secondaries.
+    // ── Secondary Forward* async entrypoints (single-writer `in_flight`) ──
+
+    /// Handle `ForwardInitExtent` through `stream`'s single-writer `in_flight` pipeline.
     ///
-    /// Initial epoch membership is established eagerly by Stream Manager via
-    /// `RegisterExtent`. Consequently, `ForwardInitExtent` NEVER creates a stream
-    /// or initializes a new epoch; it strictly advances an existing Secondary from
-    /// `extent_id - 1` to `extent_id` within the exact same `epoch`.
-    pub(crate) fn handle_forward_init_extent(&self, frame: Frame) {
-        let (
-            stream_id,
-            extent_id,
-            epoch,
-            start_offset,
-            extent_capacity,
-            _cache_extents,
-            _min_extent_capacity,
-            _max_extent_capacity,
-            _extent_growth_factor,
-            _storage_class,
-            timestamp_type,
-            _enable_extent_pool,
-        ) = match &frame.variable_header {
+    /// Inline fast path (`prev == 0`): executes on stack with zero allocation.
+    /// Contended path (`prev > 0`): enqueues `StreamJob::Forward(ForwardJob::InitExtent)`
+    /// onto `job_tx` to preserve strict FIFO ordering.
+    pub(crate) async fn handle_forward_init_extent(&self, frame: Frame) {
+        let (stream_id, extent_id, epoch, extent_capacity) = match &frame.variable_header {
             VariableHeader::ForwardInitExtent {
                 stream_id,
                 extent_id,
                 epoch,
-                start_offset,
                 extent_capacity,
-                cache_extents,
-                min_extent_capacity,
-                max_extent_capacity,
-                extent_growth_factor,
-                storage_class,
-                timestamp_type,
-                enable_extent_pool,
-            } => (
-                *stream_id,
-                *extent_id,
-                *epoch,
-                *start_offset,
-                *extent_capacity,
-                *cache_extents,
-                *min_extent_capacity,
-                *max_extent_capacity,
-                *extent_growth_factor,
-                *storage_class,
-                *timestamp_type,
-                *enable_extent_pool,
-            ),
+                ..
+            } => (*stream_id, *extent_id, *epoch, *extent_capacity),
             _ => return,
         };
 
-        // Validate extent_capacity before entering allocation to prevent UB on
-        // zero-capacity layouts or oversized allocations (#7).
         if !(common::config::MIN_EXTENT_CAPACITY_FLOOR..=DEFAULT_MAX_EXTENT_CAPACITY)
             .contains(&extent_capacity)
         {
@@ -101,7 +61,6 @@ impl ExtentNodeStore {
             self.quarantine_forwarding(stream_id, epoch);
             return;
         }
-
         if self.is_epoch_sealed(stream_id, epoch) {
             warn!(
                 "ignoring ForwardInitExtent for sealed epoch: stream={}, extent={}, epoch={}",
@@ -117,17 +76,74 @@ impl ExtentNodeStore {
             return;
         }
 
-        let streams = self.streams.pin();
-        let Some(stream) = streams.get(&stream_id) else {
-            warn!(
-                "ignoring ForwardInitExtent for unregistered stream={}, extent={}, epoch={} — quarantining",
-                stream_id, extent_id, epoch,
-            );
-            self.quarantine_forwarding(stream_id, epoch);
-            return;
+        let drain_leader = {
+            let streams = self.streams.pin();
+            let Some(stream) = streams.get(&stream_id) else {
+                warn!(
+                    "ignoring ForwardInitExtent for unregistered stream={}, extent={}, epoch={} — quarantining",
+                    stream_id, extent_id, epoch,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                return;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut guard) => {
+                    guard.with_state_mut(|state| {
+                        self.execute_forward_init_extent_on_stream(stream, state, &frame);
+                    });
+                    guard.finish(stream)
+                }
+                Err(_) => {
+                    let _ = stream
+                        .job_tx()
+                        .send(StreamJob::Forward(ForwardJob::InitExtent { frame }));
+                    return;
+                }
+            }
         };
 
-        match stream.apply_forward_init_extent(
+        if let Some(leader) = drain_leader {
+            let seals = self.drain_follower_jobs_on_stream(leader).await;
+            for outcome in &seals {
+                self.dispatch_seal_outcome(stream_id, outcome);
+            }
+        }
+    }
+
+    /// Execute `ForwardInitExtent` under exclusive single-writer ownership.
+    pub(super) fn execute_forward_init_extent_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frame: &Frame,
+    ) {
+        let (stream_id, extent_id, epoch, start_offset, extent_capacity, timestamp_type) =
+            match &frame.variable_header {
+                VariableHeader::ForwardInitExtent {
+                    stream_id,
+                    extent_id,
+                    epoch,
+                    start_offset,
+                    extent_capacity,
+                    timestamp_type,
+                    ..
+                } => (
+                    *stream_id,
+                    *extent_id,
+                    *epoch,
+                    *start_offset,
+                    *extent_capacity,
+                    *timestamp_type,
+                ),
+                _ => return,
+            };
+
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
+            return;
+        }
+
+        match stream.apply_forward_init_extent_with_state(
+            state,
             extent_id,
             epoch,
             start_offset,
@@ -170,16 +186,74 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle Forward (0x0B, flag=0x00) — per-record primary→secondary replication.
-    ///
-    /// The Forward frame carries (stream_id, extent_id, epoch, offset, byte_pos)
-    /// so the secondary writes each record at the exact same arena position as
-    /// the primary. The stream/extent must already exist (created by a prior
-    /// ForwardInitExtent or RegisterExtent).
-    ///
-    /// Returns a cumulative Watermark with the contiguous committed offset,
-    /// or None if the forward cannot be processed (bad frame, unknown stream, etc.).
-    pub(crate) fn handle_forward(&self, frame: Frame) -> Option<Frame> {
+    /// Handle single-record `Forward` through `stream`'s single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_forward(&self, frame: Frame) -> Option<Frame> {
+        let (stream_id, extent_id, epoch) = match &frame.variable_header {
+            VariableHeader::Forward {
+                stream_id,
+                extent_id,
+                epoch,
+                ..
+            } => (*stream_id, *extent_id, *epoch),
+            _ => return None,
+        };
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
+            return None;
+        }
+
+        #[allow(clippy::large_enum_variant)]
+        enum Step {
+            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
+            Queued(oneshot::Receiver<Option<Frame>>),
+        }
+
+        let step = {
+            let streams = self.streams.pin();
+            let Some(stream) = streams.get(&stream_id) else {
+                warn!(
+                    "Forward for unknown stream {}, extent {} — missing ForwardInitExtent?",
+                    stream_id, extent_id,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                return None;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut guard) => {
+                    let resp = guard.with_state_mut(|state| {
+                        self.execute_forward_on_stream(stream, state, &frame)
+                    });
+                    Step::Inline(resp, guard.finish(stream))
+                }
+                Err(_) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let _ = stream.job_tx().send(StreamJob::Forward(ForwardJob::Single {
+                        frame,
+                        reply: reply_tx,
+                    }));
+                    Step::Queued(reply_rx)
+                }
+            }
+        };
+
+        match step {
+            Step::Inline(resp, Some(leader)) => {
+                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                for outcome in &seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
+                }
+                resp
+            }
+            Step::Inline(resp, None) => resp,
+            Step::Queued(rx) => rx.await.ok().flatten(),
+        }
+    }
+
+    pub(super) fn execute_forward_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frame: &Frame,
+    ) -> Option<Frame> {
         let (stream_id, extent_id, epoch, offset, byte_pos, offset_span, timestamp_ms, sequence) =
             match &frame.variable_header {
                 VariableHeader::Forward {
@@ -207,21 +281,9 @@ impl ExtentNodeStore {
             return None;
         }
 
-        let streams = self.streams.pin();
-        let stream = match streams.get(&stream_id) {
-            Some(s) => s,
-            None => {
-                warn!(
-                    "Forward for unknown stream {}, extent {} — missing ForwardInitExtent?",
-                    stream_id, extent_id,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                return None;
-            }
-        };
-
         let payload_slice = frame.payload.as_deref().unwrap_or(&[]);
-        match stream.replicate_as_secondary(
+        match stream.replicate_as_secondary_with_state(
+            state,
             extent_id,
             epoch,
             offset,
@@ -241,7 +303,8 @@ impl ExtentNodeStore {
             }
             Ok(SecondaryGate::Applied(res)) => {
                 if sequence.is_enabled() {
-                    stream.record_producer_committed(
+                    stream.record_producer_committed_with_state(
+                        state,
                         sequence,
                         offset.0,
                         offset_span,
@@ -298,16 +361,14 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle a batch of `Forward` frames targeting the same `(stream_id, extent_id, epoch)`.
-    ///
-    /// Amortizes stream lookup and `stream.writers.lock()` from N acquisitions down to 1,
-    /// and emits a single cumulative `Watermark` frame for the entire batch.
-    pub(crate) fn handle_forward_batch(&self, frames: &[Frame]) -> Option<Frame> {
+    /// Handle a batch of `Forward` frames targeting the same `(stream_id, extent_id, epoch)`
+    /// through `stream`'s single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_forward_batch(&self, frames: &[Frame]) -> Option<Frame> {
         if frames.is_empty() {
             return None;
         }
         if frames.len() == 1 {
-            return self.handle_forward(frames[0].clone());
+            return self.handle_forward(frames[0].clone()).await;
         }
 
         let (stream_id, extent_id, epoch) = match &frames[0].variable_header {
@@ -319,23 +380,75 @@ impl ExtentNodeStore {
             } => (*stream_id, *extent_id, *epoch),
             _ => return None,
         };
-
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
 
-        let streams = self.streams.pin();
-        let stream = match streams.get(&stream_id) {
-            Some(s) => s,
-            None => {
+        #[allow(clippy::large_enum_variant)]
+        enum Step {
+            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
+            Queued(oneshot::Receiver<Option<Frame>>),
+        }
+
+        let step = {
+            let streams = self.streams.pin();
+            let Some(stream) = streams.get(&stream_id) else {
                 warn!(
                     "Forward batch for unknown stream {}, extent {} — missing ForwardInitExtent?",
                     stream_id, extent_id,
                 );
                 self.quarantine_forwarding(stream_id, epoch);
                 return None;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut guard) => {
+                    let resp = guard.with_state_mut(|state| {
+                        self.execute_forward_batch_on_stream(stream, state, frames)
+                    });
+                    Step::Inline(resp, guard.finish(stream))
+                }
+                Err(_) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let _ = stream.job_tx().send(StreamJob::Forward(ForwardJob::Batch {
+                        frames: frames.to_vec(),
+                        reply: reply_tx,
+                    }));
+                    Step::Queued(reply_rx)
+                }
             }
         };
+
+        match step {
+            Step::Inline(resp, Some(leader)) => {
+                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                for outcome in &seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
+                }
+                resp
+            }
+            Step::Inline(resp, None) => resp,
+            Step::Queued(rx) => rx.await.ok().flatten(),
+        }
+    }
+
+    pub(super) fn execute_forward_batch_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frames: &[Frame],
+    ) -> Option<Frame> {
+        let (stream_id, extent_id, epoch) = match &frames[0].variable_header {
+            VariableHeader::Forward {
+                stream_id,
+                extent_id,
+                epoch,
+                ..
+            } => (*stream_id, *extent_id, *epoch),
+            _ => return None,
+        };
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
+            return None;
+        }
 
         type ForwardEntry<'a> = (Offset, u64, u32, u64, &'a [u8]);
         let mut records: smallvec::SmallVec<[ForwardEntry<'_>; 32]> =
@@ -367,7 +480,7 @@ impl ExtentNodeStore {
             }
         }
 
-        match stream.replicate_batch_as_secondary(extent_id, epoch, &records) {
+        match stream.replicate_batch_as_secondary_with_state(state, extent_id, epoch, &records) {
             Ok(SecondaryGate::Sealed) => None,
             Ok(SecondaryGate::Mismatch) => {
                 warn!(
@@ -381,7 +494,8 @@ impl ExtentNodeStore {
                 if !seqs.is_empty() {
                     let now_ms = crate::producer_state::unix_now_ms();
                     for (seq, off, span, ts) in seqs {
-                        stream.record_producer_committed(
+                        stream.record_producer_committed_with_state(
+                            state,
                             seq,
                             off,
                             span,
@@ -439,11 +553,76 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle `ForwardBatch` — contiguous zero-copy arena slice replication from Primary.
-    ///
-    /// Performs a single `memcpy` + single SIMD CRC32 update under one `stream.writers.lock()`
-    /// with atomic Secondary role verification, returning a single cumulative `Watermark`.
-    pub(crate) fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
+    /// Handle `ForwardBatch` through `stream`'s single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
+        let (stream_id, extent_id, epoch) = match &frame.variable_header {
+            VariableHeader::ForwardBatch {
+                stream_id,
+                extent_id,
+                epoch,
+                ..
+            } => (*stream_id, *extent_id, *epoch),
+            _ => return None,
+        };
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
+            return None;
+        }
+
+        #[allow(clippy::large_enum_variant)]
+        enum Step {
+            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
+            Queued(oneshot::Receiver<Option<Frame>>),
+        }
+
+        let step = {
+            let streams = self.streams.pin();
+            let Some(stream) = streams.get(&stream_id) else {
+                warn!(
+                    "ForwardBatch for unknown stream {}, extent {} — missing ForwardInitExtent?",
+                    stream_id, extent_id,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                return None;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut guard) => {
+                    let resp = guard.with_state_mut(|state| {
+                        self.execute_forward_batch_frame_on_stream(stream, state, &frame)
+                    });
+                    Step::Inline(resp, guard.finish(stream))
+                }
+                Err(_) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let _ = stream
+                        .job_tx()
+                        .send(StreamJob::Forward(ForwardJob::BatchFrame {
+                            frame,
+                            reply: reply_tx,
+                        }));
+                    Step::Queued(reply_rx)
+                }
+            }
+        };
+
+        match step {
+            Step::Inline(resp, Some(leader)) => {
+                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                for outcome in &seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
+                }
+                resp
+            }
+            Step::Inline(resp, None) => resp,
+            Step::Queued(rx) => rx.await.ok().flatten(),
+        }
+    }
+
+    pub(super) fn execute_forward_batch_frame_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frame: &Frame,
+    ) -> Option<Frame> {
         let (
             stream_id,
             extent_id,
@@ -471,30 +650,17 @@ impl ExtentNodeStore {
                 *start_byte_pos,
                 *entry_count,
                 *offset_span,
-                sequences.clone(),
+                sequences.as_slice(),
             ),
             _ => return None,
         };
-
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
 
-        let streams = self.streams.pin();
-        let stream = match streams.get(&stream_id) {
-            Some(s) => s,
-            None => {
-                warn!(
-                    "ForwardBatch for unknown stream {}, extent {} — missing ForwardInitExtent?",
-                    stream_id, extent_id,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                return None;
-            }
-        };
-
         let raw_entries = frame.payload.as_deref().unwrap_or(&[]);
-        match stream.replicate_raw_batch_as_secondary(
+        match stream.replicate_raw_batch_as_secondary_with_state(
+            state,
             extent_id,
             epoch,
             start_offset,
@@ -514,10 +680,9 @@ impl ExtentNodeStore {
             }
             Ok(SecondaryGate::Applied(res)) => {
                 if !sequences.is_empty() {
-                    // `raw_entries` already carries Primary's finalized entry timestamps in its
-                    // 16-byte headers, so `TimestampType::CreateTime` reads each entry's exact ts.
-                    stream.record_producer_batch_committed(
-                        &sequences,
+                    stream.record_producer_batch_committed_with_state(
+                        state,
+                        sequences,
                         start_offset.0,
                         raw_entries,
                         entry_count,
@@ -575,8 +740,61 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle ForwardChecksum (0x0B, flag=0x02) — CRC32 verification for sealed extent.
-    pub(crate) fn handle_forward_checksum(&self, frame: Frame) {
+    /// Handle `ForwardChecksum` through `stream`'s single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_forward_checksum(&self, frame: Frame) {
+        let (stream_id, extent_id, epoch) = match &frame.variable_header {
+            VariableHeader::ForwardChecksum {
+                stream_id,
+                extent_id,
+                epoch,
+                ..
+            } => (*stream_id, *extent_id, *epoch),
+            _ => return,
+        };
+        if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
+            return;
+        }
+
+        let drain_leader = {
+            let guard = self.streams.pin();
+            let Some(stream) = guard.get(&stream_id) else {
+                warn!(
+                    "ForwardChecksum for unknown stream {}, extent {}",
+                    stream_id, extent_id,
+                );
+                self.quarantine_forwarding(stream_id, epoch);
+                return;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut leader) => {
+                    leader.with_state_mut(|state| {
+                        self.execute_forward_checksum_on_stream(stream, state, &frame);
+                    });
+                    leader.finish(stream)
+                }
+                Err(_) => {
+                    let _ = stream
+                        .job_tx()
+                        .send(StreamJob::Forward(ForwardJob::Checksum { frame }));
+                    return;
+                }
+            }
+        };
+
+        if let Some(leader) = drain_leader {
+            let seals = self.drain_follower_jobs_on_stream(leader).await;
+            for outcome in &seals {
+                self.dispatch_seal_outcome(stream_id, outcome);
+            }
+        }
+    }
+
+    pub(super) fn execute_forward_checksum_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frame: &Frame,
+    ) {
         let (stream_id, extent_id, epoch, primary_crc32, primary_committed_bytes) =
             match &frame.variable_header {
                 VariableHeader::ForwardChecksum {
@@ -592,21 +810,8 @@ impl ExtentNodeStore {
             return;
         }
 
-        let guard = self.streams.pin();
-        let stream = match guard.get(&stream_id) {
-            Some(s) => s,
-            None => {
-                warn!(
-                    "ForwardChecksum for unknown stream {}, extent {}",
-                    stream_id, extent_id,
-                );
-                self.quarantine_forwarding(stream_id, epoch);
-                return;
-            }
-        };
-
         let mut crc_mismatch = false;
-        match stream.with_extent_writer_as_secondary(extent_id, epoch, |extent| {
+        match stream.with_extent_writer_as_secondary_with_state(state, extent_id, epoch, |extent| {
             extent.store_primary_checksum_with_bytes(primary_crc32, primary_committed_bytes);
             match extent.try_verify_checksum() {
                 Some(true) => {
@@ -642,9 +847,6 @@ impl ExtentNodeStore {
                 self.quarantine_forwarding(stream_id, epoch);
             }
             SecondaryGate::Applied(None) => {
-                // CARBON-012: Extent was already legitimately evicted (e.g., fast
-                // ForwardFlushed or Memory cache_extents eviction) — ignore without
-                // falsely quarantining a healthy Secondary.
                 warn!(
                     "ForwardChecksum for already-evicted/unknown extent {} on stream {} epoch {}; ignoring without quarantine",
                     extent_id, stream_id, epoch,
@@ -658,16 +860,15 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Handle ForwardFlushed (0x05, flag=0x03) — extent flushed to S3 notification.
-    /// Returns `ForwardFlushedAck` (idempotent even if extent was already evicted).
-    pub(crate) fn handle_forward_flushed(&self, frame: Frame) -> Frame {
-        let (request_id, stream_id, extent_id, epoch) = match &frame.variable_header {
+    /// Handle `ForwardFlushed` through `stream`'s single-writer `in_flight` pipeline.
+    pub(crate) async fn handle_forward_flushed(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, extent_id) = match &frame.variable_header {
             VariableHeader::ForwardFlushed {
                 request_id,
                 stream_id,
                 extent_id,
-                epoch,
-            } => (*request_id, *stream_id, *extent_id, *epoch),
+                ..
+            } => (*request_id, *stream_id, *extent_id),
             _ => {
                 return Frame::new(
                     VariableHeader::ForwardFlushedAck {
@@ -689,29 +890,86 @@ impl ExtentNodeStore {
             None,
         );
 
-        let guard = self.streams.pin();
-        let stream = match guard.get(&stream_id) {
-            Some(s) => s,
-            None => {
+        #[allow(clippy::large_enum_variant)]
+        enum Step {
+            Inline(Frame, Option<crate::stream::OwnedLeaderGuard>),
+            Queued(oneshot::Receiver<Frame>),
+        }
+
+        let step = {
+            let guard = self.streams.pin();
+            let Some(stream) = guard.get(&stream_id) else {
                 warn!(
                     "ForwardFlushed for unknown stream {}, extent {}",
                     stream_id, extent_id,
                 );
                 return ack;
+            };
+            match stream.try_acquire_leader(1) {
+                Ok(mut leader) => {
+                    let resp = leader.with_state_mut(|state| {
+                        self.execute_forward_flushed_on_stream(stream, state, &frame)
+                    });
+                    Step::Inline(resp, leader.finish(stream))
+                }
+                Err(_) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let _ = stream
+                        .job_tx()
+                        .send(StreamJob::Forward(ForwardJob::Flushed {
+                            frame,
+                            reply: reply_tx,
+                        }));
+                    Step::Queued(reply_rx)
+                }
             }
         };
 
-        match stream.mark_extent_flushed(extent_id, Some(epoch)) {
+        match step {
+            Step::Inline(resp, Some(leader)) => {
+                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                for outcome in &seals {
+                    self.dispatch_seal_outcome(stream_id, outcome);
+                }
+                resp
+            }
+            Step::Inline(resp, None) => resp,
+            Step::Queued(rx) => rx.await.unwrap_or(ack),
+        }
+    }
+
+    pub(super) fn execute_forward_flushed_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        frame: &Frame,
+    ) -> Frame {
+        let (request_id, stream_id, extent_id, epoch) = match &frame.variable_header {
+            VariableHeader::ForwardFlushed {
+                request_id,
+                stream_id,
+                extent_id,
+                epoch,
+            } => (*request_id, *stream_id, *extent_id, *epoch),
+            _ => {
+                return Frame::new(
+                    VariableHeader::ForwardFlushedAck {
+                        request_id: frame.request_id(),
+                        stream_id: frame.stream_id(),
+                        extent_id: frame.extent_id(),
+                    },
+                    None,
+                );
+            }
+        };
+
+        match stream.mark_extent_flushed_with_state(state, extent_id, Some(epoch)) {
             Some(true) => {
                 info!(
                     "ForwardFlushed: stream={}, extent={} — marked flushed and evicted excess extents",
                     stream_id, extent_id,
                 );
-                // If this Primary previously hit S3 backpressure on ExtentFull,
-                // evicting the flushed extent may have cleared backpressure —
-                // resume autonomously within the same epoch.
-                drop(guard);
-                self.try_resume_deferred_successor(stream_id);
+                let _ = self.try_resume_deferred_successor_on_stream(stream_id, stream, state);
             }
             Some(false) => {
                 warn!(
@@ -726,6 +984,14 @@ impl ExtentNodeStore {
                 );
             }
         }
-        ack
+
+        Frame::new(
+            VariableHeader::ForwardFlushedAck {
+                request_id,
+                stream_id,
+                extent_id,
+            },
+            None,
+        )
     }
 }

@@ -61,13 +61,13 @@ impl ExtentNodeStore {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
                 Some(stream) => {
-                    // Single short `StreamInner::read()` lock captures `role_state`,
+                    // Lock-free atomic `StreamView` snapshot captures role state,
                     // HWM inputs, extent clone, and `(ext_quorum_sealed, ext_sealed)`
-                    // atomically with zero node-wide lock and zero `replicas.pin()`.
+                    // atomically with zero locks and zero `replicas.pin()`.
                     let snap = stream.snapshot_for_read(extent_id);
-                    let cur_epoch = snap.role.epoch;
+                    let cur_epoch = snap.view.epoch;
                     let cur_primary_standalone = snap
-                        .role
+                        .view
                         .primary_replica_at(cur_epoch)
                         .map(|ri| ri.is_standalone());
                     let hwm = match cur_primary_standalone {
@@ -87,7 +87,7 @@ impl ExtentNodeStore {
                         && extent.as_ref().is_some_and(|e| e.epoch == cur_epoch);
                     let is_cur_epoch_active_primary = !ext_sealed && is_cur_epoch_primary_extent;
                     let active_primary_now =
-                        is_cur_epoch_active_primary && !snap.role.is_epoch_sealed(cur_epoch);
+                        is_cur_epoch_active_primary && !snap.view.is_epoch_sealed(cur_epoch);
 
                     // Bound Primary reads on RF >= 2 streams by quorum_committed_offset
                     // while the extent is active OR autonomously sealed without yet

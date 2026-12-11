@@ -6,11 +6,10 @@ use rpc::frame::{Frame, VariableHeader};
 
 use super::{ExtentNodeStore, StreamOps};
 use crate::s3_flusher::FlushRequest;
-use crate::stream::Stream;
+use crate::stream::{Stream, StreamWriterState};
 
 impl ExtentNodeStore {
     /// Handle REPORT_EXTENTS: SM queries this EN for all extents it holds for a stream.
-    /// Used during crash recovery so SM can discover extents it doesn't know about.
     pub(crate) fn handle_report_extents(&self, frame: Frame) -> Frame {
         let (stream_id, epoch) = match &frame.variable_header {
             VariableHeader::ReportExtents {
@@ -30,7 +29,6 @@ impl ExtentNodeStore {
         let stream = match guard.get(&stream_id) {
             Some(s) => s,
             None => {
-                // Stream not found — return empty response.
                 return Frame::new(
                     VariableHeader::ReportExtentsResp {
                         request_id: frame.request_id(),
@@ -72,7 +70,6 @@ impl ExtentNodeStore {
     }
 
     pub(crate) async fn handle_seal(&self, frame: Frame) -> Frame {
-        // Parse SealExtentNodePrepare fields.
         let (request_id, stream_id, epoch, extent_id_from, req_start_offset) =
             match &frame.variable_header {
                 VariableHeader::SealExtentNodePrepare {
@@ -98,10 +95,6 @@ impl ExtentNodeStore {
                 }
             };
 
-        // Atomically check `rejecting_seal_prepare`, register this admitted Prepare
-        // in `active_seal_prepares`, fence `epoch`, and capture `Option<Arc<Stream>>`
-        // under `control_lock` so `ExtentNode::stop()` can never close ingress after
-        // `mark_epoch_sealed` runs but before `stream.seal()` completes (R2-1).
         struct ActivePrepareGuard<'a>(&'a ExtentNodeStore);
         impl Drop for ActivePrepareGuard<'_> {
             fn drop(&mut self) {
@@ -126,11 +119,6 @@ impl ExtentNodeStore {
             (stream, prepare_guard)
         };
         let Some(stream) = stream_opt else {
-            // Because SM eagerly registers Primary + all Secondaries via
-            // `RegisterExtent` before making an epoch active, an absent stream
-            // unambiguously indicates volatile restart/state loss (or a never-
-            // initialized replica). Fence the epoch and fail closed so SM falls
-            // back to surviving replicas rather than fabricating `Ok(start_offset)`.
             warn!(
                 "seal for absent stream {} epoch {}: fenced epoch and returning UnknownStream",
                 stream_id, epoch
@@ -143,52 +131,57 @@ impl ExtentNodeStore {
             );
         };
 
-        // Route sealing through the stream's single-writer `in_flight` pipeline
-        // (`admin_rx` drained with priority before `job_rx`), eliminating the
-        // `yield_now().await` spin-drain loop and guaranteeing zero race against
-        // concurrent appends or rollovers.
-        self.submit_stream_op(&stream, |reply| StreamOps::SealPrepare {
-            request_id,
-            epoch,
-            extent_id_from,
-            req_start_offset,
-            reply,
-        })
+        self.submit_stream_op_inline(
+            &stream,
+            |state| {
+                self.execute_seal_prepare_on_stream(
+                    &stream,
+                    state,
+                    request_id,
+                    epoch,
+                    extent_id_from,
+                    req_start_offset,
+                )
+            },
+            |reply| StreamOps::SealPrepare {
+                request_id,
+                epoch,
+                extent_id_from,
+                req_start_offset,
+                reply,
+            },
+        )
         .await
     }
 
     /// Execute Phase 1 `SealExtentNodePrepare` with exclusive single-writer
-    /// ownership of `stream`.
+    /// ownership of `stream` (no `barrier_writers()` needed — all Primary appends
+    /// and Secondary forwards serialize through `in_flight`).
     pub(super) fn execute_seal_prepare_on_stream(
         &self,
         stream: &Stream,
+        state: &mut StreamWriterState,
         request_id: u32,
         epoch: Epoch,
         extent_id_from: ExtentId,
         req_start_offset: u64,
     ) -> Frame {
         let stream_id = stream.id;
-        // Fence `epoch` and synchronize with any in-flight Secondary `handle_forward*`
-        // holding `stream.writers.lock()` before inspecting or sealing extents.
         stream.mark_epoch_sealed(epoch);
-        stream.barrier_writers();
 
-        let role = stream.role_state();
-        let primary_replica = role.primary_replica_at(epoch);
+        let view = stream.view();
+        let primary_replica = view.primary_replica_at(epoch);
         let is_primary_for_epoch = primary_replica.is_some();
         let is_standalone_for_epoch = primary_replica.is_some_and(|r| r.is_standalone());
+        let is_s3 = view.storage_class == StorageClass::S3;
+        drop(view);
 
-        // Find the LAST MUTABLE extent for (stream_id, epoch).
-        // Only seal extents at the requested epoch — newer epochs are untouched.
         let active_id = match stream.mutable_extent_at_epoch(epoch) {
             Some(id) => id,
             None => {
-                // No active extent — check whether this node holds sealed (or
-                // flushed+evicted) state for `epoch`. If it holds neither, fail
-                // closed with UnknownStream rather than fabricating `start_offset`.
                 let (extent_id, start_offset, end_offset, first_timestamp_ms, max_timestamp_ms) =
                     if let Some(sealed) = stream.last_immutable_extent_at_epoch(epoch) {
-                        if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                        if is_s3 && is_primary_for_epoch {
                             stream.with_extent(sealed.0, |ext| {
                                 if !ext.is_flushed() {
                                     ext.mark_seal_flush_pending();
@@ -213,8 +206,10 @@ impl ExtentNodeStore {
                             "replica state missing for epoch",
                         );
                     };
-                let producer_state = stream.encode_producer_state_snapshot(
-                    Some(end_offset),
+                let producer_state = stream.cache_sealed_producer_state_with_state(
+                    state,
+                    extent_id,
+                    end_offset,
                     crate::producer_state::unix_now_ms(),
                     self.producer_id_expiration_ms,
                 );
@@ -238,22 +233,17 @@ impl ExtentNodeStore {
             }
         };
 
-        match stream.seal(active_id, None) {
+        match stream.seal_with_state(state, active_id, None, self.producer_id_expiration_ms) {
             Some((start_offset, end_offset)) => {
                 let sealed_extent_id = active_id;
                 let (first_timestamp_ms, max_timestamp_ms) = stream
                     .with_extent(sealed_extent_id, |ext| ext.timestamp_bounds())
                     .flatten()
                     .unwrap_or((0, 0));
-                let producer_state = stream.encode_producer_state_snapshot(
-                    Some(end_offset),
-                    crate::producer_state::unix_now_ms(),
-                    self.producer_id_expiration_ms,
-                );
-                // Defer S3 flush until Phase 2 (`SealExtentNodeCommit`) delivers SM's
-                // authoritative committed `end_offset` so local uncommitted records
-                // beyond quorum are never flushed to S3 under a mismatched key.
-                if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                let producer_state = stream
+                    .cached_sealed_producer_state(sealed_extent_id, end_offset)
+                    .flatten();
+                if is_s3 && is_primary_for_epoch {
                     stream.with_extent(sealed_extent_id, |ext| {
                         ext.mark_seal_flush_pending();
                         if is_standalone_for_epoch {
@@ -266,10 +256,8 @@ impl ExtentNodeStore {
                     "sealed extent {} for stream {}, start_offset={start_offset}, end_offset={end_offset}",
                     sealed_extent_id, stream_id
                 );
-                // Primary seals finalize CRC32 — send checksum to secondaries inline.
                 self.send_forward_checksum_on_stream(stream, stream_id, sealed_extent_id);
 
-                // Collect predecessor extents (extent_id >= extent_id_from AND < sealed).
                 let predecessors = self.collect_seal_predecessors_on_stream(
                     stream,
                     extent_id_from,
@@ -293,9 +281,7 @@ impl ExtentNodeStore {
                 )
             }
             None => {
-                // Already sealed — ensure Phase 2 Commit still remembers Primary
-                // flush ownership even if `RegisterExtent(epoch + 1)` arrives first.
-                if stream.storage_class() == StorageClass::S3 && is_primary_for_epoch {
+                if is_s3 && is_primary_for_epoch {
                     stream.with_extent(active_id, |ext| {
                         if !ext.is_flushed() {
                             ext.mark_seal_flush_pending();
@@ -311,8 +297,10 @@ impl ExtentNodeStore {
                         (e.start_offset.0, e.timestamp_bounds().unwrap_or((0, 0)))
                     })
                     .unwrap_or((req_start_offset, (0, 0)));
-                let producer_state = stream.encode_producer_state_snapshot(
-                    Some(end_offset),
+                let producer_state = stream.cache_sealed_producer_state_with_state(
+                    state,
+                    active_id,
+                    end_offset,
                     crate::producer_state::unix_now_ms(),
                     self.producer_id_expiration_ms,
                 );
@@ -343,8 +331,6 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Collect predecessor extent summaries (`extent_id_from <= eid < sealed_extent_id`)
-    /// for inclusion in FlatBuffers `SealExtentNodeResp.predecessors`.
     #[cfg(test)]
     pub(crate) fn collect_seal_predecessors(
         &self,
@@ -365,26 +351,24 @@ impl ExtentNodeStore {
         extent_id_from: ExtentId,
         sealed_extent_id: ExtentId,
     ) -> Vec<ExtentSummary> {
+        let view = stream.view();
         let mut predecessors = Vec::new();
         let mut eid = extent_id_from;
         while eid.0 < sealed_extent_id.0 {
-            if let Some((start_offset, end_offset, state, first_timestamp_ms, max_timestamp_ms)) =
-                stream.with_extent(eid, |ext| {
-                    let start = ext.start_offset.0;
-                    let end = ext.readable_end_offset().0;
-                    let (min_ts, max_ts) = ext.timestamp_bounds().unwrap_or((0, 0));
-                    (start, end, ext.state(), min_ts, max_ts)
-                })
-            {
+            if let Some(ext) = view.find_extent(eid) {
+                let start_offset = ext.start_offset.0;
+                let end_offset = ext.readable_end_offset().0;
+                let (first_timestamp_ms, max_timestamp_ms) =
+                    ext.timestamp_bounds().unwrap_or((0, 0));
                 predecessors.push(ExtentSummary {
                     extent_id: eid,
                     start_offset,
                     end_offset,
-                    state,
+                    state: ext.state(),
                     first_timestamp_ms,
                     max_timestamp_ms,
                 });
-            } else if let Some(ev) = stream.evicted_extent_meta(eid) {
+            } else if let Some(ev) = view.evicted.evicted_extents.get(&eid).copied() {
                 predecessors.push(ExtentSummary {
                     extent_id: eid,
                     start_offset: ev.start_offset,
@@ -402,8 +386,6 @@ impl ExtentNodeStore {
 
     /// Handle FLUSH_EXTENT (0x1B): SM commands this EN to upload a sealed extent
     /// to S3 on behalf of a dead Primary (disaster recovery).
-    ///
-    /// Returns FlushExtentResp on success (accepted), FlushExtentRespError on skip/error.
     pub(crate) fn handle_flush_extent(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, extent_id, epoch, start_offset, end_offset) =
             match &frame.variable_header {
@@ -432,7 +414,6 @@ impl ExtentNodeStore {
                 }
             };
 
-        // Guard: S3 must be configured.
         let flush_tx = match self.flush_tx {
             Some(ref tx) => tx,
             None => {
@@ -450,11 +431,6 @@ impl ExtentNodeStore {
             }
         };
 
-        // Guard: extent must exist, belong to an S3 stream at matching epoch,
-        // be sealed, and not already flushed.
-        // Phase 2 (SealExtentNodeCommit) should have already sealed and
-        // committed the offset. Warn if the extent is Active (unexpected)
-        // or if local offset differs from SM's authoritative offset.
         let ready = self
             .streams
             .pin()
@@ -488,7 +464,6 @@ impl ExtentNodeStore {
                         );
                         ext.seal_at(end_offset);
                     } else {
-                        // Defense-in-depth: verify local seal matches SM's offset.
                         let local_end = ext.committed_offset();
                         if local_end != end_offset {
                             warn!(
@@ -518,7 +493,6 @@ impl ExtentNodeStore {
             );
         }
 
-        // Deduplicate: skip if already in progress (covers both Primary and DR paths).
         {
             let started = self
                 .streams
@@ -542,8 +516,6 @@ impl ExtentNodeStore {
             }
         }
 
-        // Enqueue onto the existing flusher. If the channel is full, clear
-        // the flush marker so SM can retry on the next scan.
         if flush_tx
             .try_send(FlushRequest {
                 stream_id,
@@ -572,9 +544,10 @@ impl ExtentNodeStore {
         }
 
         info!(
-            "FlushExtent: queued DR flush for stream={} extent={}",
-            stream_id, extent_id,
+            "FlushExtent: enqueued DR flush for stream={} extent={} [{}, {})",
+            stream_id, extent_id, start_offset, end_offset,
         );
+
         Frame::new(
             VariableHeader::FlushExtentResp {
                 request_id,
@@ -586,7 +559,7 @@ impl ExtentNodeStore {
     }
 
     /// Delete any specified S3 objects (failing closed on error so SM retains metadata for retry,
-    /// `KB2-003`), then evict in-memory stream state (`streams`, `replicas`, `forward_quarantine`).
+    /// `KB2-003`), then evict in-memory stream state and reclaim arena memory via `StreamOps::Delete`.
     pub(crate) async fn handle_delete_stream(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, s3_keys) = match &frame.variable_header {
             VariableHeader::DeleteStream {
@@ -639,9 +612,6 @@ impl ExtentNodeStore {
             }
         }
 
-        // Permanently fence and remove `stream_id` from `self.streams` under
-        // `control_lock` first, then drain any in-flight writer and reclaim
-        // arena memory via `StreamOps::Delete` before returning `DeleteStreamResp`.
         let removed_stream = {
             let _control = self.control_lock.lock();
             self.forward_quarantine.pin().remove(&stream_id);
@@ -655,7 +625,15 @@ impl ExtentNodeStore {
         };
         if let Some(stream) = removed_stream {
             let drained = self
-                .submit_stream_op(&stream, |reply| StreamOps::Delete { reply })
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| {
+                        stream.mark_deleted();
+                        stream.deactivate_ack_queue();
+                        stream.take_all_extents_with_state(state)
+                    },
+                    |reply| StreamOps::Delete { reply },
+                )
                 .await;
             drop(drained);
         }
@@ -670,7 +648,7 @@ impl ExtentNodeStore {
     }
 
     /// Handle SealExtentNode phase 2: commit local seal point to SM's
-    /// authoritative committed offset. Returns SealExtentNodeCommitResp.
+    /// authoritative committed offset.
     pub(crate) async fn handle_seal_commit(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, extent_id, epoch, start_offset, end_offset) =
             match &frame.variable_header {
@@ -699,8 +677,6 @@ impl ExtentNodeStore {
                 }
             };
 
-        // Always record the store-level epoch fence even when the stream is absent
-        // so delayed ForwardInitExtent / Forward frames for this epoch are rejected.
         let stream_opt = {
             let _control = self.control_lock.lock();
             self.mark_epoch_sealed(stream_id, epoch);
@@ -718,22 +694,38 @@ impl ExtentNodeStore {
             );
         };
 
-        self.submit_stream_op(&stream, |reply| StreamOps::SealCommit {
-            request_id,
-            extent_id,
-            epoch,
-            start_offset,
-            end_offset,
-            reply,
-        })
+        self.submit_stream_op_inline(
+            &stream,
+            |state| {
+                self.execute_seal_commit_on_stream(
+                    &stream,
+                    state,
+                    request_id,
+                    extent_id,
+                    epoch,
+                    start_offset,
+                    end_offset,
+                )
+            },
+            |reply| StreamOps::SealCommit {
+                request_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+                reply,
+            },
+        )
         .await
     }
 
     /// Execute Phase 2 `SealExtentNodeCommit` with exclusive single-writer
     /// ownership of `stream`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_seal_commit_on_stream(
         &self,
         stream: &Stream,
+        state: &mut StreamWriterState,
         request_id: u32,
         extent_id: ExtentId,
         epoch: Epoch,
@@ -742,26 +734,24 @@ impl ExtentNodeStore {
     ) -> Frame {
         let stream_id = stream.id;
         stream.mark_epoch_sealed(epoch);
-        stream.barrier_writers();
+        stream.clear_deferred_successor_with_state(state);
 
-        // Explicit SM seal commit must cancel any deferred backpressure successor
-        // so this sealed epoch can never auto-resume, discard any unquorumed
-        // autonomous rollover extents beyond SM's authoritative `extent_id`, and
-        // truncate uncommitted producer state entries above `end_offset`.
-        stream.clear_deferred_successor();
-        let role = stream.role_state();
-        if role.epoch == epoch {
+        let view = stream.view();
+        let cur_epoch = view.epoch;
+        let is_s3 = view.storage_class == StorageClass::S3;
+        let is_primary_now = view.primary_replica_at(epoch).is_some();
+        drop(view);
+
+        if cur_epoch == epoch {
             stream.deactivate_ack_queue();
         }
-        stream.prune_superseded_extents_in_epoch(epoch, extent_id);
-        if role.epoch.0 <= epoch.0 {
-            stream.truncate_producer_state(end_offset);
+        stream.prune_superseded_extents_in_epoch_with_state(state, epoch, extent_id);
+        if cur_epoch.0 <= epoch.0 {
+            stream.truncate_producer_state_with_state(state, end_offset);
         }
 
-        let is_s3 = stream.storage_class() == StorageClass::S3;
         let mut should_flush = false;
         let mut flush_start_offset = start_offset;
-        let is_primary_now = role.primary_replica_at(epoch).is_some();
         let mut was_primary_for_epoch = is_primary_now;
         stream.with_extent(extent_id, |ext| {
             if ext.epoch != epoch {
@@ -772,7 +762,6 @@ impl ExtentNodeStore {
                 return;
             }
             if !ext.is_immutable() {
-                // Not yet sealed — seal with SM's authoritative offset.
                 ext.seal_at(end_offset);
                 info!(
                     "SealCommit: sealed extent {} for stream {} at end_offset={}",
@@ -788,8 +777,6 @@ impl ExtentNodeStore {
             if was_pending {
                 was_primary_for_epoch = true;
             }
-            // Trigger flush on Primary both for Prepare-deferred extents and any
-            // confirmed sealed extent whose earlier autonomous flush hadn't run.
             if is_s3
                 && !ext.is_flushed()
                 && (was_pending
@@ -803,12 +790,15 @@ impl ExtentNodeStore {
                 should_flush = true;
             }
         });
+        // Re-cache producer state at SM's authoritative `end_offset` after truncation.
+        stream.cache_sealed_producer_state_with_state(
+            state,
+            extent_id,
+            end_offset,
+            crate::producer_state::unix_now_ms(),
+            self.producer_id_expiration_ms,
+        );
 
-        // Enqueue Primary S3 flush for the committed extent AND any confirmed
-        // unflushed predecessor extents (`eid < extent_id`) of the same epoch
-        // that SM durably reconciled. If `flush_tx` is transiently full, re-arm
-        // `FLAG_SEAL_FLUSH_PENDING` and return an error so SM retains
-        // `commit_pending = 1` and retries Phase 2 Commit (`CARBON-005`).
         let mut flush_enqueue_failed = false;
         if let Some(ref tx) = self.flush_tx {
             if is_s3 && was_primary_for_epoch {
