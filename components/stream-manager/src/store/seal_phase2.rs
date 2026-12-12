@@ -285,7 +285,11 @@ impl StreamManagerStore {
         )
         .await
         .is_ok_and(|ok| ok);
-        if !completed {
+        if completed {
+            self.metrics
+                .epoch_transition_phase2_completed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
             self.spawn_seal_phase2_commits(
                 &[],
                 stream_id,
@@ -313,8 +317,9 @@ impl StreamManagerStore {
     ) {
         let store = self.store.clone();
         let pool = self.en_pool.clone();
+        let metrics = self.metrics.clone();
         tokio::spawn(async move {
-            Self::deliver_seal_phase2_commits(
+            if Self::deliver_seal_phase2_commits(
                 store,
                 pool,
                 stream_id,
@@ -323,7 +328,12 @@ impl StreamManagerStore {
                 start_offset,
                 end_offset,
             )
-            .await;
+            .await
+            {
+                metrics
+                    .epoch_transition_phase2_completed_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         });
     }
 }

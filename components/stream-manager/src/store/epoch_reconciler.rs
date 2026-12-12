@@ -205,6 +205,20 @@ impl StreamManagerStore {
                             self.metrics
                                 .epoch_transition_cas_miss_activation_total
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(after) = self
+                                .store
+                                .get_transition(claimed.stream_id, claimed.epoch, claimed.kind)
+                                .await?
+                            {
+                                if after.is_ready() {
+                                    return Ok(DriveOutcome::Activated(after));
+                                }
+                                if after.activation == ActivationState::Superseded {
+                                    let latest =
+                                        self.store.get_stream_epoch(claimed.stream_id).await?;
+                                    return Ok(DriveOutcome::Superseded(latest));
+                                }
+                            }
                             if Instant::now() >= deadline {
                                 return Ok(DriveOutcome::Waiting);
                             }
@@ -242,6 +256,31 @@ impl StreamManagerStore {
                                 self.metrics
                                     .epoch_transition_cas_miss_activation_total
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                // Another driver took ownership (e.g. reclaimed after
+                                // lease expiry and may have already activated or
+                                // superseded this row). Re-check before surfacing our
+                                // stale error.
+                                if let Some(after) = self
+                                    .store
+                                    .get_transition(claimed.stream_id, claimed.epoch, claimed.kind)
+                                    .await?
+                                {
+                                    if after.is_ready() {
+                                        return Ok(DriveOutcome::Activated(after));
+                                    }
+                                    let latest =
+                                        self.store.get_stream_epoch(claimed.stream_id).await?;
+                                    if latest.0 > claimed.epoch.0
+                                        || after.activation == ActivationState::Superseded
+                                    {
+                                        return Ok(DriveOutcome::Superseded(latest));
+                                    }
+                                    if after.activation == ActivationState::Registering
+                                        && Instant::now() < deadline
+                                    {
+                                        continue;
+                                    }
+                                }
                             }
                             return Ok(DriveOutcome::Failed(e));
                         }
@@ -301,22 +340,22 @@ impl StreamManagerStore {
         }
     }
 
-    /// Best-effort: spawn Phase 2 owned by a superseded predecessor of a
-    /// just-`Ready` epoch. The pending owner for the predecessor extent may
-    /// be an earlier superseded row (empty-epoch chain), which the `Ready`
-    /// row's own drive does not spawn.
+    /// Best-effort: spawn Phase 2 owned by any superseded predecessor (or
+    /// earlier `SealOnly` row) of a just-`Ready` epoch. In an empty-epoch
+    /// chain (`E1 -> E2(Superseded, prev=e1) -> E3(Ready, prev=e2)`), the
+    /// pending owner for `e1` is `E2`, whose `prev_extent_id` differs from
+    /// `E3`'s, so we scan all pending Phase 2 rows up to `ready_row.epoch`.
     async fn spawn_ready_predecessor_phase2(&self, ready_row: &EpochTransitionRow) {
-        let Some(prev_eid) = ready_row.prev_extent_id else {
-            return;
-        };
-        if let Ok(Some(owner)) = self
+        if let Ok(pending) = self
             .store
-            .get_pending_phase2_for_extent(ready_row.stream_id, prev_eid)
+            .list_pending_phase2_up_to_epoch(ready_row.stream_id, ready_row.epoch)
             .await
-            && owner.id != ready_row.id
-            && owner.phase2 == Phase2State::Pending
         {
-            self.spawn_phase2_for_transition(&owner);
+            for owner in pending {
+                if owner.id != ready_row.id && owner.phase2 == Phase2State::Pending {
+                    self.spawn_phase2_for_transition(&owner);
+                }
+            }
         }
     }
 
@@ -455,6 +494,9 @@ impl StreamManagerStore {
             .await
         {
             self.maybe_spawn_phase2(&fresh).await;
+            if fresh.is_ready() {
+                self.spawn_ready_predecessor_phase2(&fresh).await;
+            }
         }
         Ok(outcome)
     }
@@ -538,10 +580,12 @@ impl StreamManagerStore {
             // an epoch onto a draining/dead replica set — supersede it onto
             // surviving nodes via try_replace_unready_epoch instead. A freshly
             // allocated epoch first gets its grace window (one eager
-            // registration attempt, REGISTERING_LEASE_MS since its last
-            // activation transition); superseding younger than that just makes
-            // writers chase empty epochs at the same offset.
-            let grace_expired = row.lease_age_ms >= REGISTERING_LEASE_MS;
+            // registration attempt, REGISTERING_LEASE_MS since created_at);
+            // once an attempt has failed (`RegisterFailed`), or once the
+            // allocation window expires, supersede immediately so a short
+            // heartbeat interval cannot livelock retrying a dead/draining node.
+            let grace_expired = row.activation == ActivationState::RegisterFailed
+                || row.created_age_ms >= REGISTERING_LEASE_MS;
             if row.kind == TransitionKind::Advance
                 && grace_expired
                 && matches!(
@@ -579,11 +623,22 @@ impl StreamManagerStore {
                 }
             }
 
-            // SealOnly / phase2-only rows: drive Phase 2 inline (one attempt).
-            if row.activation == ActivationState::NotApplicable
-                && row.phase2 == Phase2State::Pending
+            // Terminal-activation rows with pending Phase 2 (`SealOnly`,
+            // `Ready`, or `Superseded`): drive Phase 2 inline (one attempt) so
+            // failures record `phase2_attempts` and bump `updated_at` (rotating
+            // them behind newer work in the sweep) without spawning duplicate
+            // detached tasks or falsely incrementing `repaired`.
+            if matches!(
+                row.activation,
+                ActivationState::NotApplicable
+                    | ActivationState::Ready
+                    | ActivationState::Superseded
+            ) && row.phase2 == Phase2State::Pending
             {
-                if self.drive_phase2_attempt(&row).await {
+                if self.successor_visible(&row).await && self.drive_phase2_attempt(&row).await {
+                    self.metrics
+                        .phase2_commits_repaired_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     repaired += 1;
                 }
                 continue;
@@ -676,7 +731,6 @@ impl StreamManagerStore {
                     {
                         DriveOutcome::Activated(activated) => {
                             let effective = activated.epoch;
-                            self.spawn_ready_predecessor_phase2(&activated).await;
                             let replicas = self.store.get_replicas(stream_id, effective).await?;
                             return Ok((effective, Self::primary_addr_for_transition(&replicas)));
                         }

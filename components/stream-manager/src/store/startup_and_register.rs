@@ -308,6 +308,24 @@ impl StreamManagerStore {
         extent_id: ExtentId,
         start_offset: u64,
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
+        self.try_replace_unready_epoch_until(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            start_offset,
+            std::time::Instant::now() + std::time::Duration::from_millis(1800),
+        )
+        .await
+    }
+
+    pub(super) async fn try_replace_unready_epoch_until(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
             return Ok(None);
         };
@@ -319,12 +337,6 @@ impl StreamManagerStore {
             .enumerate()
             .map(|(i, n)| (n.addr.clone(), i as u8))
             .collect();
-
-        let old_replicas = self
-            .store
-            .get_replicas(stream_id, expected_epoch)
-            .await
-            .unwrap_or_default();
 
         match self
             .store
@@ -340,7 +352,7 @@ impl StreamManagerStore {
             EpochSealResult::ExtentAlreadyReady => Ok(None),
             EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 let (effective_epoch, primary_addr) = self
-                    .ensure_epoch_primary_ready(stream_id, current_epoch)
+                    .ensure_epoch_primary_ready_until(stream_id, current_epoch, deadline)
                     .await?;
                 Ok(Some((effective_epoch, Offset(0), primary_addr)))
             }
@@ -357,7 +369,6 @@ impl StreamManagerStore {
                 // replaced epoch was never published, so no client appends
                 // were ever routed to it — Phase 2 ordering vs. visibility
                 // does not apply here, unlike seal_and_advance_epoch_with_mode.
-                let _ = old_replicas;
                 let new_primary_addr = new_replicas[0].0.clone();
                 let row = self
                     .store
@@ -370,7 +381,7 @@ impl StreamManagerStore {
                     }
                     .build())?;
                 match self
-                    .drive_transition(&row, "try_replace_unready_epoch")
+                    .drive_transition_until(&row, "try_replace_unready_epoch", deadline)
                     .await?
                 {
                     DriveOutcome::Activated(_) => {
@@ -385,14 +396,15 @@ impl StreamManagerStore {
                         )))
                     }
                     DriveOutcome::Superseded(latest) => {
-                        let (confirmed_epoch, primary_addr) =
-                            self.ensure_epoch_primary_ready(stream_id, latest).await?;
+                        let (confirmed_epoch, primary_addr) = self
+                            .ensure_epoch_primary_ready_until(stream_id, latest, deadline)
+                            .await?;
                         Ok(Some((confirmed_epoch, Offset(0), primary_addr)))
                     }
                     DriveOutcome::Failed(e) => Err(e),
                     DriveOutcome::Waiting => {
                         let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready(stream_id, new_epoch)
+                            .ensure_epoch_primary_ready_until(stream_id, new_epoch, deadline)
                             .await?;
                         Ok(Some((
                             confirmed_epoch,

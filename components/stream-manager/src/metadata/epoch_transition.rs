@@ -78,6 +78,7 @@ fn map_transition_row(r: &sqlx::mysql::MySqlRow) -> Result<EpochTransitionRow, S
         phase2_version: r.get::<u32, _>("phase2_version"),
         updated_age_secs: r.try_get::<i64, _>("updated_age_secs").unwrap_or(0).max(0),
         updated_age_ms: r.try_get::<i64, _>("updated_age_ms").unwrap_or(0).max(0),
+        created_age_ms: r.try_get::<i64, _>("created_age_ms").unwrap_or(0).max(0),
         lease_age_ms: r.try_get::<i64, _>("lease_age_ms").unwrap_or(0).max(0),
     })
 }
@@ -172,8 +173,8 @@ impl MetadataStore {
         .bind(epoch.0 as i32)
         .bind(kind.as_u8())
         .bind(prev.map(|(e, _, _)| e.0 as i64))
-        .bind(prev.map(|(_, s, _)| s as i64))
-        .bind(prev.map(|(_, _, e)| e as i64))
+        .bind(prev.map(|(_, s, _)| s))
+        .bind(prev.map(|(_, _, e)| e))
         .bind(new_extent_id.map(|e| e.0 as i64))
         .bind(activation.as_u8())
         .bind(effective_phase2.as_u8())
@@ -229,6 +230,7 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND epoch = ? AND kind = ? FOR UPDATE",
@@ -278,16 +280,19 @@ impl MetadataStore {
             Some(None) => (1, None),
             None => (0, None),
         };
+        let refresh_lease: u8 = u8::from(to == ActivationState::Registering);
         let res = sqlx::query(
             "UPDATE epoch_transition \
              SET activation_state = ?, activation_version = activation_version + 1, \
-                 version = version + 1, lease_updated_at = NOW(3), \
+                 version = version + 1, \
+                 lease_updated_at = IF(? = 1, NOW(3), lease_updated_at), \
                  owner = IF(? = 1, ?, owner), \
                  last_error = IF(? = 1, ?, last_error), \
                  register_attempts = register_attempts + ? \
              WHERE id = ? AND activation_version = ? AND activation_state = ?",
         )
         .bind(to.as_u8())
+        .bind(refresh_lease)
         .bind(owner_flag)
         .bind(owner_val)
         .bind(error_flag)
@@ -399,6 +404,7 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND epoch = ? AND kind = ?",
@@ -437,6 +443,7 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND new_extent_id = ? AND kind = 0 \
@@ -464,9 +471,10 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
-             WHERE NOT (activation_state IN (0, 4, 5) AND phase2_state IN (0, 2)) \
+             WHERE activation_state IN (1, 2, 3) OR phase2_state = 1 \
              ORDER BY updated_at ASC LIMIT ?",
         )
         .bind(limit)
@@ -495,6 +503,7 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? ORDER BY epoch DESC, kind ASC LIMIT ?",
@@ -537,18 +546,25 @@ impl MetadataStore {
         .context(DatabaseSnafu {
             message: "get epoch_transition events",
         })?;
-        Ok(rows
-            .iter()
-            .map(|r| EpochTransitionEventRow {
-                axis: TransitionAxis::from_u8(r.get::<u8, _>("axis"))
-                    .unwrap_or(TransitionAxis::Activation),
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let axis_raw = r.get::<u8, _>("axis");
+            let axis = TransitionAxis::from_u8(axis_raw).ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("unknown epoch_transition_event axis {axis_raw}"),
+                }
+                .build()
+            })?;
+            out.push(EpochTransitionEventRow {
+                axis,
                 from_state: r.get::<u8, _>("from_state"),
                 to_state: r.get::<u8, _>("to_state"),
                 reason: r.try_get::<Option<String>, _>("reason").ok().flatten(),
                 actor: r.try_get::<Option<String>, _>("actor").ok().flatten(),
                 created_age_secs: r.try_get::<i64, _>("created_age_secs").unwrap_or(0).max(0),
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     /// Whether the `Advance` transition for `epoch` is `Ready` (client-visible).
@@ -930,6 +946,42 @@ impl MetadataStore {
         Ok(ok)
     }
 
+    /// All transitions for `stream_id` up to `max_epoch` whose Phase 2 axis is
+    /// still `Pending` (oldest epoch first). Used when a successor epoch
+    /// publishes `Ready` to promptly flush any pending Phase 2 owned by
+    /// superseded predecessors or an earlier `SealOnly` row.
+    pub async fn list_pending_phase2_up_to_epoch(
+        &self,
+        stream_id: StreamId,
+        max_epoch: Epoch,
+    ) -> Result<Vec<EpochTransitionRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, stream_id, epoch, kind, prev_extent_id, prev_start_offset, \
+                    prev_end_offset, new_extent_id, activation_state, phase2_state, \
+                    register_attempts, phase2_attempts, last_error, owner, version, \
+                    activation_version, phase2_version, \
+                    TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
+                    TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
+             FROM epoch_transition \
+             WHERE stream_id = ? AND epoch <= ? AND phase2_state = 1 \
+             ORDER BY epoch ASC, kind ASC",
+        )
+        .bind(stream_id.0)
+        .bind(max_epoch.0 as i32)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "list pending phase2 transitions up to epoch",
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(map_transition_row(r)?);
+        }
+        Ok(out)
+    }
+
     /// The transition row currently owning Phase 2 delivery for
     /// `(stream_id, prev_extent_id)`, if any.
     pub async fn get_pending_phase2_for_extent(
@@ -944,6 +996,7 @@ impl MetadataStore {
                     activation_version, phase2_version, \
                     TIMESTAMPDIFF(SECOND, updated_at, NOW(3)) AS updated_age_secs, \
                     TIMESTAMPDIFF(MICROSECOND, updated_at, NOW(3)) DIV 1000 AS updated_age_ms, \
+                    TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
              WHERE stream_id = ? AND prev_extent_id = ? AND phase2_state = 1 \

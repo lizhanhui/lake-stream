@@ -269,9 +269,13 @@ pub struct EpochTransitionRow {
     pub phase2_version: u32,
     pub updated_age_secs: i64,
     pub updated_age_ms: i64,
-    /// Age of the last activation-axis transition (`lease_updated_at`).
-    /// Phase 2 updates do not refresh it, so it is the registration lease age
-    /// while `Registering` (and the allocation age while `Allocated`).
+    /// Age since the transition row was created (`created_at`), used for the
+    /// initial allocation grace window before superseding a freshly allocated
+    /// epoch.
+    pub created_age_ms: i64,
+    /// Age of the active registration claim (`lease_updated_at`). Updated only
+    /// on transition into `Registering` (never on Phase 2 or `RegisterFailed`),
+    /// so it tracks the registration lease age without resetting on failure.
     pub lease_age_ms: i64,
 }
 

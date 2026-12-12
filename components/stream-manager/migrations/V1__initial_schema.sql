@@ -111,8 +111,7 @@ CREATE TABLE epoch_transition (
     created_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at         DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     UNIQUE KEY uq_stream_epoch_kind (stream_id, epoch, kind),
-    INDEX idx_sweep (activation_state, phase2_state, updated_at),
-    INDEX idx_stream_epoch (stream_id, epoch)
+    INDEX idx_sweep (activation_state, phase2_state, updated_at)
 );
 
 -- Append-only per-transition timeline for diagnosis (one row per CAS transition,

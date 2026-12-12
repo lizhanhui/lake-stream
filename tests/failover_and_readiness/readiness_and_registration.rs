@@ -1092,3 +1092,115 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     sm.stop().await;
     en.stop().await;
 }
+
+/// Regression: a `RegisterFailed` transition pointing at a dead replica must
+/// be superseded onto surviving alive nodes even when
+/// `heartbeat_check_interval_ms < REGISTERING_LEASE_MS` (previously
+/// `fail_activation` reset `lease_updated_at`, causing `grace_expired` to stay
+/// false on every short heartbeat tick and livelocking forever). Also verifies
+/// that `Superseded` and `Ready` pending Phase 2 rows commit promptly.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interval() {
+    use stream_manager::metadata::{ActivationState, Phase2State};
+
+    support::init_logging("warn");
+
+    let sm_cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 250, // < REGISTERING_LEASE_MS (1200ms)
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let mysql_url = sm_cfg.mysql_url();
+    let meta = support::clean_database(&mysql_url).await;
+
+    let sm = StreamManager::start(sm_cfg.clone()).await;
+    let sm_addr = sm.addr().to_string();
+    let en = ExtentNode::start(ExtentNodeConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        stream_manager_addrs: vec![sm_addr.clone()],
+        heartbeat_interval_ms: 5000,
+        ..Default::default()
+    })
+    .await;
+    let _en_addr = en.addr().to_string();
+    sleep(Duration::from_millis(500)).await;
+
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let (s1, e1, _, _) = cluster
+        .create_stream(
+            "transition-short-tick-supersede",
+            1,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    cluster
+        .append(s1, Bytes::from_static(b"rec0"))
+        .await
+        .unwrap();
+
+    // Register a dead node and allocate Epoch(2) onto it.
+    meta.register_node("dead-en", "127.0.0.1:1", 60_000, "", "")
+        .await
+        .unwrap();
+    meta.mark_node_dead("dead-en").await.unwrap();
+    let res = meta
+        .bump_epoch_and_seal_allocate(
+            s1,
+            Epoch(1),
+            e1,
+            1,
+            0,
+            0,
+            &[("127.0.0.1:1".to_string(), 0)],
+            &[],
+            &common::producer_state::ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res,
+        stream_manager::metadata::EpochSealResult::Sealed {
+            new_epoch: Epoch(2),
+            ..
+        }
+    ));
+
+    // Heartbeat sweep (250ms cadence) must fail once against the dead node and
+    // supersede Epoch(2) -> Epoch(3) on the live EN without livelocking, and
+    // both Epoch(2)'s and Epoch(3)'s Phase 2 must reach Committed.
+    let mut recovered = false;
+    for _ in 0..80 {
+        let row2 = meta.get_advance_transition(s1, Epoch(2)).await.unwrap();
+        let row3 = meta.get_advance_transition(s1, Epoch(3)).await.unwrap();
+        if let (Some(r2), Some(r3)) = (row2, row3)
+            && r2.activation == ActivationState::Superseded
+            && r2.phase2 == Phase2State::Committed
+            && r3.is_ready()
+            && r3.phase2 == Phase2State::Committed
+        {
+            recovered = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered,
+        "Epoch(2) on dead replica must be superseded to Ready Epoch(3) with Phase 2 Committed"
+    );
+
+    let r1 = cluster
+        .append(s1, Bytes::from_static(b"rec1"))
+        .await
+        .expect("append on superseded Epoch(3) must succeed");
+    assert_eq!(r1.epoch, Epoch(3));
+    assert_eq!(r1.offset, Offset(1));
+
+    sm.stop().await;
+    en.stop().await;
+}
