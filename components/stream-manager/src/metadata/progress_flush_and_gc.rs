@@ -601,6 +601,45 @@ impl MetadataStore {
                     message: "prune_expired_metadata (delete orphaned replicas)",
                 })?;
 
+                // Prune terminal epoch_transition rows (and their events) whose
+                // extents have all aged out past retention, preserving the
+                // current epoch and any non-terminal transition.
+                sqlx::query(
+                    "DELETE ev FROM epoch_transition_event ev \
+                     INNER JOIN epoch_transition t \
+                       ON ev.stream_id = t.stream_id AND ev.epoch = t.epoch AND ev.kind = t.kind \
+                     WHERE t.stream_id = ? AND t.epoch < ? \
+                       AND t.activation_state IN (0, 4, 5) AND t.phase2_state IN (0, 2) \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM extent e \
+                           WHERE e.stream_id = t.stream_id AND e.epoch = t.epoch \
+                       )",
+                )
+                .bind(stream_id.0)
+                .bind(current_epoch)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "prune_expired_metadata (delete orphaned transition events)",
+                })?;
+
+                sqlx::query(
+                    "DELETE t FROM epoch_transition t \
+                     WHERE t.stream_id = ? AND t.epoch < ? \
+                       AND t.activation_state IN (0, 4, 5) AND t.phase2_state IN (0, 2) \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM extent e \
+                           WHERE e.stream_id = t.stream_id AND e.epoch = t.epoch \
+                       )",
+                )
+                .bind(stream_id.0)
+                .bind(current_epoch)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "prune_expired_metadata (delete orphaned transitions)",
+                })?;
+
                 let actual_pruned = del_ext.rows_affected();
                 stats.extents_pruned += actual_pruned;
                 stats.replicas_pruned += del_rep.rows_affected();

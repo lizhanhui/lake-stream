@@ -292,40 +292,64 @@ impl StreamManagerStore {
             //    than losing a CAS race and failing the creation. If
             //    registration ultimately fails, roll back the metadata so the
             //    stream name is not left orphaned without a ready replica set.
-            let primary_addr = node_addrs[0].clone();
-            if let Err(e) = self
+            let (effective_epoch, primary_addr) = match self
                 .ensure_epoch_primary_ready(stream_id, INITIAL_STREAM_EPOCH)
                 .await
             {
-                warn!(
-                    "initial epoch registration failed for extent {} of stream {}: {e}; cleaning up metadata",
-                    extent_id, stream_id
-                );
-                if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
-                    error!(
-                        "failed to clean up stream {} after registration failure: {cleanup_err}",
-                        stream_id
+                Ok(res) => res,
+                Err(e) => {
+                    warn!(
+                        "initial epoch registration failed for extent {} of stream {}: {e}; cleaning up metadata",
+                        extent_id, stream_id
                     );
+                    if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
+                        error!(
+                            "failed to clean up stream {} after registration failure: {cleanup_err}",
+                            stream_id
+                        );
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
+            let effective_extent_id = if effective_epoch != INITIAL_STREAM_EPOCH {
+                self.store
+                    .get_latest_extent_at_epoch(stream_id, effective_epoch)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|ext| ext.extent_id)
+                    .unwrap_or(extent_id)
+            } else {
+                extent_id
+            };
 
             info!(
-                "stream {stream_name} created: stream_id={}, extent_id={}, primary={primary_addr}, min_capacity={}, max_capacity={}, cache={}, scale_factor={}",
-                stream_id, extent_id, policy.min_capacity, policy.max_capacity, policy.cache, policy.scale_factor
+                "stream {stream_name} created: stream_id={}, extent_id={}, epoch={}, primary={primary_addr}, min_capacity={}, max_capacity={}, cache={}, scale_factor={}",
+                stream_id,
+                effective_extent_id,
+                effective_epoch,
+                policy.min_capacity,
+                policy.max_capacity,
+                policy.cache,
+                policy.scale_factor
             );
 
-            Ok::<(StreamId, ExtentId, String), StorageError>((stream_id, extent_id, primary_addr))
+            Ok::<(StreamId, ExtentId, common::types::Epoch, String), StorageError>((
+                stream_id,
+                effective_extent_id,
+                effective_epoch,
+                primary_addr,
+            ))
         }
         .await;
 
         match result {
-            Ok((stream_id, extent_id, primary_addr)) => Frame::new(
+            Ok((stream_id, extent_id, epoch, primary_addr)) => Frame::new(
                 VariableHeader::CreateStreamResp {
                     request_id: frame.request_id(),
                     stream_id,
                     extent_id,
-                    epoch: INITIAL_STREAM_EPOCH,
+                    epoch,
                     primary_addr: Bytes::from(primary_addr),
                 },
                 None,
