@@ -81,14 +81,16 @@ impl ClusterClient {
             {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
-                    last_err = Some(
+                    let (advanced, seal_err) =
+                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
+                    last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
                             stream_id,
                             epoch: route.epoch,
                         }
-                        .build(),
-                    );
+                        .build()
+                    }));
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     // Either SM already moved the stream to a newer epoch/primary, or the
@@ -118,9 +120,11 @@ impl ClusterClient {
                     last_err = Some(seal_err.unwrap_or(e));
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
-                    // Connection is healthy; seal via SM without evicting shared EN socket (#10).
+                    // Connection is healthy. Describe first: a successor published
+                    // within a few milliseconds is used directly, and only a route
+                    // that stays put pays for sm.seal() (#10).
                     let (advanced, seal_err) =
-                        self.seal_and_update_route(stream_id, &route).await?;
+                        self.refresh_route_or_seal(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
                 }
@@ -199,14 +203,16 @@ impl ClusterClient {
             match en.append_batch(stream_id, route.epoch, payloads).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
-                    last_err = Some(
+                    let (advanced, seal_err) =
+                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
+                    last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
                             stream_id,
                             epoch: route.epoch,
                         }
-                        .build(),
-                    );
+                        .build()
+                    }));
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     // Either SM already moved the stream to a newer epoch/primary, or the
@@ -237,7 +243,7 @@ impl ClusterClient {
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     let (advanced, seal_err) =
-                        self.seal_and_update_route(stream_id, &route).await?;
+                        self.refresh_route_or_seal(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
                 }
@@ -328,14 +334,16 @@ impl ClusterClient {
             {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    skip_next_backoff = self.handle_stale_route(stream_id, &route).await?;
-                    last_err = Some(
+                    let (advanced, seal_err) =
+                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    skip_next_backoff = advanced;
+                    last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
                             stream_id,
                             epoch: route.epoch,
                         }
-                        .build(),
-                    );
+                        .build()
+                    }));
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     let mut seal_err = None;
@@ -361,7 +369,7 @@ impl ClusterClient {
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     let (advanced, seal_err) =
-                        self.seal_and_update_route(stream_id, &route).await?;
+                        self.refresh_route_or_seal(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
                 }
