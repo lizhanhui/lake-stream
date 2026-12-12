@@ -3,8 +3,9 @@ mod append;
 mod read;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{InternalSnafu, NetworkSnafu, StorageError, UnknownStreamSnafu};
@@ -27,6 +28,51 @@ pub(super) struct StreamRoute {
 /// If the first live replica hasn't answered within this duration and a second
 /// live replica exists, a concurrent hedged read is fired to cut p99 tail latency.
 const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(10);
+
+/// How long an append waits for `DescribeStream` to publish a successor before
+/// issuing `sm.seal()`. Phase 2 wakes in-flight appends only after the successor
+/// is `Ready`, but the describe can still land a couple of milliseconds early.
+/// Polling covers that window so the append does not start a second seal (and
+/// a second `RegisterExtent`) on the failover path. A seal that is actually
+/// required pays at most this delay once.
+const ROUTE_VISIBILITY_WAIT: Duration = Duration::from_millis(3);
+const ROUTE_VISIBILITY_POLL: Duration = Duration::from_micros(500);
+
+/// Describe until `route` changes or `deadline`, then seal once.
+///
+/// Describe errors are returned as `Ok((false, Some(err)))` so the caller can
+/// surface them without issuing a seal. Seal failures propagate with `?`.
+pub(super) async fn poll_refreshed_route_or_seal<D, S, DF, SF>(
+    route: &StreamRoute,
+    deadline: Instant,
+    mut describe: D,
+    mut seal: S,
+) -> Result<(bool, Option<StorageError>), StorageError>
+where
+    D: FnMut() -> DF,
+    DF: Future<Output = Result<StreamRoute, StorageError>>,
+    S: FnMut() -> SF,
+    SF: Future<Output = Result<(bool, Option<StorageError>), StorageError>>,
+{
+    loop {
+        match describe().await {
+            Ok(refreshed)
+                if refreshed.epoch != route.epoch
+                    || refreshed.primary_addr != route.primary_addr =>
+            {
+                return Ok((true, None));
+            }
+            Ok(_) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return seal().await;
+                }
+                tokio::time::sleep(ROUTE_VISIBILITY_POLL.min(deadline - now)).await;
+            }
+            Err(err) => return Ok((false, Some(err))),
+        }
+    }
+}
 
 /// Pooled, routing client for a Lake Stream cluster (Finding 25).
 ///
@@ -341,33 +387,125 @@ impl ClusterClient {
         }
     }
 
-    /// Refresh cached route after `NotPrimary` / `EpochStale`.
+    /// Refresh the cached route, sealing only if it is still unchanged after
+    /// [`ROUTE_VISIBILITY_WAIT`].
     ///
-    /// During scheduled isolation/failover, Phase 2 `SealExtentNodeCommit` can
-    /// deactivate the old Primary's `ack_queue` ~1ms before `RegisterExtent` flips
-    /// `primary_ready = 1` on the new Primary. If `DescribeStream` still returns
-    /// the old `(epoch, primary_addr)`, call `sm.seal` to drive/await readiness.
-    /// Returns `Ok(true)` iff the cached route advanced to a new `(epoch, primary_addr)`.
-    pub(super) async fn handle_stale_route(
+    /// `NotPrimary`, `EpochStale`, `EpochSealed`, and `SealRequired` all land
+    /// here. A successor that `DescribeStream` publishes inside the wait is
+    /// used directly, so a failover does not pay for a second `sm.seal()` /
+    /// `RegisterExtent`. A route that never moves falls through to
+    /// [`Self::seal_and_update_route`].
+    pub(super) async fn refresh_route_or_seal(
         &self,
         stream_id: StreamId,
         route: &StreamRoute,
-    ) -> Result<bool, StorageError> {
-        match self.refresh_route(stream_id).await {
-            Ok(refreshed)
-                if refreshed.epoch != route.epoch
-                    || refreshed.primary_addr != route.primary_addr =>
-            {
-                Ok(true)
-            }
-            Ok(_) => {
-                let (advanced, _) = self.seal_and_update_route(stream_id, route).await?;
-                Ok(advanced)
-            }
-            Err(_) => {
-                self.routes.lock().await.remove(&stream_id);
-                Ok(false)
-            }
+    ) -> Result<(bool, Option<StorageError>), StorageError> {
+        let outcome = poll_refreshed_route_or_seal(
+            route,
+            Instant::now() + ROUTE_VISIBILITY_WAIT,
+            || self.refresh_route(stream_id),
+            || self.seal_and_update_route(stream_id, route),
+        )
+        .await?;
+        if matches!(outcome, (false, Some(_))) {
+            // Describe failed (seal errors already drop the cache themselves).
+            // Dropping again is idempotent when the seal path already did it.
+            self.routes.lock().await.remove(&stream_id);
         }
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod route_poll_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use common::errors::InternalSnafu;
+    use common::types::Epoch;
+
+    use super::{StreamRoute, poll_refreshed_route_or_seal};
+
+    fn route(epoch: u32, addr: &str) -> StreamRoute {
+        StreamRoute {
+            epoch: Epoch(epoch),
+            primary_addr: addr.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn second_describe_advances_without_sealing() {
+        let describes = AtomicUsize::new(0);
+        let seals = AtomicUsize::new(0);
+        let outcome = poll_refreshed_route_or_seal(
+            &route(1, "old"),
+            Instant::now() + Duration::from_millis(30),
+            || {
+                let n = describes.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(route(1, "old"))
+                    } else {
+                        Ok(route(2, "new"))
+                    }
+                }
+            },
+            || {
+                seals.fetch_add(1, Ordering::SeqCst);
+                async { Ok((false, None)) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.0);
+        assert!(outcome.1.is_none());
+        assert_eq!(seals.load(Ordering::SeqCst), 0);
+        assert!(describes.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn unchanged_route_seals_once_at_deadline() {
+        let seals = AtomicUsize::new(0);
+        let outcome = poll_refreshed_route_or_seal(
+            &route(1, "old"),
+            Instant::now(),
+            || async { Ok(route(1, "old")) },
+            || {
+                seals.fetch_add(1, Ordering::SeqCst);
+                async { Ok((true, None)) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.0);
+        assert!(outcome.1.is_none());
+        assert_eq!(seals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn describe_error_does_not_seal() {
+        let seals = AtomicUsize::new(0);
+        let outcome = poll_refreshed_route_or_seal(
+            &route(1, "old"),
+            Instant::now() + Duration::from_millis(30),
+            || async {
+                Err(InternalSnafu {
+                    message: "describe failed",
+                }
+                .build())
+            },
+            || {
+                seals.fetch_add(1, Ordering::SeqCst);
+                async { Ok((false, None)) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.0);
+        assert!(outcome.1.is_some());
+        assert_eq!(seals.load(Ordering::SeqCst), 0);
     }
 }
