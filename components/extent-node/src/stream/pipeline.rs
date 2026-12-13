@@ -20,6 +20,7 @@ use common::config::{
 use common::types::{Epoch, ErrorCode, ExtentId, StorageClass, TimestampType};
 use rpc::frame::Frame;
 use smallvec::SmallVec;
+use tokio::runtime::Handle;
 
 use super::{DeferredSuccessor, EvictedHistory, Stream, StreamView};
 use crate::downstream::DownstreamSender;
@@ -339,9 +340,8 @@ impl Drop for LeaderGuard<'_> {
 
 /// Owned, `Send` exclusive leadership guard over an `Arc<Stream>`.
 ///
-/// Safe to hold across `.await` points (such as `yield_now().await` in the
-/// follower drain loop) because `&mut StreamWriterState` is only ever borrowed
-/// inside synchronous [`Self::with_state_mut`] closures.
+/// Safe to hold across `.await` points because `&mut StreamWriterState` is only
+/// ever borrowed inside synchronous [`Self::with_state_mut`] closures.
 ///
 /// If an async caller is cancelled mid-drain (e.g., `JoinSet::abort_all`),
 /// [`Drop`] releases `owned_slots` and delegates remaining queued work to
@@ -483,7 +483,7 @@ impl Drop for OwnedLeaderGuard {
 ///    hang silently and admin waiters never panic.
 fn recover_abandoned_leadership(stream: Arc<Stream>, already_recovering: bool) {
     if !already_recovering
-        && let Ok(handle) = tokio::runtime::Handle::try_current()
+        && let Ok(handle) = Handle::try_current()
         && let Some(store) = stream.recovery_store()
     {
         let guard = OwnedLeaderGuard::new_recovery(Arc::clone(&stream));
@@ -587,7 +587,7 @@ fn fail_abandoned_job(job: StreamJob) {
 }
 
 fn fail_abandoned_queue(stream: Arc<Stream>) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    if let Ok(handle) = Handle::try_current() {
         handle.spawn(async move {
             loop {
                 let mut drained = 0u64;
@@ -610,7 +610,12 @@ fn fail_abandoned_queue(stream: Arc<Stream>) {
                 } else if stream.writer_cell.in_flight.load(Ordering::Acquire) == 0 {
                     break;
                 } else {
-                    tokio::task::yield_now().await;
+                    // Follower reserved a slot (`in_flight`) but has not pushed yet.
+                    // Stay on this worker and retry. `yield_now` defers its waker
+                    // until the worker parks, and a busy worker never parks, so
+                    // the queued op would never be failed. Another worker must
+                    // run the follower's send.
+                    std::hint::spin_loop();
                 }
             }
         });

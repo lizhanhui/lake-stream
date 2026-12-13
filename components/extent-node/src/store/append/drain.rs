@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 use crate::ack_queue::PendingAck;
+use crate::extent::ENTRY_HEADER_SIZE;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::store::{AppendJob, ExtentNodeStore, ReplicaInfo, StreamJob, StreamOps};
 use crate::stream::{
@@ -189,7 +190,7 @@ impl ExtentNodeStore {
                 if job.entry_count == 0 && job.offset_span > 0 {
                     const MAX_COALESCED_RUN_WIRE_BYTES: usize = 8 * 1024 * 1024;
                     const MAX_COALESCED_RUN_JOBS: usize = 1024;
-                    const PER_ENTRY_WIRE_OVERHEAD: usize = crate::extent::ENTRY_HEADER_SIZE + 32;
+                    const PER_ENTRY_WIRE_OVERHEAD: usize = ENTRY_HEADER_SIZE + 32;
 
                     let run_epoch = job.epoch;
                     let mut run_wire_bytes =
@@ -603,9 +604,7 @@ impl ExtentNodeStore {
                 }
             }
 
-            if max_cap > 0
-                && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
-            {
+            if max_cap > 0 && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize {
                 deferred_events.push(DeferredJobEvent::Error {
                     job_idx,
                     frame: Box::new(Frame::append_ack_error(
@@ -697,8 +696,7 @@ impl ExtentNodeStore {
         if !is_standalone && !committed.is_empty() {
             let first_bp = committed[0].byte_pos;
             let last = committed.last().unwrap();
-            let end_bp =
-                last.byte_pos + crate::extent::ENTRY_HEADER_SIZE as u64 + last.payload_len as u64;
+            let end_bp = last.byte_pos + ENTRY_HEADER_SIZE as u64 + last.payload_len as u64;
             batch_arena_slice = Some(writer.committed_slice(first_bp, end_bp));
         }
 
