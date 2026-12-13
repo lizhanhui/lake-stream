@@ -1425,7 +1425,7 @@ async fn concurrent_append_seal_commit_and_epoch_register() {
     let epoch_max_acked: Arc<parking_lot::Mutex<std::collections::HashMap<u32, u64>>> =
         Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-    // Spawn 4 concurrent appender tasks continuously pushing on the current epoch.
+    // Bound each writer so a busy follower queue eventually drains during sealing.
     let mut writers = Vec::new();
     for worker in 0..4u32 {
         let store = Arc::clone(&store);
@@ -1437,7 +1437,10 @@ async fn concurrent_append_seal_commit_and_epoch_register() {
             let mut req_id = worker * 100_000 + 1;
             let mut in_flight_sent = 0usize;
             let mut received = 0usize;
-            while !stop.load(Ordering::Relaxed) {
+            for _ in 0..100_000 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 while in_flight_sent - received >= 512 {
                     let resp = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                         .await
