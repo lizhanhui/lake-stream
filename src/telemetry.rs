@@ -1,26 +1,35 @@
 //! Shared logging (`logforth` + `log`) and distributed tracing (`fastrace` + OTLP) setup.
 //!
-//! - Logging uses [`logforth`] bridged to the standard [`log`] facade, respecting `RUST_LOG`
-//!   (with a configurable fallback level) and attaching active `fastrace` trace/span context via
-//!   [`logforth::diagnostic::FastraceDiagnostic`] and [`logforth::append::FastraceEvent`].
-//! - Tracing uses [`fastrace`] with either:
-//!   - OpenTelemetry OTLP/HTTP export (e.g., GreptimeDB at `http://127.0.0.1:4000/v1/otlp/v1/traces`)
-//!     when `otlp_endpoint` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`
-//!     is configured, or
-//!   - [`fastrace::collector::ConsoleReporter`] when `FASTRACE_REPORTER=console` is set.
+//! Logging uses [`logforth`] bridged to the standard [`log`] facade, respecting `RUST_LOG`
+//! (with a configurable fallback level).
+//!
+//! Tracing is compiled only with the `tracing` Cargo feature. When that feature is on and an
+//! OTLP endpoint or `FASTRACE_REPORTER=console` is configured, a reporter is installed and
+//! [`common::stats::tracing_active`] becomes true. Otherwise `init_tracing` / `shutdown_telemetry`
+//! are no-ops and hot paths skip span construction.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::time::Duration;
-
-use fastrace::collector::{Config as FastraceConfig, ConsoleReporter};
-use fastrace_opentelemetry::OpenTelemetryReporter;
 use logforth::append;
-use logforth::diagnostic;
 use logforth::filter::rustlog::RustLogFilterBuilder;
 use logforth::layout::TextLayout;
+
+#[cfg(feature = "tracing")]
+use std::borrow::Cow;
+#[cfg(feature = "tracing")]
+use std::collections::HashMap;
+#[cfg(feature = "tracing")]
+use std::time::Duration;
+
+#[cfg(feature = "tracing")]
+use fastrace::collector::{Config as FastraceConfig, ConsoleReporter};
+#[cfg(feature = "tracing")]
+use fastrace_opentelemetry::OpenTelemetryReporter;
+#[cfg(feature = "tracing")]
+use logforth::diagnostic;
+#[cfg(feature = "tracing")]
 use opentelemetry::InstrumentationScope;
+#[cfg(feature = "tracing")]
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
+#[cfg(feature = "tracing")]
 use opentelemetry_sdk::Resource;
 
 /// Initialize global `log` logging via `logforth`, respecting `RUST_LOG` with fallback to
@@ -30,6 +39,7 @@ use opentelemetry_sdk::Resource;
 pub fn init_logging(default_filter: &str) {
     let make_filter = || RustLogFilterBuilder::from_default_env_or(default_filter).build();
 
+    #[cfg(feature = "tracing")]
     let _ = logforth::starter_log::builder()
         .dispatch(|d| {
             d.filter(make_filter())
@@ -41,9 +51,18 @@ pub fn init_logging(default_filter: &str) {
                 .append(append::FastraceEvent::default())
         })
         .try_apply();
+
+    #[cfg(not(feature = "tracing"))]
+    let _ = logforth::starter_log::builder()
+        .dispatch(|d| {
+            d.filter(make_filter())
+                .append(append::Stderr::default().with_layout(TextLayout::default()))
+        })
+        .try_apply();
 }
 
 /// Resolve the OTLP traces HTTP endpoint from explicit config or standard environment variables.
+#[cfg(feature = "tracing")]
 fn resolve_otlp_endpoint(configured: &str) -> Option<String> {
     if !configured.is_empty() {
         return Some(configured.to_string());
@@ -64,6 +83,7 @@ fn resolve_otlp_endpoint(configured: &str) -> Option<String> {
 /// Parse comma-separated `k=v` OTLP header env vars and inject GreptimeDB's required
 /// `X-Greptime-Pipeline-Name: greptime_trace_v1` header when targeting a GreptimeDB
 /// `/v1/otlp/` endpoint (unless already specified).
+#[cfg(feature = "tracing")]
 fn resolve_otlp_headers(endpoint: &str) -> HashMap<String, String> {
     let mut headers = HashMap::new();
     for env_key in [
@@ -97,47 +117,57 @@ fn resolve_otlp_headers(endpoint: &str) -> HashMap<String, String> {
 
 /// Initialize the `fastrace` reporter if an OTLP endpoint or `FASTRACE_REPORTER=console` is set.
 ///
-/// When neither is configured, no reporter is registered so spans are dropped with minimal overhead.
+/// With the `tracing` feature off this is a no-op. When a reporter is installed,
+/// [`common::stats::tracing_active`] is set so sampled hot-path spans are actually built.
 pub fn init_tracing(service_name: &'static str, otlp_endpoint: &str) {
-    if std::env::var("FASTRACE_REPORTER")
-        .map(|v| v.eq_ignore_ascii_case("console"))
-        .unwrap_or(false)
+    #[cfg(not(feature = "tracing"))]
     {
-        fastrace::set_reporter(ConsoleReporter, FastraceConfig::default());
-        log::info!("fastrace ConsoleReporter enabled for service '{service_name}'");
-        return;
+        let _ = (service_name, otlp_endpoint);
     }
-
-    let Some(endpoint) = resolve_otlp_endpoint(otlp_endpoint) else {
-        return;
-    };
-
-    let headers = resolve_otlp_headers(&endpoint);
-    let mut builder = SpanExporter::builder()
-        .with_http()
-        .with_protocol(Protocol::HttpBinary)
-        .with_endpoint(endpoint.clone())
-        .with_timeout(Duration::from_secs(5));
-    if !headers.is_empty() {
-        builder = builder.with_headers(headers);
-    }
-
-    match builder.build() {
-        Ok(exporter) => {
-            let resource = Resource::builder().with_service_name(service_name).build();
-            let scope = InstrumentationScope::builder("lake-stream")
-                .with_version(env!("CARGO_PKG_VERSION"))
-                .build();
-            let reporter = OpenTelemetryReporter::new(exporter, Cow::Owned(resource), scope);
-            fastrace::set_reporter(reporter, FastraceConfig::default());
-            log::info!(
-                "fastrace OpenTelemetryReporter enabled for service '{service_name}' -> {endpoint}"
-            );
+    #[cfg(feature = "tracing")]
+    {
+        if std::env::var("FASTRACE_REPORTER")
+            .map(|v| v.eq_ignore_ascii_case("console"))
+            .unwrap_or(false)
+        {
+            fastrace::set_reporter(ConsoleReporter, FastraceConfig::default());
+            common::stats::set_tracing_active(true);
+            log::info!("fastrace ConsoleReporter enabled for service '{service_name}'");
+            return;
         }
-        Err(e) => {
-            log::warn!(
-                "failed to initialize OTLP span exporter for endpoint '{endpoint}': {e}; tracing reporter disabled"
-            );
+
+        let Some(endpoint) = resolve_otlp_endpoint(otlp_endpoint) else {
+            return;
+        };
+
+        let headers = resolve_otlp_headers(&endpoint);
+        let mut builder = SpanExporter::builder()
+            .with_http()
+            .with_protocol(Protocol::HttpBinary)
+            .with_endpoint(endpoint.clone())
+            .with_timeout(Duration::from_secs(5));
+        if !headers.is_empty() {
+            builder = builder.with_headers(headers);
+        }
+
+        match builder.build() {
+            Ok(exporter) => {
+                let resource = Resource::builder().with_service_name(service_name).build();
+                let scope = InstrumentationScope::builder("lake-stream")
+                    .with_version(env!("CARGO_PKG_VERSION"))
+                    .build();
+                let reporter = OpenTelemetryReporter::new(exporter, Cow::Owned(resource), scope);
+                fastrace::set_reporter(reporter, FastraceConfig::default());
+                common::stats::set_tracing_active(true);
+                log::info!(
+                    "fastrace OpenTelemetryReporter enabled for service '{service_name}' -> {endpoint}"
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "failed to initialize OTLP span exporter for endpoint '{endpoint}': {e}; tracing reporter disabled"
+                );
+            }
         }
     }
 }
@@ -150,5 +180,9 @@ pub fn init_telemetry(service_name: &'static str, default_log_filter: &str, otlp
 
 /// Flush any buffered `fastrace` spans before process exit.
 pub fn shutdown_telemetry() {
-    fastrace::flush();
+    #[cfg(feature = "tracing")]
+    {
+        fastrace::flush();
+        common::stats::set_tracing_active(false);
+    }
 }

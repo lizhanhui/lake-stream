@@ -23,3 +23,6 @@ common = { path = "../common" }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
 client = { path = "../client" }
+
+[features]
+tracing = ["fastrace/enable"]

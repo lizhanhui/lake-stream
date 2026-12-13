@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::PendingAck;
+use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::store::{AppendJob, ExtentNodeStore, StreamJob};
 use crate::stream::{OwnedLeaderGuard, SealOutcome, SealReason};
@@ -24,6 +25,7 @@ impl ExtentNodeStore {
         frames: &[Frame],
         response_tx: Option<&Sender<Frame>>,
     ) -> Vec<Frame> {
+        let received_at = self.metrics.latency.histograms_enabled().then(Instant::now);
         let stream_id = frames[0].stream_id();
 
         struct BatchEntry {
@@ -138,6 +140,7 @@ impl ExtentNodeStore {
                             sequences: Vec::new(),
                             payload: frame.payload.clone().unwrap_or_default(),
                             response_tx: response_tx.cloned(),
+                            received_at,
                         };
                         let _ = stream.job_tx().send(StreamJob::Append(job));
                     }
@@ -444,12 +447,36 @@ impl ExtentNodeStore {
                                 } else {
                                     responses.push(ack);
                                 }
+                                if let Some(rx_at) = received_at {
+                                    let elapsed = rx_at.elapsed();
+                                    self.metrics.latency.record(
+                                        EnLatencyPhase::PrimaryAppendLocal,
+                                        stream_id,
+                                        epoch,
+                                        elapsed,
+                                    );
+                                    self.metrics.latency.record(
+                                        EnLatencyPhase::PrimaryAppendE2e,
+                                        stream_id,
+                                        epoch,
+                                        elapsed,
+                                    );
+                                }
                             } else if let Some(resp_tx) = response_tx {
                                 let aq = stream.init_ack_queue(
                                     epoch,
                                     replica.required_secondary_acks(),
                                     self.replication_timeout,
                                 );
+                                let now = Instant::now();
+                                if let Some(rx_at) = received_at {
+                                    self.metrics.latency.record(
+                                        EnLatencyPhase::PrimaryAppendLocal,
+                                        stream_id,
+                                        epoch,
+                                        now.saturating_duration_since(rx_at),
+                                    );
+                                }
                                 aq.enqueue(PendingAck {
                                     request_id,
                                     stream_id,
@@ -463,7 +490,8 @@ impl ExtentNodeStore {
                                     trim_offset,
                                     extent_id,
                                     epoch,
-                                    created_at: Instant::now(),
+                                    created_at: now,
+                                    received_at,
                                 });
                                 aq.try_drain_quorum();
                             }
@@ -517,6 +545,21 @@ impl ExtentNodeStore {
                             } else {
                                 responses.push(ack);
                             }
+                            if let Some(rx_at) = received_at {
+                                let elapsed = rx_at.elapsed();
+                                self.metrics.latency.record(
+                                    EnLatencyPhase::PrimaryAppendLocal,
+                                    stream_id,
+                                    epoch,
+                                    elapsed,
+                                );
+                                self.metrics.latency.record(
+                                    EnLatencyPhase::PrimaryAppendE2e,
+                                    stream_id,
+                                    epoch,
+                                    elapsed,
+                                );
+                            }
                         }
                     } else {
                         if let Some(resp_tx) = response_tx {
@@ -526,7 +569,17 @@ impl ExtentNodeStore {
                                 self.replication_timeout,
                             );
                             let now = Instant::now();
+                            let local_elapsed =
+                                received_at.map(|rx_at| now.saturating_duration_since(rx_at));
                             for entry in &entries {
+                                if let Some(d) = local_elapsed {
+                                    self.metrics.latency.record(
+                                        EnLatencyPhase::PrimaryAppendLocal,
+                                        stream_id,
+                                        epoch,
+                                        d,
+                                    );
+                                }
                                 aq.enqueue(PendingAck {
                                     request_id: entry.request_id,
                                     stream_id,
@@ -542,6 +595,7 @@ impl ExtentNodeStore {
                                     extent_id: entry.extent_id,
                                     epoch,
                                     created_at: now,
+                                    received_at,
                                 });
                             }
                         }
@@ -692,6 +746,7 @@ impl ExtentNodeStore {
                             ff.sequence,
                             ff.payload.clone(),
                             response_tx.cloned(),
+                            received_at,
                         );
                         if let Some(frame) = resp {
                             responses.push(frame);

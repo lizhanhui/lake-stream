@@ -539,6 +539,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             timestamp_type: common::types::TimestampType::LogAppendTime,
             trim_offset: 0,
             created_at: fastant::Instant::now(),
+            received_at: None,
         });
     }
 
@@ -596,6 +597,7 @@ async fn pending_ack_timeout() {
         timestamp_type: common::types::TimestampType::LogAppendTime,
         trim_offset: 0,
         created_at: fastant::Instant::now(),
+        received_at: None,
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -614,6 +616,7 @@ async fn pending_ack_timeout() {
         timestamp_type: common::types::TimestampType::LogAppendTime,
         trim_offset: 0,
         created_at: fastant::Instant::now(),
+        received_at: None,
     });
 
     // No quorum (no secondary has acked), but timeout sweep should fire.

@@ -19,6 +19,7 @@ use tokio::sync::mpsc::Sender;
 
 use super::{AppendJob, ExtentNodeStore, StreamJob};
 use crate::ack_queue::PendingAck;
+use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::stream::{
     OwnedLeaderGuard, SealOutcome, SealReason, Stream, StreamWriterState, jittered_threshold,
@@ -31,6 +32,7 @@ impl ExtentNodeStore {
         frame: Frame,
         response_tx: Option<&Sender<Frame>>,
     ) -> Option<Frame> {
+        let received_at = self.metrics.latency.histograms_enabled().then(Instant::now);
         let stream_id = frame.stream_id();
         let client_epoch = frame.epoch();
 
@@ -137,6 +139,7 @@ impl ExtentNodeStore {
                             sequences: batch_sequences,
                             payload: frame.payload.unwrap_or_default(),
                             response_tx: response_tx.cloned(),
+                            received_at,
                         };
                         let _ = stream.job_tx().send(StreamJob::Append(job));
                         return None;
@@ -218,6 +221,7 @@ impl ExtentNodeStore {
                                 &batch_sequences,
                                 payload.clone(),
                                 response_tx.cloned(),
+                                received_at,
                             )
                         });
                         (res, full, if full { payload } else { Bytes::new() })
@@ -235,6 +239,7 @@ impl ExtentNodeStore {
                                 single_sequence,
                                 frame.payload.as_ref(),
                                 response_tx,
+                                received_at,
                             )
                         });
                         (
@@ -403,6 +408,7 @@ impl ExtentNodeStore {
                         &batch_sequences,
                         payload.clone(),
                         response_tx.cloned(),
+                        received_at,
                     )
                 } else {
                     self.do_append_and_respond(
@@ -416,6 +422,7 @@ impl ExtentNodeStore {
                         single_sequence,
                         payload.clone(),
                         response_tx.cloned(),
+                        received_at,
                     )
                 };
                 if retry_full {
@@ -431,6 +438,7 @@ impl ExtentNodeStore {
                             &payload,
                             response_tx,
                             &mut extra_seals,
+                            received_at,
                         );
                     } else {
                         let err = Frame::append_ack_error(
@@ -495,6 +503,7 @@ impl ExtentNodeStore {
         sequence: EntrySequence,
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
+        received_at: Option<Instant>,
     ) -> (Option<Frame>, bool) {
         let view = stream.view();
         if view.is_epoch_sealed(epoch) {
@@ -544,6 +553,7 @@ impl ExtentNodeStore {
             sequence,
             Some(&payload),
             response_tx.as_ref(),
+            received_at,
         )
     }
 
@@ -563,6 +573,7 @@ impl ExtentNodeStore {
         sequence: EntrySequence,
         payload: Option<&Bytes>,
         response_tx: Option<&Sender<Frame>>,
+        received_at: Option<Instant>,
     ) -> (Option<Frame>, bool) {
         if offset_span == 0 {
             let err = Frame::append_ack_error(
@@ -665,7 +676,16 @@ impl ExtentNodeStore {
                             extent_id: dup_extent_id,
                             epoch,
                             created_at: Instant::now(),
+                            received_at,
                         });
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         aq.try_drain_quorum();
                     }
                     return (None, false);
@@ -806,6 +826,21 @@ impl ExtentNodeStore {
                 },
                 None,
             );
+            if let Some(rx_at) = received_at {
+                let elapsed = rx_at.elapsed();
+                self.metrics.latency.record(
+                    EnLatencyPhase::PrimaryAppendLocal,
+                    stream_id,
+                    epoch,
+                    elapsed,
+                );
+                self.metrics.latency.record(
+                    EnLatencyPhase::PrimaryAppendE2e,
+                    stream_id,
+                    epoch,
+                    elapsed,
+                );
+            }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);
                 (None, false)
@@ -819,6 +854,15 @@ impl ExtentNodeStore {
                     replica.required_secondary_acks(),
                     self.replication_timeout,
                 );
+                let now = Instant::now();
+                if let Some(rx_at) = received_at {
+                    self.metrics.latency.record(
+                        EnLatencyPhase::PrimaryAppendLocal,
+                        stream_id,
+                        epoch,
+                        now.saturating_duration_since(rx_at),
+                    );
+                }
                 aq.enqueue(PendingAck {
                     request_id,
                     stream_id,
@@ -832,7 +876,8 @@ impl ExtentNodeStore {
                     trim_offset,
                     extent_id,
                     epoch,
-                    created_at: Instant::now(),
+                    created_at: now,
+                    received_at,
                 });
             }
 

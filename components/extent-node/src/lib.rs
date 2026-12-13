@@ -115,6 +115,16 @@ impl ExtentNode {
             config.backpressure_failover_grace_secs,
         ));
         store_inner.set_producer_id_expiration_ms(config.producer_id_expiration_ms);
+        store_inner
+            .metrics
+            .latency
+            .set_level(common::stats::StatsLevel::from_str_lossy(
+                &config.stats_level,
+            ));
+        store_inner
+            .metrics
+            .latency
+            .set_slow_threshold_us(config.slow_append_threshold_us);
 
         // Wire up the extent update channel for autonomous extent creation
         // and periodic progress reporting. The receiver is passed to

@@ -20,6 +20,8 @@ mod tests;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter, Result};
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -31,6 +33,7 @@ use rpc::frame::Frame;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
+use crate::metrics::EnLatencyStats;
 use consumer::AckQueueConsumer;
 
 /// Default replication timeout used when no config is provided (e.g., in tests).
@@ -71,8 +74,10 @@ pub struct PendingAck {
     /// The extent the record landed on (for diagnostics in AppendAck).
     pub extent_id: ExtentId,
     pub epoch: Epoch,
-    /// When this PendingAck was created, for timeout expiry.
+    /// When this PendingAck was created (local commit time), for timeout expiry & quorum latency.
     pub created_at: Instant,
+    /// When the append frame arrived at the ExtentNode handler (if latency stats enabled).
+    pub received_at: Option<Instant>,
 }
 
 /// Cold-path seal barrier registered when the Primary autonomously seals an
@@ -136,6 +141,9 @@ pub struct AckQueue {
 
     /// Exclusive consumer state, accessed ONLY by the holder of `drainer_in_flight`.
     consumer: UnsafeCell<AckQueueConsumer>,
+
+    /// Node-level per-core latency stats, bound when the owning stream initializes the queue.
+    latency_stats: OnceLock<Arc<EnLatencyStats>>,
 
     #[cfg(debug_assertions)]
     consumer_borrowed: AtomicBool,
@@ -223,6 +231,16 @@ impl Drop for DrainerGuard<'_> {
 }
 
 impl AckQueue {
+    /// Bind node-level per-core latency stats. Later calls are ignored.
+    pub fn attach_latency_stats(&self, stats: Arc<EnLatencyStats>) {
+        let _ = self.latency_stats.set(stats);
+    }
+
+    #[inline]
+    fn latency_stats(&self) -> Option<&EnLatencyStats> {
+        self.latency_stats.get().map(Arc::as_ref)
+    }
+
     pub fn new(required_secondary_acks: u32) -> Self {
         Self::with_timeout(required_secondary_acks, DEFAULT_REPLICATION_TIMEOUT)
     }
@@ -251,6 +269,7 @@ impl AckQueue {
                 required_acks: required_secondary_acks,
                 replication_timeout,
             }),
+            latency_stats: OnceLock::new(),
             #[cfg(debug_assertions)]
             consumer_borrowed: AtomicBool::new(false),
         }
@@ -354,7 +373,7 @@ impl AckQueue {
             let q = consumer.compute_quorum_offset();
             self.quorum_offset_atomic
                 .store(q.unwrap_or(NONE_U64), Ordering::Release);
-            let _ = consumer.drain_quorum_with_max_expired(q);
+            let _ = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
         }
     }
 
@@ -426,7 +445,7 @@ impl AckQueue {
                 self.drain_ctrl_ops(consumer);
                 consumer.receive_pending();
                 let q = self.publish_quorum_state(consumer);
-                let _ = consumer.drain_quorum_with_max_expired(q);
+                let _ = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
                 if guard.try_release_or_continue().is_none() {
                     break;
                 }
@@ -453,7 +472,7 @@ impl AckQueue {
                 self.drain_ctrl_ops(consumer);
                 consumer.receive_pending();
                 let q = self.publish_quorum_state(consumer);
-                let _ = consumer.drain_quorum_with_max_expired(q);
+                let _ = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
                 if guard.try_release_or_continue().is_none() {
                     break;
                 }
@@ -481,7 +500,7 @@ impl AckQueue {
             self.drain_ctrl_ops(consumer);
             consumer.receive_pending();
             let q = self.publish_quorum_state(consumer);
-            let (exp, max_off) = consumer.drain_quorum_with_max_expired(q);
+            let (exp, max_off) = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
             total_expired += exp;
             if let Some(off) = max_off {
                 max_expired_offset = Some(max_expired_offset.map_or(off, |p| p.max(off)));
@@ -686,7 +705,7 @@ impl AckQueue {
             self.drain_ctrl_ops(consumer);
             consumer.receive_pending();
             let q = self.publish_quorum_state(consumer);
-            let (exp, _) = consumer.drain_quorum_with_max_expired(q);
+            let (exp, _) = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
             total_expired += exp;
             if !consumer.pending_seals.is_empty() {
                 consumer.drain_seal_barriers_into(q, &mut ready_seals);
@@ -781,7 +800,7 @@ impl AckQueue {
         self.drain_ctrl_ops(consumer);
         consumer.receive_pending();
         let q = self.publish_quorum_state(consumer);
-        let (exp, _) = consumer.drain_quorum_with_max_expired(q);
+        let (exp, _) = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
         let rem = consumer.pending.len();
         self.release_non_watermark_drainer(guard);
         (exp, rem)

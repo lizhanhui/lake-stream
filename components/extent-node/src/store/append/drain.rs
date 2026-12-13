@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::ack_queue::PendingAck;
 use crate::extent::ENTRY_HEADER_SIZE;
+use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::store::{AppendJob, ExtentNodeStore, ReplicaInfo, StreamJob, StreamOps};
 use crate::stream::{
@@ -365,6 +366,7 @@ impl ExtentNodeStore {
                         &job.sequences,
                         job.payload.clone(),
                         job.response_tx.clone(),
+                        job.received_at,
                     )
                 } else {
                     self.do_append_and_respond_with_replica(
@@ -379,6 +381,7 @@ impl ExtentNodeStore {
                         job.sequence,
                         Some(&job.payload),
                         job.response_tx.as_ref(),
+                        job.received_at,
                     )
                 };
                 if extent_full {
@@ -425,6 +428,7 @@ impl ExtentNodeStore {
                         &job.payload,
                         job.response_tx.as_ref(),
                         &mut extra,
+                        job.received_at,
                     );
                     notifications.extend(extra);
                     cursor = index + 1;
@@ -761,7 +765,16 @@ impl ExtentNodeStore {
                             extent_id,
                             epoch,
                             created_at: Instant::now(),
+                            received_at: job.received_at,
                         });
+                        if let Some(rx_at) = job.received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         aq.try_drain_quorum();
                     }
                 }
@@ -796,12 +809,35 @@ impl ExtentNodeStore {
                         );
                         let _ = tx.try_send(ack);
                     }
+                    if let Some(rx_at) = job.received_at {
+                        let elapsed = rx_at.elapsed();
+                        self.metrics.latency.record(
+                            EnLatencyPhase::PrimaryAppendLocal,
+                            stream_id,
+                            epoch,
+                            elapsed,
+                        );
+                        self.metrics.latency.record(
+                            EnLatencyPhase::PrimaryAppendE2e,
+                            stream_id,
+                            epoch,
+                            elapsed,
+                        );
+                    }
                 }
             } else {
                 let mut aq_opt = None;
                 let now = Instant::now();
                 for entry in &committed {
                     let job = &jobs[entry.job_idx];
+                    if let Some(rx_at) = job.received_at {
+                        self.metrics.latency.record(
+                            EnLatencyPhase::PrimaryAppendLocal,
+                            stream_id,
+                            epoch,
+                            now.saturating_duration_since(rx_at),
+                        );
+                    }
                     if let Some(ref resp_tx) = job.response_tx {
                         let aq = aq_opt.get_or_insert_with(|| {
                             stream.init_ack_queue(
@@ -824,6 +860,7 @@ impl ExtentNodeStore {
                             extent_id: entry.extent_id,
                             epoch,
                             created_at: now,
+                            received_at: job.received_at,
                         });
                     }
                 }

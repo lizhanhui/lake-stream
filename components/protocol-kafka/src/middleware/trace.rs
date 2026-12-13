@@ -1,17 +1,39 @@
-//! Zero-allocation `fastrace` distributed tracing layer for Kafka requests.
+//! Kafka request tracing layer.
+//!
+//! Without the `tracing` Cargo feature this is a pass-through: the future is the inner
+//! future and no `fastrace` types are referenced. With the feature, a root span is built
+//! only when a reporter is installed and the request is sampled (1/1024).
 
 use std::task::{Context, Poll};
 
-use fastrace::Span;
-use fastrace::collector::SpanContext;
-use fastrace::future::{FutureExt as FastraceFutureExt, InSpan};
+#[cfg(feature = "tracing")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::envelope::{KafkaRequest, KafkaResponse};
 
-/// Tower [`Layer`] wrapping each Kafka request in a `fastrace` root span without heap-boxing
-/// the returned future (`InSpan<S::Future>`).
+#[cfg(feature = "tracing")]
+use fastrace::Span;
+#[cfg(feature = "tracing")]
+use fastrace::collector::SpanContext;
+
+/// Sample 1 in every 1024 Kafka requests, matching the extent-node RPC sampler.
+#[cfg(feature = "tracing")]
+const HOT_PATH_SAMPLE_MASK: u64 = 0x3ff;
+
+#[cfg(feature = "tracing")]
+static KAFKA_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "tracing")]
+fn kafka_trace_sampled() -> bool {
+    let n = KAFKA_TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    (n & HOT_PATH_SAMPLE_MASK) == 0
+}
+
+/// Tower [`Layer`] wrapping sampled Kafka requests in a `fastrace` root span.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TraceLayer;
 
@@ -34,13 +56,60 @@ pub struct TraceService<S> {
     inner: S,
 }
 
+#[cfg(not(feature = "tracing"))]
+pin_project! {
+    pub struct TraceFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+#[cfg(feature = "tracing")]
+pin_project! {
+    pub struct TraceFuture<F> {
+        #[pin]
+        inner: F,
+        span: Option<Span>,
+    }
+}
+
+#[cfg(not(feature = "tracing"))]
+impl<F> std::future::Future for TraceFuture<F>
+where
+    F: std::future::Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().inner.poll(cx)
+    }
+}
+
+#[cfg(feature = "tracing")]
+impl<F> std::future::Future for TraceFuture<F>
+where
+    F: std::future::Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let _guard = this.span.as_ref().map(|span| span.set_local_parent());
+        let result = this.inner.poll(cx);
+        if result.is_ready() {
+            this.span.take();
+        }
+        result
+    }
+}
+
 impl<S> Service<KafkaRequest> for TraceService<S>
 where
     S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
 {
     type Response = KafkaResponse;
     type Error = anyhow::Error;
-    type Future = InSpan<S::Future>;
+    type Future = TraceFuture<S::Future>;
 
     #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -49,21 +118,41 @@ where
 
     #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
-        let label = req.api_label();
-        let api_version = req.api_version;
-        let client_id = req.client_id.clone();
-        let client_host = req.client_host.clone();
-        let span = Span::root("kafka.dispatch", SpanContext::random())
-            .with_property(|| ("kafka.api_key", label))
-            .with_property(|| ("kafka.api_version", api_version.to_string()))
-            .with_property(|| {
-                (
-                    "kafka.client_id",
-                    client_id.as_deref().unwrap_or("").to_string(),
-                )
-            })
-            .with_property(|| ("net.peer.addr", client_host.to_string()))
-            .with_property(|| ("span.kind", "server"));
-        self.inner.call(req).in_span(span)
+        #[cfg(not(feature = "tracing"))]
+        {
+            TraceFuture {
+                inner: self.inner.call(req),
+            }
+        }
+        #[cfg(feature = "tracing")]
+        {
+            if common::stats::tracing_active() && kafka_trace_sampled() {
+                let label = req.api_label();
+                let api_version = req.api_version;
+                let client_id = req.client_id.clone();
+                let client_host = req.client_host.clone();
+                let inner = self.inner.call(req);
+                let span = Span::root("kafka.dispatch", SpanContext::random())
+                    .with_property(|| ("kafka.api_key", label))
+                    .with_property(|| ("kafka.api_version", api_version.to_string()))
+                    .with_property(|| {
+                        (
+                            "kafka.client_id",
+                            client_id.as_deref().unwrap_or("").to_string(),
+                        )
+                    })
+                    .with_property(|| ("net.peer.addr", client_host.to_string()))
+                    .with_property(|| ("span.kind", "server"));
+                TraceFuture {
+                    inner,
+                    span: Some(span),
+                }
+            } else {
+                TraceFuture {
+                    inner: self.inner.call(req),
+                    span: None,
+                }
+            }
+        }
     }
 }

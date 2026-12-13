@@ -473,6 +473,9 @@ impl Stream {
         let queue = self
             .ack_queue
             .get_or_init(|| AckQueue::with_timeout(required_acks, timeout));
+        if let Some(stats) = self.latency_stats.get() {
+            queue.attach_latency_stats(Arc::clone(stats));
+        }
         queue.activate(epoch, required_acks);
         queue
     }

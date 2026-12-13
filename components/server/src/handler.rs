@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "tracing")]
 use fastrace::Span;
+#[cfg(feature = "tracing")]
 use fastrace::collector::SpanContext;
+#[cfg(feature = "tracing")]
 use fastrace::future::FutureExt as FastraceFutureExt;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use log::{error, info};
@@ -26,6 +29,27 @@ const CODEC_BUFFER_CAPACITY: usize = 128 * 1024;
 /// so the fast path incurs only a single counter increment + bitmask while still emitting
 /// periodic end-to-end traces when a `fastrace` reporter is configured.
 const HOT_PATH_SAMPLE_MASK: u64 = 0x3ff;
+
+/// Await `fut` inside a fastrace span when the `tracing` feature is on, a reporter is
+/// installed, and `sampled` is true. The span expression is not compiled otherwise.
+macro_rules! maybe_in_span {
+    ($sampled:expr, $span:expr, $fut:expr) => {{
+        #[cfg(feature = "tracing")]
+        {
+            if $sampled && common::stats::tracing_active() {
+                let span = $span;
+                $fut.in_span(span).await
+            } else {
+                $fut.await
+            }
+        }
+        #[cfg(not(feature = "tracing"))]
+        {
+            let _ = $sampled;
+            $fut.await
+        }
+    }};
+}
 
 fn is_hot_data_plane_opcode(opcode: Opcode) -> bool {
     matches!(
@@ -287,15 +311,14 @@ async fn serve_connection<H: RequestHandler>(stream: TcpStream, handler: Arc<H>)
                 } else {
                     true
                 };
-                let response = if should_trace {
-                    let span = Span::root("rpc.handle_frame", SpanContext::random())
+                let response = maybe_in_span!(
+                    should_trace,
+                    Span::root("rpc.handle_frame", SpanContext::random())
                         .with_property(|| ("rpc.opcode", format!("{opcode:?}")))
                         .with_property(|| ("net.peer.addr", peer.clone()))
-                        .with_property(|| ("span.kind", "server"));
-                    handler.handle_frame(frame, None).in_span(span).await
-                } else {
-                    handler.handle_frame(frame, None).await
-                };
+                        .with_property(|| ("span.kind", "server")),
+                    handler.handle_frame(frame, None)
+                );
                 if let Some(response) = response
                     && let Err(e) = framed.send(response).await
                 {
@@ -424,22 +447,15 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             }
 
             hot_seq = hot_seq.wrapping_add(1);
-            let responses = if (hot_seq & HOT_PATH_SAMPLE_MASK) == 0 {
-                let batch_len = batch.len();
-                let span = Span::root("rpc.append_batch", SpanContext::random())
-                    .with_property(|| ("rpc.batch_size", batch_len.to_string()))
+            let responses = maybe_in_span!(
+                (hot_seq & HOT_PATH_SAMPLE_MASK) == 0,
+                Span::root("rpc.append_batch", SpanContext::random())
+                    .with_property(|| ("rpc.batch_size", batch.len().to_string()))
                     .with_property(|| ("stream.id", batch_stream_id.to_string()))
                     .with_property(|| ("net.peer.addr", peer.clone()))
-                    .with_property(|| ("span.kind", "server"));
-                handler
-                    .handle_append_batch(&batch, Some(&response_tx))
-                    .in_span(span)
-                    .await
-            } else {
-                handler
-                    .handle_append_batch(&batch, Some(&response_tx))
-                    .await
-            };
+                    .with_property(|| ("span.kind", "server")),
+                handler.handle_append_batch(&batch, Some(&response_tx))
+            );
             for response in responses {
                 if response_tx.send(response).await.is_err() {
                     error!("[peer={peer}] response channel closed");
@@ -484,18 +500,16 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             }
 
             hot_seq = hot_seq.wrapping_add(1);
-            let resp = if (hot_seq & HOT_PATH_SAMPLE_MASK) == 0 {
-                let batch_len = batch.len();
-                let span = Span::root("rpc.forward_batch", SpanContext::random())
-                    .with_property(|| ("rpc.batch_size", batch_len.to_string()))
+            let resp = maybe_in_span!(
+                (hot_seq & HOT_PATH_SAMPLE_MASK) == 0,
+                Span::root("rpc.forward_batch", SpanContext::random())
+                    .with_property(|| ("rpc.batch_size", batch.len().to_string()))
                     .with_property(|| ("stream.id", fwd_stream_id.to_string()))
                     .with_property(|| ("extent.id", fwd_extent_id.to_string()))
                     .with_property(|| ("net.peer.addr", peer.clone()))
-                    .with_property(|| ("span.kind", "server"));
-                handler.handle_forward_batch(&batch).in_span(span).await
-            } else {
-                handler.handle_forward_batch(&batch).await
-            };
+                    .with_property(|| ("span.kind", "server")),
+                handler.handle_forward_batch(&batch)
+            );
             if let Some(resp) = resp
                 && response_tx.send(resp).await.is_err()
             {
@@ -512,18 +526,14 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             } else {
                 true
             };
-            let resp = if should_trace {
-                let span = Span::root("rpc.handle_frame", SpanContext::random())
+            let resp = maybe_in_span!(
+                should_trace,
+                Span::root("rpc.handle_frame", SpanContext::random())
                     .with_property(|| ("rpc.opcode", format!("{opcode:?}")))
                     .with_property(|| ("net.peer.addr", peer.clone()))
-                    .with_property(|| ("span.kind", "server"));
-                handler
-                    .handle_frame(frame, Some(&response_tx))
-                    .in_span(span)
-                    .await
-            } else {
-                handler.handle_frame(frame, Some(&response_tx)).await
-            };
+                    .with_property(|| ("span.kind", "server")),
+                handler.handle_frame(frame, Some(&response_tx))
+            );
             if let Some(resp) = resp
                 && response_tx.send(resp).await.is_err()
             {

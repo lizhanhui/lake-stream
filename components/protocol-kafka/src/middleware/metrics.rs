@@ -5,9 +5,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::Duration;
 
 use broker_core::metrics::BrokerMetrics;
+use fastant::Instant;
 use pin_project_lite::pin_project;
 use tower_layer::Layer;
 use tower_service::Service;
@@ -51,7 +52,7 @@ pin_project! {
         inner: F,
         metrics: Arc<BrokerMetrics>,
         label: &'static str,
-        started: Instant,
+        started: Option<Instant>,
     }
 }
 
@@ -71,8 +72,12 @@ where
                     Ok(resp) => resp.sample_error_code,
                     Err(_) => error_codes::UNKNOWN_SERVER_ERROR,
                 };
+                let duration = match *this.started {
+                    Some(started) => started.elapsed(),
+                    None => Duration::ZERO,
+                };
                 this.metrics
-                    .record_kafka_request(this.label, error_code, this.started.elapsed());
+                    .record_kafka_request(this.label, error_code, duration);
                 Poll::Ready(res)
             }
         }
@@ -95,14 +100,17 @@ where
     #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
         let label = req.api_label();
-        self.metrics
-            .kafka_requests_total
-            .fetch_add(1, Ordering::Relaxed);
+        if self.metrics.tickers_enabled() {
+            self.metrics
+                .kafka_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let started = self.metrics.histograms_enabled().then(Instant::now);
         MetricsFuture {
             inner: self.inner.call(req),
             metrics: self.metrics.clone(),
             label,
-            started: Instant::now(),
+            started,
         }
     }
 }

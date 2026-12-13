@@ -15,4 +15,5 @@ sqlx = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 nix = { workspace = true }
+parking_lot = { workspace = true }
 urlencoding = { workspace = true }

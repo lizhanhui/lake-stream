@@ -115,6 +115,7 @@ impl BrokerContext {
 
         let cluster_client = Arc::new(ClusterClient::new(config.stream_manager_addrs.clone()));
         let metrics = Arc::new(BrokerMetrics::default());
+        metrics.apply_config(&config.stats_level, config.slow_request_threshold_us);
 
         let registry = BrokerRegistry::start(
             store.clone(),

@@ -97,6 +97,12 @@ pub const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 30;
 /// Default per-attempt operation timeout (seconds) for S3 requests (`CARBON-008`).
 pub const DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_SECS: u64 = 60;
 
+/// Default slow-operation threshold in microseconds for cold-path attribution.
+pub const DEFAULT_SLOW_THRESHOLD_US: u64 = 1_000;
+
+/// Default runtime statistics collection level (`"standard"`).
+pub const DEFAULT_STATS_LEVEL: &str = "standard";
+
 /// Default interval (seconds) between OTLP metrics exports.
 pub const DEFAULT_METRICS_EXPORT_INTERVAL_SECS: u64 = 5;
 
@@ -310,6 +316,15 @@ pub struct ExtentNodeConfig {
 
     /// Expiration window (ms) for idle per-stream idempotent producer state. Defaults to 7 days.
     pub producer_id_expiration_ms: u64,
+
+    /// Runtime statistics collection level (`disable_all`, `tickers_only`, `standard`, `detailed`).
+    /// Defaults to `"standard"`.
+    pub stats_level: String,
+
+    /// Threshold (microseconds) above which slow append events are recorded with
+    /// `(stream_id, epoch, phase, duration_us)` in the cold-path slow-event ring (`0` = disabled).
+    /// Defaults to `1000` (1 ms).
+    pub slow_append_threshold_us: u64,
 }
 
 impl Default for ExtentNodeConfig {
@@ -356,6 +371,8 @@ impl Default for ExtentNodeConfig {
             otlp_metrics_endpoint: String::new(),
             metrics_export_interval_secs: DEFAULT_METRICS_EXPORT_INTERVAL_SECS,
             producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
+            stats_level: DEFAULT_STATS_LEVEL.to_string(),
+            slow_append_threshold_us: DEFAULT_SLOW_THRESHOLD_US,
         }
     }
 }

@@ -156,6 +156,11 @@ impl ExtentNodeStore {
         }
     }
 
+    /// Set the runtime statistics level for append latency histograms.
+    pub fn set_stats_level(&self, level: common::stats::StatsLevel) {
+        self.metrics.latency.set_level(level);
+    }
+
     /// Bind a weak self-reference once this store is wrapped in `Arc<ExtentNodeStore>`.
     ///
     /// Propagated to newly created and already-registered streams so abnormal

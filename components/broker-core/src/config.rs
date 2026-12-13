@@ -175,8 +175,19 @@ pub struct BrokerConfig {
     pub atg_min_extent_capacity: u32,
     /// Maximum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
     pub atg_max_extent_capacity: u32,
+    /// Extents retained in memory for each Kafka partition stream.
+    /// `0` leaves Stream Manager's default (`4`). Memory streams only need `2`
+    /// (the sealed extent plus the open successor); extra slots are retained history.
+    pub default_cache_extents: u16,
+    /// Maximum extent capacity in bytes for Kafka partition streams.
+    /// `0` leaves Stream Manager's default (256 MiB).
+    pub default_max_extent_capacity: u32,
     /// Optional OTLP tracing endpoint.
     pub otlp_endpoint: Option<String>,
+    /// Runtime statistics level: `disable_all`, `tickers_only`, `standard`, `detailed`.
+    pub stats_level: String,
+    /// Slow Kafka request threshold in microseconds (`0` disables the slow-event ring).
+    pub slow_request_threshold_us: u64,
 }
 
 impl Default for BrokerConfig {
@@ -265,7 +276,11 @@ impl Default for BrokerConfig {
             atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,
+            default_cache_extents: 0,
+            default_max_extent_capacity: 0,
             otlp_endpoint: None,
+            stats_level: common::config::DEFAULT_STATS_LEVEL.to_string(),
+            slow_request_threshold_us: common::config::DEFAULT_SLOW_THRESHOLD_US,
         }
     }
 }
@@ -357,6 +372,18 @@ impl BrokerConfig {
         policy.max_capacity = self.atg_max_extent_capacity.max(policy.min_capacity);
         policy
     }
+
+    /// Extent policy for Kafka partition streams.
+    ///
+    /// Zero `cache` or `max_capacity` is left for Stream Manager to fill with its
+    /// defaults (`4` extents, 256 MiB).
+    pub fn partition_extent_policy(&self) -> ExtentPolicy {
+        ExtentPolicy {
+            cache: self.default_cache_extents,
+            max_capacity: self.default_max_extent_capacity,
+            ..ExtentPolicy::default()
+        }
+    }
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -400,6 +427,13 @@ impl fmt::Debug for BrokerConfig {
             .field("mqtt_ws_port", &self.mqtt_ws_port)
             .field("mqtt_wss_port", &self.mqtt_wss_port)
             .field("atg_generalize_thresholds", &self.atg_generalize_thresholds)
+            .field("default_cache_extents", &self.default_cache_extents)
+            .field(
+                "default_max_extent_capacity",
+                &self.default_max_extent_capacity,
+            )
+            .field("stats_level", &self.stats_level)
+            .field("slow_request_threshold_us", &self.slow_request_threshold_us)
             .finish()
     }
 }
