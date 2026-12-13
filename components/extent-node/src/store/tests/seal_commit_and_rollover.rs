@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_id() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
@@ -122,7 +122,7 @@ async fn extent_full_under_s3_backpressure_emits_flush_checksum_and_real_extent_
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
@@ -236,7 +236,7 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
     assert_eq!(flush_req.end_offset, 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase1_seal_defers_s3_flush_until_phase2_commit_with_authoritative_offset() {
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
     let mut store = ExtentNodeStore::new();
@@ -289,7 +289,7 @@ async fn phase1_seal_defers_s3_flush_until_phase2_commit_with_authoritative_offs
     assert_eq!(readable, 3);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_clears_deferred_backpressure_successor() {
     let (flush_tx, _flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
     let mut store = ExtentNodeStore::new();
@@ -395,7 +395,7 @@ async fn seal_commit_clears_deferred_backpressure_successor() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 44, 1).await;
@@ -481,7 +481,7 @@ async fn handle_seal_fences_epoch_against_appends_and_rollovers() {
     assert!(!ok_append.is_error_response());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_crc32_mismatch_marks_corrupt_quarantines_and_blocks_read_and_flush() {
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
     let mut store = ExtentNodeStore::new();
@@ -637,7 +637,7 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
     assert_eq!(checksum_count, 200);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
     // Regression test for ChaosBlade P2: when a node was a lagging Secondary in
     // epoch 0 and is promoted to Primary in epoch 1, `reconcile_unflushed_extents()`
@@ -707,7 +707,7 @@ async fn reconcile_unflushed_extents_skips_prior_epoch_secondary_extents() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_successor_two_stage_grace_s3_escalation_and_proactive_resume() {
     use common::config::DEFAULT_S3_FAILOVER_ERROR_THRESHOLD;
     use std::time::Duration;
@@ -901,7 +901,7 @@ async fn deferred_successor_two_stage_grace_s3_escalation_and_proactive_resume()
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_sm_seal_always_returns_epoch_sealed_even_with_grace_enabled() {
     let mut store = ExtentNodeStore::new();
     store.set_backpressure_failover_grace(std::time::Duration::from_secs(30));

@@ -102,9 +102,11 @@ impl ExtentNodeStore {
                 if !admin_batch.is_empty() || !jobs.is_empty() {
                     break;
                 }
-                // Follower incremented in_flight but hasn't pushed to admin_tx/job_tx yet.
+                // Follower reserved a slot (`in_flight`) but has not pushed yet.
+                // Stay on this worker and retry. Another worker must run the
+                // follower; a single-thread runtime never reaches `send`.
                 if stream.in_flight().load(Ordering::Acquire) > 0 {
-                    tokio::task::yield_now().await;
+                    std::hint::spin_loop();
                 } else {
                     leader.disarm_idle();
                     return notifications;

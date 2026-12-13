@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_and_append() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 1, 1).await;
@@ -27,7 +27,7 @@ async fn create_and_append() {
     assert_eq!(resp.offset(), Offset(0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_to_unknown_stream() {
     let store = ExtentNodeStore::new();
     let resp = store
@@ -51,7 +51,7 @@ async fn append_to_unknown_stream() {
     assert!(resp.is_error_response());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_to_sealed_stream_reports_extent_id() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 1, 1).await;
@@ -86,7 +86,7 @@ async fn append_to_sealed_stream_reports_extent_id() {
     assert_eq!(resp.extent_id(), ExtentId(1));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_read_query_offset() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 1, 1).await;
@@ -200,7 +200,7 @@ async fn append_read_query_offset() {
     assert_eq!(&resp_payload[16..16 + len], b"msg1");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_creates_stream() {
     let store = ExtentNodeStore::new();
 
@@ -250,7 +250,7 @@ async fn register_extent_creates_stream() {
 /// Secondaries are created solely via ForwardInitExtent (the Primary's in-band
 /// init frame), not via a RegisterExtent RPC. The extent must be created at the
 /// wire `start_offset` with no AckQueue.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_init_extent_creates_secondary_extent() {
     let store = ExtentNodeStore::new();
 
@@ -321,7 +321,7 @@ async fn forward_init_extent_creates_secondary_extent() {
 /// Regression test (finding 3): a node with no prior state for the stream must
 /// create the extent at the SM-assigned start_offset carried by RegisterExtent,
 /// not at its local (empty) frontier of 0.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_uses_wire_start_offset_on_fresh_node() {
     let store = ExtentNodeStore::new();
 
@@ -372,7 +372,7 @@ async fn register_extent_uses_wire_start_offset_on_fresh_node() {
 
 /// Regression test (finding 3): a lagging node holding stale local state must
 /// also honor the SM-assigned start_offset rather than its stale frontier.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 42, 1).await;
@@ -445,7 +445,7 @@ async fn register_extent_uses_wire_start_offset_over_stale_local_state() {
 /// RegisterExtent is idempotent: when the extent already exists (lazily created
 /// by ForwardInitExtent), registration must not clobber the established
 /// start_offset — neither with a matching nor with a mismatched value.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_after_lazy_init_keeps_start_offset() {
     let store = ExtentNodeStore::new();
 
@@ -527,7 +527,7 @@ async fn register_extent_after_lazy_init_keeps_start_offset() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_accepts_secondary_role() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(42);
@@ -560,7 +560,7 @@ async fn register_extent_accepts_secondary_role() {
     assert_eq!(ri.extent_id, ExtentId(100));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_rejects_client_append_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(43);
@@ -605,7 +605,7 @@ async fn secondary_rejects_client_append_without_mutation() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(12));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(44);
@@ -684,7 +684,7 @@ async fn register_extent_newer_epoch_secondary_demotes_former_primary() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_rejects_primary_role_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = register_stream(&store, 45, 1).await;
@@ -710,7 +710,7 @@ async fn forward_rejects_primary_role_without_mutation() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_or_equal_forward_init_does_not_demote_current_primary() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(46);
@@ -768,7 +768,7 @@ async fn older_or_equal_forward_init_does_not_demote_current_primary() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_rejects_same_id_from_new_epoch() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(50);

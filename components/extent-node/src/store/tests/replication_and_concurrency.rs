@@ -238,7 +238,7 @@ async fn concurrent_appends_same_stream() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_accepts_forwarded_append_after_seal() {
     let store = ExtentNodeStore::new();
 
@@ -350,7 +350,7 @@ async fn secondary_accepts_forwarded_append_after_seal() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handle_seal_is_idempotent() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 1, 1).await;
@@ -432,7 +432,7 @@ async fn handle_seal_is_idempotent() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_with_stale_epoch_returns_epoch_stale() {
     let store = ExtentNodeStore::new();
     let sid = register_stream(&store, 1, 1).await;
@@ -465,7 +465,7 @@ async fn append_with_stale_epoch_returns_epoch_stale() {
     assert_eq!(resp.error_code(), ErrorCode::EpochStale as u16);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_with_epoch_zero_bypasses_epoch_check() {
     let store = ExtentNodeStore::new();
     let sid = register_stream_at_epoch(&store, 1, 1, Epoch(5)).await;
@@ -491,7 +491,7 @@ async fn append_with_epoch_zero_bypasses_epoch_check() {
     assert!(!resp.is_error_response());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_with_matching_epoch_succeeds() {
     let store = ExtentNodeStore::new();
     let sid = register_stream_at_epoch(&store, 1, 1, Epoch(3)).await;
@@ -517,7 +517,7 @@ async fn append_with_matching_epoch_succeeds() {
     assert!(!resp.is_error_response());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_seals_active_extent() {
     // B6: FlushExtent on an Active extent should seal it and enqueue a FlushRequest.
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
@@ -565,7 +565,7 @@ async fn flush_extent_seals_active_extent() {
     assert_eq!(req.end_offset, 3);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_corrects_sealed_extent() {
     // B7: FlushExtent on a Sealed extent with a lower end_offset (SM quorum < local)
     // should correct the seal offset downward and enqueue a FlushRequest.
@@ -623,7 +623,7 @@ async fn flush_extent_corrects_sealed_extent() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_skips_flushed() {
     // B8: FlushExtent on an already-flushed extent → no FlushRequest.
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
@@ -669,7 +669,7 @@ async fn flush_extent_skips_flushed() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_skips_missing_extent() {
     // B9: FlushExtent for a non-existent extent → no FlushRequest, no panic.
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
@@ -703,7 +703,7 @@ async fn flush_extent_skips_missing_extent() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_skips_missing_stream() {
     // B10: FlushExtent for a non-existent stream → no FlushRequest, no panic.
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
@@ -735,7 +735,7 @@ async fn flush_extent_skips_missing_stream() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_dedup() {
     // B11: Duplicate FlushExtent for the same (stream, extent) should be deduplicated.
     let (flush_tx, mut flush_rx) = mpsc::channel::<crate::s3_flusher::FlushRequest>(16);
@@ -778,7 +778,7 @@ async fn flush_extent_dedup() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extent_no_s3_configured() {
     // B12: FlushExtent on a store without flush_tx (S3 not configured) → no panic.
     let store = ExtentNodeStore::new();
@@ -810,7 +810,7 @@ async fn flush_extent_no_s3_configured() {
 
 // ── C. handle_seal_commit tests ──────────────────────────────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_secondaries() {
     let mut store = ExtentNodeStore::new();
     store.set_replication_timeout(Duration::from_millis(20));
@@ -963,7 +963,7 @@ async fn expire_pending_acks_triggers_urgent_heal_for_rf3_and_rf5_lagging_second
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(777);
@@ -1056,7 +1056,7 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_follower_jobs_caps_coalesced_run_job_count() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(778);
@@ -1131,7 +1131,7 @@ async fn drain_follower_jobs_caps_coalesced_run_job_count() {
     assert_eq!(counts, vec![1024, 26]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(779);
@@ -1207,7 +1207,7 @@ async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handle_read_clamps_unquorumed_autonomously_sealed_primary_extent() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(780);
@@ -1321,7 +1321,7 @@ async fn handle_read_clamps_unquorumed_autonomously_sealed_primary_extent() {
     assert_eq!(read_after.count(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handle_append_batch_inner_rejects_zero_offset_span_without_raising_create_time_floor() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(781);

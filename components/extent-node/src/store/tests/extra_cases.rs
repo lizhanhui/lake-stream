@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idempotent_append_batch_dedup_prefix_strip_atomic_reject_and_seal_handoff() {
     use common::types::EntrySequence;
 
@@ -286,7 +286,7 @@ async fn idempotent_append_batch_dedup_prefix_strip_atomic_reject_and_seal_hando
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idempotent_rf2_duplicate_ack_gates_on_quorum_watermark() {
     use common::types::EntrySequence;
 
@@ -390,7 +390,7 @@ async fn idempotent_rf2_duplicate_ack_gates_on_quorum_watermark() {
     assert_eq!(ack2.offset(), Offset(0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_rejects_corrupt_producer_state_snapshot() {
     use common::types::EntrySequence;
 
@@ -458,7 +458,7 @@ async fn register_extent_rejects_corrupt_producer_state_snapshot() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idempotent_non_contiguous_prefix_duplicate_batch_is_rejected() {
     use common::types::EntrySequence;
 

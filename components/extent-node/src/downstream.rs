@@ -718,7 +718,7 @@ async fn downstream_reader_inline(
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sharded_pool_maps_streams_deterministically() {
         let store = Arc::new(ExtentNodeStore::new());
         let pool = DownstreamPool::with_conns_per_peer(store, 4);

@@ -765,7 +765,7 @@ mod tests {
     /// T-14: Verify `S3Client::get_object_suffix` sends `Range: bytes=-{N}` on normal
     /// HTTP 206 responses and transparently falls back to full `get_object` when a
     /// strict proxy rejects an oversized suffix range with HTTP 416 InvalidRange.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn get_object_suffix_handles_206_and_416_fallback() {
         let body = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -917,7 +917,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn in_memory_and_local_fs_crud_multipart_range_and_idempotent_delete() {
         // 1. InMemory via `memory://` URL with small multipart threshold to exercise multipart path.
         let mem_cfg = ExtentNodeConfig {
@@ -1064,7 +1064,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn get_object_suffix_falls_back_on_not_supported_for_azure() {
         let store = Arc::new(NoSuffixStore(Arc::new(InMemory::new())));
         let client = S3Client::from_store(store, "az-container", &ExtentNodeConfig::default());
