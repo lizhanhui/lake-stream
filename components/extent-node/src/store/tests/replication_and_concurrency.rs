@@ -1434,10 +1434,9 @@ async fn concurrent_append_seal_commit_and_epoch_register() {
         let acked = Arc::clone(&epoch_max_acked);
         writers.push(tokio::spawn(async move {
             let (tx, mut rx) = mpsc::channel::<Frame>(4096);
-            let mut req_id = worker * 100_000 + 1;
             let mut in_flight_sent = 0usize;
             let mut received = 0usize;
-            for _ in 0..100_000 {
+            for req_id in (worker * 100_000 + 1..).take(100_000) {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1472,7 +1471,6 @@ async fn concurrent_append_seal_commit_and_epoch_register() {
                     },
                     Some(Bytes::from_static(b"concurrent-write")),
                 );
-                req_id += 1;
                 in_flight_sent += 1;
                 if let Some(inline_resp) = store.handle_frame(frame, Some(&tx)).await {
                     received += 1;
