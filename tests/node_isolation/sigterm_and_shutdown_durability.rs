@@ -22,7 +22,7 @@ use crate::helpers::{
 };
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() {
     support::init_logging("warn");
@@ -196,7 +196,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
 }
 
 /// C1 regression: RF=1 `SIGTERM` shutdown promotes `FLAG_SEAL_FLUSH_PENDING` when Phase 2 Commit never arrives, preserving all S3 data.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     support::init_logging("warn");
@@ -288,7 +288,7 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
 }
 
 /// R2-2 & R2-5 regression: older RF=1 epoch still flushes on stop after Epoch(2) registration, and concurrent isolations never wedge degraded RF=5 streams.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isolation() {
     support::init_logging("warn");
@@ -455,7 +455,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     sm.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart() {
     support::init_logging("warn");
@@ -579,7 +579,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
 /// Local `SIGTERM` durability fallbacks must upload canonical `.dat` objects to S3
 /// for both standalone `RF = 1` and quorum-bounded `N = 2, RF = 2` S3 Primaries
 /// even when Stream Manager is completely unreachable during `ExtentNode::stop()`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     let sm_cfg = StreamManagerConfig {

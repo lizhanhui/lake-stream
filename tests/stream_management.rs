@@ -43,7 +43,7 @@ fn en_config(sm_addr: &str) -> ExtentNodeConfig {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn stream_management_lifecycle_open_describe_and_seek() {
     support::init_logging("warn");
@@ -329,7 +329,7 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
 }
 
 /// CreateStream with replication_factor=0 must be rejected.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn create_stream_rejects_rf_zero() {
     support::init_logging("warn");
@@ -359,7 +359,7 @@ async fn create_stream_rejects_rf_zero() {
 /// CARBON-011: Newly created streams start at Epoch(1) so initial-epoch zombie
 /// writers are fenced with `EpochStale` even if the original Primary is later
 /// re-elected Primary in a newer epoch (e.g. Epoch(3)).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
     support::init_logging("warn");
@@ -440,7 +440,7 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
 /// CARBON-014: `SM::handle_query_offset` must return `StorageError::UnknownStream`
 /// for a nonexistent stream ID instead of silently returning `Offset(0)`, while
 /// continuing to return `Offset(0)` for an existing empty stream.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
     support::init_logging("warn");
@@ -486,7 +486,7 @@ async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
 /// an unflushed `Sealed` extent (preventing offset holes), advances `stream.trim_offset`,
 /// cleans up orphaned historical `stream_replica` rows, rejects `Seek` below `trim_offset`
 /// with `InvalidOffset`, and scopes `describe_stream_extents(count=1)` cleanly.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
     support::init_logging("warn");
@@ -695,7 +695,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
 
 /// CARBON-015: StreamManager exposes Prometheus `GET /metrics` alongside `/healthz`
 /// and `/readyz` on its existing `health_port`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn sm_metrics_and_health_http_scrape() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

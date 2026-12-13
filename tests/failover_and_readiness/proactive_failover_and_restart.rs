@@ -19,7 +19,7 @@ use tokio::time::sleep;
 
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     support::init_logging("warn");
@@ -205,7 +205,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     en_to_keep_2.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blackhole_seal() {
     // Regression tests for ISSUE3-001, ISSUE3-002, ISSUE3-004:

@@ -23,7 +23,7 @@ use crate::support;
 
 // ─── Test 1: Primary flushes sealed extent to S3 ────────────────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn primary_flushes_sealed_extent_to_s3() {
     support::init_logging("info");
@@ -99,7 +99,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
 
 // ─── Test 2: DR flush after primary killed ──────────────────────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn dr_flush_after_primary_killed() {
     support::init_logging("info");
@@ -180,7 +180,7 @@ async fn dr_flush_after_primary_killed() {
 
 // ─── Test 3: Staleness scan triggers DR flush ───────────────────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn staleness_scan_triggers_dr_flush() {
     support::init_logging("info");
@@ -271,7 +271,7 @@ async fn staleness_scan_triggers_dr_flush() {
 // ─── Test 9: RF=1 staleness scan rescues stranded sealed extent (CARBON-005) ─
 
 /// CARBON-005 regression: StreamManager staleness scan rescues stranded RF=1 sealed S3 extents.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     support::init_logging("info");
@@ -368,7 +368,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
 ///    skips redundant S3 PUTs on subsequent `FlushExtent` RPCs.
 /// 2. Stream Manager's `flush_stale_extents` filters out Dead replicas, applies
 ///    per-extent backoff, and escalates `unrecoverable_sealed_extents_count()`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     support::init_logging("info");

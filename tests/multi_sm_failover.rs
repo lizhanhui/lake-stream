@@ -43,7 +43,7 @@ fn en_config(sm_addrs: &[String]) -> ExtentNodeConfig {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn multi_sm_leadership_failover() {
     support::init_logging("info");

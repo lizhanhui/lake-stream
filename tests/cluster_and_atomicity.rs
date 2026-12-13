@@ -19,7 +19,7 @@ use sqlx::Row;
 use stream_manager::StreamManager;
 use tokio::time::sleep;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cluster_client_and_sm_atomicity() {
     support::init_logging("warn");
@@ -214,7 +214,7 @@ async fn cluster_client_and_sm_atomicity() {
 /// End-to-end verification that ExtentNode `Connect` persists `availability_zone`
 /// and `placement_group` via FlatBuffers metadata into MySQL (`V6` migration) and
 /// `StreamManager` spreads RF=3 replica sets across distinct AZs and placement groups.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn topology_aware_connect_and_replica_spreading() {
     let sm_cfg = StreamManagerConfig {
@@ -324,7 +324,7 @@ async fn topology_aware_connect_and_replica_spreading() {
 
 /// Regression test for ISSUE-002 (P1): `ClusterClient::append` and `append_batch`
 /// must not self-deadlock on an uncached stream route (cold lookup calling `refresh_route`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cluster_client_cold_route_append_does_not_deadlock() {
     lake_stream::telemetry::init_logging("warn");

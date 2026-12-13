@@ -28,7 +28,7 @@ use crate::support;
 ///      followed by `ClusterClient::read` verifying exact `(offset, timestamp_ms, payload)`.
 ///   2. Exact SM shortcut (`target_ts <= extent.min_timestamp_ms`) returns immediately.
 ///   3. MQTT idle-stream lookup (`target_ts > evicted_max_ts`) resolves on Primary without S3.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     support::init_logging("warn");
@@ -247,7 +247,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
 /// `evicted_max_timestamp_ms` and after an epoch bump), `ClusterClient::lookup_timestamp`
 /// with an old timestamp must return the earliest retained offset rather than livelocking
 /// between StreamManager and Primary `NeedSmFallback`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset() {
     support::init_logging("warn");

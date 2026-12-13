@@ -34,7 +34,7 @@ use crate::support;
 ///    `Epoch(1) -> Epoch(2)` in 1 RTT — clearing `s2`'s quarantine via `RegisterExtent`.
 /// 3. New writes replicate cleanly to `s2`, and stopping `s1` afterward incurs
 ///    zero `500ms` replication-timeout stalls.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drain_stall() {
     let sm_cfg = StreamManagerConfig {
@@ -203,7 +203,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
 /// on `N = 3, RF = 3`: when Secondary `s2` is stopped (`Dead`) with no spare node,
 /// SM returns `SkippedNoSpare` so `Epoch(1)` remains intact even past
 /// `secondary_heal_grace_secs`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_rf3() {
     let sm_cfg = StreamManagerConfig {
@@ -293,7 +293,7 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
 /// When a spare healthy 4th node exists and Secondary `s2` is quarantined,
 /// `HealReplica` excludes `s2` and moves `Epoch(2)` onto the 3 healthy nodes
 /// (including the spare 4th node).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
     let sm_cfg = StreamManagerConfig {
@@ -405,7 +405,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
 ///   with `ExtentSealed` (no 500ms timeout).
 /// - Stream 78 (`SkippedNoSpare`): the EN sweeper applies exponential backoff
 ///   (`1s -> 2s -> 4s`) instead of firing on every 500ms tick.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
     let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

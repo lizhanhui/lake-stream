@@ -22,7 +22,7 @@ use crate::helpers::{
 };
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexpand() {
     support::init_logging("warn");
@@ -295,7 +295,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     sm.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_dr_flush() {
     support::init_logging("warn");
@@ -442,7 +442,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
     sm.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     support::init_logging("warn");
@@ -544,7 +544,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     sm.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     support::init_logging("warn");
@@ -636,7 +636,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
 }
 
 /// G1 & G2 regression: cold reads steer away from Draining nodes, Dead nodes report zero active/unflushed counts, and unisolate rejects addr conflicts.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conflict() {
     support::init_logging("warn");

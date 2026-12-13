@@ -19,7 +19,7 @@ use sqlx::Row;
 
 use crate::helpers::{RawKafkaClient, RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn kafka_produce_to_mqtt_live_and_wildcard_cross_broker() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -137,7 +137,7 @@ async fn kafka_produce_to_mqtt_live_and_wildcard_cross_broker() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn mqtt_publish_to_kafka_fetch_and_wildcard_binding() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -235,7 +235,7 @@ async fn mqtt_publish_to_kafka_fetch_and_wildcard_binding() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn atg_generalization_bounds_streams_across_two_brokers() {
     // Threshold [100, 3]: depth 1 generalizes after 3 distinct devices -> max 4 streams total!
@@ -355,7 +355,7 @@ async fn atg_generalization_bounds_streams_across_two_brokers() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -532,7 +532,7 @@ async fn persistent_session_offline_kafka_and_mqtt_replay_cross_broker() {
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;

@@ -21,7 +21,7 @@ use crate::support;
 /// - `at_risk_sealed_s3_extents` (in both `describe_nodes` and `get_cluster_drain_safety`)
 ///   counts strictly `NodeState::Alive` copies, so isolating `n-1` makes `n-2` and
 ///   `/cluster/drain-safe` report unsafe until the sealed extent flushes to S3.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     let sm_cfg = StreamManagerConfig {
@@ -199,7 +199,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 /// Secondary MUST clamp `effective_end_offset` down to immutable `X` so `Epoch(E+1)`
 /// starts at `X` with zero `[X, Y)` offset hole (both for non-empty and 0-record
 /// `Flushed` tails).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
     let sm_cfg = StreamManagerConfig::default();
@@ -364,7 +364,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
 /// 2. On `N = 2, RF = 2`, a `StorageClass::Memory` Secondary skipped by
 ///    `IsolateMode::Planned` MUST report `drain_safe = false` (Trap #2: blocking
 ///    active secondary covers Memory streams as well as S3).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_blocks_drain_safe() {
     let sm_cfg = StreamManagerConfig {

@@ -119,7 +119,7 @@ async fn create_topic_with_configs(
 /// 1:1 shared stream (`home/room/23` <-> `home.room.23`): QoS 0, 1, and 2 MQTT publishes on
 /// Broker 1 immediately wake a long-polling Kafka `Fetch` on Broker 2 via `PartitionHwmAdvance`
 /// with zero ATG streams created.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn shared_stream_qos0_1_2_immediate_cross_broker_fetch_wakeup() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -248,7 +248,7 @@ async fn shared_stream_qos0_1_2_immediate_cross_broker_fetch_wakeup() {
 /// Exchange multi-filter fan-out across 3 Kafka topics: verifies per-topic deduplication when
 /// multiple filters on one topic match, parallel fan-out, and `topic` / `client_id` / `round_robin`
 /// partition key policies across QoS 0, 1, and 2.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn exchange_multi_filter_dedup_parallel_fanout_and_partition_keys() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -428,7 +428,7 @@ async fn exchange_multi_filter_dedup_parallel_fanout_and_partition_keys() {
 /// Dynamic binding administration via `KafkaAdminClient` (`lsctl binding` backend), `AlterConfigs`,
 /// `IncrementalAlterConfigs` (`validate_only` & `$share` rejection), `DeleteTopics` cleanup, and
 /// Kafka `Produce` -> `$share` MQTT subscriber immediate delivery.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn dynamic_alter_lsctl_admin_delete_cleanup_and_kafka_to_shared_mqtt() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;

@@ -16,7 +16,7 @@ use tokio::time::sleep;
 use crate::helpers::{ensure_s3_bucket, make_en_cfg, s3_test_config, wait_nodes_registered};
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_failure() {
     support::init_logging("warn");
@@ -233,7 +233,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     sm.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     support::init_logging("warn");
@@ -378,7 +378,7 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
 /// - While `SealedOnly`, `ClusterClient::read(sid, Offset(0), 100)` returns all 10 records
 ///   (not `InvalidOffset`), and tail EOF reads return `Ok(vec![])`.
 /// - Stopping both ENs and starting two fresh ENs proactively reopens all 3 streams.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
     let sm_cfg = StreamManagerConfig {
@@ -542,7 +542,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
 ///    hanging for `active_secondary_count == 0`.
 /// 2. Multiple `heartbeat_checker` ticks while that Secondary remains `Draining`
 ///    MUST NOT undo the skip (`DrainEvacuation` leaves `Epoch(1)` intact).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait_succeeds() {
     let sm_cfg = StreamManagerConfig {
