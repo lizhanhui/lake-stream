@@ -11,6 +11,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 log = { workspace = true }
-fastrace = { workspace = true }
+fastrace = { workspace = true, optional = true }
 common = { path = "../common" }
 rpc = { path = "../rpc" }
+
+[features]
+tracing = ["dep:fastrace", "fastrace/enable"]

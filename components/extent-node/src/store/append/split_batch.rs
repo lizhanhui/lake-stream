@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::PendingAck;
+use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
 use crate::store::ExtentNodeStore;
 use crate::stream::{SealOutcome, SealReason, Stream, StreamWriterState};
@@ -31,6 +32,7 @@ impl ExtentNodeStore {
         raw_payload: &Bytes,
         response_tx: Option<&Sender<Frame>>,
         extra_seals: &mut SmallVec<[SealOutcome; 2]>,
+        received_at: Option<Instant>,
     ) -> Option<Frame> {
         let mut entries: SmallVec<[(Bytes, u64, u32, EntrySequence); 32]> =
             SmallVec::with_capacity(entry_count as usize);
@@ -208,7 +210,16 @@ impl ExtentNodeStore {
                             extent_id: dup_extent_id,
                             epoch,
                             created_at: Instant::now(),
+                            received_at,
                         });
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         aq.try_drain_quorum();
                     }
                     return None;
@@ -428,6 +439,21 @@ impl ExtentNodeStore {
                 },
                 None,
             );
+            if let Some(rx_at) = received_at {
+                let elapsed = rx_at.elapsed();
+                self.metrics.latency.record(
+                    EnLatencyPhase::PrimaryAppendLocal,
+                    stream_id,
+                    epoch,
+                    elapsed,
+                );
+                self.metrics.latency.record(
+                    EnLatencyPhase::PrimaryAppendE2e,
+                    stream_id,
+                    epoch,
+                    elapsed,
+                );
+            }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);
                 None
@@ -441,6 +467,15 @@ impl ExtentNodeStore {
                     replica.required_secondary_acks(),
                     self.replication_timeout,
                 );
+                let now = Instant::now();
+                if let Some(rx_at) = received_at {
+                    self.metrics.latency.record(
+                        EnLatencyPhase::PrimaryAppendLocal,
+                        stream_id,
+                        epoch,
+                        now.saturating_duration_since(rx_at),
+                    );
+                }
                 aq.enqueue(PendingAck {
                     request_id,
                     stream_id,
@@ -454,7 +489,8 @@ impl ExtentNodeStore {
                     trim_offset,
                     extent_id: last_extent_id,
                     epoch,
-                    created_at: Instant::now(),
+                    created_at: now,
+                    received_at,
                 });
                 aq.try_drain_quorum();
             }

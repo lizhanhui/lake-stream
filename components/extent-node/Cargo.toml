@@ -44,6 +44,9 @@ url = { workspace = true }
 zstd = { workspace = true }
 lz4 = { workspace = true }
 
+[features]
+tracing = ["fastrace/enable"]
+
 [dev-dependencies]
 async-trait = { workspace = true }
 criterion = { version = "0.8", features = ["html_reports"] }

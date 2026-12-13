@@ -448,12 +448,23 @@ pub async fn spawn_prometheus_server_with_readiness(
                 let (status, content_type, body) = match path {
                     "/metrics" => {
                         let snap = store.collect_resource_metrics(&sampler);
-                        (
-                            "200 OK",
-                            "text/plain; version=0.0.4; charset=utf-8",
-                            format_prometheus(&snap, &labels),
-                        )
+                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", {
+                            let mut body = format_prometheus(&snap, &labels);
+                            let base = format!(
+                                "node_id=\"{}\",az=\"{}\",pg=\"{}\"",
+                                escape_prom_label(&labels.node_id),
+                                escape_prom_label(&labels.availability_zone),
+                                escape_prom_label(&labels.placement_group),
+                            );
+                            store.metrics.latency.write_prometheus(&mut body, &base);
+                            body
+                        })
                     }
+                    "/debug/slow" => (
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        store.metrics.latency.format_slow_events(),
+                    ),
                     "/healthz" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
                     "/readyz" => {
                         if sm_health_addrs.is_empty() {

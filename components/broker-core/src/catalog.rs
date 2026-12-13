@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use client::ClusterClient;
-use common::types::{ExtentPolicy, StorageClass, StreamId, TimestampType};
+use common::types::{StorageClass, StreamId, TimestampType};
 use futures_util::future;
 use log::{info, warn};
 use parking_lot::RwLock;
@@ -222,7 +222,7 @@ impl TopicCatalog {
                     rf,
                     spec.storage_class,
                     spec.timestamp_type,
-                    ExtentPolicy::default(),
+                    self.config.partition_extent_policy(),
                 )
                 .await
             {

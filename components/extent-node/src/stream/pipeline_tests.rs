@@ -103,6 +103,7 @@ async fn pl001_leader_guard_panic_recovers_via_real_drainer() {
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"follower-during-panic"),
                 response_tx: Some(resp_tx.clone()),
+                received_at: None,
             }))
             .unwrap();
 
@@ -160,6 +161,7 @@ async fn pl001_leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges(
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"follower-fallback"),
                 response_tx: Some(resp_tx.clone()),
+                received_at: None,
             }))
             .unwrap();
         leader.with_state_mut(|_| panic!("simulated panic without recovery store"));
@@ -311,6 +313,7 @@ async fn pl002_owned_leader_guard_drop_with_queued_append_replies_explicitly() {
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"queued-append"),
                 response_tx: Some(resp_tx.clone()),
+                received_at: None,
             }))
             .unwrap();
 
@@ -350,6 +353,7 @@ async fn pl002_owned_leader_guard_drop_with_queued_append_replies_explicitly() {
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"queued-append-bound"),
                 response_tx: Some(resp_tx.clone()),
+                received_at: None,
             }))
             .unwrap();
 

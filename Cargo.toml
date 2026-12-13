@@ -24,7 +24,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 snafu = "0.9"
 snafu-virtstack = { path = "components/snafu-virtstack" }
 log = "0.4"
-logforth = { version = "0.30", features = ["starter-log", "append-fastrace", "diagnostic-fastrace"] }
+logforth = { version = "0.30", features = ["starter-log"] }
 fastrace = "0.7"
 fastrace-opentelemetry = "0.19"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
@@ -34,6 +34,7 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "mysql"] }
 refinery = { version = "0.10.0", features = ["mysql_async"] }
 mysql_async = "0.37"
 fastant = "0.1"
+hdrhistogram = "7.5"
 crossbeam-channel = "0.5"
 nix = { version = "0.32", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
@@ -89,11 +90,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }
-fastrace = { workspace = true, features = ["enable"] }
-fastrace-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-opentelemetry_sdk = { workspace = true }
+fastrace = { workspace = true, optional = true }
+fastrace-opentelemetry = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
 common = { path = "components/common" }
 extent-node = { path = "components/extent-node" }
 stream-manager = { path = "components/stream-manager" }
@@ -104,6 +105,24 @@ broker-core = { path = "components/broker-core" }
 protocol-kafka = { path = "components/protocol-kafka" }
 protocol-mqtt = { path = "components/protocol-mqtt" }
 
+[features]
+default = []
+tracing = [
+    "dep:fastrace",
+    "fastrace/enable",
+    "dep:fastrace-opentelemetry",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "logforth/append-fastrace",
+    "logforth/diagnostic-fastrace",
+    "extent-node/tracing",
+    "broker-core/tracing",
+    "protocol-kafka/tracing",
+    "server/tracing",
+    "stream-manager/tracing",
+]
+
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }
 
@@ -113,7 +132,7 @@ tokio-util = { workspace = true }
 sqlx = { workspace = true }
 papaya = { workspace = true }
 fastant = { workspace = true }
-hdrhistogram = "7.5"
+hdrhistogram = { workspace = true }
 serial_test = "3"
 object_store = { workspace = true }
 url = { workspace = true }

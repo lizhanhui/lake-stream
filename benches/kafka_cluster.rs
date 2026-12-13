@@ -44,10 +44,41 @@ use log::{info, warn};
 use tokio::sync::Barrier;
 use tokio::time::sleep;
 
-use crate::config::{BenchConfig, BenchMode, REPORT_INTERVAL};
+use crate::config::{BenchConfig, BenchMode, report_interval};
 use crate::reporting::{print_header, print_summary, report_tick};
 use crate::stats::{CumulativeStats, RoleCounters};
 use crate::workers::{consumer_task, producer_task};
+
+/// Snapshot and print one interval on the blocking pool.
+///
+/// `report_tick` merges the histogram and writes the line synchronously. The
+/// confluent-kafka sender is a Tokio task on this runtime, so doing that work
+/// on a worker delays the in-flight delivery callback and shows up as a
+/// multi-millisecond produce sample.
+async fn report_off_runtime(
+    cfg: Arc<BenchConfig>,
+    elapsed: Duration,
+    interval_dur: Duration,
+    produce_counters: Arc<RoleCounters>,
+    consume_counters: Arc<RoleCounters>,
+    mut cum_prod: CumulativeStats,
+    mut cum_cons: CumulativeStats,
+) -> (CumulativeStats, CumulativeStats) {
+    tokio::task::spawn_blocking(move || {
+        report_tick(
+            &cfg,
+            elapsed,
+            interval_dur,
+            &produce_counters,
+            &consume_counters,
+            &mut cum_prod,
+            &mut cum_cons,
+        );
+        (cum_prod, cum_cons)
+    })
+    .await
+    .expect("percentile report")
+}
 
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
@@ -248,51 +279,60 @@ async fn async_main(worker_threads: usize) {
 
     match deadline {
         Some(end_at) => {
+            let report_every = report_interval();
             let mut last_tick = report_start;
             loop {
                 let now = Instant::now();
                 if now >= end_at {
                     break;
                 }
-                let step = REPORT_INTERVAL.min(end_at.saturating_duration_since(now));
+                let step = report_every.min(end_at.saturating_duration_since(now));
                 sleep(step).await;
                 let ticked_at = Instant::now();
                 let interval_dur = ticked_at.saturating_duration_since(last_tick);
                 last_tick = ticked_at;
                 let elapsed = ticked_at.saturating_duration_since(report_start);
-                report_tick(
-                    &cfg,
+                (cum_prod, cum_cons) = report_off_runtime(
+                    Arc::clone(&cfg),
                     elapsed,
                     interval_dur,
-                    &produce_counters,
-                    &consume_counters,
-                    &mut cum_prod,
-                    &mut cum_cons,
-                );
+                    Arc::clone(&produce_counters),
+                    Arc::clone(&consume_counters),
+                    cum_prod,
+                    cum_cons,
+                )
+                .await;
             }
         }
         None => {
-            let mut interval = tokio::time::interval(REPORT_INTERVAL);
+            let report_every = report_interval();
+            let mut interval = tokio::time::interval(report_every);
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let elapsed = report_start.elapsed();
-                report_tick(
-                    &cfg,
+                (cum_prod, cum_cons) = report_off_runtime(
+                    Arc::clone(&cfg),
                     elapsed,
-                    REPORT_INTERVAL,
-                    &produce_counters,
-                    &consume_counters,
-                    &mut cum_prod,
-                    &mut cum_cons,
-                );
+                    report_every,
+                    Arc::clone(&produce_counters),
+                    Arc::clone(&consume_counters),
+                    cum_prod,
+                    cum_cons,
+                )
+                .await;
             }
         }
     }
 
     // -- 6. Final summary & cleanup -------------------------------------------
     let elapsed = report_start.elapsed();
-    print_summary(&cfg, elapsed, &cum_prod, &cum_cons);
+    let cfg_summary = Arc::clone(&cfg);
+    tokio::task::spawn_blocking(move || {
+        print_summary(&cfg_summary, elapsed, &cum_prod, &cum_cons);
+    })
+    .await
+    .expect("summary report");
 
     for h in consumer_handles {
         h.abort();

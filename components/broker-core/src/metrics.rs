@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use common::stats::{
+    AtomicStatsLevel, CoreLocal, LogHistogram, LogHistogramSnapshot, SlowEventTracker, StatsLevel,
+};
 use log::{info, warn};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,26 +16,113 @@ use tokio::task::JoinHandle;
 
 use crate::BrokerContext;
 
-/// Upper bounds (microseconds) for Kafka request latency histogram buckets (`KB-005`).
-const LATENCY_BUCKETS_US: [u64; 5] = [1_000, 5_000, 20_000, 100_000, 500_000];
-
-#[derive(Default)]
-struct LatencyHistogram {
-    buckets: [u64; 6], // 5 finite buckets + +Inf
-    sum_us: u64,
-    count: u64,
+/// Fixed Kafka API set matching `protocol_kafka::SUPPORTED_APIS`, plus `Unknown`.
+///
+/// Histograms and success counters are arrays indexed by this enum, so the hot path
+/// never looks up a `HashMap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum KafkaApiKind {
+    Produce = 0,
+    Fetch = 1,
+    ListOffsets = 2,
+    Metadata = 3,
+    OffsetCommit = 4,
+    OffsetFetch = 5,
+    FindCoordinator = 6,
+    JoinGroup = 7,
+    Heartbeat = 8,
+    LeaveGroup = 9,
+    SyncGroup = 10,
+    DescribeGroups = 11,
+    ListGroups = 12,
+    ApiVersions = 13,
+    CreateTopics = 14,
+    DeleteTopics = 15,
+    InitProducerId = 16,
+    DescribeConfigs = 17,
+    AlterConfigs = 18,
+    IncrementalAlterConfigs = 19,
+    Unknown = 20,
 }
 
-impl LatencyHistogram {
-    fn observe(&mut self, us: u64) {
-        self.sum_us = self.sum_us.saturating_add(us);
-        self.count += 1;
-        for (idx, &bound) in LATENCY_BUCKETS_US.iter().enumerate() {
-            if us <= bound {
-                self.buckets[idx] += 1;
-            }
+impl KafkaApiKind {
+    pub const COUNT: usize = 21;
+
+    pub const ALL: [KafkaApiKind; Self::COUNT] = [
+        Self::Produce,
+        Self::Fetch,
+        Self::ListOffsets,
+        Self::Metadata,
+        Self::OffsetCommit,
+        Self::OffsetFetch,
+        Self::FindCoordinator,
+        Self::JoinGroup,
+        Self::Heartbeat,
+        Self::LeaveGroup,
+        Self::SyncGroup,
+        Self::DescribeGroups,
+        Self::ListGroups,
+        Self::ApiVersions,
+        Self::CreateTopics,
+        Self::DeleteTopics,
+        Self::InitProducerId,
+        Self::DescribeConfigs,
+        Self::AlterConfigs,
+        Self::IncrementalAlterConfigs,
+        Self::Unknown,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Produce => "Produce",
+            Self::Fetch => "Fetch",
+            Self::ListOffsets => "ListOffsets",
+            Self::Metadata => "Metadata",
+            Self::OffsetCommit => "OffsetCommit",
+            Self::OffsetFetch => "OffsetFetch",
+            Self::FindCoordinator => "FindCoordinator",
+            Self::JoinGroup => "JoinGroup",
+            Self::Heartbeat => "Heartbeat",
+            Self::LeaveGroup => "LeaveGroup",
+            Self::SyncGroup => "SyncGroup",
+            Self::DescribeGroups => "DescribeGroups",
+            Self::ListGroups => "ListGroups",
+            Self::ApiVersions => "ApiVersions",
+            Self::CreateTopics => "CreateTopics",
+            Self::DeleteTopics => "DeleteTopics",
+            Self::InitProducerId => "InitProducerId",
+            Self::DescribeConfigs => "DescribeConfigs",
+            Self::AlterConfigs => "AlterConfigs",
+            Self::IncrementalAlterConfigs => "IncrementalAlterConfigs",
+            Self::Unknown => "Unknown",
         }
-        self.buckets[5] += 1;
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Produce" => Self::Produce,
+            "Fetch" => Self::Fetch,
+            "ListOffsets" => Self::ListOffsets,
+            "Metadata" => Self::Metadata,
+            "OffsetCommit" => Self::OffsetCommit,
+            "OffsetFetch" => Self::OffsetFetch,
+            "FindCoordinator" => Self::FindCoordinator,
+            "JoinGroup" => Self::JoinGroup,
+            "Heartbeat" => Self::Heartbeat,
+            "LeaveGroup" => Self::LeaveGroup,
+            "SyncGroup" => Self::SyncGroup,
+            "DescribeGroups" => Self::DescribeGroups,
+            "ListGroups" => Self::ListGroups,
+            "ApiVersions" => Self::ApiVersions,
+            "CreateTopics" => Self::CreateTopics,
+            "DeleteTopics" => Self::DeleteTopics,
+            "InitProducerId" => Self::InitProducerId,
+            "DescribeConfigs" => Self::DescribeConfigs,
+            "AlterConfigs" => Self::AlterConfigs,
+            "IncrementalAlterConfigs" => Self::IncrementalAlterConfigs,
+            _ => Self::Unknown,
+        }
     }
 }
 
@@ -57,31 +147,86 @@ pub struct BrokerMetrics {
     pub mqtt_subscribes_total: AtomicU64,
     pub mqtt_session_takeovers_total: AtomicU64,
     pub mqtt_wills_fired_total: AtomicU64,
-    by_api_error: Mutex<HashMap<(&'static str, i16), u64>>,
-    latency_by_api: Mutex<HashMap<&'static str, LatencyHistogram>>,
+    level: AtomicStatsLevel,
+    success_by_api: CoreLocal<[AtomicU64; KafkaApiKind::COUNT]>,
+    latency_by_api: CoreLocal<[LogHistogram; KafkaApiKind::COUNT]>,
+    /// Non-zero Kafka error codes only. The success path stays on `success_by_api`.
+    errors_by_api: Mutex<HashMap<(KafkaApiKind, i16), u64>>,
+    slow: SlowEventTracker,
 }
 
 impl BrokerMetrics {
+    pub fn apply_config(&self, stats_level: &str, slow_threshold_us: u64) {
+        self.level.set(StatsLevel::from_str_lossy(stats_level));
+        self.slow.set_threshold_us(slow_threshold_us);
+    }
+
+    pub fn set_level(&self, level: StatsLevel) {
+        self.level.set(level);
+    }
+
+    #[inline]
+    pub fn tickers_enabled(&self) -> bool {
+        self.level.tickers_enabled()
+    }
+
+    #[inline]
+    pub fn histograms_enabled(&self) -> bool {
+        self.level.histograms_enabled()
+    }
+
     /// Record per-API request latency and resulting Kafka protocol error code (`0` = OK).
+    ///
+    /// Success counts and histograms update the calling thread's cache-line shard.
+    /// A non-zero `error_code` takes the cold-path map. Histograms and the slow-event
+    /// ring are skipped when `stats_level` is below `Standard`.
     pub fn record_kafka_request(
         &self,
         api_name: &'static str,
         error_code: i16,
         duration: Duration,
     ) {
-        let us = duration.as_micros().min(u64::MAX as u128) as u64;
+        if !self.level.tickers_enabled() {
+            return;
+        }
+        let kind = KafkaApiKind::from_label(api_name);
         if error_code != 0 {
             self.kafka_request_errors_total
                 .fetch_add(1, Ordering::Relaxed);
+            let mut map = self.errors_by_api.lock();
+            *map.entry((kind, error_code)).or_insert(0) += 1;
+        } else {
+            self.success_by_api.get()[kind as usize].fetch_add(1, Ordering::Relaxed);
         }
-        {
-            let mut map = self.by_api_error.lock();
-            *map.entry((api_name, error_code)).or_insert(0) += 1;
+        if !self.level.histograms_enabled() {
+            return;
         }
-        {
-            let mut hmap = self.latency_by_api.lock();
-            hmap.entry(api_name).or_default().observe(us);
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        self.latency_by_api.get()[kind as usize].add(us);
+        if matches!(kind, KafkaApiKind::Produce | KafkaApiKind::Fetch) {
+            self.slow.maybe_record(0, 0, kind.as_str(), error_code, us);
         }
+    }
+
+    pub fn format_slow_events(&self) -> String {
+        self.slow.format_text()
+    }
+
+    fn success_count(&self, kind: KafkaApiKind) -> u64 {
+        let idx = kind as usize;
+        self.success_by_api
+            .iter()
+            .map(|shard| shard[idx].load(Ordering::Relaxed))
+            .sum()
+    }
+
+    fn latency_snapshot(&self, kind: KafkaApiKind) -> LogHistogramSnapshot {
+        let mut snap = LogHistogramSnapshot::default();
+        let idx = kind as usize;
+        for shard in self.latency_by_api.iter() {
+            shard[idx].merge_into(&mut snap);
+        }
+        snap
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -202,12 +347,23 @@ impl BrokerMetrics {
         );
 
         let _ = writeln!(out, "# TYPE lake_broker_kafka_api_responses_total counter");
-        {
-            let map = self.by_api_error.lock();
-            for ((api, code), count) in map.iter() {
+        for kind in KafkaApiKind::ALL {
+            let ok = self.success_count(kind);
+            if ok > 0 {
                 let _ = writeln!(
                     out,
-                    "lake_broker_kafka_api_responses_total{{api=\"{api}\",error_code=\"{code}\"}} {count}"
+                    "lake_broker_kafka_api_responses_total{{api=\"{}\",error_code=\"0\"}} {ok}",
+                    kind.as_str()
+                );
+            }
+        }
+        {
+            let map = self.errors_by_api.lock();
+            for ((kind, code), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "lake_broker_kafka_api_responses_total{{api=\"{}\",error_code=\"{code}\"}} {count}",
+                    kind.as_str()
                 );
             }
         }
@@ -216,33 +372,21 @@ impl BrokerMetrics {
             out,
             "# TYPE lake_broker_kafka_request_duration_us histogram"
         );
-        {
-            let hmap = self.latency_by_api.lock();
-            for (api, h) in hmap.iter() {
-                for (idx, &bound) in LATENCY_BUCKETS_US.iter().enumerate() {
-                    let _ = writeln!(
-                        out,
-                        "lake_broker_kafka_request_duration_us_bucket{{api=\"{api}\",le=\"{bound}\"}} {}",
-                        h.buckets[idx]
-                    );
-                }
-                let _ = writeln!(
-                    out,
-                    "lake_broker_kafka_request_duration_us_bucket{{api=\"{api}\",le=\"+Inf\"}} {}",
-                    h.buckets[5]
-                );
-                let _ = writeln!(
-                    out,
-                    "lake_broker_kafka_request_duration_us_sum{{api=\"{api}\"}} {}",
-                    h.sum_us
-                );
-                let _ = writeln!(
-                    out,
-                    "lake_broker_kafka_request_duration_us_count{{api=\"{api}\"}} {}",
-                    h.count
-                );
+        for kind in KafkaApiKind::ALL {
+            let snap = self.latency_snapshot(kind);
+            if snap.is_empty() {
+                continue;
             }
+            let labels = format!("api=\"{}\"", kind.as_str());
+            snap.write_prometheus(&mut out, "lake_broker_kafka_request_duration_us", &labels);
         }
+
+        let _ = writeln!(out, "# TYPE lake_broker_kafka_slow_requests_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kafka_slow_requests_total {}",
+            self.slow.slow_total()
+        );
 
         out
     }
@@ -318,6 +462,11 @@ pub async fn spawn_health_server(
                                 "text/plain; version=0.0.4; charset=utf-8",
                                 req_ctx.metrics.render_prometheus(),
                             ),
+                            "/debug/slow" => (
+                                "200 OK",
+                                "text/plain; charset=utf-8",
+                                req_ctx.metrics.format_slow_events(),
+                            ),
                             _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_string()),
                         };
 
@@ -338,4 +487,66 @@ pub async fn spawn_health_server(
     });
 
     Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use common::stats::StatsLevel;
+
+    use super::*;
+
+    #[test]
+    fn lock_free_histogram_exports_fetch_and_slow_produce() {
+        let metrics = BrokerMetrics::default();
+        metrics.record_kafka_request("Fetch", 0, Duration::from_micros(250));
+        metrics.record_kafka_request("Produce", 1, Duration::from_millis(6));
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("lake_broker_kafka_request_duration_us_count{api=\"Fetch\"} 1"));
+        assert!(prom.contains("lake_broker_kafka_request_duration_us_count{api=\"Produce\"} 1"));
+        assert!(
+            prom.contains(
+                "lake_broker_kafka_api_responses_total{api=\"Fetch\",error_code=\"0\"} 1"
+            )
+        );
+        assert!(
+            prom.contains(
+                "lake_broker_kafka_api_responses_total{api=\"Produce\",error_code=\"1\"} 1"
+            )
+        );
+        assert!(prom.contains("le=\"1000\""));
+        assert!(prom.contains("le=\"5000\""));
+        assert!(prom.contains("le=\"20000\""));
+        assert!(metrics.slow.slow_total() >= 1);
+        assert!(metrics.format_slow_events().contains("phase=Produce"));
+    }
+
+    #[test]
+    fn tickers_only_skips_histograms() {
+        let metrics = BrokerMetrics::default();
+        metrics.set_level(StatsLevel::TickersOnly);
+        metrics.record_kafka_request("Fetch", 0, Duration::from_micros(100));
+        let prom = metrics.render_prometheus();
+        assert!(!prom.contains("lake_broker_kafka_request_duration_us_count"));
+        assert!(
+            prom.contains(
+                "lake_broker_kafka_api_responses_total{api=\"Fetch\",error_code=\"0\"} 1"
+            )
+        );
+        assert_eq!(metrics.slow.slow_total(), 0);
+    }
+
+    #[test]
+    fn disable_all_skips_tickers_and_histograms() {
+        let metrics = BrokerMetrics::default();
+        metrics.set_level(StatsLevel::DisableAll);
+        metrics.record_kafka_request("Fetch", 3, Duration::from_millis(2));
+        let prom = metrics.render_prometheus();
+        assert!(!prom.contains("api=\"Fetch\""));
+        assert_eq!(
+            metrics.kafka_request_errors_total.load(Ordering::Relaxed),
+            0
+        );
+    }
 }

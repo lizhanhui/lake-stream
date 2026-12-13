@@ -135,6 +135,7 @@ impl ExtentNodeStore {
                     stream_id,
                     Arc::clone(&self.arena_budget),
                 ));
+                stream.set_latency_stats(Arc::clone(&self.metrics.latency));
                 if let Some(weak) = self.self_ref.get() {
                     stream.set_recovery_store(weak.clone());
                 }
@@ -171,6 +172,7 @@ impl ExtentNodeStore {
         let Some(stream) = existing_stream else {
             unreachable!()
         };
+        stream.set_latency_stats(Arc::clone(&self.metrics.latency));
         match stream.try_acquire_leader(1) {
             Ok(mut guard) => {
                 let result = guard.with_state_mut(|state| {

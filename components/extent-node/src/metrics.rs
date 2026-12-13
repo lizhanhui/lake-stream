@@ -7,6 +7,7 @@
 //! built-in Prometheus `GET /metrics` HTTP endpoint or exported via OpenTelemetry
 //! OTLP/HTTP (e.g. GreptimeDB at `/v1/otlp/v1/metrics`).
 
+mod append_hist;
 mod otlp;
 mod prometheus;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use sysinfo::{
     System,
 };
 
+pub use self::append_hist::{EnLatencyPhase, EnLatencyStats};
 pub use self::otlp::{OtlpMetricsHandle, init_otlp_metrics};
 pub use self::prometheus::{
     format_prometheus, spawn_prometheus_server, spawn_prometheus_server_with_readiness,
@@ -55,6 +57,7 @@ pub struct ExtentNodeMetrics {
     pub s3_flushed_bytes_total: AtomicU64,
     pub s3_flushes_in_flight: AtomicU64,
     pub active_tcp_connections: Arc<AtomicU64>,
+    pub latency: Arc<EnLatencyStats>,
 }
 
 /// Complete point-in-time resource & utilization snapshot of an ExtentNode.

@@ -29,6 +29,7 @@ use self::pipeline::StreamWriterCell;
 use crate::ack_queue::AckQueue;
 use crate::downstream::DownstreamSender;
 use crate::extent::{ArenaBudget, Extent, ExtentWriter};
+use crate::metrics::EnLatencyStats;
 use crate::store::{ReplicaInfo, StreamJob, StreamOps};
 
 /// Maximum number of evicted S3 extent metadata entries retained per stream in memory
@@ -388,6 +389,9 @@ pub struct Stream {
     /// Per-stream ACK queue for quorum-based replication (Primary only).
     ack_queue: OnceLock<AckQueue>,
 
+    /// Node-level per-core lock-free latency stats, bound when registered on the store.
+    latency_stats: OnceLock<Arc<EnLatencyStats>>,
+
     /// Tracks extents with an in-progress S3 flush (both Primary and DR paths).
     flush_in_progress: papaya::HashMap<ExtentId, ()>,
 
@@ -459,6 +463,7 @@ impl Stream {
             pool_extents: AtomicU64::new(0),
             arena_pool_bytes: AtomicU64::new(0),
             ack_queue: OnceLock::new(),
+            latency_stats: OnceLock::new(),
             flush_in_progress: papaya::HashMap::new(),
             partial_flushed_end: papaya::HashMap::new(),
             prealloc_in_flight: Arc::new(AtomicBool::new(false)),
@@ -475,6 +480,11 @@ impl Stream {
 
     /// Attach a weak back-reference to the owning [`ExtentNodeStore`] so
     /// abnormal leader-guard drops can spawn the real drainer.
+    /// Bind the node's per-core latency stats (called once when the stream is registered).
+    pub(crate) fn set_latency_stats(&self, stats: Arc<EnLatencyStats>) {
+        let _ = self.latency_stats.set(stats);
+    }
+
     pub(crate) fn set_recovery_store(&self, store: std::sync::Weak<crate::store::ExtentNodeStore>) {
         let _ = self.recovery_store.set(store);
     }

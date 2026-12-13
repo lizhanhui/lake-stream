@@ -1,12 +1,13 @@
 use std::sync::atomic::Ordering;
 
 use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
-use common::types::{Epoch, ExtentId, Offset};
+use common::types::{Epoch, ExtentId, Offset, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::oneshot;
 
 use super::{ExtentNodeStore, ForwardJob, StreamJob};
+use crate::metrics::EnLatencyPhase;
 use crate::stream::{ForwardInitOutcome, SecondaryGate, Stream, StreamWriterState};
 
 impl ExtentNodeStore {
@@ -20,6 +21,22 @@ impl ExtentNodeStore {
             } => Some((*extent_id, Some(*epoch))),
             VariableHeader::ForwardChecksum { extent_id, .. } => Some((*extent_id, None)),
             _ => None,
+        }
+    }
+
+    fn record_secondary_forward(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        started: Option<fastant::Instant>,
+    ) {
+        if let Some(started) = started {
+            self.metrics.latency.record(
+                EnLatencyPhase::SecondaryForward,
+                stream_id,
+                epoch,
+                started.elapsed(),
+            );
         }
     }
 
@@ -200,6 +217,11 @@ impl ExtentNodeStore {
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
+        let started = self
+            .metrics
+            .latency
+            .detailed_enabled()
+            .then(fastant::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
@@ -235,7 +257,7 @@ impl ExtentNodeStore {
             }
         };
 
-        match step {
+        let resp = match step {
             Step::Inline(resp, Some(leader)) => {
                 let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
@@ -245,7 +267,9 @@ impl ExtentNodeStore {
             }
             Step::Inline(resp, None) => resp,
             Step::Queued(rx) => rx.await.ok().flatten(),
-        }
+        };
+        self.record_secondary_forward(stream_id, epoch, started);
+        resp
     }
 
     pub(super) fn execute_forward_on_stream(
@@ -383,6 +407,11 @@ impl ExtentNodeStore {
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
+        let started = self
+            .metrics
+            .latency
+            .detailed_enabled()
+            .then(fastant::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
@@ -418,7 +447,7 @@ impl ExtentNodeStore {
             }
         };
 
-        match step {
+        let resp = match step {
             Step::Inline(resp, Some(leader)) => {
                 let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
@@ -428,7 +457,9 @@ impl ExtentNodeStore {
             }
             Step::Inline(resp, None) => resp,
             Step::Queued(rx) => rx.await.ok().flatten(),
-        }
+        };
+        self.record_secondary_forward(stream_id, epoch, started);
+        resp
     }
 
     pub(super) fn execute_forward_batch_on_stream(
@@ -555,6 +586,11 @@ impl ExtentNodeStore {
 
     /// Handle `ForwardBatch` through `stream`'s single-writer `in_flight` pipeline.
     pub(crate) async fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
+        let started = self
+            .metrics
+            .latency
+            .detailed_enabled()
+            .then(fastant::Instant::now);
         let (stream_id, extent_id, epoch) = match &frame.variable_header {
             VariableHeader::ForwardBatch {
                 stream_id,
@@ -604,7 +640,7 @@ impl ExtentNodeStore {
             }
         };
 
-        match step {
+        let resp = match step {
             Step::Inline(resp, Some(leader)) => {
                 let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
@@ -614,7 +650,9 @@ impl ExtentNodeStore {
             }
             Step::Inline(resp, None) => resp,
             Step::Queued(rx) => rx.await.ok().flatten(),
-        }
+        };
+        self.record_secondary_forward(stream_id, epoch, started);
+        resp
     }
 
     pub(super) fn execute_forward_batch_frame_on_stream(

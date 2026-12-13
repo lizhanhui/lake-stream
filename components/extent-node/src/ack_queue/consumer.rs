@@ -12,6 +12,7 @@ use super::{
     AckCtrl, MAX_SECONDARIES, NONE_U64, PendingAck, PendingSealBarrier,
     is_seal_barrier_satisfied_at,
 };
+use crate::metrics::{EnLatencyPhase, EnLatencyStats};
 
 /// Consumer-side state accessed exclusively by the active flat-combining drainer.
 pub(super) struct AckQueueConsumer {
@@ -123,16 +124,36 @@ impl AckQueueConsumer {
     pub(super) fn drain_quorum_with_max_expired(
         &mut self,
         quorum_offset: Option<u64>,
+        latency_stats: Option<&EnLatencyStats>,
     ) -> (usize, Option<u64>) {
         let mut expired = 0usize;
         let mut max_expired_offset: Option<u64> = None;
 
         if let Some(quorum_off) = quorum_offset {
+            let record_now = latency_stats
+                .filter(|s| s.histograms_enabled())
+                .map(|_| Instant::now());
             while let Some(front) = self.pending.front() {
                 if front.assigned_offset > quorum_off {
                     break;
                 }
                 let ack = self.pending.pop_front().unwrap();
+                if let (Some(stats), Some(now)) = (latency_stats, record_now) {
+                    stats.record(
+                        EnLatencyPhase::PrimaryAppendQuorum,
+                        ack.stream_id,
+                        ack.epoch,
+                        now.saturating_duration_since(ack.created_at),
+                    );
+                    if let Some(rx_at) = ack.received_at {
+                        stats.record(
+                            EnLatencyPhase::PrimaryAppendE2e,
+                            ack.stream_id,
+                            ack.epoch,
+                            now.saturating_duration_since(rx_at),
+                        );
+                    }
+                }
                 let base_offset = ack.override_base_offset.unwrap_or_else(|| {
                     ack.assigned_offset
                         .saturating_sub(ack.offset_span.saturating_sub(1) as u64)

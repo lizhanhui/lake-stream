@@ -7,7 +7,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const E2E_MAGIC: [u8; 4] = *b"LSKB";
 const E2E_HEADER_LEN: usize = 16;
 
-pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// Percentile report period. `BENCH_REPORT_INTERVAL_SECS` overrides the 5s default.
+pub(crate) fn report_interval() -> Duration {
+    let secs = std::env::var("BENCH_REPORT_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(5);
+    Duration::from_secs(secs)
+}
 const DEFAULT_BOOTSTRAP_SERVERS: &str = "tx.dev:9092";
 const DEFAULT_TOPIC: &str = "bench-kafka-single-part";
 const DEFAULT_DURATION_SECS: u64 = 120;

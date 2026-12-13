@@ -29,6 +29,13 @@ const PAYLOAD_SIZES: &[(usize, &str)] =
 /// Thread counts for concurrent benchmarks.
 const THREAD_COUNTS: &[usize] = &[1, 2, 4, 8];
 
+/// Optional `BENCH_STATS_LEVEL` (`disable_all`, `tickers_only`, `standard`, `detailed`).
+fn apply_bench_stats(store: &ExtentNodeStore) {
+    if let Ok(level) = std::env::var("BENCH_STATS_LEVEL") {
+        store.set_stats_level(common::stats::StatsLevel::from_str_lossy(&level));
+    }
+}
+
 /// Register a stream+extent on the store, mirroring the test helper in store.rs.
 async fn register_bench_stream(store: &ExtentNodeStore, stream_id: u32, extent_id: u32) {
     let _ = store
@@ -80,6 +87,7 @@ fn bench_store_append_single(c: &mut Criterion) {
 
         group.bench_function(BenchmarkId::new("payload", label), |b| {
             let store = Arc::new(ExtentNodeStore::new());
+            apply_bench_stats(&store);
             rt.block_on(register_bench_stream(&store, 1, 1));
             let payload = Bytes::from(vec![0xABu8; size]);
             let (resp_tx, mut resp_rx) = mpsc::channel::<Frame>(16);
@@ -140,6 +148,7 @@ fn bench_store_append_concurrent(c: &mut Criterion) {
                     for _ in 0..iters {
                         // Setup: create store, register stream+extent.
                         let store = Arc::new(ExtentNodeStore::new());
+                        apply_bench_stats(&store);
                         rt.block_on(register_bench_stream(&store, 1, 1));
 
                         let payload = Bytes::from(vec![0xABu8; size]);

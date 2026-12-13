@@ -1016,6 +1016,7 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
                     sequences: Vec::new(),
                     payload: job_payload.clone(),
                     response_tx: None,
+                    received_at: None,
                 }))
                 .expect("enqueue follower job");
         }
@@ -1111,6 +1112,7 @@ async fn drain_follower_jobs_caps_coalesced_run_job_count() {
                     sequences: Vec::new(),
                     payload: Bytes::new(),
                     response_tx: None,
+                    received_at: None,
                 }))
                 .expect("enqueue tiny follower job");
         }
@@ -1180,6 +1182,7 @@ async fn drain_follower_jobs_rejects_fenced_epoch_without_reactivating_ack_queue
                 sequences: Vec::new(),
                 payload: Bytes::from_static(b"after-fence"),
                 response_tx: Some(resp_tx),
+                received_at: None,
             }))
             .expect("enqueue follower job");
     }
