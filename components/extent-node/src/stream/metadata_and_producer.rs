@@ -520,7 +520,7 @@ impl Stream {
     }
 
     #[cfg(test)]
-    pub fn set_active_extent_created_at(&self, time: Option<fastant::Instant>) {
+    pub fn set_active_extent_created_at(&self, time: Option<std::time::Instant>) {
         self.with_standalone_state(|state| {
             state.active_extent_created_at = time;
             self.publish_view(state);

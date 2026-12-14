@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
 use rpc::frame::Frame;

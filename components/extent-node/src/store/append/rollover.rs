@@ -43,7 +43,7 @@ impl ExtentNodeStore {
             SealReason::ExtentFull => {}
         }
 
-        let t0 = fastant::Instant::now();
+        let t0 = std::time::Instant::now();
         let outcome = stream.seal_and_create_next_as_primary_with_state(
             state,
             reason,

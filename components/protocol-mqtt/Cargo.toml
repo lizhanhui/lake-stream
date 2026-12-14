@@ -9,7 +9,6 @@ license = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
 log = { workspace = true }
-fastant = { workspace = true }
 parking_lot = { workspace = true }
 lru = { workspace = true }
 smallvec = { workspace = true }

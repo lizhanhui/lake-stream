@@ -12,9 +12,7 @@ mod shutdown_and_failover;
 
 use super::*;
 use std::sync::Arc;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::config::{

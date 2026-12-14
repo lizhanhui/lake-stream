@@ -1,6 +1,4 @@
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use broker_core::routing::MqttPartitionStrategy;
 use clap::{Args, Parser, Subcommand, ValueEnum};

@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use log::{error, info};

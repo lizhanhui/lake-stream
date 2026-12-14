@@ -1,6 +1,5 @@
 use std::sync::Arc;
-
-use fastant::Instant;
+use std::time::Instant;
 
 use common::types::{Epoch, ExtentId, Offset, StorageClass};
 

@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use fastant::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::metadata::{MetadataStore, NodeRow};
 use common::errors::{InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError};
