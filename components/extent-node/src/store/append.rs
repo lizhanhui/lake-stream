@@ -9,8 +9,8 @@ use common::errors::StorageError;
 use common::types::{
     EntrySequence, Epoch, ErrorCode, ExtentId, FLAG_SYSTEM_TICK, Offset, StreamId, TimestampType,
 };
-use fastant::Instant;
 use log::info;
+use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;

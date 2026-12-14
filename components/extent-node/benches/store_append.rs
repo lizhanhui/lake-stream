@@ -152,7 +152,7 @@ fn bench_store_append_concurrent(c: &mut Criterion) {
                         rt.block_on(register_bench_stream(&store, 1, 1));
 
                         let payload = Bytes::from(vec![0xABu8; size]);
-                        let start = fastant::Instant::now();
+                        let start = quanta::Instant::now();
 
                         // Spawn N threads, each doing ops_per_thread appends
                         // via handle_frame with the response channel pattern.

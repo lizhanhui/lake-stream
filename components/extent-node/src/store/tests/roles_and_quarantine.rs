@@ -538,7 +538,7 @@ async fn cumulative_ack_drains_multiple_pending() {
             timestamp_ms: 1000 + i,
             timestamp_type: common::types::TimestampType::LogAppendTime,
             trim_offset: 0,
-            created_at: fastant::Instant::now(),
+            created_at: quanta::Instant::now(),
             received_at: None,
         });
     }
@@ -596,7 +596,7 @@ async fn pending_ack_timeout() {
         timestamp_ms: 1000,
         timestamp_type: common::types::TimestampType::LogAppendTime,
         trim_offset: 0,
-        created_at: fastant::Instant::now(),
+        created_at: quanta::Instant::now(),
         received_at: None,
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -615,7 +615,7 @@ async fn pending_ack_timeout() {
         timestamp_ms: 1001,
         timestamp_type: common::types::TimestampType::LogAppendTime,
         trim_offset: 0,
-        created_at: fastant::Instant::now(),
+        created_at: quanta::Instant::now(),
         received_at: None,
     });
 

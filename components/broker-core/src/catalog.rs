@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fastant::Instant;
+use quanta::Instant;
 
 use client::ClusterClient;
 use common::types::{StorageClass, StreamId, TimestampType};

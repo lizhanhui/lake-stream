@@ -26,7 +26,7 @@ impl ExtentNodeStore {
         &self,
         stream_id: StreamId,
         epoch: Epoch,
-        started: Option<fastant::Instant>,
+        started: Option<quanta::Instant>,
     ) {
         if let Some(started) = started {
             self.metrics.latency.record(
@@ -219,7 +219,7 @@ impl ExtentNodeStore {
             .metrics
             .latency
             .detailed_enabled()
-            .then(fastant::Instant::now);
+            .then(quanta::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
@@ -405,7 +405,7 @@ impl ExtentNodeStore {
             .metrics
             .latency
             .detailed_enabled()
-            .then(fastant::Instant::now);
+            .then(quanta::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
@@ -592,7 +592,7 @@ impl ExtentNodeStore {
             .metrics
             .latency
             .detailed_enabled()
-            .then(fastant::Instant::now);
+            .then(quanta::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {

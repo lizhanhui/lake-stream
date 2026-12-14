@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use common::types::{ErrorCode, ExtentId, Offset};
 use crossbeam_channel::Receiver;
-use fastant::Instant;
 use log::warn;
+use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 

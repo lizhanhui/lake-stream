@@ -28,7 +28,7 @@ use std::time::Duration;
 use common::config::{DEFAULT_REPLICATION_TIMEOUT_MS, MAX_REPLICATION_FACTOR};
 use common::types::{Epoch, ErrorCode, ExtentId, StreamId, TimestampType};
 use crossbeam_channel::Sender as CrossbeamSender;
-use fastant::Instant;
+use quanta::Instant;
 use rpc::frame::Frame;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;

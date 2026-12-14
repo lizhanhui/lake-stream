@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use broker_core::metrics::BrokerMetrics;
-use fastant::Instant;
 use pin_project_lite::pin_project;
+use quanta::Instant;
 use tower_layer::Layer;
 use tower_service::Service;
 
