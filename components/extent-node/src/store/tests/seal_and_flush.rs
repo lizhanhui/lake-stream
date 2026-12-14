@@ -634,7 +634,11 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
     store.set_flush_tx(flush_tx);
-    store.set_flush_interval(Duration::from_secs(30));
+    let created = Instant::now();
+    // 1µs is below `jittered_threshold`'s millisecond rounding, so the effective
+    // threshold stays 1µs. The register+append below outlives it. fastant cannot
+    // represent `now - 60s` until the process TSC anchor is that old.
+    store.set_flush_interval(Duration::from_micros(1));
     store.set_idle_shrink_threshold(Duration::from_secs(300));
 
     let stream_id = StreamId(210);
@@ -667,7 +671,7 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
     );
     store.handle_frame(reg, None).await;
 
-    // Append one record and age the extent past flush_interval + max jitter (37.5s).
+    // Append one record and age the extent past flush_interval.
     let append = Frame::new(
         VariableHeader::Append {
             request_id: 2,
@@ -685,7 +689,7 @@ async fn system_tick_triggers_time_based_flush_for_s3_stream() {
         streams
             .get(&stream_id)
             .unwrap()
-            .set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(60)));
+            .set_active_extent_created_at(Some(created));
     }
 
     // Inject system tick -> triggers TimeBasedFlush seal + S3 flush enqueue.

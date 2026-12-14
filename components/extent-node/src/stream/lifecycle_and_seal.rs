@@ -1,5 +1,7 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, TimestampType};

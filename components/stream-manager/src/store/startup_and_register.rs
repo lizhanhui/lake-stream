@@ -313,7 +313,7 @@ impl StreamManagerStore {
             expected_epoch,
             extent_id,
             start_offset,
-            std::time::Instant::now() + std::time::Duration::from_millis(1800),
+            fastant::Instant::now() + std::time::Duration::from_millis(1800),
         )
         .await
     }
@@ -324,7 +324,7 @@ impl StreamManagerStore {
         expected_epoch: Epoch,
         extent_id: ExtentId,
         start_offset: u64,
-        deadline: std::time::Instant,
+        deadline: fastant::Instant,
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
             return Ok(None);

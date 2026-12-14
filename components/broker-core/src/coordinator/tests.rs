@@ -1,4 +1,4 @@
-use std::time::Instant;
+use fastant::Instant;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;

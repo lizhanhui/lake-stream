@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{

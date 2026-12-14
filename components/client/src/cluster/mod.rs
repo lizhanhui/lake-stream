@@ -5,7 +5,7 @@ mod read;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{InternalSnafu, NetworkSnafu, StorageError, UnknownStreamSnafu};
@@ -13,6 +13,7 @@ use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId, StreamRecord,
     TimestampType,
 };
+use fastant::Instant;
 use tokio::sync::Mutex;
 
 use crate::StreamClient;
@@ -419,7 +420,9 @@ impl ClusterClient {
 #[cfg(test)]
 mod route_poll_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use fastant::Instant;
 
     use common::errors::InternalSnafu;
     use common::types::Epoch;

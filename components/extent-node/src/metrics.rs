@@ -15,7 +15,9 @@ mod tests;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use parking_lot::Mutex;
 use sysinfo::{

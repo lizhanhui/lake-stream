@@ -14,7 +14,9 @@ pub(crate) use pipeline::{LeaderGuard, OwnedLeaderGuard, StreamWriterState};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use arc_swap::ArcSwap;
 use common::config::{
