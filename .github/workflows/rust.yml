@@ -49,7 +49,7 @@ jobs:
         mysql-version: "8.4"
         root-password: password
     - run: mysql -uroot -ppassword -e 'SELECT version()'
-    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
     - name: Check formatting & lints
       run: |
         cargo fmt --all -- --check
@@ -94,7 +94,7 @@ jobs:
       with:
         mysql-version: "8.4"
         root-password: password
-    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
     - uses: taiki-e/install-action@cargo-llvm-cov
     - name: Generate coverage
       run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
@@ -123,7 +123,7 @@ jobs:
       with:
         mysql-version: "8.4"
         root-password: password
-    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream'
+    - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
     - name: Run Eclipse Paho MQTT 3.1.1 / 5.0 & Rust MBT suites
       run: |
         python3 --version
