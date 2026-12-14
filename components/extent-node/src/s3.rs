@@ -13,7 +13,7 @@
 //! and per-request connect/read/attempt timeouts (`CARBON-008`).
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,6 +22,7 @@ use futures_util::stream::{self, StreamExt};
 use log::{info, warn};
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
+use object_store::client::SpawnedReqwestConnector;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -30,12 +31,31 @@ use object_store::{
     ClientOptions, GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, RetryConfig,
 };
 use snafu::IntoError;
+use tokio::runtime::{Handle, Runtime};
 use url::{Host, Url};
 
 use crate::s3_codec::Compression;
 
 /// Maximum retries for transient object-store HTTP requests (5xx, 429, connect/timeout).
 const DEFAULT_MAX_RETRIES: usize = 3;
+
+/// Dedicated background Tokio runtime isolating S3 HTTP/TLS handshakes, DNS,
+/// and SigV4 payload SHA-256 hashing from ExtentNode's hot append/replication
+/// worker threads.
+fn s3_io_handle() -> Handle {
+    static S3_IO_RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    S3_IO_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("s3-io")
+                .enable_all()
+                .build()
+                .expect("failed to build dedicated s3-io tokio runtime")
+        })
+        .handle()
+        .clone()
+}
 
 /// Object store client wrapper for flushed extent storage.
 ///
@@ -51,6 +71,10 @@ pub struct S3Client {
     part_size: usize,
     concurrency: usize,
     attempt_timeout: Duration,
+    /// When true (remote network stores), offload `put_object` / multipart uploads
+    /// onto `s3_io_handle()` so SigV4 payload hashing and TLS/HTTP framing never
+    /// preempt ExtentNode's hot append/replication Tokio workers.
+    offload_io: bool,
 }
 
 impl S3Client {
@@ -75,7 +99,7 @@ impl S3Client {
             return Ok(None);
         };
 
-        let (store, bucket) = build_object_store(&raw_url, config)?;
+        let (store, bucket, offload_io) = build_object_store(&raw_url, config)?;
         let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
             warn!("invalid s3_compression config: {e}, defaulting to None");
             Compression::None
@@ -110,6 +134,7 @@ impl S3Client {
             part_size: config.s3_multipart_part_size,
             concurrency: config.s3_multipart_concurrency,
             attempt_timeout,
+            offload_io,
         }))
     }
 
@@ -134,6 +159,7 @@ impl S3Client {
             part_size: config.s3_multipart_part_size,
             concurrency: config.s3_multipart_concurrency,
             attempt_timeout,
+            offload_io: false,
         }
     }
 
@@ -160,19 +186,59 @@ impl S3Client {
         let key = key.to_string();
         let part_size = self.part_size.max(1);
         let concurrency = self.concurrency.max(1);
-        multipart_upload(store, key, data, part_size, concurrency).await
+        if self.offload_io {
+            s3_io_handle()
+                .spawn(multipart_upload(
+                    store,
+                    key.clone(),
+                    data,
+                    part_size,
+                    concurrency,
+                ))
+                .await
+                .map_err(|e| {
+                    PutFailedSnafu { key }.into_error(object_store::Error::Generic {
+                        store: "s3-io",
+                        source: Box::new(e),
+                    })
+                })?
+        } else {
+            multipart_upload(store, key, data, part_size, concurrency).await
+        }
     }
 
     /// Single-request upload via `put`.
     pub async fn put_object(&self, key: &str, data: impl Into<Bytes>) -> Result<(), S3Error> {
         let path = ObjectPath::from(key);
         let data: Bytes = data.into();
-        self.store.put(&path, data.into()).await.map_err(|e| {
-            PutFailedSnafu {
-                key: key.to_string(),
-            }
-            .into_error(e)
-        })?;
+        if self.offload_io {
+            let store = Arc::clone(&self.store);
+            let key_owned = key.to_string();
+            s3_io_handle()
+                .spawn(async move {
+                    store
+                        .put(&path, data.into())
+                        .await
+                        .map_err(|e| PutFailedSnafu { key: key_owned }.into_error(e))
+                })
+                .await
+                .map_err(|e| {
+                    PutFailedSnafu {
+                        key: key.to_string(),
+                    }
+                    .into_error(object_store::Error::Generic {
+                        store: "s3-io",
+                        source: Box::new(e),
+                    })
+                })??;
+        } else {
+            self.store.put(&path, data.into()).await.map_err(|e| {
+                PutFailedSnafu {
+                    key: key.to_string(),
+                }
+                .into_error(e)
+            })?;
+        }
         Ok(())
     }
 
@@ -368,7 +434,7 @@ fn normalize_virtual_hosted_endpoint(endpoint: &str, bucket: &str) -> String {
 fn build_object_store(
     raw_url: &str,
     config: &ExtentNodeConfig,
-) -> Result<(Arc<dyn ObjectStore>, String), S3Error> {
+) -> Result<(Arc<dyn ObjectStore>, String, bool), S3Error> {
     let parsed = Url::parse(raw_url).map_err(|e| {
         InitFailedSnafu {
             url: raw_url.to_string(),
@@ -411,6 +477,7 @@ fn build_object_store(
                 .with_bucket_name(&bucket)
                 .with_virtual_hosted_style_request(virtual_hosted)
                 .with_client_options(client_options)
+                .with_http_connector(SpawnedReqwestConnector::new(s3_io_handle()))
                 .with_retry(retry_config);
 
             if !config.s3_region.is_empty() {
@@ -452,7 +519,7 @@ fn build_object_store(
                 }
                 .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
             })?;
-            Ok((Arc::new(store), bucket))
+            Ok((Arc::new(store), bucket, true))
         }
         "gs" | "gcs" => {
             let bucket = parsed
@@ -468,6 +535,7 @@ fn build_object_store(
             let store = GoogleCloudStorageBuilder::from_env()
                 .with_bucket_name(&bucket)
                 .with_client_options(client_options)
+                .with_http_connector(SpawnedReqwestConnector::new(s3_io_handle()))
                 .with_retry(retry_config)
                 .build()
                 .map_err(|e| {
@@ -476,7 +544,7 @@ fn build_object_store(
                     }
                     .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
                 })?;
-            Ok((Arc::new(store), bucket))
+            Ok((Arc::new(store), bucket, true))
         }
         "az" | "abfs" | "abfss" => {
             let container = parsed
@@ -492,6 +560,7 @@ fn build_object_store(
             let store = MicrosoftAzureBuilder::from_env()
                 .with_container_name(&container)
                 .with_client_options(client_options)
+                .with_http_connector(SpawnedReqwestConnector::new(s3_io_handle()))
                 .with_retry(retry_config)
                 .build()
                 .map_err(|e| {
@@ -500,7 +569,7 @@ fn build_object_store(
                     }
                     .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
                 })?;
-            Ok((Arc::new(store), container))
+            Ok((Arc::new(store), container, true))
         }
         "file" => {
             let dir = parsed.to_file_path().map_err(|_| {
@@ -521,9 +590,9 @@ fn build_object_store(
                 }
                 .into_error(Box::new(e) as Box<dyn Error + Send + Sync>)
             })?;
-            Ok((Arc::new(store), dir.to_string_lossy().into_owned()))
+            Ok((Arc::new(store), dir.to_string_lossy().into_owned(), false))
         }
-        "memory" => Ok((Arc::new(InMemory::new()), "memory".to_string())),
+        "memory" => Ok((Arc::new(InMemory::new()), "memory".to_string(), false)),
         scheme => Err(InitFailedSnafu {
             url: raw_url.to_string(),
         }
@@ -566,7 +635,7 @@ async fn multipart_upload(
     impl Drop for MultipartAbortGuard {
         fn drop(&mut self) {
             if let Some(mut upload) = self.upload.take()
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
+                && let Ok(handle) = Handle::try_current()
             {
                 let key = std::mem::take(&mut self.key);
                 handle.spawn(async move {

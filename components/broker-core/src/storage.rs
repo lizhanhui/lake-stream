@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use quanta::Instant;
@@ -22,6 +23,27 @@ const TRIM_REFRESH_TTL: Duration = Duration::from_secs(5);
 /// Maximum cached historical (Sealed/Flushed) extents per partition.
 const MAX_CACHED_SEALED_EXTENTS: usize = 32;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TrimCacheState {
+    /// Never refreshed from StreamManager yet on this broker.
+    #[default]
+    Cold,
+    /// Explicitly invalidated via `invalidate_trim_cache`; next read or write
+    /// refreshes synchronously from StreamManager before returning.
+    Invalidated,
+    /// Refreshed at the recorded instant; eligible for background stale-while-revalidate
+    /// once `elapsed() >= TRIM_REFRESH_TTL`.
+    Fresh(Instant),
+}
+
+struct ResetTrimRefreshOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetTrimRefreshOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Cached extent topology for a single LakeStream partition stream.
 #[derive(Debug, Default)]
 struct CachedPartitionState {
@@ -30,7 +52,9 @@ struct CachedPartitionState {
     trim_offset: u64,
     high_watermark: u64,
     leader_epoch: i32,
-    trim_refreshed_at: Option<Instant>,
+    trim_state: TrimCacheState,
+    trim_generation: u64,
+    trim_refreshing: Arc<AtomicBool>,
 }
 
 impl CachedPartitionState {
@@ -190,7 +214,9 @@ impl PartitionLogManager {
     /// Force-invalidate cached `trim_offset` (e.g., for testing or immediate retention refresh).
     pub fn invalidate_trim_cache(&self, stream_id: StreamId) {
         if let Some(st) = self.extent_cache.pin().get(&stream_id) {
-            st.write().trim_refreshed_at = None;
+            let mut guard = st.write();
+            guard.trim_state = TrimCacheState::Invalidated;
+            guard.trim_generation = guard.trim_generation.wrapping_add(1);
         }
     }
 
@@ -248,7 +274,7 @@ impl PartitionLogManager {
         let next_offset = base_offset.saturating_add(res.offset_span as u64);
 
         let cache = self.get_or_init_cache(stream_id);
-        {
+        let (log_start_offset, needs_sync_refresh, spawn_bg_refresh) = {
             let mut state = cache.write();
             if res.epoch.0 > 0 {
                 state.leader_epoch = state.leader_epoch.max(res.epoch.0 as i32);
@@ -259,12 +285,32 @@ impl PartitionLogManager {
             if res.trim_offset > state.trim_offset {
                 state.trim_offset = res.trim_offset;
             }
-        }
-        let cached_trim = self
-            .get_or_refresh_trim_offset(stream_id)
-            .await
-            .unwrap_or_else(|_| cache.read().trim_offset);
-        let log_start_offset = cached_trim.max(res.trim_offset);
+            match state.trim_state {
+                TrimCacheState::Fresh(at) if at.elapsed() < TRIM_REFRESH_TTL => {
+                    (state.trim_offset, false, None)
+                }
+                TrimCacheState::Fresh(_) | TrimCacheState::Cold => {
+                    let bg = state
+                        .trim_refreshing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .ok()
+                        .map(|_| (state.trim_generation, Arc::clone(&state.trim_refreshing)));
+                    (state.trim_offset, false, bg)
+                }
+                TrimCacheState::Invalidated => (state.trim_offset, true, None),
+            }
+        };
+        let log_start_offset = if needs_sync_refresh {
+            self.force_refresh_trim_offset(stream_id)
+                .await
+                .unwrap_or(log_start_offset)
+                .max(res.trim_offset)
+        } else {
+            if let Some((start_gen, refreshing)) = spawn_bg_refresh {
+                self.spawn_background_trim_refresh(stream_id, &cache, start_gen, refreshing);
+            }
+            log_start_offset
+        };
 
         self.notify_offset(stream_id, next_offset);
         self.metrics
@@ -549,15 +595,65 @@ impl PartitionLogManager {
 
     async fn get_or_refresh_trim_offset(&self, stream_id: StreamId) -> Result<u64, BrokerError> {
         let cache = self.get_or_init_cache(stream_id);
+        let mut spawn_bg = None;
         {
             let state = cache.read();
-            if let Some(at) = state.trim_refreshed_at
-                && at.elapsed() < TRIM_REFRESH_TTL
-            {
-                return Ok(state.trim_offset);
+            match state.trim_state {
+                TrimCacheState::Fresh(at) if at.elapsed() < TRIM_REFRESH_TTL => {
+                    return Ok(state.trim_offset);
+                }
+                TrimCacheState::Fresh(_) => {
+                    let trim = state.trim_offset;
+                    if state
+                        .trim_refreshing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        spawn_bg =
+                            Some((state.trim_generation, Arc::clone(&state.trim_refreshing)));
+                    }
+                    drop(state);
+                    if let Some((start_gen, refreshing)) = spawn_bg {
+                        self.spawn_background_trim_refresh(
+                            stream_id, &cache, start_gen, refreshing,
+                        );
+                    }
+                    return Ok(trim);
+                }
+                TrimCacheState::Cold | TrimCacheState::Invalidated => {}
             }
         }
         self.force_refresh_trim_offset(stream_id).await
+    }
+
+    fn spawn_background_trim_refresh(
+        &self,
+        stream_id: StreamId,
+        cache: &Arc<RwLock<CachedPartitionState>>,
+        start_gen: u64,
+        refreshing: Arc<AtomicBool>,
+    ) {
+        let client = Arc::clone(&self.cluster_client);
+        let cache = Arc::clone(cache);
+        tokio::spawn(async move {
+            let _reset = ResetTrimRefreshOnDrop(refreshing);
+            let res = client.stream_trim_offset(stream_id).await;
+            let now = Instant::now();
+            let mut state = cache.write();
+            if state.trim_generation != start_gen {
+                return;
+            }
+            match res {
+                Ok(trim) => {
+                    state.trim_offset = trim;
+                    state.trim_state = TrimCacheState::Fresh(now);
+                }
+                Err(_) => {
+                    // Back off for another TRIM_REFRESH_TTL on transient SM errors.
+                    state.trim_state = TrimCacheState::Fresh(now);
+                }
+            }
+        });
     }
 
     async fn force_refresh_trim_offset(&self, stream_id: StreamId) -> Result<u64, BrokerError> {
@@ -566,7 +662,8 @@ impl PartitionLogManager {
         {
             let mut state = cache.write();
             state.trim_offset = trim;
-            state.trim_refreshed_at = Some(Instant::now());
+            state.trim_state = TrimCacheState::Fresh(Instant::now());
+            state.trim_generation = state.trim_generation.wrapping_add(1);
         }
         Ok(trim)
     }
@@ -734,5 +831,17 @@ mod tests {
         st.invalidate_extent(3);
         assert!(st.find_covering_extent(200).is_none());
         assert_eq!(st.find_covering_extent(150).unwrap().extent_id, 2);
+    }
+
+    #[test]
+    fn trim_cache_state_distinguishes_cold_fresh_and_invalidated() {
+        let mut st = CachedPartitionState::default();
+        assert_eq!(st.trim_state, TrimCacheState::Cold);
+        st.trim_state = TrimCacheState::Fresh(Instant::now());
+        assert!(matches!(st.trim_state, TrimCacheState::Fresh(_)));
+        st.trim_state = TrimCacheState::Invalidated;
+        st.trim_generation = st.trim_generation.wrapping_add(1);
+        assert_eq!(st.trim_state, TrimCacheState::Invalidated);
+        assert_eq!(st.trim_generation, 1);
     }
 }
