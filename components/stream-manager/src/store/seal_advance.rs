@@ -1,7 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, ResourceExhaustedSnafu, StorageError, UnknownStreamSnafu};

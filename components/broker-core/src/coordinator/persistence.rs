@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use log::{error, info, warn};
@@ -71,12 +69,12 @@ pub(super) fn sweep_groups(
     persist_locks: &PersistLockMap,
     registry: &BrokerRegistry,
 ) -> SweepWork {
-    let now = Instant::now();
     let mut work = SweepWork {
         join_completions: Vec::new(),
         snapshots: Vec::new(),
     };
     let mut guard = groups.lock();
+    let now = Instant::now();
 
     // Evict groups we no longer own due to rendezvous topology shift or incarnation fencing.
     let unowned: Vec<String> = guard
@@ -172,7 +170,7 @@ pub(super) fn sweep_groups(
                     .members
                     .iter()
                     .filter(|(_, m)| {
-                        now.duration_since(m.last_heartbeat)
+                        now.saturating_duration_since(m.last_heartbeat)
                             > Duration::from_millis(m.session_timeout_ms.max(1000) as u64)
                     })
                     .map(|(id, _)| id.clone())

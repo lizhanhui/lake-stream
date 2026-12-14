@@ -7,9 +7,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-
-use fastant::Instant;
+use std::time::{Duration, Instant};
 
 use log::{error, info};
 use parking_lot::Mutex;

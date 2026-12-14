@@ -841,7 +841,7 @@ impl ExtentNodeStore {
         if self.flushed_cache_ttl.is_zero() {
             return 0;
         }
-        let now = fastant::Instant::now();
+        let now = std::time::Instant::now();
         let candidates: Vec<Arc<Stream>> = {
             let guard = self.streams.pin();
             guard

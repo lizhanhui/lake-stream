@@ -61,12 +61,11 @@ fn adaptive_shrink_noop_at_min_empty() {
     stream.set_max_extents(4);
     stream.set_capacity_bounds(min_cap, max_cap, 2);
     stream.register_extent(ExtentId(0), Offset(0), Epoch(0), min_cap);
-    // Age is already past the threshold. fastant cannot represent an instant
-    // before its process-start TSC anchor, so this uses that anchor directly.
-    stream.set_active_extent_created_at(Some(Instant::ZERO));
+    // Artificially set active_extent_created_at to the past.
+    stream.set_active_extent_created_at(Some(Instant::now() - std::time::Duration::from_secs(600)));
 
     // Already at min + empty -> should_idle_shrink returns false.
-    assert!(!stream.should_idle_shrink(std::time::Duration::from_nanos(1)));
+    assert!(!stream.should_idle_shrink(std::time::Duration::from_secs(300)));
 }
 
 #[test]
@@ -168,18 +167,17 @@ fn time_based_flush_preserves_capacity_and_jitter_spreads_streams() {
     let stream = Stream::new(StreamId(12));
     stream.set_storage_class(StorageClass::S3);
     stream.set_capacity_bounds(512, 4096, 2);
-    let created = Instant::now();
     stream.register_extent(ExtentId(1), Offset(0), Epoch(0), 1024);
 
-    // Empty extent should NOT trigger time-based flush, even when already aged.
-    stream.set_active_extent_created_at(Some(created));
-    assert!(!stream.should_time_based_flush(Duration::from_micros(1)));
+    // Empty extent should NOT trigger time-based flush.
+    stream.set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(120)));
+    assert!(!stream.should_time_based_flush(Duration::from_secs(60)));
 
     // Non-empty aged S3 extent triggers time-based flush while keeping capacity unchanged.
     stream
         .append(ExtentId(1), Bytes::from_static(b"dirty"))
         .unwrap();
-    assert!(stream.should_time_based_flush(Duration::from_micros(1)));
+    assert!(stream.should_time_based_flush(Duration::from_secs(60)));
     let notif = stream
         .seal_and_create_next(SealReason::TimeBasedFlush)
         .into_rolled_over()
@@ -277,25 +275,23 @@ fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
     let stream = Stream::new(StreamId(44));
     stream.set_max_extents(4); // count limit would NOT evict 3 extents
 
-    // Extent 0: flushed at the TSC anchor (expired under a TTL between the two marks).
-    // fastant panics if a Duration is subtracted past that anchor.
+    // Extent 0: flushed 10 minutes ago (expired under 300s TTL).
     stream.register_extent_simple(ExtentId(0), Offset(0), 2048, Epoch(0));
     stream
         .append(ExtentId(0), Bytes::from_static(b"old"))
         .unwrap();
     stream.seal(ExtentId(0), None);
     stream.with_extent(ExtentId(0), |e| {
-        e.mark_flushed_at(Instant::ZERO);
+        e.mark_flushed_at(Instant::now() - Duration::from_secs(600));
     });
 
-    // Extent 1: flushed just now (unexpired under the midway TTL).
+    // Extent 1: flushed just now (unexpired under 300s TTL).
     stream.register_extent_simple(ExtentId(1), Offset(1), 2048, Epoch(0));
     stream
         .append(ExtentId(1), Bytes::from_static(b"recent"))
         .unwrap();
     stream.seal(ExtentId(1), None);
-    let fresh_flush = Instant::now();
-    stream.with_extent(ExtentId(1), |e| e.mark_flushed_at(fresh_flush));
+    stream.with_extent(ExtentId(1), |e| e.mark_flushed());
 
     // Extent 2: active (must never be evicted).
     stream.register_extent_simple(ExtentId(2), Offset(2), 2048, Epoch(0));
@@ -317,13 +313,9 @@ fn evict_expired_flushed_extents_reclaims_idle_memory_and_respects_ttl() {
     assert_eq!(stream.evict_expired_flushed_extents(Duration::ZERO), 0);
     assert_eq!(stream.view().extents.len(), 3);
 
-    // A TTL midway between the anchor flush and the fresh flush evicts extent 0
-    // and drains the idle pool arena, preserving extent 1 (fresh) and extent 2 (active).
-    let now = Instant::now();
-    let fresh_age = now.saturating_duration_since(fresh_flush);
-    let aged = now.saturating_duration_since(Instant::ZERO);
-    let ttl = fresh_age + aged.saturating_sub(fresh_age) / 2;
-    let evicted = stream.evict_expired_flushed_extents(ttl);
+    // TTL = 300s evicts extent 0 and drains the idle pool arena,
+    // preserving extent 1 (fresh) and extent 2 (active).
+    let evicted = stream.evict_expired_flushed_extents(Duration::from_secs(300));
     assert_eq!(evicted, 1);
     assert_eq!(stream.view().extents.len(), 2);
     assert!(stream.with_extent(ExtentId(0), |_| ()).is_none());

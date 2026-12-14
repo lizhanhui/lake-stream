@@ -406,7 +406,6 @@ version = "0.23.0"
 dependencies = [
  "bytes",
  "common",
- "fastant",
  "futures-util",
  "log",
  "parking_lot 0.13.0",
@@ -2777,7 +2776,6 @@ dependencies = [
  "broker-core",
  "bytes",
  "common",
- "fastant",
  "log",
  "lru 0.19.2",
  "parking_lot 0.13.0",
@@ -3770,7 +3768,6 @@ dependencies = [
  "bytes",
  "client",
  "common",
- "fastant",
  "fastrace",
  "futures-util",
  "log",

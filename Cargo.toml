@@ -90,7 +90,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }
-fastant = { workspace = true }
 fastrace = { workspace = true, optional = true }
 fastrace-opentelemetry = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
