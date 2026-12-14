@@ -224,7 +224,7 @@ version = "0.24.0"
 dependencies = [
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "client",
  "common",
@@ -1814,7 +1814,7 @@ name = "lake-stream"
 version = "0.24.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "broker-core",
  "bytes",
  "clap",
@@ -2771,7 +2771,7 @@ dependencies = [
 name = "protocol-mqtt"
 version = "0.24.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "broker-core",
  "bytes",
  "common",
