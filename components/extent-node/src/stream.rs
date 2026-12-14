@@ -478,13 +478,13 @@ impl Stream {
         }
     }
 
-    /// Attach a weak back-reference to the owning [`ExtentNodeStore`] so
-    /// abnormal leader-guard drops can spawn the real drainer.
     /// Bind the node's per-core latency stats (called once when the stream is registered).
     pub(crate) fn set_latency_stats(&self, stats: Arc<EnLatencyStats>) {
         let _ = self.latency_stats.set(stats);
     }
 
+    /// Attach a weak back-reference to the owning [`ExtentNodeStore`] so
+    /// abnormal leader-guard drops can spawn the real drainer.
     pub(crate) fn set_recovery_store(&self, store: std::sync::Weak<crate::store::ExtentNodeStore>) {
         let _ = self.recovery_store.set(store);
     }

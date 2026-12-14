@@ -278,14 +278,17 @@ impl LogHistogram {
     }
 
     /// Record one sample in microseconds (lock-free, relaxed atomics).
+    ///
+    /// Updates `buckets`, `sum_us`, `min_us`, and `max_us` before incrementing `count`
+    /// so a concurrent `merge_into` seeing `count > 0` observes initialized bounds.
     #[inline]
     pub fn add(&self, us: u64) {
         let idx = log_bucket_index(us);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
         self.min_us.fetch_min(us, Ordering::Relaxed);
         self.max_us.fetch_max(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Merge this shard into an immutable scrape-time [`LogHistogramSnapshot`].
@@ -357,6 +360,7 @@ impl LogHistogramSnapshot {
         if self.count == 0 {
             return 0.0;
         }
+        let has_bounds = self.min_us <= self.max_us;
         let p = p.clamp(0.0, 100.0);
         let threshold = self.count as f64 * (p / 100.0);
         let mut cumulative = 0u64;
@@ -366,13 +370,17 @@ impl LogHistogramSnapshot {
                 let (lo, hi) = log_bucket_bounds(idx);
                 let left_sum = (cumulative - bucket_count) as f64;
                 let pos = ((threshold - left_sum) / bucket_count as f64).clamp(0.0, 1.0);
-                let hi_clamped = hi.min(self.max_us);
+                let hi_clamped = if has_bounds { hi.min(self.max_us) } else { hi };
                 let lo_clamped = lo.min(hi_clamped);
                 let est = lo_clamped as f64 + (hi_clamped - lo_clamped) as f64 * pos;
-                return est.clamp(self.min_us as f64, self.max_us as f64);
+                return if has_bounds {
+                    est.clamp(self.min_us as f64, self.max_us as f64)
+                } else {
+                    est
+                };
             }
         }
-        self.max_us as f64
+        if has_bounds { self.max_us as f64 } else { 0.0 }
     }
 
     /// Cumulative sample count with value `<= bound_us` (conservative: includes buckets
@@ -399,10 +407,15 @@ impl LogHistogramSnapshot {
         total.min(self.count)
     }
 
-    /// Write standard Prometheus histogram series (`_bucket`, `_sum`, `_count`, `_max`)
+    /// Write standard Prometheus histogram series (`_bucket`, `_sum`, `_count`)
     /// using [`PROM_LATENCY_BOUNDS_US`]. `labels` is the comma-separated label list
     /// without surrounding braces (e.g. `node_id="en1",phase="local"`).
-    pub fn write_prometheus(&self, out: &mut String, metric_name: &str, labels: &str) {
+    ///
+    /// Callers exporting multiple label sets for the same histogram should emit all
+    /// `write_prometheus_histogram` series contiguously under `# TYPE <name> histogram`,
+    /// followed by a separate `# TYPE <name>_max gauge` block calling
+    /// [`Self::write_prometheus_max`], to keep metric families contiguous.
+    pub fn write_prometheus_histogram(&self, out: &mut String, metric_name: &str, labels: &str) {
         let prefix = if labels.is_empty() {
             String::new()
         } else {
@@ -422,12 +435,29 @@ impl LogHistogramSnapshot {
         if labels.is_empty() {
             let _ = writeln!(out, "{metric_name}_sum {}", self.sum_us);
             let _ = writeln!(out, "{metric_name}_count {}", self.count);
-            let _ = writeln!(out, "{metric_name}_max {}", self.max_us);
         } else {
             let _ = writeln!(out, "{metric_name}_sum{{{labels}}} {}", self.sum_us);
             let _ = writeln!(out, "{metric_name}_count{{{labels}}} {}", self.count);
+        }
+    }
+
+    /// Write the companion `{metric_name}_max` gauge sample for one label set.
+    pub fn write_prometheus_max(&self, out: &mut String, metric_name: &str, labels: &str) {
+        if labels.is_empty() {
+            let _ = writeln!(out, "{metric_name}_max {}", self.max_us);
+        } else {
             let _ = writeln!(out, "{metric_name}_max{{{labels}}} {}", self.max_us);
         }
+    }
+
+    /// Convenience helper emitting one histogram series (`_bucket`, `_sum`, `_count`)
+    /// followed by its `# TYPE {metric_name}_max gauge` sample. For multi-label-set
+    /// histograms, prefer [`Self::write_prometheus_histogram`] + [`Self::write_prometheus_max`]
+    /// so families are not interleaved.
+    pub fn write_prometheus(&self, out: &mut String, metric_name: &str, labels: &str) {
+        self.write_prometheus_histogram(out, metric_name, labels);
+        let _ = writeln!(out, "# TYPE {metric_name}_max gauge");
+        self.write_prometheus_max(out, metric_name, labels);
     }
 }
 
@@ -692,5 +722,27 @@ mod tests {
         let text = tracker.format_text();
         assert!(text.contains("slow_total=5"));
         assert!(text.contains("stream_id=14"));
+    }
+
+    #[test]
+    fn percentile_handles_uninitialized_bounds_without_panicking() {
+        let mut snap = LogHistogramSnapshot {
+            count: 1,
+            min_us: u64::MAX,
+            max_us: 0,
+            ..Default::default()
+        };
+        snap.buckets[log_bucket_index(500)] = 1;
+        let p50 = snap.percentile(50.0);
+        assert!(p50.is_finite() && p50 > 0.0, "p50={p50}");
+
+        // Also handle count > 0 with no buckets observed yet.
+        let empty_buckets = LogHistogramSnapshot {
+            count: 1,
+            min_us: u64::MAX,
+            max_us: 0,
+            ..Default::default()
+        };
+        assert_eq!(empty_buckets.percentile(99.0), 0.0);
     }
 }

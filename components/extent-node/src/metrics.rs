@@ -60,6 +60,56 @@ pub struct ExtentNodeMetrics {
     pub latency: Arc<EnLatencyStats>,
 }
 
+impl ExtentNodeMetrics {
+    #[inline]
+    pub fn record_primary_append(&self, count: u64, bytes: u64) {
+        if self.latency.tickers_enabled() {
+            self.primary_appends_total
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            self.primary_append_bytes_total
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_secondary_append(&self, count: u64, bytes: u64) {
+        if self.latency.tickers_enabled() {
+            self.secondary_appends_total
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            self.secondary_append_bytes_total
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_idempotent_duplicate(&self) {
+        if self.latency.tickers_enabled() {
+            self.idempotent_duplicates_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_memory_read(&self, bytes: u64) {
+        if self.latency.tickers_enabled() {
+            self.reads_memory_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.read_bytes_total
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_s3_read(&self, bytes: u64) {
+        if self.latency.tickers_enabled() {
+            self.reads_s3_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.read_bytes_total
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Complete point-in-time resource & utilization snapshot of an ExtentNode.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResourceMetricsSnapshot {

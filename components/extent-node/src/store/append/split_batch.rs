@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
@@ -158,9 +156,7 @@ impl ExtentNodeStore {
                     total_span: dup_span,
                     max_timestamp_ms,
                 }) => {
-                    self.metrics
-                        .idempotent_duplicates_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_idempotent_duplicate();
                     let dup_extent_id = view.extents.last().map(|e| e.id).unwrap_or(ExtentId(0));
                     let replica = view.primary_replica_at(epoch);
                     let standalone = replica.is_none_or(|r| r.is_standalone());
@@ -182,6 +178,13 @@ impl ExtentNodeStore {
                             },
                             None,
                         );
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record_standalone(
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(ack);
                             return None;
@@ -196,6 +199,15 @@ impl ExtentNodeStore {
                             replica.required_secondary_acks(),
                             self.replication_timeout,
                         );
+                        let now = Instant::now();
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                now.saturating_duration_since(rx_at),
+                            );
+                        }
                         aq.enqueue(PendingAck {
                             request_id,
                             stream_id,
@@ -209,17 +221,9 @@ impl ExtentNodeStore {
                             trim_offset,
                             extent_id: dup_extent_id,
                             epoch,
-                            created_at: Instant::now(),
+                            created_at: now,
                             received_at,
                         });
-                        if let Some(rx_at) = received_at {
-                            self.metrics.latency.record(
-                                EnLatencyPhase::PrimaryAppendLocal,
-                                stream_id,
-                                epoch,
-                                rx_at.elapsed(),
-                            );
-                        }
                         aq.try_drain_quorum();
                     }
                     return None;
@@ -250,9 +254,7 @@ impl ExtentNodeStore {
                         }
                         return Some(err);
                     }
-                    self.metrics
-                        .idempotent_duplicates_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_idempotent_duplicate();
                     skip_count = sc;
                     base_offset = Some(Offset(first_base_offset));
                     max_ts = prefix_max_ts;
@@ -306,12 +308,7 @@ impl ExtentNodeStore {
                             );
                         }
                         max_ts = max_ts.max(res.timestamp_ms);
-                        self.metrics
-                            .primary_appends_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.metrics
-                            .primary_append_bytes_total
-                            .fetch_add(rec.len() as u64, Ordering::Relaxed);
+                        self.metrics.record_primary_append(1, rec.len() as u64);
                         if !replica.is_standalone() {
                             let fwd = Frame::new(
                                 VariableHeader::Forward {
@@ -440,19 +437,9 @@ impl ExtentNodeStore {
                 None,
             );
             if let Some(rx_at) = received_at {
-                let elapsed = rx_at.elapsed();
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendLocal,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendE2e,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
+                self.metrics
+                    .latency
+                    .record_standalone(stream_id, epoch, rx_at.elapsed());
             }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);

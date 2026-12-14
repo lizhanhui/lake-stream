@@ -245,12 +245,11 @@ async fn serve_connection(
                 }) => {
                     req_ctx
                         .metrics
-                        .kafka_requests_total
-                        .fetch_add(1, Ordering::Relaxed);
+                        .add_ticker(&req_ctx.metrics.kafka_requests_total, 1);
                     req_ctx.metrics.record_kafka_request(
                         api_key_label(api_key),
                         crate::error_codes::UNSUPPORTED_VERSION,
-                        Duration::ZERO,
+                        None,
                     );
                     anyhow::bail!(
                         "unsupported kafka version for {api_key:?}: v{api_version} (not in SUPPORTED_APIS)"
@@ -371,7 +370,8 @@ async fn serve_connection(
                         // Produce with acks=0: no response frame on wire.
                     }
                     Err(e) => {
-                        ctx.metrics.kafka_request_errors_total.fetch_add(1, Ordering::Relaxed);
+                        ctx.metrics
+                            .add_ticker(&ctx.metrics.kafka_request_errors_total, 1);
                         warn!("kafka connection {peer_addr} protocol error: {e}");
                         break 'conn;
                     }

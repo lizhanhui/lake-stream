@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
@@ -220,9 +218,7 @@ impl ExtentNodeStore {
                     total_span: dup_span,
                     max_timestamp_ms,
                 }) => {
-                    self.metrics
-                        .idempotent_duplicates_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_idempotent_duplicate();
                     let dup_extent_id = view
                         .extents
                         .last()
@@ -246,6 +242,13 @@ impl ExtentNodeStore {
                             },
                             None,
                         );
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record_standalone(
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         if let Some(ref tx) = response_tx {
                             let _ = tx.try_send(ack);
                             return (None, false);
@@ -258,6 +261,15 @@ impl ExtentNodeStore {
                             replica.required_secondary_acks(),
                             self.replication_timeout,
                         );
+                        let now = Instant::now();
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                now.saturating_duration_since(rx_at),
+                            );
+                        }
                         aq.enqueue(PendingAck {
                             request_id,
                             stream_id,
@@ -271,17 +283,9 @@ impl ExtentNodeStore {
                             trim_offset,
                             extent_id: dup_extent_id,
                             epoch,
-                            created_at: Instant::now(),
+                            created_at: now,
                             received_at,
                         });
-                        if let Some(rx_at) = received_at {
-                            self.metrics.latency.record(
-                                EnLatencyPhase::PrimaryAppendLocal,
-                                stream_id,
-                                epoch,
-                                rx_at.elapsed(),
-                            );
-                        }
                         aq.try_drain_quorum();
                     }
                     return (None, false);
@@ -312,9 +316,7 @@ impl ExtentNodeStore {
                         }
                         return (Some(err), false);
                     }
-                    self.metrics
-                        .idempotent_duplicates_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_idempotent_duplicate();
                     let split_byte = byte_offsets[skip_count];
                     eff_payload = eff_payload.slice(split_byte..);
                     eff_sequences = &sequences[skip_count..];
@@ -437,11 +439,7 @@ impl ExtentNodeStore {
             .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * eff_entry_count as usize)
             as u64;
         self.metrics
-            .primary_appends_total
-            .fetch_add(eff_entry_count as u64, Ordering::Relaxed);
-        self.metrics
-            .primary_append_bytes_total
-            .fetch_add(payload_bytes, Ordering::Relaxed);
+            .record_primary_append(eff_entry_count as u64, payload_bytes);
 
         let base_offset = batch_result.base_offset;
         let last_offset = base_offset.0 + (batch_result.offset_span - 1) as u64;
@@ -478,19 +476,9 @@ impl ExtentNodeStore {
                 None,
             );
             if let Some(rx_at) = received_at {
-                let elapsed = rx_at.elapsed();
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendLocal,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendE2e,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
+                self.metrics
+                    .latency
+                    .record_standalone(stream_id, epoch, rx_at.elapsed());
             }
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(ack);

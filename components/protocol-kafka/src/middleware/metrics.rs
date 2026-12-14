@@ -3,9 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use broker_core::metrics::BrokerMetrics;
 use fastant::Instant;
@@ -72,10 +70,7 @@ where
                     Ok(resp) => resp.sample_error_code,
                     Err(_) => error_codes::UNKNOWN_SERVER_ERROR,
                 };
-                let duration = match *this.started {
-                    Some(started) => started.elapsed(),
-                    None => Duration::ZERO,
-                };
+                let duration = this.started.map(|started| started.elapsed());
                 this.metrics
                     .record_kafka_request(this.label, error_code, duration);
                 Poll::Ready(res)
@@ -100,11 +95,8 @@ where
     #[inline]
     fn call(&mut self, req: KafkaRequest) -> Self::Future {
         let label = req.api_label();
-        if self.metrics.tickers_enabled() {
-            self.metrics
-                .kafka_requests_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.metrics
+            .add_ticker(&self.metrics.kafka_requests_total, 1);
         let started = self.metrics.histograms_enabled().then(Instant::now);
         MetricsFuture {
             inner: self.inner.call(req),

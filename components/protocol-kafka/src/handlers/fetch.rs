@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use broker_core::BrokerContext;
@@ -43,9 +42,7 @@ pub async fn handle_fetch(
     req: FetchRequest,
     rotation: usize,
 ) -> FetchResponse {
-    ctx.metrics
-        .fetch_requests_total
-        .fetch_add(1, Ordering::Relaxed);
+    ctx.metrics.add_ticker(&ctx.metrics.fetch_requests_total, 1);
 
     let min_bytes = req.min_bytes.max(0) as usize;
     let max_bytes = if req.max_bytes > 0 {
@@ -134,8 +131,7 @@ pub async fn handle_fetch(
             let (per_topic_parts, emitted_bytes, _, _) = last_pass;
             // KBC-009: Increment fetch_bytes_total once on the final emitted response.
             ctx.metrics
-                .fetch_bytes_total
-                .fetch_add(emitted_bytes as u64, Ordering::Relaxed);
+                .add_ticker(&ctx.metrics.fetch_bytes_total, emitted_bytes as u64);
 
             let responses = topic_headers
                 .into_iter()
@@ -167,8 +163,7 @@ pub async fn handle_fetch(
             let wait_slice = remaining.min(CROSS_BROKER_POLL_INTERVAL);
             if await_any_watcher(&mut watchers, wait_slice).await {
                 ctx.metrics
-                    .fetch_long_poll_wakeups_total
-                    .fetch_add(1, Ordering::Relaxed);
+                    .add_ticker(&ctx.metrics.fetch_long_poll_wakeups_total, 1);
                 hwm_advanced = true;
                 break;
             }
@@ -198,8 +193,7 @@ pub async fn handle_fetch(
             // directly without issuing a redundant ExtentNode read (`KBC-009`).
             let (per_topic_parts, emitted_bytes, _, _) = last_pass;
             ctx.metrics
-                .fetch_bytes_total
-                .fetch_add(emitted_bytes as u64, Ordering::Relaxed);
+                .add_ticker(&ctx.metrics.fetch_bytes_total, emitted_bytes as u64);
             let responses = topic_headers
                 .into_iter()
                 .zip(per_topic_parts)
