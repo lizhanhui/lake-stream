@@ -5,3 +5,5 @@ target
 AGENTS.md
 __pycache__/
 *.py[cod]
+
+docs/cloud.md

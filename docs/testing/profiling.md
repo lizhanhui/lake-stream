@@ -430,4 +430,79 @@ Executed after introducing per-core `quanta`-timed metrics (`7417d32` / `db32851
 | **Section 9 (`RF=3`, `1×10p`, idemp)** | `both` (`8p+8c`, `pipe=256`) | `none` | `150,627` (`147.10 MB/s`) | **`13.3 ms`** (`p50 6.7 ms`) / `227.2 ms` | `150,293` (**`1.8 / 14.4 ms`**) | `52.8 ms` / **`8.4 ms`** / `696.3 ms` |
 | **Section 9 (`RF=2`, `10×1p`, idemp)** | `both` (`8p+8c`, `pipe=256`) | `none` | **`178,959`** (`174.76 MB/s`) | **`11.2 ms`** (`p50 6.6 ms`) / `212.7 ms` | **`178,939`** (**`1.7 / 9.8 ms`**) | **`27.5 ms` / `8.0 ms`** / `454.1 ms` |
 
+---
+
+### 10.3 30-Minute 5 Gbps Cloud Kafka Benchmark — Skewed `10 × 10` (`100` Partitions, `RF = 3`, `StorageClass::S3`, `v0.24.0`)
+
+Executed on **`v0.24.0` (`0701a39`)** across a **6-host Tencent Cloud VPC cluster** with **5 Gbps full-duplex NICs** (`en1..en5.cloud`) and **Tencent COS** (`lake-stream-1366919849.cos.ap-shanghai.myqcloud.com`, virtual-hosted style, `s3_namespace = "soak30m-v024"`) to verify sustained multi-topic, multi-partition Kafka saturation of 5 Gbps cloud networking under realistic hot/warm/idle topic skew with zero backpressure stalls and zero errors.
+
+#### Hardware, Network & Storage Configuration
+
+- **Topology & Hardware:**
+  - **`mgr.cloud`** (`172.17.48.4`, `4 vCPU / 7.4 GiB`, `~1.0 ms` TCP RTT to `en1..en5`): MySQL `8.4` (`:3306`, `mysql_max_connections = 64`) + `stream-manager` (`:9800`, `heartbeat_check_interval_ms = 1000`).
+  - **`en1..en4.cloud`** (`172.17.16.{123, 96, 20, 99}`, `4 × 4 vCPU` Intel Xeon Platinum 8372C @ `3.20 GHz` / `15 GiB RAM`, **5 Gbps NIC**, `~0.15 ms` inter-EN TCP RTT, `az-1..az-4` / `pg-1`): each host runs both `extent-node` (`:9801`, metrics `:9811`) and `lake-broker` (`:9092`, mesh `:9093`, metrics `:9812`).
+  - **`en5.cloud`** (`172.17.16.78`, `4 vCPU / 15 GiB RAM`, **5 Gbps NIC**): runs 3 concurrent `benches/kafka_cluster` client tiers targeting `en1..en4:9092`.
+- **Extent Policy & Memory Sizing (`100` partitions × `RF = 3` = `300` replicas → `75` replicas/EN: `25` Primaries + `50` Secondaries):**
+  - `lake-broker`: `default_storage_class = 0` (`S3`), `default_replication_factor = 3`, `default_num_partitions = 10`, **`default_cache_extents = 4`**, **`default_max_extent_capacity = 67,108,864` (`64 MiB`)**, `min_extent_capacity = 8 MiB`, `enable_extent_pool = false`, `stats_level = "standard"`, `slow_request_threshold_us = 1000`.
+  - `extent-node`: `max_memory_bytes = 12 GiB` (`12,884,901,888`), `flushed_cache_ttl_secs = 30`, `flush_interval_secs = 60`, `s3_compression = "lz4"`, `s3_flush_concurrency = 6`, `downstream_conns_per_peer = 8`, `replication_timeout_ms = 500`, `stats_level = "standard"`, `slow_append_threshold_us = 1000`.
+  - **Sizing rationale:** Capping `max_extent_capacity = 64 MiB` with `cache_extents = 4` gives each hot stream 1 active + up to 3 flushing/cached extents (`15 hot replicas/EN × 64 MiB × 4 = 3.84 GiB`, plus warm `~2.2 GiB` and idle `~0.6 GiB` → `~6.6 GiB` peak reserved vs. `12 GiB` `max_memory_bytes`), preventing the `256 MiB` Secondary `ArenaBudget` rollover rejections observed in Section 10 while avoiding S3 flush backpressure.
+
+#### Skewed `10 Topics × 10 Partitions` Workload (`1,800 s`, Kafka 4.x Idempotent `acks=all`, `compression=none`)
+
+Three concurrent `kafka_cluster` tiers ran simultaneously in `BENCH_MODE=both` (live Produce + live tailing Consume + monotonic E2E timestamps) with `enable.idempotence=true`, `acks=all`, `compression.type=none` (100% uncompressed Kafka wire bytes) for **`1,800 s` (30 minutes)**:
+
+- **Hot tier (`soak-hot-t000..t001`, `2 × 10 = 20` partitions, ~96.3% of bytes):** `4` producers + `8` consumers, `4 KiB` payload, `batch.size = 64 KiB`, `linger.ms = 2`, `BENCH_PIPELINE = 128`, `max.in.flight = 5`, `fetch.max.bytes = 4 MiB`, `max.partition.fetch.bytes = 2 MiB`.
+- **Warm tier (`soak-warm-t000..t002`, `3 × 10 = 30` partitions, ~3.7% of bytes):** `1` producer + `2` consumers, `4 KiB` payload, `batch.size = 16 KiB`, `linger.ms = 5`, `BENCH_PIPELINE = 32`, `max.in.flight = 5`.
+- **Idle / trickle tier (`soak-idle-t000..t004`, `5 × 10 = 50` partitions, ~0.01% of bytes):** `1` producer + `1` consumer, `1 KiB` payload, `batch.size = 1 B`, `linger.ms = 20`, `BENCH_PIPELINE = 1`, `max.in.flight = 1` (exercises `flush_interval_secs = 60` time-based COS flushes and `flushed_cache_ttl_secs = 30` eviction).
+
+#### 30-Minute Throughput, Latency & COS Durability Summary (`0` Errors / `0` Reconnects)
+
+| Tier | Topics × Parts | Role | Sustained rec/s | Sustained MB/s | Total Records (30m) | `avg / p50 / p99 / p99.9 / max` | Live E2E `avg / p50 / p99 / p99.9 / max` | COS Flushed (`avg recs/ext`, Epochs) |
+|---|---:|---|---:|---:|---:|---|---|---|
+| **Hot** | `2 × 10` (`20p`) | Produce | **`117,440`** | **`458.75 MB/s`** | `211,392,281` (`806.4 GiB`) | `4.2 ms` / **`1.7 ms`** / `48.4 ms` / `212.5 ms` / `794.1 ms` | — | **`13,169`** (`avg 16,052` recs ≈ `64 MiB`, `ep 1..14`) |
+| | | Consume (`3,477 poll/s`) | **`117,434`** | **`458.73 MB/s`** | `211,382,187` | `1.4 ms` / **`769 µs`** / `10.3 ms` / `46.4 ms` / `65.5 ms` | `41.3 ms` / **`4.3 ms`** / `666.1 ms` / `1.28 s` / `1.90 s` | |
+| **Warm** | `3 × 10` (`30p`) | Produce | **`4,524`** | `17.67 MB/s` | `8,143,920` (`31.1 GiB`) | `7.0 ms` / `2.0 ms` / `204.9 ms` / `226.6 ms` / `661.5 ms` | — | **`912`** (`avg 8,930` recs ≈ `35 MiB`, `ep 1..5`) |
+| | | Consume (`571 poll/s`) | **`4,524`** | `17.67 MB/s` | `8,143,909` | `2.0 ms` / `1.2 ms` / `21.7 ms` / `47.6 ms` / `54.8 ms` | **`11.8 ms`** / `4.5 ms` / `215.7 ms` / `416.3 ms` / `906.2 ms` | |
+| **Idle** | `5 × 10` (`50p`) | Produce | `35` | `0.03 MB/s` | `62,226` (`61 MiB`) | `28.9 ms` / `22.2 ms` / `206.0 ms` / `246.0 ms` / `606.7 ms` | — | **`1,359`** (`avg 46` recs ≈ `46 KiB`, `ep 1..2`) |
+| | | Consume (`31 poll/s`) | `35` | `0.03 MB/s` | `62,226` | `23.0 ms` / `22.3 ms` / `46.9 ms` / `51.3 ms` / `54.4 ms` | `54.9 ms` / `26.1 ms` / `313.3 ms` / `524.3 ms` / `917.0 ms` | |
+| **Combined** | **`10 × 10` (`100p`)** | **Produce + Consume** | **`121,999` + `121,993`** | **`476.45` + `476.43` (`952.88 MB/s`)** | **`219.60M`** prod / **`219.59M`** cons (`837.5 GiB` each) | **`0` errors, `0` reconnects, zero lag** | **`7.62 Gbps`** logical Kafka I/O | **`15,440 / 15,440` (`100%`)**, **`0` stuck `Immutable`**, **`0` COS errors** |
+
+#### 30-Minute Host Resource Aggregate (29 × 1-Minute Samples Across All 6 Hosts)
+
+| Host | CPU `avg / max` | RX `avg / max` (`avg Gbps`) | TX `avg / max` (`avg Gbps`) | Peak EN RSS | Post-Idle EN / Broker RSS | `bp_max` | COS Flushes (`ok / err`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`mgr.cloud`** (`4C 7.4G`) | **`2.2% / 2.3%`** | `0.0 / 0.0 MB/s` (`0.00`) | `0.1 / 0.1 MB/s` (`0.00`) | — | `sm 17.1 MiB` / `mysqld 630.9 MiB` | `0` | `sm.log = 0 lines` |
+| **`en1.cloud`** (`4C 15G`) | `42.9% / 46.9%` | `577.2 / 620.4 MB/s` (**`4.62 Gbps`**) | `540.5 / 639.2 MB/s` (**`4.32 Gbps`**) | `5.70 GiB` | `248.7 MiB` / `27.8 MiB` | **`0`** | `4,160 / 0` |
+| **`en2.cloud`** (`4C 15G`) | `49.6% / 54.2%` | `613.9 / 644.7 MB/s` (**`4.91 Gbps`**) | `638.1 / 648.5 MB/s` (**`5.10 Gbps`**) | `4.78 GiB` | `365.5 MiB` / `67.6 MiB` | **`0`** | `3,415 / 0` |
+| **`en3.cloud`** (`4C 15G`) | `39.8% / 46.1%` | `530.5 / 628.6 MB/s` (**`4.24 Gbps`**) | `507.4 / 641.3 MB/s` (**`4.06 Gbps`**) | `5.26 GiB` | `113.7 MiB` / `28.3 MiB` | **`0`** | `3,832 / 0` |
+| **`en4.cloud`** (`4C 15G`) | `44.1% / 47.5%` | `570.5 / 622.0 MB/s` (**`4.56 Gbps`**) | `516.6 / 620.1 MB/s` (**`4.13 Gbps`**) | `5.84 GiB` | `48.9 MiB` / `31.9 MiB` | **`0`** | `4,025 / 0` |
+| **`en5.cloud`** (`4C 15G`, client) | `64.4% / 70.4%` | `504.2 / 552.5 MB/s` (**`4.03 Gbps`**) | `483.4 / 531.3 MB/s` (**`3.87 Gbps`**) | — (`14.3 GiB` avail) | — | — | — |
+
+#### 5-Minute Telemetry Timeline (`cpu%`, `RX/TX MB/s`, `EN RSS`, Cumulative COS Flushes)
+
+| Host | `t = 5m` (`304s`) | `t = 10m` (`609s`) | `t = 15m` (`914s`) | `t = 20m` (`1219s`) | `t = 25m` (`1524s`) | `t = 29m` (`1768s`) |
+|---|---|---|---|---|---|---|
+| **`mgr`** | `2.1%`, `0.0/0.1 MB/s` | `2.1%`, `0.0/0.1 MB/s` | `2.1%`, `0.0/0.1 MB/s` | `2.2%`, `0.0/0.1 MB/s` | `2.2%`, `0.0/0.1 MB/s` | `2.2%`, `0.0/0.1 MB/s` |
+| **`en1`** | `46.9%`, `599/639 MB/s`, `4.78 GiB`, `747` S3 | `40.8%`, `541/485 MB/s`, `4.66 GiB`, `1,236` S3 | `43.8%`, `543/575 MB/s`, `5.38 GiB`, `1,981` S3 | `44.0%`, `611/571 MB/s`, `5.55 GiB`, `2,736` S3 | `45.0%`, `613/596 MB/s`, `5.62 GiB`, `3,516` S3 | `38.0%`, `559/461 MB/s`, `5.02 GiB`, `4,079` S3 |
+| **`en2`** | `54.2%`, `642/633 MB/s`, `3.88 GiB`, `565` S3 | `49.4%`, `614/649 MB/s`, `4.00 GiB`, `1,193` S3 | `48.9%`, `621/645 MB/s`, `4.40 GiB`, `1,821` S3 | `48.5%`, `598/644 MB/s`, `3.68 GiB`, `2,383` S3 | `48.0%`, `597/643 MB/s`, `3.70 GiB`, `2,897` S3 | `44.1%`, `553/644 MB/s`, `3.64 GiB`, `3,337` S3 |
+| **`en3`** | `46.1%`, `629/641 MB/s`, `5.26 GiB`, `808` S3 | `40.9%`, `544/610 MB/s`, `4.87 GiB`, `1,624` S3 | `38.6%`, `485/477 MB/s`, `5.01 GiB`, `2,284` S3 | `38.5%`, `533/424 MB/s`, `5.01 GiB`, `2,873` S3 | `37.8%`, `532/410 MB/s`, `5.00 GiB`, `3,364` S3 | `34.0%`, `472/384 MB/s`, `4.79 GiB`, `3,757` S3 |
+| **`en4`** | `46.3%`, `622/484 MB/s`, `4.77 GiB`, `664` S3 | `41.7%`, `564/430 MB/s`, `4.70 GiB`, `1,282` S3 | `41.7%`, `558/425 MB/s`, `5.20 GiB`, `1,802` S3 | `46.5%`, `608/620 MB/s`, `5.71 GiB`, `2,497` S3 | `46.8%`, `614/612 MB/s`, `5.75 GiB`, `3,300` S3 | `41.0%`, `522/535 MB/s`, `5.24 GiB`, `3,922` S3 |
+| **`en5`** | `70.4%`, `553/531 MB/s` | `63.5%`, `502/481 MB/s` | `63.5%`, `497/476 MB/s` | `64.3%`, `511/489 MB/s` | `64.3%`, `511/489 MB/s` | `58.2%`, `452/433 MB/s` |
+
+#### Per-Node Internal Prometheus Metrics (`:9811/metrics` & `:9812/metrics`)
+
+| Node | Primary Append RPCs | EN `local` Avg (`max`) | EN `quorum` Avg (`max`) | EN `e2e` Avg (`max`) | `ack_timeouts` | `downstream_dropped` | Broker Produce RPCs (Avg) | Broker Fetch RPCs (Avg) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`en1`** | `5,825,554` | `12.3 µs` (`13.5 ms`) | `312.9 µs` (`211.6 ms`) | `325.8 µs` (`211.6 ms`) | **`0`** | `4,904` | `3,049,356` (`848 µs`) | `2,924,340` (`3.24 ms`) |
+| **`en2`** | `5,187,700` | `13.5 µs` (`10.4 ms`) | `642.9 µs` (`460.9 ms`) | `656.9 µs` (`460.9 ms`) | **`0`** | `1,909` | `4,553,543` (`3.79 ms`) | `1,862,032` (`4.87 ms`) |
+| **`en3`** | `6,328,081` | `11.3 µs` (`6.5 ms`) | `277.0 µs` (`213.6 ms`) | `288.8 µs` (`213.6 ms`) | **`0`** | `1,148` | `2,067,786` (`3.55 ms`) | `2,063,723` (`3.96 ms`) |
+| **`en4`** | `5,989,870` | `11.6 µs` (`15.5 ms`) | `291.5 µs` (`206.6 ms`) | `303.6 µs` (`206.6 ms`) | **`0`** | `1,288` | `3,242,245` (`1.27 ms`) | `2,695,826` (`3.43 ms`) |
+
+#### Engineering Takeaways
+
+1. **Sustained 5 Gbps full-duplex NIC saturation with >50% CPU & RAM headroom:** Across 30 full minutes, all four data-plane hosts sustained **`4.24–4.91 Gbps` RX and `4.06–5.10 Gbps` TX** (`en2` held **`98–102%`** of its nominal 5 Gbps NIC full-duplex, peaking at `648.5 MB/s` = `5.19 Gbps`), while `en5` drove **`7.90 Gbps` bidirectional** (`476.45 MB/s` Produce + `476.43 MB/s` live Consume = `952.88 MB/s` logical Kafka data) with zero consumer lag. EN+Broker CPU averaged just **`39.8–49.6%`** on 4 vCPUs and EN RSS held flat at **`3.6–5.8 GiB`** (`< 50%` of `12 GiB` `max_memory_bytes`).
+2. **Extent sizing (`cache_extents = 4`, `max_extent_capacity = 64 MiB`) eliminated memory-budget & backpressure churn completely:** Compared to Section 10's `256 MiB` / `5 GiB` run (`40..62` epochs), hot streams cleanly filled full `64 MiB` extents (`avg 16,052` 4 KiB records/extent) with **`en_streams_backpressured = 0`** and **`en_ack_timeouts_total = 0`** across all four ENs for the entire 30 minutes (`ep 1..14` on hot, `1..5` on warm, `1..2` on idle; the few remaining epoch bumps were strictly brief `DownstreamSender` drops when `en2` hit its 5 Gbps wire ceiling).
+3. **Rapid post-idle memory reclamation & clean multi-tier behavior:** Within seconds after the 30-minute run finished, `flushed_cache_ttl_secs = 30` evicted idle flushed extents and dropped `extent-node` RSS from `4.78–5.84 GiB` peak down to **`48.9–365.5 MiB`** (`lake-broker` `27.8–67.6 MiB`). Meanwhile, all 50 idle partitions stayed at `min_extent_capacity` and flushed `1,359` small (`~46 KiB`) extents to COS via `flush_interval_secs = 60` without disturbing hot partitions.
+4. **Zero control-plane or object-store bottleneck:** `mgr.cloud` stayed flat at **`2.2%` CPU** (`stream-manager` `17.1 MiB` RSS, `mysqld` `630.9 MiB` RSS, **`0` SM log warnings/errors**), and the dedicated `s3-io` runtime uploaded **`15,440 / 15,440` (`100%`)** v4 SST extents to Tencent COS with **`0` upload errors** (`~8.6` extents/sec sustained).
+
 
