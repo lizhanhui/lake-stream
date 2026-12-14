@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use common::errors::StorageError;
 use common::types::{

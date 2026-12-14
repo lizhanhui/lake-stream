@@ -9,7 +9,8 @@ mod write;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+
+use fastant::Instant;
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;

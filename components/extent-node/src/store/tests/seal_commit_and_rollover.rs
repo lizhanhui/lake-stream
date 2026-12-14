@@ -127,7 +127,10 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
     store.set_flush_tx(flush_tx);
-    store.set_flush_interval(Duration::from_secs(30));
+    let created = Instant::now();
+    // See `system_tick_triggers_time_based_flush_for_s3_stream`: 1µs stays exact
+    // after jitter rounding, and fastant cannot subtract 60s before its anchor.
+    store.set_flush_interval(Duration::from_micros(1));
     store.set_idle_shrink_threshold(Duration::from_secs(300));
     // Budget fits only 1 extent (64 bytes), blocking successor creation.
     store.set_max_memory_bytes(64);
@@ -187,7 +190,7 @@ async fn extent_full_under_memory_budget_seals_flushes_and_tick_defers() {
         streams
             .get(&stream_id)
             .unwrap()
-            .set_active_extent_created_at(Some(Instant::now() - Duration::from_secs(60)));
+            .set_active_extent_created_at(Some(created));
     }
 
     // TimeBasedFlush tick must defer (Skipped) when memory budget blocks successor creation,

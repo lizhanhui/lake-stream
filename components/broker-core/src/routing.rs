@@ -1,5 +1,7 @@
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use fastant::Instant;
 
 use parking_lot::RwLock;
 use snafu::ResultExt;
