@@ -209,25 +209,51 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
         assert_eq!(r.offset, Offset(i));
     }
 
-    // Start en2 and en3, then bias primaries onto them so en1 becomes the
-    // least-loaded primary candidate for s_rf2. A fixed dummy count is flaky:
-    // brand-new nodes score a neutral 0.5 until metrics arrive, so dummies can
-    // pile onto en1 and leave it as an RF=2 secondary — stopping en1 then
-    // triggers under-replication seal while the primary is still writable,
-    // and ClusterClient's Broken-pipe retry returns Offset(11) instead of 10.
+    // Start en2 and en3 and wait until all 3 nodes are alive AND have reported
+    // their first metrics heartbeat (`heartbeat_interval_ms = 1000`), so no
+    // node sits at the neutral 0.5 no-metrics score and drops mid-placement.
     let en2 = ExtentNode::start(en_config_with_s3(
         &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
+    let en2_addr = en2.addr().to_string();
     let en3 = ExtentNode::start(en_config_with_s3(
         &sm_addrs, &bucket, &namespace, path_style,
     ))
     .await;
-    sleep(Duration::from_millis(700)).await;
+    let en3_addr = en3.addr().to_string();
 
-    let mut off_en1 = 0u32;
+    let metrics_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < metrics_deadline {
+        let alive = store.get_alive_nodes().await.unwrap().len();
+        let metrics = store.get_all_node_metrics().await.unwrap().len();
+        if alive >= 3 && metrics >= 3 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.get_alive_nodes().await.unwrap().len(),
+        3,
+        "all 3 ExtentNodes must register before placing s_rf2"
+    );
+    assert_eq!(
+        store.get_all_node_metrics().await.unwrap().len(),
+        3,
+        "all 3 ExtentNodes must report metrics before placing s_rf2"
+    );
+
+    // Bring en2 and en3 up to en1's primary count (en1 already holds s_rf1)
+    // using RF=1 Memory dummy streams, then create candidate RF=2 S3 streams
+    // until one lands with its Primary on en1 (stopping en1 must trigger
+    // primary failover rather than under-replication seal on a secondary).
+    // At a (1, 1, 1) tie, each non-en1 winner gains +0.15 primary penalty,
+    // guaranteeing en1 wins within at most 3 attempts.
+    let mut en1_primaries = 1u32;
+    let mut en2_primaries = 0u32;
+    let mut en3_primaries = 0u32;
     let mut dummy = 0u32;
-    while off_en1 < 2 && dummy < 16 {
+    while (en2_primaries < en1_primaries || en3_primaries < en1_primaries) && dummy < 16 {
         let (_, _, _, pri) = cluster
             .create_stream(
                 &format!("carbon004-dummy-{dummy}"),
@@ -237,29 +263,42 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             )
             .await
             .unwrap();
-        if pri != en1_addr {
-            off_en1 += 1;
+        if pri == en1_addr {
+            en1_primaries += 1;
+        } else if pri == en2_addr {
+            en2_primaries += 1;
+        } else if pri == en3_addr {
+            en3_primaries += 1;
         }
         dummy += 1;
     }
-    assert!(
-        off_en1 >= 2,
-        "CARBON-004 setup: need >=2 dummy primaries off en1 to bias s_rf2 onto en1 (got {off_en1})"
-    );
-    let (s_rf2, _, _, pri_rf2) = cluster
-        .create_stream(
-            "carbon004-rf2-failover",
-            2,
-            StorageClass::S3,
-            ExtentPolicy::default(),
+
+    let mut s_rf2 = None;
+    let mut last_pri = String::new();
+    for attempt in 0..8u32 {
+        let (sid, _, _, pri) = cluster
+            .create_stream(
+                &format!("carbon004-rf2-failover-{attempt}"),
+                2,
+                StorageClass::S3,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        info!(
+            "[test] s_rf2 attempt={attempt} primary={pri} (en1={en1_addr}, dummies={dummy}, counts=({en1_primaries},{en2_primaries},{en3_primaries}))"
+        );
+        last_pri = pri;
+        if last_pri == en1_addr {
+            s_rf2 = Some(sid);
+            break;
+        }
+    }
+    let s_rf2 = s_rf2.unwrap_or_else(|| {
+        panic!(
+            "CARBON-004 requires s_rf2 primary on en1 ({en1_addr}), last attempt landed on {last_pri}"
         )
-        .await
-        .unwrap();
-    info!("[test] s_rf2 primary={pri_rf2} (en1={en1_addr}, dummies_off_en1={off_en1}/{dummy})");
-    assert_eq!(
-        pri_rf2, en1_addr,
-        "CARBON-004 requires s_rf2 primary on en1 so Disconnect triggers primary failover"
-    );
+    });
     for i in 0..10u64 {
         let r = cluster
             .append(s_rf2, Bytes::from(format!("rf2-before-{i}")))
