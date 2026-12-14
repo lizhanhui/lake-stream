@@ -24,7 +24,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 snafu = "0.9"
 snafu-virtstack = { path = "components/snafu-virtstack" }
 log = "0.4"
-logforth = { version = "0.30", features = ["starter-log"] }
+logforth = { version = "0.32", features = ["starter-log"] }
 fastrace = "0.7"
 fastrace-opentelemetry = "0.19"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
