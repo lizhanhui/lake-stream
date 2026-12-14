@@ -174,4 +174,5 @@ fn concurrent_drainers_do_not_double_borrow_the_consumer() {
     for handle in handles {
         handle.join().expect("drainer thread panicked");
     }
+    assert_eq!(aq.quorum_offset(), Some(19_998));
 }

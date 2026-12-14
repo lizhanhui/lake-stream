@@ -39,7 +39,7 @@ impl ExtentNodeStore {
             Ok(mut guard) => {
                 let result = guard.with_state_mut(exec_inline);
                 if let Some(owned) = guard.finish() {
-                    let seals = self.drain_follower_jobs_on_stream(owned).await;
+                    let seals = self.drain_follower_jobs_on_stream(owned);
                     for outcome in &seals {
                         self.dispatch_seal_outcome(stream.id, outcome);
                     }
@@ -68,7 +68,7 @@ impl ExtentNodeStore {
             Some(s) => {
                 if s.in_flight().load(Ordering::Acquire) > 0 {
                     let owned = OwnedLeaderGuard::from_existing_for_test(s);
-                    return self.drain_follower_jobs_on_stream(owned).await;
+                    return self.drain_follower_jobs_on_stream(owned);
                 }
                 SmallVec::new()
             }
@@ -81,7 +81,7 @@ impl ExtentNodeStore {
     ///
     /// Drains `admin_rx` BEFORE `job_rx` on every iteration so fencing/sealing ops
     /// take effect immediately without waiting behind queued data jobs.
-    pub(crate) async fn drain_follower_jobs_on_stream(
+    pub(crate) fn drain_follower_jobs_on_stream(
         &self,
         mut leader: OwnedLeaderGuard,
     ) -> SmallVec<[SealOutcome; 1]> {
@@ -93,6 +93,7 @@ impl ExtentNodeStore {
             // ── Phase 1: Drain priority admin ops and FIFO data jobs ──
             let mut admin_batch: SmallVec<[StreamOps; 2]> = SmallVec::new();
             let mut jobs: Vec<StreamJob> = Vec::new();
+            let mut spins = 0u32;
             loop {
                 while let Ok(op) = stream.admin_rx().try_recv() {
                     admin_batch.push(op);
@@ -104,10 +105,15 @@ impl ExtentNodeStore {
                     break;
                 }
                 // Follower reserved a slot (`in_flight`) but has not pushed yet.
-                // Stay on this worker and retry. Another worker must run the
-                // follower; a single-thread runtime never reaches `send`.
+                // Stay on this worker and retry; yield the OS thread if the
+                // follower was preempted so we never starve it.
                 if stream.in_flight().load(Ordering::Acquire) > 0 {
-                    std::hint::spin_loop();
+                    spins = spins.saturating_add(1);
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                 } else {
                     leader.disarm_idle();
                     return notifications;

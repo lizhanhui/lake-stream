@@ -730,7 +730,7 @@ impl ExtentNodeStore {
             });
 
             if leader.release_own_slots() {
-                let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+                let batch_seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -743,7 +743,7 @@ impl ExtentNodeStore {
 
         // ── Normal path: drain followers if any arrived ──
         if let Some(leader) = leader_opt {
-            let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+            let batch_seals = self.drain_follower_jobs_on_stream(leader);
             for outcome in &batch_seals {
                 self.dispatch_seal_outcome(stream_id, outcome);
             }

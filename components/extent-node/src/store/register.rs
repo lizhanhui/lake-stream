@@ -193,7 +193,7 @@ impl ExtentNodeStore {
                     )
                 });
                 if let Some(owned) = guard.finish() {
-                    let seals = self.drain_follower_jobs_on_stream(owned).await;
+                    let seals = self.drain_follower_jobs_on_stream(owned);
                     for outcome in &seals {
                         self.dispatch_seal_outcome(stream.id, outcome);
                     }

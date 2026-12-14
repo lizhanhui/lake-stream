@@ -319,7 +319,7 @@ impl ExtentNodeStore {
                 let outcome = leader
                     .with_state_mut(|state| self.seal_and_create_on_stream(&stream, state, reason));
                 if leader.release_own_slots() {
-                    let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+                    let batch_seals = self.drain_follower_jobs_on_stream(leader);
                     for outcome in &batch_seals {
                         self.dispatch_seal_outcome(stream_id, outcome);
                     }
@@ -336,7 +336,7 @@ impl ExtentNodeStore {
                     );
                 }
             } else if let Some(leader) = leader_opt {
-                let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+                let batch_seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -360,7 +360,7 @@ impl ExtentNodeStore {
                     _ => ExtentId(0),
                 };
                 if leader.release_own_slots() {
-                    let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+                    let batch_seals = self.drain_follower_jobs_on_stream(leader);
                     for outcome in &batch_seals {
                         self.dispatch_seal_outcome(stream_id, outcome);
                     }
@@ -453,7 +453,7 @@ impl ExtentNodeStore {
             });
 
             if leader.release_own_slots() {
-                let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+                let batch_seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &batch_seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -467,14 +467,14 @@ impl ExtentNodeStore {
 
         // ── Normal path: drain followers if any arrived ──
         if let Some(leader) = leader_opt {
-            self.finish_and_drain(stream_id, leader).await;
+            self.finish_and_drain(stream_id, leader);
         }
 
         own_result
     }
 
-    async fn finish_and_drain(&self, stream_id: StreamId, leader: OwnedLeaderGuard) {
-        let batch_seals = self.drain_follower_jobs_on_stream(leader).await;
+    fn finish_and_drain(&self, stream_id: StreamId, leader: OwnedLeaderGuard) {
+        let batch_seals = self.drain_follower_jobs_on_stream(leader);
         for outcome in &batch_seals {
             self.dispatch_seal_outcome(stream_id, outcome);
         }

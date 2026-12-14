@@ -103,7 +103,7 @@ impl ExtentNodeStore {
         };
 
         if let Some(leader) = drain_leader {
-            let seals = self.drain_follower_jobs_on_stream(leader).await;
+            let seals = self.drain_follower_jobs_on_stream(leader);
             for outcome in &seals {
                 self.dispatch_seal_outcome(stream_id, outcome);
             }
@@ -237,7 +237,7 @@ impl ExtentNodeStore {
 
         match step {
             Step::Inline(resp, Some(leader)) => {
-                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -420,7 +420,7 @@ impl ExtentNodeStore {
 
         match step {
             Step::Inline(resp, Some(leader)) => {
-                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -606,7 +606,7 @@ impl ExtentNodeStore {
 
         match step {
             Step::Inline(resp, Some(leader)) => {
-                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
@@ -782,7 +782,7 @@ impl ExtentNodeStore {
         };
 
         if let Some(leader) = drain_leader {
-            let seals = self.drain_follower_jobs_on_stream(leader).await;
+            let seals = self.drain_follower_jobs_on_stream(leader);
             for outcome in &seals {
                 self.dispatch_seal_outcome(stream_id, outcome);
             }
@@ -927,7 +927,7 @@ impl ExtentNodeStore {
 
         match step {
             Step::Inline(resp, Some(leader)) => {
-                let seals = self.drain_follower_jobs_on_stream(leader).await;
+                let seals = self.drain_follower_jobs_on_stream(leader);
                 for outcome in &seals {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }

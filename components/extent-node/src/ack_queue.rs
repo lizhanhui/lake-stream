@@ -178,9 +178,7 @@ impl<'a> DrainerGuard<'a> {
         // drainer can enter during this window. If piggybacked work remains,
         // the counter never hits 0 and the flag is restored before return.
         #[cfg(debug_assertions)]
-        self.queue
-            .consumer_borrowed
-            .store(false, Ordering::Release);
+        self.queue.consumer_borrowed.store(false, Ordering::Release);
         let prev = self
             .queue
             .drainer_in_flight
@@ -190,12 +188,12 @@ impl<'a> DrainerGuard<'a> {
             self.claimed = 0;
             None
         } else {
+            self.claimed = remaining;
             #[cfg(debug_assertions)]
             {
                 let already = self.queue.consumer_borrowed.swap(true, Ordering::AcqRel);
                 debug_assert!(!already, "AckQueue consumer double-borrowed");
             }
-            self.claimed = remaining;
             if self.is_watermark {
                 self.queue
                     .active_drainer_is_watermark

@@ -71,9 +71,12 @@ def _relax_v311_connect_timeout(timeout_s: float) -> None:
             "Paho v311 Client.connect() no longer sets a 0.5s socket timeout"
         )
     src = src.replace(old, f"self.sock.settimeout({timeout_s})", 1)
+    # Compile inside a `class Client:` block so Python applies the same
+    # `__receiver` -> `_Client__receiver` name mangling as the original method.
+    wrapped = "class Client:\n" + textwrap.indent(src, "    ")
     ns = dict(v311.__dict__)
-    exec(src, ns)
-    v311.Client.connect = ns["connect"]
+    exec(wrapped, ns)
+    v311.Client.connect = ns["Client"].connect
 
 
 def build_v311_suite(host: str, port: int) -> unittest.TestSuite:
