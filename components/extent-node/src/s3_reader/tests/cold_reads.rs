@@ -15,7 +15,7 @@ use crate::s3_codec::{
 use crate::s3_reader::{S3ReadCache, S3TimestampLookup, TAIL_FOOTER_PREFETCH_BYTES};
 use crate::stream::EvictedExtentMeta;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_extent_cold_read_hydrates_from_single_suffix_get_all_compressions() {
     for comp in [Compression::None, Compression::Zstd, Compression::Lz4] {
         let mut ext = ExtentWriter::with_capacity(ExtentId(7), Offset(100), 64 * 1024, Epoch(1));
@@ -68,7 +68,7 @@ async fn small_extent_cold_read_hydrates_from_single_suffix_get_all_compressions
 
 // ── T-4: Cold lookup_timestamp on small extent = 1 S3 call total ────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(4), Offset(10), 64 * 1024, Epoch(1));
     for i in 0..80u64 {
@@ -113,7 +113,7 @@ async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
 
 // ── T-5: Warm footer read on uncached block = 1 S3 call ─────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(3), Offset(0), 512 * 1024, Epoch(1));
     for i in 0..300u32 {
@@ -160,7 +160,7 @@ async fn warm_footer_read_on_uncached_block_takes_one_s3_call() {
 
 // ── T-6: Exact index overflow fallback range verification ───────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(5), Offset(50), 256 * 1024, Epoch(1));
     for i in 0..200u64 {
@@ -377,7 +377,7 @@ async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
 
 // ── T-9 & T-10: Wire-byte cap and coalesced range split ─────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_extent_respects_wire_byte_cap_and_coalesced_split() {
     // 10 blocks of ~10 KiB each (~100 KiB > 64 KiB suffix prefetch).
     let mut ext = ExtentWriter::with_capacity(ExtentId(8), Offset(0), 256 * 1024, Epoch(1));
@@ -445,7 +445,7 @@ async fn read_extent_respects_wire_byte_cap_and_coalesced_split() {
 
 // ── T-11: Footer cache evicts by byte budget ────────────────────────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn footer_cache_evicts_by_byte_budget() {
     let mut objects = HashMap::new();
     let mut keys = Vec::new();
@@ -499,7 +499,7 @@ async fn footer_cache_evicts_by_byte_budget() {
 
 // ── ISSUE-4: Corrupted block record count mismatch rejected on read ─────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupted_block_record_count_mismatch_is_rejected_by_reader() {
     // Craft a valid-CRC SST where block 0 actually contains 2 records,
     // while OffsetIndexBlock claims block 0 has 3 records (next rel_offset = 3).
@@ -580,7 +580,7 @@ async fn corrupted_block_record_count_mismatch_is_rejected_by_reader() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_1mib_records_round_trip_zstd_and_lz4() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 10 * 1024 * 1024, Epoch(0));
     let one_mib = Bytes::from(vec![0xABu8; 1024 * 1024]);

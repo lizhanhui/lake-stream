@@ -19,7 +19,7 @@ use crate::support;
 /// End-to-end test covering MQTT `SUBSCRIBE` semantics, `append_batch` duplicate-ms
 /// resolution, `StreamRecord` reads, epoch-bump monotonic timestamp floor under
 /// simulated clock skew, and `trim_offset` retention clamping.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
     support::init_logging("warn");
@@ -250,7 +250,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
 /// CRB-001 regression: `ClusterClient::read_bytes` must strictly enforce `max_bytes`
 /// when crossing extent boundaries once at least 1 entry has been collected, while
 /// still guaranteeing progress (`emitted == 0`) when the first entry alone exceeds `max_bytes`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn read_bytes_respects_max_bytes_across_extents() {
     support::init_logging("warn");

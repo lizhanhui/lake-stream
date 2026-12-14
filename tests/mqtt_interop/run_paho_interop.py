@@ -50,9 +50,39 @@ def _relax_read_timeout(mqtt_mod, timeout_s: float) -> None:
     mqtt_mod.getPacket = ns["getPacket"]
 
 
+def _relax_v311_connect_timeout(timeout_s: float) -> None:
+    """Raise v3.1.1 `Client.connect`'s hard-coded 0.5s socket timeout.
+
+    CONNACK waits on a MySQL session-lease transaction. On a loaded CI runner
+    that regularly exceeds 0.5s (`will_message_test` then dies with
+    `TimeoutError`). Same class of miss already patched for the v5 `getPacket`
+    0.3s timeout. `socket.socket.settimeout` cannot be wrapped, so splice the
+    deadline into a copy of the upstream method.
+    """
+    import inspect
+    import textwrap
+
+    import mqtt.clients.V311.main as v311
+
+    src = textwrap.dedent(inspect.getsource(v311.Client.connect))
+    old = "self.sock.settimeout(.5)"
+    if old not in src:
+        raise RuntimeError(
+            "Paho v311 Client.connect() no longer sets a 0.5s socket timeout"
+        )
+    src = src.replace(old, f"self.sock.settimeout({timeout_s})", 1)
+    # Compile inside a `class Client:` block so Python applies the same
+    # `__receiver` -> `_Client__receiver` name mangling as the original method.
+    wrapped = "class Client:\n" + textwrap.indent(src, "    ")
+    ns = dict(v311.__dict__)
+    exec(wrapped, ns)
+    v311.Client.connect = ns["Client"].connect
+
+
 def build_v311_suite(host: str, port: int) -> unittest.TestSuite:
     import client_test
 
+    _relax_v311_connect_timeout(2.0)
     client_test.host = host
     client_test.port = port
     client_test.topics = ("TopicA", "TopicA/B", "Topic/C", "TopicA/C", "/TopicA")

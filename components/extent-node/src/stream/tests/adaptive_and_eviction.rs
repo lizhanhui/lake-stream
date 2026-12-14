@@ -413,7 +413,7 @@ fn primary_seal_and_create_next_evicts_and_recycles_immediately() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_standby_prealloc_warms_extent_pool_off_lock() {
     let stream = Stream::new(StreamId(99));
     stream.set_max_extents(4);
@@ -441,7 +441,7 @@ async fn async_standby_prealloc_warms_extent_pool_off_lock() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heuristic_extent_pool_activates_only_at_max_capacity_and_drains_on_shrink() {
     // Without explicit `enable_extent_pool`, a stream follows the 3-stage heuristic:
     //   1. Small initial extent (min=1024): NO standby pool allocated.

@@ -106,7 +106,7 @@ async fn append_messages(
     success
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn client_recovers_after_primary_killed() {
     support::init_logging("info");
@@ -279,7 +279,7 @@ async fn client_recovers_after_primary_killed() {
     sm.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn client_recovers_after_secondary_killed() {
     support::init_logging("info");

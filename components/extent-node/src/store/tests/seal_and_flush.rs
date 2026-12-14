@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_corrects_higher_offset() {
     // C13: SealExtentNodeCommit with a lower end_offset than local seal
     // should correct the seal point downward.
@@ -53,7 +53,7 @@ async fn seal_commit_corrects_higher_offset() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_seals_active_extent() {
     // C14: SealExtentNodeCommit on an Active extent should seal it.
     let store = ExtentNodeStore::new();
@@ -95,7 +95,7 @@ async fn seal_commit_seals_active_extent() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_noop_lower_offset() {
     // C15: SealExtentNodeCommit with end_offset > local seal → no-op
     // (correct_seal_offset only corrects downward).
@@ -140,7 +140,7 @@ async fn seal_commit_noop_lower_offset() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_unknown_stream() {
     // C16: SealExtentNodeCommit for a non-existent stream → no panic.
     let store = ExtentNodeStore::new();
@@ -172,7 +172,7 @@ async fn seal_commit_unknown_stream() {
 /// Concurrent ForwardInitExtent and Forward for the same new extent must not
 /// create duplicate extents. The atomic register_extent_if_absent guarantees a
 /// single extent exists at the wire start_offset.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_init_and_forward_concurrent_create_single_extent() {
     use common::types::StorageClass;
 
@@ -248,7 +248,7 @@ async fn forward_init_and_forward_concurrent_create_single_extent() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_predecessor_payload_includes_state_byte() {
     use common::types::ExtentState;
 
@@ -300,7 +300,7 @@ async fn seal_predecessor_payload_includes_state_byte() {
     assert_eq!(preds[0].state, ExtentState::Immutable);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_stream_does_not_flush_on_sm_seal() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);
@@ -359,7 +359,7 @@ async fn memory_stream_does_not_flush_on_sm_seal() {
     assert!(flush_rx.try_recv().is_err());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_append_returns_error_promptly_without_hanging() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(99);
@@ -411,7 +411,7 @@ async fn oversized_append_returns_error_promptly_without_hanging() {
     assert!(resp.is_error_response());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconcile_unflushed_extents_recovers_dropped_flush() {
     let mut store = ExtentNodeStore::new();
     // Capacity 1 channel that we pre-fill to simulate backpressure.
@@ -500,7 +500,7 @@ async fn reconcile_unflushed_extents_recovers_dropped_flush() {
     assert_eq!(recovered.extent_id, ExtentId(1));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_seals_predecessor_on_successor_forward_init() {
     use common::types::ExtentState;
 
@@ -558,7 +558,7 @@ async fn secondary_seals_predecessor_on_successor_forward_init() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
     let mut store = ExtentNodeStore::new();
     // Allow 4096 bytes total — enough for 1 extent (cache=0 so no pool), not 2.
@@ -629,7 +629,7 @@ async fn memory_budget_rejects_excess_register_and_autonomous_rollover() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_tick_triggers_time_based_flush_for_s3_stream() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(16);

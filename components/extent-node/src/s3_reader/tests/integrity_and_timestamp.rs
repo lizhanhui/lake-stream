@@ -13,7 +13,7 @@ use crate::s3_codec::{
 };
 use crate::s3_reader::{RangeFetcher, S3ReadCache, S3TimestampLookup, TAIL_FOOTER_PREFETCH_BYTES};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupted_block_or_footer_or_truncated_object_is_rejected() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(2), Offset(0), 64 * 1024, Epoch(0));
     for i in 0..10u32 {
@@ -73,7 +73,7 @@ async fn corrupted_block_or_footer_or_truncated_object_is_rejected() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn byte_bounded_cache_and_single_flight_dedup_for_footers_and_blocks() {
     let mut ext = ExtentWriter::with_capacity(ExtentId(5), Offset(0), 256 * 1024, Epoch(0));
     let payload = Bytes::from(vec![b'X'; 512]);
@@ -285,7 +285,7 @@ async fn single_flight_no_lost_wakeup_on_success_failure_and_cancellation() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_keys_isolate_distinct_s3_keys_and_reject_stream_id_mismatch() {
     let mut ext_a = ExtentWriter::with_capacity(ExtentId(1), Offset(0), 64 * 1024, Epoch(0));
     ext_a
@@ -343,7 +343,7 @@ async fn cache_keys_isolate_distinct_s3_keys_and_reject_stream_id_mismatch() {
 
 // ── T-12 included: shortcuts, gap skip, duplicates, trim & max_offset ───
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     // Build an extent > 64 KiB with 4 Data Blocks:
     // Block 0: seq 0..30   -> ts = 10_000 ..= 10_140 (duplicate pairs)
@@ -488,7 +488,7 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     assert_eq!(fetcher.calls.load(Ordering::Relaxed), calls_before);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     // Multi-block S3 extent with variable-stride Kafka-like RecordBatches and
     // out-of-order CreateTime timestamps across blocks.
@@ -595,7 +595,7 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
 }
 
 /// RB-001 S3 regression: out-of-order `CreateTime` timestamp lookup with block-aligned `min_offset` bounds S3 fetches.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() {
     // RB-001 S3 regression: 10 x 256-byte entries, timestamps [5000, 1000 x7, 3000, 1000],
     // encoded with block_size = 512 -> 5 blocks with anchors [0, 2, 4, 6, 8] and per-block

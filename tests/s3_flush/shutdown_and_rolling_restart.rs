@@ -26,7 +26,7 @@ use crate::support;
 
 // ─── Test 6: Graceful SIGTERM shutdown drains sealed S3 flushes before exit ─
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
     support::init_logging("info");
@@ -116,7 +116,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
 // ─── Test 8: Graceful stop disconnects immediately (<1s) while slow S3 upload drains RF=1 active extent (CARBON-004) ─
 
 /// CARBON-004 regression: graceful `ExtentNode::stop()` disconnects immediately (<1s) while flushing RF=1 active S3 extents.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent() {
     support::init_logging("info");
@@ -354,7 +354,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
 // ─── Test 10: Rolling restart across 3 ExtentNodes gated by /readyz (CARBON-009) ─
 
 /// CARBON-009 regression: 3-node rolling restart gated by `/readyz` preserves 100% of RF=2 S3 writes.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> (u16, String) {

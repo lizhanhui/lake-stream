@@ -22,7 +22,7 @@ use tokio_util::codec::Framed;
 
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unready_successor_hidden_until_registered_and_recovered() {
     support::init_logging("warn");
@@ -288,7 +288,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     en2.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already_ready() {
     // Deterministic regression test for the concurrent seal + RegisterExtent race:
@@ -543,7 +543,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
 /// `RegisterFailed` (crashed claim owner) and one abandoned in `Registering`
 /// (expired lease) are both driven to `Ready` by the reconciler path taken
 /// on a stale seal, with the full timeline visible in the event log.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
     use stream_manager::metadata::{ActivationState, Phase2State, TransitionAxis, TransitionKind};
@@ -813,7 +813,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
 /// `Committed` (by the heartbeat sweep). Superseded activation is terminal,
 /// so without an explicit Phase 2 drive for that outcome the row would stay
 /// `Pending` forever.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn superseded_transition_phase2_eventually_commits_via_sweep() {
     use stream_manager::metadata::{ActivationState, Phase2State};
@@ -960,7 +960,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
 /// invalidate an in-flight registration claim (activation version unchanged)
 /// nor refresh the registration lease timestamp. Registration errors are
 /// bounded to the `last_error` column width instead of failing the CAS.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     use stream_manager::metadata::{ActivationState, Phase2State};
@@ -1099,7 +1099,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
 /// `fail_activation` reset `lease_updated_at`, causing `grace_expired` to stay
 /// false on every short heartbeat tick and livelocking forever). Also verifies
 /// that `Superseded` and `Ready` pending Phase 2 rows commit promptly.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interval() {
     use stream_manager::metadata::{ActivationState, Phase2State};

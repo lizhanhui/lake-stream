@@ -171,6 +171,14 @@ impl<'a> DrainerGuard<'a> {
                 .active_drainer_is_watermark
                 .store(false, Ordering::Release);
         }
+        // Clear the debug borrow flag BEFORE publishing `in_flight == 0`.
+        // Doing it after `fetch_sub` lets another worker CAS `0 -> 1` while the
+        // flag is still set and panic with "AckQueue consumer double-borrowed".
+        // `in_flight` stays above 0 until the `fetch_sub` below, so no other
+        // drainer can enter during this window. If piggybacked work remains,
+        // the counter never hits 0 and the flag is restored before return.
+        #[cfg(debug_assertions)]
+        self.queue.consumer_borrowed.store(false, Ordering::Release);
         let prev = self
             .queue
             .drainer_in_flight
@@ -178,11 +186,14 @@ impl<'a> DrainerGuard<'a> {
         let remaining = prev - self.claimed;
         if remaining == 0 {
             self.claimed = 0;
-            #[cfg(debug_assertions)]
-            self.queue.consumer_borrowed.store(false, Ordering::Release);
             None
         } else {
             self.claimed = remaining;
+            #[cfg(debug_assertions)]
+            {
+                let already = self.queue.consumer_borrowed.swap(true, Ordering::AcqRel);
+                debug_assert!(!already, "AckQueue consumer double-borrowed");
+            }
             if self.is_watermark {
                 self.queue
                     .active_drainer_is_watermark

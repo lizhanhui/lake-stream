@@ -1,7 +1,7 @@
 use super::*;
 
 /// R2-2 regression: shutdown flush promotion still recovers an older RF=1 epoch after a newer `RegisterExtent` arrives.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_extent() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, _flush_rx) = tokio::sync::mpsc::channel(8);
@@ -143,7 +143,7 @@ async fn shutdown_promotion_recovers_older_rf1_epoch_after_newer_register_extent
 }
 
 /// R2-3 & R2-4 regression: shutdown awaits backpressure on tiny update/flush queues instead of dropping notifications.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_delivers_updates_and_flushes_with_backpressure_on_tiny_queues() {
     let mut store = ExtentNodeStore::new();
     // Deliberately tiny capacity-1 channels to prove awaited backpressure never drops!
@@ -263,7 +263,7 @@ async fn shutdown_delivers_updates_and_flushes_with_backpressure_on_tiny_queues(
 }
 
 /// CRB-003 regression: `AppendBatch` rejects an oversized entry atomically without partial commit or extent rollover.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_batch_rejects_oversized_entry_without_partial_commit_or_rollover() {
     use crate::extent::encode_entry_header;
 
@@ -345,7 +345,7 @@ async fn append_batch_rejects_oversized_entry_without_partial_commit_or_rollover
 /// Regression test for `KB-001`: On an RF=2 Primary, local appends must remain invisible to
 /// `Read` and `QueryOffset` (returning `high_watermark = 0` and 0 entries) until a Secondary
 /// `Watermark` advances the quorum-committed frontier in `AckQueue`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_watermark() {
     let store = Arc::new(ExtentNodeStore::new());
     let stream_id = StreamId(777);
@@ -562,7 +562,7 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
 /// Regression test for `KBC-002`: `QueryOffset { require_active_primary: true }` returns
 /// `NotPrimary` on both a Secondary replica and a sealed former Primary, and `ReadResp` reports
 /// `is_active_primary = false` once an extent is sealed so brokers invalidate stale caches.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_offset_require_active_primary_rejects_secondary_and_sealed_primary() {
     let store = Arc::new(ExtentNodeStore::new());
     let stream_id = StreamId(778);

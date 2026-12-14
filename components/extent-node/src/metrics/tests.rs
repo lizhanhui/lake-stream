@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collect_and_serve_prometheus_metrics_endpoint() {
     let mut store = ExtentNodeStore::new();
     store.set_max_memory_bytes(64 * 1024 * 1024);

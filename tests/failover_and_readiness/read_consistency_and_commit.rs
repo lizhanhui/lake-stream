@@ -21,7 +21,7 @@ use tokio_util::codec::Framed;
 use crate::support;
 
 /// ISSUE5-001 regression: `ClusterClient::read` clamps lowered extents before Phase 2 Commit and heartbeat checker retries pending commits.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn clamped_reads_and_retried_phase2_commit() {
     // End-to-end regression test for ISSUE5-001:
@@ -253,7 +253,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
 }
 
 /// CARBON-002 regression: `ClusterClient::read` skips quarantined and lagging Secondaries across RF=2 and RF=3.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     // End-to-end regression test for CARBON-002:

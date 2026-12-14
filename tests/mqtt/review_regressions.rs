@@ -35,7 +35,7 @@ fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
 
 /// Covers MQTT-002 (stale incarnation rejection) and MQTT-003 (failed SQL route checkpoint retry
 /// + verified anti-entropy snapshot resync without installing stale checkpoints as truth).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn stale_incarnation_and_route_checkpoint_failure_resync() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -129,7 +129,7 @@ async fn stale_incarnation_and_route_checkpoint_failure_resync() {
 
 /// Covers MQTT-005 (credential rejection before lease) and MQTT-006 (v5 `no_local` + client
 /// `receive_maximum = 1` outbound flow control).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -293,7 +293,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
 
 /// Covers MQTT-007 (Kafka Produce `UnknownStream` retry after topic delete/recreate wakes MQTT
 /// on `fresh_sid`, not the deleted stream id).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn kafka_produce_stream_recreate_retry_wakes_mqtt() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -385,7 +385,7 @@ async fn kafka_produce_stream_recreate_retry_wakes_mqtt() {
 /// Covers MQTT-008 (large Will cleanup on lease replace), MQTT-009 (QoS 2 dedup marker insert
 /// failure does not double-append and retain is not stored on failed publish), and MQTT-010
 /// (two persistent filters sharing one generalized ATG stream do not rewind the shared cursor).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     // Threshold [100, 0]: depth 1 generalizes immediately so `shared/dev-1/t` and `shared/dev-2/t`
@@ -659,7 +659,7 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
 
 /// Covers MQTT-004: a full subscriber delivery channel applies backpressure on QoS 1/2 instead
 /// of silently dropping after marking the offset seen.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn full_delivery_channel_applies_qos1_backpressure_without_drop() {
     let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
@@ -731,7 +731,7 @@ async fn full_delivery_channel_applies_qos1_backpressure_without_drop() {
 /// MQTT-013 (session_epoch fencing across all child-table writes + GREATEST filter floors),
 /// MQTT-014 (0->1->0->1 route churn reconciled from authoritative refcounts before flush), and
 /// MQTT-015 (overlong client_id / topic / filter rejected with MQTT reason codes before SQL).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn mqtt_metadata_review_regressions_011_through_015() {
     use common::types::StreamId;

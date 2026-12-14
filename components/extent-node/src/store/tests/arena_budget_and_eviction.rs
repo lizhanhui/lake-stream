@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flush() {
     // Regression test for ISSUE5-001:
     // 1. Once epoch 0 is sealed, reconcile_unflushed_extents MUST NOT enqueue
@@ -112,7 +112,7 @@ async fn sealed_epoch_stops_autonomous_primary_flushes_and_allows_sm_commit_flus
     assert_eq!(req.end_offset, 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() {
     // Pillar 1 + Pillar 3 invariant:
     // 1. On RF=2 ExtentFull rollover, successor E2 opens immediately so writes never stall.
@@ -251,7 +251,7 @@ async fn rf2_rollover_opens_successor_immediately_and_gates_seal_until_quorum() 
     assert_eq!(flush_req.end_offset, 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_flushed_returns_ack_frame() {
     let store = ExtentNodeStore::new();
     let sid = StreamId(731);
@@ -285,7 +285,7 @@ async fn forward_flushed_returns_ack_frame() {
 }
 
 /// CARBON-001 regression: extent progress/report respects write quorum and Phase 2 commit prunes superseded extents.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_and_report_respect_quorum_and_commit_prunes_superseded() {
     let mut store = ExtentNodeStore::new();
     store.set_max_memory_bytes(64 * 1024);
@@ -488,7 +488,7 @@ async fn progress_and_report_respect_quorum_and_commit_prunes_superseded() {
 }
 
 /// CARBON-002 regression: incomplete sealed and quarantined active Secondary reads return an error so clients fail over.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incomplete_sealed_and_quarantined_active_secondary_reads_error() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(733);

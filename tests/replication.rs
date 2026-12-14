@@ -112,7 +112,7 @@ async fn register_extent_with_timestamp_type(
 }
 
 /// Test RF=2: Primary broadcasts to 1 Secondary and waits for quorum watermark before ACK.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_replication_rf2() {
     support::init_logging("warn");
     let (primary_addr, _primary_store) = start_extent_node().await;
@@ -181,7 +181,7 @@ async fn broadcast_replication_rf2() {
 }
 
 /// Test RF=3: Primary broadcasts to 2 Secondaries in parallel (quorum = 1 of 2 secondaries).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_replication_rf3() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
@@ -245,7 +245,7 @@ async fn broadcast_replication_rf3() {
 }
 
 /// Test that multiple streams sharing the same downstream secondary remain isolated.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_stream_shared_downstream() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
@@ -323,7 +323,7 @@ async fn multi_stream_shared_downstream() {
 }
 
 /// Test RF=1: Primary is standalone and ACKs immediately without secondaries.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_replication_rf1_immediate_ack() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
@@ -354,7 +354,7 @@ async fn broadcast_replication_rf1_immediate_ack() {
 
 /// Test explicit `append_batch` AND concurrent pipelined single `append()` auto-coalescing
 /// over RF=2 broadcast replication (`AppendBatch` -> `ForwardBatch` -> `Watermark` -> `AppendBatchAck`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_batch_and_auto_coalescing_rf2() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
@@ -428,7 +428,7 @@ async fn append_batch_and_auto_coalescing_rf2() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn variable_stride_record_batch_and_create_time_rf2() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
@@ -656,7 +656,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;

@@ -86,7 +86,7 @@ fn scram_client_final(
     (client_final, expected_v)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn v311_and_v5_normative_errors_flow_control_will_expiry_inflight_and_nolocal() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -565,7 +565,7 @@ async fn v311_and_v5_normative_errors_flow_control_will_expiry_inflight_and_nolo
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_and_shared_hydration()
  {
@@ -989,7 +989,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
     cluster.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn mqtt_tls_mtls_websocket_and_wss_transports() {
     let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;

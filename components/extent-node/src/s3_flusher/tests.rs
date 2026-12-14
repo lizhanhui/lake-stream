@@ -59,7 +59,7 @@ fn setup_store_with_sealed_extent(
     (store, update_rx)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_drains_in_flight_and_queued_flushes() {
     let (store, mut update_rx) = setup_store_with_sealed_extent(StreamId(1), ExtentId(1));
     // Add a second sealed extent on the same stream.
@@ -137,7 +137,7 @@ async fn shutdown_drains_in_flight_and_queued_flushes() {
     assert_eq!(flushed_ids, vec![ExtentId(1), ExtentId(2)]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_respects_grace_timeout_when_s3_fails() {
     let (store, _update_rx) = setup_store_with_sealed_extent(StreamId(7), ExtentId(1));
     let uploader = Arc::new(MockUploader {
@@ -186,7 +186,7 @@ async fn shutdown_respects_grace_timeout_when_s3_fails() {
     assert!(uploader.uploaded_keys.lock().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_flushes_run_in_parallel() {
     let mut store = ExtentNodeStore::new();
     let (update_tx, mut update_rx) = mpsc::channel(16);
@@ -254,7 +254,7 @@ async fn concurrent_flushes_run_in_parallel() {
 }
 
 /// CARBON-008 regression: a hung S3 uploader times out the attempt and retries to completion.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hung_uploader_times_out_attempt_and_retries_to_success() {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -347,7 +347,7 @@ async fn hung_uploader_times_out_attempt_and_retries_to_success() {
 /// CARBON-016: Repeated `FlushRequest`s for a lagging partial replica
 /// (`actual_end_offset < req.end_offset`) must upload the partial S3 object
 /// at most once instead of re-encoding and re-PUTting on every SM scan.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_dr_upload_deduplicated_across_repeated_flush_requests() {
     let (store, mut update_rx) = setup_store_with_sealed_extent(StreamId(91), ExtentId(1));
     let uploader = Arc::new(MockUploader {

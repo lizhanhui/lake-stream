@@ -29,7 +29,7 @@ use crate::support;
 ///    return exactly one `Healed` and one `SkippedStaleEpoch` (with SM
 ///    `replica_heals_ok_total` incremented once and `replica_heals_skipped_total`
 ///    incremented once).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent_heal_counts_once()
 {
@@ -208,7 +208,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
 /// quarantining both `s3` and `s4` must be detected and healed in a single
 /// epoch bump (`Epoch(1) -> Epoch(2)`), preserving the Primary and restoring
 /// replication to all 5 replicas.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
     let sm_cfg = StreamManagerConfig {
@@ -345,7 +345,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
 ///    data loss.
 /// 2. On `N = 2, RF = 2` (no spare node), `HealReplica` for a dead/unreachable
 ///    Secondary returns `SkippedNoSpare` without thrashing or bumping the epoch.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
     let _ = env_logger::try_init();
@@ -495,7 +495,7 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
 /// Waking `heartbeat_checker` immediately when `handle_connect` observes a new
 /// `incarnation_id` recovers fast in-place Secondary restarts (`A3`) without
 /// waiting for `heartbeat_check_interval_ms`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
     let _ = env_logger::try_init();

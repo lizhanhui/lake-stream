@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 use crate::ack_queue::PendingAck;
+use crate::extent::ENTRY_HEADER_SIZE;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::store::{AppendJob, ExtentNodeStore, ReplicaInfo, StreamJob, StreamOps};
 use crate::stream::{
@@ -38,7 +39,7 @@ impl ExtentNodeStore {
             Ok(mut guard) => {
                 let result = guard.with_state_mut(exec_inline);
                 if let Some(owned) = guard.finish() {
-                    let seals = self.drain_follower_jobs_on_stream(owned).await;
+                    let seals = self.drain_follower_jobs_on_stream(owned);
                     for outcome in &seals {
                         self.dispatch_seal_outcome(stream.id, outcome);
                     }
@@ -67,7 +68,7 @@ impl ExtentNodeStore {
             Some(s) => {
                 if s.in_flight().load(Ordering::Acquire) > 0 {
                     let owned = OwnedLeaderGuard::from_existing_for_test(s);
-                    return self.drain_follower_jobs_on_stream(owned).await;
+                    return self.drain_follower_jobs_on_stream(owned);
                 }
                 SmallVec::new()
             }
@@ -80,7 +81,7 @@ impl ExtentNodeStore {
     ///
     /// Drains `admin_rx` BEFORE `job_rx` on every iteration so fencing/sealing ops
     /// take effect immediately without waiting behind queued data jobs.
-    pub(crate) async fn drain_follower_jobs_on_stream(
+    pub(crate) fn drain_follower_jobs_on_stream(
         &self,
         mut leader: OwnedLeaderGuard,
     ) -> SmallVec<[SealOutcome; 1]> {
@@ -92,6 +93,7 @@ impl ExtentNodeStore {
             // ── Phase 1: Drain priority admin ops and FIFO data jobs ──
             let mut admin_batch: SmallVec<[StreamOps; 2]> = SmallVec::new();
             let mut jobs: Vec<StreamJob> = Vec::new();
+            let mut spins = 0u32;
             loop {
                 while let Ok(op) = stream.admin_rx().try_recv() {
                     admin_batch.push(op);
@@ -102,9 +104,16 @@ impl ExtentNodeStore {
                 if !admin_batch.is_empty() || !jobs.is_empty() {
                     break;
                 }
-                // Follower incremented in_flight but hasn't pushed to admin_tx/job_tx yet.
+                // Follower reserved a slot (`in_flight`) but has not pushed yet.
+                // Stay on this worker and retry; yield the OS thread if the
+                // follower was preempted so we never starve it.
                 if stream.in_flight().load(Ordering::Acquire) > 0 {
-                    tokio::task::yield_now().await;
+                    spins = spins.saturating_add(1);
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                 } else {
                     leader.disarm_idle();
                     return notifications;
@@ -187,7 +196,7 @@ impl ExtentNodeStore {
                 if job.entry_count == 0 && job.offset_span > 0 {
                     const MAX_COALESCED_RUN_WIRE_BYTES: usize = 8 * 1024 * 1024;
                     const MAX_COALESCED_RUN_JOBS: usize = 1024;
-                    const PER_ENTRY_WIRE_OVERHEAD: usize = crate::extent::ENTRY_HEADER_SIZE + 32;
+                    const PER_ENTRY_WIRE_OVERHEAD: usize = ENTRY_HEADER_SIZE + 32;
 
                     let run_epoch = job.epoch;
                     let mut run_wire_bytes =
@@ -601,9 +610,7 @@ impl ExtentNodeStore {
                 }
             }
 
-            if max_cap > 0
-                && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
-            {
+            if max_cap > 0 && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize {
                 deferred_events.push(DeferredJobEvent::Error {
                     job_idx,
                     frame: Box::new(Frame::append_ack_error(
@@ -695,8 +702,7 @@ impl ExtentNodeStore {
         if !is_standalone && !committed.is_empty() {
             let first_bp = committed[0].byte_pos;
             let last = committed.last().unwrap();
-            let end_bp =
-                last.byte_pos + crate::extent::ENTRY_HEADER_SIZE as u64 + last.payload_len as u64;
+            let end_bp = last.byte_pos + ENTRY_HEADER_SIZE as u64 + last.payload_len as u64;
             batch_arena_slice = Some(writer.committed_slice(first_bp, end_bp));
         }
 

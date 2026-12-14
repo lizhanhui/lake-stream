@@ -50,7 +50,7 @@ fn connect_v5_creds(client_id: &str, username: Option<&str>, password: Option<&[
 /// - Valid credentials succeed and obtain a live session.
 /// - Invalid credentials and disallowed anonymous connections receive `0x87 NOT_AUTHORIZED`
 ///   BEFORE kicking the existing live session, and emit `AuditOutcome::Denied` audit events.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn mqtt_static_user_auth_allows_valid_and_preserves_live_session_on_bad_creds() {
     let audit = Arc::new(MemoryAuditSink::new());
@@ -123,7 +123,7 @@ async fn mqtt_static_user_auth_allows_valid_and_preserves_live_session_on_bad_cr
 ///   and Kafka `Produce`/`Fetch` on `home.room.23`.
 /// - Multi-topic Kafka `Produce` & `Fetch` return `TOPIC_AUTHORIZATION_FAILED (29)` for the
 ///   denied topic while succeeding on `home.room.24` in the exact same request.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cross_protocol_acl_and_partial_kafka_authz_with_audit_events() {
     let audit = Arc::new(MemoryAuditSink::new());

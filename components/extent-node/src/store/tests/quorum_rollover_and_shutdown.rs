@@ -1,7 +1,7 @@
 use super::*;
 
 /// CARBON-003 regression: a TTL-evicted Secondary handles resumed rollover and higher-extent sealing cleanly.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal() {
     use std::time::Duration;
 
@@ -259,7 +259,7 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
 }
 
 /// CARBON-004 regression: shutdown seals only non-empty standalone S3 active extents for durability.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_seals_only_non_empty_standalone_s3_active_extents() {
     let mut store = ExtentNodeStore::new();
     let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(16);
@@ -396,7 +396,7 @@ async fn shutdown_seals_only_non_empty_standalone_s3_active_extents() {
 }
 
 /// CARBON-005 regression: `SealExtentNodeCommit` surfaces full `flush_tx` backpressure and recovers via retry and reconciler.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_commit_fails_on_full_flush_tx_and_recovers_via_retry_and_reconciler() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel(1);

@@ -24,7 +24,7 @@ use tokio_util::codec::Framed;
 use crate::helpers::assert_disjoint_monotonic_extents;
 use crate::support;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     // Deterministic end-to-end regression test for ISSUE4-001, ISSUE4-002, ISSUE4-003:
@@ -428,7 +428,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
 }
 
 /// CARBON-001 / OPUS-001 regression: fallback seal prunes phantom successor extents across killed, restarted, and slow Primaries.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow_primary() {
     // Deterministic end-to-end regression test for CARBON-001 / OPUS-001 across

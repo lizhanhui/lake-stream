@@ -23,7 +23,7 @@ use crate::support;
 
 // ─── Test 4: Stateless cold S3 read after all original replicas are replaced ─
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cold_read_succeeds_after_all_original_replicas_replaced() {
     support::init_logging("info");
@@ -136,7 +136,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
 
 // ─── Test 5: Stateless cold S3 read after same-address EN restart ───────────
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cold_read_succeeds_after_same_address_en_restart() {
     support::init_logging("info");
@@ -252,7 +252,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
 // ─── Test 7: Idle S3 stream recovers after TimeBasedFlush + TTL eviction (CARBON-003) ─
 
 /// CARBON-003 regression: idle RF=2 and RF=3 S3 streams recover cleanly after `TimeBasedFlush` and TTL memory eviction.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and_rf3() {
     support::init_logging("info");

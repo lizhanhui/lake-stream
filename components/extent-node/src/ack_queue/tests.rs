@@ -154,3 +154,25 @@ fn detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine() {
             .is_empty()
     );
 }
+
+/// Two workers must be able to hand the consumer off. Clearing the debug borrow
+/// flag after publishing `in_flight == 0` panics the new acquirer.
+#[test]
+fn concurrent_drainers_do_not_double_borrow_the_consumer() {
+    let aq = std::sync::Arc::new(AckQueue::new(2));
+    aq.activate(Epoch(1), 2);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let q = std::sync::Arc::clone(&aq);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..20_000u64 {
+                q.update_watermark(Epoch(1), ExtentId(1), (i % 2) as u8, i);
+                q.try_drain_quorum();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("drainer thread panicked");
+    }
+    assert_eq!(aq.quorum_offset(), Some(19_998));
+}

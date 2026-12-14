@@ -315,7 +315,7 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
 /// CARBON-012 (part 1): A delayed `ForwardChecksum` arriving on a Secondary after
 /// the target extent was already legitimately evicted (e.g., via `ForwardFlushed`
 /// or `cache_extents` LRU) must NOT falsely quarantine the healthy Secondary.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_eviction_forward_checksum_does_not_quarantine() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(1201);
@@ -459,7 +459,7 @@ async fn post_eviction_forward_checksum_does_not_quarantine() {
 /// CARBON-012 (part 2): On extent-full rollover, Primary must enqueue
 /// `ForwardChecksum(E1)` strictly BEFORE `ForwardInitExtent(E2)` on the FIFO
 /// downstream channel so a fast flush of `E1` cannot overtake its checksum.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollover_emits_forward_checksum_before_successor_init() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(1202);
@@ -582,7 +582,7 @@ async fn rollover_emits_forward_checksum_before_successor_init() {
 }
 
 /// R2-1 regression: shutdown seals fenced-but-still-active RF=1 extents and rejects late Phase 1 Prepare.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_seals_fenced_but_still_active_rf1_extent_and_rejects_late_prepare() {
     let mut store = ExtentNodeStore::new();
     let (flush_tx, _flush_rx) = tokio::sync::mpsc::channel(8);

@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward() {
     // Regression test for ISSUE-001 (P0):
     // SM fallback-seals an absent Secondary at epoch 0. Delayed old-epoch
@@ -137,7 +137,7 @@ async fn fallback_seal_on_absent_stream_fences_delayed_forward_init_and_forward(
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward() {
     // Regression test for ISSUE-001 (existing Secondary successor path):
     // After sealing an existing Secondary at epoch 3, a delayed same-epoch
@@ -254,7 +254,7 @@ async fn fallback_seal_on_existing_secondary_fences_successor_init_and_forward()
     assert!(wm4.is_some());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby() {
     // Regression test for ISSUE-004:
     // Budget fits exactly 2 x 4096B extents (8192B).
@@ -342,7 +342,7 @@ async fn arena_budget_enforced_atomically_across_primary_secondary_and_standby()
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
     // Regression test for OPEN-001:
     // 1. Memory stream with fixed 4096B capacity, cache=2, enable_extent_pool=true,
@@ -491,7 +491,7 @@ async fn exact_budget_active_plus_standby_rollover_and_recycle_register() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_prepare_rejects_absent_stream_and_succeeds_for_registered_replicas() {
     // Pillar 2 invariant:
     // - Absent (restarted/uninitialized) EN fails closed with UnknownStream error
@@ -626,7 +626,7 @@ async fn seal_prepare_rejects_absent_stream_and_succeeds_for_registered_replicas
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capacity_bounds_reject_zero_and_oversized_without_ub() {
     // Regression test for blocking.md #7:
     // 1. ForwardInitExtent with extent_capacity=0 or 3 must be rejected & quarantined

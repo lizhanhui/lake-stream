@@ -16,7 +16,7 @@ use crate::helpers::{make_en_cfg, wait_nodes_registered};
 use crate::support;
 
 /// C2 regression: degraded RF=5 stream is never fenced by `isolate_node` or heartbeat drain sweeps when Alive peers fall below RF quorum.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     support::init_logging("warn");
@@ -143,7 +143,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
 ///    2-replica epoch, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST NOT
 ///    seal the healthy degraded epoch back onto the dead node — and MUST
 ///    re-expand back to full `RF=3` once that node genuinely restarts.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bumps() {
     let sm_cfg = StreamManagerConfig {
@@ -343,7 +343,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
 ///   nodes are available, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST still
 ///   re-expand a degraded 2-replica `RF = 3` epoch back to full 3/3 strictly-`Alive`
 ///   replicas without placing any replica on the `Draining` node.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let sm_cfg = StreamManagerConfig {

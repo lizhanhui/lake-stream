@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_append_secondary_returns_not_primary_without_mutation() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(47);
@@ -50,7 +50,7 @@ async fn batch_append_secondary_returns_not_primary_without_mutation() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(12));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_epoch_batch_validates_each_frame() {
     let store = ExtentNodeStore::new();
     let stream_id = register_stream_at_epoch(&store, 48, 1, Epoch(3)).await;
@@ -88,7 +88,7 @@ async fn mixed_epoch_batch_validates_each_frame() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(1));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replication_gap_quarantines_secondary_until_new_epoch() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(49);
@@ -171,7 +171,7 @@ async fn replication_gap_quarantines_secondary_until_new_epoch() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_epoch_successor_rejects_missing_predecessor_tail() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(51);
@@ -252,7 +252,7 @@ fn quarantine_epoch_update_is_monotonic() {
     assert!(store.forwarding_quarantined(stream_id, Epoch(8)));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_extent_then_append_rf1() {
     let store = ExtentNodeStore::new();
 
@@ -301,7 +301,7 @@ async fn register_extent_then_append_rf1() {
     assert_eq!(resp.offset(), Offset(0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_append_defers_and_broadcasts() {
     use futures_util::StreamExt;
     use rpc::codec::FrameCodec;
@@ -412,7 +412,7 @@ async fn primary_append_defers_and_broadcasts() {
     assert_eq!(ack.request_id(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_returns_watermark() {
     let store = ExtentNodeStore::new();
 
@@ -452,7 +452,7 @@ async fn secondary_returns_watermark() {
     assert_eq!(resp.offset(), Offset(0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_withholds_watermark_after_forward_gap() {
     let store = ExtentNodeStore::new();
     let stream_id = StreamId(10);
@@ -516,7 +516,7 @@ async fn secondary_withholds_watermark_after_forward_gap() {
     assert_eq!(streams.get(&stream_id).unwrap().max_offset(), Offset(1));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cumulative_ack_drains_multiple_pending() {
     // Test that a single watermark can drain multiple pending ACKs.
     let (resp_tx, mut resp_rx) = mpsc::channel::<Frame>(100);
@@ -555,7 +555,7 @@ async fn cumulative_ack_drains_multiple_pending() {
     assert!(resp_rx.try_recv().is_err()); // no more
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quorum_offset_with_multiple_secondaries() {
     let aq = AckQueue::new(2); // RF=4: need 2 secondary ACKs
 
@@ -574,7 +574,7 @@ async fn quorum_offset_with_multiple_secondaries() {
     assert_eq!(aq.quorum_offset(), Some(5));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_ack_timeout() {
     // Verify that PendingAcks expire after the configured replication timeout.
     let (resp_tx, mut resp_rx) = mpsc::channel::<Frame>(100);

@@ -76,7 +76,7 @@ async fn wait_in_flight_zero(stream: &crate::stream::Stream) {
 /// while a follower has already incremented `in_flight` and pushed a
 /// `StreamJob::Append` must hand off leadership to the real drainer so the
 /// queued append commits and subsequent appends succeed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pl001_leader_guard_panic_recovers_via_real_drainer() {
     let store = Arc::new(ExtentNodeStore::new());
     store.bind_self_arc();
@@ -135,7 +135,7 @@ async fn pl001_leader_guard_panic_recovers_via_real_drainer() {
 /// PL-001 (fallback without recovery store): panic inside
 /// `LeaderGuard::with_state_mut` with a queued follower must still drain
 /// `in_flight` to 0, send an explicit error frame, and leave the stream usable.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pl001_leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges() {
     let store = ExtentNodeStore::new(); // deliberately unbound (no `bind_self_arc`)
     let sid = StreamId(9102);
@@ -186,7 +186,7 @@ async fn pl001_leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges(
 /// queued `StreamOps` must NEVER panic the waiting `submit_stream_op_inline`
 /// (executing it via real recovery when store is bound, or returning `None` /
 /// error frame cleanly when unbound) and subsequent appends must commit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pl002_owned_leader_guard_drop_with_queued_admin_op_never_panics() {
     // Part A: unbound store (fallback path) — `submit_stream_op_inline` returns `None`,
     // never panicking on a closed oneshot.
@@ -286,7 +286,7 @@ async fn pl002_owned_leader_guard_drop_with_queued_admin_op_never_panics() {
 /// PL-002 (`AppendJob` with `response_tx`): dropping `OwnedLeaderGuard` while
 /// `job_tx` holds a queued `AppendJob` must deliver an explicit error frame
 /// (unbound fallback) or commit and ACK it (bound recovery store), never silence.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pl002_owned_leader_guard_drop_with_queued_append_replies_explicitly() {
     // Fallback path: explicit InternalError AppendAck frame.
     {

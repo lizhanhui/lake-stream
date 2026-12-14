@@ -26,7 +26,7 @@ use crate::support;
 /// 3. Retention GC trimming a high-`CreateTime` Extent 1 while lower-`CreateTime`
 ///    Extent 2 remains evicted and Active Extent 3 holds the match resolves cleanly
 ///    without hitting a `NeedSmFallback` livelock.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn create_time_first_match_and_retention_gc_no_livelock() {
     support::init_logging("warn");
@@ -246,7 +246,7 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
 /// consistent REPEATABLE READ snapshot so `seek_timestamp` returns the pre-rollover
 /// Active extent (start_offset=0), never the post-rollover successor (start_offset=100)
 /// which would cause `active_min_offset` clamping to skip matching records in Extent 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
     support::init_logging("warn");
@@ -348,7 +348,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
 /// stream via `can_reopen_from_metadata` when the `SealedOnly` tail extent has legitimate
 /// `CreateTime == 0` (`first_timestamp = 0, max_timestamp = 0`) must preserve `max_timestamp = 0`
 /// rather than overwriting it with an earlier extent's timestamp (`5000`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
     support::init_logging("warn");
