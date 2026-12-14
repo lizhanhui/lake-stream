@@ -1,6 +1,6 @@
 # Profiling History & Optimization Progression
 
-This archive preserves historical benchmark runs and milestone-by-milestone optimization logs that have been superseded by newer measurements. For the **latest results per scenario**, see [docs/profiling.md](profiling.md).
+This archive preserves historical benchmark runs and milestone-by-milestone optimization logs that have been superseded by newer measurements. For the **latest results per scenario**, see [docs/testing/profiling.md](profiling.md).
 
 ---
 
@@ -427,3 +427,25 @@ Archived prior to the `v0.23.0` lock-free single-writer stream refactor (`Stream
 | `RF=2, 10 × 1` | `268,059` (`261.8 MB/s`) | `14.9 / 13.7 / 41.2 ms` | `268,052` (`1.6 / 5.2 ms`) | `28.3 / 15.5 / 365.3 ms` | `0` |
 | `RF=3, 1 × 1` | `62,029` (`60.6 MB/s`) | `16.2 / 14.3 / 42.1 ms` | `61,995` (`5.4 / 17.3 ms`) | `27.4 / 23.6 / 81.9 ms` | `0` |
 | `RF=3, 1 × 10` | `148,367` (`144.9 MB/s`) | `27.2 / 13.5 / 278.3 ms` | `148,326` (`3.2 / 26.3 ms`) | `97.5 / 18.0 / 893.4 ms` | `75` |
+
+---
+
+## `v0.23.0` Lock-Free Pipeline Pre-Metrics Baseline (Superseded by `develop @ f8b636d`)
+
+Archived prior to RocksDB-style per-core `quanta` histograms (`7417d32` / `db32851`), SWR broker metadata caching, and dedicated `s3-io` runtime (`f8b636d`).
+
+### Micro-Benchmarks (`store_append_single` @ `v0.23.0`, pre-observability histograms)
+
+| Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `v0.17.0` (`9a01e1b`) |
+|-----------|----------------|-----------------:|-----------:|---------------------------------|
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`955 ns`** | **`63.90 MiB/s`** (`~1.05M ops/s`) | **-43.2% latency / 1.76× faster** (`1.68 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`974 ns`** | **`250.74 MiB/s`** (`~1.03M ops/s`) | **-43.0% latency / 1.76× faster** (`1.71 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`1.41 µs`** | **`693.87 MiB/s`** (`~710k ops/s`) | **-29.6% latency / 1.42× faster** (`2.00 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`2.27 µs`** | **`1.68 GiB/s`** (`~440k ops/s`) | **-35.6% latency / 1.55× faster** (`3.53 µs`) |
+
+### Loopback End-to-End (`pipeline_append` @ `v0.23.0`, `RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
+
+| Benchmark | Payload | Commit / Version | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
+|-----------|---------|------------------|----------|---------------------|------|-----|-----|-------|------------|
+| `pipeline_append` (`4×16`) | **1 KiB** | **`v0.23.0`** | **120s** | **`351k–359.5k ops/s`** (`343–351 MB/s` steady; `41.24M` appends) | **`359.5k`** (`351.1 MB/s`) | **`161–169 µs`** | **`253–262 µs`** | **`291–304 µs`** | **`417–542 µs`** (`0` late-run drop) |
+| `pipeline_append` (`4×16`) | **4 KiB** | **`v0.23.0`** | **20s** | **`182,048 ops/s`** (`711.1 MB/s` steady) | **`182.0k`** (`711.1 MB/s`) | **`336 µs`** steady | **`460 µs`** steady | **`505–525 µs`** | **`827–850 µs`** |

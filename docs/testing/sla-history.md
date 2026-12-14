@@ -1,6 +1,61 @@
 # SLA Failover Measurement History
 
-This archive preserves earlier SLA failover benchmark runs and historical root-cause investigations superseded by newer measurements. For the **latest RTO/RPO goals and verification results**, see [docs/sla.md](sla.md).
+This archive preserves earlier SLA failover benchmark runs and historical root-cause investigations superseded by newer measurements. For the **latest RTO/RPO goals and verification results**, see [docs/testing/sla.md](sla.md).
+
+---
+
+## `v0.17.0` Baseline (`9a01e1b`, **10 / 10 PASS**, Superseded by `v0.23.0` / `f8b636d`)
+
+Executed on `tx.dev` (`9.134.132.135`), `tx2.dev` (`9.134.135.80`), and `tx3.dev` (`21.6.29.178`) at `v0.17.0` (`feat/record-batch`: `9a01e1b` / `f31a094`, universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType`, interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` `0x1D`).
+
+### Aggregate Integrity (`10 / 10 PASS`, victim `en-tx2`)
+- **Verified ACKed records:** `180,939 / 180,939` (`+ 6` committed un-ACKed in-flight records)
+- **Missing ACKed records (RPO):** `0`
+- **Corrupted or duplicate records:** `0`
+- **Extent metadata offset gaps:** `0`
+- **Sealed extents durably flushed to Silo S3 (v4 SST):** `62 / 62` (`100%`)
+- **Client write errors across all active scenarios:** `0`
+- **Healthy baseline write latency:** `p50 = 0.28–0.53 ms`, `p99 = 0.38–0.73 ms`
+
+### Profile A — Fast-Failover Config (`heartbeat_interval = 1000 ms`, `heartbeat_check = 1000 ms`, `replication_timeout = 500 ms`)
+
+#### Active Workload Scenarios
+
+| ID | RF | Outage & Restart Mode | Victim Role | Write RTO (min–max) | Client Write Errors | Read RTO (min–max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
+|---|---:|---|---|---|---:|---|---:|---:|---|
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Primary** | **27–30 ms** | 0 | 20 ms | 10 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | **29–31 ms** *(Primary `HealReplica`)* | **0** | 20–21 ms | 10 ms | 0 / 0 | **PASS** |
+| **A1** | 2 | `SIGKILL` (6 s outage) -> Restart | *Unaffected* | 5 ms | 0 | 19 ms | 10 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart | **Primary** | **24 ms** | 0 | 20 ms | 31 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A2** | 3 | `SIGKILL` (6 s outage) -> Restart | **Secondary** | **4–5 ms** *(0 ms failover)* | 0 | 19–20 ms | 37 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Primary** | **24–26 ms** | 0 | 19 ms | 5 ms | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Secondary** | **27–34 ms** | **0** | 19–20 ms | 5 ms | 0 / 0 | **PASS** |
+| **A3** | 2 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | *Unaffected* | 4 ms | 0 | 18 ms | 5 ms | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Primary** | **28–29 ms** | 0 | 20 ms | 35 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A4** | 3 | Fast crash-restart (`SIGKILL` + restart `< 50 ms`) | **Secondary** | **4–5 ms** *(0 ms failover)* | 0 | 18 ms | 40 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | **Primary / Secondary / Unaffected** | **`0` write errors** *(self-isolation)* | **0** | `<= 21 ms` | `<= 10 ms` | 0 / 0 | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart | **Primary** | **21–27 ms** | 0 | 19–20 ms | 35 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **A6** | 3 | Graceful `SIGTERM` (5 s outage) -> Restart | **Secondary** | **5 ms** *(0 ms failover)* | 0 | 19 ms | 41 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+
+#### Idle-Stream Proactive Failover
+
+| ID | RF | Fault | Victim Role | Proactive Failover | Post-Failover Write Latency | Result |
+|---|---:|---|---|---|---:|---|
+| **A7** | 2 | `SIGKILL` | **Primary** | **1,923 ms** | 1 ms | **PASS** |
+| **A7** | 2 | `SIGKILL` | **Secondary** | **225–226 ms** *(Primary `HealReplica`)* | 1 ms | **PASS** |
+| **A7** | 2 | `SIGKILL` | *Unaffected* | **0 ms** *(no failover)* | 0–1 ms | **PASS** |
+| **A8** | 3 | `SIGKILL` | **Primary** | **1,901 ms** | 1 ms | **PASS** |
+| **A8** | 3 | `SIGKILL` | **Secondary** | **0 ms** *(quorum 2/3 intact)* | 1 ms | **PASS** |
+
+### Profile B — Default Helm / Code Config (`heartbeat_interval = 5000 ms`, `heartbeat_check = 3000 ms`, `replication_timeout = 500 ms`)
+
+| ID | RF | Outage & Restart Mode | Victim Role | Write RTO (min–max) | Client Write Errors | Read RTO (min–max) | Restart Write Gap (max) | Restart Errors / Epoch Bumps | Result |
+|---|---:|---|---|---|---:|---|---:|---:|---|
+| **B1** | 2 | `SIGKILL` (10 s outage) -> Restart | **Primary** | **28 ms** | 0 | 20 ms | 5 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (10 s outage) -> Restart | **Secondary** | **31–33 ms** *(Primary `HealReplica`)* | **0** | 19–20 ms | 5 ms | 0 / 0 | **PASS** |
+| **B1** | 2 | `SIGKILL` (10 s outage) -> Restart | *Unaffected* | 4 ms | 0 | 19 ms | 5 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` (10 s outage) -> Restart | **Primary** | **23–25 ms** | 0 | 19–20 ms | 30 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
+| **B2** | 3 | `SIGKILL` (10 s outage) -> Restart | **Secondary** | **4 ms** *(0 ms failover)* | 0 | 18–19 ms | 35 ms | 0 / 1 *(RF=3 re-expand)* | **PASS** |
 
 ---
 

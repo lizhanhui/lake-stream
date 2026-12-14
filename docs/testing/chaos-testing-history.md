@@ -1,6 +1,37 @@
 # Chaos Engineering & Fault-Injection History
 
-This archive preserves earlier ChaosBlade fault-injection verification reports superseded by newer runs. For the **latest ChaosBlade verification results**, see [docs/chaos-testing.md](chaos-testing.md).
+This archive preserves earlier ChaosBlade fault-injection verification reports superseded by newer runs. For the **latest ChaosBlade verification results**, see [docs/testing/chaos-testing.md](chaos-testing.md).
+
+---
+
+## `v0.17.0` Baseline ChaosBlade Verification (`f31a094`, **20 / 20 PASS**, Superseded by `v0.23.0` / `f8b636d`)
+
+Executed against a live 3-node Lake Stream cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) at `v0.17.0` (`feat/record-batch`: `9a01e1b` / `f31a094`, universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType`, interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` `0x1D`).
+
+**Aggregate Integrity (`20 / 20 PASS`):** `12,703,338 / 12,703,338` verified ACKed records (`+ 200` committed un-ACKed), `786,328+` live concurrent hot+cold read records (`0` corrupt), `0` missing (`RPO = 0`), `0` gaps, `100%` sealed v4 SST extents flushed to Silo S3 (`611 / 611` audited across `D2`, `F1`–`F2`, `C1`, `K1`–`K3`).
+
+| ID | Scenario | ChaosBlade Fault | Result | Verified ACKed Records | `max_zero_streak` | Key Observations |
+|---|---|---|---|---:|---:|---|
+| **D1** | **Slow Secondary Link** | `network delay --interface eth1 --local-port 9801 --time 200 --offset 50` (12s on Secondary `en-tx2`) | **PASS** | `741,800 / 741,800` (`0` gaps) | `0s` | `0` errors, `0` seals (`epoch 1`); RF=3 hedged quorum masked Secondary latency completely. |
+| **D2** | **Latency > Quorum Timeout** | `network delay --interface eth1 --remote-port 9801 --time 650` (10s on Primary `en-tx3`, `> 500ms` timeout) | **PASS** | `555,192 / 555,192` + `16` unacked (`0` gaps) | `0s` | Single clean failover (`epoch 1 → 2`, `37 / 37` S3 flushed) with **`0s` outage** (`max_zero_streak = 0s`). |
+| **D3** | **Secondary Packet Loss** | `network loss --interface eth1 --local-port 9801 --percent 5` (12s on Secondary `en-tx2`) | **PASS** | `754,000 / 754,000` (`0` gaps) | `0s` | `0` errors, `0` seals (`epoch 1`) throughout 5% packet loss. |
+| **D4** | **Primary S3 Outage** | `network drop --network-traffic out --destination-port 9000` (10s on Primary `en-tx3`) | **PASS** | `576,033 / 576,033` (`0` gaps) | `0s` | Backpressure bounded unflushed extents cleanly across 73 seals; drained 100% on heal. |
+| **D5** | **Secondary CPU Saturation** | `cpu fullload --cpu-percent 95` (10s on Secondary `en-tx2`) | **PASS** | `727,512 / 727,512` (`0` gaps) | `0s` | `0` errors, `0` seals (`epoch 1`), `0` false heartbeat evictions. |
+| **P1** | **Primary Process Freeze (`SIGSTOP`)** | `process stop --process extent-node` (10s freeze → `SIGCONT` on Primary `en-tx3`) | **PASS** | `545,296 / 545,296` + `16` unacked (`0` gaps) | `1s` | Clean failover via `2/2` surviving secondaries + DR S3 flush; unfrozen Primary fenced (`0` split-brain). |
+| **P2** | **Asymmetric Primary Partition** | `network drop --network-traffic out --destination-port 9800,9801` (10s on Primary `en-tx3`, inbound `9801` open) | **PASS** | `537,044 / 537,044` + `48` unacked (`0` gaps) | `0s` | Zero write stall (`max_zero_streak = 0s`), `100%` canonical S3 keys, `0` truncated flushes. |
+| **P3** | **Majority Loss / Double Fault** | `process stop --process extent-node` simultaneously on **2 of 3 ENs** (`en-tx3` + `en-tx2`, 6s) | **PASS** | `300,264 / 300,264` + `40` unacked (`0` gaps) | `10s` | **Fail-closed safety verified:** SM strictly refused RF=3 seal while majority was frozen; auto-recovered cleanly once nodes unfroze (`1` seal). |
+| **F1** | **Periodic Replication Flap** | `network drop --destination-port 9801` **3s ON / 3s OFF × 5 cycles** (`tx3 → tx2 → tx3 → tx2 → tx3`) | **PASS** | `973,271 / 973,271` + `64` unacked (`0` gaps) | `0s` | Survived all 5 chasing flaps (`epoch 1 → 5`, `69 / 69` S3 flushed) with **`max_zero_streak = 0s`** and `0` missing/corrupt records. |
+| **F2** | **Periodic S3 Micro-Outages** | `network drop --destination-port 9000` **4s ON / 4s OFF × 4 cycles** (`tx3 → tx3 → tx2 → tx3`) | **PASS** | `1,046,427 / 1,046,427` (`0` gaps) | `0s` | Survived 104 epoch transitions (`epoch 1 → 105`, `145 / 145` S3 flushed) with `max_zero_streak = 0s`. |
+| **F3** | **Hypervisor / GC Micro-Freezes** | `process stop --process extent-node` **2s `SIGSTOP` / 3s run × 3 cycles** | **PASS** | `563,696 / 563,696` (`0` gaps) | `2s` | Clean failover across all 3 freeze cycles (`4` seals, `0` missing/corrupt). |
+| **C1** | **Sustained S3 Slowdown (Slow-Drip TCP)** | `network delay --interface eth1 --remote-port 9000 --time 2500 --offset 500` (24s on Primary `en-tx3`) | **PASS** | `864,421 / 864,421` (`0` gaps) | `0s` | Survived 24s slow-drip S3 (`epoch 1 → 157`, `171 / 171` S3 flushed) with `max_zero_streak = 0s`. |
+| **C2** | **Sustained Packet Reorder** | `network reorder --interface eth1 --local-port 9801 --percent 25 --correlation 50 --gap 3 --time 50` (12s on Secondary `en-tx2`) | **PASS** | `784,032 / 784,032` (`0` gaps) | `0s` | `0` errors, `0` seals (`epoch 1`), `0` corrupted records across 25% reordered packets. |
+| **C3** | **Sustained Wire Corruption** | `network corrupt --interface eth1 --local-port 9801 --percent 2` (12s on Secondary `en-tx2`) | **PASS** | `794,496 / 794,496` (`0` gaps) | `0s` | `0` errors, `0` seals (`epoch 1`), `0` corrupted records across 2% wire corruption. |
+| **K1** | **S3 Backing Disk I/O Burn + Live Reader** | `disk burn --read --write --path /data --size 64` (16s on S3 host `tx1`) + `CHAOS_LIVE_READER=1` | **PASS** | `798,688 / 798,688` + **`786,328` live-read records** (`0` corrupt) | `0s` | `13,929` live hot+cold reads completed (**`0` errors, `0` corrupt**), `50 / 50` S3 flushed, `0` write errors. |
+| **K2** | **S3 Backing Disk 100% Full (`ENOSPC`)** | `disk fill --path /data/silo-k2 --reserve 4` (12s on isolated 2 GiB loop Silo `:9010` → `100%`) | **PASS** | `735,217 / 735,217` (`0` gaps) | `0s` | Backpressure held unflushed extents in RAM without OOM/eviction across `epoch 1 → 83`; drained `108 / 108` cleanly once space freed. |
+| **K3** | **MySQL Outage (Control-Plane Down)** | `network drop --network-traffic out --destination-port 3306` (10s on SM host `tx1`) | **PASS** | `449,136 / 449,136` (`0` gaps) | `9s` | Autonomous rollovers continued until `cache = 3` backpressure awaiting MySQL recovery; reconciled and flushed `31 / 31` cleanly on heal (`epoch 1 → 3`). |
+| **S1** | **StreamManager Freeze (`SIGSTOP`)** | `process stop --process stream-manager` (8s freeze → `SIGCONT`) | **PASS** | `320,785 / 320,785` (`0` gaps) | `7s` | Autonomous rollovers continued until `cache = 3` backpressure awaiting frozen SM; reconciled 100% cleanly on `SIGCONT`. |
+| **M1** | **Host RAM Pressure (`Allocator` Steering)** | `mem load --mode ram --mem-percent 75 --avoid-being-killed` (22s on `en-tx2`) | **PASS** | 4 RF=2 streams created under RAM load | — | SM `Allocator` steered highest primary count (`2`) onto highest-free-ratio node `en-tx3` (`tx3: 2, tx1: 1, tx2: 1`). |
+| **R1** | **Primary `SIGKILL` + Concurrent Live Reader** | `process kill --signal 9` on Primary `en-tx3` + restart after 5s + `CHAOS_LIVE_READER=1` | **PASS** | `636,032 / 636,032` + `16` unacked (`0` gaps) | `0s` | Concurrent hot+cold reader verified zero corruption through Primary crash and restart (`2` seals). |
 
 ---
 

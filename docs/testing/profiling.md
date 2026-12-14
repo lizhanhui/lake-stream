@@ -1,6 +1,6 @@
 # Lake Stream Performance Profile (Latest Results)
 
-This document summarizes the **most recent benchmark results for each scenario** (latest run on **`v0.23.0` lock-free single-writer stream pipeline**, eliminating all per-stream `Mutex`/`RwLock` synchronization via `StreamWriterCell` + unified `ArcSwap<StreamView>`, routing all Primary appends, Secondary `Forward*`, control `StreamOps`, and background housekeeping through `in_flight`, making `AckQueue` and `DownstreamPool` lock-free, optimizing `DeferredAppendBatch` contiguous SIMD CRC32 + `ArenaWriter::write_stamped_entry`, and recycling arenas at allocation time). For historical optimization progression, earlier baselines (`v0.17.0`–`v0.20.0`, `f31a094`, `b4480d8`, `b2da499`, `ae64d4b`, `fb5e355`), and root-cause analyses, see [docs/profiling-history.md](profiling-history.md).
+This document summarizes the **most recent benchmark results for each scenario** (latest verification on **`v0.23.0` (`develop @ f8b636d`)**: lock-free single-writer stream pipeline via `StreamWriterCell` + `ArcSwap<StreamView>`, lock-free `AckQueue` and `DownstreamPool`, per-core `quanta`-timed RocksDB-style histograms with opt-in `tracing`, SWR broker catalog/`trim_offset` caches, and a dedicated `s3-io` Tokio runtime). For historical optimization progression, earlier baselines (`v0.17.0`–`v0.20.0`, `f31a094`, `b4480d8`, `b2da499`, `ae64d4b`, `fb5e355`), and root-cause analyses, see [docs/testing/profiling-history.md](profiling-history.md).
 
 ---
 
@@ -33,22 +33,22 @@ This document summarizes the **most recent benchmark results for each scenario**
 
 ## 2. In-Process Micro-Benchmarks & Loopback End-to-End (`tx1`)
 
-### Micro-Benchmarks (`store_append_single` @ `v0.23.0`, `hasher` @ `fb5e355`)
+### Micro-Benchmarks (`store_append_single` @ `develop @ f8b636d` with `StatsLevel::Standard`, `hasher` @ `fb5e355`)
 
 | Benchmark | Payload / Case | Latency (Median) | Throughput | Notes vs. `v0.17.0` (`9a01e1b`) |
 |-----------|----------------|-----------------:|-----------:|---------------------------------|
-| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`955 ns`** | **`63.90 MiB/s`** (`~1.05M ops/s`) | **-43.2% latency / 1.76× faster** (`1.68 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`974 ns`** | **`250.74 MiB/s`** (`~1.03M ops/s`) | **-43.0% latency / 1.76× faster** (`1.71 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`1.41 µs`** | **`693.87 MiB/s`** (`~710k ops/s`) | **-29.6% latency / 1.42× faster** (`2.00 µs`) |
-| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`2.27 µs`** | **`1.68 GiB/s`** (`~440k ops/s`) | **-35.6% latency / 1.55× faster** (`3.53 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **64 B** | **`1.01 µs`** | **`60.49 MiB/s`** (`~991k ops/s`) | **-39.9% latency** (`1.68 µs`); includes `StatsLevel::Standard` per-core `quanta` histogram (`+~54 ns` vs pre-metrics `955 ns`) |
+| `store_append_single` (`handle_frame`, RF=1) | **256 B** | **`1.05 µs`** | **`232.38 MiB/s`** (`~952k ops/s`) | **-38.5% latency** (`1.71 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **1 KiB** | **`1.50 µs`** | **`651.87 MiB/s`** (`~668k ops/s`) | **-25.1% latency** (`2.00 µs`) |
+| `store_append_single` (`handle_frame`, RF=1) | **4 KiB** | **`2.28 µs`** | **`1.68 GiB/s`** (`~439k ops/s`) | **-35.5% latency** (`3.53 µs`, parity with pre-metrics `2.27 µs`) |
 | `hasher_lookup` (Identity vs SipHash) | `StreamId` lookup | **`12.8–12.9 ns`** | vs `23.2–23.5 ns` (SipHash) | Unchanged |
 
 ### Loopback End-to-End (`RF=2`, `StorageClass::Memory`, `0` errors / `0` reconnects)
 
 | Benchmark | Payload | Commit / Version | Duration | Active Avg / Steady | Peak | Avg | p99 | p99.9 | Steady Max |
 |-----------|---------|------------------|----------|---------------------|------|-----|-----|-------|------------|
-| `pipeline_append` (`4×16`) | **1 KiB** | **`v0.23.0`** | **120s** | **`351k–359.5k ops/s`** (`343–351 MB/s` steady; `41.24M` appends) | **`359.5k`** (`351.1 MB/s`) | **`161–169 µs`** | **`253–262 µs`** | **`291–304 µs`** | **`417–542 µs`** (`0` late-run drop) |
-| `pipeline_append` (`4×16`) | **4 KiB** | **`v0.23.0`** | **20s** | **`182,048 ops/s`** (`711.1 MB/s` steady) | **`182.0k`** (`711.1 MB/s`) | **`336 µs`** steady | **`460 µs`** steady | **`505–525 µs`** | **`827–850 µs`** |
+| `pipeline_append` (`4×16`) | **1 KiB** | **`f8b636d`** | **30s** | **`333k–348k ops/s`** (`325–339 MB/s` steady; `9.79M` appends) | **`347.6k`** (`339.5 MB/s`) | **`168–179 µs`** | **`262–285 µs`** | **`293–317 µs`** | **`473–543 µs`** *(120s `v0.23.0` baseline: `351k–359.5k`)* |
+| `pipeline_append` (`4×16`) | **4 KiB** | **`f8b636d`** | **20s** | **`180.7k–182.6k ops/s`** (`706–713 MB/s` steady) | **`182.6k`** (`713.4 MB/s`) | **`335–338 µs`** steady | **`446–458 µs`** steady | **`491–643 µs`** | **`775–974 µs`** |
 | `concurrent_multi_stream` (`8×4`, `pipe=2`) | **1 KiB** | `9a01e1b` | 15s | **`188,213 ops/s`** (`183.8 MB/s` active) | **`194.8k`** (`190.2 MB/s`) | `337 µs` | **`556 µs`** | **`1.3 ms`** | `0.96–3.4 ms` |
 | `concurrent_multi_stream` (`32×4`, `pipe=2`) | **1 KiB** | `9a01e1b` | 15s | **`287,640 ops/s`** (`280.9 MB/s` active) | **`297.2k`** (`290.3 MB/s`) | **`886 µs`** | **`2.0 ms`** | **`3.0 ms`** | `3.7–7.0 ms` |
 
@@ -109,8 +109,8 @@ Clean DB + fresh ExtentNodes per cell (`az-1` / `az-2` / `az-3`, `pg-1`, `Storag
 
 ## 5. Live 3-Node Real-Network Failover & Chaos Verification (Shared Silo S3)
 
-1. **SLA Failover Suite (`v0.17.0` / `9a01e1b`, `RF={2, 3}`, v4 SST + `lz4`):** See [docs/sla.md](sla.md) (**10 / 10 PASS**, **`21–30 ms`** active Primary failover, **`27–34 ms`** `RF=2` Secondary crash/restart failover via Primary-driven `HealReplica` `0x1D`, **`0 ms`** `RF=3` Secondary outage pause, **`0` client write errors** across every active scenario, **`0` missing ACKed records (`RPO = 0`)** across `180,939` ACKed records, `62 / 62` v4 SST extents flushed to Silo).
-2. **Full ChaosBlade Fault-Injection Suite (`v0.17.0` / `f31a094`):** See [docs/chaos-testing.md](chaos-testing.md) (**20 / 20 PASS** across `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338 / 12,703,338` ACKed records verified with `0` missing, `0` corrupt, `0` gaps).
+1. **SLA Failover Suite (`v0.23.0` / `f8b636d`, `RF={2, 3}`, v4 SST + `lz4`):** See [docs/testing/sla.md](sla.md) (**12 / 12 PASS**, **`27–46 ms`** active Primary failover, **`36–56 ms`** `RF=2` Secondary crash/restart/SIGTERM failover via Primary-driven `HealReplica` `0x1D`, **`0 ms`** `RF=3` Secondary outage pause, **`0` client write errors** across every active scenario, **`0` missing ACKed records (`RPO = 0`)** across `205,816` ACKed records, `73 / 73` v4 SST extents flushed to Silo).
+2. **Full ChaosBlade Fault-Injection Suite (`v0.23.0` / `f8b636d`):** See [docs/testing/chaos-testing.md](chaos-testing.md) (**20 / 20 PASS** across `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — **`21,625,205 / 21,625,205`** ACKed records + **`2,248,957`** live hot+cold read records verified with `0` missing, `0` corrupt, `0` gaps, `1,732 / 1,732` flushed).
 
 ---
 
@@ -403,5 +403,31 @@ Because each cloud VM NIC is capped at **`1.5 Gbps` (`187.5 MB/s`)**, the `4 × 
 2. **Isolating the remaining `ArenaBudget` (`5 GiB`) vs. `256 MiB` Secondary rollover bottleneck:**
    - Even with **zero network saturation** (`18–59%` EN CPU, `< 1.1 Gbps` NIC), logs still showed occasional `ForwardInitExtent rejected: memory budget exceeded (capacity = 268435456)` on Secondaries when all 16 streams scaled up to `256 MiB` extents simultaneously (`12` replicas/EN × `256 MiB` × `2` = `6 GiB > 5 GiB`), accounting for the remaining `3..20` epoch transitions and brief throughput dips (`t = 1m, 7m, 20m`).
    - This cleanly separates the two bottlenecks: **NIC saturation** caused the multi-second E2E latency tail, while **`ArenaBudget` vs. `max_extent_capacity` sizing** caused the remaining Secondary rollover rejections and `~98 MiB` (vs. `256 MiB`) average extent size. Sizing `max_extent_capacity <= max_memory_bytes / (2 × replicas_per_node)` (or dynamically capping `next_extent_capacity` on ExtentNode) will eliminate those remaining epoch transitions and allow steady `256 MiB` extents at `epoch = 1`.
+
+---
+
+### 10.2 Shortest-Latency & Regression Verification (`develop @ f8b636d`: `quanta` + SWR Broker Metadata + Dedicated `s3-io` Runtime)
+
+Executed after introducing per-core `quanta`-timed metrics (`7417d32` / `db32851`), single-flight Stale-While-Revalidate (SWR) `TopicCatalog` + `LEFT JOIN` + `PartitionLogManager` `trim_offset` caches, and the dedicated 2-thread `s3-io` Tokio runtime (`f8b636d`):
+
+#### Cloud VPC One-in-Flight Floor (`en5` → `en1..en4`, `RF = 3`, `1 KiB`, `acks=all`, `batch.size=1`, `linger=0`, `0` Errors / `0` Reconnects)
+
+| Scenario | Before (`max` / steady 5 s `max`) | After (`avg` / `p50` / `p99` / `p99.9` / **`max`**) | Server Metrics Breakdown |
+|---|---|---|---|
+| **S3 (Tencent COS) Produce** (25 s, 79,429 rec, 3 live COS flushes) | `36.0–39.6 ms` / `4.5–5.1 ms` | `304 µs` / `301 µs` / `353 µs` / `404 µs` / **`2.0 ms`** (5 s windows: `1.2–2.0 ms`) | EN local max `111 µs`, quorum max `580 µs` (`0` EN slow); Broker max `1.83 ms` (`3` slow > 1 ms) |
+| **Memory Produce** (25 s, 82,563 rec) | `12.2 ms` / `4.5–4.6 ms` | `292 µs` / `290 µs` / `345 µs` / `718 µs` / **`6.4 ms`** (steady 5 s windows down to **`957 µs`**) | EN local max `197 µs`, quorum max `2.25 ms` (6 LAN jitter events); Broker cold first req `5.41 ms` |
+| **S3 (Tencent COS) `both`** (20 s, 59,375 rec, live E2E) | — | Produce: `324 µs` avg / `439 µs` p99 / **`2.0 ms` max**; E2E: `546 µs` avg / **`850 µs` p99** / `1.2 ms` p99.9 | Consume max `8.4 ms` only on extent rollover `Seek` (`1.3 ms` on non-rollover window) |
+| **Memory `both`** (20 s, 65,249 rec, live E2E) | — | Produce: `293 µs` avg / `345 µs` p99 / **`1.4 ms` max** (`817 µs` window); E2E: `392 µs` avg / **`460 µs` p99** / `830 µs` p99.9 | Consume max `7.8 ms` only on extent rollover `Seek` (`860 µs` on non-rollover window) |
+
+#### 3-Node Cross-AZ `tx1`/`tx2`/`tx3` Regression Check (`develop @ f8b636d`, MySQL 8 + Local Silo S3, `0` Errors / `0` Reconnects)
+
+| Case (`kafka_cluster`) | Mode / Topology | Codec | Produce rec/s (MB/s) | Produce `avg / p99 / max` | Consume rec/s (`poll avg / p99`) | E2E `avg / p50 / p99` |
+|---|---|---|---:|---|---|---|
+| **1-in-flight Produce (`RF=3`, S3)** | `produce` (`1p`, `pipe=1`, `1 B`) | `none` | `1,877` (`1.83 MB/s`) | **`505 µs` / `599 µs` / `4.5 ms`** (`p99.9 1.0 ms`) | — | — |
+| **Section 7 Case 3 (`RF=3`, S3)** | `both` (`1p+1c`, `pipe=64`, `16 KiB`) | `none` | `33,072` (`32.30 MB/s`) | `1.8 ms` / `2.6 ms` / `46.3 ms` | `33,072` (`1.4 / 2.7 ms`) | **`2.8 ms` / `2.6 ms` / `8.2 ms`** |
+| **Section 7 Case 5 (`RF=3`, S3)** | `both` (`4p+1c`, `pipe=256`, `16 KiB`) | `lz4` | **`724,595`** (`707.61 MB/s`, **`+4.2%`**) | **`1.2 ms` / `2.0 ms`** / `85.8 ms` | **`723,727`** (`3.7 / 11.0 ms`) | `20.4 ms` / `11.6 ms` / `86.0 ms` |
+| **Section 7 Case 7b (`RF=3`, S3)** | `consume` (`1c`, Case 5 data) | `lz4` | — | — | **`1,064,072`** (**`1,039.13 MB/s`**, **`+4.7%`**; `3.5 / 10.6 ms`, max `16.8 ms`) | — |
+| **Section 9 (`RF=3`, `1×10p`, idemp)** | `both` (`8p+8c`, `pipe=256`) | `none` | `150,627` (`147.10 MB/s`) | **`13.3 ms`** (`p50 6.7 ms`) / `227.2 ms` | `150,293` (**`1.8 / 14.4 ms`**) | `52.8 ms` / **`8.4 ms`** / `696.3 ms` |
+| **Section 9 (`RF=2`, `10×1p`, idemp)** | `both` (`8p+8c`, `pipe=256`) | `none` | **`178,959`** (`174.76 MB/s`) | **`11.2 ms`** (`p50 6.6 ms`) / `212.7 ms` | **`178,939`** (**`1.7 / 9.8 ms`**) | **`27.5 ms` / `8.0 ms`** / `454.1 ms` |
 
 
