@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, TimestampType};
@@ -281,9 +279,7 @@ impl ExtentNodeStore {
                                     continue;
                                 }
                                 SequenceCheck::Duplicate(meta) => {
-                                    self.metrics
-                                        .idempotent_duplicates_total
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.metrics.record_idempotent_duplicate();
                                     deferred_non_success.push(DeferredNonSuccess::Duplicate {
                                         request_id,
                                         extent_id: eid,
@@ -448,18 +444,10 @@ impl ExtentNodeStore {
                                     responses.push(ack);
                                 }
                                 if let Some(rx_at) = received_at {
-                                    let elapsed = rx_at.elapsed();
-                                    self.metrics.latency.record(
-                                        EnLatencyPhase::PrimaryAppendLocal,
+                                    self.metrics.latency.record_standalone(
                                         stream_id,
                                         epoch,
-                                        elapsed,
-                                    );
-                                    self.metrics.latency.record(
-                                        EnLatencyPhase::PrimaryAppendE2e,
-                                        stream_id,
-                                        epoch,
-                                        elapsed,
+                                        rx_at.elapsed(),
                                     );
                                 }
                             } else if let Some(resp_tx) = response_tx {
@@ -519,11 +507,7 @@ impl ExtentNodeStore {
                 if !entries.is_empty() {
                     let total_bytes: u64 = entries.iter().map(|e| e.payload_len as u64).sum();
                     self.metrics
-                        .primary_appends_total
-                        .fetch_add(entries.len() as u64, Ordering::Relaxed);
-                    self.metrics
-                        .primary_append_bytes_total
-                        .fetch_add(total_bytes, Ordering::Relaxed);
+                        .record_primary_append(entries.len() as u64, total_bytes);
 
                     if is_standalone {
                         for entry in &entries {
@@ -546,18 +530,10 @@ impl ExtentNodeStore {
                                 responses.push(ack);
                             }
                             if let Some(rx_at) = received_at {
-                                let elapsed = rx_at.elapsed();
-                                self.metrics.latency.record(
-                                    EnLatencyPhase::PrimaryAppendLocal,
+                                self.metrics.latency.record_standalone(
                                     stream_id,
                                     epoch,
-                                    elapsed,
-                                );
-                                self.metrics.latency.record(
-                                    EnLatencyPhase::PrimaryAppendE2e,
-                                    stream_id,
-                                    epoch,
-                                    elapsed,
+                                    rx_at.elapsed(),
                                 );
                             }
                         }

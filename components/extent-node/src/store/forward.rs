@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
 use common::types::{Epoch, ExtentId, Offset, StreamId};
 use log::{error, info, warn};
@@ -338,11 +336,7 @@ impl ExtentNodeStore {
                     );
                 }
                 self.metrics
-                    .secondary_appends_total
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .secondary_append_bytes_total
-                    .fetch_add(payload_slice.len() as u64, Ordering::Relaxed);
+                    .record_secondary_append(1, payload_slice.len() as u64);
 
                 match res.checksum_status {
                     Some(true) => {
@@ -537,11 +531,7 @@ impl ExtentNodeStore {
                     }
                 }
                 self.metrics
-                    .secondary_appends_total
-                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
-                self.metrics
-                    .secondary_append_bytes_total
-                    .fetch_add(res.total_bytes, Ordering::Relaxed);
+                    .record_secondary_append(res.entry_count as u64, res.total_bytes);
 
                 match res.checksum_status {
                     Some(true) => {
@@ -586,11 +576,6 @@ impl ExtentNodeStore {
 
     /// Handle `ForwardBatch` through `stream`'s single-writer `in_flight` pipeline.
     pub(crate) async fn handle_forward_batch_frame(&self, frame: Frame) -> Option<Frame> {
-        let started = self
-            .metrics
-            .latency
-            .detailed_enabled()
-            .then(fastant::Instant::now);
         let (stream_id, extent_id, epoch) = match &frame.variable_header {
             VariableHeader::ForwardBatch {
                 stream_id,
@@ -603,6 +588,11 @@ impl ExtentNodeStore {
         if self.is_epoch_sealed(stream_id, epoch) || self.forwarding_quarantined(stream_id, epoch) {
             return None;
         }
+        let started = self
+            .metrics
+            .latency
+            .detailed_enabled()
+            .then(fastant::Instant::now);
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
@@ -731,11 +721,7 @@ impl ExtentNodeStore {
                     );
                 }
                 self.metrics
-                    .secondary_appends_total
-                    .fetch_add(res.entry_count as u64, Ordering::Relaxed);
-                self.metrics
-                    .secondary_append_bytes_total
-                    .fetch_add(res.total_bytes, Ordering::Relaxed);
+                    .record_secondary_append(res.entry_count as u64, res.total_bytes);
 
                 match res.checksum_status {
                     Some(true) => {

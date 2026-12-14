@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use broker_core::BrokerContext;
 use broker_core::errors::BrokerError;
@@ -29,8 +28,7 @@ pub async fn handle_produce(
     produce_gate: Option<ProduceEnqueueGate>,
 ) -> Option<ProduceResponse> {
     ctx.metrics
-        .produce_requests_total
-        .fetch_add(1, Ordering::Relaxed);
+        .add_ticker(&ctx.metrics.produce_requests_total, 1);
 
     let acks = req.acks;
     if req.transactional_id.is_some() {

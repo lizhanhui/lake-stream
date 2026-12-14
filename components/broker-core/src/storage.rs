@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -267,11 +266,9 @@ impl PartitionLogManager {
 
         self.notify_offset(stream_id, next_offset);
         self.metrics
-            .produce_batches_total
-            .fetch_add(batch_count, Ordering::Relaxed);
+            .add_ticker(&self.metrics.produce_batches_total, batch_count);
         self.metrics
-            .produce_bytes_total
-            .fetch_add(total_bytes, Ordering::Relaxed);
+            .add_ticker(&self.metrics.produce_bytes_total, total_bytes);
 
         let log_append_time_ms = if timestamp_type == TimestampType::LogAppendTime {
             Some(res.timestamp_ms as i64)
@@ -342,8 +339,7 @@ impl PartitionLogManager {
                 match cached_ext {
                     Some(ext) => {
                         self.metrics
-                            .extent_cache_hits_total
-                            .fetch_add(1, Ordering::Relaxed);
+                            .add_ticker(&self.metrics.extent_cache_hits_total, 1);
                         match self
                             .cluster_client
                             .read_extent_bounded(
@@ -491,8 +487,7 @@ impl PartitionLogManager {
         is_first_hop: bool,
     ) -> Result<(Vec<common::types::StreamRecord>, bool, i32, Offset, bool), BrokerError> {
         self.metrics
-            .extent_cache_misses_total
-            .fetch_add(1, Ordering::Relaxed);
+            .add_ticker(&self.metrics.extent_cache_misses_total, 1);
 
         match self
             .cluster_client
@@ -591,8 +586,7 @@ impl PartitionLogManager {
         let (records, is_live_active, resp_hwm) = match cached_ext {
             Some(ext) => {
                 self.metrics
-                    .extent_cache_hits_total
-                    .fetch_add(1, Ordering::Relaxed);
+                    .add_ticker(&self.metrics.extent_cache_hits_total, 1);
                 match self
                     .cluster_client
                     .read_extent_bounded(

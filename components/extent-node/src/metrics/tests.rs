@@ -107,7 +107,87 @@ async fn collect_and_serve_prometheus_metrics_endpoint() {
     ));
     assert!(resp.contains("en_memory_host_total_bytes{"));
     assert!(resp.contains("en_memory_process_rss_bytes{"));
+    assert!(resp.contains(
+        "en_primary_append_duration_us_count{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",phase=\"local\"} 2"
+    ));
+    assert!(resp.contains("# TYPE en_primary_append_duration_us_max gauge"));
+
+    let mut slow_conn = TcpStream::connect(addr).await.unwrap();
+    slow_conn
+        .write_all(b"GET /debug/slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut slow_resp = String::new();
+    slow_conn.read_to_string(&mut slow_resp).await.unwrap();
+    assert!(slow_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(slow_resp.contains("threshold_us="));
 
     let _ = shutdown_tx.send(());
     handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn disable_all_skips_extent_node_tickers_and_histograms() {
+    let store = Arc::new(ExtentNodeStore::new());
+    store.set_stats_level(common::stats::StatsLevel::DisableAll);
+
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config: StreamConfig {
+                stream_id: StreamId(11),
+                replication_factor: 1,
+                epoch: Epoch(0),
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy {
+                    cache: 2,
+                    min_capacity: 4096,
+                    max_capacity: 8192,
+                    scale_factor: 2,
+                    enable_extent_pool: false,
+                },
+            },
+            replica_addrs: Vec::new(),
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    store.handle_frame(reg, None).await;
+    store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 2,
+                    stream_id: StreamId(11),
+                    epoch: Epoch(0),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: common::types::EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"hello")),
+            ),
+            None,
+        )
+        .await;
+
+    assert_eq!(
+        store
+            .metrics
+            .primary_appends_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(
+        store
+            .metrics
+            .latency
+            .snapshot(EnLatencyPhase::PrimaryAppendLocal)
+            .is_empty()
+    );
 }

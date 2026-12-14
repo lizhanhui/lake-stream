@@ -170,12 +170,7 @@ impl ExtentNodeStore {
         // Hot zero-copy memory hit: transmit arena slice directly via `writev`.
         if let Some(Ok((base_offset, emitted_count, payload_bytes, wire_slice))) = in_memory_result
         {
-            self.metrics
-                .reads_memory_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.metrics
-                .read_bytes_total
-                .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+            self.metrics.record_memory_read(payload_bytes);
             return Frame::new(
                 VariableHeader::ReadResp {
                     request_id: frame.request_id(),
@@ -265,12 +260,7 @@ impl ExtentNodeStore {
                 }
                 let emitted = &records[..emit_count];
                 let payload_bytes: u64 = emitted.iter().map(|r| r.payload.len() as u64).sum();
-                self.metrics
-                    .reads_s3_total
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.metrics
-                    .read_bytes_total
-                    .fetch_add(payload_bytes, std::sync::atomic::Ordering::Relaxed);
+                self.metrics.record_s3_read(payload_bytes);
 
                 let resp_base_offset = emitted.first().map_or(offset, |r| r.offset);
                 let mut payload = BytesMut::with_capacity(total_size);

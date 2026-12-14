@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use broker_core::BrokerContext;
 use kafka_protocol::messages::{InitProducerIdRequest, InitProducerIdResponse, ProducerId};
@@ -19,8 +18,7 @@ pub async fn handle_init_producer_id(
     req: InitProducerIdRequest,
 ) -> InitProducerIdResponse {
     ctx.metrics
-        .init_producer_id_total
-        .fetch_add(1, Ordering::Relaxed);
+        .add_ticker(&ctx.metrics.init_producer_id_total, 1);
 
     if let Some(txn_id) = req.transactional_id {
         warn!(

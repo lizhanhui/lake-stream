@@ -594,9 +594,7 @@ impl ExtentNodeStore {
                         continue;
                     }
                     SequenceCheck::Duplicate(meta) => {
-                        self.metrics
-                            .idempotent_duplicates_total
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics.record_idempotent_duplicate();
                         deferred_events.push(DeferredJobEvent::Duplicate {
                             job_idx,
                             extent_id: eid,
@@ -745,12 +743,28 @@ impl ExtentNodeStore {
                             );
                             let _ = tx.try_send(ack);
                         }
+                        if let Some(rx_at) = job.received_at {
+                            self.metrics.latency.record_standalone(
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                     } else if let Some(ref resp_tx) = job.response_tx {
                         let aq = stream.init_ack_queue(
                             epoch,
                             replica.required_secondary_acks(),
                             self.replication_timeout,
                         );
+                        let now = Instant::now();
+                        if let Some(rx_at) = job.received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                now.saturating_duration_since(rx_at),
+                            );
+                        }
                         aq.enqueue(PendingAck {
                             request_id: job.request_id,
                             stream_id,
@@ -764,17 +778,9 @@ impl ExtentNodeStore {
                             trim_offset,
                             extent_id,
                             epoch,
-                            created_at: Instant::now(),
+                            created_at: now,
                             received_at: job.received_at,
                         });
-                        if let Some(rx_at) = job.received_at {
-                            self.metrics.latency.record(
-                                EnLatencyPhase::PrimaryAppendLocal,
-                                stream_id,
-                                epoch,
-                                rx_at.elapsed(),
-                            );
-                        }
                         aq.try_drain_quorum();
                     }
                 }
@@ -784,11 +790,7 @@ impl ExtentNodeStore {
         if !committed.is_empty() {
             let total_bytes: u64 = committed.iter().map(|c| c.payload_len as u64).sum();
             self.metrics
-                .primary_appends_total
-                .fetch_add(committed.len() as u64, Ordering::Relaxed);
-            self.metrics
-                .primary_append_bytes_total
-                .fetch_add(total_bytes, Ordering::Relaxed);
+                .record_primary_append(committed.len() as u64, total_bytes);
 
             if is_standalone {
                 for entry in &committed {
@@ -810,19 +812,9 @@ impl ExtentNodeStore {
                         let _ = tx.try_send(ack);
                     }
                     if let Some(rx_at) = job.received_at {
-                        let elapsed = rx_at.elapsed();
-                        self.metrics.latency.record(
-                            EnLatencyPhase::PrimaryAppendLocal,
-                            stream_id,
-                            epoch,
-                            elapsed,
-                        );
-                        self.metrics.latency.record(
-                            EnLatencyPhase::PrimaryAppendE2e,
-                            stream_id,
-                            epoch,
-                            elapsed,
-                        );
+                        self.metrics
+                            .latency
+                            .record_standalone(stream_id, epoch, rx_at.elapsed());
                     }
                 }
             } else {

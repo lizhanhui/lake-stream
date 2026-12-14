@@ -4,8 +4,6 @@ mod raw_batch;
 mod rollover;
 mod split_batch;
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{
@@ -625,9 +623,7 @@ impl ExtentNodeStore {
                     return (Some(err), false);
                 }
                 SequenceCheck::Duplicate(meta) => {
-                    self.metrics
-                        .idempotent_duplicates_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_idempotent_duplicate();
                     let dup_extent_id = view
                         .extents
                         .last()
@@ -650,6 +646,13 @@ impl ExtentNodeStore {
                             },
                             None,
                         );
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record_standalone(
+                                stream_id,
+                                epoch,
+                                rx_at.elapsed(),
+                            );
+                        }
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(ack);
                             return (None, false);
@@ -662,6 +665,15 @@ impl ExtentNodeStore {
                             replica.required_secondary_acks(),
                             self.replication_timeout,
                         );
+                        let now = Instant::now();
+                        if let Some(rx_at) = received_at {
+                            self.metrics.latency.record(
+                                EnLatencyPhase::PrimaryAppendLocal,
+                                stream_id,
+                                epoch,
+                                now.saturating_duration_since(rx_at),
+                            );
+                        }
                         aq.enqueue(PendingAck {
                             request_id,
                             stream_id,
@@ -675,17 +687,9 @@ impl ExtentNodeStore {
                             trim_offset,
                             extent_id: dup_extent_id,
                             epoch,
-                            created_at: Instant::now(),
+                            created_at: now,
                             received_at,
                         });
-                        if let Some(rx_at) = received_at {
-                            self.metrics.latency.record(
-                                EnLatencyPhase::PrimaryAppendLocal,
-                                stream_id,
-                                epoch,
-                                rx_at.elapsed(),
-                            );
-                        }
                         aq.try_drain_quorum();
                     }
                     return (None, false);
@@ -805,12 +809,7 @@ impl ExtentNodeStore {
             );
         }
 
-        self.metrics
-            .primary_appends_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .primary_append_bytes_total
-            .fetch_add(payload_len as u64, Ordering::Relaxed);
+        self.metrics.record_primary_append(1, payload_len as u64);
 
         if replica.is_standalone() {
             let ack = Frame::new(
@@ -827,19 +826,9 @@ impl ExtentNodeStore {
                 None,
             );
             if let Some(rx_at) = received_at {
-                let elapsed = rx_at.elapsed();
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendLocal,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
-                self.metrics.latency.record(
-                    EnLatencyPhase::PrimaryAppendE2e,
-                    stream_id,
-                    epoch,
-                    elapsed,
-                );
+                self.metrics
+                    .latency
+                    .record_standalone(stream_id, epoch, rx_at.elapsed());
             }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);
