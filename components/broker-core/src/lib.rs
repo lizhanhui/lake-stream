@@ -117,6 +117,9 @@ impl BrokerContext {
         };
 
         let cluster_client = Arc::new(ClusterClient::new(config.stream_manager_addrs.clone()));
+        // Best-effort warm-up of the StreamManager RPC connection so the first Produce
+        // request does not pay a cold TCP handshake on top of route discovery.
+        let _ = tokio::time::timeout(Duration::from_millis(500), cluster_client.ping_sm()).await;
         let metrics = Arc::new(BrokerMetrics::default());
         metrics.apply_config(&config.stats_level, config.slow_request_threshold_us);
 
