@@ -141,31 +141,31 @@ See [docs/arch-comparison.md](docs/arch-comparison.md) for the full design trade
 
 ## Performance
 
-Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv-jemallocator`, FlatBuffers RPC framing, `fastrace` + `logforth` telemetry).
+Measured on `Intel Xeon Platinum 8255C @ 2.50 GHz` (16 vCPU, Linux x86_64, `tikv-jemallocator`, FlatBuffers RPC framing, per-core `quanta` RocksDB-style metrics with opt-in `tracing`).
 
 ### Micro-benchmark (`ExtentNodeStore::handle_frame`, RF=1, single-threaded)
 
-`cargo bench -p extent-node --bench store_append` (full lock-free `handle_frame(Append)` path on `v0.23.0`: `papaya` stream & `sealed_epochs` lookup, single `ArcSwap<StreamView>` load, `StreamWriterCell` leader election, universal 16-byte arena write via `ArenaWriter::write_stamped_entry`, interleaved `SparseExtentIndex`, contiguous PCLMULQDQ SIMD CRC32, and `AppendAck` creation):
+`cargo bench -p extent-node --bench store_append` (full lock-free `handle_frame(Append)` path on `v0.24.0` with `StatsLevel::Standard` per-core `quanta` histograms active: `papaya` stream & `sealed_epochs` lookup, single `ArcSwap<StreamView>` load, `StreamWriterCell` leader election, universal 16-byte arena write via `ArenaWriter::write_stamped_entry`, interleaved `SparseExtentIndex`, contiguous PCLMULQDQ SIMD CRC32, and `AppendAck` creation):
 
 | Payload | Latency (median) | Throughput (ops/s) | Throughput (MiB/s) |
 |---------|------------------|--------------------|--------------------|
-| 64 B | **955 ns** | **~1.05M ops/s** | 63.9 MiB/s |
-| 256 B | **974 ns** | **~1.03M ops/s** | 250.7 MiB/s |
-| 1 KiB | **1.41 µs** | **~710k ops/s** | 693.9 MiB/s |
-| 4 KiB | **2.27 µs** | **~440k ops/s** | **1.68 GiB/s** |
+| 64 B | **1.01 µs** *(955 ns w/ metrics off)* | **~991k ops/s** | 60.5 MiB/s |
+| 256 B | **1.05 µs** | **~952k ops/s** | 232.4 MiB/s |
+| 1 KiB | **1.50 µs** | **~668k ops/s** | 651.9 MiB/s |
+| 4 KiB | **2.28 µs** | **~439k ops/s** | **1.68 GiB/s** |
 
 ### End-to-end Loopback (`pipeline_append` & `concurrent_multi_stream`, RF=2 broadcast replication)
 
-`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs on `v0.23.0` (lock-free single-writer stream pipeline; `concurrent_multi_stream` from `9a01e1b`): 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
+`RUST_LOG=warn cargo bench --bench pipeline_append` — sustained loopback TCP runs on `v0.24.0` (lock-free single-writer stream pipeline; `concurrent_multi_stream` from `9a01e1b`): 4 senders, 16 in-flight per sender (64 total in-flight), RF=2 (`StorageClass::Memory`), `cache_extents=4`, 8x adaptive extent growth (8→64→256 MiB), 0 errors, 0 reconnects:
 
 | Benchmark | Payload | Run | Steady / Active Avg Throughput | Peak Interval | Avg Latency | p99 | p99.9 | Steady Max |
 |-----------|---------|-----|--------------------------------|---------------|-------------|-----|-------|------------|
-| `pipeline_append` (4×16) | **1 KiB** | 120s | **351k–359.5k ops/s (343–351 MB/s)** steady (`41.24M` appends) | **359,544 ops/s (351.1 MB/s)** | **161–169 µs** | **253–262 µs** | **291–304 µs** | **417–542 µs** |
-| `pipeline_append` (4×16) | **4 KiB** | 20s | **182,048 ops/s (711.1 MB/s)** steady | **182,048 ops/s (711.1 MB/s)** | **336 µs** | **460 µs** | **505–525 µs** | **827–850 µs** |
+| `pipeline_append` (4×16) | **1 KiB** | 30s | **333k–348k ops/s (325–339 MB/s)** steady *(120s pre-metrics: `351k–359.5k`)* | **347,626 ops/s (339.5 MB/s)** | **168–179 µs** | **262–285 µs** | **293–317 µs** | **473–543 µs** |
+| `pipeline_append` (4×16) | **4 KiB** | 20s | **180.7k–182.6k ops/s (706–713 MB/s)** steady | **182,637 ops/s (713.4 MB/s)** | **335–338 µs** | **446–458 µs** | **491–643 µs** | **775–974 µs** |
 | `concurrent_multi_stream` (8×4, pipe=2) | **1 KiB** | 15s | **188,213 ops/s (183.8 MB/s)** active | **194,806 ops/s (190.2 MB/s)** | **337 µs** | **556 µs** | **1.3 ms** | **0.96–3.4 ms** |
 | `concurrent_multi_stream` (32×4, pipe=2) | **1 KiB** | 15s | **287,640 ops/s (280.9 MB/s)** active | **297,213 ops/s (290.3 MB/s)** | **886 µs** | **2.0 ms** | **3.0 ms** | **3.7–7.0 ms** |
 
-End-to-end hot-path & write-protocol optimizations — full per-stream lock elimination (`StreamWriterCell` + `ArcSwap<StreamView>` + lock-free `AckQueue` & `DownstreamPool`), `fastrace` + `logforth` telemetry, lock-free `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, fused single-pass `append_entries_batch_prevalidated` (`write_stamped_entry`) + contiguous SIMD CRC32 `DeferredAppendBatch`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, zero-copy scatter-gather `writev` transmit, 128 KiB codec buffers, unified FlatBuffers control-plane metadata, interleaved heap `SparseExtentIndex`, allocation-time arena pool recycling (zero steady-state `do_user_addr_fault`), lock-free `forward_quarantine` & `sealed_epochs`, and Fibonacci-mixed `IdentityHasher` — cut single-threaded `handle_frame(Append)` latency to **`955 ns`** (`1.68 GiB/s` at 4 KiB) and sustain **`351k–360k ops/s`** over 120s with **`0.00%` `extent-node` `RawMutex::lock_slow`** and zero late-run degradation.
+End-to-end hot-path & write-protocol optimizations — full per-stream lock elimination (`StreamWriterCell` + `ArcSwap<StreamView>` + lock-free `AckQueue` & `DownstreamPool`), per-core `quanta` RocksDB-style histograms & opt-in `tracing`, dedicated `s3-io` Tokio runtime, SWR broker metadata caches, lock-free `StreamClient` zero-linger auto-coalescing into `AppendBatch` / `AppendBatchAck`, fused single-pass `append_entries_batch_prevalidated` (`write_stamped_entry`) + contiguous SIMD CRC32 `DeferredAppendBatch`, Primary→Secondary zero-copy `ForwardBatch` arena slicing, Secondary single-`memcpy`/SIMD-CRC32 batch replication with single cumulative `Watermark`, zero-copy scatter-gather `writev` transmit, 128 KiB codec buffers, unified FlatBuffers control-plane metadata, interleaved heap `SparseExtentIndex`, allocation-time arena pool recycling (zero steady-state `do_user_addr_fault`), lock-free `forward_quarantine` & `sealed_epochs`, and Fibonacci-mixed `IdentityHasher` — hold single-threaded `handle_frame(Append)` latency at **`1.01 µs`** (`1.68 GiB/s` at 4 KiB) and sustain **`182.6k ops/s` (`713 MB/s`)** at 4 KiB with **`0.00%` `extent-node` `RawMutex::lock_slow`** and zero late-run degradation.
 
 ### Multi-Node Cross-Machine S3 Cluster (`pipeline_append_cluster` & `concurrent_multi_stream_cluster`)
 
@@ -194,7 +194,7 @@ Key cluster-level optimizations and live failover/chaos behavior validated on th
 - **Off-lock `spawn_blocking` single-pass v4 SST encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
 - **Byte- and frame-bounded `DownstreamSender` (`4,096` frames / `32 MiB` per shard) + lock-free `forward_quarantine`:** Eliminated slow-secondary `BytesMut` slab pinning under RF=3, cutting peak `RF=3 @ 4 KiB` ExtentNode RSS by **-83%** (`10.46 GiB → 1.79 GiB`).
 - **4-way sharded `DownstreamPool` + 4-way concurrent `s3_flusher` + primary-balanced `Allocator` + self-healing backpressure recovery** scaled 9-stream RF=2 to **`385.7k ops/s` (`376.7 MB/s`)** at 1 KiB and **`469.9 MB/s`** at 4 KiB, and 9-stream RF=3 to **`417.7 MB/s`** logical (**`1.25 GB/s`** replicated).
-- **Live 3-node SLA Failover & ChaosBlade verification (`v0.17.0`):** **10/10 SLA failover scenarios passed** (`21–30 ms` active Primary crash RTO, `27–34 ms` `RF=2` Secondary crash RTO via Primary `HealReplica`, `0 ms` `RF=3` Secondary outage pause, `0` client write errors, `180,939/180,939` ACKed verified with `RPO = 0`, `62/62` v4 SST extents flushed) and **20/20 ChaosBlade fault-injection scenarios passed** (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — `12,703,338/12,703,338` ACKed verified with `0` missing, `0` corrupt, `0` gaps).
+- **Live 3-node SLA Failover & ChaosBlade verification (`v0.24.0`):** **12/12 SLA failover scenarios passed** (`27–46 ms` active Primary crash RTO, `36–56 ms` `RF=2` Secondary crash/restart/SIGTERM RTO via Primary `HealReplica`, `0 ms` `RF=3` Secondary outage pause, `0` client write errors, `205,816/205,816` ACKed verified with `RPO = 0`, `73/73` v4 SST extents flushed) and **20/20 ChaosBlade fault-injection scenarios passed** (`D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` — **`21,625,205/21,625,205`** ACKed + **`2,248,957`** live hot+cold read records verified, `+70%` vs `v0.17.0`, **`1,732/1,732`** S3 flushed, `0` missing, `0` corrupt, `0` gaps).
 
 The append, replicate, watermark, and read hot paths are **100% `Mutex`- and `RwLock`-free**: stream lookup (`papaya` pin), `StreamView` snapshot (`ArcSwap::load`, 0 atomic RMWs), leader election (`StreamWriterCell` `in_flight` `AtomicU64`), arena write (plain writer cursors + contiguous SIMD CRC32), forward to secondaries (`tokio::mpsc::try_send`), ACK queue enqueue (`crossbeam_channel`) & wait-free atomic quorum watermark drain, and in-flight decrement (`AtomicU64`) all execute with zero per-stream locking.
 
@@ -202,20 +202,22 @@ Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's
 
 ### Kafka Protocol Benchmarks (`kafka_cluster`, `confluent-kafka`)
 
-Measured with `benches/kafka_cluster.rs` using `confluent-kafka 1.1.0` (`AdminClient`, `KafkaProducer` with `ByteArraySerializer`, `KafkaConsumer` with zero-copy `BytesDeserializer`, `acks=all`, `1 KiB` payload, **`0` errors / `0` reconnects** across all cases; see [docs/testing/profiling.md](docs/testing/profiling.md) Sections 6, 7, and 9 for full matrices and bottleneck analysis):
+Measured with `benches/kafka_cluster.rs` using `confluent-kafka 1.1.0` (`AdminClient`, `KafkaProducer` with `ByteArraySerializer`, `KafkaConsumer` with zero-copy `BytesDeserializer`, `acks=all`, **`0` errors / `0` reconnects** across all cases; see [docs/testing/profiling.md](docs/testing/profiling.md) Sections 6, 7, 9, and 10 for full matrices and [docs/cost-comparison.md](docs/cost-comparison.md) for cloud TCO analysis):
 
-| Environment | Case | `batch.size` / Codec | Produce rec/s (MB/s) | Consume rec/s (MB/s) | Produce Avg / p99 | E2E Avg / p50 / p99 |
+| Environment | Case | Payload / `batch.size` / Codec | Produce rec/s (MB/s) | Consume rec/s (MB/s) | Produce Avg / p99 (Max) | E2E Avg / p50 / p99 |
 |---|---|---|---|---|---|---|
-| **Loopback `RF=2` (Memory)** | 1p Produce-only (`4p`) | `16 KiB` / `none` | **`485.2k`** (`473.8 MB/s`, steady `531k`) | — | `1.6 ms` / `4.0 ms` | — |
-| **Loopback `RF=2` (Memory)** | 1p `both` (`2p + 1c`) | `16 KiB` / `none` | **`303.6k`** (`296.4 MB/s`) | **`303.6k`** (`296.4 MB/s`) | `1.2 ms` / `2.2 ms` | **`2.4 ms` / `2.1 ms` / `11.1 ms`** |
-| **Loopback `RF=2` (Memory)** | 1p `both` (`4p + 1c`) | `16 KiB` / `lz4` | **`925.6k`** (`903.9 MB/s`) | **`922.4k`** (`900.8 MB/s`) | **`627 µs` / `1.2 ms`** | `27.3 ms` / `23.7 ms` / `79.7 ms` |
-| **Loopback `RF=2` (Memory)** | 1p Sequential scan (`1c`) | `16 KiB` / `lz4` | — | **`1.18M`** (`1.15 GB/s` uncomp.) | — | — (`2.7 ms` avg poll) |
-| **3-Node Cross-AZ `RF=3` (S3)** | 1p Batched produce (`4p`) | `16 KiB` / `none` | **`106.2k`** (`103.7 MB/s`) | — | `9.5 ms` / `78.7 ms` | — |
-| **3-Node Cross-AZ `RF=3` (S3)** | 1p Balanced `both` (`1p + 1c`) | `16 KiB` / `none` | **`36.6k`** (`35.7 MB/s`) | **`36.6k`** (`35.7 MB/s`) | **`1.7 ms` / `2.4 ms`** | **`2.9 ms` / `2.8 ms` / `4.2 ms`** |
-| **3-Node Cross-AZ `RF=3` (S3)** | 1p Batched `both` (`4p + 1c`) | `16 KiB` / `lz4` | **`695.5k`** (`679.2 MB/s`) | **`695.1k`** (`678.8 MB/s`) | **`1.2 ms` / `2.6 ms`** | **`13.7 ms` / `13.0 ms` / `28.9 ms`** |
-| **3-Node Cross-AZ `RF=3` (S3)** | 1p Sequential scan (`1c`) | `16 KiB` / `lz4` | — | **`1.02M`** (`992.8 MB/s` uncomp., peak `1.03M`) | — | — (`3.7 ms` avg poll) |
-| **3-Node Cross-AZ `RF=3` (S3)** | **1×10p `both` (`8p + 8c`, idemp)** | `16 KiB` / `none` | **`185.5k`** (`181.2 MB/s`) | **`185.4k`** (`181.1 MB/s`) | **`21.7 ms` / `285.4 ms`** | **`42.7 ms` / `12.6 ms` / `488.4 ms`** |
-| **3-Node Cross-AZ `RF=2` (S3)** | **10×1p `both` (`8p + 8c`, idemp)** | `16 KiB` / `none` | **`183.8k`** (`179.5 MB/s`, peak `199.1k`) | **`183.6k`** (`179.3 MB/s`) | `22.0 ms` / `223.6 ms` | **`37.5 ms` / `19.7 ms` / `267.3 ms`** |
+| **Loopback `RF=2` (Memory)** | 1p Produce-only (`4p`) | `1 KiB` / `16 KiB` / `none` | **`485.2k`** (`473.8 MB/s`, steady `531k`) | — | `1.6 ms` / `4.0 ms` | — |
+| **Loopback `RF=2` (Memory)** | 1p `both` (`2p + 1c`) | `1 KiB` / `16 KiB` / `none` | **`303.6k`** (`296.4 MB/s`) | **`303.6k`** (`296.4 MB/s`) | `1.2 ms` / `2.2 ms` | **`2.4 ms` / `2.1 ms` / `11.1 ms`** |
+| **Loopback `RF=2` (Memory)** | 1p `both` (`4p + 1c`) | `1 KiB` / `16 KiB` / `lz4` | **`925.6k`** (`903.9 MB/s`) | **`922.4k`** (`900.8 MB/s`) | **`627 µs` / `1.2 ms`** | `27.3 ms` / `23.7 ms` / `79.7 ms` |
+| **Loopback `RF=2` (Memory)** | 1p Sequential scan (`1c`) | `1 KiB` / `16 KiB` / `lz4` | — | **`1.18M`** (`1.15 GB/s` uncomp.) | — | — (`2.7 ms` avg poll) |
+| **3-Node Cross-AZ `RF=3` (S3)** | 1p Balanced `both` (`1p + 1c`) | `1 KiB` / `16 KiB` / `none` | **`33.1k`** (`32.3 MB/s`) | **`33.1k`** (`32.3 MB/s`) | **`1.8 ms` / `2.6 ms`** | **`2.8 ms` / `2.6 ms` / `8.2 ms`** |
+| **3-Node Cross-AZ `RF=3` (S3)** | 1p Batched `both` (`4p + 1c`) | `1 KiB` / `16 KiB` / `lz4` | **`724.6k`** (`707.6 MB/s`) | **`723.7k`** (`706.8 MB/s`) | **`1.2 ms` / `2.0 ms`** | `20.4 ms` / `11.6 ms` / `86.0 ms` |
+| **3-Node Cross-AZ `RF=3` (S3)** | 1p Sequential scan (`1c`) | `1 KiB` / `16 KiB` / `lz4` | — | **`1.06M`** (**`1.04 GB/s`** uncomp.) | — | — (`3.5 ms` avg poll, `16.8 ms` max) |
+| **3-Node Cross-AZ `RF=3` (S3)** | 1×10p `both` (`8p + 8c`, idemp) | `1 KiB` / `16 KiB` / `none` | **`150.6k`** (`147.1 MB/s`) | **`150.3k`** (`146.8 MB/s`) | `13.3 ms` / `227.2 ms` | `52.8 ms` / **`8.4 ms`** / `696.3 ms` |
+| **3-Node Cross-AZ `RF=2` (S3)** | 10×1p `both` (`8p + 8c`, idemp) | `1 KiB` / `16 KiB` / `none` | **`179.0k`** (`174.8 MB/s`) | **`178.9k`** (`174.8 MB/s`) | **`11.2 ms`** / `212.7 ms` | **`27.5 ms` / `8.0 ms`** / `454.1 ms` |
+| **6-Host Cloud VPC `RF=3` (COS)** | **1p 1-in-flight latency floor (`1p`)** | `1 KiB` / `1 B` / `none` | `3.2k` (`3.1 MB/s`, 3 COS flushes) | — | **`304 µs` / `353 µs` (`2.0 ms`)** | — *(Memory `both`: `293 µs` avg / `460 µs` p99 E2E)* |
+| **6-Host Cloud VPC `RF=3` (COS)** | **30m compact `4×4p` (`4×2C8G`, `1.5 Gbps`)** | `1 KiB` / `16 KiB` / `none` | **`72.5k`** (`70.8 MB/s`, `130.6M` recs) | **`72.5k`** (`70.8 MB/s`) | **`2.6 ms` / `5.6 ms`** | **`3.3 ms` / `2.5 ms` / `6.7 ms`** (`1,330` COS flushes) |
+| **6-Host Cloud VPC `RF=3` (COS)** | **30m skewed `10×10p` (`4×4C15G`, `5 Gbps`)** | `4 KiB` hot/warm + `1 KiB` idle / `none` | **`122.0k`** (**`476.5 MB/s`**, `837.5 GiB`) | **`122.0k`** (**`476.4 MB/s`**, zero lag) | **`4.2 ms` / `48.4 ms`** *(hot p50 **`1.7 ms`**)* | hot p50 **`4.3 ms`** (`15,440/15,440` COS, `4.2–5.1 Gbps`/EN) |
 
 ## Project Structure
 
