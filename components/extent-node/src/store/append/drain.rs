@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
-use fastant::Instant;
+use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;

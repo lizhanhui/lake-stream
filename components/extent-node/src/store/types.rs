@@ -142,7 +142,7 @@ pub(crate) struct AppendJob {
     /// `None` in test mode (no client connection).
     pub response_tx: Option<Sender<Frame>>,
     /// Timestamp when the append request entered the ExtentNode handler (if latency stats enabled).
-    pub received_at: Option<fastant::Instant>,
+    pub received_at: Option<quanta::Instant>,
 }
 
 /// Secondary replication job queued onto `job_tx` only when `in_flight > 0`

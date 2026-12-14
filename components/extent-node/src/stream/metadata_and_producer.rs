@@ -17,7 +17,8 @@ use crate::store::{StreamJob, StreamOps};
 const WALL_CLOCK_RECALIBRATE_INTERVAL_NS: u64 = 5_000_000_000;
 
 struct CalibratedWallClock {
-    anchor: fastant::Anchor,
+    anchor_instant: quanta::Instant,
+    anchor_unix_ns: u64,
     drift_ns: AtomicI64,
     next_recalibrate_ns: AtomicU64,
 }
@@ -35,30 +36,43 @@ fn recalibrate_wall_clock(clock: &CalibratedWallClock, raw_ns: u64, expected_nex
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let fresh_raw_ns = fastant::Instant::now().as_unix_nanos(&clock.anchor);
+        let fresh_raw_ns = clock.anchor_unix_ns.saturating_add(
+            quanta::Instant::now()
+                .saturating_duration_since(clock.anchor_instant)
+                .as_nanos() as u64,
+        );
         let drift = (real_ns as i128 - fresh_raw_ns as i128)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         clock.drift_ns.store(drift, Ordering::Relaxed);
     }
 }
 
-/// Process-wide `fastant` wall-clock anchor (~5 ns `rdtsc` Unix epoch ms without
+/// Process-wide `quanta` wall-clock anchor (hardware-counter Unix epoch ms without
 /// syscalls on the hot path, periodically recalibrated against `SystemTime::now()`).
 #[inline(always)]
 fn fast_unix_now_ms() -> u64 {
     static CLOCK: OnceLock<CalibratedWallClock> = OnceLock::new();
     let clock = CLOCK.get_or_init(|| {
-        let anchor = fastant::Anchor::new();
-        let init_ns = fastant::Instant::now().as_unix_nanos(&anchor);
+        // Ensure quanta's global clock is calibrated before pairing the two samples.
+        let _ = quanta::Instant::now();
+        let anchor_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let anchor_instant = quanta::Instant::now();
         CalibratedWallClock {
-            anchor,
+            anchor_instant,
+            anchor_unix_ns,
             drift_ns: AtomicI64::new(0),
             next_recalibrate_ns: AtomicU64::new(
-                init_ns.saturating_add(WALL_CLOCK_RECALIBRATE_INTERVAL_NS),
+                anchor_unix_ns.saturating_add(WALL_CLOCK_RECALIBRATE_INTERVAL_NS),
             ),
         }
     });
-    let raw_ns = fastant::Instant::now().as_unix_nanos(&clock.anchor);
+    let elapsed_ns = quanta::Instant::now()
+        .saturating_duration_since(clock.anchor_instant)
+        .as_nanos() as u64;
+    let raw_ns = clock.anchor_unix_ns.saturating_add(elapsed_ns);
     let next_recal = clock.next_recalibrate_ns.load(Ordering::Relaxed);
     if raw_ns >= next_recal {
         recalibrate_wall_clock(clock, raw_ns, next_recal);

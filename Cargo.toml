@@ -33,7 +33,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 sqlx = { version = "0.9", features = ["runtime-tokio", "mysql"] }
 refinery = { version = "0.10.0", features = ["mysql_async"] }
 mysql_async = "0.37"
-fastant = "0.1"
+quanta = { version = "0.13", default-features = false }
 hdrhistogram = "7.5"
 crossbeam-channel = "0.5"
 nix = { version = "0.32", features = ["net"] }
@@ -131,7 +131,6 @@ futures-util = { workspace = true }
 tokio-util = { workspace = true }
 sqlx = { workspace = true }
 papaya = { workspace = true }
-fastant = { workspace = true }
 hdrhistogram = { workspace = true }
 serial_test = "3"
 object_store = { workspace = true }

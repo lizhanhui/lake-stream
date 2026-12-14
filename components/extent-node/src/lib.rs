@@ -103,6 +103,9 @@ impl ExtentNode {
             .expect("failed to get ExtentNode local address");
         info!("ExtentNode server bound on {local_addr}");
 
+        // Warm up quanta's global hardware-counter calibration before serving traffic.
+        let _ = quanta::Instant::now();
+
         // Create store first (OnceLock for downstream breaks circular dep).
         let mut store_inner = ExtentNodeStore::new();
         store_inner.set_replication_timeout(Duration::from_millis(config.replication_timeout_ms));

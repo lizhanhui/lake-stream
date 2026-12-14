@@ -230,7 +230,6 @@ dependencies = [
  "common",
  "crc32c",
  "crc32fast",
- "fastant",
  "fastrace",
  "futures-util",
  "kafka-protocol",
@@ -238,6 +237,7 @@ dependencies = [
  "mysql_async",
  "papaya",
  "parking_lot 0.13.0",
+ "quanta",
  "refinery",
  "serde",
  "serde_json",
@@ -912,7 +912,6 @@ dependencies = [
  "crc32fast",
  "criterion",
  "crossbeam-channel",
- "fastant",
  "fastrace",
  "futures-util",
  "log",
@@ -924,6 +923,7 @@ dependencies = [
  "opentelemetry_sdk",
  "papaya",
  "parking_lot 0.13.0",
+ "quanta",
  "rpc",
  "server",
  "smallvec",
@@ -1825,7 +1825,6 @@ dependencies = [
  "crc32fast",
  "env_logger",
  "extent-node",
- "fastant",
  "fastrace",
  "fastrace-opentelemetry",
  "futures-util",
@@ -2754,12 +2753,12 @@ dependencies = [
  "broker-core",
  "bytes",
  "common",
- "fastant",
  "fastrace",
  "futures-util",
  "kafka-protocol",
  "log",
  "pin-project-lite",
+ "quanta",
  "serde",
  "tokio",
  "tower",
@@ -2789,6 +2788,21 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "uuid",
+]
+
+[[package]]
+name = "quanta"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73be39b77b45d82a4d1a5793fe9a89a5c143ceaa6ad0d8417982566bb0f34e11"
+dependencies = [
+ "libc",
+ "portable-atomic",
+ "raw-cpuid",
+ "wasip1",
+ "wasip2",
+ "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2932,6 +2946,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "raw-cpuid"
+version = "11.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
+dependencies = [
+ "bitflags",
 ]
 
 [[package]]
@@ -4299,6 +4322,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "wasip1"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5e26842486624357dbeb8f0381cf1fb42f022291fd787d4a816768fec8cc760"
+
+[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4668,6 +4697,9 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "writeable"

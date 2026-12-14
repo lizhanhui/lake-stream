@@ -94,6 +94,9 @@ impl BrokerContext {
         mut bound_ports: BoundBrokerPorts,
         options: BrokerStartOptions,
     ) -> Result<Arc<Self>, BrokerError> {
+        // Warm up quanta's global hardware-counter calibration before serving traffic.
+        let _ = quanta::Instant::now();
+
         let security = options
             .security
             .unwrap_or_else(|| SecurityServices::from_config(&config));
