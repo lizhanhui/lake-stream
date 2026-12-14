@@ -2,7 +2,7 @@
 
 ## Motivation
 
-Replace cloud block-based disk storage with object storage (S3-compatible) to reduce cost. Object storage has low IOPS and higher latency, so a replicated in-memory layer is required to serve hot data. The WAS (Windows Azure Storage) stream employs seal-and-new mechanism to achieve consistency,  availability and partition (CAP) at the same time through separation of concern.
+Replace cloud block-based disk storage with object storage (S3-compatible) to reduce cost. Object storage has low IOPS and higher latency, so a replicated in-memory layer is required to serve hot data. The [WAS (Windows Azure Storage)](papers/windows-azure-storage.pdf) stream employs seal-and-new mechanism to achieve consistency, availability and partition (CAP) at the same time through separation of concern.
 
 ## Core Abstractions
 
@@ -503,7 +503,7 @@ Extent capacity is adaptive per stream, controlled by three parameters set at st
 
 The first extent starts at `min_extent_capacity`. On extent-full, the next extent's capacity is multiplied by `extent_growth_factor` (capped at `max_extent_capacity`). On idle-shrink (extent under-utilized for 5 minutes), capacity halves (floored at `min_extent_capacity`). This ensures hot streams quickly reach steady-state capacity while idle streams reclaim memory.
 
-See [adaptive-capacity.md](adaptive-capacity.md) for the full scaling model, decision flow, and implementation details.
+See [docs/plan/adaptive-capacity.md](plan/adaptive-capacity.md) for the full scaling model, decision flow, and implementation details.
 
 #### Seal
 
@@ -818,3 +818,10 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 | Autonomous lifecycle ordering | Local ~10 µs rollover + off-path `PendingSealBarrier` quorum gate + ACKed `UpdateExtentImmutable` / `UpdateExtentFlushed` / `ForwardFlushed` RPCs | Keeps append hot path untouched while guaranteeing every `Immutable`/`Flushed` MySQL row exists on a write quorum and enforces strict `Mutable → Immutable → Flushed` extent transitions while reserving `sealed` for epochs (`EpochSealed`, `epoch_sealed`, `SealRequired`; see [docs/plan/structural-simplication.md](plan/structural-simplication.md) and [docs/arch-comparison.md](arch-comparison.md)) |
 | Idempotent producer deduplication | Native Primary `ExtentNode` `ProducerStateTable` (5-batch ring + `EntrySequenceMeta` in FlatBuffers) + `Seal-and-New` MySQL/`RegisterExtent` handoff | Keeps `lake-broker` 100% stateless (zero VIP `Produce` forwarding or broker-failover seals), preserves 1-RTT pipelining and universal 16-byte arena/S3 framing, and adds zero steady-state latency overhead (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)) |
 | Unified Kafka & MQTT broker | Shared stateless `Arc<BrokerContext>`, `AdaptiveTrieGeneralization` (`ATG`), broker-aggregated `ClusterSubRouter` + `BrokerMesh`, unified MySQL / OceanBase `MqttStateStore`, and Kafka `mqtt.bindings` exchange forwarding | Enables zero-bridge bidirectional Kafka <-> MQTT delivery (`< 1 ms` cross-broker wakeup), bounds LakeStream stream density for millions of MQTT topics, eliminates external KV infrastructure, and lifts single-node limits on wildcard Retained, ClientID takeover, Persistent Sessions, and crash Will recovery (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md)) |
+
+## Related Documentation & Reference Papers
+
+- **Design Plans (`docs/plan/`)**: [adaptive-capacity.md](plan/adaptive-capacity.md), [pipeline.md](plan/pipeline.md), [metadata.md](plan/metadata.md), [kafka-testing.md](plan/kafka-testing.md), [explicit-epoch-state-machine.md](plan/explicit-epoch-state-machine.md), [observability.md](plan/observability.md)
+- **Verification & Test Reports (`docs/testing/`)**: [profiling.md](testing/profiling.md) ([history](testing/profiling-history.md)), [sla.md](testing/sla.md) ([history](testing/sla-history.md)), [chaos-testing.md](testing/chaos-testing.md) ([history](testing/chaos-testing-history.md)), [stream-density.md](testing/stream-density.md)
+- **Reference Papers (`docs/papers/`)**: [windows-azure-storage.pdf](papers/windows-azure-storage.pdf) ([slides](papers/windows-azure-storage.pptx)), [fast23-li-qiang_more.pdf](papers/fast23-li-qiang_more.pdf), [fast21-pan.pdf](papers/fast21-pan.pdf), [TheTailAtScale.pdf](papers/TheTailAtScale.pdf), [memory-direct-reclaim-latency.pdf](papers/memory-direct-reclaim-latency.pdf), [memory-reclaim.pdf](papers/memory-reclaim.pdf)
+- **Historical Archive (`docs/archive/`)**: [failover-latency.md](archive/failover-latency.md) and archived issue reviews
