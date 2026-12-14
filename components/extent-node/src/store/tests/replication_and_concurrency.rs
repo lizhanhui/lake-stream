@@ -1881,7 +1881,11 @@ async fn concurrent_system_tick_append_and_seal_preserves_in_flight_exclusion() 
     let mut cfg = test_config(sid.0, 1);
     cfg.epoch = Epoch(1);
     cfg.storage_class = StorageClass::S3;
-    cfg.policy.cache = 4;
+    // No S3 flusher is attached in this unit test, so sealed extents are never
+    // marked flushed; keep `cache` large enough that 1ms TimeBasedFlush and
+    // ExtentFull rollovers during the 15ms race never trip S3 backpressure
+    // (`ErrorCode::ResourceExhausted`).
+    cfg.policy.cache = 4096;
     cfg.policy.min_capacity = 64 * 1024;
     cfg.policy.max_capacity = 64 * 1024;
     cfg.policy.enable_extent_pool = false;
