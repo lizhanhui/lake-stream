@@ -10,7 +10,8 @@
 
 use logforth::append;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
+use logforth::layout::text::TextLayout;
+use logforth::starter_log::LogStarterExt;
 
 #[cfg(feature = "tracing")]
 use std::borrow::Cow;
@@ -37,28 +38,35 @@ use opentelemetry_sdk::Resource;
 ///
 /// Safe to call multiple times in the same process (subsequent calls are no-ops).
 pub fn init_logging(default_filter: &str) {
-    let make_filter = || RustLogFilterBuilder::from_default_env_or(default_filter).build();
+    let make_filter = || {
+        RustLogFilterBuilder::from_default_env_or(default_filter)
+            .unwrap_or_else(|err| {
+                eprintln!("invalid log filter configuration ({err}); using error level");
+                RustLogFilterBuilder::new()
+            })
+            .build()
+    };
 
     #[cfg(feature = "tracing")]
-    let _ = logforth::starter_log::builder()
+    let _ = logforth::builder()
         .dispatch(|d| {
             d.filter(make_filter())
-                .diagnostic(diagnostic::FastraceDiagnostic::default())
+                .diagnostic(diagnostic::fastrace::FastraceDiagnostic::default())
                 .append(append::Stderr::default().with_layout(TextLayout::default()))
         })
         .dispatch(|d| {
             d.filter(make_filter())
-                .append(append::FastraceEvent::default())
+                .append(append::fastrace::FastraceEvent::default())
         })
-        .try_apply();
+        .try_install();
 
     #[cfg(not(feature = "tracing"))]
-    let _ = logforth::starter_log::builder()
+    let _ = logforth::builder()
         .dispatch(|d| {
             d.filter(make_filter())
                 .append(append::Stderr::default().with_layout(TextLayout::default()))
         })
-        .try_apply();
+        .try_install();
 }
 
 /// Resolve the OTLP traces HTTP endpoint from explicit config or standard environment variables.
