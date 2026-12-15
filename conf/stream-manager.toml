@@ -29,3 +29,22 @@ heartbeat_check_interval_ms = 3000
 # Optional OTLP/HTTP traces endpoint (e.g. local GreptimeDB).
 # Can also be set via OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
 # otlp_endpoint = "http://127.0.0.1:4000/v1/otlp/v1/traces"
+
+# Metadata backend: "mysql" (default) or "raft" (embedded OpenRaft + RocksDB).
+# metadata_backend = "mysql"
+
+# Internal SM-to-SM peer port (used for Follower-to-Leader forwarding in both
+# MySQL and Raft modes, and OpenRaft RPCs in Raft mode). Default: 9802.
+# raft_port = 9802
+
+# Embedded Raft settings (used when metadata_backend = "raft"):
+# raft_node_id = 1
+# raft_data_dir = "/var/lib/lake-stream/sm-raft"
+# raft_heartbeat_interval_ms = 150
+# raft_election_timeout_min_ms = 450
+# raft_election_timeout_max_ms = 900
+# raft_snapshot_logs_threshold = 10000
+# [[raft_peers]]
+# node_id = 1
+# raft_addr = "10.0.0.1:9802"
+# rpc_addr = "10.0.0.1:9800"

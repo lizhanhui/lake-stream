@@ -74,15 +74,20 @@ pub struct MetadataGcConfig {
 /// 5. Periodically runs metadata retention GC (`CARBON-015`) when configured.
 ///
 /// Returns when the shutdown signal is received.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_heartbeat_checker(
     sm_store: Arc<StreamManagerStore>,
     node_id: String,
+    peer_addr: String,
+    is_leader_flag: Arc<AtomicBool>,
     check_interval: Duration,
     lease_duration_secs: u32,
     flush_staleness_threshold_ms: u32,
     gc_config: MetadataGcConfig,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
+    use openraft::async_runtime::WatchReceiver;
+
     info!("heartbeat checker started, interval={check_interval:?}");
     let mut is_leader = false;
     let mut last_gc_at: Option<Instant> = None;
@@ -93,39 +98,65 @@ pub async fn run_heartbeat_checker(
     // subsequent ticks maintain a fixed cadence even if a pass takes work.
     ticker.tick().await;
 
+    let mut raft_metrics_rx = sm_store
+        .store()
+        .raft_backend()
+        .map(|rb| (rb.node_id(), rb.raft().metrics()));
+
     loop {
-        // Acquire or renew leadership lease (runs immediately on first iteration
-        // so the SM doesn't wait a full check_interval before competing).
+        // Acquire or renew leadership (OpenRaft quorum ReadIndex in Raft mode,
+        // or `stream_manager_leadership` lease with `peer_addr` in MySQL mode).
         let store = sm_store.store();
         let metrics = sm_store.metrics();
+
+        if let Some(rb) = store.raft_backend() {
+            let (term, applied) = rb.raft_term_and_applied();
+            metrics.set_raft_state(term, applied);
+        }
+
         let lease_result = if is_leader {
-            store.renew_leadership(&node_id, lease_duration_secs).await
+            store
+                .renew_leadership_with_peer(&node_id, &peer_addr, lease_duration_secs)
+                .await
         } else {
             store
-                .try_acquire_leadership(&node_id, lease_duration_secs)
+                .try_acquire_leadership_with_peer(&node_id, &peer_addr, lease_duration_secs)
                 .await
         };
 
-        match lease_result {
+        let became_leader = match lease_result {
             Ok(true) => {
-                if !is_leader {
-                    info!("acquired SM leadership lease");
+                let gained = !is_leader;
+                if gained {
+                    info!("acquired SM leadership (node_id={node_id}, peer_addr={peer_addr})");
                 }
                 is_leader = true;
+                gained
             }
             Ok(false) => {
                 if is_leader {
-                    info!("lost SM leadership lease");
+                    info!("lost SM leadership");
                 }
                 is_leader = false;
+                false
             }
             Err(e) => {
                 warn!("leadership lease operation failed: {e}");
                 metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
                 is_leader = false;
+                false
             }
-        }
+        };
+        is_leader_flag.store(is_leader, Ordering::Release);
         metrics.set_leader(is_leader);
+
+        if became_leader {
+            sm_store.on_became_leader();
+            let reconcile_sm = Arc::clone(&sm_store);
+            tokio::spawn(async move {
+                reconcile_sm.reconcile_on_startup().await;
+            });
+        }
 
         // Refresh cached cluster inventory for non-blocking OTLP metrics export.
         match store.get_inventory_metrics().await {
@@ -137,20 +168,21 @@ pub async fn run_heartbeat_checker(
         }
 
         // Only check expired nodes and recover unhealthy/unready streams if we
-        // hold the leadership lease.
+        // hold leadership.
         if is_leader {
             match check_expired_and_recover_with_lease(
                 &sm_store,
-                Some((node_id.as_str(), lease_duration_secs)),
+                Some((node_id.as_str(), peer_addr.as_str(), lease_duration_secs)),
             )
             .await
             {
                 Ok((dead_count, recovered_count, repaired_count, still_leader)) => {
                     if !still_leader {
                         warn!(
-                            "lost SM leadership lease mid-failover pass; aborting remaining work"
+                            "lost SM leadership mid-failover pass; aborting remaining work"
                         );
                         is_leader = false;
+                        is_leader_flag.store(false, Ordering::Release);
                         metrics.set_leader(false);
                     } else {
                         if dead_count > 0 || recovered_count > 0 || repaired_count > 0 {
@@ -210,13 +242,35 @@ pub async fn run_heartbeat_checker(
         }
 
         // Wait for next check interval, an urgent node incarnation/disconnect
-        // wake-up, or shutdown signal.
+        // wake-up, a Raft leadership change, or shutdown signal.
+        let raft_leader_changed = async {
+            match &mut raft_metrics_rx {
+                Some((my_id, rx)) => loop {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    let m = rx.borrow_watched().clone();
+                    metrics.set_raft_state(
+                        m.current_term,
+                        m.last_applied.map_or(0, |id| id.index()),
+                    );
+                    let now_leader = m.current_leader == Some(*my_id);
+                    if now_leader != is_leader {
+                        break;
+                    }
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             _ = ticker.tick() => {}
             _ = wake.notified() => {}
+            _ = raft_leader_changed => {}
             _ = shutdown_rx.recv() => {
                 info!("heartbeat checker received shutdown signal");
                 if is_leader {
+                    is_leader_flag.store(false, Ordering::Release);
                     metrics.set_leader(false);
                     if let Err(e) = sm_store.store().release_leadership(&node_id).await {
                         warn!("failed to release leadership on shutdown: {e}");
@@ -248,7 +302,7 @@ pub async fn check_expired_and_recover(
 /// Returns `(dead_nodes_marked, streams_failed_over, unready_extents_repaired, still_leader)`.
 pub async fn check_expired_and_recover_with_lease(
     sm_store: &Arc<StreamManagerStore>,
-    leader_lease: Option<(&str, u32)>,
+    leader_lease: Option<(&str, &str, u32)>,
 ) -> Result<(usize, usize, usize, bool), common::errors::StorageError> {
     let store = sm_store.store();
     let expired = store.get_expired_nodes().await?;
@@ -535,11 +589,12 @@ pub async fn check_expired_and_recover_with_lease(
     let mut renew_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     if !work.is_empty()
-        && let Some((leader_id, lease_secs)) = leader_lease
+        && let Some((leader_id, peer_addr, lease_secs)) = leader_lease
     {
         let (tx, mut rx) = oneshot::channel::<()>();
         let renew_store = store.clone();
         let renew_id = leader_id.to_string();
+        let renew_peer = peer_addr.to_string();
         let renew_flag = Arc::clone(&lease_lost);
         let interval = Duration::from_secs(((lease_secs / 3).max(1)) as u64);
         let handle = tokio::spawn(async move {
@@ -547,7 +602,10 @@ pub async fn check_expired_and_recover_with_lease(
                 tokio::select! {
                     _ = &mut rx => break,
                     _ = tokio::time::sleep(interval) => {
-                        match renew_store.renew_leadership(&renew_id, lease_secs).await {
+                        match renew_store
+                            .renew_leadership_with_peer(&renew_id, &renew_peer, lease_secs)
+                            .await
+                        {
                             Ok(true) => {}
                             Ok(false) => {
                                 renew_flag.store(true, Ordering::Release);

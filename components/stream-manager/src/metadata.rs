@@ -1,418 +1,69 @@
-mod discovery;
-mod epoch_seal;
-mod epoch_transition;
-mod extent_lifecycle;
-mod node_metrics_and_lease;
-mod nodes;
-mod progress_flush_and_gc;
-mod streams;
+mod mysql;
+pub mod raft;
+pub mod types;
 
-use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use common::errors::StorageError;
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentState, NodeState, Offset, StorageClass, StreamId,
-    TimestampType,
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeDetail,
+    NodeMetrics, NodeState, ReplicaDetail, StorageClass, StreamId, TimestampType,
 };
-use log::info;
-use snafu::ResultExt;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
-use sqlx::{MySqlPool, Row};
 
-mod embedded {
-    use refinery::embed_migrations;
-    embed_migrations!("./migrations");
+pub use mysql::MySqlMetadataBackend;
+pub use raft::RaftMetadataBackend;
+pub use types::{
+    ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochSealResult,
+    EpochTransitionEventRow, EpochTransitionRow, ExtentRow, LeaderEndpoint,
+    MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealedOnlyStreamInfo,
+    SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow, TransitionAxis,
+    TransitionKind, can_transition, can_transition_activation, can_transition_phase2,
+};
+
+#[derive(Clone)]
+enum MetadataBackend {
+    MySql(MySqlMetadataBackend),
+    Raft(Arc<RaftMetadataBackend>),
 }
 
-/// A row from the `stream` table.
-#[derive(Debug, Clone)]
-pub struct StreamRow {
-    pub stream_id: StreamId,
-    pub stream_name: String,
-    pub replication_factor: u8,
-    pub min_extent_capacity: u32,
-    pub max_extent_capacity: u32,
-    pub cache_extents: u16,
-    pub extent_growth_factor: u8,
-    pub enable_extent_pool: bool,
-    pub storage_class: StorageClass,
-    pub timestamp_type: TimestampType,
-    pub trim_offset: u64,
-}
-
-/// Summary counters returned by a single metadata retention GC pass (`CARBON-015`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MetadataGcStats {
-    pub extents_pruned: u64,
-    pub replicas_pruned: u64,
-    pub streams_trimmed: u64,
-}
-
-/// Point-in-time cluster metadata inventory snapshot for StreamManager metrics (`CARBON-015`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClusterInventorySnapshot {
-    pub nodes_alive: u64,
-    pub nodes_draining: u64,
-    pub nodes_dead: u64,
-    pub streams_total: u64,
-    pub extents_mutable: u64,
-    pub extents_immutable: u64,
-    pub extents_flushed: u64,
-}
-
-/// Summary of a stream that currently has no `Active` extent, used by
-/// `heartbeat_checker` to distinguish SM-fenced `SealedOnly` epochs from
-/// healthy Primary backpressure `SealedOnly` streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SealedOnlyStreamInfo {
-    pub stream_id: StreamId,
-    pub epoch: Epoch,
-    pub replication_factor: u8,
-    /// `true` iff StreamManager explicitly fenced this epoch via `seal_epoch_only`
-    /// (e.g. `IsolateMode::Panic`), so reopening cannot resume in-place.
-    pub epoch_sealed: bool,
-    /// `true` iff this is an S3 stream with at least one unflushed `Sealed` extent.
-    pub has_immutable_s3: bool,
-    /// Seconds elapsed since the stream's latest extent seal/flush activity (or
-    /// `stream.updated_at` if no extents exist).
-    pub last_activity_age_secs: i64,
-}
-
-/// A row from the `extent` table.
-#[derive(Debug, Clone)]
-pub struct ExtentRow {
-    pub extent_id: ExtentId,
-    pub stream_id: StreamId,
-    pub start_offset: u64,
-    pub end_offset: u64,
-    pub first_timestamp_ms: u64,
-    pub max_timestamp_ms: u64,
-    pub state: ExtentState,
-    pub epoch: Epoch,
-    pub s3_key: Option<String>,
-}
-
-/// Kind of an `epoch_transition` row (stored TINYINT, see V1 schema).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitionKind {
-    /// Create a successor extent at `epoch + 1` (also used for initial creation,
-    /// where `prev_extent_id IS NULL` and Phase 2 is `NotApplicable`).
-    Advance,
-    /// Seal `epoch` in place (`SealedOnly`): no successor extent is allocated.
-    SealOnly,
-}
-
-impl TransitionKind {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::Advance => 0,
-            Self::SealOnly => 1,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Advance),
-            1 => Some(Self::SealOnly),
-            _ => None,
-        }
-    }
-}
-
-/// Activation axis of an epoch transition: whether the successor extent is
-/// registered on all replicas and visible to clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivationState {
-    NotApplicable,
-    Allocated,
-    Registering,
-    RegisterFailed,
-    Ready,
-    Superseded,
-}
-
-impl ActivationState {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::NotApplicable => 0,
-            Self::Allocated => 1,
-            Self::Registering => 2,
-            Self::RegisterFailed => 3,
-            Self::Ready => 4,
-            Self::Superseded => 5,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::NotApplicable),
-            1 => Some(Self::Allocated),
-            2 => Some(Self::Registering),
-            3 => Some(Self::RegisterFailed),
-            4 => Some(Self::Ready),
-            5 => Some(Self::Superseded),
-            _ => None,
-        }
-    }
-}
-
-/// Phase 2 axis of an epoch transition: whether `SealExtentNodeCommit` has been
-/// delivered for the sealed predecessor extent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase2State {
-    NotApplicable,
-    Pending,
-    Committed,
-}
-
-impl Phase2State {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::NotApplicable => 0,
-            Self::Pending => 1,
-            Self::Committed => 2,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::NotApplicable),
-            1 => Some(Self::Pending),
-            2 => Some(Self::Committed),
-            _ => None,
-        }
-    }
-}
-
-/// Which axis of an epoch transition changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitionAxis {
-    Activation,
-    Phase2,
-}
-
-impl TransitionAxis {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::Activation => 0,
-            Self::Phase2 => 1,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Activation),
-            1 => Some(Self::Phase2),
-            _ => None,
-        }
-    }
-}
-
-/// Legal activation transitions. `Ready`/`Superseded`/`NotApplicable` are terminal
-/// on this axis; `Ready` is only reachable from `Registering` (a claimed
-/// registration attempt), never directly from `Allocated`.
-pub fn can_transition_activation(from: ActivationState, to: ActivationState) -> bool {
-    use ActivationState::*;
-    matches!(
-        (from, to),
-        (Allocated, Registering)
-            | (Allocated, Superseded)
-            | (Registering, Ready)
-            | (Registering, RegisterFailed)
-            | (Registering, Superseded)
-            | (RegisterFailed, Registering)
-            | (RegisterFailed, Superseded)
-    )
-}
-
-/// Legal Phase 2 transitions: `Pending -> Committed` only.
-pub fn can_transition_phase2(from: Phase2State, to: Phase2State) -> bool {
-    matches!((from, to), (Phase2State::Pending, Phase2State::Committed))
-}
-
-/// Raw-value dispatch over both axes (unknown stored values are never legal).
-pub fn can_transition(axis: TransitionAxis, from: u8, to: u8) -> bool {
-    match axis {
-        TransitionAxis::Activation => {
-            match (ActivationState::from_u8(from), ActivationState::from_u8(to)) {
-                (Some(f), Some(t)) => can_transition_activation(f, t),
-                _ => false,
-            }
-        }
-        TransitionAxis::Phase2 => match (Phase2State::from_u8(from), Phase2State::from_u8(to)) {
-            (Some(f), Some(t)) => can_transition_phase2(f, t),
-            _ => false,
-        },
-    }
-}
-
-/// A row from the `epoch_transition` table plus derived `updated_age_secs`.
-#[derive(Debug, Clone)]
-pub struct EpochTransitionRow {
-    pub id: u64,
-    pub stream_id: StreamId,
-    pub epoch: Epoch,
-    pub kind: TransitionKind,
-    pub prev_extent_id: Option<ExtentId>,
-    pub prev_start_offset: Option<u64>,
-    pub prev_end_offset: Option<u64>,
-    pub new_extent_id: Option<ExtentId>,
-    pub activation: ActivationState,
-    pub phase2: Phase2State,
-    pub register_attempts: u32,
-    pub phase2_attempts: u32,
-    pub last_error: Option<String>,
-    pub owner: Option<String>,
-    pub version: u32,
-    /// CAS guard for the activation axis only. Phase 2 updates never bump it,
-    /// so a Phase 2 CAS cannot invalidate an in-flight registration claim.
-    pub activation_version: u32,
-    /// CAS guard for the Phase 2 axis only.
-    pub phase2_version: u32,
-    pub updated_age_secs: i64,
-    pub updated_age_ms: i64,
-    /// Age since the transition row was created (`created_at`), used for the
-    /// initial allocation grace window before superseding a freshly allocated
-    /// epoch.
-    pub created_age_ms: i64,
-    /// Age of the active registration claim (`lease_updated_at`). Updated only
-    /// on transition into `Registering` (never on Phase 2 or `RegisterFailed`),
-    /// so it tracks the registration lease age without resetting on failure.
-    pub lease_age_ms: i64,
-}
-
-impl EpochTransitionRow {
-    /// Terminal iff activation is Ready/Superseded/NotApplicable and Phase 2 is
-    /// Committed/NotApplicable.
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self.activation,
-            ActivationState::Ready | ActivationState::Superseded | ActivationState::NotApplicable
-        ) && matches!(
-            self.phase2,
-            Phase2State::Committed | Phase2State::NotApplicable
-        )
-    }
-
-    /// Whether the successor extent of this transition is visible to clients.
-    pub fn is_ready(&self) -> bool {
-        self.activation == ActivationState::Ready
-    }
-}
-
-/// A row from the `epoch_transition_event` table (append-only diagnosis log).
-#[derive(Debug, Clone)]
-pub struct EpochTransitionEventRow {
-    pub axis: TransitionAxis,
-    pub from_state: u8,
-    pub to_state: u8,
-    pub reason: Option<String>,
-    pub actor: Option<String>,
-    pub created_age_secs: i64,
-}
-
-/// Result of resolving a target millisecond timestamp against StreamManager metadata.
-#[derive(Debug, Clone)]
-pub struct SeekTimestampDbResult {
-    pub trim_offset: u64,
-    pub exact_match: Option<(Offset, Option<u64>)>,
-    pub extents: Vec<ExtentInfo>,
-}
-
-/// A sealed extent that has been stuck past the staleness threshold.
-#[derive(Debug, Clone)]
-pub struct StaleExtentRow {
-    pub stream_id: StreamId,
-    pub extent_id: ExtentId,
-    pub epoch: Epoch,
-    pub start_offset: u64,
-    pub end_offset: u64,
-}
-
-/// A row from the `stream_replica` table (keyed by stream_id + epoch).
-#[derive(Debug, Clone)]
-pub struct StreamReplicaRow {
-    pub stream_id: StreamId,
-    pub epoch: Epoch,
-    pub node_addr: String,
-    pub role: u8,
-}
-
-/// Result of an atomic epoch-bump + seal + successor allocation transaction.
-#[derive(Debug, Clone)]
-pub enum EpochSealResult {
-    /// The stream advanced atomically from `expected_epoch` to `new_epoch`, the
-    /// target extent was sealed (clamped >= any already-Flushed S3 offset), and
-    /// a new active extent + replica set were created.
-    Sealed {
-        new_epoch: Epoch,
-        new_extent_id: ExtentId,
-        effective_sealed_extent_id: ExtentId,
-        effective_end_offset: u64,
-    },
-    /// Another caller already advanced the stream past `expected_epoch`.
-    EpochAlreadyAdvanced {
-        current_epoch: Epoch,
-        primary_addr: String,
-    },
-    /// Only returned by `bump_epoch_if_unready` when the target epoch's
-    /// transition already reached activation `Ready` (or no live transition
-    /// exists) before the transaction locked the stream.
-    ExtentAlreadyReady,
-}
-
-/// A row from the `node` table.
-#[derive(Debug, Clone)]
-pub struct NodeRow {
-    pub node_id: String,
-    pub addr: String,
-    pub heartbeat_interval_ms: i32,
-    pub state: NodeState,
-    pub availability_zone: String,
-    pub placement_group: String,
-    /// Current registration incarnation (populated by `get_alive_nodes`, 0 otherwise).
-    pub incarnation_id: u64,
-    /// Last heartbeat timestamp in Unix milliseconds from MySQL (populated by `get_alive_nodes`, 0 otherwise).
-    pub last_heartbeat_ms: i64,
-}
-
-/// Cluster-wide S3 rolling-update / drain safety snapshot (`CARBON-009`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrainSafetyStatus {
-    /// Non-empty `Sealed` S3 extents that would have `<= 1` alive matching-incarnation
-    /// replica (or `0` when excluding a target node), making another pod disruption unsafe.
-    pub at_risk_sealed_s3_extents: u64,
-    /// `Active` S3 extents that are unready (activation != Ready) or have fewer than
-    /// write quorum (`RF/2 + 1`) alive matching-incarnation replicas.
-    pub under_replicated_active_s3_extents: u64,
-}
-
-impl DrainSafetyStatus {
-    pub fn is_safe(&self) -> bool {
-        self.at_risk_sealed_s3_extents == 0 && self.under_replicated_active_s3_extents == 0
-    }
-}
-
-/// Per-connection prepared-statement LRU cap for `sqlx::MySqlPool`.
-///
-/// OceanBase (MySQL-compatible mode) defaults to `open_cursors = 50` per session
-/// and counts every server-side `COM_STMT_PREPARE` against that limit, whereas
-/// `sqlx-mysql` defaults to `statement_cache_capacity = 100`. Capping the LRU at
-/// `32` guarantees at most `33` open cursors per connection (leaving headroom for
-/// internal / one-shot queries without requiring tenant-level DBA tuning) while
-/// keeping hot steady-state queries cached.
-pub const MYSQL_STATEMENT_CACHE_CAPACITY: usize = 32;
-
-/// MySQL-backed metadata store for StreamManager.
+/// Pluggable metadata store facade for `StreamManager` (supporting MySQL / OceanBase
+/// and embedded OpenRaft + RocksDB backends).
 #[derive(Clone)]
 pub struct MetadataStore {
-    pool: MySqlPool,
-    /// MySQL URL retained for Refinery migrations (which uses mysql_async, not sqlx).
-    url: String,
+    backend: MetadataBackend,
 }
 
 impl MetadataStore {
-    /// Connect to MySQL with the default pool size (32) and return a MetadataStore.
+    /// Wrap a connected [`MySqlMetadataBackend`].
+    pub fn from_mysql(mysql: MySqlMetadataBackend) -> Self {
+        Self {
+            backend: MetadataBackend::MySql(mysql),
+        }
+    }
+
+    /// Wrap a started [`RaftMetadataBackend`].
+    pub fn from_raft(raft: Arc<RaftMetadataBackend>) -> Self {
+        Self {
+            backend: MetadataBackend::Raft(raft),
+        }
+    }
+
+    /// Access the underlying Raft backend when running in `metadata_backend = "raft"` mode.
+    pub fn raft_backend(&self) -> Option<&Arc<RaftMetadataBackend>> {
+        match &self.backend {
+            MetadataBackend::Raft(r) => Some(r),
+            MetadataBackend::MySql(_) => None,
+        }
+    }
+
+    pub fn is_raft(&self) -> bool {
+        matches!(self.backend, MetadataBackend::Raft(_))
+    }
+
+    /// Connect to MySQL with the default pool size (32) and return a `MetadataStore`.
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
-        Self::connect_with_max_connections(url, 32).await
+        Ok(Self::from_mysql(MySqlMetadataBackend::connect(url).await?))
     }
 
     /// Connect to MySQL with an explicit `max_connections` pool limit (#11).
@@ -420,197 +71,1219 @@ impl MetadataStore {
         url: &str,
         max_connections: u32,
     ) -> Result<Self, StorageError> {
-        // MySQL servers with binary collation (e.g. utf8mb4_0900_bin) return
-        // VARCHAR columns as VARBINARY, which sqlx cannot decode into Rust
-        // String. Append charset to URL and set on options for belt-and-suspenders.
-        let sqlx_url = if url.contains('?') {
-            format!("{url}&charset=utf8mb4")
-        } else {
-            format!("{url}?charset=utf8mb4")
-        };
-        let options: MySqlConnectOptions = sqlx_url.parse().map_err(|e| {
-            InternalSnafu {
-                message: format!("parse MySQL URL: {e}"),
-            }
-            .build()
-        })?;
-        let options = options
-            .charset("utf8mb4")
-            .statement_cache_capacity(MYSQL_STATEMENT_CACHE_CAPACITY);
-
-        let pool = MySqlPoolOptions::new()
-            .max_connections(max_connections.max(1))
-            .connect_with(options)
-            .await
-            .context(DatabaseSnafu {
-                message: "MySQL connect",
-            })?;
-        Ok(Self {
-            pool,
-            // Store the base URL (without charset) for Refinery migrations
-            // (mysql_async doesn't support the charset URL parameter).
-            url: url.to_string(),
-        })
+        Ok(Self::from_mysql(
+            MySqlMetadataBackend::connect_with_max_connections(url, max_connections).await?,
+        ))
     }
 
-    /// Run Refinery migrations against the database under a MySQL advisory lock
-    /// (`GET_LOCK('lake_stream_migrate', 30)`) so concurrent multi-replica SM
-    /// startups never race on DDL (#18).
-    ///
-    /// Refinery uses `mysql_async` under the hood (separate from the sqlx pool).
-    /// It creates a `refinery_schema_history` table to track applied migrations
-    /// and only runs new ones.
+    /// Run schema migrations (MySQL Refinery migrations; no-op on Raft).
     pub async fn migrate(&self) -> Result<(), StorageError> {
-        let mut lock_conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection for migration lock",
-        })?;
-        let lock_row = sqlx::query("SELECT GET_LOCK('lake_stream_migrate', 30) AS acquired")
-            .fetch_one(&mut *lock_conn)
-            .await
-            .context(DatabaseSnafu {
-                message: "acquire MySQL migration advisory lock",
-            })?;
-        let acquired = lock_row
-            .try_get::<Option<i64>, _>("acquired")
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if acquired != 1 {
-            return MigrationSnafu {
-                message: "timed out waiting for MySQL advisory lock 'lake_stream_migrate'",
-            }
-            .fail();
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.migrate().await,
+            MetadataBackend::Raft(_) => Ok(()),
         }
-
-        let migrate_result = async {
-            let opts = mysql_async::Opts::from_url(&self.url).map_err(|e| {
-                MigrationSnafu {
-                    message: format!("parse mysql url: {e}"),
-                }
-                .build()
-            })?;
-            let mut pool = mysql_async::Pool::new(opts);
-            let run_res = embedded::migrations::runner()
-                .run_async(&mut pool)
-                .await
-                .map_err(|e| {
-                    MigrationSnafu {
-                        message: format!("migration: {e}"),
-                    }
-                    .build()
-                });
-            let _ = pool.disconnect().await;
-            run_res?;
-            Ok::<(), StorageError>(())
-        }
-        .await;
-
-        let _ = sqlx::query("SELECT RELEASE_LOCK('lake_stream_migrate')")
-            .execute(&mut *lock_conn)
-            .await;
-
-        migrate_result?;
-        info!("database migrations applied");
-        Ok(())
     }
 
-    /// Lightweight MySQL connectivity check for StreamManager `/readyz` (`CARBON-009`).
+    /// Lightweight metadata readiness check for StreamManager `/readyz`.
     pub async fn ping(&self) -> Result<(), StorageError> {
-        sqlx::query("SELECT 1")
-            .fetch_one(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "MySQL ping",
-            })?;
-        Ok(())
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.ping().await,
+            MetadataBackend::Raft(r) => r.ping().await,
+        }
     }
 
-    /// Evaluate whether the cluster can safely undergo a rolling pod restart or
-    /// node drain without endangering the last in-memory copy of S3 stream data (`CARBON-009`).
-    ///
-    /// - When `exclude_node_id` is `None` (used by ExtentNode `/readyz` during StatefulSet
-    ///   rolling updates): checks whether any non-empty `Sealed` S3 extent has `<= 1` alive
-    ///   matching-incarnation replica (meaning a single node holds the sole surviving RAM copy
-    ///   while flushing to S3) or any `Active` S3 extent is unready / below write quorum.
-    /// - When `exclude_node_id` is `Some(node_id)` (used by `preStop` / operator drain check):
-    ///   checks whether stopping `node_id` would leave any non-empty `Sealed` S3 extent with
-    ///   `0` alive copies or any `Active` S3 extent below write quorum.
+    /// Evaluate cluster rolling-update / drain safety (`CARBON-009`).
     pub async fn get_cluster_drain_safety(
         &self,
         exclude_node_id: Option<&str>,
     ) -> Result<DrainSafetyStatus, StorageError> {
-        let exclude = exclude_node_id.unwrap_or("");
-        let sealed_threshold: i64 = if exclude.is_empty() { 1 } else { 0 };
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_cluster_drain_safety(exclude_node_id).await,
+            MetadataBackend::Raft(r) => r.get_cluster_drain_safety(exclude_node_id).await,
+        }
+    }
 
-        let sealed_row = sqlx::query(
-            "SELECT COUNT(*) AS cnt FROM ( \
-               SELECT e.stream_id, e.extent_id, \
-                      COALESCE(SUM(CASE \
-                        WHEN n.state = ? \
-                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
-                         AND (? = '' OR n.node_id != ?) \
-                        THEN 1 ELSE 0 END), 0) AS alive_copies \
-               FROM extent e \
-               INNER JOIN stream s ON e.stream_id = s.stream_id \
-               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class = 0 \
-                 AND e.state = ? \
-                 AND e.start_offset < e.end_offset \
-               GROUP BY e.stream_id, e.extent_id \
-               HAVING alive_copies <= ? \
-             ) AS at_risk",
-        )
-        .bind(NodeState::Alive.as_u8())
-        .bind(exclude)
-        .bind(exclude)
-        .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Immutable.as_u8())
-        .bind(sealed_threshold)
-        .fetch_one(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "get_cluster_drain_safety (sealed)",
-        })?;
-        let at_risk_sealed_s3_extents = sealed_row.get::<i64, _>("cnt").max(0) as u64;
+    // ── Stream operations ──
 
-        let active_row = sqlx::query(
-            "SELECT COUNT(*) AS cnt FROM ( \
-               SELECT e.stream_id, e.extent_id, e.epoch, s.replication_factor, \
-                      COALESCE(SUM(CASE \
-                        WHEN n.state = ? \
-                         AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \
-                         AND (? = '' OR n.node_id != ?) \
-                        THEN 1 ELSE 0 END), 0) AS alive_copies \
-               FROM extent e \
-               INNER JOIN stream s ON e.stream_id = s.stream_id \
-               LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
-               LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class = 0 \
-                 AND e.state = ? \
-               GROUP BY e.stream_id, e.extent_id, e.epoch, s.replication_factor \
-               HAVING NOT EXISTS ( \
-                        SELECT 1 FROM epoch_transition t \
-                        WHERE t.stream_id = e.stream_id AND t.epoch = e.epoch \
-                          AND t.kind = 0 AND t.activation_state = 4) \
-                   OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
-             ) AS degraded",
-        )
-        .bind(NodeState::Alive.as_u8())
-        .bind(exclude)
-        .bind(exclude)
-        .bind(NodeState::Alive.as_u8())
-        .bind(ExtentState::Mutable.as_u8())
-        .fetch_one(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "get_cluster_drain_safety (active)",
-        })?;
-        let under_replicated_active_s3_extents = active_row.get::<i64, _>("cnt").max(0) as u64;
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_initial_extent(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+    ) -> Result<(StreamId, ExtentId), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.create_stream_with_initial_extent(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    start_offset,
+                    nodes,
+                    epoch,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.create_stream_with_initial_extent(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    start_offset,
+                    nodes,
+                    epoch,
+                )
+                .await
+            }
+        }
+    }
 
-        Ok(DrainSafetyStatus {
-            at_risk_sealed_s3_extents,
-            under_replicated_active_s3_extents,
-        })
+    pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.delete_stream(stream_id).await,
+            MetadataBackend::Raft(r) => r.delete_stream(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream(id).await,
+            MetadataBackend::Raft(r) => r.get_stream(id).await,
+        }
+    }
+
+    pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_by_name(name).await,
+            MetadataBackend::Raft(r) => r.get_stream_by_name(name).await,
+        }
+    }
+
+    pub async fn get_streams_with_mutable_extents(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_streams_with_mutable_extents().await,
+            MetadataBackend::Raft(r) => r.get_streams_with_mutable_extents().await,
+        }
+    }
+
+    pub async fn get_streams_with_mutable_extents_and_rf(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch, u8)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_streams_with_mutable_extents_and_rf().await,
+            MetadataBackend::Raft(r) => r.get_streams_with_mutable_extents_and_rf().await,
+        }
+    }
+
+    pub async fn get_streams_without_mutable_extent(
+        &self,
+    ) -> Result<Vec<SealedOnlyStreamInfo>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_streams_without_mutable_extent().await,
+            MetadataBackend::Raft(r) => r.get_streams_without_mutable_extent().await,
+        }
+    }
+
+    pub async fn has_unflushed_immutable_extents_at_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.has_unflushed_immutable_extents_at_epoch(stream_id, epoch)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.has_unflushed_immutable_extents_at_epoch(stream_id, epoch)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_max_timestamp_at_or_before_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<u64, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.get_max_timestamp_at_or_before_epoch(stream_id, epoch)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.get_max_timestamp_at_or_before_epoch(stream_id, epoch)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_stream_replication_factor(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<u8, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_replication_factor(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_replication_factor(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_cache_extents(&self, stream_id: StreamId) -> Result<u16, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_cache_extents(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_cache_extents(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_capacity_bounds(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u32, u32), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_capacity_bounds(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_capacity_bounds(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_growth_factor(&self, stream_id: StreamId) -> Result<u8, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_growth_factor(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_growth_factor(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_epoch(&self, stream_id: StreamId) -> Result<Epoch, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_epoch(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_epoch(stream_id).await,
+        }
+    }
+
+    // ── Node registry & metrics ──
+
+    pub async fn register_node(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.register_node(
+                    node_id,
+                    addr,
+                    heartbeat_interval_ms,
+                    availability_zone,
+                    placement_group,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.register_node(
+                    node_id,
+                    addr,
+                    heartbeat_interval_ms,
+                    availability_zone,
+                    placement_group,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn register_node_with_incarnation(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+        incarnation_id: u64,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.register_node_with_incarnation(
+                    node_id,
+                    addr,
+                    heartbeat_interval_ms,
+                    availability_zone,
+                    placement_group,
+                    incarnation_id,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.register_node_with_incarnation(
+                    node_id,
+                    addr,
+                    heartbeat_interval_ms,
+                    availability_zone,
+                    placement_group,
+                    incarnation_id,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn update_heartbeat(&self, node_id: &str) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.update_heartbeat(node_id).await,
+            MetadataBackend::Raft(r) => r.update_heartbeat(node_id).await,
+        }
+    }
+
+    pub async fn heartbeat_and_persist_metrics(
+        &self,
+        node_id: &str,
+        metrics: &NodeMetrics,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.heartbeat_and_persist_metrics(node_id, metrics).await,
+            MetadataBackend::Raft(r) => r.heartbeat_and_persist_metrics(node_id, metrics).await,
+        }
+    }
+
+    pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_alive_nodes().await,
+            MetadataBackend::Raft(r) => r.get_alive_nodes().await,
+        }
+    }
+
+    pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_expired_nodes().await,
+            MetadataBackend::Raft(r) => r.get_expired_nodes().await,
+        }
+    }
+
+    pub async fn mark_node_dead(&self, node_id: &str) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.mark_node_dead(node_id).await,
+            MetadataBackend::Raft(r) => r.mark_node_dead(node_id).await,
+        }
+    }
+
+    pub async fn resolve_node(&self, target: &str) -> Result<Option<NodeRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.resolve_node(target).await,
+            MetadataBackend::Raft(r) => r.resolve_node(target).await,
+        }
+    }
+
+    pub async fn mark_node_draining(&self, node_id: &str) -> Result<NodeRow, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.mark_node_draining(node_id).await,
+            MetadataBackend::Raft(r) => r.mark_node_draining(node_id).await,
+        }
+    }
+
+    pub async fn mark_node_alive_from_draining(
+        &self,
+        node_id: &str,
+    ) -> Result<NodeRow, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.mark_node_alive_from_draining(node_id).await,
+            MetadataBackend::Raft(r) => r.mark_node_alive_from_draining(node_id).await,
+        }
+    }
+
+    pub async fn get_active_streams_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_active_streams_on_node(node_addr).await,
+            MetadataBackend::Raft(r) => r.get_active_streams_on_node(node_addr).await,
+        }
+    }
+
+    pub async fn get_active_streams_on_draining_nodes(
+        &self,
+    ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_active_streams_on_draining_nodes().await,
+            MetadataBackend::Raft(r) => r.get_active_streams_on_draining_nodes().await,
+        }
+    }
+
+    pub async fn has_draining_replica(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.has_draining_replica(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.has_draining_replica(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn get_unflushed_sealed_s3_extents_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<StaleExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_unflushed_sealed_s3_extents_on_node(node_addr).await,
+            MetadataBackend::Raft(r) => r.get_unflushed_sealed_s3_extents_on_node(node_addr).await,
+        }
+    }
+
+    pub async fn is_node_draining(&self, node_id: &str) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.is_node_draining(node_id).await,
+            MetadataBackend::Raft(r) => r.is_node_draining(node_id).await,
+        }
+    }
+
+    pub async fn has_any_draining_node(&self) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.has_any_draining_node().await,
+            MetadataBackend::Raft(r) => r.has_any_draining_node().await,
+        }
+    }
+
+    pub async fn describe_nodes(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Vec<NodeDetail>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.describe_nodes(target).await,
+            MetadataBackend::Raft(r) => r.describe_nodes(target).await,
+        }
+    }
+
+    pub async fn persist_node_metrics(
+        &self,
+        node_id: &str,
+        metrics: &NodeMetrics,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.persist_node_metrics(node_id, metrics).await,
+            MetadataBackend::Raft(r) => r.persist_node_metrics(node_id, metrics).await,
+        }
+    }
+
+    pub async fn get_all_node_metrics(&self) -> Result<HashMap<String, NodeMetrics>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_all_node_metrics().await,
+            MetadataBackend::Raft(r) => r.get_all_node_metrics().await,
+        }
+    }
+
+    pub async fn get_primary_counts_by_addr(&self) -> Result<HashMap<String, u32>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_primary_counts_by_addr().await,
+            MetadataBackend::Raft(r) => r.get_primary_counts_by_addr().await,
+        }
+    }
+
+    pub async fn is_node_alive_by_addr(&self, addr: &str) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.is_node_alive_by_addr(addr).await,
+            MetadataBackend::Raft(r) => r.is_node_alive_by_addr(addr).await,
+        }
+    }
+
+    pub async fn get_stale_immutable_extents(
+        &self,
+        threshold_secs: u64,
+    ) -> Result<Vec<StaleExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stale_immutable_extents(threshold_secs).await,
+            MetadataBackend::Raft(r) => r.get_stale_immutable_extents(threshold_secs).await,
+        }
+    }
+
+    // ── Leadership ──
+
+    pub async fn try_acquire_leadership_with_peer(
+        &self,
+        node_id: &str,
+        peer_addr: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.try_acquire_leadership_with_peer(node_id, peer_addr, lease_duration_secs)
+                    .await
+            }
+            MetadataBackend::Raft(r) => r.try_acquire_leadership().await,
+        }
+    }
+
+    pub async fn try_acquire_leadership(
+        &self,
+        node_id: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.try_acquire_leadership(node_id, lease_duration_secs).await
+            }
+            MetadataBackend::Raft(r) => r.try_acquire_leadership().await,
+        }
+    }
+
+    pub async fn renew_leadership_with_peer(
+        &self,
+        node_id: &str,
+        peer_addr: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.renew_leadership_with_peer(node_id, peer_addr, lease_duration_secs)
+                    .await
+            }
+            MetadataBackend::Raft(r) => r.renew_leadership().await,
+        }
+    }
+
+    pub async fn renew_leadership(
+        &self,
+        node_id: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.renew_leadership(node_id, lease_duration_secs).await,
+            MetadataBackend::Raft(r) => r.renew_leadership().await,
+        }
+    }
+
+    pub async fn release_leadership(&self, node_id: &str) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.release_leadership(node_id).await,
+            MetadataBackend::Raft(r) => r.release_leadership().await,
+        }
+    }
+
+    pub async fn get_leader_endpoint(&self) -> Result<Option<LeaderEndpoint>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_leader_endpoint().await,
+            MetadataBackend::Raft(r) => r.get_leader_endpoint().await,
+        }
+    }
+
+    pub async fn get_leader(&self) -> Result<Option<String>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_leader().await,
+            MetadataBackend::Raft(r) => r.get_leader().await,
+        }
+    }
+
+    // ── Epoch seal & extents ──
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_epoch_and_seal_allocate(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+    ) -> Result<EpochSealResult, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.bump_epoch_and_seal_allocate(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    nodes,
+                    reconciled_extents,
+                    producer_state,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.bump_epoch_and_seal_allocate(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    nodes,
+                    reconciled_extents,
+                    producer_state,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn bump_epoch_if_unready(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+    ) -> Result<EpochSealResult, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.bump_epoch_if_unready(stream_id, expected_epoch, extent_id, start_offset, nodes)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.bump_epoch_if_unready(stream_id, expected_epoch, extent_id, start_offset, nodes)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_extent_sealed(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        sealed_extent_id: ExtentId,
+        start_offset: u64,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        new_extent_id: ExtentId,
+        producer_state: Option<&[u8]>,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.record_extent_sealed(
+                    stream_id,
+                    epoch,
+                    sealed_extent_id,
+                    start_offset,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    new_extent_id,
+                    producer_state,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.record_extent_sealed(
+                    stream_id,
+                    epoch,
+                    sealed_extent_id,
+                    start_offset,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    new_extent_id,
+                    producer_state,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_epoch_only(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        sealed_extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+    ) -> Result<Option<(ExtentId, u64)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.seal_epoch_only(
+                    stream_id,
+                    expected_epoch,
+                    sealed_extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    reconciled_extents,
+                    producer_state,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.seal_epoch_only(
+                    stream_id,
+                    expected_epoch,
+                    sealed_extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    reconciled_extents,
+                    producer_state,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn get_immutable_extents_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_immutable_extents_for_epoch(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_immutable_extents_for_epoch(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn get_latest_immutable_extent_for_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.get_latest_immutable_extent_for_epoch(stream_id, epoch)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.get_latest_immutable_extent_for_epoch(stream_id, epoch)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_mutable_extent(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_mutable_extent(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_mutable_extent(stream_id).await,
+        }
+    }
+
+    pub async fn get_latest_extent_at_epoch(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_latest_extent_at_epoch(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_latest_extent_at_epoch(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn get_extents(&self, stream_id: StreamId) -> Result<Vec<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_extents(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_extents(stream_id).await,
+        }
+    }
+
+    pub async fn get_mutable_extents_on_node(
+        &self,
+        node_addr: &str,
+    ) -> Result<Vec<ExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_mutable_extents_on_node(node_addr).await,
+            MetadataBackend::Raft(r) => r.get_mutable_extents_on_node(node_addr).await,
+        }
+    }
+
+    pub async fn get_replicas(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<StreamReplicaRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_replicas(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_replicas(stream_id, epoch).await,
+        }
+    }
+
+    // ── Discovery & seek ──
+
+    pub(crate) async fn get_replicas_with_node_state(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<(ReplicaDetail, NodeState)>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_replicas_with_node_state(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_replicas_with_node_state(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn get_replicas_with_liveness(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Vec<ReplicaDetail>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_replicas_with_liveness(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_replicas_with_liveness(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn describe_stream_extents(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.describe_stream_extents(stream_id, count).await,
+            MetadataBackend::Raft(r) => r.describe_stream_extents(stream_id, count).await,
+        }
+    }
+
+    pub async fn describe_extent(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<Option<ExtentInfo>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.describe_extent(stream_id, extent_id).await,
+            MetadataBackend::Raft(r) => r.describe_extent(stream_id, extent_id).await,
+        }
+    }
+
+    pub async fn seek_extent(
+        &self,
+        stream_id: StreamId,
+        offset: u64,
+    ) -> Result<Option<ExtentInfo>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.seek_extent(stream_id, offset).await,
+            MetadataBackend::Raft(r) => r.seek_extent(stream_id, offset).await,
+        }
+    }
+
+    pub async fn get_stream_epoch_bootstrap(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u64, u64, Option<bytes::Bytes>), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_epoch_bootstrap(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_epoch_bootstrap(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_timestamp_floor_and_trim(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(u64, u64), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_timestamp_floor_and_trim(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_timestamp_floor_and_trim(stream_id).await,
+        }
+    }
+
+    pub async fn seek_timestamp(
+        &self,
+        stream_id: StreamId,
+        target_ts: u64,
+    ) -> Result<Option<SeekTimestampDbResult>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.seek_timestamp(stream_id, target_ts).await,
+            MetadataBackend::Raft(r) => r.seek_timestamp(stream_id, target_ts).await,
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn seek_timestamp_with_hook<F, Fut>(
+        &self,
+        stream_id: StreamId,
+        target_ts: u64,
+        after_sealed_query: F,
+    ) -> Result<Option<SeekTimestampDbResult>, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.seek_timestamp_with_hook(stream_id, target_ts, after_sealed_query)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.seek_timestamp_with_hook(stream_id, target_ts, after_sealed_query)
+                    .await
+            }
+        }
+    }
+
+    // ── Progress, flush, reconcile, GC, metrics ──
+
+    pub async fn record_extent_progress(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        current_offset: u64,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.record_extent_progress(stream_id, epoch, extent_id, current_offset)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.record_extent_progress(stream_id, epoch, extent_id, current_offset)
+                    .await
+            }
+        }
+    }
+
+    pub async fn record_extent_progress_batch(
+        &self,
+        entries: &[ExtentProgressEntry],
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.record_extent_progress_batch(entries).await,
+            MetadataBackend::Raft(r) => r.record_extent_progress_batch(entries).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_extent_flushed(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        end_offset: u64,
+        s3_key: Option<&str>,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.record_extent_flushed(
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    start_offset,
+                    end_offset,
+                    s3_key,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.record_extent_flushed(
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    start_offset,
+                    end_offset,
+                    s3_key,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn reconcile_extents(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extents: &[(ExtentId, u64, u64, ExtentState)],
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.reconcile_extents(stream_id, epoch, extents).await,
+            MetadataBackend::Raft(r) => r.reconcile_extents(stream_id, epoch, extents).await,
+        }
+    }
+
+    pub async fn prune_expired_metadata(
+        &self,
+        retention_secs: u64,
+        batch_size: u32,
+    ) -> Result<MetadataGcStats, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.prune_expired_metadata(retention_secs, batch_size).await
+            }
+            MetadataBackend::Raft(r) => {
+                r.prune_expired_metadata(retention_secs, batch_size).await
+            }
+        }
+    }
+
+    pub async fn get_inventory_metrics(&self) -> Result<ClusterInventorySnapshot, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_inventory_metrics().await,
+            MetadataBackend::Raft(r) => r.get_inventory_metrics().await,
+        }
+    }
+
+    // ── Epoch transitions ──
+
+    pub async fn get_transition(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        kind: TransitionKind,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_transition(stream_id, epoch, kind).await,
+            MetadataBackend::Raft(r) => r.get_transition(stream_id, epoch, kind).await,
+        }
+    }
+
+    pub async fn get_advance_transition(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_advance_transition(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.get_advance_transition(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn get_transition_by_new_extent(
+        &self,
+        stream_id: StreamId,
+        new_extent_id: ExtentId,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.get_transition_by_new_extent(stream_id, new_extent_id)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.get_transition_by_new_extent(stream_id, new_extent_id)
+                    .await
+            }
+        }
+    }
+
+    pub async fn list_non_terminal_transitions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.list_non_terminal_transitions(limit).await,
+            MetadataBackend::Raft(r) => r.list_non_terminal_transitions(limit).await,
+        }
+    }
+
+    pub async fn list_transitions_for_stream(
+        &self,
+        stream_id: StreamId,
+        limit: u32,
+    ) -> Result<Vec<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.list_transitions_for_stream(stream_id, limit).await,
+            MetadataBackend::Raft(r) => r.list_transitions_for_stream(stream_id, limit).await,
+        }
+    }
+
+    pub async fn get_transition_events(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        kind: TransitionKind,
+        limit: u32,
+    ) -> Result<Vec<EpochTransitionEventRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.get_transition_events(stream_id, epoch, kind, limit).await
+            }
+            MetadataBackend::Raft(r) => {
+                r.get_transition_events(stream_id, epoch, kind, limit).await
+            }
+        }
+    }
+
+    pub async fn is_epoch_ready(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.is_epoch_ready(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.is_epoch_ready(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn has_seal_only_transition(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.has_seal_only_transition(stream_id, epoch).await,
+            MetadataBackend::Raft(r) => r.has_seal_only_transition(stream_id, epoch).await,
+        }
+    }
+
+    pub async fn claim_activation(
+        &self,
+        row: &EpochTransitionRow,
+        owner: &str,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.claim_activation(row, owner).await,
+            MetadataBackend::Raft(r) => r.claim_activation(row, owner).await,
+        }
+    }
+
+    pub async fn fail_activation(
+        &self,
+        row: &EpochTransitionRow,
+        error: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.fail_activation(row, error, reason, actor).await,
+            MetadataBackend::Raft(r) => r.fail_activation(row, error, reason, actor).await,
+        }
+    }
+
+    pub async fn supersede_activation(
+        &self,
+        row: &EpochTransitionRow,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.supersede_activation(row, reason, actor).await,
+            MetadataBackend::Raft(r) => r.supersede_activation(row, reason, actor).await,
+        }
+    }
+
+    pub async fn mark_ready_if_current(
+        &self,
+        row: &EpochTransitionRow,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.mark_ready_if_current(row).await,
+            MetadataBackend::Raft(r) => r.mark_ready_if_current(row).await,
+        }
+    }
+
+    pub async fn complete_phase2(&self, row: &EpochTransitionRow) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.complete_phase2(row).await,
+            MetadataBackend::Raft(r) => r.complete_phase2(row).await,
+        }
+    }
+
+    pub async fn note_phase2_failure(
+        &self,
+        row: &EpochTransitionRow,
+        error: &str,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.note_phase2_failure(row, error).await,
+            MetadataBackend::Raft(r) => r.note_phase2_failure(row, error).await,
+        }
+    }
+
+    pub async fn list_pending_phase2_up_to_epoch(
+        &self,
+        stream_id: StreamId,
+        max_epoch: Epoch,
+    ) -> Result<Vec<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.list_pending_phase2_up_to_epoch(stream_id, max_epoch)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.list_pending_phase2_up_to_epoch(stream_id, max_epoch)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_pending_phase2_for_extent(
+        &self,
+        stream_id: StreamId,
+        prev_extent_id: ExtentId,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.get_pending_phase2_for_extent(stream_id, prev_extent_id)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.get_pending_phase2_for_extent(stream_id, prev_extent_id)
+                    .await
+            }
+        }
+    }
+
+    pub async fn complete_phase2_for_extent(
+        &self,
+        stream_id: StreamId,
+        prev_extent_id: ExtentId,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.complete_phase2_for_extent(stream_id, prev_extent_id)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.complete_phase2_for_extent(stream_id, prev_extent_id)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_commit_pending_extents(&self) -> Result<Vec<StaleExtentRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_commit_pending_extents().await,
+            MetadataBackend::Raft(r) => r.get_commit_pending_extents().await,
+        }
+    }
+
+    pub async fn mark_extent_primary_ready(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.mark_extent_primary_ready(stream_id, extent_id).await,
+            MetadataBackend::Raft(r) => r.mark_extent_primary_ready(stream_id, extent_id).await,
+        }
+    }
+
+    pub async fn mark_extent_primary_ready_if_current(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        expected_epoch: Epoch,
+    ) -> Result<bool, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.mark_extent_primary_ready_if_current(stream_id, extent_id, expected_epoch)
+                    .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.mark_extent_primary_ready_if_current(stream_id, extent_id, expected_epoch)
+                    .await
+            }
+        }
     }
 }

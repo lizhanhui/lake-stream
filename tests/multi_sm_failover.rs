@@ -102,12 +102,12 @@ async fn multi_sm_leadership_failover() {
     // round plus the SM heartbeat check to see them.
     sleep(Duration::from_secs(4)).await;
 
-    // ── Phase 4: Create stream and append data ──────────────────────────
+    // ── Phase 4: Create stream via standby SM-2 (verifying MySQL Follower -> Leader forwarding) ──
 
-    info!("Phase 4: creating stream and appending data");
-    let sm_client = StreamClient::connect(&sm1_addr)
+    info!("Phase 4: creating stream via standby SM-2 and appending data");
+    let sm_client = StreamClient::connect(&sm2_addr)
         .await
-        .expect("connect to SM-1");
+        .expect("connect to standby SM-2");
     let (stream_id, _extent_id, epoch, primary_addr) = sm_client
         .create_stream(
             "failover-test",
@@ -122,7 +122,14 @@ async fn multi_sm_leadership_failover() {
             },
         )
         .await
-        .expect("create_stream");
+        .expect("create_stream via standby SM-2");
+    assert!(
+        sm2.metrics()
+            .forwarded_requests_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "standby MySQL SM-2 must forward requests to active leader SM-1"
+    );
     info!("Phase 4: stream={stream_id}, primary={primary_addr}");
 
     // Connect to the Primary EN and append messages.

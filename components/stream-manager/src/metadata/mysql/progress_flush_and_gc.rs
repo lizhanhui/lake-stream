@@ -5,9 +5,9 @@ use common::types::{
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{ClusterInventorySnapshot, MetadataGcStats, MetadataStore};
+use super::{ClusterInventorySnapshot, MetadataGcStats, MySqlMetadataBackend};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     /// Record a progress update for an active extent (periodic observability report).
     ///
     /// Updates end_offset for the extent if the reported offset is larger than

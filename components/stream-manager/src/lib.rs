@@ -3,18 +3,26 @@ pub mod heartbeat_checker;
 mod isolate;
 pub mod metadata;
 pub mod metrics;
+pub mod peer;
+mod router;
 pub mod store;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::heartbeat_checker::{MetadataGcConfig, run_heartbeat_checker};
+use crate::metadata::raft::RaftMetadataBackend;
+use crate::metadata::raft::types::SmPeerNode;
 use crate::metadata::MetadataStore;
 use crate::metrics::{OtlpMetricsHandle, StreamManagerMetrics, init_otlp_metrics};
+use crate::peer::client::PeerClientPool;
+use crate::peer::server::PeerServer;
+use crate::router::SmRequestRouter;
 use crate::store::StreamManagerStore;
-use common::config::StreamManagerConfig;
+use common::config::{MetadataBackendKind, StreamManagerConfig};
 use log::{info, warn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -23,12 +31,15 @@ use tokio::task::JoinHandle;
 
 /// A running StreamManager with lifecycle management.
 ///
-/// Created via [`StreamManager::start`], which connects to MySQL, binds the listener,
-/// spawns all background tasks, and returns a handle. Call [`StreamManager::stop`]
-/// for graceful shutdown.
+/// Created via [`StreamManager::start`], which initializes the selected metadata
+/// backend (MySQL or OpenRaft + RocksDB), binds both the client/EN TCP listener
+/// and internal SM-to-SM `raft_port` peer listener, spawns all background tasks,
+/// and returns a handle. Call [`StreamManager::stop`] for graceful shutdown.
 pub struct StreamManager {
-    /// The address this StreamManager is listening on.
+    /// The public client / ExtentNode RPC address this StreamManager is listening on.
     addr: SocketAddr,
+    /// The internal SM-to-SM peer / Raft address (`raft_port`) this StreamManager is listening on.
+    peer_addr: SocketAddr,
     /// Optional HTTP health/metrics/drain-safety listener address (when `health_port > 0`).
     health_addr: Option<SocketAddr>,
     /// Shutdown signal sender — sending triggers graceful stop of all tasks.
@@ -39,38 +50,25 @@ pub struct StreamManager {
     otlp_metrics: Option<OtlpMetricsHandle>,
     /// Lock-free StreamManager metrics handle.
     metrics: Arc<metrics::StreamManagerMetrics>,
+    /// Underlying pluggable metadata store handle (MySQL or Raft).
+    metadata_store: MetadataStore,
 }
 
 impl StreamManager {
     /// Start the StreamManager.
     ///
-    /// 1. Connect to MySQL and run migrations.
-    /// 2. Bind the TCP listener and determine the actual bound address.
-    /// 3. Start the heartbeat checker background task (with leadership lease).
-    /// 4. Spawn the accept loop.
-    ///
-    /// Returns a `StreamManager` handle for lifecycle management.
+    /// 1. Bind public RPC listener and internal SM-to-SM `raft_port` listener.
+    /// 2. Initialize the configured metadata backend (`mysql` or `raft`).
+    /// 3. Spawn the internal peer server (`PeerServer`) and multiplexed RPC server (`SmRequestRouter`).
+    /// 4. Bootstrap the Raft cluster on first boot (when `metadata_backend = "raft"`).
+    /// 5. Start optional HTTP `/healthz`, `/readyz`, `/metrics`, `/cluster/drain-safe` server.
+    /// 6. Start the leadership & heartbeat checker loop (which runs `reconcile_on_startup`
+    ///    asynchronously upon acquiring leadership).
     pub async fn start(config: StreamManagerConfig) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
 
-        // 1. Connect to MySQL metadata store.
-        let store = MetadataStore::connect_with_max_connections(
-            &config.mysql_url(),
-            config.mysql_max_connections,
-        )
-        .await
-        .expect("failed to connect to MySQL");
-        store.migrate().await.expect("failed to run migrations");
-        info!(
-            "StreamManager connected to MySQL: {}:{} (database={}, max_connections={})",
-            config.mysql_host,
-            config.mysql_port,
-            config.mysql_database,
-            config.mysql_max_connections
-        );
-
-        // 2. Bind TCP listener and get the actual bound address.
+        // 1. Bind public RPC listener and internal SM-to-SM peer listener.
         let listener = TcpListener::bind(&config.listen_addr())
             .await
             .expect("failed to bind StreamManager listener");
@@ -79,33 +77,13 @@ impl StreamManager {
             .expect("failed to get StreamManager local address");
         info!("StreamManager server bound on {local_addr}");
 
-        // 3. Create StreamManagerStore (stateless — all state lives in MySQL)
-        //    with configured ExtentNode RPC timeouts (#17).
-        let stream_manager_store = Arc::new(StreamManagerStore::with_timeouts(
-            store,
-            Duration::from_millis(config.connect_timeout_ms),
-            Duration::from_millis(config.request_timeout_ms),
-        ));
-
-        // 4. Spawn accept loop BEFORE startup reconciliation so the bound port
-        //    actively serves requests without blocking behind unreachable ENs (#12).
-        let server_sm_store = Arc::clone(&stream_manager_store);
-        let active_conns = Arc::clone(&stream_manager_store.metrics().active_tcp_connections);
-        let server_shutdown = shutdown_tx.subscribe();
-        task_handles.push(tokio::spawn(async move {
-            server::Server::builder("StreamManager")
-                .listener(listener)
-                .handler(server_sm_store)
-                .active_connections(active_conns)
-                .shutdown(server_shutdown)
-                .build()
-                .run()
-                .await;
-        }));
-
-        // 5. Reconcile metadata with EN state concurrently with bounded parallelism
-        //    (repair unready extents and catch up on missed UPDATE_EXTENT notifications).
-        stream_manager_store.reconcile_on_startup().await;
+        let peer_listener = TcpListener::bind(&config.raft_listen_addr())
+            .await
+            .expect("failed to bind StreamManager internal peer/raft listener");
+        let peer_local_addr = peer_listener
+            .local_addr()
+            .expect("failed to get StreamManager peer local address");
+        info!("StreamManager internal peer server bound on {peer_local_addr}");
 
         let effective_port = if config.port == 0 {
             local_addr.port()
@@ -113,7 +91,111 @@ impl StreamManager {
             config.port
         };
         let node_id = config.advertise_addr(effective_port);
-        info!("StreamManager node-id={node_id}");
+        let effective_peer_port = if config.effective_raft_bind_port() == 0 {
+            peer_local_addr.port()
+        } else {
+            config.raft_port
+        };
+        let peer_advertise_addr = config.raft_advertise_addr(effective_peer_port);
+        info!("StreamManager node-id={node_id}, peer-addr={peer_advertise_addr}");
+
+        let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+        let request_timeout = Duration::from_millis(config.request_timeout_ms);
+        let peer_client = PeerClientPool::new(connect_timeout);
+
+        // 2. Initialize selected metadata backend.
+        let (store, snapshot_staging_dir) = match config.metadata_backend {
+            MetadataBackendKind::Mysql => {
+                let store = MetadataStore::connect_with_max_connections(
+                    &config.mysql_url(),
+                    config.mysql_max_connections,
+                )
+                .await
+                .expect("failed to connect to MySQL");
+                store.migrate().await.expect("failed to run migrations");
+                info!(
+                    "StreamManager connected to MySQL: {}:{} (database={}, max_connections={})",
+                    config.mysql_host,
+                    config.mysql_port,
+                    config.mysql_database,
+                    config.mysql_max_connections
+                );
+                (store, PathBuf::from("/tmp/lake-stream-sm-unused-staging"))
+            }
+            MetadataBackendKind::Raft => {
+                let raft_backend = RaftMetadataBackend::start(
+                    &config,
+                    peer_advertise_addr.clone(),
+                    peer_client.clone(),
+                )
+                .await
+                .expect("failed to start OpenRaft + RocksDB metadata backend");
+                let staging_dir = raft_backend.snapshot_staging_dir();
+                info!(
+                    "StreamManager initialized OpenRaft + RocksDB backend (raft_node_id={}, data_dir={})",
+                    config.raft_node_id, config.raft_data_dir
+                );
+                (MetadataStore::from_raft(raft_backend), staging_dir)
+            }
+        };
+
+        // 3. Create StreamManagerStore and wrap it with SmRequestRouter for
+        //    unified Single-Leader execution + Follower frame forwarding.
+        let stream_manager_store = Arc::new(StreamManagerStore::with_timeouts(
+            store.clone(),
+            connect_timeout,
+            request_timeout,
+        ));
+        let is_leader_flag = Arc::new(AtomicBool::new(false));
+        let router = Arc::new(SmRequestRouter::new(
+            Arc::clone(&stream_manager_store),
+            node_id.clone(),
+            peer_advertise_addr.clone(),
+            peer_client,
+            request_timeout,
+            config.leadership_lease_duration_secs,
+            Arc::clone(&is_leader_flag),
+        ));
+
+        // 4. Spawn internal peer server BEFORE Raft cluster bootstrap so peers
+        //    can accept AppendEntries / Vote / ForwardFrame immediately.
+        let peer_router = Arc::clone(&router);
+        let peer_shutdown = shutdown_tx.subscribe();
+        task_handles.push(tokio::spawn(async move {
+            PeerServer::new(peer_listener, peer_router, snapshot_staging_dir, peer_shutdown)
+                .run()
+                .await;
+        }));
+
+        if let Some(raft_backend) = store.raft_backend() {
+            raft_backend
+                .bootstrap_if_needed(
+                    &config.raft_peers,
+                    SmPeerNode {
+                        raft_addr: peer_advertise_addr.clone(),
+                        rpc_addr: node_id.clone(),
+                    },
+                )
+                .await
+                .expect("failed to bootstrap OpenRaft cluster");
+        }
+
+        // 5. Spawn multiplexed public RPC accept loop BEFORE reconciliation so
+        //    clients and ExtentNodes are never blocked behind unreachable ENs (#12).
+        let server_router = Arc::clone(&router);
+        let active_conns = Arc::clone(&stream_manager_store.metrics().active_tcp_connections);
+        let server_shutdown = shutdown_tx.subscribe();
+        task_handles.push(tokio::spawn(async move {
+            server::Server::builder("StreamManager")
+                .listener(listener)
+                .handler(server_router)
+                .multiplexed(true)
+                .active_connections(active_conns)
+                .shutdown(server_shutdown)
+                .build()
+                .run()
+                .await;
+        }));
 
         // 6. Optional HTTP health, Prometheus `/metrics`, & cluster drain-safety server
         //    (`CARBON-009` + `CARBON-015`).
@@ -149,8 +231,8 @@ impl StreamManager {
             Arc::clone(stream_manager_store.metrics()),
         );
 
-        // 8. Start heartbeat checker with leadership lease (only the leader
-        //    runs failover and metadata retention GC; all SMs compete for the lease).
+        // 8. Start heartbeat checker & leadership monitor (runs async
+        //    `reconcile_on_startup`, failover, and retention GC on the Leader).
         let heartbeat_sm_store = Arc::clone(&stream_manager_store);
         let heartbeat_check_interval =
             Duration::from_millis(config.heartbeat_check_interval_ms as u64);
@@ -162,10 +244,14 @@ impl StreamManager {
             batch_size: config.metadata_gc_batch_size,
         };
         let heartbeat_shutdown = shutdown_tx.subscribe();
+        let hb_peer_addr = peer_advertise_addr;
+        let hb_leader_flag = is_leader_flag;
         task_handles.push(tokio::spawn(async move {
             run_heartbeat_checker(
                 heartbeat_sm_store,
                 node_id,
+                hb_peer_addr,
+                hb_leader_flag,
                 heartbeat_check_interval,
                 lease_duration_secs,
                 flush_staleness_threshold_ms,
@@ -176,19 +262,27 @@ impl StreamManager {
         }));
 
         let metrics = Arc::clone(stream_manager_store.metrics());
+        let metadata_store = stream_manager_store.store().clone();
         StreamManager {
             addr: local_addr,
+            peer_addr: peer_local_addr,
             health_addr,
             shutdown_tx,
             task_handles,
             otlp_metrics,
             metrics,
+            metadata_store,
         }
     }
 
-    /// The address this StreamManager is listening on.
+    /// The public client / ExtentNode RPC address this StreamManager is listening on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The internal SM-to-SM peer / Raft address (`raft_port`) this StreamManager is listening on.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
 
     /// The HTTP health / metrics / drain-safety server address, if enabled (`health_port > 0`).
@@ -201,14 +295,21 @@ impl StreamManager {
         &self.metrics
     }
 
-    /// Gracefully stop the StreamManager: signal all tasks and await their completion.
+    /// Access the underlying pluggable [`MetadataStore`] handle.
+    pub fn metadata_store(&self) -> &MetadataStore {
+        &self.metadata_store
+    }
+
+    /// Gracefully stop the StreamManager: signal all tasks, transfer/release
+    /// leadership, await task completion, and shut down OpenRaft if enabled.
     pub async fn stop(self) {
         info!("StreamManager stopping...");
-        // Send shutdown signal to all tasks. Ignore error if no receivers remain.
         let _ = self.shutdown_tx.send(());
-        // Await all task handles.
         for handle in self.task_handles {
             let _ = handle.await;
+        }
+        if let Some(raft_backend) = self.metadata_store.raft_backend() {
+            raft_backend.shutdown().await;
         }
         if let Some(otlp) = self.otlp_metrics {
             otlp.shutdown();
@@ -276,11 +377,15 @@ pub async fn spawn_health_server(
                             (
                                 "503 Service Unavailable",
                                 "text/plain; charset=utf-8",
-                                format!("mysql unavailable: {e}\n"),
+                                format!("metadata unavailable: {e}\n"),
                             )
                         }
                     },
                     "/metrics" => {
+                        if let Some(rb) = store.raft_backend() {
+                            let (term, applied) = rb.raft_term_and_applied();
+                            metrics.set_raft_state(term, applied);
+                        }
                         let inv = match store.get_inventory_metrics().await {
                             Ok(fresh) => {
                                 metrics.update_inventory_cache(fresh);

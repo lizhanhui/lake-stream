@@ -1,0 +1,463 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use log::{error, info, warn};
+use openraft::Snapshot;
+use openraft::raft::{
+    AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest,
+};
+use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+use super::client::MAX_PEER_FRAME_BYTES;
+use super::codec::{
+    RAFT_RPC_APPEND_ENTRIES, RAFT_RPC_PRE_VOTE, RAFT_RPC_TRANSFER_LEADER, RAFT_RPC_VOTE,
+    encode_drain_safety_resp, encode_forward_frame_resp, encode_propose_cmd_resp,
+    encode_raft_rpc_resp, encode_snapshot_chunk_resp,
+};
+use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
+use crate::metadata::raft::types::{RaftCommandData, SmRaft, SmRaftTypeConfig};
+use crate::metadata::raft::RaftMetadataBackend;
+
+/// Handler invoked by [`PeerServer`] for incoming SM-to-SM RPCs.
+pub trait PeerRpcHandler: Send + Sync + 'static {
+    fn handle_forward_frame(
+        &self,
+        hop_count: u8,
+        raw_frame: Bytes,
+    ) -> impl std::future::Future<Output = Result<Bytes, Result<String, String>>> + Send;
+
+    fn raft_backend(&self) -> Option<&Arc<RaftMetadataBackend>>;
+
+    fn handle_drain_safety(
+        &self,
+        exclude_node_id: Option<&str>,
+    ) -> impl std::future::Future<
+        Output = Result<crate::metadata::DrainSafetyStatus, Result<String, String>>,
+    > + Send;
+}
+
+struct StagingFile {
+    path: PathBuf,
+    file: File,
+    written: u64,
+}
+
+/// Internal TCP server listening on `raft_port` serving both Follower-to-Leader
+/// frame forwarding and OpenRaft consensus RPCs.
+pub struct PeerServer<H: PeerRpcHandler> {
+    listener: TcpListener,
+    handler: Arc<H>,
+    snapshot_staging_dir: PathBuf,
+    shutdown_rx: broadcast::Receiver<()>,
+}
+
+impl<H: PeerRpcHandler> PeerServer<H> {
+    pub fn new(
+        listener: TcpListener,
+        handler: Arc<H>,
+        snapshot_staging_dir: PathBuf,
+        shutdown_rx: broadcast::Receiver<()>,
+    ) -> Self {
+        Self {
+            listener,
+            handler,
+            snapshot_staging_dir,
+            shutdown_rx,
+        }
+    }
+
+    pub async fn run(mut self) {
+        let local_addr = self.listener.local_addr().expect("peer listener addr");
+        info!("StreamManager internal peer server listening on {local_addr}");
+        let _ = fs::create_dir_all(&self.snapshot_staging_dir);
+        let staging: Arc<Mutex<HashMap<u64, StagingFile>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut conn_tasks = tokio::task::JoinSet::new();
+
+        loop {
+            while conn_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                res = self.listener.accept() => {
+                    match res {
+                        Ok((stream, _peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let handler = Arc::clone(&self.handler);
+                            let staging = Arc::clone(&staging);
+                            let staging_dir = self.snapshot_staging_dir.clone();
+                            conn_tasks.spawn(async move {
+                                serve_peer_connection(stream, handler, staging, staging_dir).await;
+                            });
+                        }
+                        Err(e) => error!("PeerServer accept error: {e}"),
+                    }
+                }
+                _ = self.shutdown_rx.recv() => {
+                    info!("StreamManager internal peer server shutting down");
+                    break;
+                }
+            }
+        }
+
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
+    }
+}
+
+async fn serve_peer_connection<H: PeerRpcHandler>(
+    stream: TcpStream,
+    handler: Arc<H>,
+    staging: Arc<Mutex<HashMap<u64, StagingFile>>>,
+    staging_dir: PathBuf,
+) {
+    let (read_half, write_half) = stream.into_split();
+    let mut dec = LengthDelimitedCodec::new();
+    dec.set_max_frame_length(MAX_PEER_FRAME_BYTES);
+    let mut enc = LengthDelimitedCodec::new();
+    enc.set_max_frame_length(MAX_PEER_FRAME_BYTES);
+
+    let mut framed_read = FramedRead::new(read_half, dec);
+    let mut framed_write = FramedWrite::new(write_half, enc);
+
+    let (tx, mut rx) = mpsc::channel::<Bytes>(1024);
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let Err(e) = framed_write.send(msg).await {
+                warn!("PeerServer write error: {e}");
+                return;
+            }
+        }
+    });
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(256));
+    let mut in_flight = tokio::task::JoinSet::new();
+
+    while let Some(item) = framed_read.next().await {
+        match item {
+            Ok(buf) => {
+                while in_flight.try_join_next().is_some() {}
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let bytes = buf.freeze();
+                let handler = Arc::clone(&handler);
+                let staging = Arc::clone(&staging);
+                let staging_dir = staging_dir.clone();
+                let tx = tx.clone();
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    if let Some(resp) =
+                        dispatch_peer_envelope(bytes, &handler, &staging, &staging_dir).await
+                    {
+                        let _ = tx.send(resp).await;
+                    }
+                });
+            }
+            Err(e) => {
+                warn!("PeerServer read error: {e}");
+                break;
+            }
+        }
+    }
+
+    while in_flight.join_next().await.is_some() {}
+    drop(tx);
+    let _ = writer.await;
+}
+
+async fn dispatch_peer_envelope<H: PeerRpcHandler>(
+    bytes: Bytes,
+    handler: &Arc<H>,
+    staging: &Arc<Mutex<HashMap<u64, StagingFile>>>,
+    staging_dir: &PathBuf,
+) -> Option<Bytes> {
+    let env = match flatbuffers::root::<fb::PeerEnvelope>(&bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            warn!("PeerServer failed to decode PeerEnvelope: {e}");
+            return None;
+        }
+    };
+    let req_id = env.peer_req_id();
+
+    match env.msg_type() {
+        fb::PeerMsg::ForwardFrameReq => {
+            let req = env.msg_as_forward_frame_req()?;
+            let raw = Bytes::copy_from_slice(
+                req.raw_frame().map(|v| v.bytes()).unwrap_or_default(),
+            );
+            let resp = match handler.handle_forward_frame(req.hop_count(), raw).await {
+                Ok(resp_frame) => encode_forward_frame_resp(req_id, Some(&resp_frame), None, None),
+                Err(Ok(hint)) => encode_forward_frame_resp(req_id, None, Some(&hint), None),
+                Err(Err(msg)) => encode_forward_frame_resp(req_id, None, None, Some(&msg)),
+            };
+            Some(resp)
+        }
+        fb::PeerMsg::ProposeCmdReq => {
+            let req = env.msg_as_propose_cmd_req()?;
+            let Some(raft_backend) = handler.raft_backend() else {
+                return Some(encode_propose_cmd_resp(
+                    req_id,
+                    false,
+                    None,
+                    None,
+                    0,
+                    Some("Raft backend not enabled on target node"),
+                ));
+            };
+            let cmd = RaftCommandData(
+                req.stamped_cmd()
+                    .map(|v| v.bytes().to_vec())
+                    .unwrap_or_default(),
+            );
+            let resp = match raft_backend.propose_local_only(cmd).await {
+                Ok(r) => match serde_json::to_vec(&r) {
+                    Ok(json) => encode_propose_cmd_resp(req_id, true, Some(&json), None, 0, None),
+                    Err(e) => encode_propose_cmd_resp(
+                        req_id,
+                        false,
+                        None,
+                        None,
+                        0,
+                        Some(&format!("serialize RaftResponse: {e}")),
+                    ),
+                },
+                Err(Ok(hint)) => {
+                    encode_propose_cmd_resp(req_id, false, None, Some(&hint), 0, None)
+                }
+                Err(Err(msg)) => {
+                    encode_propose_cmd_resp(req_id, false, None, None, 0, Some(&msg))
+                }
+            };
+            Some(resp)
+        }
+        fb::PeerMsg::DrainSafetyReq => {
+            let req = env.msg_as_drain_safety_req()?;
+            let exclude = req.exclude_node_id().filter(|s| !s.is_empty());
+            let resp = match handler.handle_drain_safety(exclude).await {
+                Ok(status) => encode_drain_safety_resp(
+                    req_id,
+                    true,
+                    status.at_risk_sealed_s3_extents,
+                    status.under_replicated_active_s3_extents,
+                    None,
+                    None,
+                ),
+                Err(Ok(hint)) => encode_drain_safety_resp(req_id, false, 0, 0, Some(&hint), None),
+                Err(Err(msg)) => encode_drain_safety_resp(req_id, false, 0, 0, None, Some(&msg)),
+            };
+            Some(resp)
+        }
+        fb::PeerMsg::RaftRpcReq => {
+            let req = env.msg_as_raft_rpc_req()?;
+            let Some(raft_backend) = handler.raft_backend() else {
+                return Some(encode_raft_rpc_resp(
+                    req_id,
+                    false,
+                    None,
+                    Some("Raft backend not enabled"),
+                ));
+            };
+            let payload = req.payload_json().map(|v| v.bytes()).unwrap_or_default();
+            let result = dispatch_raft_rpc(raft_backend.raft(), req.kind(), payload).await;
+            let resp = match result {
+                Ok(out_json) => encode_raft_rpc_resp(req_id, true, Some(&out_json), None),
+                Err(msg) => encode_raft_rpc_resp(req_id, false, None, Some(&msg)),
+            };
+            Some(resp)
+        }
+        fb::PeerMsg::SnapshotChunkReq => {
+            let req = env.msg_as_snapshot_chunk_req()?;
+            let Some(raft_backend) = handler.raft_backend() else {
+                return Some(encode_snapshot_chunk_resp(
+                    req_id,
+                    false,
+                    None,
+                    Some("Raft backend not enabled"),
+                ));
+            };
+            let transfer_id = req.transfer_id();
+            let offset = req.offset();
+            let done = req.done();
+            let total_bytes = req.total_bytes();
+            let data = req.data().map(|v| v.bytes()).unwrap_or_default();
+            let vote_json = req.vote_json().map(|v| v.bytes()).unwrap_or_default();
+            let meta_json = req.meta_json().map(|v| v.bytes()).unwrap_or_default();
+
+            let result = handle_snapshot_chunk(
+                raft_backend.raft(),
+                staging,
+                staging_dir,
+                transfer_id,
+                vote_json,
+                meta_json,
+                offset,
+                data,
+                done,
+                total_bytes,
+            )
+            .await;
+            let resp = match result {
+                Ok(out_json) => encode_snapshot_chunk_resp(req_id, true, Some(&out_json), None),
+                Err(msg) => encode_snapshot_chunk_resp(req_id, false, None, Some(&msg)),
+            };
+            Some(resp)
+        }
+        _ => None,
+    }
+}
+
+async fn dispatch_raft_rpc(raft: &SmRaft, kind: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+    match kind {
+        RAFT_RPC_APPEND_ENTRIES => {
+            let rpc: AppendEntriesRequest<SmRaftTypeConfig> =
+                serde_json::from_slice(payload).map_err(|e| format!("decode AppendEntries: {e}"))?;
+            let res = raft
+                .append_entries(rpc)
+                .await
+                .map_err(|e| format!("append_entries fatal: {e}"))?;
+            let wire: StreamAppendResult<SmRaftTypeConfig> = res.map_err(Into::into);
+            serde_json::to_vec(&wire).map_err(|e| format!("encode StreamAppendResult: {e}"))
+        }
+        RAFT_RPC_VOTE => {
+            let rpc: VoteRequest<SmRaftTypeConfig> =
+                serde_json::from_slice(payload).map_err(|e| format!("decode Vote: {e}"))?;
+            let res = raft
+                .vote(rpc)
+                .await
+                .map_err(|e| format!("vote fatal: {e}"))?;
+            serde_json::to_vec(&res).map_err(|e| format!("encode VoteResponse: {e}"))
+        }
+        RAFT_RPC_PRE_VOTE => {
+            let rpc: VoteRequest<SmRaftTypeConfig> =
+                serde_json::from_slice(payload).map_err(|e| format!("decode PreVote: {e}"))?;
+            let res = raft
+                .pre_vote(rpc)
+                .await
+                .map_err(|e| format!("pre_vote fatal: {e}"))?;
+            serde_json::to_vec(&res).map_err(|e| format!("encode PreVoteResponse: {e}"))
+        }
+        RAFT_RPC_TRANSFER_LEADER => {
+            let rpc: TransferLeaderRequest<SmRaftTypeConfig> =
+                serde_json::from_slice(payload)
+                    .map_err(|e| format!("decode TransferLeader: {e}"))?;
+            let resp = raft
+                .handle_transfer_leader(rpc)
+                .await
+                .map_err(|e| format!("handle_transfer_leader fatal: {e}"))?;
+            serde_json::to_vec(&resp).map_err(|e| format!("encode TransferLeaderResponse: {e}"))
+        }
+        other => Err(format!("unknown RaftRpcReq kind {other}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_snapshot_chunk(
+    raft: &SmRaft,
+    staging: &Arc<Mutex<HashMap<u64, StagingFile>>>,
+    staging_dir: &PathBuf,
+    transfer_id: u64,
+    vote_json: &[u8],
+    meta_json: &[u8],
+    offset: u64,
+    data: &[u8],
+    done: bool,
+    total_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let finished_path = {
+        let mut map = staging.lock().await;
+        if offset == 0 {
+            if let Some(old) = map.remove(&transfer_id) {
+                let _ = fs::remove_file(&old.path);
+            }
+            let _ = fs::create_dir_all(staging_dir);
+            let path = staging_dir.join(format!("recv-{transfer_id}.snap.tmp"));
+            let file = File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("create staging snapshot file: {e}"))?;
+            map.insert(
+                transfer_id,
+                StagingFile {
+                    path,
+                    file,
+                    written: 0,
+                },
+            );
+        }
+
+        let entry = map
+            .get_mut(&transfer_id)
+            .ok_or_else(|| format!("unknown snapshot transfer_id {transfer_id}"))?;
+        if entry.written != offset {
+            let expected = entry.written;
+            let path = entry.path.clone();
+            map.remove(&transfer_id);
+            let _ = fs::remove_file(&path);
+            return Err(format!(
+                "snapshot offset mismatch: expected {expected}, got {offset}"
+            ));
+        }
+        if !data.is_empty() {
+            entry
+                .file
+                .write_all(data)
+                .map_err(|e| format!("write snapshot chunk: {e}"))?;
+            entry.written += data.len() as u64;
+        }
+
+        if done {
+            let mut st = map.remove(&transfer_id).unwrap();
+            if st.written != total_bytes {
+                let _ = fs::remove_file(&st.path);
+                return Err(format!(
+                    "snapshot size mismatch: expected {total_bytes}, got {}",
+                    st.written
+                ));
+            }
+            st.file
+                .sync_all()
+                .map_err(|e| format!("sync staged snapshot: {e}"))?;
+            st.file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("rewind staged snapshot: {e}"))?;
+            Some(st.path)
+        } else {
+            None
+        }
+    };
+
+    let Some(staged_path) = finished_path else {
+        return Ok(Vec::new());
+    };
+
+    let vote: VoteOf<SmRaftTypeConfig> =
+        serde_json::from_slice(vote_json).map_err(|e| format!("decode snapshot vote: {e}"))?;
+    let meta: SnapshotMetaOf<SmRaftTypeConfig> =
+        serde_json::from_slice(meta_json).map_err(|e| format!("decode snapshot meta: {e}"))?;
+    let file = tokio::fs::File::open(&staged_path)
+        .await
+        .map_err(|e| format!("open staged snapshot: {e}"))?;
+    let install_res = raft
+        .install_full_snapshot(
+            vote,
+            Snapshot {
+                meta,
+                snapshot: file,
+            },
+        )
+        .await;
+    let _ = fs::remove_file(&staged_path);
+
+    let resp = install_res.map_err(|e| format!("install_full_snapshot fatal: {e}"))?;
+    serde_json::to_vec(&resp).map_err(|e| format!("encode SnapshotResponse: {e}"))
+}

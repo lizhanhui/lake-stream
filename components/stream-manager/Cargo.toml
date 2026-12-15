@@ -19,10 +19,23 @@ sqlx = { workspace = true }
 refinery = { workspace = true }
 mysql_async = { workspace = true }
 futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+flatbuffers = { workspace = true }
+base64 = { workspace = true }
+crc32fast = { workspace = true }
+zstd = { workspace = true }
+tokio-util = { workspace = true }
+openraft = { workspace = true }
+openraft-rt-tokio = { workspace = true }
+rocksdb = { workspace = true }
 common = { path = "../common" }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
 client = { path = "../client" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [features]
 tracing = ["fastrace/enable"]

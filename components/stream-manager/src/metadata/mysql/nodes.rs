@@ -3,9 +3,9 @@ use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{MetadataStore, NodeRow, StaleExtentRow};
+use super::{MySqlMetadataBackend, NodeRow, StaleExtentRow};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     // ── Node registry ──
 
     /// Register (or update) an ExtentNode node with its AZ and placement-group topology.

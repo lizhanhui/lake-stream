@@ -5,8 +5,8 @@ use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
 use super::{
-    ActivationState, EpochTransitionEventRow, EpochTransitionRow, MetadataStore, Phase2State,
-    StaleExtentRow, TransitionAxis, TransitionKind, can_transition_activation,
+    ActivationState, EpochTransitionEventRow, EpochTransitionRow, MySqlMetadataBackend,
+    Phase2State, StaleExtentRow, TransitionAxis, TransitionKind, can_transition_activation,
     can_transition_phase2,
 };
 
@@ -116,7 +116,7 @@ async fn insert_event_tx(
     Ok(())
 }
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     /// Insert an epoch-transition row inside an existing transaction.
     ///
     /// Phase 2 ownership rule: when the requested `phase2` is `Pending` and a
@@ -1189,7 +1189,7 @@ impl MetadataStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
+    use crate::metadata::types::{
         ActivationState, Phase2State, TransitionAxis, can_transition, can_transition_activation,
         can_transition_phase2,
     };

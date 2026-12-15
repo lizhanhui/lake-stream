@@ -5,9 +5,9 @@ use common::types::{
 use snafu::{IntoError, ResultExt};
 use sqlx::{Acquire, Row};
 
-use super::{MetadataStore, SealedOnlyStreamInfo, StreamRow};
+use super::{MySqlMetadataBackend, SealedOnlyStreamInfo, StreamRow};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     // ── Stream operations ──
 
     /// Atomically create a stream, initialize its sequence row, allocate its initial

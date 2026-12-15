@@ -3,9 +3,9 @@ use common::types::{Epoch, ExtentId, ExtentState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::MetadataStore;
+use super::MySqlMetadataBackend;
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     /// Record an extent sealed notification from a Primary EN (autonomous extent creation).
     ///
     /// Handles out-of-order notifications gracefully:

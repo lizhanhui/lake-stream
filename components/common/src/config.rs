@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 /// Default timeout for establishing an RPC TCP connection (LAN, RTT < 10ms).
@@ -119,6 +119,53 @@ pub const DEFAULT_METADATA_GC_BATCH_SIZE: u32 = 1000;
 /// Default expiration window (ms) for idle per-stream idempotent producer state (7 days,
 /// matching Apache Kafka's `producer.id.expiration.ms`).
 pub const DEFAULT_PRODUCER_ID_EXPIRATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Default internal SM-to-SM peer / Raft port.
+pub const DEFAULT_SM_RAFT_PORT: u16 = 9802;
+
+/// Default OpenRaft heartbeat interval in milliseconds.
+pub const DEFAULT_RAFT_HEARTBEAT_INTERVAL_MS: u64 = 150;
+
+/// Default OpenRaft minimum election timeout in milliseconds.
+pub const DEFAULT_RAFT_ELECTION_TIMEOUT_MIN_MS: u64 = 450;
+
+/// Default OpenRaft maximum election timeout in milliseconds.
+pub const DEFAULT_RAFT_ELECTION_TIMEOUT_MAX_MS: u64 = 900;
+
+/// Default OpenRaft log threshold before triggering a compaction snapshot.
+pub const DEFAULT_RAFT_SNAPSHOT_LOGS_THRESHOLD: u64 = 10_000;
+
+/// Metadata storage backend selected by `StreamManager`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataBackendKind {
+    /// External MySQL / OceanBase (MySQL-compatible mode) database.
+    #[default]
+    Mysql,
+    /// Embedded OpenRaft consensus backed by RocksDB.
+    Raft,
+}
+
+impl MetadataBackendKind {
+    fn from_env_str(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "raft" => Self::Raft,
+            _ => Self::Mysql,
+        }
+    }
+}
+
+/// Static peer entry for bootstrapping an embedded Raft `StreamManager` cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftPeerConfig {
+    /// Unique non-zero Raft voter node ID (`>= 1`).
+    pub node_id: u64,
+    /// Internal SM-to-SM peer / Raft TCP address (`host:raft_port`).
+    pub raft_addr: String,
+    /// Public client / ExtentNode RPC address (`host:port`).
+    #[serde(default)]
+    pub rpc_addr: String,
+}
 
 /// Base server configuration (shared fields).
 #[derive(Debug, Clone, Deserialize)]
@@ -458,6 +505,26 @@ pub struct StreamManagerConfig {
     pub metadata_gc_interval_secs: u64,
     /// Maximum number of expired extent rows pruned per GC pass. Defaults to 1000.
     pub metadata_gc_batch_size: u32,
+    /// Metadata storage backend (`mysql` default, or `raft`).
+    pub metadata_backend: MetadataBackendKind,
+    /// Unique Raft voter ID (`>= 1`) when `metadata_backend = "raft"`.
+    pub raft_node_id: u64,
+    /// Internal SM-to-SM TCP listener port for Raft consensus and Follower-to-Leader
+    /// frame forwarding. Defaults to `9802` (auto-binds ephemeral `0` when `port == 0`
+    /// and `raft_port == 9802` for multi-SM test ergonomics).
+    pub raft_port: u16,
+    /// Local directory for RocksDB state and Raft snapshots when `metadata_backend = "raft"`.
+    pub raft_data_dir: String,
+    /// Static peer list for initial Raft cluster bootstrap (`node_id`, `raft_addr`, `rpc_addr`).
+    pub raft_peers: Vec<RaftPeerConfig>,
+    /// Raft leader heartbeat interval in milliseconds. Defaults to 150ms.
+    pub raft_heartbeat_interval_ms: u64,
+    /// Raft minimum election timeout in milliseconds. Defaults to 450ms.
+    pub raft_election_timeout_min_ms: u64,
+    /// Raft maximum election timeout in milliseconds. Defaults to 900ms.
+    pub raft_election_timeout_max_ms: u64,
+    /// Number of applied Raft logs before triggering a snapshot. Defaults to 10,000.
+    pub raft_snapshot_logs_threshold: u64,
 }
 
 impl std::fmt::Debug for StreamManagerConfig {
@@ -496,6 +563,27 @@ impl std::fmt::Debug for StreamManagerConfig {
             .field("metadata_retention_secs", &self.metadata_retention_secs)
             .field("metadata_gc_interval_secs", &self.metadata_gc_interval_secs)
             .field("metadata_gc_batch_size", &self.metadata_gc_batch_size)
+            .field("metadata_backend", &self.metadata_backend)
+            .field("raft_node_id", &self.raft_node_id)
+            .field("raft_port", &self.raft_port)
+            .field("raft_data_dir", &self.raft_data_dir)
+            .field("raft_peers", &self.raft_peers)
+            .field(
+                "raft_heartbeat_interval_ms",
+                &self.raft_heartbeat_interval_ms,
+            )
+            .field(
+                "raft_election_timeout_min_ms",
+                &self.raft_election_timeout_min_ms,
+            )
+            .field(
+                "raft_election_timeout_max_ms",
+                &self.raft_election_timeout_max_ms,
+            )
+            .field(
+                "raft_snapshot_logs_threshold",
+                &self.raft_snapshot_logs_threshold,
+            )
             .finish()
     }
 }
@@ -514,8 +602,49 @@ fn env_u16(key: &str, default: u16) -> u16 {
         .unwrap_or(default)
 }
 
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Parse `SM_RAFT_PEERS` formatted as comma-separated entries:
+/// `1=10.0.0.1:9802@10.0.0.1:9800,2=10.0.0.2:9802@10.0.0.2:9800`
+/// (the `@rpc_addr` suffix is optional).
+fn parse_raft_peers_env(raw: &str) -> Vec<RaftPeerConfig> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            let (id_str, addrs) = entry.split_once('=')?;
+            let node_id = id_str.trim().parse::<u64>().ok()?;
+            let (raft_addr, rpc_addr) = match addrs.split_once('@') {
+                Some((r, c)) => (r.trim().to_string(), c.trim().to_string()),
+                None => (addrs.trim().to_string(), String::new()),
+            };
+            if raft_addr.is_empty() {
+                return None;
+            }
+            Some(RaftPeerConfig {
+                node_id,
+                raft_addr,
+                rpc_addr,
+            })
+        })
+        .collect()
+}
+
 impl Default for StreamManagerConfig {
     fn default() -> Self {
+        let metadata_backend = std::env::var("SM_METADATA_BACKEND")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| MetadataBackendKind::from_env_str(&v))
+            .unwrap_or_default();
+        let raft_peers = std::env::var("SM_RAFT_PEERS")
+            .ok()
+            .map(|v| parse_raft_peers_env(&v))
+            .unwrap_or_default();
         Self {
             bind_ip: "0.0.0.0".to_string(),
             port: 9800,
@@ -538,6 +667,15 @@ impl Default for StreamManagerConfig {
             metadata_retention_secs: DEFAULT_METADATA_RETENTION_SECS,
             metadata_gc_interval_secs: DEFAULT_METADATA_GC_INTERVAL_SECS,
             metadata_gc_batch_size: DEFAULT_METADATA_GC_BATCH_SIZE,
+            metadata_backend,
+            raft_node_id: env_u64("SM_RAFT_NODE_ID", 1),
+            raft_port: env_u16("SM_RAFT_PORT", DEFAULT_SM_RAFT_PORT),
+            raft_data_dir: env_string("SM_RAFT_DATA_DIR", ""),
+            raft_peers,
+            raft_heartbeat_interval_ms: DEFAULT_RAFT_HEARTBEAT_INTERVAL_MS,
+            raft_election_timeout_min_ms: DEFAULT_RAFT_ELECTION_TIMEOUT_MIN_MS,
+            raft_election_timeout_max_ms: DEFAULT_RAFT_ELECTION_TIMEOUT_MAX_MS,
+            raft_snapshot_logs_threshold: DEFAULT_RAFT_SNAPSHOT_LOGS_THRESHOLD,
         }
     }
 }
@@ -546,6 +684,30 @@ impl StreamManagerConfig {
     /// The address to bind the TCP listener on: `{bind_ip}:{port}`.
     pub fn listen_addr(&self) -> String {
         format!("{}:{}", self.bind_ip, self.port)
+    }
+
+    /// Effective internal peer/Raft bind port.
+    ///
+    /// When tests request an ephemeral RPC port (`port == 0`) while leaving
+    /// `raft_port` at its default (`9802`), automatically bind an ephemeral
+    /// peer port (`0`) so multiple in-process SMs never collide on `9802`.
+    pub fn effective_raft_bind_port(&self) -> u16 {
+        if self.port == 0 && self.raft_port == DEFAULT_SM_RAFT_PORT {
+            0
+        } else {
+            self.raft_port
+        }
+    }
+
+    /// The address to bind the internal SM-to-SM peer / Raft listener on.
+    pub fn raft_listen_addr(&self) -> String {
+        format!("{}:{}", self.bind_ip, self.effective_raft_bind_port())
+    }
+
+    /// The address advertised to peer SMs for Raft consensus & frame forwarding.
+    pub fn raft_advertise_addr(&self, effective_raft_port: u16) -> String {
+        let ip = resolve_advertise_ip(&self.bind_ip, &self.advertise_ip);
+        format!("{ip}:{effective_raft_port}")
     }
 
     /// The address used as this SM's identity (leadership lease, logging).
@@ -711,5 +873,37 @@ mod tests {
             .expect("percent-encoded OceanBase tenant URL must parse in sqlx");
         assert_eq!(opts.get_username(), "root@test");
         assert_eq!(opts.get_database(), Some("lake_stream"));
+    }
+
+    #[test]
+    fn stream_manager_config_parses_raft_backend_and_peers() {
+        let toml_str = r#"
+            metadata_backend = "raft"
+            raft_node_id = 2
+            raft_port = 19802
+            raft_data_dir = "/tmp/sm-raft-2"
+            [[raft_peers]]
+            node_id = 1
+            raft_addr = "10.0.0.1:19802"
+            rpc_addr = "10.0.0.1:9800"
+            [[raft_peers]]
+            node_id = 2
+            raft_addr = "10.0.0.2:19802"
+            rpc_addr = "10.0.0.2:9800"
+        "#;
+        let cfg: StreamManagerConfig = toml::from_str(toml_str).expect("parse raft config");
+        assert_eq!(cfg.metadata_backend, MetadataBackendKind::Raft);
+        assert_eq!(cfg.raft_node_id, 2);
+        assert_eq!(cfg.raft_port, 19802);
+        assert_eq!(cfg.raft_data_dir, "/tmp/sm-raft-2");
+        assert_eq!(cfg.raft_peers.len(), 2);
+        assert_eq!(cfg.raft_peers[0].node_id, 1);
+        assert_eq!(cfg.raft_peers[1].rpc_addr, "10.0.0.2:9800");
+
+        let parsed = parse_raft_peers_env("1=10.0.0.1:9802@10.0.0.1:9800,2=10.0.0.2:9802");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].raft_addr, "10.0.0.1:9802");
+        assert_eq!(parsed[0].rpc_addr, "10.0.0.1:9800");
+        assert_eq!(parsed[1].rpc_addr, "");
     }
 }
