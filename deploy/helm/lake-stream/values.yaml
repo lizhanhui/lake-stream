@@ -20,6 +20,8 @@ mysql:
 streamManager:
   replicas: 2
   port: 9800
+  # Internal SM-to-SM peer / Raft forwarding port (`raft_port`).
+  raftPort: 9802
   # HTTP health, Prometheus `/metrics`, & cluster drain-safety port (`/healthz`, `/readyz`, `/metrics`, `/cluster/drain-safe`, `0` disables).
   healthPort: 9810
   heartbeatCheckIntervalMs: 3000

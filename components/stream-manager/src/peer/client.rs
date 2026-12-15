@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,6 +44,7 @@ struct PeerConnInner {
     write_tx: mpsc::Sender<Bytes>,
     pending: SyncMutex<HashMap<u64, oneshot::Sender<Result<Bytes, StorageError>>>>,
     closed: AtomicBool,
+    consecutive_timeouts: AtomicU32,
 }
 
 impl PeerConnInner {
@@ -99,6 +100,7 @@ impl PeerConnection {
             write_tx,
             pending: SyncMutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            consecutive_timeouts: AtomicU32::new(0),
         });
 
         let w_inner = Arc::clone(&inner);
@@ -117,6 +119,7 @@ impl PeerConnection {
             while let Some(item) = framed_read.next().await {
                 match item {
                     Ok(buf) => {
+                        r_inner.consecutive_timeouts.store(0, Ordering::Relaxed);
                         let bytes = buf.freeze();
                         let req_id = match flatbuffers::root::<fb::PeerEnvelope>(&bytes) {
                             Ok(env) => env.peer_req_id(),
@@ -144,6 +147,10 @@ impl PeerConnection {
 
     fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
+    }
+
+    fn should_evict(&self) -> bool {
+        self.is_closed() || self.inner.consecutive_timeouts.load(Ordering::Relaxed) >= 3
     }
 
     async fn call(
@@ -186,6 +193,9 @@ impl PeerConnection {
             .fail(),
             Err(_) => {
                 self.inner.pending.lock().remove(&peer_req_id);
+                self.inner
+                    .consecutive_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
                 NetworkSnafu {
                     message: "peer RPC timeout",
                 }
@@ -268,7 +278,9 @@ impl PeerClientPool {
         match conn.call(req_id, make_payload(req_id), timeout).await {
             Ok(resp) => Ok(resp),
             Err(e) => {
-                self.evict(lane, addr, &conn).await;
+                if conn.should_evict() {
+                    self.evict(lane, addr, &conn).await;
+                }
                 Err(e)
             }
         }

@@ -9,19 +9,19 @@ use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{SmSession, StreamManagerClient};
+use super::{StreamManagerClient, StreamManagerSession};
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
 impl StreamManagerClient {
-    // ── Ordered extent lifecycle task (shares single SmSession) ─────────
+    // ── Ordered extent lifecycle task (shares single StreamManagerSession) ─────────
 
     /// Drains durable extent lifecycle notifications (`UpdateExtentImmutable`
     /// and `UpdateExtentFlushed`) in strict FIFO order over the shared
-    /// multiplexed [`SmSession`], preserving a bounded retry buffer across
+    /// multiplexed [`StreamManagerSession`], preserving a bounded retry buffer across
     /// reconnects and honoring shutdown barriers (`flush_pending_updates`).
     pub(super) async fn update_loop(
         store: Arc<ExtentNodeStore>,
-        session: Arc<SmSession>,
+        session: Arc<StreamManagerSession>,
         mut shutdown_rx: oneshot::Receiver<()>,
         rpc_request_timeout: Duration,
         mut update_rx: mpsc::Receiver<ExtentUpdate>,
@@ -171,7 +171,7 @@ impl StreamManagerClient {
 
     async fn drain_updates_on_shutdown(
         store: &Arc<ExtentNodeStore>,
-        session: &Arc<SmSession>,
+        session: &Arc<StreamManagerSession>,
         pending_retry: &mut VecDeque<ExtentUpdate>,
         update_rx: &mut mpsc::Receiver<ExtentUpdate>,
         rpc_request_timeout: Duration,
@@ -202,14 +202,14 @@ impl StreamManagerClient {
         }
     }
 
-    // ── Delta-batched progress task (shares single SmSession) ───────────
+    // ── Delta-batched progress task (shares single StreamManagerSession) ───────────
 
     /// Periodically reports **only changed** Primary quorum-committed offsets
     /// in batched `UpdateExtentProgressBatch` frames over the shared
-    /// multiplexed [`SmSession`].
+    /// multiplexed [`StreamManagerSession`].
     pub(super) async fn progress_loop(
         store: Arc<ExtentNodeStore>,
-        session: Arc<SmSession>,
+        session: Arc<StreamManagerSession>,
         heartbeat_interval_ms: u32,
         mut shutdown_rx: oneshot::Receiver<()>,
         rpc_request_timeout: Duration,
@@ -273,10 +273,10 @@ impl StreamManagerClient {
                 );
 
                 match session
-                    .send_request_with_timeout(frame, rpc_request_timeout)
+                    .send_request_with_timeout(frame, rpc_request_timeout, false)
                     .await
                 {
-                    Ok((resp, _))
+                    Ok((_, resp, _))
                         if matches!(
                             resp.variable_header,
                             VariableHeader::UpdateExtentAck { request_id, .. } if request_id == req_id
@@ -289,11 +289,20 @@ impl StreamManagerClient {
                             );
                         }
                     }
-                    Ok((resp, _)) => {
+                    Ok((client, resp, _)) => {
                         warn!(
                             "StreamManager rejected UpdateExtentProgressBatch: {:?}",
                             resp.error_message()
                         );
+                        if matches!(
+                            resp.variable_header,
+                            VariableHeader::UpdateExtentError {
+                                error_code: ErrorCode::InternalError,
+                                ..
+                            }
+                        ) {
+                            session.invalidate(&client).await;
+                        }
                         break;
                     }
                     Err(e) => {
@@ -309,7 +318,7 @@ impl StreamManagerClient {
     /// session and await `UpdateExtentAck` / `UpdateExtentError`.
     pub(super) async fn send_extent_update(
         store: &Arc<ExtentNodeStore>,
-        session: &Arc<SmSession>,
+        session: &Arc<StreamManagerSession>,
         update: &ExtentUpdate,
         rpc_request_timeout: Duration,
     ) -> Result<(), StorageError> {
@@ -374,8 +383,8 @@ impl StreamManagerClient {
             ExtentUpdate::Progress { .. } => return Ok(()),
         };
 
-        let (resp, _) = session
-            .send_request_with_timeout(frame, rpc_request_timeout)
+        let (client, resp, _) = session
+            .send_request_with_timeout(frame, rpc_request_timeout, true)
             .await?;
 
         match resp.variable_header {
@@ -417,6 +426,7 @@ impl StreamManagerClient {
                     Ok(())
                 } else {
                     warn!("SM returned retryable error for {desc} ({error_code:?}): {msg}");
+                    session.invalidate(&client).await;
                     Err(InternalSnafu {
                         message: format!("SM error for {desc}: {msg}"),
                     }
@@ -425,6 +435,7 @@ impl StreamManagerClient {
             }
             other => {
                 warn!("unexpected response for {desc}: {:?}", other.opcode());
+                session.invalidate(&client).await;
                 Err(InternalSnafu {
                     message: format!("unexpected response for {desc}: {:?}", other.opcode()),
                 }

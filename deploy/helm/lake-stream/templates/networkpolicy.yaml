@@ -26,6 +26,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.streamManager.port }}
+    # Internal SM-to-SM peer / Raft forwarding (`raft_port`)
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: stream-manager
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.raftPort | default 9802 }}
     {{- if gt (int .Values.streamManager.healthPort) 0 }}
     - from:
         - podSelector:
@@ -46,6 +55,15 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # Internal SM-to-SM peer / Raft forwarding (`raft_port`)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: stream-manager
+      ports:
+        - protocol: TCP
+          port: {{ .Values.streamManager.raftPort | default 9802 }}
     # RPC to ExtentNodes
     - to:
         - podSelector:

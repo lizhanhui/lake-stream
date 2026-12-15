@@ -202,12 +202,34 @@ impl StreamManager {
                 .await;
         }));
 
-        // 5b. In MySQL mode, reconcile metadata with EN state immediately on
-        //     startup (concurrently with bounded parallelism, after the accept
-        //     loop is already serving). In Raft mode, startup reconciliation
-        //     runs asynchronously once the cluster elects a Leader.
+        // 5b. In MySQL mode, attempt leadership acquisition on startup and run
+        //     startup reconciliation synchronously ONLY if this instance won
+        //     the leadership lease (never competing with an active Leader from
+        //     a standby SM). Subsequent `follower -> leader` failovers run
+        //     `reconcile_on_startup` asynchronously in `run_heartbeat_checker`.
         if config.metadata_backend == MetadataBackendKind::Mysql {
-            stream_manager_store.reconcile_on_startup().await;
+            match store
+                .try_acquire_leadership_with_peer(
+                    &node_id,
+                    &peer_advertise_addr,
+                    config.leadership_lease_duration_secs,
+                )
+                .await
+            {
+                Ok(true) => {
+                    is_leader_flag.store(true, Ordering::Release);
+                    stream_manager_store.metrics().set_leader(true);
+                    stream_manager_store.reconcile_on_startup().await;
+                }
+                Ok(false) => {
+                    info!(
+                        "StreamManager starting as MySQL standby (skipping startup reconciliation)"
+                    );
+                }
+                Err(e) => {
+                    warn!("StreamManager initial MySQL leadership check failed: {e}");
+                }
+            }
         }
 
         // 6. Optional HTTP health, Prometheus `/metrics`, & cluster drain-safety server

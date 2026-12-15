@@ -492,8 +492,18 @@ impl StreamClient {
         request_id: u32,
         rx: oneshot::Receiver<Result<Frame, StorageError>>,
     ) -> Result<Frame, StorageError> {
+        self.await_enqueued_response_with_timeout(request_id, rx, self.request_timeout)
+            .await
+    }
+
+    pub(super) async fn await_enqueued_response_with_timeout(
+        &self,
+        request_id: u32,
+        rx: oneshot::Receiver<Result<Frame, StorageError>>,
+        timeout: Duration,
+    ) -> Result<Frame, StorageError> {
         // Wait for response with timeout.
-        match tokio::time::timeout(self.request_timeout, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_recv_err)) => {
                 // Sender was dropped (reader/writer task died).
@@ -532,6 +542,18 @@ impl StreamClient {
     /// Send a raw frame and return the response. Used by StreamManager to communicate with ExtentNodes.
     pub async fn send_frame(&self, frame: Frame) -> Result<Frame, StorageError> {
         self.send_request(frame).await
+    }
+
+    /// Send a raw frame and wait for the response using a per-call timeout
+    /// override instead of the client's default `request_timeout`.
+    pub async fn send_frame_with_timeout(
+        &self,
+        frame: Frame,
+        timeout: Duration,
+    ) -> Result<Frame, StorageError> {
+        let (request_id, rx) = self.enqueue_request(frame).await?;
+        self.await_enqueued_response_with_timeout(request_id, rx, timeout)
+            .await
     }
 
     /// Send a raw frame without waiting for a response (fire-and-forget).

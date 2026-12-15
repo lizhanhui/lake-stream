@@ -1,8 +1,8 @@
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -12,6 +12,9 @@ use openraft::raft::{
     AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
+use parking_lot::Mutex as SyncMutex;
+use tokio::fs::{self, File};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
@@ -25,6 +28,8 @@ use super::codec::{
 use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
 use crate::metadata::raft::types::{RaftCommandData, SmRaft, SmRaftTypeConfig};
+
+static NEXT_PEER_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Handler invoked by [`PeerServer`] for incoming SM-to-SM RPCs.
 pub trait PeerRpcHandler: Send + Sync + 'static {
@@ -48,6 +53,61 @@ struct StagingFile {
     path: PathBuf,
     file: File,
     written: u64,
+}
+
+/// Per-connection staged snapshot tracker that cleans up any unfinished
+/// `.snap.tmp` files and closes file descriptors on disconnect or abort.
+struct ConnectionStaging {
+    conn_id: u64,
+    files: Mutex<HashMap<u64, StagingFile>>,
+    active_paths: SyncMutex<HashSet<PathBuf>>,
+}
+
+impl ConnectionStaging {
+    fn new(conn_id: u64) -> Self {
+        Self {
+            conn_id,
+            files: Mutex::new(HashMap::new()),
+            active_paths: SyncMutex::new(HashSet::new()),
+        }
+    }
+
+    async fn cleanup_remaining(&self) {
+        let leftover: Vec<StagingFile> = self.files.lock().await.drain().map(|(_, s)| s).collect();
+        let mut tracked = Vec::new();
+        {
+            let mut active = self.active_paths.lock();
+            for st in leftover {
+                active.remove(&st.path);
+                tracked.push(st.path);
+                drop(st.file);
+            }
+            tracked.extend(active.drain());
+        }
+        for path in tracked {
+            let _ = fs::remove_file(&path).await;
+        }
+    }
+}
+
+impl Drop for ConnectionStaging {
+    fn drop(&mut self) {
+        let paths: Vec<PathBuf> = self.active_paths.get_mut().drain().collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for p in paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            });
+        } else {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 /// Internal TCP server listening on `raft_port` serving both Follower-to-Leader
@@ -77,8 +137,7 @@ impl<H: PeerRpcHandler> PeerServer<H> {
     pub async fn run(mut self) {
         let local_addr = self.listener.local_addr().expect("peer listener addr");
         info!("StreamManager internal peer server listening on {local_addr}");
-        let _ = fs::create_dir_all(&self.snapshot_staging_dir);
-        let staging: Arc<Mutex<HashMap<u64, StagingFile>>> = Arc::new(Mutex::new(HashMap::new()));
+        let _ = fs::create_dir_all(&self.snapshot_staging_dir).await;
         let mut conn_tasks = tokio::task::JoinSet::new();
 
         loop {
@@ -89,10 +148,9 @@ impl<H: PeerRpcHandler> PeerServer<H> {
                         Ok((stream, _peer)) => {
                             let _ = stream.set_nodelay(true);
                             let handler = Arc::clone(&self.handler);
-                            let staging = Arc::clone(&staging);
                             let staging_dir = self.snapshot_staging_dir.clone();
                             conn_tasks.spawn(async move {
-                                serve_peer_connection(stream, handler, staging, staging_dir).await;
+                                serve_peer_connection(stream, handler, staging_dir).await;
                             });
                         }
                         Err(e) => error!("PeerServer accept error: {e}"),
@@ -113,9 +171,10 @@ impl<H: PeerRpcHandler> PeerServer<H> {
 async fn serve_peer_connection<H: PeerRpcHandler>(
     stream: TcpStream,
     handler: Arc<H>,
-    staging: Arc<Mutex<HashMap<u64, StagingFile>>>,
     staging_dir: PathBuf,
 ) {
+    let conn_id = NEXT_PEER_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let staging = Arc::new(ConnectionStaging::new(conn_id));
     let (read_half, write_half) = stream.into_split();
     let mut dec = LengthDelimitedCodec::new();
     dec.set_max_frame_length(MAX_PEER_FRAME_BYTES);
@@ -167,6 +226,7 @@ async fn serve_peer_connection<H: PeerRpcHandler>(
     }
 
     while in_flight.join_next().await.is_some() {}
+    staging.cleanup_remaining().await;
     drop(tx);
     let _ = writer.await;
 }
@@ -174,7 +234,7 @@ async fn serve_peer_connection<H: PeerRpcHandler>(
 async fn dispatch_peer_envelope<H: PeerRpcHandler>(
     bytes: Bytes,
     handler: &Arc<H>,
-    staging: &Arc<Mutex<HashMap<u64, StagingFile>>>,
+    staging: &Arc<ConnectionStaging>,
     staging_dir: &PathBuf,
 ) -> Option<Bytes> {
     let env = match flatbuffers::root::<fb::PeerEnvelope>(&bytes) {
@@ -354,7 +414,7 @@ async fn dispatch_raft_rpc(raft: &SmRaft, kind: u8, payload: &[u8]) -> Result<Ve
 #[allow(clippy::too_many_arguments)]
 async fn handle_snapshot_chunk(
     raft: &SmRaft,
-    staging: &Arc<Mutex<HashMap<u64, StagingFile>>>,
+    staging: &Arc<ConnectionStaging>,
     staging_dir: &PathBuf,
     transfer_id: u64,
     vote_json: &[u8],
@@ -365,20 +425,24 @@ async fn handle_snapshot_chunk(
     total_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     let finished_path = {
-        let mut map = staging.lock().await;
+        let mut map = staging.files.lock().await;
         if offset == 0 {
             if let Some(old) = map.remove(&transfer_id) {
-                let _ = fs::remove_file(&old.path);
+                staging.active_paths.lock().remove(&old.path);
+                drop(old.file);
+                let _ = fs::remove_file(&old.path).await;
             }
-            let _ = fs::create_dir_all(staging_dir);
-            let path = staging_dir.join(format!("recv-{transfer_id}.snap.tmp"));
-            let file = File::options()
+            let _ = fs::create_dir_all(staging_dir).await;
+            let path = staging_dir.join(format!("recv-{}-{transfer_id}.snap.tmp", staging.conn_id));
+            let file = fs::OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .read(true)
                 .write(true)
                 .open(&path)
+                .await
                 .map_err(|e| format!("create staging snapshot file: {e}"))?;
+            staging.active_paths.lock().insert(path.clone());
             map.insert(
                 transfer_id,
                 StagingFile {
@@ -394,9 +458,11 @@ async fn handle_snapshot_chunk(
             .ok_or_else(|| format!("unknown snapshot transfer_id {transfer_id}"))?;
         if entry.written != offset {
             let expected = entry.written;
-            let path = entry.path.clone();
-            map.remove(&transfer_id);
-            let _ = fs::remove_file(&path);
+            if let Some(bad) = map.remove(&transfer_id) {
+                staging.active_paths.lock().remove(&bad.path);
+                drop(bad.file);
+                let _ = fs::remove_file(&bad.path).await;
+            }
             return Err(format!(
                 "snapshot offset mismatch: expected {expected}, got {offset}"
             ));
@@ -405,6 +471,7 @@ async fn handle_snapshot_chunk(
             entry
                 .file
                 .write_all(data)
+                .await
                 .map_err(|e| format!("write snapshot chunk: {e}"))?;
             entry.written += data.len() as u64;
         }
@@ -412,7 +479,9 @@ async fn handle_snapshot_chunk(
         if done {
             let mut st = map.remove(&transfer_id).unwrap();
             if st.written != total_bytes {
-                let _ = fs::remove_file(&st.path);
+                staging.active_paths.lock().remove(&st.path);
+                drop(st.file);
+                let _ = fs::remove_file(&st.path).await;
                 return Err(format!(
                     "snapshot size mismatch: expected {total_bytes}, got {}",
                     st.written
@@ -420,9 +489,11 @@ async fn handle_snapshot_chunk(
             }
             st.file
                 .sync_all()
+                .await
                 .map_err(|e| format!("sync staged snapshot: {e}"))?;
             st.file
                 .seek(SeekFrom::Start(0))
+                .await
                 .map_err(|e| format!("rewind staged snapshot: {e}"))?;
             Some(st.path)
         } else {
@@ -438,7 +509,7 @@ async fn handle_snapshot_chunk(
         serde_json::from_slice(vote_json).map_err(|e| format!("decode snapshot vote: {e}"))?;
     let meta: SnapshotMetaOf<SmRaftTypeConfig> =
         serde_json::from_slice(meta_json).map_err(|e| format!("decode snapshot meta: {e}"))?;
-    let file = tokio::fs::File::open(&staged_path)
+    let file = File::open(&staged_path)
         .await
         .map_err(|e| format!("open staged snapshot: {e}"))?;
     let install_res = raft
@@ -450,7 +521,8 @@ async fn handle_snapshot_chunk(
             },
         )
         .await;
-    let _ = fs::remove_file(&staged_path);
+    staging.active_paths.lock().remove(&staged_path);
+    let _ = fs::remove_file(&staged_path).await;
 
     let resp = install_res.map_err(|e| format!("install_full_snapshot fatal: {e}"))?;
     serde_json::to_vec(&resp).map_err(|e| format!("encode SnapshotResponse: {e}"))

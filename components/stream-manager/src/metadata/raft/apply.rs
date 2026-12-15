@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use common::types::{
     Epoch, ExtentId, ExtentState, NodeMetrics, NodeState, StorageClass, StreamId, TimestampType,
@@ -58,16 +58,15 @@ impl<'a> ApplyCtx<'a> {
             Some(bytes) => decode_inventory(&bytes).map_err(|e| e.to_string())?,
             None => ClusterInventorySnapshot::default(),
         };
+        let effective_now_ms = now_ms.max(counters.last_stamped_ms);
         let mut ctx = Self {
             db,
             batch,
             counters,
             inventory,
-            now_ms,
+            now_ms: effective_now_ms,
         };
-        if now_ms > ctx.counters.last_stamped_ms {
-            ctx.counters.last_stamped_ms = now_ms;
-        }
+        ctx.counters.last_stamped_ms = effective_now_ms;
         Ok(ctx)
     }
 
@@ -778,9 +777,11 @@ impl<'a> ApplyCtx<'a> {
             .map_or(effective_end_offset, |e| e.start_offset)
             .min(effective_end_offset);
 
-        // Flush extent diffs into WriteBatch.
+        // Flush only changed/deleted extents into WriteBatch (avoid rewriting
+        // untouched historical Flushed extents on every epoch seal).
         for (_, (old_opt, new_opt)) in ext_map {
             match (old_opt, new_opt) {
+                (Some(old_ext), Some(new_ext)) if old_ext == new_ext => {}
                 (old, Some(new_ext)) => self.put_extent(old.as_ref(), &new_ext, storage_class),
                 (Some(old_ext), None) => self.delete_extent(&old_ext, storage_class),
                 (None, None) => {}
@@ -847,12 +848,29 @@ pub(super) fn apply_stamped_command(
         Ok(c) => c,
         Err(e) => return RaftResponse::ErrInternal(e),
     };
+    let orig_counters = ctx.counters;
 
     let resp = match dispatch_command(&mut ctx, stamped) {
         Ok(r) => r,
         Err(e) => RaftResponse::ErrInternal(e),
     };
-    ctx.flush_meta();
+    if matches!(
+        resp,
+        RaftResponse::ErrInternal(_)
+            | RaftResponse::ErrStreamAlreadyExists(_)
+            | RaftResponse::ErrUnknownStream(_)
+    ) {
+        // Roll back any partial mutations queued in the WriteBatch so failed
+        // commands have strict all-or-nothing transactional semantics matching MySQL.
+        ctx.batch.clear();
+        ctx.batch.put_cf(
+            cf(db, CF_SM_METADATA),
+            KEY_SM_COUNTERS,
+            orig_counters.encode(),
+        );
+    } else {
+        ctx.flush_meta();
+    }
     resp
 }
 
@@ -1669,21 +1687,36 @@ fn apply_record_extent_progress_batch(
     let Some(entries) = cmd.entries() else {
         return Ok(RaftResponse::Unit);
     };
+    // Deduplicate by `(stream_id, extent_id, epoch)` keeping max `current_offset`
+    // so duplicate entries in one batch never regress `end_offset` or double-write.
+    let mut grouped: BTreeMap<(u32, u32), Vec<(Epoch, u64)>> = BTreeMap::new();
     for e in entries.iter() {
-        let sid = StreamId(e.stream_id());
-        let eid = ExtentId(e.extent_id());
-        let ep = Epoch(e.epoch());
-        let off = e.current_offset();
-        if let Some(old) = ctx.get_extent(sid, eid)?
-            && old.epoch == ep
-            && old.state == ExtentState::Mutable
-            && old.end_offset < off
-        {
+        grouped
+            .entry((e.stream_id(), e.extent_id()))
+            .or_default()
+            .push((Epoch(e.epoch()), e.current_offset()));
+    }
+    for ((sid_raw, eid_raw), updates) in grouped {
+        let sid = StreamId(sid_raw);
+        let eid = ExtentId(eid_raw);
+        let Some(old) = ctx.get_extent(sid, eid)? else {
+            continue;
+        };
+        if old.state != ExtentState::Mutable {
+            continue;
+        }
+        let best_offset = updates
+            .into_iter()
+            .filter(|(ep, _)| *ep == old.epoch)
+            .map(|(_, off)| off)
+            .max()
+            .unwrap_or(0);
+        if best_offset > old.end_offset {
             let storage_class = ctx
                 .get_stream(sid)?
                 .map_or(StorageClass::S3, |s| s.storage_class);
             let mut updated = old.clone();
-            updated.end_offset = off;
+            updated.end_offset = best_offset;
             ctx.put_extent(Some(&old), &updated, storage_class);
         }
     }
@@ -1762,6 +1795,9 @@ fn apply_reconcile_extents(
         return Ok(RaftResponse::Unit);
     };
     let mut max_extent_id: u32 = 0;
+    // Track per-extent working state in memory so duplicate `extent_id` entries
+    // within a single command compose cleanly and never double-count inventory.
+    let mut working: BTreeMap<u32, (Option<ExtentRecord>, ExtentRecord)> = BTreeMap::new();
     for e in extents.iter() {
         let eid = ExtentId(e.extent_id());
         if eid.0 > max_extent_id {
@@ -1772,38 +1808,55 @@ fn apply_reconcile_extents(
         } else {
             ExtentState::Immutable
         };
-        let existing = ctx.get_extent(sid, eid)?;
-        let updated = match &existing {
-            Some(old) => {
-                let mut cur = old.clone();
-                if cur.start_offset == 0 && e.start_offset() > 0 {
-                    cur.start_offset = e.start_offset();
-                }
-                if cur.state == ExtentState::Mutable && db_state == ExtentState::Immutable {
-                    cur.end_offset = e.end_offset();
-                    cur.immutable_at_ms = Some(ctx.now_ms);
-                    cur.state = ExtentState::Immutable;
-                } else if db_state == ExtentState::Immutable && cur.immutable_at_ms.is_none() {
-                    cur.immutable_at_ms = Some(ctx.now_ms);
-                }
-                cur
+        if let Some((_, cur)) = working.get_mut(&eid.0) {
+            if cur.start_offset == 0 && e.start_offset() > 0 {
+                cur.start_offset = e.start_offset();
             }
-            None => ExtentRecord {
-                stream_id: sid,
-                extent_id: eid,
-                epoch,
-                start_offset: e.start_offset(),
-                end_offset: e.end_offset(),
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                state: db_state,
-                s3_key: None,
-                created_at_ms: ctx.now_ms,
-                immutable_at_ms: (db_state == ExtentState::Immutable).then_some(ctx.now_ms),
-                flushed_at_ms: None,
-            },
-        };
-        ctx.put_extent(existing.as_ref(), &updated, stream.storage_class);
+            if cur.state == ExtentState::Mutable && db_state == ExtentState::Immutable {
+                cur.end_offset = e.end_offset();
+                cur.immutable_at_ms = Some(ctx.now_ms);
+                cur.state = ExtentState::Immutable;
+            } else if db_state == ExtentState::Immutable && cur.immutable_at_ms.is_none() {
+                cur.immutable_at_ms = Some(ctx.now_ms);
+            }
+        } else {
+            let existing = ctx.get_extent(sid, eid)?;
+            let updated = match &existing {
+                Some(old) => {
+                    let mut cur = old.clone();
+                    if cur.start_offset == 0 && e.start_offset() > 0 {
+                        cur.start_offset = e.start_offset();
+                    }
+                    if cur.state == ExtentState::Mutable && db_state == ExtentState::Immutable {
+                        cur.end_offset = e.end_offset();
+                        cur.immutable_at_ms = Some(ctx.now_ms);
+                        cur.state = ExtentState::Immutable;
+                    } else if db_state == ExtentState::Immutable && cur.immutable_at_ms.is_none() {
+                        cur.immutable_at_ms = Some(ctx.now_ms);
+                    }
+                    cur
+                }
+                None => ExtentRecord {
+                    stream_id: sid,
+                    extent_id: eid,
+                    epoch,
+                    start_offset: e.start_offset(),
+                    end_offset: e.end_offset(),
+                    first_timestamp_ms: 0,
+                    max_timestamp_ms: 0,
+                    state: db_state,
+                    s3_key: None,
+                    created_at_ms: ctx.now_ms,
+                    immutable_at_ms: (db_state == ExtentState::Immutable).then_some(ctx.now_ms),
+                    flushed_at_ms: None,
+                },
+            };
+            working.insert(eid.0, (existing, updated));
+        }
+    }
+
+    for (_, (orig, updated)) in working {
+        ctx.put_extent(orig.as_ref(), &updated, stream.storage_class);
     }
 
     if max_extent_id > 0 && max_extent_id + 1 > stream.next_extent_id {
@@ -1820,6 +1873,9 @@ fn apply_prune_expired_metadata(
     retention_secs: u64,
     batch_size: u32,
 ) -> Result<RaftResponse, String> {
+    const MAX_PRUNED_STREAMS_PER_PASS: usize = 64;
+    const MAX_GC_SCAN_KEYS: usize = 65_536;
+
     if retention_secs == 0 || batch_size == 0 {
         return Ok(RaftResponse::GcStats(MetadataGcStatsWire::default()));
     }
@@ -1827,11 +1883,25 @@ fn apply_prune_expired_metadata(
     let retention_ms = retention_secs.saturating_mul(1000);
     let cutoff_ms = ctx.now_ms.saturating_sub(retention_ms);
 
-    let mut candidate_streams: BTreeSet<u32> = BTreeSet::new();
+    let mut stats = MetadataGcStatsWire::default();
+    let mut remaining_budget = batch_size as u64;
+    let mut checked_streams: HashSet<u32> = HashSet::new();
+    let mut pruned_streams_count = 0usize;
+    let mut keys_scanned = 0usize;
+
+    // Evaluate prunability while scanning `CF_GC_EXPIRY` so streams whose oldest
+    // indexed extent is an unprunable anchor (`extent_id == max_eid`) or blocked
+    // behind an unflushed predecessor never starve subsequent prunable streams.
     let iter = ctx
         .db
         .iterator_cf(cf(ctx.db, CF_GC_EXPIRY), IteratorMode::Start);
     for item in iter {
+        if remaining_budget == 0
+            || pruned_streams_count >= MAX_PRUNED_STREAMS_PER_PASS
+            || keys_scanned >= MAX_GC_SCAN_KEYS
+        {
+            break;
+        }
         let (k, _) = item.map_err(|e| format!("scan gc_expiry: {e}"))?;
         let Some((ts, sid, _eid)) = decode_gc_expiry_key(&k) else {
             continue;
@@ -1839,24 +1909,11 @@ fn apply_prune_expired_metadata(
         if ts >= cutoff_ms {
             break;
         }
-        candidate_streams.insert(sid.0);
-        if candidate_streams.len() >= 64 {
-            break;
+        keys_scanned += 1;
+        if !checked_streams.insert(sid.0) {
+            continue;
         }
-    }
 
-    if candidate_streams.is_empty() {
-        return Ok(RaftResponse::GcStats(MetadataGcStatsWire::default()));
-    }
-
-    let mut stats = MetadataGcStatsWire::default();
-    let mut remaining_budget = batch_size as u64;
-
-    for sid_raw in candidate_streams {
-        let sid = StreamId(sid_raw);
-        if remaining_budget == 0 {
-            break;
-        }
         let Some(mut stream) = ctx.get_stream(sid)? else {
             continue;
         };
@@ -1907,18 +1964,18 @@ fn apply_prune_expired_metadata(
         // Delete orphaned replicas with epoch < stream.epoch and no remaining extents.
         let rep_prefix = replica_stream_prefix(sid);
         let mut replicas_pruned = 0u64;
-        let iter = ctx.db.iterator_cf(
+        let rep_iter = ctx.db.iterator_cf(
             cf(ctx.db, CF_REPLICAS),
             IteratorMode::From(&rep_prefix, Direction::Forward),
         );
-        for item in iter {
-            let (k, v) = item.map_err(|e| format!("scan replicas for gc: {e}"))?;
-            if !k.starts_with(&rep_prefix) {
+        for item in rep_iter {
+            let (rk, rv) = item.map_err(|e| format!("scan replicas for gc: {e}"))?;
+            if !rk.starts_with(&rep_prefix) {
                 break;
             }
-            let rep = ReplicaRecord::decode(&v).map_err(|e| e.to_string())?;
+            let rep = ReplicaRecord::decode(&rv).map_err(|e| e.to_string())?;
             if rep.epoch.0 < stream.epoch.0 && !remaining_epochs.contains(&rep.epoch.0) {
-                ctx.batch.delete_cf(cf(ctx.db, CF_REPLICAS), k);
+                ctx.batch.delete_cf(cf(ctx.db, CF_REPLICAS), rk);
                 replicas_pruned += 1;
             }
         }
@@ -1952,6 +2009,7 @@ fn apply_prune_expired_metadata(
         stats.extents_pruned += pruned_cnt;
         stats.replicas_pruned += replicas_pruned;
         stats.streams_trimmed += 1;
+        pruned_streams_count += 1;
         remaining_budget = remaining_budget.saturating_sub(pruned_cnt);
     }
 

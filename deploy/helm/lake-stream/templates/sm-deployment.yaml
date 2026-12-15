@@ -69,6 +69,8 @@ spec:
           ports:
             - name: rpc
               containerPort: {{ .Values.streamManager.port }}
+            - name: raft
+              containerPort: {{ .Values.streamManager.raftPort | default 9802 }}
             {{- if gt (int .Values.streamManager.healthPort) 0 }}
             - name: health
               containerPort: {{ .Values.streamManager.healthPort }}

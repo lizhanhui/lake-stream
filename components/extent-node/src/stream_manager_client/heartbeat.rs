@@ -6,15 +6,15 @@ use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::oneshot;
 
-use super::{SmSession, StreamManagerClient};
+use super::{StreamManagerClient, StreamManagerSession};
 use crate::ExtentNode;
 use crate::store::ExtentNodeStore;
 
 impl StreamManagerClient {
-    /// Periodic heartbeat loop sharing the single multiplexed [`SmSession`].
+    /// Periodic heartbeat loop sharing the single multiplexed [`StreamManagerSession`].
     pub(super) async fn heartbeat_loop(
         store: Arc<ExtentNodeStore>,
-        session: Arc<SmSession>,
+        session: Arc<StreamManagerSession>,
         heartbeat_interval_ms: u32,
         mut shutdown_rx: oneshot::Receiver<()>,
         rpc_request_timeout: Duration,
@@ -82,16 +82,18 @@ impl StreamManagerClient {
             );
 
             match session
-                .send_request_with_timeout(hb_frame, rpc_request_timeout)
+                .send_request_with_timeout(hb_frame, rpc_request_timeout, true)
                 .await
             {
-                Ok((resp, _))
+                Ok((_, resp, _))
                     if matches!(resp.variable_header, VariableHeader::HeartbeatAck { .. }) => {}
-                Ok((resp, addr)) => {
+                Ok((client, resp, addr)) => {
                     warn!(
-                        "unexpected heartbeat response from StreamManager {addr}: {:?}",
-                        resp.variable_header
+                        "unexpected heartbeat response from StreamManager {addr}: {:?} ({}); failing over session",
+                        resp.variable_header,
+                        resp.error_message()
                     );
+                    session.invalidate(&client).await;
                 }
                 Err(e) => {
                     warn!("StreamManager heartbeat failed: {e}");
