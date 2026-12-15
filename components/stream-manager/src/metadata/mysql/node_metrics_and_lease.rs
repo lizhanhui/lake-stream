@@ -5,9 +5,9 @@ use common::types::{Epoch, ExtentId, ExtentState, NodeDetail, NodeMetrics, NodeS
 use snafu::ResultExt;
 use sqlx::Row;
 
-use super::{MetadataStore, NodeRow, StaleExtentRow};
+use super::{LeaderEndpoint, MySqlMetadataBackend, NodeRow, StaleExtentRow};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     /// Describe one node (matched by `node_id` or `addr`) or all registered nodes,
     /// including heartbeat age, live metrics, active Primary/Secondary counts,
     /// unflushed sealed S3 extent counts, and per-node drain safety status.
@@ -532,6 +532,32 @@ impl MetadataStore {
 
     // ── Leadership lease operations ──
 
+    /// Try to acquire the leadership lease, publishing `peer_addr` (`raft_port`)
+    /// so Follower SMs can forward frames directly to the Leader.
+    pub async fn try_acquire_leadership_with_peer(
+        &self,
+        node_id: &str,
+        peer_addr: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
+        let result = sqlx::query(
+            "UPDATE stream_manager_leadership \
+             SET node_id = ?, peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
+             WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)",
+        )
+        .bind(node_id)
+        .bind(peer_addr)
+        .bind(lease_duration_secs)
+        .bind(node_id)
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "acquire_leadership",
+        })?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Try to acquire the leadership lease. Returns true if acquired.
     ///
     /// Succeeds if the lease is expired or already held by this node.
@@ -540,18 +566,29 @@ impl MetadataStore {
         node_id: &str,
         lease_duration_secs: u32,
     ) -> Result<bool, StorageError> {
+        self.try_acquire_leadership_with_peer(node_id, "", lease_duration_secs)
+            .await
+    }
+
+    /// Renew the leadership lease and refresh `peer_addr`.
+    pub async fn renew_leadership_with_peer(
+        &self,
+        node_id: &str,
+        peer_addr: &str,
+        lease_duration_secs: u32,
+    ) -> Result<bool, StorageError> {
         let result = sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET node_id = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
-             WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)",
+             SET peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
+             WHERE id = 1 AND node_id = ?",
         )
-        .bind(node_id)
+        .bind(peer_addr)
         .bind(lease_duration_secs)
         .bind(node_id)
         .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "acquire_leadership",
+            message: "renew_leadership",
         })?;
 
         Ok(result.rows_affected() > 0)
@@ -583,7 +620,7 @@ impl MetadataStore {
     pub async fn release_leadership(&self, node_id: &str) -> Result<(), StorageError> {
         sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET node_id = '', lease_until = '2000-01-01 00:00:00' \
+             SET node_id = '', peer_addr = '', lease_until = '2000-01-01 00:00:00' \
              WHERE id = 1 AND node_id = ?",
         )
         .bind(node_id)
@@ -595,17 +632,36 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// Return the current leader's node_id if the lease is still active.
-    pub async fn get_leader(&self) -> Result<Option<String>, StorageError> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT node_id FROM stream_manager_leadership \
+    /// Return the current leader's `node_id` and internal `peer_addr` if the lease is active.
+    pub async fn get_leader_endpoint(&self) -> Result<Option<LeaderEndpoint>, StorageError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT node_id, peer_addr FROM stream_manager_leadership \
              WHERE id = 1 AND node_id != '' AND lease_until >= NOW(3)",
         )
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "get_leader",
+            message: "get_leader_endpoint",
         })?;
-        Ok(row.map(|(id,)| id))
+        Ok(row.map(|(node_id, peer_addr)| LeaderEndpoint { node_id, peer_addr }))
+    }
+
+    /// Return the current leader's node_id if the lease is still active.
+    pub async fn get_leader(&self) -> Result<Option<String>, StorageError> {
+        Ok(self.get_leader_endpoint().await?.map(|ep| ep.node_id))
+    }
+
+    /// Combined heartbeat + node metrics update helper (avoids double Raft round-trips
+    /// under the Raft backend; runs `update_heartbeat` + best-effort `persist_node_metrics` on MySQL).
+    pub async fn heartbeat_and_persist_metrics(
+        &self,
+        node_id: &str,
+        metrics: &NodeMetrics,
+    ) -> Result<(), StorageError> {
+        self.update_heartbeat(node_id).await?;
+        if let Err(e) = self.persist_node_metrics(node_id, metrics).await {
+            log::warn!("failed to persist node metrics for {node_id}: {e}");
+        }
+        Ok(())
     }
 }

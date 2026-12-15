@@ -1,51 +1,330 @@
-//! RAII client for the StreamManager connection lifecycle.
+//! Single-connection multiplexed RAII client for the StreamManager control plane.
 //!
-//! [`StreamManagerClient`] manages two independent connections to StreamManager:
+//! [`StreamManagerClient`] maintains **one** `request_id`-multiplexed
+//! [`client::StreamClient`] TCP session to a single `StreamManager` node (failing
+//! over across `stream_manager_addrs` only on connection loss). Because
+//! `StreamManager` serves connections with concurrent multiplexed dispatch,
+//! `Heartbeat`, `UpdateExtentImmutable`, `UpdateExtentFlushed`,
+//! `UpdateExtentProgressBatch`, `IsolateNode`, and `HealReplica` share one
+//! socket with zero head-of-line blocking:
 //!
-//! 1. **Heartbeat connection** — dedicated to periodic heartbeats. No extent
-//!    updates touch this connection, so heartbeat latency is bounded by metric
-//!    collection (microseconds) + network RTT + SM MySQL heartbeat queries.
-//!
-//! 2. **Update connection** — dedicated to extent updates (Sealed + Progress).
-//!    Fire-and-forget sends on a separate TCP stream, so slow SM MySQL queries
-//!    cannot cause TCP backpressure on the heartbeat connection.
-//!
-//! Both connections perform their own Connect handshake and reconnect
-//! independently on failure. On shutdown, the heartbeat task sends Disconnect;
-//! the update task simply drops its connection.
-//!
-//! Created via [`StreamManagerClient::spawn`], which starts both background
-//! tasks. When the value is dropped, both tasks receive a signal and shut down.
+//! - `Connect` is sent once when the session opens.
+//! - `Disconnect` is sent once during graceful shutdown (without tearing down
+//!   the socket until final `UpdateExtentFlushed` ACKs drain).
 
 mod heartbeat;
 mod updates;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use common::types::{Epoch, StreamId};
-use futures_util::{SinkExt, StreamExt};
-use log::{info, warn};
+use client::StreamClient;
+use common::errors::{InternalSnafu, NetworkSnafu, StorageError};
+use common::types::{Epoch, Opcode, StreamId};
+use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
-/// Manages the full lifecycle of two connections to StreamManager:
-/// a heartbeat connection and an extent update connection.
-///
-/// Created via [`StreamManagerClient::spawn`]. When dropped, both background
-/// tasks are signaled to shut down.
+/// Static registration metadata sent by an ExtentNode in `Connect`.
+#[derive(Debug, Clone)]
+pub(super) struct NodeRegistration {
+    pub(super) node_id: String,
+    pub(super) advertise_addr: String,
+    pub(super) availability_zone: String,
+    pub(super) placement_group: String,
+    pub(super) incarnation_id: u64,
+}
+
+struct SessionState {
+    client: Option<Arc<StreamClient>>,
+    connected_addr: Option<String>,
+    addr_index: usize,
+}
+
+/// Shared single-connection multiplexed session from an `ExtentNode` to one
+/// `StreamManager` peer.
+pub struct SmSession {
+    registration: NodeRegistration,
+    stream_manager_addrs: Vec<String>,
+    heartbeat_interval_ms: u32,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    shutting_down: AtomicBool,
+    next_request_id: AtomicU32,
+    state: tokio::sync::Mutex<SessionState>,
+}
+
+impl SmSession {
+    pub(super) fn alloc_request_id(&self) -> u32 {
+        loop {
+            let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_addrs(&self) -> bool {
+        !self.stream_manager_addrs.is_empty()
+    }
+
+    /// Return the active multiplexed `StreamClient` session, establishing a new
+    /// connection (with `Connect` handshake unless `shutting_down`) on demand.
+    pub(super) async fn get_or_connect(&self) -> Result<(Arc<StreamClient>, String), StorageError> {
+        if self.stream_manager_addrs.is_empty() {
+            return NetworkSnafu {
+                message: "no StreamManager addresses configured",
+            }
+            .fail();
+        }
+
+        let mut state = self.state.lock().await;
+        if let Some(existing) = state.client.as_ref() {
+            if !existing.is_closed() {
+                let addr = state.connected_addr.clone().unwrap_or_default();
+                return Ok((Arc::clone(existing), addr));
+            }
+            state.client = None;
+            state.connected_addr = None;
+            state.addr_index = state.addr_index.wrapping_add(1);
+        }
+
+        let count = self.stream_manager_addrs.len();
+        let mut last_err: Option<StorageError> = None;
+
+        for attempt in 0..count {
+            let idx = state.addr_index.wrapping_add(attempt) % count;
+            let addr = &self.stream_manager_addrs[idx];
+
+            let client = match StreamClient::connect_with_timeouts(
+                addr,
+                self.connect_timeout,
+                self.request_timeout,
+            )
+            .await
+            {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    warn!("failed to connect to StreamManager at {addr}: {e}");
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            if !self.shutting_down.load(Ordering::Acquire) {
+                let connect_frame = Frame::new(
+                    VariableHeader::Connect {
+                        request_id: self.alloc_request_id(),
+                        node_id: self.registration.node_id.clone(),
+                        addr: self.registration.advertise_addr.clone(),
+                        heartbeat_interval_ms: self.heartbeat_interval_ms,
+                        availability_zone: self.registration.availability_zone.clone(),
+                        placement_group: self.registration.placement_group.clone(),
+                        incarnation_id: self.registration.incarnation_id,
+                    },
+                    None,
+                );
+                match client.send_frame(connect_frame).await {
+                    Ok(resp) if resp.opcode() == Opcode::Connect && !resp.is_error_response() => {
+                        info!("registered with StreamManager at {addr} (single multiplexed session)");
+                    }
+                    Ok(resp) => {
+                        let msg = format!(
+                            "unexpected Connect response from {addr}: {:?} ({})",
+                            resp.opcode(),
+                            resp.error_message()
+                        );
+                        error!("{msg}");
+                        last_err = Some(InternalSnafu { message: msg }.build());
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("Connect handshake to StreamManager at {addr} failed: {e}");
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+
+            state.addr_index = idx;
+            state.connected_addr = Some(addr.clone());
+            state.client = Some(Arc::clone(&client));
+            return Ok((client, addr.clone()));
+        }
+
+        state.addr_index = state.addr_index.wrapping_add(1);
+        Err(last_err.unwrap_or_else(|| {
+            NetworkSnafu {
+                message: "all StreamManager addresses unreachable",
+            }
+            .build()
+        }))
+    }
+
+    /// Evict a broken session handle and advance round-robin failover index.
+    pub(super) async fn invalidate(&self, failed: &Arc<StreamClient>) {
+        let mut state = self.state.lock().await;
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, failed))
+        {
+            state.client = None;
+            state.connected_addr = None;
+            state.addr_index = state.addr_index.wrapping_add(1);
+        }
+    }
+
+    /// Send a request frame on the shared session with an explicit timeout.
+    pub(super) async fn send_request_with_timeout(
+        &self,
+        frame: Frame,
+        timeout: Duration,
+    ) -> Result<(Frame, String), StorageError> {
+        let (client, addr) = self.get_or_connect().await?;
+        let res = tokio::time::timeout(timeout, client.send_frame(frame)).await;
+        match res {
+            Ok(Ok(resp)) => Ok((resp, addr)),
+            Ok(Err(e)) => {
+                if matches!(e, StorageError::Network { .. }) || client.is_closed() {
+                    self.invalidate(&client).await;
+                }
+                Err(e)
+            }
+            Err(_) => {
+                if client.is_closed() {
+                    self.invalidate(&client).await;
+                }
+                Err(InternalSnafu {
+                    message: format!("timeout waiting for response from StreamManager {addr}"),
+                }
+                .build())
+            }
+        }
+    }
+
+    /// Send `Disconnect` once on the active session (marking `shutting_down`)
+    /// while leaving the socket open so trailing `UpdateExtentFlushed` frames
+    /// can drain cleanly before [`Self::close`].
+    pub(super) async fn send_disconnect(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let client = {
+            let state = self.state.lock().await;
+            state
+                .client
+                .as_ref()
+                .filter(|c| !c.is_closed())
+                .map(Arc::clone)
+        };
+        let Some(client) = client else {
+            return;
+        };
+        let frame = Frame::new(
+            VariableHeader::Disconnect {
+                request_id: self.alloc_request_id(),
+                node_id: self.registration.node_id.clone(),
+            },
+            None,
+        );
+        info!("shutdown signal received; sending Disconnect to StreamManager");
+        match tokio::time::timeout(Duration::from_millis(500), client.send_frame(frame)).await {
+            Ok(Ok(resp)) if resp.opcode() == Opcode::Disconnect => {
+                info!("received DisconnectAck from StreamManager");
+            }
+            Ok(Ok(resp)) => {
+                warn!("unexpected response to Disconnect: {:?}", resp.opcode());
+            }
+            Ok(Err(e)) => {
+                warn!("failed to send/receive DisconnectAck: {e}");
+            }
+            Err(_) => {
+                warn!("timed out waiting for DisconnectAck");
+            }
+        }
+    }
+
+    /// Close and drop the active `StreamClient` session.
+    pub(super) async fn close(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut state = self.state.lock().await;
+        state.client = None;
+        state.connected_addr = None;
+    }
+
+    /// Ask StreamManager to proactively heal stalled/quarantined minority
+    /// Secondary replica(s) on an `RF >= 3` stream (`HealReplica`, `0x1D`) over
+    /// the shared multiplexed session.
+    pub async fn heal_replica(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        stalled_addrs: Vec<String>,
+        timeout: Duration,
+    ) -> Option<(Epoch, common::types::HealReplicaAction)> {
+        if !self.has_addrs() || stalled_addrs.is_empty() || timeout.is_zero() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let max_attempts = self.stream_manager_addrs.len().max(1);
+        for _ in 0..max_attempts {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("heal_replica({stream_id}, {epoch}) timed out after {timeout:?}");
+                return None;
+            }
+            let req = Frame::new(
+                VariableHeader::HealReplica {
+                    request_id: self.alloc_request_id(),
+                    stream_id,
+                    epoch,
+                    stalled_addrs: stalled_addrs.clone(),
+                },
+                None,
+            );
+            match self.send_request_with_timeout(req, remaining).await {
+                Ok((resp, addr)) => match resp.variable_header {
+                    VariableHeader::HealReplicaResp {
+                        new_epoch, action, ..
+                    } => return Some((new_epoch, action)),
+                    VariableHeader::HealReplicaRespError { .. } => {
+                        warn!(
+                            "heal_replica({stream_id}, {epoch}) rejected by SM {addr}: {}",
+                            resp.error_message()
+                        );
+                        return None;
+                    }
+                    other => {
+                        warn!(
+                            "heal_replica({stream_id}, {epoch}): unexpected response from SM {addr}: {:?}",
+                            other.opcode()
+                        );
+                    }
+                },
+                Err(e) => {
+                    warn!("heal_replica({stream_id}, {epoch}): SM request failed: {e}");
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Manages the lifecycle of the single multiplexed StreamManager session and
+/// its heartbeat, extent lifecycle, and delta progress background tasks.
 pub struct StreamManagerClient {
+    session: Arc<SmSession>,
     /// Dropping these senders signals the background tasks to shut down.
     _heartbeat_shutdown_tx: Option<oneshot::Sender<()>>,
     _update_shutdown_tx: Option<oneshot::Sender<()>>,
     _progress_shutdown_tx: Option<oneshot::Sender<()>>,
-    /// Set once graceful shutdown begins so any `update_loop` reconnect skips
-    /// sending `Connect` (never re-marking a `Disconnected` node `Alive` in SM).
-    shutting_down: Arc<AtomicBool>,
     /// Barrier channel to drain queued extent updates (e.g. `UpdateExtentSealed`)
     /// before stopping the S3 flusher during graceful shutdown.
     barrier_tx: mpsc::Sender<oneshot::Sender<()>>,
@@ -53,25 +332,11 @@ pub struct StreamManagerClient {
     heartbeat_handle: Option<JoinHandle<()>>,
     update_handle: Option<JoinHandle<()>>,
     progress_handle: Option<JoinHandle<()>>,
-    /// Node identity and SM addresses retained for `SIGTERM` self-isolation.
-    node_id: String,
-    stream_manager_addrs: Vec<String>,
-    rpc_connect_timeout: Duration,
-}
-
-/// Static registration metadata sent by an ExtentNode in `Connect`.
-#[derive(Debug, Clone)]
-struct NodeRegistration {
-    node_id: String,
-    advertise_addr: String,
-    availability_zone: String,
-    placement_group: String,
-    incarnation_id: u64,
 }
 
 /// Generate a unique non-zero per-instance incarnation ID for this ExtentNode.
 fn generate_incarnation_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -81,16 +346,13 @@ fn generate_incarnation_id() -> u64 {
         .unwrap_or(1);
     let pid = std::process::id() as u64;
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Mix timestamp, PID, and monotonic counter; guarantee non-zero.
     let mixed = nanos ^ pid.rotate_left(32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if mixed == 0 { 1 } else { mixed }
 }
 
 impl StreamManagerClient {
-    /// Spawn both background tasks: heartbeat and extent update.
-    ///
-    /// The heartbeat task manages the heartbeat connection exclusively.
-    /// The update task manages a separate connection for extent updates.
+    /// Spawn background heartbeat, extent lifecycle, and progress tasks sharing
+    /// one multiplexed [`SmSession`] TCP connection.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         store: Arc<ExtentNodeStore>,
@@ -108,8 +370,7 @@ impl StreamManagerClient {
         let (upd_shutdown_tx, upd_shutdown_rx) = oneshot::channel::<()>();
         let (prog_shutdown_tx, prog_shutdown_rx) = oneshot::channel::<()>();
         let (barrier_tx, barrier_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
-        let shutting_down = Arc::new(AtomicBool::new(false));
-        let registration_node_id = node_id.clone();
+
         let registration = NodeRegistration {
             node_id,
             advertise_addr,
@@ -118,38 +379,41 @@ impl StreamManagerClient {
             incarnation_id: generate_incarnation_id(),
         };
 
-        // Heartbeat task — dedicated connection, no extent updates.
+        let session = Arc::new(SmSession {
+            registration,
+            stream_manager_addrs,
+            heartbeat_interval_ms,
+            connect_timeout: rpc_connect_timeout,
+            request_timeout: rpc_request_timeout,
+            shutting_down: AtomicBool::new(false),
+            next_request_id: AtomicU32::new(1),
+            state: tokio::sync::Mutex::new(SessionState {
+                client: None,
+                connected_addr: None,
+                addr_index: 0,
+            }),
+        });
+
         let hb_store = Arc::clone(&store);
-        let hb_reg = registration.clone();
-        let hb_sm_addrs = stream_manager_addrs.clone();
+        let hb_session = Arc::clone(&session);
         let heartbeat_handle = tokio::spawn(async move {
             Self::heartbeat_loop(
                 hb_store,
-                hb_reg,
-                hb_sm_addrs,
+                hb_session,
                 heartbeat_interval_ms,
                 hb_shutdown_rx,
-                rpc_connect_timeout,
                 rpc_request_timeout,
             )
             .await;
         });
 
-        // Update task — dedicated exclusively to critical lifecycle RPCs
-        // (`UpdateExtentSealed` & `UpdateExtentFlushed`, zero progress HoL blocking).
         let upd_store = Arc::clone(&store);
-        let upd_reg = registration;
-        let upd_sm_addrs = stream_manager_addrs.clone();
-        let upd_shutting_down = Arc::clone(&shutting_down);
+        let upd_session = Arc::clone(&session);
         let update_handle = tokio::spawn(async move {
             Self::update_loop(
                 upd_store,
-                upd_reg,
-                upd_sm_addrs,
-                heartbeat_interval_ms,
+                upd_session,
                 upd_shutdown_rx,
-                upd_shutting_down,
-                rpc_connect_timeout,
                 rpc_request_timeout,
                 update_rx,
                 barrier_rx,
@@ -157,99 +421,69 @@ impl StreamManagerClient {
             .await;
         });
 
-        // Progress task — low-priority delta-batched `UpdateExtentProgressBatch`
-        // task isolated on its own lazy connection (`CARBON-006`).
         let prog_store = Arc::clone(&store);
-        let prog_sm_addrs = stream_manager_addrs.clone();
-        let prog_shutting_down = Arc::clone(&shutting_down);
+        let prog_session = Arc::clone(&session);
         let progress_handle = tokio::spawn(async move {
             Self::progress_loop(
                 prog_store,
-                prog_sm_addrs,
+                prog_session,
                 heartbeat_interval_ms,
                 prog_shutdown_rx,
-                prog_shutting_down,
-                rpc_connect_timeout,
                 rpc_request_timeout,
             )
             .await;
         });
 
         StreamManagerClient {
+            session,
             _heartbeat_shutdown_tx: Some(hb_shutdown_tx),
             _update_shutdown_tx: Some(upd_shutdown_tx),
             _progress_shutdown_tx: Some(prog_shutdown_tx),
-            shutting_down,
             barrier_tx,
             heartbeat_handle: Some(heartbeat_handle),
             update_handle: Some(update_handle),
             progress_handle: Some(progress_handle),
-            node_id: registration_node_id,
-            stream_manager_addrs,
-            rpc_connect_timeout,
         }
+    }
+
+    /// Return a cloneable handle to the shared multiplexed SM session (e.g. for
+    /// proactive minority Secondary healing).
+    pub fn session(&self) -> Arc<SmSession> {
+        Arc::clone(&self.session)
     }
 
     /// Ask StreamManager to isolate this node (`Alive -> Draining`) and trigger
     /// scheduled 1-RTT seal-and-new failover of all active streams before this
     /// node closes its TCP accept loop on `SIGTERM`.
-    ///
-    /// Uses a short-lived plain socket (`connect_framed_only`, no `Connect`
-    /// handshake) so it never mutates node incarnation or blocks the heartbeat
-    /// connection. Returns `None` if no SM addresses are configured or all SMs
-    /// fail/time out within `timeout`.
     pub async fn isolate_self(
         &self,
         timeout: Duration,
     ) -> Option<common::types::IsolateNodeResult> {
-        if self.stream_manager_addrs.is_empty() || timeout.is_zero() {
+        if !self.session.has_addrs() || timeout.is_zero() {
             return None;
         }
+        let node_id = self.session.registration.node_id.clone();
         let deadline = tokio::time::Instant::now() + timeout;
-        for addr in &self.stream_manager_addrs {
+        let max_attempts = self.session.stream_manager_addrs.len().max(1);
+        for _ in 0..max_attempts {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                warn!("isolate_self({}) timed out after {timeout:?}", self.node_id);
+                warn!("isolate_self({node_id}) timed out after {timeout:?}");
                 return None;
             }
-            let connect_timeout = self.rpc_connect_timeout.min(remaining);
-            let mut framed = match Self::connect_framed_only(addr, connect_timeout).await {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!(
-                        "isolate_self({}): failed to connect to SM {addr}: {e}",
-                        self.node_id
-                    );
-                    continue;
-                }
-            };
             let req = Frame::new(
                 VariableHeader::IsolateNode {
-                    request_id: 1,
-                    target: self.node_id.clone(),
+                    request_id: self.session.alloc_request_id(),
+                    target: node_id.clone(),
                     mode: common::types::IsolateMode::Panic,
                 },
                 None,
             );
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                warn!("isolate_self({}) timed out before send", self.node_id);
-                return None;
-            }
-            if let Err(e) = tokio::time::timeout(remaining, framed.send(req)).await {
-                warn!(
-                    "isolate_self({}): send to SM {addr} timed out: {e}",
-                    self.node_id
-                );
-                continue;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining, framed.next()).await {
-                Ok(Some(Ok(resp))) => match resp.variable_header {
+            match self.session.send_request_with_timeout(req, remaining).await {
+                Ok((resp, addr)) => match resp.variable_header {
                     VariableHeader::IsolateNodeResp { result, .. } => {
                         info!(
-                            "isolate_self({}) succeeded via SM {addr}: sealed={}, failed={}, remaining_active={}, unflushed_s3={}, drain_safe={}",
-                            self.node_id,
+                            "isolate_self({node_id}) succeeded via SM {addr}: sealed={}, failed={}, remaining_active={}, unflushed_s3={}, drain_safe={}",
                             result.streams_sealed,
                             result.streams_failed,
                             result.remaining_active_extents,
@@ -260,126 +494,20 @@ impl StreamManagerClient {
                     }
                     VariableHeader::IsolateNodeRespError { .. } => {
                         warn!(
-                            "isolate_self({}) rejected by SM {addr}: {}",
-                            self.node_id,
+                            "isolate_self({node_id}) rejected by SM {addr}: {}",
                             resp.error_message()
                         );
-                        continue;
+                        return None;
                     }
                     other => {
                         warn!(
-                            "isolate_self({}): unexpected response from SM {addr}: {:?}",
-                            self.node_id,
+                            "isolate_self({node_id}): unexpected response from SM {addr}: {:?}",
                             other.opcode()
                         );
                     }
                 },
-                Ok(Some(Err(e))) => {
-                    warn!(
-                        "isolate_self({}): read error from SM {addr}: {e}",
-                        self.node_id
-                    );
-                }
-                Ok(None) => {
-                    warn!(
-                        "isolate_self({}): SM {addr} closed connection",
-                        self.node_id
-                    );
-                }
-                Err(_) => {
-                    warn!(
-                        "isolate_self({}): timed out waiting for SM {addr}",
-                        self.node_id
-                    );
-                    return None;
-                }
-            }
-        }
-        None
-    }
-
-    /// Ask StreamManager to proactively heal stalled/quarantined minority
-    /// Secondary replica(s) on an `RF >= 3` stream (`HealReplica`, `0x1D`).
-    ///
-    /// Uses a short-lived plain socket (`connect_framed_only`, no `Connect`
-    /// handshake) with multi-SM failover so it never mutates node incarnation
-    /// or interferes with heartbeat/update sessions.
-    pub async fn heal_replica_via_addrs(
-        stream_manager_addrs: &[String],
-        connect_timeout: Duration,
-        stream_id: StreamId,
-        epoch: Epoch,
-        stalled_addrs: Vec<String>,
-        timeout: Duration,
-    ) -> Option<(Epoch, common::types::HealReplicaAction)> {
-        if stream_manager_addrs.is_empty() || stalled_addrs.is_empty() || timeout.is_zero() {
-            return None;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        for addr in stream_manager_addrs {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                warn!("heal_replica({stream_id}, {epoch}) timed out after {timeout:?}");
-                return None;
-            }
-            let conn_timeout = connect_timeout.min(remaining);
-            let mut framed = match Self::connect_framed_only(addr, conn_timeout).await {
-                Ok(f) => f,
                 Err(e) => {
-                    warn!(
-                        "heal_replica({stream_id}, {epoch}): failed to connect to SM {addr}: {e}"
-                    );
-                    continue;
-                }
-            };
-            let req = Frame::new(
-                VariableHeader::HealReplica {
-                    request_id: 1,
-                    stream_id,
-                    epoch,
-                    stalled_addrs: stalled_addrs.clone(),
-                },
-                None,
-            );
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            if let Err(e) = tokio::time::timeout(remaining, framed.send(req)).await {
-                warn!("heal_replica({stream_id}, {epoch}): send to SM {addr} timed out: {e}");
-                continue;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining, framed.next()).await {
-                Ok(Some(Ok(resp))) => match resp.variable_header {
-                    VariableHeader::HealReplicaResp {
-                        new_epoch, action, ..
-                    } => {
-                        return Some((new_epoch, action));
-                    }
-                    VariableHeader::HealReplicaRespError { .. } => {
-                        warn!(
-                            "heal_replica({stream_id}, {epoch}) rejected by SM {addr}: {}",
-                            resp.error_message()
-                        );
-                        continue;
-                    }
-                    other => {
-                        warn!(
-                            "heal_replica({stream_id}, {epoch}): unexpected response from SM {addr}: {:?}",
-                            other.opcode()
-                        );
-                    }
-                },
-                Ok(Some(Err(e))) => {
-                    warn!("heal_replica({stream_id}, {epoch}): read error from SM {addr}: {e}");
-                }
-                Ok(None) => {
-                    warn!("heal_replica({stream_id}, {epoch}): SM {addr} closed connection");
-                }
-                Err(_) => {
-                    warn!("heal_replica({stream_id}, {epoch}): timed out waiting for SM {addr}");
-                    return None;
+                    warn!("isolate_self({node_id}): SM request failed: {e}");
                 }
             }
         }
@@ -387,11 +515,7 @@ impl StreamManagerClient {
     }
 
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and
-    /// acknowledged (up to `timeout`). Used during graceful shutdown so every
-    /// `UpdateExtentSealed` completes and enqueues its S3 `FlushRequest` before
-    /// `s3_flusher` drains (R2-3).
-    ///
-    /// Returns `true` iff the barrier completed and SM acknowledged all queued updates.
+    /// acknowledged (up to `timeout`).
     pub async fn flush_pending_updates(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
@@ -418,12 +542,11 @@ impl StreamManagerClient {
         }
     }
 
-    /// Stop heartbeats and progress reporting, and send `Disconnect` to
-    /// StreamManager immediately (`CARBON-004`) while keeping the update
-    /// connection open so subsequent shutdown S3 uploads can still deliver
-    /// `UpdateExtentFlushed`.
+    /// Stop heartbeats and progress reporting, and send `Disconnect` once on
+    /// the shared session while keeping the socket open so trailing shutdown
+    /// S3 uploads can deliver `UpdateExtentFlushed`.
     pub async fn disconnect_heartbeat(&mut self) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.session.shutting_down.store(true, Ordering::Release);
         drop(self._progress_shutdown_tx.take());
         if let Some(handle) = self.progress_handle.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
@@ -439,9 +562,9 @@ impl StreamManagerClient {
     }
 
     /// Drain pending durable extent updates (`UpdateExtentFlushed`) and close
-    /// the update connection.
+    /// the shared SM session.
     pub async fn stop_updates(&mut self) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.session.shutting_down.store(true, Ordering::Release);
         drop(self._progress_shutdown_tx.take());
         if let Some(handle) = self.progress_handle.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
@@ -454,12 +577,13 @@ impl StreamManagerClient {
         {
             warn!("update task stop timed out");
         }
+        self.session.close().await;
     }
 
     /// Explicitly stop and wait for all background tasks to complete.
     pub async fn stop(mut self) {
-        self.stop_updates().await;
         self.disconnect_heartbeat().await;
+        self.stop_updates().await;
     }
 
     /// Abort all background tasks immediately without sending Disconnect.

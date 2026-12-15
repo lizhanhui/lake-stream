@@ -7,9 +7,9 @@ use common::types::{
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{MetadataStore, SeekTimestampDbResult};
+use super::{MySqlMetadataBackend, SeekTimestampDbResult};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     /// Get replicas for a (stream, epoch) with node liveness info and raw `NodeState`,
     /// ordered by role (Primary first).
     ///

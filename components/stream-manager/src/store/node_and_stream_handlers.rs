@@ -106,14 +106,12 @@ impl StreamManagerStore {
             }
         };
 
-        match self.store.update_heartbeat(node_id).await {
-            Ok(()) => {
-                // Persist metrics to DB for load-aware placement (graceful on failure).
-                if let Err(e) = self.store.persist_node_metrics(node_id, metrics).await {
-                    warn!("failed to persist node metrics for {node_id}: {e}");
-                }
-                Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
-            }
+        match self
+            .store
+            .heartbeat_and_persist_metrics(node_id, metrics)
+            .await
+        {
+            Ok(()) => Frame::new(VariableHeader::HeartbeatAck { request_id }, None),
             Err(e) => {
                 error!("update_heartbeat failed: {e}");
                 Frame::error_from_request(

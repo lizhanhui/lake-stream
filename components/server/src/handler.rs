@@ -144,6 +144,7 @@ pub struct Server<H: RequestHandler> {
     listener: TcpListener,
     handler: Arc<H>,
     deferred: bool,
+    multiplexed: bool,
     shutdown_rx: Option<broadcast::Receiver<()>>,
     active_connections: Option<Arc<AtomicU64>>,
 }
@@ -159,6 +160,7 @@ impl<H: RequestHandler> Server<H> {
             listener: None,
             handler: None,
             deferred: false,
+            multiplexed: false,
             shutdown_rx: None,
             active_connections: None,
         }
@@ -171,8 +173,8 @@ impl<H: RequestHandler> Server<H> {
     pub async fn run(mut self) {
         let local_addr = self.listener.local_addr().expect("listener has local addr");
         info!(
-            "[server={}] listening on {} (deferred={})",
-            self.name, local_addr, self.deferred,
+            "[server={}] listening on {} (deferred={}, multiplexed={})",
+            self.name, local_addr, self.deferred, self.multiplexed,
         );
 
         let mut conn_tasks = tokio::task::JoinSet::new();
@@ -196,6 +198,7 @@ impl<H: RequestHandler> Server<H> {
                     let _ = stream.set_nodelay(true);
                     let handler = Arc::clone(&self.handler);
                     let deferred = self.deferred;
+                    let multiplexed = self.multiplexed;
                     let active_conns = self.active_connections.clone();
                     if let Some(ref counter) = active_conns {
                         counter.fetch_add(1, Ordering::Relaxed);
@@ -212,6 +215,8 @@ impl<H: RequestHandler> Server<H> {
                         let _conn_guard = ConnGuard(active_conns);
                         if deferred {
                             serve_connection_with_deferred(stream, handler).await;
+                        } else if multiplexed {
+                            serve_connection_multiplexed(stream, handler).await;
                         } else {
                             serve_connection(stream, handler).await;
                         }
@@ -236,6 +241,7 @@ pub struct ServerBuilder<H: RequestHandler> {
     listener: Option<TcpListener>,
     handler: Option<Arc<H>>,
     deferred: bool,
+    multiplexed: bool,
     shutdown_rx: Option<broadcast::Receiver<()>>,
     active_connections: Option<Arc<AtomicU64>>,
 }
@@ -261,6 +267,17 @@ impl<H: RequestHandler> ServerBuilder<H> {
         self
     }
 
+    /// Enable concurrent per-connection `request_id`-multiplexed execution
+    /// (used by StreamManager so slow RPCs such as `UpdateExtentProgressBatch`
+    /// never head-of-line block `Heartbeat` or `UpdateExtentImmutable` on the
+    /// same TCP connection).
+    ///
+    /// Default is `false`.
+    pub fn multiplexed(mut self, multiplexed: bool) -> Self {
+        self.multiplexed = multiplexed;
+        self
+    }
+
     /// Set a shutdown signal receiver for graceful termination.
     ///
     /// When the corresponding `broadcast::Sender` sends a value, the server
@@ -283,6 +300,7 @@ impl<H: RequestHandler> ServerBuilder<H> {
             listener: self.listener.expect("Server requires a listener"),
             handler: self.handler.expect("Server requires a handler"),
             deferred: self.deferred,
+            multiplexed: self.multiplexed,
             shutdown_rx: self.shutdown_rx,
             active_connections: self.active_connections,
         }
@@ -334,6 +352,106 @@ async fn serve_connection<H: RequestHandler>(stream: TcpStream, handler: Arc<H>)
     }
 
     info!("[peer={peer}] closed");
+}
+
+/// Serve a single TCP connection with bounded concurrent `request_id`-multiplexed
+/// request execution.
+///
+/// Responses are written back asynchronously as each request completes via
+/// vectored `writev` batching, so slow RPCs never head-of-line block faster
+/// RPCs sharing the same TCP socket.
+async fn serve_connection_multiplexed<H: RequestHandler>(stream: TcpStream, handler: Arc<H>) {
+    const MAX_IN_FLIGHT_REQUESTS: usize = 256;
+
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".into());
+
+    info!("[peer={peer} mode=multiplexed] accepted");
+
+    let (read_half, mut write_half) = stream.into_split();
+    let (response_tx, mut response_rx) = mpsc::channel::<Frame>(4096);
+
+    let writer_peer = peer.clone();
+    let write_task = tokio::spawn(async move {
+        let mut header_buf = BytesMut::with_capacity(4096);
+        let mut pending: Vec<Frame> = Vec::with_capacity(32);
+        while let Some(frame) = response_rx.recv().await {
+            pending.clear();
+            pending.push(frame);
+            while let Ok(next) = response_rx.try_recv() {
+                pending.push(next);
+            }
+            if let Err(e) = write_frames_vectored(&mut write_half, &mut header_buf, &pending).await
+            {
+                error!("[peer={writer_peer} mode=multiplexed writer] failed to write responses: {e}");
+                return;
+            }
+        }
+    });
+    let _write_abort = AbortOnDrop(write_task.abort_handle());
+
+    let mut framed_read =
+        tokio_util::codec::FramedRead::with_capacity(read_half, FrameCodec, CODEC_BUFFER_CAPACITY);
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut hot_seq: u64 = 0;
+
+    while let Some(result) = framed_read.next().await {
+        match result {
+            Ok(frame) => {
+                while in_flight.try_join_next().is_some() {}
+                if response_tx.is_closed() {
+                    break;
+                }
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let opcode = frame.opcode();
+                let should_trace = if is_hot_data_plane_opcode(opcode) {
+                    hot_seq = hot_seq.wrapping_add(1);
+                    (hot_seq & HOT_PATH_SAMPLE_MASK) == 0
+                } else {
+                    true
+                };
+                let handler = Arc::clone(&handler);
+                let tx = response_tx.clone();
+                #[cfg(feature = "tracing")]
+                let peer_label = peer.clone();
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    let response = maybe_in_span!(
+                        should_trace,
+                        Span::root("rpc.handle_frame", SpanContext::random())
+                            .with_property(|| ("rpc.opcode", format!("{opcode:?}")))
+                            .with_property(|| ("net.peer.addr", peer_label))
+                            .with_property(|| ("span.kind", "server")),
+                        handler.handle_frame(frame, None)
+                    );
+                    if let Some(resp) = response {
+                        let _ = tx.send(resp).await;
+                    }
+                });
+            }
+            Err(e) => {
+                error!("[peer={peer} mode=multiplexed] frame decode error: {e}");
+                break;
+            }
+        }
+    }
+
+    while in_flight.join_next().await.is_some() {}
+    drop(response_tx);
+    let _ = write_task.await;
+    info!("[peer={peer} mode=multiplexed] closed");
 }
 
 /// Serve a connection with deferred response support.
@@ -585,5 +703,68 @@ mod tests {
         );
 
         assert!(!same_append_batch(first.stream_id(), first.epoch(), &next));
+    }
+
+    #[tokio::test]
+    async fn multiplexed_server_returns_fast_response_ahead_of_slow_request() {
+        struct SlowFirstHandler;
+        impl RequestHandler for SlowFirstHandler {
+            async fn handle_frame(
+                &self,
+                frame: Frame,
+                _response_tx: Option<&mpsc::Sender<Frame>>,
+            ) -> Option<Frame> {
+                let req_id = frame.request_id();
+                if req_id == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+                Some(Frame::new(
+                    VariableHeader::HeartbeatAck { request_id: req_id },
+                    None,
+                ))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let server_task = tokio::spawn(async move {
+            Server::builder("test-mux")
+                .listener(listener)
+                .handler(Arc::new(SlowFirstHandler))
+                .multiplexed(true)
+                .shutdown(shutdown_rx)
+                .build()
+                .run()
+                .await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut framed = Framed::new(stream, FrameCodec);
+        for req_id in [1u32, 2u32] {
+            framed
+                .send(Frame::new(
+                    VariableHeader::Heartbeat {
+                        request_id: req_id,
+                        node_id: "en-1".to_string(),
+                        metrics: common::types::NodeMetrics::default(),
+                    },
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+
+        let first_resp = framed.next().await.unwrap().unwrap();
+        let second_resp = framed.next().await.unwrap().unwrap();
+        assert_eq!(
+            first_resp.request_id(),
+            2,
+            "fast request 2 must complete ahead of slow request 1 on multiplexed connection"
+        );
+        assert_eq!(second_resp.request_id(), 1);
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
     }
 }

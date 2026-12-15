@@ -3,10 +3,8 @@ use super::*;
 /// CARBON-006 regression: batched delta progress across 5,000 streams skips unchanged streams and keeps seal latency < 50ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_latency_sub_50ms() {
-    use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
-    use tokio_util::codec::Framed;
 
     let mut store_inner = ExtentNodeStore::new();
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(256);
@@ -93,119 +91,123 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
             .await;
     }
 
-    // Mock SM server: intentionally delays UpdateExtentProgressBatch by 35ms per batch
-    // to prove UpdateExtentImmutable runs on its own isolated socket with <50ms p99 latency!
+    // Mock multiplexed SM server: intentionally delays UpdateExtentProgressBatch by 35ms per batch
+    // to prove UpdateExtentImmutable shares ONE single TCP socket with <50ms p99 latency!
     let batch_rpc_count = Arc::new(AtomicUsize::new(0));
     let total_entries_seen = Arc::new(AtomicUsize::new(0));
     let single_progress_seen = Arc::new(AtomicUsize::new(0));
     let secondary_entries_seen = Arc::new(AtomicUsize::new(0));
+    let active_conns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let connect_count = Arc::new(AtomicUsize::new(0));
 
-    let b_cnt = Arc::clone(&batch_rpc_count);
-    let e_cnt = Arc::clone(&total_entries_seen);
-    let s_cnt = Arc::clone(&single_progress_seen);
-    let sec_cnt = Arc::clone(&secondary_entries_seen);
+    struct MockMuxSm {
+        batch_rpc_count: Arc<AtomicUsize>,
+        total_entries_seen: Arc<AtomicUsize>,
+        single_progress_seen: Arc<AtomicUsize>,
+        secondary_entries_seen: Arc<AtomicUsize>,
+        connect_count: Arc<AtomicUsize>,
+    }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sm_addr = listener.local_addr().unwrap().to_string();
-    let srv_task = tokio::spawn(async move {
-        while let Ok((sock, _)) = listener.accept().await {
-            let _ = sock.set_nodelay(true);
-            let b_cnt = Arc::clone(&b_cnt);
-            let e_cnt = Arc::clone(&e_cnt);
-            let s_cnt = Arc::clone(&s_cnt);
-            let sec_cnt = Arc::clone(&sec_cnt);
-            tokio::spawn(async move {
-                let mut framed = Framed::new(sock, rpc::codec::FrameCodec);
-                while let Some(Ok(frame)) = framed.next().await {
-                    match frame.variable_header {
-                        VariableHeader::Connect { request_id, .. } => {
-                            let _ = framed
-                                .send(Frame::new(VariableHeader::ConnectAck { request_id }, None))
-                                .await;
-                        }
-                        VariableHeader::Heartbeat { request_id, .. } => {
-                            let _ = framed
-                                .send(Frame::new(
-                                    VariableHeader::HeartbeatAck { request_id },
-                                    None,
-                                ))
-                                .await;
-                        }
-                        VariableHeader::Disconnect { request_id, .. } => {
-                            let _ = framed
-                                .send(Frame::new(
-                                    VariableHeader::DisconnectAck { request_id },
-                                    None,
-                                ))
-                                .await;
-                        }
-                        VariableHeader::UpdateExtentProgress {
+    impl RequestHandler for MockMuxSm {
+        async fn handle_frame(
+            &self,
+            frame: Frame,
+            _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
+        ) -> Option<Frame> {
+            match frame.variable_header {
+                VariableHeader::Connect { request_id, .. } => {
+                    self.connect_count.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::new(VariableHeader::ConnectAck { request_id }, None))
+                }
+                VariableHeader::Heartbeat { request_id, .. } => Some(Frame::new(
+                    VariableHeader::HeartbeatAck { request_id },
+                    None,
+                )),
+                VariableHeader::Disconnect { request_id, .. } => Some(Frame::new(
+                    VariableHeader::DisconnectAck { request_id },
+                    None,
+                )),
+                VariableHeader::UpdateExtentProgress {
+                    request_id,
+                    stream_id,
+                    extent_id,
+                    ..
+                } => {
+                    self.single_progress_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::new(
+                        VariableHeader::UpdateExtentAck {
                             request_id,
                             stream_id,
                             extent_id,
-                            ..
-                        } => {
-                            s_cnt.fetch_add(1, Ordering::Relaxed);
-                            let _ = framed
-                                .send(Frame::new(
-                                    VariableHeader::UpdateExtentAck {
-                                        request_id,
-                                        stream_id,
-                                        extent_id,
-                                        epoch_active: true,
-                                    },
-                                    None,
-                                ))
-                                .await;
-                        }
-                        VariableHeader::UpdateExtentProgressBatch {
-                            request_id,
-                            entries,
-                        } => {
-                            for entry in &entries {
-                                if entry.stream_id.0 > 5_000 {
-                                    sec_cnt.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            b_cnt.fetch_add(1, Ordering::Relaxed);
-                            e_cnt.fetch_add(entries.len(), Ordering::Relaxed);
-                            // Simulate slow DB batch update to prove lifecycle isolation!
-                            tokio::time::sleep(Duration::from_millis(35)).await;
-                            let _ = framed
-                                .send(Frame::new(
-                                    VariableHeader::UpdateExtentAck {
-                                        request_id,
-                                        stream_id: StreamId(0),
-                                        extent_id: ExtentId(0),
-                                        epoch_active: true,
-                                    },
-                                    None,
-                                ))
-                                .await;
-                        }
-                        VariableHeader::UpdateExtentImmutable {
-                            request_id,
-                            stream_id,
-                            sealed_extent_id,
-                            ..
-                        } => {
-                            let _ = framed
-                                .send(Frame::new(
-                                    VariableHeader::UpdateExtentAck {
-                                        request_id,
-                                        stream_id,
-                                        extent_id: sealed_extent_id,
-                                        epoch_active: true,
-                                    },
-                                    None,
-                                ))
-                                .await;
-                        }
-                        _ => {}
-                    }
+                            epoch_active: true,
+                        },
+                        None,
+                    ))
                 }
-            });
+                VariableHeader::UpdateExtentProgressBatch {
+                    request_id,
+                    entries,
+                } => {
+                    for entry in &entries {
+                        if entry.stream_id.0 > 5_000 {
+                            self.secondary_entries_seen.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    self.batch_rpc_count.fetch_add(1, Ordering::Relaxed);
+                    self.total_entries_seen
+                        .fetch_add(entries.len(), Ordering::Relaxed);
+                    // Simulate slow DB batch update to prove multiplexed lifecycle isolation!
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    Some(Frame::new(
+                        VariableHeader::UpdateExtentAck {
+                            request_id,
+                            stream_id: StreamId(0),
+                            extent_id: ExtentId(0),
+                            epoch_active: true,
+                        },
+                        None,
+                    ))
+                }
+                VariableHeader::UpdateExtentImmutable {
+                    request_id,
+                    stream_id,
+                    sealed_extent_id,
+                    ..
+                } => Some(Frame::new(
+                    VariableHeader::UpdateExtentAck {
+                        request_id,
+                        stream_id,
+                        extent_id: sealed_extent_id,
+                        epoch_active: true,
+                    },
+                    None,
+                )),
+                _ => None,
+            }
         }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = listener.local_addr().unwrap().to_string();
+    let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let mock_sm = Arc::new(MockMuxSm {
+        batch_rpc_count: Arc::clone(&batch_rpc_count),
+        total_entries_seen: Arc::clone(&total_entries_seen),
+        single_progress_seen: Arc::clone(&single_progress_seen),
+        secondary_entries_seen: Arc::clone(&secondary_entries_seen),
+        connect_count: Arc::clone(&connect_count),
+    });
+    let srv_active_conns = Arc::clone(&active_conns);
+    let srv_task = tokio::spawn(async move {
+        server::Server::builder("mock-sm")
+            .listener(listener)
+            .handler(mock_sm)
+            .multiplexed(true)
+            .active_connections(srv_active_conns)
+            .shutdown(srv_shutdown_rx)
+            .build()
+            .run()
+            .await;
     });
 
     let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
@@ -307,9 +309,21 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
         p99_ms < 50.0,
         "UpdateExtentImmutable -> UpdateExtentAck max/p99 latency must stay < 50ms during 5,000-stream progress ticks, got {p99_ms:.2}ms"
     );
+    assert_eq!(
+        active_conns.load(Ordering::Acquire),
+        1,
+        "ExtentNode must maintain exactly 1 multiplexed TCP connection to StreamManager (connect_count={})",
+        connect_count.load(Ordering::Acquire)
+    );
+    assert_eq!(
+        connect_count.load(Ordering::Acquire),
+        1,
+        "ExtentNode must perform Connect handshake exactly once per session"
+    );
 
     sm_client.stop().await;
-    srv_task.abort();
+    let _ = srv_shutdown_tx.send(());
+    let _ = srv_task.await;
 }
 
 /// CARBON-012 (part 1): A delayed `ForwardChecksum` arriving on a Secondary after

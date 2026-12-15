@@ -62,6 +62,12 @@ impl SuspectRegistry {
         self.entries.lock().unwrap().remove(addr);
     }
 
+    /// Clear all leader-local suspect entries (called on `follower -> leader`
+    /// leadership transitions so stale entries never carry over across terms).
+    pub fn clear_all(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
     /// Check whether `node` is still suspect given its fresh MySQL `NodeRow`.
     /// Automatically clears and returns `false` if MySQL shows a newer
     /// `incarnation_id`, a `last_heartbeat_ms` strictly after `marked_wall_ms`,

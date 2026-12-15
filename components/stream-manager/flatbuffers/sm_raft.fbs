@@ -1,0 +1,458 @@
+namespace lake_stream.sm_raft;
+
+// ============================================================================
+// Persisted RocksDB State Machine Values
+// ============================================================================
+
+table SmCounters {
+    next_stream_id: uint32 = 1;
+    next_transition_id: uint64 = 1;
+    next_event_id: uint64 = 1;
+    last_stamped_ms: uint64 = 0;
+}
+
+table SmInventory {
+    nodes_alive: uint64 = 0;
+    nodes_draining: uint64 = 0;
+    nodes_dead: uint64 = 0;
+    streams_total: uint64 = 0;
+    extents_mutable: uint64 = 0;
+    extents_immutable: uint64 = 0;
+    extents_flushed: uint64 = 0;
+}
+
+table StoredStream {
+    stream_id: uint32;
+    stream_name: string;
+    replication_factor: ubyte;
+    min_extent_capacity: uint32;
+    max_extent_capacity: uint32;
+    extent_growth_factor: ubyte;
+    cache_extents: uint16;
+    enable_extent_pool: bool;
+    storage_class: ubyte;
+    timestamp_type: ubyte;
+    epoch: uint32;
+    trim_offset: uint64;
+    next_extent_id: uint32;
+    producer_state: [ubyte];
+    created_at_ms: uint64;
+    updated_at_ms: uint64;
+}
+
+table StoredExtent {
+    stream_id: uint32;
+    extent_id: uint32;
+    epoch: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+    state: ubyte;
+    s3_key: string;
+    created_at_ms: uint64;
+    has_immutable_at: bool;
+    immutable_at_ms: uint64;
+    has_flushed_at: bool;
+    flushed_at_ms: uint64;
+}
+
+table HotExtentSummary {
+    stream_id: uint32;
+    extent_id: uint32;
+    epoch: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    state: ubyte;
+    storage_class: ubyte;
+    has_immutable_at: bool;
+    immutable_at_ms: uint64;
+}
+
+table StoredReplica {
+    stream_id: uint32;
+    epoch: uint32;
+    node_addr: string;
+    role: ubyte;
+    node_incarnation: uint64;
+}
+
+table StoredNode {
+    node_id: string;
+    addr: string;
+    heartbeat_interval_ms: int32;
+    last_heartbeat_ms: uint64;
+    state: ubyte;
+    availability_zone: string;
+    placement_group: string;
+    incarnation_id: uint64;
+}
+
+table StoredNodeMetrics {
+    node_id: string;
+    available_memory_bytes: uint64;
+    total_memory_bytes: uint64;
+    appends_per_sec: uint32;
+    active_extent_count: uint32;
+    bytes_written_per_sec: uint64;
+    updated_at_ms: uint64;
+}
+
+table StoredEpochTransition {
+    id: uint64;
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    has_prev_extent_id: bool;
+    prev_extent_id: uint32;
+    has_prev_start_offset: bool;
+    prev_start_offset: uint64;
+    has_prev_end_offset: bool;
+    prev_end_offset: uint64;
+    has_new_extent_id: bool;
+    new_extent_id: uint32;
+    activation_state: ubyte;
+    phase2_state: ubyte;
+    register_attempts: uint32;
+    phase2_attempts: uint32;
+    last_error: string;
+    owner: string;
+    version: uint32;
+    activation_version: uint32;
+    phase2_version: uint32;
+    lease_updated_at_ms: uint64;
+    created_at_ms: uint64;
+    updated_at_ms: uint64;
+}
+
+table StoredTransitionEvent {
+    id: uint64;
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    axis: ubyte;
+    from_state: ubyte;
+    to_state: ubyte;
+    reason: string;
+    actor: string;
+    created_at_ms: uint64;
+}
+
+// ============================================================================
+// Deterministic Raft Commands
+// ============================================================================
+
+table ReplicaAssign {
+    addr: string;
+    role: ubyte;
+}
+
+table ReconciledExtentInput {
+    extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    state: ubyte;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+}
+
+table ProgressEntryInput {
+    stream_id: uint32;
+    epoch: uint32;
+    extent_id: uint32;
+    current_offset: uint64;
+}
+
+table CmdCreateStream {
+    name: string;
+    replication_factor: ubyte;
+    storage_class: ubyte;
+    timestamp_type: ubyte;
+    min_capacity: uint32;
+    max_capacity: uint32;
+    cache: uint16;
+    scale_factor: ubyte;
+    enable_extent_pool: bool;
+    start_offset: uint64;
+    nodes: [ReplicaAssign];
+    epoch: uint32;
+}
+
+table CmdDeleteStream {
+    stream_id: uint32;
+}
+
+table CmdRegisterNode {
+    node_id: string;
+    addr: string;
+    heartbeat_interval_ms: uint32;
+    availability_zone: string;
+    placement_group: string;
+    incarnation_id: uint64;
+}
+
+table CmdHeartbeatNode {
+    node_id: string;
+    has_metrics: bool;
+    available_memory_bytes: uint64;
+    total_memory_bytes: uint64;
+    appends_per_sec: uint32;
+    active_extent_count: uint32;
+    bytes_written_per_sec: uint64;
+}
+
+table CmdPersistNodeMetrics {
+    node_id: string;
+    available_memory_bytes: uint64;
+    total_memory_bytes: uint64;
+    appends_per_sec: uint32;
+    active_extent_count: uint32;
+    bytes_written_per_sec: uint64;
+}
+
+table CmdMarkNodeDead {
+    node_id: string;
+}
+
+table CmdMarkNodeDraining {
+    node_id: string;
+}
+
+table CmdMarkNodeAliveFromDraining {
+    node_id: string;
+}
+
+// producer_state_mode: 0 = Preserve, 1 = Replace(None), 2 = Replace(Some(bytes))
+table CmdBumpEpochAndSealAllocate {
+    stream_id: uint32;
+    expected_epoch: uint32;
+    extent_id: uint32;
+    end_offset: uint64;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+    nodes: [ReplicaAssign];
+    reconciled_extents: [ReconciledExtentInput];
+    producer_state_mode: ubyte;
+    producer_state: [ubyte];
+    require_unready: bool;
+}
+
+table CmdSealEpochOnly {
+    stream_id: uint32;
+    expected_epoch: uint32;
+    sealed_extent_id: uint32;
+    end_offset: uint64;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+    reconciled_extents: [ReconciledExtentInput];
+    producer_state_mode: ubyte;
+    producer_state: [ubyte];
+}
+
+table CmdRecordExtentSealed {
+    stream_id: uint32;
+    epoch: uint32;
+    sealed_extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+    new_extent_id: uint32;
+    has_producer_state: bool;
+    producer_state: [ubyte];
+}
+
+table CmdRecordExtentProgressBatch {
+    entries: [ProgressEntryInput];
+}
+
+table CmdRecordExtentFlushed {
+    stream_id: uint32;
+    epoch: uint32;
+    extent_id: uint32;
+    start_offset: uint64;
+    end_offset: uint64;
+    s3_key: string;
+    first_timestamp_ms: uint64;
+    max_timestamp_ms: uint64;
+}
+
+table CmdReconcileExtents {
+    stream_id: uint32;
+    epoch: uint32;
+    extents: [ReconciledExtentInput];
+}
+
+table CmdPruneExpiredMetadata {
+    retention_secs: uint64;
+    batch_size: uint32;
+}
+
+table CmdClaimActivation {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_activation_version: uint32;
+    owner: string;
+}
+
+table CmdFailActivation {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_activation_version: uint32;
+    error: string;
+    reason: string;
+    actor: string;
+}
+
+table CmdSupersedeActivation {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_activation_version: uint32;
+    reason: string;
+    actor: string;
+}
+
+table CmdMarkReadyIfCurrent {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_activation_version: uint32;
+}
+
+table CmdCompletePhase2 {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_phase2_version: uint32;
+}
+
+table CmdNotePhase2Failure {
+    stream_id: uint32;
+    epoch: uint32;
+    kind: ubyte;
+    expected_phase2_version: uint32;
+    error: string;
+}
+
+union RaftCommandPayload {
+    CmdCreateStream,
+    CmdDeleteStream,
+    CmdRegisterNode,
+    CmdHeartbeatNode,
+    CmdPersistNodeMetrics,
+    CmdMarkNodeDead,
+    CmdMarkNodeDraining,
+    CmdMarkNodeAliveFromDraining,
+    CmdBumpEpochAndSealAllocate,
+    CmdSealEpochOnly,
+    CmdRecordExtentSealed,
+    CmdRecordExtentProgressBatch,
+    CmdRecordExtentFlushed,
+    CmdReconcileExtents,
+    CmdPruneExpiredMetadata,
+    CmdClaimActivation,
+    CmdFailActivation,
+    CmdSupersedeActivation,
+    CmdMarkReadyIfCurrent,
+    CmdCompletePhase2,
+    CmdNotePhase2Failure,
+}
+
+table StampedCommand {
+    now_ms: uint64;
+    payload: RaftCommandPayload;
+}
+
+// ============================================================================
+// Internal SM-to-SM Peer Transport Envelope (raft_port)
+// ============================================================================
+
+table ForwardFrameReq {
+    hop_count: ubyte;
+    raw_frame: [ubyte];
+}
+
+table ForwardFrameResp {
+    raw_frame: [ubyte];
+    has_leader_hint: bool;
+    leader_peer_addr: string;
+    error_msg: string;
+}
+
+table ProposeCmdReq {
+    hop_count: ubyte;
+    stamped_cmd: [ubyte];
+}
+
+table ProposeCmdResp {
+    ok: bool;
+    response_json: [ubyte];
+    has_leader_hint: bool;
+    leader_peer_addr: string;
+    error_code: ubyte;
+    error_msg: string;
+}
+
+table DrainSafetyReq {
+    exclude_node_id: string;
+}
+
+table DrainSafetyResp {
+    ok: bool;
+    at_risk_sealed: uint64;
+    under_replicated_active: uint64;
+    has_leader_hint: bool;
+    leader_peer_addr: string;
+    error_msg: string;
+}
+
+// kind: 0 = AppendEntries, 1 = Vote, 2 = PreVote, 3 = TransferLeader
+table RaftRpcReq {
+    kind: ubyte;
+    payload_json: [ubyte];
+}
+
+table RaftRpcResp {
+    ok: bool;
+    payload_json: [ubyte];
+    error_msg: string;
+}
+
+table SnapshotChunkReq {
+    transfer_id: uint64;
+    vote_json: [ubyte];
+    meta_json: [ubyte];
+    offset: uint64;
+    data: [ubyte];
+    done: bool;
+    total_bytes: uint64;
+}
+
+table SnapshotChunkResp {
+    ok: bool;
+    payload_json: [ubyte];
+    error_msg: string;
+}
+
+union PeerMsg {
+    ForwardFrameReq,
+    ForwardFrameResp,
+    ProposeCmdReq,
+    ProposeCmdResp,
+    DrainSafetyReq,
+    DrainSafetyResp,
+    RaftRpcReq,
+    RaftRpcResp,
+    SnapshotChunkReq,
+    SnapshotChunkResp,
+}
+
+table PeerEnvelope {
+    peer_req_id: uint64;
+    msg: PeerMsg;
+}
+
+root_type PeerEnvelope;

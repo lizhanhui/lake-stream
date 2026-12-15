@@ -3,9 +3,9 @@ use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{EpochSealResult, ExtentRow, MetadataStore, StreamReplicaRow};
+use super::{EpochSealResult, ExtentRow, MySqlMetadataBackend, StreamReplicaRow};
 
-impl MetadataStore {
+impl MySqlMetadataBackend {
     // ── Extent operations ──
 
     /// Atomically fence the expected stream epoch, bump it by 1, reconcile any

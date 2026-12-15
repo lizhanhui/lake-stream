@@ -425,6 +425,13 @@ impl StreamManagerStore {
         self.suspects.clear(addr);
     }
 
+    /// Reset leader-local ephemeral caches (`SuspectRegistry` and
+    /// `stale_flush_tracker`) upon transitioning `follower -> leader`.
+    pub fn on_became_leader(&self) {
+        self.suspects.clear_all();
+        self.stale_flush_tracker.lock().unwrap().clear();
+    }
+
     /// Returns `true` if `node` is still suspect relative to its fresh MySQL
     /// `NodeRow` (`incarnation_id` and `last_heartbeat_ms`).
     pub fn is_node_suspect(&self, node: &crate::metadata::NodeRow) -> bool {

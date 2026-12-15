@@ -67,7 +67,10 @@ pub struct StreamManagerMetrics {
     pub epoch_transition_stuck_phase2_pending: AtomicU64,
 
     pub rpc_requests_total: AtomicU64,
+    pub forwarded_requests_total: AtomicU64,
     pub mysql_errors_total: AtomicU64,
+    pub raft_term: AtomicU64,
+    pub raft_last_applied_index: AtomicU64,
     pub active_tcp_connections: Arc<AtomicU64>,
 
     cached_inventory: Mutex<ClusterInventorySnapshot>,
@@ -111,7 +114,10 @@ impl Default for StreamManagerMetrics {
             epoch_transition_stuck_register_failed: AtomicU64::new(0),
             epoch_transition_stuck_phase2_pending: AtomicU64::new(0),
             rpc_requests_total: AtomicU64::new(0),
+            forwarded_requests_total: AtomicU64::new(0),
             mysql_errors_total: AtomicU64::new(0),
+            raft_term: AtomicU64::new(0),
+            raft_last_applied_index: AtomicU64::new(0),
             active_tcp_connections: Arc::new(AtomicU64::new(0)),
             cached_inventory: Mutex::new(ClusterInventorySnapshot::default()),
         }
@@ -125,6 +131,12 @@ impl StreamManagerMetrics {
             self.leadership_transitions_total
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn set_raft_state(&self, term: u64, last_applied_index: u64) {
+        self.raft_term.store(term, Ordering::Relaxed);
+        self.raft_last_applied_index
+            .store(last_applied_index, Ordering::Relaxed);
     }
 
     pub fn record_seal_phase1(&self, elapsed: Duration) {
@@ -367,10 +379,31 @@ impl StreamManagerMetrics {
         );
         let _ = writeln!(
             out,
+            "# HELP sm_forwarded_requests_total Total RPC frames forwarded from Follower SM to Leader SM.\n\
+             # TYPE sm_forwarded_requests_total counter\n\
+             sm_forwarded_requests_total{{{base}}} {}",
+            self.forwarded_requests_total.load(Ordering::Relaxed)
+        );
+        let meta_errs = self.mysql_errors_total.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
             "# HELP sm_mysql_errors_total Total MySQL metadata operation errors encountered by StreamManager.\n\
              # TYPE sm_mysql_errors_total counter\n\
-             sm_mysql_errors_total{{{base}}} {}",
-            self.mysql_errors_total.load(Ordering::Relaxed)
+             sm_mysql_errors_total{{{base}}} {meta_errs}\n\
+             # HELP sm_metadata_errors_total Total metadata backend errors encountered by StreamManager.\n\
+             # TYPE sm_metadata_errors_total counter\n\
+             sm_metadata_errors_total{{{base}}} {meta_errs}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_raft_term Current OpenRaft term (0 when using MySQL backend).\n\
+             # TYPE sm_raft_term gauge\n\
+             sm_raft_term{{{base}}} {}\n\
+             # HELP sm_raft_last_applied_index Last applied OpenRaft log index (0 when using MySQL backend).\n\
+             # TYPE sm_raft_last_applied_index gauge\n\
+             sm_raft_last_applied_index{{{base}}} {}",
+            self.raft_term.load(Ordering::Relaxed),
+            self.raft_last_applied_index.load(Ordering::Relaxed),
         );
         let _ = writeln!(
             out,
@@ -647,9 +680,25 @@ pub fn init_otlp_metrics(
     obs_counter!("sm.rpc.requests", "Total RPC requests handled", |m| {
         m.rpc_requests_total.load(Ordering::Relaxed)
     });
+    obs_counter!(
+        "sm.rpc.forwarded",
+        "Total RPC requests forwarded from Follower SM to Leader SM",
+        |m| m.forwarded_requests_total.load(Ordering::Relaxed)
+    );
     obs_counter!("sm.mysql.errors", "Total MySQL metadata errors", |m| {
         m.mysql_errors_total.load(Ordering::Relaxed)
     });
+    obs_counter!("sm.metadata.errors", "Total metadata backend errors", |m| {
+        m.mysql_errors_total.load(Ordering::Relaxed)
+    });
+    obs_gauge!("sm.raft.term", "Current OpenRaft term", |m| {
+        m.raft_term.load(Ordering::Relaxed)
+    });
+    obs_gauge!(
+        "sm.raft.last_applied_index",
+        "Last applied OpenRaft log index",
+        |m| m.raft_last_applied_index.load(Ordering::Relaxed)
+    );
 
     info!(
         "StreamManager OTLP metrics push initialized: endpoint={endpoint}, interval={interval:?}"

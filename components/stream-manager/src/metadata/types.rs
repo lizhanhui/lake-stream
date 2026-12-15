@@ -1,0 +1,393 @@
+use common::types::{
+    Epoch, ExtentId, ExtentInfo, ExtentState, NodeState, Offset, StorageClass, StreamId,
+    TimestampType,
+};
+
+/// Leader identity and internal peer endpoint (`raft_port`) used for
+/// Follower-to-Leader RPC forwarding in both MySQL and Raft modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderEndpoint {
+    /// Leader's public RPC identity (`rpc_addr`).
+    pub node_id: String,
+    /// Leader's internal SM-to-SM peer RPC address (`host:raft_port`).
+    pub peer_addr: String,
+}
+
+/// A row from the `stream` table.
+#[derive(Debug, Clone)]
+pub struct StreamRow {
+    pub stream_id: StreamId,
+    pub stream_name: String,
+    pub replication_factor: u8,
+    pub min_extent_capacity: u32,
+    pub max_extent_capacity: u32,
+    pub cache_extents: u16,
+    pub extent_growth_factor: u8,
+    pub enable_extent_pool: bool,
+    pub storage_class: StorageClass,
+    pub timestamp_type: TimestampType,
+    pub trim_offset: u64,
+}
+
+/// Summary counters returned by a single metadata retention GC pass (`CARBON-015`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataGcStats {
+    pub extents_pruned: u64,
+    pub replicas_pruned: u64,
+    pub streams_trimmed: u64,
+}
+
+/// Point-in-time cluster metadata inventory snapshot for StreamManager metrics (`CARBON-015`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterInventorySnapshot {
+    pub nodes_alive: u64,
+    pub nodes_draining: u64,
+    pub nodes_dead: u64,
+    pub streams_total: u64,
+    pub extents_mutable: u64,
+    pub extents_immutable: u64,
+    pub extents_flushed: u64,
+}
+
+/// Summary of a stream that currently has no `Active` extent, used by
+/// `heartbeat_checker` to distinguish SM-fenced `SealedOnly` epochs from
+/// healthy Primary backpressure `SealedOnly` streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedOnlyStreamInfo {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub replication_factor: u8,
+    /// `true` iff StreamManager explicitly fenced this epoch via `seal_epoch_only`
+    /// (e.g. `IsolateMode::Panic`), so reopening cannot resume in-place.
+    pub epoch_sealed: bool,
+    /// `true` iff this is an S3 stream with at least one unflushed `Sealed` extent.
+    pub has_immutable_s3: bool,
+    /// Seconds elapsed since the stream's latest extent seal/flush activity (or
+    /// `stream.updated_at` if no extents exist).
+    pub last_activity_age_secs: i64,
+}
+
+/// A row from the `extent` table.
+#[derive(Debug, Clone)]
+pub struct ExtentRow {
+    pub extent_id: ExtentId,
+    pub stream_id: StreamId,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub first_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+    pub state: ExtentState,
+    pub epoch: Epoch,
+    pub s3_key: Option<String>,
+}
+
+/// Kind of an `epoch_transition` row (stored TINYINT, see V1 schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// Create a successor extent at `epoch + 1` (also used for initial creation,
+    /// where `prev_extent_id IS NULL` and Phase 2 is `NotApplicable`).
+    Advance,
+    /// Seal `epoch` in place (`SealedOnly`): no successor extent is allocated.
+    SealOnly,
+}
+
+impl TransitionKind {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Advance => 0,
+            Self::SealOnly => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Advance),
+            1 => Some(Self::SealOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Activation axis of an epoch transition: whether the successor extent is
+/// registered on all replicas and visible to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationState {
+    NotApplicable,
+    Allocated,
+    Registering,
+    RegisterFailed,
+    Ready,
+    Superseded,
+}
+
+impl ActivationState {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Allocated => 1,
+            Self::Registering => 2,
+            Self::RegisterFailed => 3,
+            Self::Ready => 4,
+            Self::Superseded => 5,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Allocated),
+            2 => Some(Self::Registering),
+            3 => Some(Self::RegisterFailed),
+            4 => Some(Self::Ready),
+            5 => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
+/// Phase 2 axis of an epoch transition: whether `SealExtentNodeCommit` has been
+/// delivered for the sealed predecessor extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase2State {
+    NotApplicable,
+    Pending,
+    Committed,
+}
+
+impl Phase2State {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Pending => 1,
+            Self::Committed => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Pending),
+            2 => Some(Self::Committed),
+            _ => None,
+        }
+    }
+}
+
+/// Which axis of an epoch transition changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionAxis {
+    Activation,
+    Phase2,
+}
+
+impl TransitionAxis {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Activation => 0,
+            Self::Phase2 => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Activation),
+            1 => Some(Self::Phase2),
+            _ => None,
+        }
+    }
+}
+
+/// Legal activation transitions. `Ready`/`Superseded`/`NotApplicable` are terminal
+/// on this axis; `Ready` is only reachable from `Registering` (a claimed
+/// registration attempt), never directly from `Allocated`.
+pub fn can_transition_activation(from: ActivationState, to: ActivationState) -> bool {
+    use ActivationState::*;
+    matches!(
+        (from, to),
+        (Allocated, Registering)
+            | (Allocated, Superseded)
+            | (Registering, Ready)
+            | (Registering, RegisterFailed)
+            | (Registering, Superseded)
+            | (RegisterFailed, Registering)
+            | (RegisterFailed, Superseded)
+    )
+}
+
+/// Legal Phase 2 transitions: `Pending -> Committed` only.
+pub fn can_transition_phase2(from: Phase2State, to: Phase2State) -> bool {
+    matches!((from, to), (Phase2State::Pending, Phase2State::Committed))
+}
+
+/// Raw-value dispatch over both axes (unknown stored values are never legal).
+pub fn can_transition(axis: TransitionAxis, from: u8, to: u8) -> bool {
+    match axis {
+        TransitionAxis::Activation => {
+            match (ActivationState::from_u8(from), ActivationState::from_u8(to)) {
+                (Some(f), Some(t)) => can_transition_activation(f, t),
+                _ => false,
+            }
+        }
+        TransitionAxis::Phase2 => match (Phase2State::from_u8(from), Phase2State::from_u8(to)) {
+            (Some(f), Some(t)) => can_transition_phase2(f, t),
+            _ => false,
+        },
+    }
+}
+
+/// A row from the `epoch_transition` table plus derived `updated_age_secs`.
+#[derive(Debug, Clone)]
+pub struct EpochTransitionRow {
+    pub id: u64,
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub kind: TransitionKind,
+    pub prev_extent_id: Option<ExtentId>,
+    pub prev_start_offset: Option<u64>,
+    pub prev_end_offset: Option<u64>,
+    pub new_extent_id: Option<ExtentId>,
+    pub activation: ActivationState,
+    pub phase2: Phase2State,
+    pub register_attempts: u32,
+    pub phase2_attempts: u32,
+    pub last_error: Option<String>,
+    pub owner: Option<String>,
+    pub version: u32,
+    /// CAS guard for the activation axis only. Phase 2 updates never bump it,
+    /// so a Phase 2 CAS cannot invalidate an in-flight registration claim.
+    pub activation_version: u32,
+    /// CAS guard for the Phase 2 axis only.
+    pub phase2_version: u32,
+    pub updated_age_secs: i64,
+    pub updated_age_ms: i64,
+    /// Age since the transition row was created (`created_at`), used for the
+    /// initial allocation grace window before superseding a freshly allocated
+    /// epoch.
+    pub created_age_ms: i64,
+    /// Age of the active registration claim (`lease_updated_at`). Updated only
+    /// on transition into `Registering` (never on Phase 2 or `RegisterFailed`),
+    /// so it tracks the registration lease age without resetting on failure.
+    pub lease_age_ms: i64,
+}
+
+impl EpochTransitionRow {
+    /// Terminal iff activation is Ready/Superseded/NotApplicable and Phase 2 is
+    /// Committed/NotApplicable.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.activation,
+            ActivationState::Ready | ActivationState::Superseded | ActivationState::NotApplicable
+        ) && matches!(
+            self.phase2,
+            Phase2State::Committed | Phase2State::NotApplicable
+        )
+    }
+
+    /// Whether the successor extent of this transition is visible to clients.
+    pub fn is_ready(&self) -> bool {
+        self.activation == ActivationState::Ready
+    }
+}
+
+/// A row from the `epoch_transition_event` table (append-only diagnosis log).
+#[derive(Debug, Clone)]
+pub struct EpochTransitionEventRow {
+    pub axis: TransitionAxis,
+    pub from_state: u8,
+    pub to_state: u8,
+    pub reason: Option<String>,
+    pub actor: Option<String>,
+    pub created_age_secs: i64,
+}
+
+/// Result of resolving a target millisecond timestamp against StreamManager metadata.
+#[derive(Debug, Clone)]
+pub struct SeekTimestampDbResult {
+    pub trim_offset: u64,
+    pub exact_match: Option<(Offset, Option<u64>)>,
+    pub extents: Vec<ExtentInfo>,
+}
+
+/// A sealed extent that has been stuck past the staleness threshold.
+#[derive(Debug, Clone)]
+pub struct StaleExtentRow {
+    pub stream_id: StreamId,
+    pub extent_id: ExtentId,
+    pub epoch: Epoch,
+    pub start_offset: u64,
+    pub end_offset: u64,
+}
+
+/// A row from the `stream_replica` table (keyed by stream_id + epoch).
+#[derive(Debug, Clone)]
+pub struct StreamReplicaRow {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub node_addr: String,
+    pub role: u8,
+}
+
+/// Result of an atomic epoch-bump + seal + successor allocation transaction.
+#[derive(Debug, Clone)]
+pub enum EpochSealResult {
+    /// The stream advanced atomically from `expected_epoch` to `new_epoch`, the
+    /// target extent was sealed (clamped >= any already-Flushed S3 offset), and
+    /// a new active extent + replica set were created.
+    Sealed {
+        new_epoch: Epoch,
+        new_extent_id: ExtentId,
+        effective_sealed_extent_id: ExtentId,
+        effective_end_offset: u64,
+    },
+    /// Another caller already advanced the stream past `expected_epoch`.
+    EpochAlreadyAdvanced {
+        current_epoch: Epoch,
+        primary_addr: String,
+    },
+    /// Only returned by `bump_epoch_if_unready` when the target epoch's
+    /// transition already reached activation `Ready` (or no live transition
+    /// exists) before the transaction locked the stream.
+    ExtentAlreadyReady,
+}
+
+/// A row from the `node` table.
+#[derive(Debug, Clone)]
+pub struct NodeRow {
+    pub node_id: String,
+    pub addr: String,
+    pub heartbeat_interval_ms: i32,
+    pub state: NodeState,
+    pub availability_zone: String,
+    pub placement_group: String,
+    /// Current registration incarnation (populated by `get_alive_nodes`, 0 otherwise).
+    pub incarnation_id: u64,
+    /// Last heartbeat timestamp in Unix milliseconds (populated by `get_alive_nodes`, 0 otherwise).
+    pub last_heartbeat_ms: i64,
+}
+
+/// Cluster-wide S3 rolling-update / drain safety snapshot (`CARBON-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainSafetyStatus {
+    /// Non-empty `Sealed` S3 extents that would have `<= 1` alive matching-incarnation
+    /// replica (or `0` when excluding a target node), making another pod disruption unsafe.
+    pub at_risk_sealed_s3_extents: u64,
+    /// `Active` S3 extents that are unready (activation != Ready) or have fewer than
+    /// write quorum (`RF/2 + 1`) alive matching-incarnation replicas.
+    pub under_replicated_active_s3_extents: u64,
+}
+
+impl DrainSafetyStatus {
+    pub fn is_safe(&self) -> bool {
+        self.at_risk_sealed_s3_extents == 0 && self.under_replicated_active_s3_extents == 0
+    }
+}
+
+/// Per-connection prepared-statement LRU cap for `sqlx::MySqlPool`.
+///
+/// OceanBase (MySQL-compatible mode) defaults to `open_cursors = 50` per session
+/// and counts every server-side `COM_STMT_PREPARE` against that limit, whereas
+/// `sqlx-mysql` defaults to `statement_cache_capacity = 100`. Capping the LRU at
+/// `32` guarantees at most `33` open cursors per connection (leaving headroom for
+/// internal / one-shot queries without requiring tenant-level DBA tuning) while
+/// keeping hot steady-state queries cached.
+pub const MYSQL_STATEMENT_CACHE_CAPACITY: usize = 32;

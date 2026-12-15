@@ -1,178 +1,211 @@
-# Unified Metadata on OceanBase
+# StreamManager Pluggable Metadata Layer (MySQL & OpenRaft + RocksDB) and Control-Plane Simplification
 
-> **Implementation status:** `tikv-client` and `components/kv-store` have been removed. All `lake-broker` and MQTT persistent metadata (`broker_sub_route` and `broker_mqtt_*` tables with `VARBINARY` keys, `ON DELETE CASCADE` session FKs, and native `LONGBLOB` payloads) now live directly in the unified MySQL / OceanBase schema (`components/broker-core/migrations/V1__broker_initial_schema.sql`) via `MqttStateStore` (see [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md)).
+## 1. Motivation & Positioning
 
-This document evaluates how **OceanBase Database (MySQL-compatible mode)** unifies LakeStream's metadata tier onto a single operational engine:
+`StreamManager` currently stores all cluster, stream, extent, replica, and epoch-transition metadata in MySQL (or OceanBase in MySQL-compatible mode — `sqlx` + `refinery`). While an external HA relational database works well when customers already operate managed MySQL or a multi-AZ OceanBase cluster, HA MySQL is not always available in edge, standalone, or dedicated streaming deployments, and operating an external HA database cluster solely for `StreamManager` control-plane metadata adds significant operational overhead and availability risk.
 
-- **MySQL**, currently used by `StreamManager` and `lake-broker` for relational catalog state.
-- **TiKV** (behind `KvStore`), currently used by `lake-broker` for MQTT long-lived, point-mutated state.
+At the same time, inspecting `StreamManager` and `ExtentNode` reveals accidental control-plane complexity accumulated from sequential socket handling and multi-master MySQL access:
+- Each `ExtentNode` currently maintains **3 persistent TCP connections** (`heartbeat`, `update`, `progress`) plus **2 ephemeral TCP dialers** (`isolate_self`, `heal_replica`) to `StreamManager` solely to avoid head-of-line blocking on `StreamManager`'s sequential `serve_connection` loop.
+- In multi-SM deployments, `StreamManager` currently executes `StreamManagerStore` Active-Active across all nodes against MySQL while using `stream_manager_leadership` only for `heartbeat_checker`, requiring cross-SM `SuspectRegistry` DB clock-polling, multi-SM `epoch_transition` lease competition, `N_sm * N_en` duplicate `EnClientPool` connections, and InnoDB row-lock (`1213`) contention.
 
-Extent logs and S3 cold objects remain exclusively on `ExtentNode` and S3. OceanBase is a metadata store only.
+This plan introduces:
+1. **A pluggable `MetadataStore` abstraction** in [`components/stream-manager/src/metadata.rs`](../../components/stream-manager/src/metadata.rs) supporting both **MySQL / OceanBase (`mysql`)** and an embedded **OpenRaft + RocksDB (`raft`)** consensus backend.
+2. **A unified Single-Leader `StreamManager` cluster model** across **both** `mysql` and `raft` backends: clients and `ExtentNode`s connect to any `StreamManager` node, Follower SMs transparently proxy frames to the active Leader over an internal `raft_port` (`9802`), and only the Leader executes `StreamManagerStore`, `EnClientPool`, `heartbeat_checker`, and a local `SuspectRegistry`.
+3. **A single multiplexed `ExtentNode -> StreamManager` TCP session**: adding concurrent per-connection frame execution to [`components/server/src/handler.rs`](../../components/server/src/handler.rs) collapses all 5 `ExtentNode -> StreamManager` RPC paths onto **one** `request_id`-multiplexed `StreamClient` connection.
 
-**Recommendation.** Standardize on **OceanBase >= 4.3.3** (4.3.5 LTS or 4.6.0+). Deploy on a **single standalone host** for development, edge, and small clusters, and scale smoothly into a **distributed multi-AZ Paxos cluster with two isolated tenants** (`lake_metadata` for `StreamManager` + `lake-broker` catalogs, `lake_mqtt` for `mqtt_kv` behind `KvStore`) when MQTT long-lived sessions, retained messages, wills, and cursors grow to large scale. Keep the existing `32 KiB` inline / `64 KiB` chunked payload helpers in `components/kv-store/src/chunk.rs`, and implement `SqlKvStore` using a **versioned optimistic-CAS schema `(k, v, ver)`** so `KvTransaction` conflict semantics hold identically under OceanBase `READ COMMITTED` and MySQL 8 `REPEATABLE READ`.
-
-OceanBase is a direct wire-protocol replacement for the two MySQL schemas, and fits MQTT long-lived state cleanly because LakeStream already batches hot metadata writes (`5 ms` subscription-route checkpoints, cursor flushes every `64` ACKs or `100 ms`) while routing high-rate message appends directly to `ExtentNode` streams. A dedicated TiKV cluster remains an optional backend behind the `tikv` feature if a future workload requires unbatched sub-millisecond point writes on every MQTT message.
-
----
-
-## 1. What Metadata Exists Today
-
-| System | Store | Hot Operations | Payload Size & Limits |
-|---|---|---|---|
-| **StreamManager** | MySQL via `sqlx` 0.9 + Refinery (`mysql_async` 0.37) | `SELECT ... FOR UPDATE` on `stream`, `extent`, `node`, `stream_sequence` during seal, epoch bump, and node revival; DB leader lease in `stream_manager_leadership`; `node_metrics` heartbeats; `GET_LOCK('lake_stream_migrate', 30)` around migrations. | Small rows. `stream.producer_state` is `MEDIUMBLOB`. |
-| **LakeBroker Catalog** | Same MySQL, isolated migration table `broker_schema_history` & lock `GET_LOCK('lake_broker_migrate', 30)` | Topic & partition CRUD, `broker_binding` (`is_default`, `mqtt_partition_strategy`), `broker_producer_id_block` (idempotent producer ID blocks), consumer group membership & committed offsets. ATG cold path locks `broker_atg_node` with `SELECT ... FOR UPDATE` first (falling back to autocommit `INSERT IGNORE` outside the locking tx only when the parent node is absent) with bounded deadlock retries (`1213`/`1205`/`40001`), then updates `broker_atg_branch` (`atg_epoch` `AUTO_INCREMENT`) and `broker_atg_stream`. | Small rows. Group `subscription_meta` / `assignment` are `MEDIUMBLOB` (tested > 100 KiB). ATG `segment` is `VARBINARY(512)`. |
-| **MQTT Long-Lived State** | `KvStore`: `MemoryKvStore` (dev/CI), `TikvStore` (production) | Point `get`/`put`/`delete`, atomic `write_batch`, ordered `scan_prefix` & `scan_range`, multi-key MVCC transactions with `KvError::Conflict` retry. Stores session leases (`sess/lease`), broker index (`sess/by_broker`), durable subs (`sess/sub`), cursors (`sess/cur`), per-filter ATG floors (`sess/fmin`), QoS 1/2 inflight (`sess/inflight`, `sess/qos2_in`), retained messages & chunks (`ret/norm`, `ret/dollar`, `ret/chunk`), wills & chunks (`will/data`, `will/chunk`, `will/due`), session expiry (`sess/exp`), `$share` cursors (`share/`), and `route/broker` checkpoints. | Payloads `<= 32 KiB` (`DEFAULT_INLINE_THRESHOLD`) stay inline; payloads `> 32 KiB` (up to MQTT max `256 MiB`) are split into `64 KiB` chunks (`CHUNK_SIZE`, `64` chunks per batch). |
-
-Steady-state Kafka `Produce`/`Fetch` and MQTT `PUBLISH`/tailing write to LakeStream `ExtentNode`s, not the metadata store. Metadata is touched on connect, subscribe, coalesced cursor flush, retained update, will fire, ATG cold miss, topic/binding admin, and extent seal.
-
-Clients are `sqlx` 0.9 (`mysql`) and `mysql_async` 0.37. Both `StreamManager`'s `MetadataStore::connect` and `lake-broker`'s `BrokerMetadataStore::connect` enforce `charset=utf8mb4` on `MySqlConnectOptions` (otherwise binary collations return `VARCHAR` as `VARBINARY`, which `sqlx` refuses to decode into `String`) and cap `statement_cache_capacity(32)` (with `.persistent(false)` on dynamic `QueryBuilder` SQL) so per-connection prepared statements stay strictly below OceanBase's default `open_cursors = 50` per session without triggering `ERROR 5930: maximum open cursors exceeded`. Both `StreamManagerConfig::mysql_url()` and `BrokerConfig::mysql_url()` percent-encode usernames so OceanBase tenant logins (`root@tenant` -> `root%40tenant`) parse cleanly.
+*(Note: `lake-broker` catalog and MQTT state in [`components/broker-core/src/metadata.rs`](../../components/broker-core/src/metadata.rs) remain on `BrokerMetadataStore` for now and are outside the scope of this `StreamManager` refactoring; MySQL 8.4 and OceanBase `>= 4.3.3` connector safeguards in `MySqlMetadataBackend` are preserved intact.)*
 
 ---
 
-## 2. Why OceanBase: Single-Host Simplicity to Distributed Scale-Out
+## 2. Technology Evaluation: Consensus & Embedded Storage
 
-Today, operating LakeStream with full Kafka + MQTT support requires running and monitoring **two** separate stateful metadata clusters: MySQL (for `StreamManager` and `lake-broker` catalogs) plus TiKV + PD (for MQTT long-lived state).
+### 2.1 `openraft` vs. `raft` (`tikv/raft-rs`)
 
-The core architectural reason to unify onto **OceanBase (MySQL-compatible mode)** is its **continuous single-host-to-distributed scaling path on one engine and one wire protocol**:
+| Dimension | `openraft` (`0.10.2`) | `raft` / `tikv/raft-rs` (`0.7.0`) |
+|---|---|---|
+| **Maintenance & Rust Edition** | Actively maintained (v0.10.2 released Nov 2026); **Rust 2024 edition** (`MSRV 1.88`, matching LakeStream's `edition = "2024"` and `rust-version = "1.95"`). | Last crates.io release in **Mar 2023** (`0.7.0`); Rust 2018 edition. |
+| **Execution Model** | **Tokio-native async** end-to-end. Built-in election/heartbeat timers, pipelined replication, Pre-Vote, leadership transfer, ReadIndex (`ensure_linearizable`), joint-consensus membership changes, and snapshot streaming. | **Synchronous `RawNode`** step-machine (`tick` / `ready` / `advance`), designed for multi-Raft engines driving thousands of regions on custom thread pools. |
+| **Integration Surface** | Implement 3 traits: `RaftLogStorage` (+ `RaftLogReader`), `RaftStateMachine` (+ `RaftSnapshotBuilder`), and `RaftNetworkV2`. | Requires ~2,000+ LOC of custom async event-loop plumbing: proposal ID -> `oneshot` correlation, ReadIndex barrier queues, snapshot chunking, and conf-change state machines. |
+| **Wire / Codec Coupling** | Pluggable (FlatBuffers for RocksDB rows, `RaftCommand`, and `PeerRpc`; `serde_json` for opaque OpenRaft consensus envelopes); zero protobuf dependency. | Coupled to legacy `protobuf` (v2) or `prost` (v0.11) message types. |
+
+**Decision:** Adopt **`openraft 0.10.2`**. `StreamManager` requires a single consensus group (typically 3 or 5 nodes) strictly off the data path. `openraft 0.10` eliminates custom consensus driver boilerplate and integrates natively with Tokio and Serde.
+
+### 2.2 RocksDB for Raft Log & State Machine
+
+- **Scale fit:** Steady-state `Append` and `Read` traffic flows directly between clients and `ExtentNode`s. `StreamManager` handles control-plane operations (stream/extent lifecycle, batched progress reports, node heartbeats) at hundreds to low thousands of ops/s. However, at LakeStream's verified stream density (`40,000+` streams), historical `Flushed` S3 extent metadata and `epoch_transition_event` rows can reach **millions of records** prior to retention GC (`prune_expired_metadata`), making a pure in-memory state machine unsuitable.
+- **Single `rocksdb::DB` (`0.25`) with Column Families:**
+  - **Pros:** Single `raft_data_dir`, shared block cache, atomic cross-CF `rocksdb::WriteBatch` per `apply()` batch, bounded memory footprint via prefix/range iterators over big-endian composite keys, and zero-copy point-in-time `db.snapshot()` views for consistent non-blocking Raft snapshot generation and `REPEATABLE READ` timestamp seeks.
+  - **Trade-offs:** Append-plus-purge Raft logs incur minor LSM compaction write amplification compared to a dedicated log engine, which is negligible at `StreamManager` control-plane write rates (especially once `Heartbeat` + `NodeMetrics` are combined into a single command and committed in batched `WriteBatch`es).
+
+---
+
+## 3. Target Architecture
 
 ```mermaid
 flowchart LR
-    subgraph stage1 [Stage 1: Single Host]
-        OB1["Standalone OBServer (lake_metadata + lake_mqtt)"]
+    Clients["ClusterClient / lake-broker / lsctl"]
+    EN["ExtentNode (1 Multiplexed StreamClient)"]
+
+    subgraph smCluster [StreamManager Cluster]
+        FollowerSM["Follower SM (Multiplexed Server + SmRequestRouter)"]
+        LeaderSM["Leader SM (Multiplexed Server + StreamManagerStore)"]
+        FollowerRaft["OpenRaft + RocksDB (Follower)"]
+        LeaderRaft["OpenRaft + RocksDB (Leader)"]
     end
-    subgraph stage2 [Stage 2: 3-Node HA Paxos]
-        OB3A["OBServer AZ1"]
-        OB3B["OBServer AZ2"]
-        OB3C["OBServer AZ3"]
-    end
-    subgraph stage3 [Stage 3: Distributed IoT Scale-Out]
-        MetaT["lake_metadata Tenant (StreamManager + Broker Catalog)"]
-        MqttT["lake_mqtt Tenant (Range-Partitioned mqtt_kv across N OBServers)"]
-    end
-    stage1 -->|"Add 2 nodes + Paxos HA"| stage2
-    stage2 -->|"Scale lake_mqtt units + range partitions"| stage3
+
+    MySQL["MySQL / OceanBase (Optional Backend)"]
+
+    Clients -->|"1 TCP Connection"| FollowerSM
+    EN -->|"1 TCP Connection (Connect, Heartbeat, Lifecycle, Progress, Heal, Isolate)"| FollowerSM
+    Clients -->|"1 TCP Connection"| LeaderSM
+
+    FollowerSM -->|"PeerRpc::ForwardFrame (raft_port 9802)"| LeaderSM
+    LeaderSM -->|"MetadataStore Facade"| LeaderRaft
+    LeaderSM -.->|"When metadata_backend = mysql"| MySQL
+    LeaderRaft -->|"AppendEntries / Snapshot (raft_port 9802)"| FollowerRaft
 ```
 
-- **Stage 1 — Single Host (Edge & Small Deployments):** Deploy a single standalone `oceanbase-ce` container/node (`MODE=slim` or standard standalone on a single server) hosting both relational catalogs and `mqtt_kv`. Operators manage **one** database process, one backup pipeline, and zero TiKV/PD cluster overhead. During active local development and CI, **MySQL 8.4** can be used as a fast-booting drop-in metadata store because LakeStream keeps DDL portable and preserves OceanBase connector safeguards.
-- **Stage 2 — 3-Node HA Paxos Cluster:** Add two OBServer nodes across availability zones to gain built-in Paxos consensus (`RPO = 0`, automatic leader failover) without external MySQL HA tooling (MHA/Orchestrator) or a separate Raft KV cluster. Separate `lake_metadata` and `lake_mqtt` tenants isolate extent-seal / ATG transaction latency from MQTT LSM-tree compaction.
-- **Stage 3 — Distributed IoT Scale-Out (Large Bulk of MQTT Long-Lived Sessions & Messages):** When IoT fleets grow to millions of long-lived persistent MQTT sessions, offline cursors, retained trees, and large chunked wills, scale `lake_mqtt` horizontally across additional OBServer nodes using range-partitioned `mqtt_kv` tables — with **zero changes** to `lake-broker`, `StreamManager`, or client wire protocols.
-
 ---
 
-## 3. Fit by Workload
+## 4. Detailed Design
 
-### 3.1 StreamManager
+### 4.1 Configuration & Workspace Dependencies
 
-Schema: [`components/stream-manager/migrations/V1__initial_schema.sql`](../components/stream-manager/migrations/V1__initial_schema.sql).
+- **Workspace dependencies** ([`Cargo.toml`](../../Cargo.toml), [`components/stream-manager/Cargo.toml`](../../components/stream-manager/Cargo.toml)):
+  - `openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }`
+  - `openraft-rt-tokio = "0.10.2"`
+  - `rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd", "multi-threaded-cf"] }`
+  - Reuse existing workspace `flatbuffers = "25.2.10"` (`flatc` codegen) for RocksDB state-machine rows, `RaftCommand`, and `PeerRpc`, plus `serde_json` for opaque OpenRaft consensus envelopes (zero new serialization crates).
+- **`StreamManagerConfig` extensions** ([`components/common/src/config.rs`](../../components/common/src/config.rs), [`conf/stream-manager.toml`](../../conf/stream-manager.toml)):
+  - `metadata_backend: MetadataBackendKind` (`Mysql` default, `Raft`; env `SM_METADATA_BACKEND`).
+  - `raft_node_id: u64` (required `>= 1` in `Raft` mode; env `SM_RAFT_NODE_ID`).
+  - `raft_port: u16` (internal SM-to-SM Raft + frame-forwarding port bound on `bind_ip` and advertised via `advertise_ip`; defaults to `9802`, and automatically binds ephemeral `0` when `port == 0 && raft_port == 9802` so multi-SM integration tests never collide).
+  - `raft_data_dir: String` (RocksDB + snapshot directory; env `SM_RAFT_DATA_DIR`).
+  - `raft_peers: Vec<RaftPeerConfig>` (`{ node_id: u64, raft_addr: String, rpc_addr: String }`, env `SM_RAFT_PEERS`).
+  - Raft timing & compaction defaults:
+    - `raft_heartbeat_interval_ms = 150`
+    - `raft_election_timeout_min_ms = 450`
+    - `raft_election_timeout_max_ms = 900`
+    - `raft_snapshot_logs_threshold = 10_000`
 
-All statements `StreamManager` relies on are supported in OceanBase MySQL mode (`>= 4.3.3`):
+### 4.2 Multiplexed SM Server & Single-Connection `ExtentNode` Session
 
-- `SELECT ... FOR UPDATE`, including lock-wait timeout `1205` (`NOWAIT` and `SKIP LOCKED` exist in 4.6.0). Seal and node revival already acquire row locks in deterministic order (`stream` before `extent`).
-- `GET_LOCK` / `RELEASE_LOCK`: supported in **4.3.3+** (absent in 4.2.2, which cannot run `MetadataStore::migrate`). Session-scoped and held across Refinery migrations cleanly.
-- `AUTO_INCREMENT`, `INSERT ... ON DUPLICATE KEY UPDATE`, `DATETIME(3)`, `MEDIUMBLOB`, and `stream_manager_leadership` DB lease updates.
+- **Concurrent per-connection request execution ([`components/server/src/handler.rs`](../../components/server/src/handler.rs)):**
+  - Add `.multiplexed(true)` to `ServerBuilder` for `StreamManager` (`ExtentNode` retains `.deferred(true)` for its coalesced `Append`/`Forward` data-plane batch fast path).
+  - `serve_connection_multiplexed` splits each accepted TCP socket into a `FramedRead` reader task and a vectored `write_frames_vectored` writer task connected by an `mpsc` channel, dispatching `handler.handle_frame(frame)` concurrently under a per-connection semaphore (e.g., `256` in-flight requests). Responses return out-of-order carrying each request's `request_id`, matching `client::StreamClient`'s `pending` map demultiplexer.
+- **Single-session `StreamManagerClient` ([`components/extent-node/src/stream_manager_client.rs`](../../components/extent-node/src/stream_manager_client.rs)):**
+  - Replace the 3 independent `Framed<TcpStream>` loops (`heartbeat_loop`, `update_loop`, `progress_loop`) and 2 ephemeral TCP dialers (`isolate_self`, `heal_replica_via_addrs`) with a single session supervisor maintaining **one** `Arc<client::StreamClient>` to one `StreamManager` node (failing over round-robin across `stream_manager_addrs` only if the connection drops).
+  - Execute the `Connect` handshake **once** per session establishment before sharing the connected `Arc<StreamClient>` across:
+    1. Periodic `Heartbeat` task.
+    2. Ordered extent lifecycle task (`UpdateExtentImmutable`, `UpdateExtentFlushed`) with bounded `pending_retry` replay across reconnects and shutdown barrier synchronization.
+    3. Delta-batched `UpdateExtentProgressBatch` task (removing the obsolete single-entry `UpdateExtentProgress` path).
+    4. `isolate_self` (`IsolateNode`) and `heal_replica` (`HealReplica`) calls.
+  - Graceful `SIGTERM` shutdown executes deterministically over that single socket: `isolate_self` -> drain `UpdateExtentImmutable` -> drain S3 flushes -> drain `UpdateExtentFlushed` -> send `Disconnect` once -> close socket (eliminating the `shutting_down` duplicate-`Connect` race).
+  - `ExtentNodeConfig::stream_manager_health_addrs` remains unchanged for HTTP `/readyz` checks.
 
-`stream.producer_state` stays `MEDIUMBLOB` (up to `16,777,215` bytes; `VARBINARY` caps at `1 MiB` and OceanBase's in-row cap is `1.5 MiB`).
+### 4.3 Metadata Abstraction Layer (`MetadataStore`)
 
-### 3.2 LakeBroker Catalog
+Refactor [`components/stream-manager/src/metadata.rs`](../../components/stream-manager/src/metadata.rs) into a clean backend-neutral hierarchy:
+- **Shared domain types (`components/stream-manager/src/metadata/types.rs`, re-exported at `crate::metadata::*`):**
+  - `StreamRow`, `ExtentRow`, `NodeRow`, `StreamReplicaRow`, `EpochTransitionRow`, `EpochTransitionEventRow`, `EpochSealResult`, `TransitionKind`, `ActivationState`, `Phase2State`, `TransitionAxis`, `DrainSafetyStatus`, `ClusterInventorySnapshot`, `MetadataGcStats`, `SealedOnlyStreamInfo`, `SeekTimestampDbResult`, and `can_transition*` state-machine guards.
+- **MySQL backend (`components/stream-manager/src/metadata/mysql/`):**
+  - Relocate the 8 existing SQL submodules (`streams.rs`, `nodes.rs`, `node_metrics_and_lease.rs`, `extent_lifecycle.rs`, `epoch_seal.rs`, `epoch_transition.rs`, `discovery.rs`, `progress_flush_and_gc.rs`) into `MySqlMetadataBackend` with zero SQL query changes.
+  - Edit [`components/stream-manager/migrations/V1__initial_schema.sql`](../../components/stream-manager/migrations/V1__initial_schema.sql) in place to add `peer_addr VARCHAR(256) NOT NULL DEFAULT ''` to `stream_manager_leadership` so the MySQL lease holder advertises both its public `node_id` (`rpc_addr`) and internal `peer_addr` (`raft_port`) for Follower frame forwarding.
+- **Unified `MetadataStore` facade ([`components/stream-manager/src/metadata.rs`](../../components/stream-manager/src/metadata.rs)):**
+  - Wrap an enum (`MySql(MySqlMetadataBackend)` | `Raft(Arc<RaftMetadataBackend>)`) inside `#[derive(Clone)] pub struct MetadataStore`, avoiding `dyn` trait-object boxing overhead and supporting generic methods such as `seek_timestamp_with_hook<F, Fut>` cleanly.
+  - Retain `MetadataStore::connect` / `connect_with_max_connections` / `migrate` (`migrate()` is a no-op on Raft), and add `StreamManager::metadata_store(&self) -> &MetadataStore` on [`StreamManager`](../../components/stream-manager/src/lib.rs) for backend-agnostic test assertions.
 
-Schema: [`components/broker-core/migrations/V1__broker_initial_schema.sql`](../components/broker-core/migrations/V1__broker_initial_schema.sql).
+### 4.4 OpenRaft 0.10 + RocksDB Backend (`components/stream-manager/src/metadata/raft/`)
 
-Same SQL surface as `StreamManager`, plus three specifics:
+#### Deterministic Raft Command Model (`raft/types.rs`)
+- Declare `SmRaftTypeConfig` via `openraft::declare_raft_types!` using standard single-leader-per-term `LeaderId = openraft::impls::leader_id_std::LeaderId<u64, u64>`, `D = StampedCommand`, `R = RaftResponse`, and `Node = SmPeerNode { raft_addr: String, rpc_addr: String }`.
+- **Deterministic wall-clock stamping:** Every proposed write wraps `RaftCommand` in `StampedCommand { now_ms: u64, cmd: RaftCommand }`, where the Leader assigns `now_ms = max(unix_now_ms, last_stamped_ms)` **prior** to proposing to Raft. `RaftStateMachine::apply()` never calls `SystemTime::now()`, ensuring identical expiration, `immutable_at`, `flushed_at`, `lease_updated_at`, and GC behavior across all replicas and log replays.
+- Combine `update_heartbeat` + `persist_node_metrics` into a single `RaftCommand::HeartbeatNode` command to cut steady-state heartbeat Raft log entries in half.
 
-- **`broker_atg_branch.atg_epoch` monotonicity (`default_auto_increment_mode = 'order'`):** `atg_epoch` is `BIGINT UNSIGNED AUTO_INCREMENT` and serves as the ATG snapshot watermark (`AtgAdvance { min_epoch }`, `reload_if_behind`). OceanBase 4.x defaults `default_auto_increment_mode` to **`order`** (leader-allocated, monotonically increasing; gaps across leader switches are harmless). Keep standard MySQL DDL in `V1__broker_initial_schema.sql` (do **not** embed OceanBase-only `AUTO_INCREMENT_MODE = 'ORDER'` table options that break MySQL 8) and enforce `default_auto_increment_mode = 'order'` at the `lake_metadata` tenant level. Never switch `lake_metadata` to `noorder`.
-- **ATG locking & `READ COMMITTED` default isolation:** OceanBase defaults `tx_isolation` to `READ-COMMITTED` (vs. MySQL 8's `REPEATABLE-READ`). In `components/broker-core/src/atg.rs` (hardened in commit `8941181`), `step_level_tx` acquires `SELECT ... FOR UPDATE` on `broker_atg_node` as its very first statement (avoiding `S -> X` lock-upgrade deadlocks), reads `broker_atg_branch` afterward, and retries transient `1213`/`1205`/`40001` lock errors. Under `READ COMMITTED`, the post-lock `SELECT` on `broker_atg_branch` is guaranteed to see the immediately preceding lock holder's committed branches.
-- **Unique prefix index & `BINARY(16)` keys:** `broker_binding` uses `UNIQUE KEY uq_binding (topic_filter(255), destination_type, destination_id)` and `broker_topic` / `broker_partition` / `broker_committed_offset` use `BINARY(16)` UUIDs; validate prefix unique index behavior on OceanBase 4.3.3+ during migration smoke tests.
+#### RocksDB Column Family & Composite Key Layout (`raft/schema.rs`)
+All integer key components use **big-endian** encoding (`to_be_bytes()`) so RocksDB's bytewise comparator preserves numeric ordering; all domain/state-machine values are FlatBuffers binary buffers (additive schema evolution, zero-copy reads), while opaque OpenRaft metadata (`Vote`, `LogId`, `StoredMembership`) uses `serde_json`.
 
-### 3.3 MQTT Long-Lived State (`SqlKvStore` over `mqtt_kv`)
+| Column Family | Key Layout | Value / Purpose |
+|---|---|---|
+| `raft_metadata` | `"vote"`, `"committed"`, `"last_purged"` | OpenRaft vote, committed log ID, and last purged log ID |
+| `raft_logs` | `[log_index: u64 BE]` (`8 B`) | Serialized `EntryOf<SmRaftTypeConfig>` |
+| `sm_metadata` | `"last_applied"`, `"last_membership"`, `"counters"`, `"inventory"` | Applied log ID, `StoredMembership`, monotonic IDs (`next_stream_id`, `next_transition_id`, `next_event_id`), and O(1) `ClusterInventorySnapshot` counters |
+| `cf_streams` | `[stream_id: u32 BE]` (`4 B`) | `StoredStream` (includes `epoch`, `trim_offset`, `producer_state`, and embedded `next_extent_id` sequence) |
+| `cf_stream_names` | `stream_name` (`UTF-8`) | `[stream_id: u32 BE]` unique secondary index |
+| `cf_extents` | `[stream_id: u32 BE][extent_id: u32 BE]` (`8 B`) | `StoredExtent` (supports forward `ASC` prefix scans for `seek_extent` / `seek_timestamp` / GC and reverse `DESC` scans for `describe_stream_extents`) |
+| `cf_hot_extents` | `[state: u8][stream_id: u32 BE][extent_id: u32 BE]` (`9 B`) | `HotExtentSummary` indexing **only** `Mutable` and `Immutable` extents (removed upon `Flushed`/delete so `heartbeat_checker`, `describe_nodes`, and `get_cluster_drain_safety` never scan millions of historical `Flushed` extents) |
+| `cf_gc_expiry` | `[eligible_ts_ms: u64 BE][stream_id: u32 BE][extent_id: u32 BE]` (`16 B`) | Empty value; indexes `Flushed` extents and `Memory`-class `Immutable` extents for O(batch) candidate lookup in `prune_expired_metadata` |
+| `cf_replicas` | `[stream_id: u32 BE][epoch: u32 BE][role: u8][node_addr UTF-8]` | `StoredReplica` (prefix scan yields replicas ordered by `role ASC`) |
+| `cf_nodes` | `node_id` (`UTF-8`) | `StoredNode` (`addr`, `state`, `incarnation_id`, `last_heartbeat_ms`, `az`, `pg`) |
+| `cf_node_metrics` | `node_id` (`UTF-8`) | `StoredNodeMetrics` |
+| `cf_transitions` | `[stream_id: u32 BE][epoch: u32 BE][kind: u8]` (`9 B`) | `StoredEpochTransition` |
+| `cf_transitions_non_terminal` | `[updated_at_ms: u64 BE][stream_id: u32 BE][epoch: u32 BE][kind: u8]` (`17 B`) | Empty value; present iff `!is_terminal()`, keeping reconciler sweeps and `get_commit_pending_extents` O(active_transitions) |
+| `cf_transition_events` | `[stream_id: u32 BE][epoch: u32 BE][kind: u8][event_id: u64 BE]` (`17 B`) | `StoredTransitionEvent` (reverse prefix scan yields newest events first) |
 
-Interface: [`components/kv-store/src/lib.rs`](../components/kv-store/src/lib.rs). Key layout: [`components/protocol-mqtt/src/keys.rs`](../components/protocol-mqtt/src/keys.rs). Chunking: [`components/kv-store/src/chunk.rs`](../components/kv-store/src/chunk.rs).
+#### Log Store, State Machine & Streaming Snapshots (`raft/log_store.rs`, `raft/state_machine.rs`)
+- **`RocksLogStore`:** Implements `RaftLogStorage<SmRaftTypeConfig>` and `RaftLogReader<SmRaftTypeConfig>` (`read_vote`, `try_get_log_entries`, `truncate_after`, `purge`, `save_committed`).
+- **Batched `apply()`:** Drains all ready committed entries from `apply<Strm>` into a **single `rocksdb::WriteBatch`** (updating domain CFs, secondary index CFs, `sm_metadata["inventory"]`, and `sm_metadata["last_applied"]`), commits durably to RocksDB, and only then dispatches each `RaftResponse` through its `responder`.
+- **Transactional parity:** Enforces all existing metadata invariants identically inside single-threaded deterministic `apply()` (`bump_epoch_and_seal_allocate`, `bump_epoch_if_unready`, `CARBON-001` & `ISO-4` seal offset clamping, `record_extent_sealed`, `record_extent_flushed` causal validation, `epoch_transition` independent `activation_version` / `phase2_version` CAS, and `prune_expired_metadata` contiguous prefix trim).
+- **Consistent snapshot reads (`RB-002`):** `seek_timestamp_with_hook` captures its consistent read view from a single `rocksdb::DB::snapshot()` prior to awaiting `after_sealed_query`, achieving lock-free `REPEATABLE READ` isolation in 100% safe Rust.
+- **Bounded-memory file snapshots:** `type SnapshotData = tokio::fs::File`. `RaftSnapshotBuilder::build_snapshot()` iterates a point-in-time `db.snapshot()` inside `spawn_blocking`, streaming 64 KiB zstd-compressed records + a trailing `crc32fast` checksum to `{raft_data_dir}/snapshots/snap-{term}-{index}.snap`. A lightweight `parking_lot::RwLock<()>` (`snapshot_install_lock`) guards `db.snapshot()` acquisition (shared read lock, nanoseconds) against `install_snapshot` multi-batch CF replacement (exclusive write lock) so concurrent readers never observe partial state.
 
-#### Why Naive Pessimistic SQL Transactions Fail Under `READ COMMITTED`
+### 4.5 Internal Peer Transport, `SmRequestRouter` & Single-Leader Simplifications
 
-`acquire_session_lease` in [`components/protocol-mqtt/src/session/lifecycle.rs`](../components/protocol-mqtt/src/session/lifecycle.rs) reads `sess/lease/{client_id}` inside `begin_txn()`. For a **brand-new** `client_id`, the row does not exist yet:
+```mermaid
+sequenceDiagram
+    participant C as Client / ExtentNode (1 Multiplexed Socket)
+    participant F as Follower SM
+    participant L as Leader SM (Raft or MySQL Lease)
+    participant B as MetadataStore (OpenRaft+RocksDB or MySQL)
+    participant EN as Target ExtentNodes
 
-- Under OceanBase `READ COMMITTED`, `SELECT ... FOR UPDATE` on a **non-existent** row acquires **no gap lock**.
-- If `SqlKvTransaction::put` issued `INSERT ... ON DUPLICATE KEY UPDATE`, two concurrent first-time `CONNECT`s for the same `client_id` on different brokers would both observe `None`, both choose `session_epoch = 1`, and the second transaction would silently overwrite the first instead of returning `KvError::Conflict` — causing a **split-brain session lease**!
-
-#### Split-Brain-Safe Versioned CAS Schema & Commit Protocol
-
-Add a monotonic `ver` column to `mqtt_kv`:
-
-```sql
-CREATE TABLE mqtt_kv (
-    k   VARBINARY(16000) NOT NULL,
-    v   MEDIUMBLOB NOT NULL,
-    ver BIGINT UNSIGNED NOT NULL DEFAULT 1,
-    PRIMARY KEY (k)
-);
+    C->>F: TCP Frame (request_id = N)
+    F->>F: Resolve Current Leader PeerAddr
+    F->>L: PeerRpc::ForwardFrame (peer_req_id = M, hop = 1, raw_frame)
+    L->>L: Verify Leader Fencing (ReadIndex or Lease)
+    L->>B: Execute Metadata Mutation / Linearizable Query
+    B-->>L: Committed Result
+    opt Seal / Register / Flush Broadcast
+        L->>EN: RegisterExtent / SealExtentNodePrepare / ForwardFlushed
+        EN-->>L: ACK
+    end
+    L-->>F: PeerRpcResp::ForwardFrameResp (raw_resp_frame, request_id = N)
+    F-->>C: TCP Frame Response (request_id = N)
 ```
 
-- **Why `MEDIUMBLOB` + existing `32 KiB` inline / `64 KiB` chunks:** `chunk.rs` already splits every payload `> 32 KiB` into `64 KiB` chunks (`CHUNKS_PER_BATCH = 64`), so no single `mqtt_kv` row ever exceeds `~68 KiB` (never `256 MiB`). `MEDIUMBLOB` is 100% portable between MySQL 8 and OceanBase 4.3.3+, and tuning OceanBase's `ob_default_lob_inrow_threshold` to `65536` keeps all `<= 64 KiB` chunks in-row without auxiliary LOB scan overhead.
-- **Why `VARBINARY(16000)`:** Safely stays under OceanBase's `16 KB` primary key ceiling (including internal PK encoding overhead). `SqlKvStore` must validate `key.len() <= 16_000` at the boundary and return `KvError::InvalidArgument` (MQTT topic names can be up to `65,535` bytes, and `ret/norm/{topic}` embeds the topic).
-- **Ordered prefix & range scans:** `WHERE k >= ? AND k < ? ORDER BY k LIMIT ?` (omitting `k < ?` when `end_key` is empty or `prefix_end_key` returns `None`) preserves exact lexicographic byte order.
-- **Range partitioning (Stage 3 scale-out):** Never use hash partitioning (it scatters prefix scans across partitions). Because [`MqttKeyspace`](../components/protocol-mqtt/src/keys.rs) prefixes every key with `/{cluster_id}\0`, range-partition bounds must include `/{cluster_id}\0` (e.g., `/{cluster_id}\0ret/`, `/{cluster_id}\0route/`, `/{cluster_id}\0sess/`, `/{cluster_id}\0share/`, `/{cluster_id}\0will/`), or split `cluster_id` into a leading PK column if multiple clusters share one `lake_mqtt` tenant.
-- **Versioned Optimistic-CAS `KvTransaction` protocol (works identically on OceanBase `READ COMMITTED` and MySQL 8 `REPEATABLE READ`):**
-  1. `txn.get(k)`: check local `write_set` first (read-your-own-writes); on miss, `SELECT v, ver FROM mqtt_kv WHERE k = ?` and record `read_set[k] = Option<u64>` (`None` if absent, `Some(ver)` if present).
-  2. `txn.scan_prefix(prefix, limit)`: query `SELECT k, v, ver FROM mqtt_kv WHERE k >= ? AND k < ? ORDER BY k LIMIT ?`, record observed versions in `read_set`, and overlay `write_set` locally.
-  3. `txn.put(k, v)` / `txn.delete(k)`: buffer in `write_set`.
-  4. `txn.commit()`: open SQL tx and iterate over `read_set ∪ write_set` in **sorted ascending key order** (preventing multi-key deadlocks):
-     - **`read_set[k] == None` + `Put(v)`:** Execute plain `INSERT INTO mqtt_kv (k, v, ver) VALUES (?, ?, 1)` (NO `ON DUPLICATE KEY UPDATE`). If a concurrent transaction inserted `k` first, map MySQL/OceanBase Error **`1062` (`ER_DUP_ENTRY`)** -> rollback & return **`KvError::Conflict`**!
-     - **`read_set[k] == Some(old_ver)` + `Put(v)`:** Execute `UPDATE mqtt_kv SET v = ?, ver = ver + 1 WHERE k = ? AND ver = ?`. If `rows_affected() == 0`, rollback & return **`KvError::Conflict`**.
-     - **`read_set[k] == Some(old_ver)` + `Delete`:** Execute `DELETE FROM mqtt_kv WHERE k = ? AND ver = ?`. If `rows_affected() == 0`, rollback & return **`KvError::Conflict`**.
-     - **Read-only `read_set[k]` (not in `write_set`):** Execute `SELECT ver FROM mqtt_kv WHERE k = ? FOR UPDATE` and verify the current `Option<u64>` still equals `read_set[k]`; on mismatch, rollback & return **`KvError::Conflict`**.
-     - **Blind writes (not in `read_set`, e.g. `sess/by_broker`, `will/due`, `sess/exp`):** Execute `INSERT INTO mqtt_kv (k, v, ver) VALUES (?, ?, 1) ON DUPLICATE KEY UPDATE v = VALUES(v), ver = ver + 1` or `DELETE FROM mqtt_kv WHERE k = ?`.
-     - Map transient lock/conflict errors **`1062`**, **`1205`** (lock wait timeout), **`1213`** (deadlock), and SQLSTATE **`40001`** to **`KvError::Conflict`** so callers (`acquire_session_lease`, `cleanup_disconnect`, `will.rs`) retry cleanly.
+- **Internal Peer Server & `RaftNetworkV2` (`components/stream-manager/src/peer/`):**
+  - Listens on `raft_port` (`9802` default) with length-delimited FlatBuffers-framed `PeerRpc` messages multiplexed by `peer_req_id: u64`.
+  - Serves `PeerRpc::ForwardFrame { hop_count: u8, raw_frame: Bytes } -> Result<Bytes, LeaderHint>` in **both** `mysql` and `raft` modes. Because `PeerRpc` carries its own `peer_req_id: u64`, multiple clients reusing `request_id = 1` on a Follower SM never collide, and the response `Frame` preserves the caller's exact `request_id`.
+  - Implements `RaftNetworkFactory` + `RaftNetworkV2` (`append_entries`, `vote`, `pre_vote`, `transfer_leader`, and chunked `full_snapshot` streaming into unique staged temp files verified before `raft.install_full_snapshot`), using separate pooled connections for `new_heartbeat_client()` and `new_snapshot_client()` so snapshot transfers never head-of-line block Raft heartbeats.
+  - **Deterministic cluster bootstrap:** On first boot (`!raft.is_initialized()`), a single-node config initializes immediately; in a multi-node static `raft_peers` config, the lowest `node_id` initializes membership once peers are reachable (matching Kubernetes `StatefulSet` `sm-0` startup order).
+- **Unified `SmRequestRouter` & Leadership Lifecycle ([`components/stream-manager/src/lib.rs`](../../components/stream-manager/src/lib.rs), [`heartbeat_checker.rs`](../../components/stream-manager/src/heartbeat_checker.rs), [`allocator.rs`](../../components/stream-manager/src/allocator.rs)):**
+  - **On Leader SM:** Dispatches frames locally to `StreamManagerStore`. In `raft` mode, client discovery (`DescribeStream`, `DescribeExtent`, `Seek`, `SeekTimestamp`) and `/cluster/drain-safe` execute `raft.ensure_linearizable(ReadPolicy::ReadIndex)` before reading RocksDB; `try_acquire_leadership` and `renew_leadership` also call `ensure_linearizable(ReadPolicy::ReadIndex)` so a partitioned former leader aborts in-flight failover batches immediately (`ISSUE4-004`).
+  - **On Follower SM:** Resolves the Leader's `peer_addr` (via Raft `metrics()` in `raft` mode, or short-TTL cached `stream_manager_leadership` lookup / lease acquisition if vacant in `mysql` mode), waits up to `min(request_timeout_ms, 1500ms)` during active leader elections, and forwards via `PeerRpc::ForwardFrame` with one retry (`hop_count <= 2`) on mid-flight `LeaderHint`.
+  - Direct follower `MetadataStore` calls in tests and HTTP `/cluster/drain-safe` probes on follower SMs also route linearizably through the Leader.
+  - **Leader-local simplifications:** Simplify `SuspectRegistry` to a plain local `Mutex<HashMap<String, Instant>>` cleared directly on `Connect`/`Heartbeat` and reset alongside `stale_flush_tracker` on `follower -> leader` transitions; trigger `reconcile_on_startup()` asynchronously upon becoming Leader instead of blocking `StreamManager::start()`.
+  - **Graceful stop:** `StreamManager::stop()` transfers Raft leadership (`transfer_leader`) in `raft` mode or releases `stream_manager_leadership` in `mysql` mode for near-zero-downtime rolling restarts.
+  - **Observability:** Add `sm_raft_term`, `sm_raft_last_applied_index`, `sm_forwarded_requests_total`, and `sm_metadata_errors_total` to [`components/stream-manager/src/metrics.rs`](../../components/stream-manager/src/metrics.rs).
 
 ---
 
-## 4. Hard Limits & Compatibility Matrix
+## 5. Implementation Steps
 
-Checked against OceanBase 4.3.5 LTS / 4.6.0 specifications and LakeStream's actual schemas:
-
-| Limit / Behavior | OceanBase (`>= 4.3.3`) | Consequence & Action for LakeStream |
-|---|---|---|
-| **Minimum version** | `GET_LOCK` present in `>= 4.3.3` (absent in 4.2.2); OUTROW LOB scan improvements in `>= 4.3.2` | Pin **OceanBase >= 4.3.3** (recommend **4.3.5 LTS** or **4.6.0+**). |
-| **In-row length** | `1.5 MB` | All catalog rows and `<= 64 KiB` MQTT chunks fit comfortably in-row. |
-| **`MEDIUMBLOB` / `LONGBLOB`** | `16,777,215` / `536,870,910` bytes | Keep `MEDIUMBLOB` for `producer_state`, group metadata, and `mqtt_kv.v` (all chunked payloads `<= ~68 KiB`). Tune `ob_default_lob_inrow_threshold = 65536` on `lake_mqtt`. |
-| **Primary key size** | `16 KB` max (up to 64 columns) | Cap `mqtt_kv.k` at `VARBINARY(16000)` and reject keys `> 16_000` bytes with `KvError::InvalidArgument`. |
-| **Tenant user format** | `user@tenant` (e.g. `root@test`, `root@lake_metadata`); bare `root` targets internal `sys` tenant | Percent-encode `mysql_username` (`root%40test`) in **both** `StreamManagerConfig::mysql_url()` and `BrokerConfig::mysql_url()`. Never deploy user tables in the `sys` tenant. |
-| **Collation / `charset`** | Binary collations return `VARCHAR` as `VARBINARY` | Force `charset=utf8mb4` via `MySqlConnectOptions` in **both** `MetadataStore::connect` and `BrokerMetadataStore::connect`. |
-| **Transaction isolation** | Default `READ-COMMITTED` | Compatible with post-`8941181` ATG (`FOR UPDATE` first) and versioned `(k, v, ver)` CAS `SqlKvStore`. |
-| **Auto-increment mode** | Default `order` since 4.0 (`noorder` is uniqueness-only) | Keep portable MySQL DDL; enforce `default_auto_increment_mode = 'order'` at the `lake_metadata` tenant level. |
-| **Lock & conflict errors** | `1062` (dup key), `1205` (lock timeout), `1213` (deadlock), `40001` | Map all four to `KvError::Conflict` in `SqlKvStore`; ATG already retries `1213`/`1205`/`40001`. |
-
----
-
-## 5. Deployment Topology & CI Integration
-
-### Production Multi-Tenant Topology
-
-| Stage | Topology | Tenants & Isolation |
-|---|---|---|
-| **Stage 1 (Edge / Small Deployments)** | 1 standalone OBServer (`oceanbase/oceanbase-ce:4.3.5-lts`, `MODE=slim` or standalone) | Single user tenant (`lake_metadata` + `lake_mqtt` on 1 host) |
-| **Stage 2 (HA Production)** | 3 OBServers across 3 AZs (Paxos `RF=3`) | `lake_metadata` (`lake_stream` + `lake_broker` schemas) + `lake_mqtt` (`mqtt_kv`) with separate resource units so LOB compaction never stalls extent seals or ATG cold misses |
-| **Stage 3 (Large IoT Scale-Out)** | `N >= 3` OBServers across 3 AZs | Scale `lake_mqtt` unit count & range-partition `mqtt_kv` by `/{cluster_id}\0{prefix}` across nodes; `lake_metadata` unchanged |
-
-`MemoryKvStore` remains available for hermetic fast unit/CI tests; `TikvStore` remains optional behind the `tikv` Cargo feature; `SqlKvStore` (`kv_backend = "sql"`) becomes the unified production default targeting the `lake_mqtt` tenant.
-
-### GitHub Actions CI Integration (`.github/workflows/rust.yml`)
-
-During active development, both `build` and `coverage` jobs run against **MySQL 8.4** (`shogo82148/actions-setup-mysql@v1`) for fast container startup and rapid CI feedback, while keeping all OceanBase MySQL-mode connector safeguards (`charset=utf8mb4`, percent-encoded `user@tenant` URLs, `statement_cache_capacity(32)`, `.persistent(false)` on dynamic `QueryBuilder` SQL, and portable DDL) active so OceanBase CE `>= 4.3.3` remains a drop-in metadata backend for staging and production.
-
----
-
-## 6. Validation Checklist Before Production Cutover
-
-1. **Connector & Migration Smoke (`>= 4.3.5-lts`):** Boot `StreamManager` and `lake-broker` migrations against OceanBase `test`/`lake_metadata` tenant; confirm `GET_LOCK` returns `1` under concurrent startups, `charset=utf8mb4` decodes all `VARCHAR` columns cleanly, and `broker_binding`'s `topic_filter(255)` unique prefix index works as expected.
-2. **ATG Generalization & Ordering:** Verify `default_auto_increment_mode = 'order'` on `lake_metadata`; run multi-broker `atg_generalization_bounds_streams_across_two_brokers` under `READ COMMITTED` and verify zero split topics and clean deadlock retry handling.
-3. **Versioned CAS `SqlKvStore` Correctness:**
-   - Run concurrent first-time `CONNECT` conflict tests verifying two brokers racing on an absent `sess/lease/{client_id}` produce one success (`epoch = 1`) and one `KvError::Conflict` (`1062`), never dual `epoch = 1`.
-   - Run full `tests/mqtt` suite against `SqlKvStore` (cross-node takeover, wildcard retained with `> 32 KiB` / `> 64 KiB` chunked payloads, delayed & dead-broker wills, `sess/fmin` filter floors, cursor prefix scans).
-4. **Key Bounds & Partition Ordering:** Verify keys `> 16,000` bytes are rejected with `KvError::InvalidArgument`, and verify range-partitioned `mqtt_kv` returns keys in strict lexicographic order across `/{cluster_id}\0` prefixes without hash-partition scatter.
-
----
-
-## 7. Sources
-
-- LakeStream codebase: [`components/stream-manager/migrations/V1__initial_schema.sql`](../components/stream-manager/migrations/V1__initial_schema.sql), [`components/stream-manager/src/metadata.rs`](../components/stream-manager/src/metadata.rs), [`components/broker-core/migrations/V1__broker_initial_schema.sql`](../components/broker-core/migrations/V1__broker_initial_schema.sql), [`components/broker-core/src/metadata.rs`](../components/broker-core/src/metadata.rs), [`components/broker-core/src/atg.rs`](../components/broker-core/src/atg.rs), [`components/kv-store`](../components/kv-store), [`components/protocol-mqtt/src/keys.rs`](../components/protocol-mqtt/src/keys.rs), [`components/protocol-mqtt/src/session/lifecycle.rs`](../components/protocol-mqtt/src/session/lifecycle.rs).
-- OceanBase 4.3.5 LTS / 4.6.0 specifications: product limits (`1.5 MB` row, `16 KB` primary key, `MEDIUMBLOB`/`LONGBLOB`), `ob_default_lob_inrow_threshold`, `SELECT ... FOR UPDATE`, `GET_LOCK` (`>= 4.3.3`, unsupported in 4.2.2), default `READ-COMMITTED` isolation, default `order` auto-increment mode (`>= 4.0`), and OUTROW LOB scan improvements (`>= 4.3.2`).
+1. **Dependencies & Config (`config-and-deps`):**
+   - Add `openraft`, `openraft-rt-tokio`, and `rocksdb` to workspace `Cargo.toml` and `components/stream-manager/Cargo.toml` (reusing workspace `flatbuffers` and `serde_json`).
+   - Extend `StreamManagerConfig` in [`components/common/src/config.rs`](../../components/common/src/config.rs) and [`conf/stream-manager.toml`](../../conf/stream-manager.toml) with `metadata_backend` and `raft_*` fields.
+2. **Multiplexed Server & Single-Session EN Client (`multiplexed-server-and-en-client`):**
+   - Add `.multiplexed(true)` concurrent connection serving in [`components/server/src/handler.rs`](../../components/server/src/handler.rs).
+   - Refactor [`components/extent-node/src/stream_manager_client.rs`](../../components/extent-node/src/stream_manager_client.rs) onto a single shared `Arc<StreamClient>` session for `Connect`, `Heartbeat`, `UpdateExtentImmutable`, `UpdateExtentFlushed`, `UpdateExtentProgressBatch`, `IsolateNode`, `HealReplica`, and `Disconnect`.
+3. **Metadata Facade & MySQL Refactor (`metadata-abstraction`):**
+   - Extract `metadata/types.rs`, move SQL modules into `metadata/mysql/` (`MySqlMetadataBackend`), add `peer_addr` to `stream_manager_leadership` in `V1__initial_schema.sql`, and expose the enum-dispatched `MetadataStore` facade + `StreamManager::metadata_store()`.
+4. **OpenRaft + RocksDB Storage (`raft-rocksdb-storage`):**
+   - Implement `metadata/raft/{types,schema,log_store,state_machine}.rs` covering `raft_metadata`, `sm_metadata`, all domain/secondary-index CFs, batched `WriteBatch` `apply()`, deterministic `StampedCommand` execution, `seek_timestamp_with_hook` snapshot isolation, and streaming zstd + CRC32 snapshots.
+5. **Internal Peer Transport & `SmRequestRouter` (`peer-network-and-router`):**
+   - Implement `peer/` TCP server & pooled client on `raft_port` (`ForwardFrame` + `RaftNetworkV2` with dedicated heartbeat/snapshot sockets + deterministic bootstrap) and wire `SmRequestRouter` in `StreamManager::start`.
+6. **Leadership Lifecycle, `SuspectRegistry` Simplification & Metrics (`leadership-and-simplifications`):**
+   - Integrate single-leader transitions with `heartbeat_checker` and async leader-entry `reconcile_on_startup`, simplify `SuspectRegistry`, add graceful Raft leadership transfer on shutdown, and expose Prometheus/OTLP metrics.
+7. **Verification (`tests-and-verification`):**
+   - Run `openraft::testing::log::Suite::test_all` and `openraft::testing::ApplicationSuite` against `RocksLogStore` and `RocksStateMachine`.
+   - Update [`components/extent-node/src/store/tests/shutdown_and_failover.rs`](../../components/extent-node/src/store/tests/shutdown_and_failover.rs) to assert single-socket multiplexing (`active_tcp_connections == 1`) with `< 50ms` lifecycle p99 latency under concurrent `UpdateExtentProgressBatch` load.
+   - Run parameterized backend conformance tests across both `MySqlMetadataBackend` and `RaftMetadataBackend`.
+   - Add `tests/raft_multi_sm_failover.rs` testing a 3-node Raft SM cluster + 3 ENs (zero MySQL) with clients and ENs pinned to Follower SMs, Leader kill/failover, RocksDB restart durability, and snapshot catch-up, plus full regression runs on existing MySQL integration suites.

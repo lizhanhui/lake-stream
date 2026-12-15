@@ -1,0 +1,394 @@
+//! Conformance test suite for the OpenRaft + RocksDB `MetadataStore` backend
+//! (runs completely standalone without MySQL).
+
+use std::time::Duration;
+
+use common::config::{MetadataBackendKind, StreamManagerConfig};
+use common::errors::StorageError;
+use common::producer_state::ProducerStateUpdate;
+use common::types::{
+    Epoch, ExtentId, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeMetrics, NodeState,
+    Offset, StorageClass, TimestampType,
+};
+use stream_manager::StreamManager;
+use stream_manager::metadata::{ActivationState, EpochSealResult, TransitionKind};
+use tempfile::TempDir;
+
+async fn start_single_raft_sm() -> (StreamManager, TempDir) {
+    let dir = TempDir::new().expect("create tempdir");
+    let cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        metadata_backend: MetadataBackendKind::Raft,
+        raft_node_id: 1,
+        raft_data_dir: dir.path().to_string_lossy().to_string(),
+        heartbeat_check_interval_ms: 60_000, // don't race manual assertions
+        ..StreamManagerConfig::default()
+    };
+    let sm = StreamManager::start(cfg).await;
+    // Wait until single-node Raft elects itself leader.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if sm.metadata_store().get_leader().await.ok().flatten().is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "single-node Raft SM failed to elect leader"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (sm, dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
+    let (sm, _dir) = start_single_raft_sm().await;
+    let store = sm.metadata_store().clone();
+
+    // 1. Node registration, same-incarnation Draining preservation, revival, metrics, and describe_nodes.
+    store
+        .register_node_with_incarnation("en-1", "10.0.0.1:9801", 5000, "az-1", "pg-1", 100)
+        .await
+        .unwrap();
+    store
+        .register_node_with_incarnation("en-2", "10.0.0.2:9801", 5000, "az-2", "pg-1", 200)
+        .await
+        .unwrap();
+    assert_eq!(store.get_alive_nodes().await.unwrap().len(), 2);
+
+    let draining = store.mark_node_draining("en-2").await.unwrap();
+    assert_eq!(draining.state, NodeState::Draining);
+    assert!(store.is_node_draining("en-2").await.unwrap());
+    assert!(store.has_any_draining_node().await.unwrap());
+
+    // Reconnecting with same incarnation preserves Draining.
+    store
+        .register_node_with_incarnation("en-2", "10.0.0.2:9801", 5000, "az-2", "pg-1", 200)
+        .await
+        .unwrap();
+    assert!(store.is_node_draining("en-2").await.unwrap());
+
+    // Heartbeat preserves Draining and persists metrics.
+    let m2 = NodeMetrics {
+        available_memory_bytes: 8_000_000_000,
+        total_memory_bytes: 16_000_000_000,
+        appends_per_sec: 123,
+        active_extent_count: 4,
+        bytes_written_per_sec: 1_000_000,
+    };
+    store.heartbeat_and_persist_metrics("en-2", &m2).await.unwrap();
+    assert!(store.is_node_draining("en-2").await.unwrap());
+    let all_m = store.get_all_node_metrics().await.unwrap();
+    assert_eq!(all_m.get("en-2").unwrap().appends_per_sec, 123);
+
+    // Unisolate returns Draining -> Alive.
+    let revived = store.mark_node_alive_from_draining("en-2").await.unwrap();
+    assert_eq!(revived.state, NodeState::Alive);
+    assert!(!store.has_any_draining_node().await.unwrap());
+
+    // 2. Stream CRUD + duplicate name rejection.
+    let replicas = vec![
+        ("10.0.0.1:9801".to_string(), 0u8),
+        ("10.0.0.2:9801".to_string(), 1u8),
+    ];
+    let (sid, eid1) = store
+        .create_stream_with_initial_extent(
+            "conf-stream",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+            0,
+            &replicas,
+            Epoch(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eid1, ExtentId(1));
+
+    let dup = store
+        .create_stream_with_initial_extent(
+            "conf-stream",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+            0,
+            &replicas,
+            Epoch(1),
+        )
+        .await;
+    assert!(matches!(dup, Err(StorageError::StreamAlreadyExists { .. })));
+
+    let row = store.get_stream_by_name("conf-stream").await.unwrap().unwrap();
+    assert_eq!(row.stream_id, sid);
+    assert_eq!(row.replication_factor, 2);
+
+    // 3. Epoch transition dual-axis CAS: Allocated -> Registering -> RegisterFailed -> Registering -> Ready.
+    // Unready extent is hidden from client discovery.
+    assert!(store.describe_stream_extents(sid, 0).await.unwrap().is_empty());
+    assert!(!store.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+
+    let t1 = store.get_advance_transition(sid, Epoch(1)).await.unwrap().unwrap();
+    assert_eq!(t1.activation, ActivationState::Allocated);
+    let claimed = store.claim_activation(&t1, "sm-1").await.unwrap().unwrap();
+    assert_eq!(claimed.activation, ActivationState::Registering);
+    assert_eq!(claimed.register_attempts, 1);
+
+    // Stale CAS version must miss.
+    assert!(store.claim_activation(&t1, "sm-2").await.unwrap().is_none());
+
+    assert!(
+        store
+            .fail_activation(&claimed, "en unreachable", "reg_err", "sm-1")
+            .await
+            .unwrap()
+    );
+    let failed = store.get_advance_transition(sid, Epoch(1)).await.unwrap().unwrap();
+    assert_eq!(failed.activation, ActivationState::RegisterFailed);
+    let claimed2 = store.claim_activation(&failed, "sm-1").await.unwrap().unwrap();
+    assert!(store.mark_ready_if_current(&claimed2).await.unwrap());
+    assert!(store.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+
+    let events = store
+        .get_transition_events(sid, Epoch(1), TransitionKind::Advance, 10)
+        .await
+        .unwrap();
+    assert!(events.len() >= 4);
+
+    // Now visible to discovery.
+    let visible = store.describe_stream_extents(sid, 0).await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].extent_id, 1);
+
+    // 4. Progress batch + autonomous rollover (`record_extent_sealed`) + `record_extent_flushed` causal checks.
+    store
+        .record_extent_progress_batch(&[ExtentProgressEntry {
+            stream_id: sid,
+            epoch: Epoch(1),
+            extent_id: ExtentId(1),
+            current_offset: Offset(42),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_mutable_extent(sid).await.unwrap().unwrap().end_offset,
+        42
+    );
+
+    // Flushing a Mutable extent must be rejected.
+    assert!(
+        !store
+            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 42, Some("k1"), 1000, 2000)
+            .await
+            .unwrap()
+    );
+
+    // Rollover Extent 1 [0..100) -> Extent 2 [100..100).
+    assert!(
+        store
+            .record_extent_sealed(
+                sid,
+                Epoch(1),
+                ExtentId(1),
+                0,
+                100,
+                1000,
+                2000,
+                ExtentId(2),
+                None,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Mismatched end_offset on flush must be rejected.
+    assert!(
+        !store
+            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 99, Some("k1"), 1000, 2000)
+            .await
+            .unwrap()
+    );
+    // Exact flush succeeds and is idempotent.
+    assert!(
+        store
+            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 100, Some("s3://b/e1"), 1000, 2000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 100, Some("s3://b/e1"), 1000, 2000)
+            .await
+            .unwrap()
+    );
+
+    // 5. RB-002 repeatable-read snapshot isolation on `seek_timestamp_with_hook`.
+    let store_hook = store.clone();
+    let ts_res = store
+        .seek_timestamp_with_hook(sid, 3500, move || async move {
+            let applied = store_hook
+                .record_extent_sealed(
+                    sid,
+                    Epoch(1),
+                    ExtentId(2),
+                    100,
+                    200,
+                    3500,
+                    3500,
+                    ExtentId(3),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(applied);
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ts_res.exact_match, None);
+    assert_eq!(ts_res.extents.len(), 1);
+    assert_eq!(ts_res.extents[0].extent_id, 2);
+    assert_eq!(ts_res.extents[0].state, ExtentState::Mutable);
+
+    // Subsequent seek sees Sealed Extent 2 with exact_match shortcut.
+    let ts_after = store.seek_timestamp(sid, 3500).await.unwrap().unwrap();
+    assert_eq!(ts_after.exact_match, Some((Offset(100), Some(3500))));
+    assert_eq!(ts_after.extents[0].extent_id, 2);
+    assert_eq!(ts_after.extents[0].state, ExtentState::Immutable);
+
+    // 6. `bump_epoch_and_seal_allocate` + `bump_epoch_if_unready` + Phase 2 completion.
+    let bump = store
+        .bump_epoch_and_seal_allocate(
+            sid,
+            Epoch(1),
+            ExtentId(3),
+            250,
+            4000,
+            5000,
+            &replicas,
+            &[],
+            &ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    let (new_epoch, new_eid) = match bump {
+        EpochSealResult::Sealed {
+            new_epoch,
+            new_extent_id,
+            effective_end_offset,
+            ..
+        } => {
+            assert_eq!(effective_end_offset, 250);
+            (new_epoch, new_extent_id)
+        }
+        other => panic!("expected Sealed, got {other:?}"),
+    };
+    assert_eq!(new_epoch, Epoch(2));
+    assert!(new_eid.0 >= 4);
+
+    // Stale epoch bump returns EpochAlreadyAdvanced.
+    let stale = store
+        .bump_epoch_and_seal_allocate(
+            sid,
+            Epoch(1),
+            ExtentId(3),
+            250,
+            0,
+            0,
+            &replicas,
+            &[],
+            &ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale,
+        EpochSealResult::EpochAlreadyAdvanced {
+            current_epoch: Epoch(2),
+            ..
+        }
+    ));
+
+    // Pending Phase 2 exists for Extent 3.
+    let pending_p2 = store.get_commit_pending_extents().await.unwrap();
+    assert_eq!(pending_p2.len(), 1);
+    assert_eq!(pending_p2[0].extent_id, ExtentId(3));
+
+    // Replace unready Epoch 2 with Epoch 3 via `bump_epoch_if_unready`.
+    let replaced = store
+        .bump_epoch_if_unready(sid, Epoch(2), new_eid, 250, &replicas)
+        .await
+        .unwrap();
+    let e3_eid = match replaced {
+        EpochSealResult::Sealed {
+            new_epoch: Epoch(3),
+            new_extent_id,
+            ..
+        } => new_extent_id,
+        other => panic!("expected Sealed epoch 3, got {other:?}"),
+    };
+
+    // Activate Epoch 3 and verify `bump_epoch_if_unready` now returns `ExtentAlreadyReady`.
+    store.mark_extent_primary_ready(sid, e3_eid).await.unwrap();
+    let already_ready = store
+        .bump_epoch_if_unready(sid, Epoch(3), e3_eid, 250, &replicas)
+        .await
+        .unwrap();
+    assert!(matches!(already_ready, EpochSealResult::ExtentAlreadyReady));
+
+    // Complete Phase 2 for Extent 3 (from Epoch 2) and new_eid (from Epoch 3).
+    assert!(store.complete_phase2_for_extent(sid, ExtentId(3)).await.unwrap());
+    assert!(store.complete_phase2_for_extent(sid, new_eid).await.unwrap());
+    assert!(store.get_commit_pending_extents().await.unwrap().is_empty());
+
+    // 7. `seal_epoch_only` + `get_streams_without_mutable_extent` + SealedOnly EOF seek.
+    let sealed_only = store
+        .seal_epoch_only(
+            sid,
+            Epoch(3),
+            e3_eid,
+            260,
+            6000,
+            6000,
+            &[],
+            &ProducerStateUpdate::Preserve,
+        )
+        .await
+        .unwrap();
+    assert!(sealed_only.is_some());
+    assert!(store.has_seal_only_transition(sid, Epoch(3)).await.unwrap());
+    let without_mut = store.get_streams_without_mutable_extent().await.unwrap();
+    assert_eq!(without_mut.len(), 1);
+    assert!(without_mut[0].epoch_sealed);
+
+    let eof_seek = store.seek_extent(sid, 260).await.unwrap().unwrap();
+    assert_eq!(eof_seek.end_offset, 260);
+
+    // 8. Inventory, drain safety, describe_nodes, and retention GC.
+    let inv = store.get_inventory_metrics().await.unwrap();
+    assert_eq!(inv.nodes_alive, 2);
+    assert_eq!(inv.streams_total, 1);
+
+    let drain = store.get_cluster_drain_safety(None).await.unwrap();
+    assert!(drain.is_safe());
+
+    let node_details = store.describe_nodes(None).await.unwrap();
+    assert_eq!(node_details.len(), 2);
+
+    // Sleep 2s and prune Flushed prefix with retention_secs = 1.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gc = store.prune_expired_metadata(1, 100).await.unwrap();
+    assert_eq!(gc.extents_pruned, 1, "only contiguous flushed Extent 1 should prune");
+    assert_eq!(gc.streams_trimmed, 1);
+    assert_eq!(store.get_stream(sid).await.unwrap().unwrap().trim_offset, 100);
+    // Seeking below trim_offset returns None.
+    assert!(store.seek_extent(sid, 50).await.unwrap().is_none());
+
+    // Delete stream cleans up inventory.
+    store.delete_stream(sid).await.unwrap();
+    assert_eq!(store.get_inventory_metrics().await.unwrap().streams_total, 0);
+
+    sm.stop().await;
+}

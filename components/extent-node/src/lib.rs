@@ -309,8 +309,7 @@ impl ExtentNode {
             store.set_urgent_heal_tx(urgent_heal_tx);
 
             let heal_store = Arc::clone(&store);
-            let heal_sm_addrs = config.stream_manager_addrs.clone();
-            let heal_connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+            let heal_sm_session = stream_manager_client.session();
             let heal_rpc_timeout =
                 Duration::from_millis(config.request_timeout_ms).max(Duration::from_secs(2));
             let heal_grace = Duration::from_secs(config.secondary_heal_grace_secs);
@@ -416,21 +415,20 @@ impl ExtentNode {
 
                     let futs = to_dispatch.into_iter().map(|(stream_id, epoch, stalled_addrs)| {
                         let heal_store = Arc::clone(&heal_store);
-                        let heal_sm_addrs = heal_sm_addrs.clone();
+                        let heal_sm_session = Arc::clone(&heal_sm_session);
                         async move {
                             heal_store
                                 .metrics
                                 .secondary_heals_triggered_total
                                 .fetch_add(1, Ordering::Relaxed);
-                            let outcome = StreamManagerClient::heal_replica_via_addrs(
-                                &heal_sm_addrs,
-                                heal_connect_timeout,
-                                stream_id,
-                                epoch,
-                                stalled_addrs.clone(),
-                                heal_rpc_timeout,
-                            )
-                            .await;
+                            let outcome = heal_sm_session
+                                .heal_replica(
+                                    stream_id,
+                                    epoch,
+                                    stalled_addrs.clone(),
+                                    heal_rpc_timeout,
+                                )
+                                .await;
                             (stream_id, epoch, stalled_addrs, outcome)
                         }
                     });
