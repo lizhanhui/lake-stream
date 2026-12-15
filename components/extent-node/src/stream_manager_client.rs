@@ -134,7 +134,9 @@ impl SmSession {
                 );
                 match client.send_frame(connect_frame).await {
                     Ok(resp) if resp.opcode() == Opcode::Connect && !resp.is_error_response() => {
-                        info!("registered with StreamManager at {addr} (single multiplexed session)");
+                        info!(
+                            "registered with StreamManager at {addr} (single multiplexed session)"
+                        );
                     }
                     Ok(resp) => {
                         let msg = format!(

@@ -13,7 +13,7 @@ ARG TARGETARCH
 
 # Install flatc (exact version matching flatbuffers crate in Cargo.toml) and build deps.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl unzip pkg-config libssl-dev \
+        ca-certificates curl unzip pkg-config libssl-dev clang libclang-dev \
     && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
         curl -fsSL "https://github.com/google/flatbuffers/releases/download/v${FLATC_VERSION}/Linux.flatc.binary.g++-13.zip" -o /tmp/flatc.zip \
         && unzip -o /tmp/flatc.zip -d /usr/local/bin \

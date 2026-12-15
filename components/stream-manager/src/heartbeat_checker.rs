@@ -152,10 +152,12 @@ pub async fn run_heartbeat_checker(
 
         if became_leader {
             sm_store.on_became_leader();
-            let reconcile_sm = Arc::clone(&sm_store);
-            tokio::spawn(async move {
-                reconcile_sm.reconcile_on_startup().await;
-            });
+            if store.is_raft() {
+                let reconcile_sm = Arc::clone(&sm_store);
+                tokio::spawn(async move {
+                    reconcile_sm.reconcile_on_startup().await;
+                });
+            }
         }
 
         // Refresh cached cluster inventory for non-blocking OTLP metrics export.
@@ -178,9 +180,7 @@ pub async fn run_heartbeat_checker(
             {
                 Ok((dead_count, recovered_count, repaired_count, still_leader)) => {
                     if !still_leader {
-                        warn!(
-                            "lost SM leadership mid-failover pass; aborting remaining work"
-                        );
+                        warn!("lost SM leadership mid-failover pass; aborting remaining work");
                         is_leader = false;
                         is_leader_flag.store(false, Ordering::Release);
                         metrics.set_leader(false);
@@ -250,10 +250,8 @@ pub async fn run_heartbeat_checker(
                         std::future::pending::<()>().await;
                     }
                     let m = rx.borrow_watched().clone();
-                    metrics.set_raft_state(
-                        m.current_term,
-                        m.last_applied.map_or(0, |id| id.index()),
-                    );
+                    metrics
+                        .set_raft_state(m.current_term, m.last_applied.map_or(0, |id| id.index()));
                     let now_leader = m.current_leader == Some(*my_id);
                     if now_leader != is_leader {
                         break;

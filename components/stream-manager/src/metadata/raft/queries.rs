@@ -11,14 +11,13 @@ use rocksdb::{DB, Direction, IteratorMode, Snapshot};
 
 use super::schema::{
     CF_EXTENTS, CF_HOT_EXTENTS, CF_NODE_METRICS, CF_NODES, CF_REPLICAS, CF_SM_METADATA,
-    CF_STREAM_NAMES, CF_STREAMS, CF_TRANSITION_EVENTS, CF_TRANSITIONS,
-    CF_TRANSITIONS_NON_TERMINAL, ExtentRecord, HotExtentRecord, KEY_SM_INVENTORY,
-    NodeMetricsRecord, NodeRecord, ReplicaRecord, StreamRecord, TransitionEventRecord,
-    TransitionRecord, cf, decode_inventory, decode_stream_id_bytes,
-    decode_transition_non_terminal_key, extent_key, extent_stream_prefix,
+    CF_STREAM_NAMES, CF_STREAMS, CF_TRANSITION_EVENTS, CF_TRANSITIONS, CF_TRANSITIONS_NON_TERMINAL,
+    ExtentRecord, HotExtentRecord, KEY_SM_INVENTORY, NodeMetricsRecord, NodeRecord, ReplicaRecord,
+    StreamRecord, TransitionEventRecord, TransitionRecord, cf, decode_inventory,
+    decode_stream_id_bytes, decode_transition_non_terminal_key, extent_key, extent_stream_prefix,
     hot_extent_state_prefix, hot_extent_state_stream_prefix, prefix_upper_bound,
-    replica_epoch_prefix, stream_key, transition_event_prefix,
-    transition_key, transition_stream_prefix,
+    replica_epoch_prefix, stream_key, transition_event_prefix, transition_key,
+    transition_stream_prefix,
 };
 use crate::metadata::types::{
     ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochTransitionEventRow,
@@ -866,9 +865,7 @@ impl<'a> SnapReader<'a> {
                 .list_replicas_for_epoch(hot.stream_id, hot.epoch)?
                 .into_iter()
                 .any(|r| r.node_addr == node_addr);
-            if hosted
-                && let Some(ext) = self.get_extent_rec(hot.stream_id, hot.extent_id)?
-            {
+            if hosted && let Some(ext) = self.get_extent_rec(hot.stream_id, hot.extent_id)? {
                 out.push(ext.to_extent_row());
             }
         }
@@ -953,8 +950,7 @@ impl<'a> SnapReader<'a> {
             .into_iter()
             .rev()
             .find(|e| {
-                e.epoch == epoch
-                    && matches!(e.state, ExtentState::Immutable | ExtentState::Flushed)
+                e.epoch == epoch && matches!(e.state, ExtentState::Immutable | ExtentState::Flushed)
             })
             .map(|e| e.to_extent_row()))
     }
@@ -1113,8 +1109,7 @@ impl<'a> SnapReader<'a> {
         let live_by_addr = self.live_nodes_by_addr()?;
         let mut replicas_by_epoch: HashMap<Epoch, Vec<ReplicaDetail>> = HashMap::new();
         for ext in &selected {
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                replicas_by_epoch.entry(ext.epoch)
+            if let std::collections::hash_map::Entry::Vacant(e) = replicas_by_epoch.entry(ext.epoch)
             {
                 let reps = self
                     .replicas_with_node_state_using(stream_id, ext.epoch, &live_by_addr)?
@@ -1537,7 +1532,9 @@ impl<'a> SnapReader<'a> {
                     && strictly_alive_primary
                     && (strictly_alive_copies - self_alive) >= quorum;
                 if !non_blocking {
-                    *blocking_secondary_counts.entry(n.node_id.clone()).or_insert(0) += 1;
+                    *blocking_secondary_counts
+                        .entry(n.node_id.clone())
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -1562,9 +1559,7 @@ impl<'a> SnapReader<'a> {
                     if n.state == NodeState::Alive {
                         strictly_alive_nodes.insert(n.node_id.clone(), n);
                     }
-                    let entry = matched_live
-                        .entry(n.node_id.clone())
-                        .or_insert((n, false));
+                    let entry = matched_live.entry(n.node_id.clone()).or_insert((n, false));
                     if r.role == 0 {
                         entry.1 = true;
                     }

@@ -392,7 +392,9 @@ async fn serve_connection_multiplexed<H: RequestHandler>(stream: TcpStream, hand
             }
             if let Err(e) = write_frames_vectored(&mut write_half, &mut header_buf, &pending).await
             {
-                error!("[peer={writer_peer} mode=multiplexed writer] failed to write responses: {e}");
+                error!(
+                    "[peer={writer_peer} mode=multiplexed writer] failed to write responses: {e}"
+                );
                 return;
             }
         }

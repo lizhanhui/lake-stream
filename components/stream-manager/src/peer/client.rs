@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use super::codec::{
-    encode_drain_safety_req, encode_forward_frame_req, encode_propose_cmd_req,
-    encode_raft_rpc_req, encode_snapshot_chunk_req,
+    encode_drain_safety_req, encode_forward_frame_req, encode_propose_cmd_req, encode_raft_rpc_req,
+    encode_snapshot_chunk_req,
 };
 use crate::metadata::DrainSafetyStatus;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
@@ -349,10 +349,7 @@ impl PeerClientPool {
             .build()
         })?;
         if resp.ok() {
-            let json = resp
-                .response_json()
-                .map(|v| v.bytes())
-                .unwrap_or_default();
+            let json = resp.response_json().map(|v| v.bytes()).unwrap_or_default();
             let decoded: RaftResponse = serde_json::from_slice(json).map_err(|e| {
                 InternalSnafu {
                     message: format!("decode ProposeCmdResp JSON: {e}"),
@@ -447,7 +444,10 @@ impl PeerClientPool {
                 .map(|v| v.bytes().to_vec())
                 .unwrap_or_default())
         } else {
-            Err(resp.error_msg().unwrap_or("remote raft rpc error").to_string())
+            Err(resp
+                .error_msg()
+                .unwrap_or("remote raft rpc error")
+                .to_string())
         }
     }
 

@@ -22,9 +22,9 @@ use super::codec::{
     encode_drain_safety_resp, encode_forward_frame_resp, encode_propose_cmd_resp,
     encode_raft_rpc_resp, encode_snapshot_chunk_resp,
 };
+use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
 use crate::metadata::raft::types::{RaftCommandData, SmRaft, SmRaftTypeConfig};
-use crate::metadata::raft::RaftMetadataBackend;
 
 /// Handler invoked by [`PeerServer`] for incoming SM-to-SM RPCs.
 pub trait PeerRpcHandler: Send + Sync + 'static {
@@ -189,9 +189,8 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
     match env.msg_type() {
         fb::PeerMsg::ForwardFrameReq => {
             let req = env.msg_as_forward_frame_req()?;
-            let raw = Bytes::copy_from_slice(
-                req.raw_frame().map(|v| v.bytes()).unwrap_or_default(),
-            );
+            let raw =
+                Bytes::copy_from_slice(req.raw_frame().map(|v| v.bytes()).unwrap_or_default());
             let resp = match handler.handle_forward_frame(req.hop_count(), raw).await {
                 Ok(resp_frame) => encode_forward_frame_resp(req_id, Some(&resp_frame), None, None),
                 Err(Ok(hint)) => encode_forward_frame_resp(req_id, None, Some(&hint), None),
@@ -228,12 +227,8 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
                         Some(&format!("serialize RaftResponse: {e}")),
                     ),
                 },
-                Err(Ok(hint)) => {
-                    encode_propose_cmd_resp(req_id, false, None, Some(&hint), 0, None)
-                }
-                Err(Err(msg)) => {
-                    encode_propose_cmd_resp(req_id, false, None, None, 0, Some(&msg))
-                }
+                Err(Ok(hint)) => encode_propose_cmd_resp(req_id, false, None, Some(&hint), 0, None),
+                Err(Err(msg)) => encode_propose_cmd_resp(req_id, false, None, None, 0, Some(&msg)),
             };
             Some(resp)
         }
@@ -316,8 +311,8 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
 async fn dispatch_raft_rpc(raft: &SmRaft, kind: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
     match kind {
         RAFT_RPC_APPEND_ENTRIES => {
-            let rpc: AppendEntriesRequest<SmRaftTypeConfig> =
-                serde_json::from_slice(payload).map_err(|e| format!("decode AppendEntries: {e}"))?;
+            let rpc: AppendEntriesRequest<SmRaftTypeConfig> = serde_json::from_slice(payload)
+                .map_err(|e| format!("decode AppendEntries: {e}"))?;
             let res = raft
                 .append_entries(rpc)
                 .await
@@ -344,9 +339,8 @@ async fn dispatch_raft_rpc(raft: &SmRaft, kind: u8, payload: &[u8]) -> Result<Ve
             serde_json::to_vec(&res).map_err(|e| format!("encode PreVoteResponse: {e}"))
         }
         RAFT_RPC_TRANSFER_LEADER => {
-            let rpc: TransferLeaderRequest<SmRaftTypeConfig> =
-                serde_json::from_slice(payload)
-                    .map_err(|e| format!("decode TransferLeader: {e}"))?;
+            let rpc: TransferLeaderRequest<SmRaftTypeConfig> = serde_json::from_slice(payload)
+                .map_err(|e| format!("decode TransferLeader: {e}"))?;
             let resp = raft
                 .handle_transfer_leader(rpc)
                 .await

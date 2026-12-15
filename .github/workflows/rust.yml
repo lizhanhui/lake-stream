@@ -23,8 +23,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-    - name: Install flatc
+    - name: Install build dependencies (flatc, libclang-dev)
       run: |
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
         curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
         sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
         sudo chmod +x /usr/local/bin/flatc
@@ -69,8 +70,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-    - name: Install flatc
+    - name: Install build dependencies (flatc, libclang-dev)
       run: |
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
         curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
         sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
         sudo chmod +x /usr/local/bin/flatc
@@ -113,8 +115,9 @@ jobs:
     - uses: actions/checkout@v7
       with:
         submodules: true
-    - name: Install flatc
+    - name: Install build dependencies (flatc, libclang-dev)
       run: |
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
         curl -sSL https://github.com/google/flatbuffers/releases/download/v25.2.10/Linux.flatc.binary.g++-13.zip -o /tmp/flatc.zip
         sudo unzip -o /tmp/flatc.zip -d /usr/local/bin
         sudo chmod +x /usr/local/bin/flatc
