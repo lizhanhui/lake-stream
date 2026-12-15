@@ -120,26 +120,39 @@ impl SmRequestRouter {
             Ok(None) => {
                 // Lease is currently vacant (e.g. startup or immediately after leader stop):
                 // acquire immediately so requests don't wait for the next heartbeat tick.
-                if store
+                match store
                     .try_acquire_leadership_with_peer(
                         &self.node_id,
                         &self.self_peer_addr,
                         self.lease_duration_secs,
                     )
                     .await
-                    .unwrap_or(false)
                 {
-                    self.is_mysql_leader.store(true, Ordering::Release);
-                    self.sm_store.heartbeat_wake().notify_one();
-                    return Ok(None);
-                }
-                if let Ok(Some(ep)) = store.get_leader_endpoint().await {
-                    *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
-                    if ep.node_id != self.node_id && !ep.peer_addr.is_empty() {
-                        return Ok(Some(ep.peer_addr));
+                    Ok(true) => {
+                        self.is_mysql_leader.store(true, Ordering::Release);
+                        self.sm_store.heartbeat_wake().notify_one();
+                        Ok(None)
                     }
+                    Ok(false) => match store.get_leader_endpoint().await {
+                        Ok(Some(ep)) => {
+                            *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
+                            if ep.node_id == self.node_id
+                                || ep.peer_addr == self.self_peer_addr
+                                || ep.peer_addr.is_empty()
+                            {
+                                Ok(None)
+                            } else {
+                                Ok(Some(ep.peer_addr))
+                            }
+                        }
+                        Ok(None) => Err(
+                            "MySQL leadership lease is contested/unavailable; retry request"
+                                .to_string(),
+                        ),
+                        Err(e) => Err(format!("re-query MySQL leader endpoint: {e}")),
+                    },
+                    Err(e) => Err(format!("acquire MySQL leadership lease: {e}")),
                 }
-                Ok(None)
             }
             Err(e) => Err(format!("lookup MySQL leader endpoint: {e}")),
         }
@@ -151,7 +164,13 @@ impl SmRequestRouter {
         mut target_peer_addr: String,
     ) -> Result<Frame, String> {
         let raw_req = Self::encode_frame(frame)?;
-        let timeout = self.request_timeout.max(Duration::from_secs(2));
+        let min_timeout = match frame.opcode() {
+            common::types::Opcode::IsolateNode | common::types::Opcode::DeleteStream => {
+                Duration::from_secs(12)
+            }
+            _ => Duration::from_secs(2),
+        };
+        let timeout = self.request_timeout.max(min_timeout);
 
         for hop in 1..=MAX_FORWARD_HOPS {
             if target_peer_addr == self.self_peer_addr {

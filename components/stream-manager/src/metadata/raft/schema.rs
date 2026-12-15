@@ -70,6 +70,7 @@ pub const ALL_CFS: &[&str] = &[
 pub const KEY_RAFT_VOTE: &[u8] = b"vote";
 pub const KEY_RAFT_COMMITTED: &[u8] = b"committed";
 pub const KEY_RAFT_LAST_PURGED: &[u8] = b"last_purged";
+pub const KEY_SM_INSTALLING_SNAPSHOT: &[u8] = b"installing_snapshot";
 
 pub const KEY_SM_LAST_APPLIED: &[u8] = b"last_applied";
 pub const KEY_SM_LAST_MEMBERSHIP: &[u8] = b"last_membership";
@@ -472,7 +473,7 @@ impl StreamRecord {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtentRecord {
     pub stream_id: StreamId,
     pub extent_id: ExtentId,

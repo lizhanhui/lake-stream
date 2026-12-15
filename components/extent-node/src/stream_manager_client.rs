@@ -47,7 +47,7 @@ struct SessionState {
 
 /// Shared single-connection multiplexed session from an `ExtentNode` to one
 /// `StreamManager` peer.
-pub struct SmSession {
+pub struct StreamManagerSession {
     registration: NodeRegistration,
     stream_manager_addrs: Vec<String>,
     heartbeat_interval_ms: u32,
@@ -58,7 +58,7 @@ pub struct SmSession {
     state: tokio::sync::Mutex<SessionState>,
 }
 
-impl SmSession {
+impl StreamManagerSession {
     pub(super) fn alloc_request_id(&self) -> u32 {
         loop {
             let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -185,30 +185,26 @@ impl SmSession {
         }
     }
 
-    /// Send a request frame on the shared session with an explicit timeout.
+    /// Send a request frame on the shared session with an explicit per-call
+    /// timeout (bypassing `StreamClient`'s shorter default `request_timeout`).
+    ///
+    /// Always invalidates the session if the underlying TCP connection closed;
+    /// invalidates on response timeout only when `invalidate_on_timeout` is true
+    /// so low-priority slow batches never abort concurrent lifecycle RPCs.
     pub(super) async fn send_request_with_timeout(
         &self,
         frame: Frame,
         timeout: Duration,
-    ) -> Result<(Frame, String), StorageError> {
+        invalidate_on_timeout: bool,
+    ) -> Result<(Arc<StreamClient>, Frame, String), StorageError> {
         let (client, addr) = self.get_or_connect().await?;
-        let res = tokio::time::timeout(timeout, client.send_frame(frame)).await;
-        match res {
-            Ok(Ok(resp)) => Ok((resp, addr)),
-            Ok(Err(e)) => {
-                if matches!(e, StorageError::Network { .. }) || client.is_closed() {
+        match client.send_frame_with_timeout(frame, timeout).await {
+            Ok(resp) => Ok((client, resp, addr)),
+            Err(e) => {
+                if client.is_closed() || invalidate_on_timeout {
                     self.invalidate(&client).await;
                 }
                 Err(e)
-            }
-            Err(_) => {
-                if client.is_closed() {
-                    self.invalidate(&client).await;
-                }
-                Err(InternalSnafu {
-                    message: format!("timeout waiting for response from StreamManager {addr}"),
-                }
-                .build())
             }
         }
     }
@@ -291,16 +287,20 @@ impl SmSession {
                 },
                 None,
             );
-            match self.send_request_with_timeout(req, remaining).await {
-                Ok((resp, addr)) => match resp.variable_header {
+            match self.send_request_with_timeout(req, remaining, true).await {
+                Ok((client, resp, addr)) => match resp.variable_header {
                     VariableHeader::HealReplicaResp {
                         new_epoch, action, ..
                     } => return Some((new_epoch, action)),
-                    VariableHeader::HealReplicaRespError { .. } => {
+                    VariableHeader::HealReplicaRespError { error_code, .. } => {
                         warn!(
-                            "heal_replica({stream_id}, {epoch}) rejected by SM {addr}: {}",
+                            "heal_replica({stream_id}, {epoch}) rejected by SM {addr} ({error_code:?}): {}",
                             resp.error_message()
                         );
+                        if error_code == common::types::ErrorCode::InternalError {
+                            self.invalidate(&client).await;
+                            continue;
+                        }
                         return None;
                     }
                     other => {
@@ -308,6 +308,7 @@ impl SmSession {
                             "heal_replica({stream_id}, {epoch}): unexpected response from SM {addr}: {:?}",
                             other.opcode()
                         );
+                        self.invalidate(&client).await;
                     }
                 },
                 Err(e) => {
@@ -322,7 +323,7 @@ impl SmSession {
 /// Manages the lifecycle of the single multiplexed StreamManager session and
 /// its heartbeat, extent lifecycle, and delta progress background tasks.
 pub struct StreamManagerClient {
-    session: Arc<SmSession>,
+    session: Arc<StreamManagerSession>,
     /// Dropping these senders signals the background tasks to shut down.
     _heartbeat_shutdown_tx: Option<oneshot::Sender<()>>,
     _update_shutdown_tx: Option<oneshot::Sender<()>>,
@@ -354,7 +355,7 @@ fn generate_incarnation_id() -> u64 {
 
 impl StreamManagerClient {
     /// Spawn background heartbeat, extent lifecycle, and progress tasks sharing
-    /// one multiplexed [`SmSession`] TCP connection.
+    /// one multiplexed [`StreamManagerSession`] TCP connection.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         store: Arc<ExtentNodeStore>,
@@ -381,7 +382,7 @@ impl StreamManagerClient {
             incarnation_id: generate_incarnation_id(),
         };
 
-        let session = Arc::new(SmSession {
+        let session = Arc::new(StreamManagerSession {
             registration,
             stream_manager_addrs,
             heartbeat_interval_ms,
@@ -450,7 +451,7 @@ impl StreamManagerClient {
 
     /// Return a cloneable handle to the shared multiplexed SM session (e.g. for
     /// proactive minority Secondary healing).
-    pub fn session(&self) -> Arc<SmSession> {
+    pub fn session(&self) -> Arc<StreamManagerSession> {
         Arc::clone(&self.session)
     }
 
@@ -481,8 +482,12 @@ impl StreamManagerClient {
                 },
                 None,
             );
-            match self.session.send_request_with_timeout(req, remaining).await {
-                Ok((resp, addr)) => match resp.variable_header {
+            match self
+                .session
+                .send_request_with_timeout(req, remaining, true)
+                .await
+            {
+                Ok((client, resp, addr)) => match resp.variable_header {
                     VariableHeader::IsolateNodeResp { result, .. } => {
                         info!(
                             "isolate_self({node_id}) succeeded via SM {addr}: sealed={}, failed={}, remaining_active={}, unflushed_s3={}, drain_safe={}",
@@ -494,11 +499,15 @@ impl StreamManagerClient {
                         );
                         return Some(result);
                     }
-                    VariableHeader::IsolateNodeRespError { .. } => {
+                    VariableHeader::IsolateNodeRespError { error_code, .. } => {
                         warn!(
-                            "isolate_self({node_id}) rejected by SM {addr}: {}",
+                            "isolate_self({node_id}) rejected by SM {addr} ({error_code:?}): {}",
                             resp.error_message()
                         );
+                        if error_code == common::types::ErrorCode::InternalError {
+                            self.session.invalidate(&client).await;
+                            continue;
+                        }
                         return None;
                     }
                     other => {
@@ -506,6 +515,7 @@ impl StreamManagerClient {
                             "isolate_self({node_id}): unexpected response from SM {addr}: {:?}",
                             other.opcode()
                         );
+                        self.session.invalidate(&client).await;
                     }
                 },
                 Err(e) => {

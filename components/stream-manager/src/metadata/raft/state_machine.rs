@@ -12,7 +12,10 @@ use parking_lot::RwLock;
 use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
 
 use super::apply::apply_stamped_command;
-use super::schema::{CF_SM_METADATA, KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, SM_DATA_CFS, cf};
+use super::schema::{
+    CF_RAFT_METADATA, CF_SM_METADATA, KEY_SM_INSTALLING_SNAPSHOT, KEY_SM_LAST_APPLIED,
+    KEY_SM_LAST_MEMBERSHIP, SM_DATA_CFS, cf,
+};
 use super::types::{RaftResponse, SmRaftTypeConfig};
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"LSSNAP01";
@@ -34,6 +37,28 @@ impl RocksStateMachine {
         snapshot_lock: Arc<RwLock<()>>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&snapshot_dir)?;
+        // If a previous process crashed mid-`install_snapshot`, replay the
+        // persisted verified snapshot idempotently before OpenRaft reads
+        // `applied_state()` so RocksDB is never left half-wiped.
+        if let Some(marker) = db
+            .get_cf(cf(&db, CF_RAFT_METADATA), KEY_SM_INSTALLING_SNAPSHOT)
+            .map_err(|e| io::Error::other(format!("read installing_snapshot marker: {e}")))?
+        {
+            let marker_name = String::from_utf8_lossy(&marker).trim().to_string();
+            let snap_path = if !marker_name.is_empty() && snapshot_dir.join(&marker_name).exists() {
+                snapshot_dir.join(&marker_name)
+            } else {
+                let current_name = fs::read_to_string(snapshot_dir.join(CURRENT_POINTER_FILE))?
+                    .trim()
+                    .to_string();
+                snapshot_dir.join(current_name)
+            };
+            log::warn!(
+                "recovering interrupted Raft install_snapshot from {}",
+                snap_path.display()
+            );
+            Self::apply_snapshot_file_to_db(&db, &snap_path, None, &snapshot_lock)?;
+        }
         Ok(Self {
             db,
             snapshot_dir,
@@ -43,6 +68,167 @@ impl RocksStateMachine {
 
     pub fn snapshot_dir(&self) -> &Path {
         &self.snapshot_dir
+    }
+
+    fn sync_write_opts() -> WriteOptions {
+        let mut opts = WriteOptions::default();
+        opts.set_sync(true);
+        opts
+    }
+
+    fn prune_old_snapshots(snapshot_dir: &Path, keep_filename: &str) {
+        let Ok(entries) = fs::read_dir(snapshot_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str != keep_filename
+                && name_str.starts_with("snap-")
+                && name_str.ends_with(".snap")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Idempotently replace all `SM_DATA_CFS` with the contents of a verified
+    /// snapshot file on disk, bracketed by a synced `KEY_SM_INSTALLING_SNAPSHOT`
+    /// marker in `CF_RAFT_METADATA` so crashes mid-install recover cleanly on boot.
+    fn apply_snapshot_file_to_db(
+        db: &DB,
+        snapshot_path: &Path,
+        expected_meta: Option<&SnapshotMetaOf<SmRaftTypeConfig>>,
+        snapshot_lock: &RwLock<()>,
+    ) -> io::Result<()> {
+        let (file_meta, payload_offset) = Self::read_snapshot_header_and_verify(snapshot_path)?;
+        if let Some(expected) = expected_meta
+            && &file_meta != expected
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot metadata mismatch",
+            ));
+        }
+
+        let total_len = fs::metadata(snapshot_path)?.len();
+        let compressed_len = total_len
+            .checked_sub(payload_offset + 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated snapshot"))?;
+
+        let snap_name = snapshot_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let raft_meta_cf = cf(db, CF_RAFT_METADATA);
+        db.put_cf_opt(
+            raft_meta_cf,
+            KEY_SM_INSTALLING_SNAPSHOT,
+            snap_name.as_bytes(),
+            &Self::sync_write_opts(),
+        )
+        .map_err(|e| io::Error::other(format!("write installing_snapshot marker: {e}")))?;
+
+        // Hold exclusive snapshot_lock while replacing all SM CFs so readers never
+        // see half-installed state.
+        let _write_guard = snapshot_lock.write();
+        let mut no_sync = WriteOptions::default();
+        no_sync.set_sync(false);
+
+        // Clear every SM CF before loading snapshot records.
+        for cf_name in SM_DATA_CFS {
+            let handle = cf(db, cf_name);
+            let mut wb = WriteBatch::default();
+            let mut count = 0usize;
+            for item in db.iterator_cf(handle, IteratorMode::Start) {
+                let (k, _) =
+                    item.map_err(|e| io::Error::other(format!("clear cf {cf_name}: {e}")))?;
+                wb.delete_cf(handle, k);
+                count += 1;
+                if count >= 4096 {
+                    db.write_opt(wb, &no_sync)
+                        .map_err(|e| io::Error::other(format!("write clear {cf_name}: {e}")))?;
+                    wb = WriteBatch::default();
+                    count = 0;
+                }
+            }
+            if count > 0 {
+                db.write_opt(wb, &no_sync)
+                    .map_err(|e| io::Error::other(format!("write clear {cf_name}: {e}")))?;
+            }
+        }
+
+        // Stream decompressed entries into RocksDB in bounded batches.
+        let mut f = File::open(snapshot_path)?;
+        f.seek(SeekFrom::Start(payload_offset))?;
+        let limited = BufReader::with_capacity(64 * 1024, f.take(compressed_len));
+        let mut decoder = zstd::Decoder::new(limited)
+            .map_err(|e| io::Error::other(format!("init zstd decoder: {e}")))?;
+
+        let mut wb = WriteBatch::default();
+        let mut batch_count = 0usize;
+        let mut tag = [0u8; 1];
+        loop {
+            decoder.read_exact(&mut tag)?;
+            if tag[0] == SNAPSHOT_EOF_CF {
+                break;
+            }
+            let cf_idx = tag[0] as usize;
+            let cf_name = SM_DATA_CFS.get(cf_idx).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown cf_idx {cf_idx} in snapshot"),
+                )
+            })?;
+            let mut len_buf = [0u8; 4];
+            decoder.read_exact(&mut len_buf)?;
+            let klen = u32::from_be_bytes(len_buf) as usize;
+            let mut key = vec![0u8; klen];
+            decoder.read_exact(&mut key)?;
+
+            decoder.read_exact(&mut len_buf)?;
+            let vlen = u32::from_be_bytes(len_buf) as usize;
+            let mut val = vec![0u8; vlen];
+            decoder.read_exact(&mut val)?;
+
+            wb.put_cf(cf(db, cf_name), key, val);
+            batch_count += 1;
+            if batch_count >= 4096 {
+                db.write_opt(wb, &no_sync)
+                    .map_err(|e| io::Error::other(format!("install batch: {e}")))?;
+                wb = WriteBatch::default();
+                batch_count = 0;
+            }
+        }
+
+        // Ensure last_applied and last_membership match meta authoritatively.
+        let sm_cf = cf(db, CF_SM_METADATA);
+        match file_meta.last_log_id {
+            Some(log_id) => {
+                let bytes = serde_json::to_vec(&log_id)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                wb.put_cf(sm_cf, KEY_SM_LAST_APPLIED, bytes);
+            }
+            None => wb.delete_cf(sm_cf, KEY_SM_LAST_APPLIED),
+        }
+        let mem_bytes = serde_json::to_vec(&file_meta.last_membership)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        wb.put_cf(sm_cf, KEY_SM_LAST_MEMBERSHIP, mem_bytes);
+
+        db.write_opt(wb, &no_sync)
+            .map_err(|e| io::Error::other(format!("install final batch: {e}")))?;
+        db.flush_wal(true)
+            .map_err(|e| io::Error::other(format!("flush_wal install_snapshot: {e}")))?;
+
+        db.delete_cf_opt(
+            raft_meta_cf,
+            KEY_SM_INSTALLING_SNAPSHOT,
+            &Self::sync_write_opts(),
+        )
+        .map_err(|e| io::Error::other(format!("clear installing_snapshot marker: {e}")))?;
+        Ok(())
     }
 
     fn read_applied_and_membership(
@@ -255,6 +441,7 @@ impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
 
             fs::rename(&tmp_path, &final_path)?;
             Self::write_current_pointer(&snapshot_dir, &filename)?;
+            Self::prune_old_snapshots(&snapshot_dir, &filename);
             Ok((meta, final_path))
         })
         .await
@@ -385,14 +572,13 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
                 dst.sync_all()?;
             }
 
-            let (file_meta, payload_offset) =
-                match Self::read_snapshot_header_and_verify(&staged_path) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = fs::remove_file(&staged_path);
-                        return Err(e);
-                    }
-                };
+            let (file_meta, _) = match Self::read_snapshot_header_and_verify(&staged_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_file(&staged_path);
+                    return Err(e);
+                }
+            };
             if file_meta != expected_meta {
                 let _ = fs::remove_file(&staged_path);
                 return Err(io::Error::new(
@@ -401,104 +587,17 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
                 ));
             }
 
-            let total_len = fs::metadata(&staged_path)?.len();
-            let compressed_len = total_len
-                .checked_sub(payload_offset + 4)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated snapshot"))?;
-
-            // Hold exclusive snapshot_lock while replacing all SM CFs so readers never
-            // see half-installed state.
-            let _write_guard = snapshot_lock.write();
-            let mut no_sync = WriteOptions::default();
-            no_sync.set_sync(false);
-
-            // Clear every SM CF before loading snapshot records.
-            for cf_name in SM_DATA_CFS {
-                let handle = cf(&db, cf_name);
-                let mut wb = WriteBatch::default();
-                let mut count = 0usize;
-                for item in db.iterator_cf(handle, IteratorMode::Start) {
-                    let (k, _) =
-                        item.map_err(|e| io::Error::other(format!("clear cf {cf_name}: {e}")))?;
-                    wb.delete_cf(handle, k);
-                    count += 1;
-                    if count >= 4096 {
-                        db.write_opt(wb, &no_sync)
-                            .map_err(|e| io::Error::other(format!("write clear {cf_name}: {e}")))?;
-                        wb = WriteBatch::default();
-                        count = 0;
-                    }
-                }
-                if count > 0 {
-                    db.write_opt(wb, &no_sync)
-                        .map_err(|e| io::Error::other(format!("write clear {cf_name}: {e}")))?;
-                }
-            }
-
-            // Stream decompressed entries into RocksDB in bounded batches.
-            let mut f = File::open(&staged_path)?;
-            f.seek(SeekFrom::Start(payload_offset))?;
-            let limited = BufReader::with_capacity(64 * 1024, f.take(compressed_len));
-            let mut decoder = zstd::Decoder::new(limited)
-                .map_err(|e| io::Error::other(format!("init zstd decoder: {e}")))?;
-
-            let mut wb = WriteBatch::default();
-            let mut batch_count = 0usize;
-            let mut tag = [0u8; 1];
-            loop {
-                decoder.read_exact(&mut tag)?;
-                if tag[0] == SNAPSHOT_EOF_CF {
-                    break;
-                }
-                let cf_idx = tag[0] as usize;
-                let cf_name = SM_DATA_CFS.get(cf_idx).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unknown cf_idx {cf_idx} in snapshot"),
-                    )
-                })?;
-                let mut len_buf = [0u8; 4];
-                decoder.read_exact(&mut len_buf)?;
-                let klen = u32::from_be_bytes(len_buf) as usize;
-                let mut key = vec![0u8; klen];
-                decoder.read_exact(&mut key)?;
-
-                decoder.read_exact(&mut len_buf)?;
-                let vlen = u32::from_be_bytes(len_buf) as usize;
-                let mut val = vec![0u8; vlen];
-                decoder.read_exact(&mut val)?;
-
-                wb.put_cf(cf(&db, cf_name), key, val);
-                batch_count += 1;
-                if batch_count >= 4096 {
-                    db.write_opt(wb, &no_sync)
-                        .map_err(|e| io::Error::other(format!("install batch: {e}")))?;
-                    wb = WriteBatch::default();
-                    batch_count = 0;
-                }
-            }
-
-            // Ensure last_applied and last_membership match meta authoritatively.
-            let sm_cf = cf(&db, CF_SM_METADATA);
-            match expected_meta.last_log_id {
-                Some(log_id) => {
-                    let bytes = serde_json::to_vec(&log_id)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    wb.put_cf(sm_cf, KEY_SM_LAST_APPLIED, bytes);
-                }
-                None => wb.delete_cf(sm_cf, KEY_SM_LAST_APPLIED),
-            }
-            let mem_bytes = serde_json::to_vec(&expected_meta.last_membership)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            wb.put_cf(sm_cf, KEY_SM_LAST_MEMBERSHIP, mem_bytes);
-
-            db.write_opt(wb, &no_sync)
-                .map_err(|e| io::Error::other(format!("install final batch: {e}")))?;
-            db.flush_wal(true)
-                .map_err(|e| io::Error::other(format!("flush_wal install_snapshot: {e}")))?;
-
+            // Persist the verified snapshot file and CURRENT pointer BEFORE
+            // modifying RocksDB CFs so a crash mid-install replays cleanly on reboot.
             fs::rename(&staged_path, &final_path)?;
             Self::write_current_pointer(&snapshot_dir, &filename)?;
+            Self::apply_snapshot_file_to_db(
+                &db,
+                &final_path,
+                Some(&expected_meta),
+                &snapshot_lock,
+            )?;
+            Self::prune_old_snapshots(&snapshot_dir, &filename);
             Ok(())
         })
         .await
@@ -538,5 +637,102 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
             }
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+    use openraft::vote::RaftLeaderId;
+    use parking_lot::RwLock;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::metadata::raft::schema::{CF_STREAMS, open_rocksdb};
+
+    #[tokio::test]
+    async fn snapshot_prunes_old_files_and_recovers_interrupted_install() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = open_rocksdb(dir.path()).expect("open rocksdb");
+        let snap_dir = dir.path().join("snapshots");
+        let lock = Arc::new(RwLock::new(()));
+
+        // Seed dummy stream key + last_applied in RocksDB.
+        let sample_key = 42u32.to_be_bytes();
+        let sample_val = b"stream-42-payload";
+        db.put_cf(cf(&db, CF_STREAMS), sample_key, sample_val)
+            .unwrap();
+        let log_id: LogIdOf<SmRaftTypeConfig> = openraft::LogId::new(
+            openraft::impls::leader_id_std::LeaderId::<u64, u64>::new(1, 1).to_committed(),
+            10,
+        );
+        db.put_cf(
+            cf(&db, CF_SM_METADATA),
+            KEY_SM_LAST_APPLIED,
+            serde_json::to_vec(&log_id).unwrap(),
+        )
+        .unwrap();
+
+        let mut sm = RocksStateMachine::new(Arc::clone(&db), snap_dir.clone(), Arc::clone(&lock))
+            .expect("init sm");
+
+        // Build 3 consecutive snapshots and verify older `.snap` files are pruned.
+        for _ in 0..3 {
+            let _snap = sm.build_snapshot().await.expect("build snapshot");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let snap_files: Vec<_> = fs::read_dir(&snap_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("snap-") && n.ends_with(".snap"))
+            })
+            .collect();
+        assert_eq!(
+            snap_files.len(),
+            1,
+            "superseded snapshot files must be pruned, found {}",
+            snap_files.len()
+        );
+        let current_name = fs::read_to_string(snap_dir.join(CURRENT_POINTER_FILE))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Simulate crash mid-install_snapshot: marker set, SM CFs half-wiped.
+        db.put_cf(
+            cf(&db, CF_RAFT_METADATA),
+            KEY_SM_INSTALLING_SNAPSHOT,
+            current_name.as_bytes(),
+        )
+        .unwrap();
+        db.delete_cf(cf(&db, CF_STREAMS), sample_key).unwrap();
+        db.delete_cf(cf(&db, CF_SM_METADATA), KEY_SM_LAST_APPLIED)
+            .unwrap();
+
+        // Reopening RocksStateMachine must replay the snapshot and restore state.
+        let mut recovered =
+            RocksStateMachine::new(Arc::clone(&db), snap_dir.clone(), Arc::clone(&lock))
+                .expect("recover interrupted snapshot install");
+        assert!(
+            db.get_cf(cf(&db, CF_RAFT_METADATA), KEY_SM_INSTALLING_SNAPSHOT)
+                .unwrap()
+                .is_none(),
+            "recovery marker must be cleared after replay"
+        );
+        assert_eq!(
+            db.get_cf(cf(&db, CF_STREAMS), sample_key)
+                .unwrap()
+                .as_deref(),
+            Some(&sample_val[..]),
+            "CF_STREAMS must be restored from persisted snapshot"
+        );
+        let (applied, _) = recovered.applied_state().await.unwrap();
+        assert_eq!(applied, Some(log_id));
     }
 }

@@ -466,3 +466,179 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
 
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
+    let (sm, _dir) = start_single_raft_sm().await;
+    let store = sm.metadata_store().clone();
+
+    store
+        .register_node_with_incarnation("en-1", "10.0.0.1:9801", 5000, "az-1", "pg-1", 1)
+        .await
+        .unwrap();
+    let replicas = vec![("10.0.0.1:9801".to_string(), 0u8)];
+
+    let (sid, eid1) = store
+        .create_stream_with_initial_extent(
+            "rollback-and-batch-stream",
+            1,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+            0,
+            &replicas,
+            Epoch(1),
+        )
+        .await
+        .unwrap();
+    store.mark_extent_primary_ready(sid, eid1).await.unwrap();
+
+    // P2-4: Out-of-order duplicate progress entries in a single batch must keep max offset.
+    store
+        .record_extent_progress_batch(&[
+            ExtentProgressEntry {
+                stream_id: sid,
+                epoch: Epoch(1),
+                extent_id: eid1,
+                current_offset: Offset(50),
+            },
+            ExtentProgressEntry {
+                stream_id: sid,
+                epoch: Epoch(1),
+                extent_id: eid1,
+                current_offset: Offset(20),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_mutable_extent(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .end_offset,
+        50
+    );
+
+    // P2-4: Duplicate new extent_id in reconcile_extents must not double-count inventory.
+    let inv_before_rec = store.get_inventory_metrics().await.unwrap();
+    store
+        .reconcile_extents(
+            sid,
+            Epoch(1),
+            &[
+                (ExtentId(9), 50, 60, ExtentState::Immutable),
+                (ExtentId(9), 50, 65, ExtentState::Immutable),
+            ],
+        )
+        .await
+        .unwrap();
+    let inv_after_rec = store.get_inventory_metrics().await.unwrap();
+    assert_eq!(
+        inv_after_rec.extents_immutable,
+        inv_before_rec.extents_immutable + 1,
+        "duplicate extent_id in reconcile_extents must increment immutable inventory once"
+    );
+
+    // P2-1: Corrupt producer_state in bump_epoch_and_seal_allocate & seal_epoch_only
+    // must roll back completely (no sealed extents, no epoch bump, unchanged inventory).
+    let inv_before_err = store.get_inventory_metrics().await.unwrap();
+    let corrupt_ps =
+        ProducerStateUpdate::Replace(Some(bytes::Bytes::from_static(b"not-a-valid-ps-blob")));
+    assert!(
+        store
+            .bump_epoch_and_seal_allocate(
+                sid,
+                Epoch(1),
+                eid1,
+                50,
+                1000,
+                2000,
+                &replicas,
+                &[],
+                &corrupt_ps,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .seal_epoch_only(sid, Epoch(1), eid1, 50, 1000, 2000, &[], &corrupt_ps)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get_stream_epoch(sid).await.unwrap(), Epoch(1));
+    assert_eq!(
+        store
+            .get_mutable_extent(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .extent_id,
+        eid1
+    );
+    assert_eq!(
+        store.get_inventory_metrics().await.unwrap(),
+        inv_before_err,
+        "failed command must not mutate RocksDB inventory"
+    );
+    store.delete_stream(sid).await.unwrap();
+
+    // P2-2: 65 idle/SealedOnly streams with single Flushed anchor extents must NOT starve
+    // retention GC for streams 66..=70 that have prunable Flushed prefixes.
+    let mut prunable_sids = Vec::new();
+    for i in 1..=70u32 {
+        let (s, e1) = store
+            .create_stream_with_initial_extent(
+                &format!("gc-stream-{i}"),
+                1,
+                StorageClass::S3,
+                TimestampType::CreateTime,
+                ExtentPolicy::default(),
+                0,
+                &replicas,
+                Epoch(1),
+            )
+            .await
+            .unwrap();
+        let new_eid = if i <= 65 { ExtentId(0) } else { ExtentId(2) };
+        assert!(
+            store
+                .record_extent_sealed(s, Epoch(1), e1, 0, 100, 1000, 2000, new_eid, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_extent_flushed(
+                    s,
+                    Epoch(1),
+                    e1,
+                    0,
+                    100,
+                    Some(&format!("s3://b/gc-{i}")),
+                    1000,
+                    2000
+                )
+                .await
+                .unwrap()
+        );
+        if i > 65 {
+            prunable_sids.push(s);
+        }
+    }
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gc = store.prune_expired_metadata(1, 100).await.unwrap();
+    assert_eq!(
+        gc.extents_pruned, 5,
+        "all 5 prunable streams past 65 anchor-only streams must prune in one pass"
+    );
+    assert_eq!(gc.streams_trimmed, 5);
+    for s in prunable_sids {
+        assert_eq!(store.get_stream(s).await.unwrap().unwrap().trim_offset, 100);
+    }
+
+    sm.stop().await;
+}

@@ -326,6 +326,203 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
     let _ = srv_task.await;
 }
 
+/// P1-1 & P1-2 regression:
+/// 1. When connected to a partitioned Follower SM that keeps TCP open and returns
+///    `InternalError` frames, `StreamManagerSession` invalidates and fails over to a healthy SM.
+/// 2. `isolate_self` honors its caller-supplied timeout (> `rpc_request_timeout`)
+///    without being truncated by `StreamClient`'s shorter default timeout or dropping
+///    the shared multiplexed TCP socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_manager_session_fails_over_on_internal_error_and_honors_isolate_self_timeout() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct PartitionedSm {
+        hb_seen: Arc<AtomicUsize>,
+        iso_seen: Arc<AtomicUsize>,
+    }
+    impl RequestHandler for PartitionedSm {
+        async fn handle_frame(
+            &self,
+            frame: Frame,
+            _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
+        ) -> Option<Frame> {
+            match frame.variable_header {
+                VariableHeader::Connect { request_id, .. } => {
+                    Some(Frame::new(VariableHeader::ConnectAck { request_id }, None))
+                }
+                VariableHeader::Heartbeat { request_id, .. } => {
+                    self.hb_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::heartbeat_error(
+                        request_id,
+                        ErrorCode::InternalError,
+                        "partitioned follower: no raft leader",
+                    ))
+                }
+                VariableHeader::IsolateNode { request_id, .. } => {
+                    self.iso_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::isolate_node_resp_error(
+                        request_id,
+                        ErrorCode::InternalError,
+                        "partitioned follower: forward failed",
+                    ))
+                }
+                VariableHeader::Disconnect { request_id, .. } => Some(Frame::new(
+                    VariableHeader::DisconnectAck { request_id },
+                    None,
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    struct HealthySlowIsolateSm {
+        hb_seen: Arc<AtomicUsize>,
+        connect_seen: Arc<AtomicUsize>,
+    }
+    impl RequestHandler for HealthySlowIsolateSm {
+        async fn handle_frame(
+            &self,
+            frame: Frame,
+            _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
+        ) -> Option<Frame> {
+            match frame.variable_header {
+                VariableHeader::Connect { request_id, .. } => {
+                    self.connect_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::new(VariableHeader::ConnectAck { request_id }, None))
+                }
+                VariableHeader::Heartbeat { request_id, .. } => {
+                    self.hb_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::new(
+                        VariableHeader::HeartbeatAck { request_id },
+                        None,
+                    ))
+                }
+                VariableHeader::IsolateNode {
+                    request_id, target, ..
+                } => {
+                    // Exceeds default rpc_request_timeout (1000ms) while well within
+                    // isolate_self's 5s budget.
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
+                    Some(Frame::new(
+                        VariableHeader::IsolateNodeResp {
+                            request_id,
+                            result: common::types::IsolateNodeResult {
+                                node_id: target,
+                                addr: "127.0.0.1:9999".into(),
+                                state: common::types::NodeState::Draining,
+                                streams_sealed: 1,
+                                streams_failed: 0,
+                                streams_skipped: 0,
+                                streams_degraded: 0,
+                                streams_sealed_only: 0,
+                                remaining_active_extents: 0,
+                                unflushed_sealed_s3_extents: 0,
+                                at_risk_sealed_s3_extents: 0,
+                                drain_safe: true,
+                            },
+                        },
+                        None,
+                    ))
+                }
+                VariableHeader::Disconnect { request_id, .. } => Some(Frame::new(
+                    VariableHeader::DisconnectAck { request_id },
+                    None,
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm1_addr = l1.local_addr().unwrap().to_string();
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm2_addr = l2.local_addr().unwrap().to_string();
+    let (s1_tx, s1_rx) = tokio::sync::broadcast::channel(1);
+    let (s2_tx, s2_rx) = tokio::sync::broadcast::channel(1);
+
+    let sm1_hb = Arc::new(AtomicUsize::new(0));
+    let sm1_iso = Arc::new(AtomicUsize::new(0));
+    let sm2_hb = Arc::new(AtomicUsize::new(0));
+    let sm2_connect = Arc::new(AtomicUsize::new(0));
+    let sm2_conns = Arc::new(AtomicU64::new(0));
+
+    let sm1_handler = Arc::new(PartitionedSm {
+        hb_seen: Arc::clone(&sm1_hb),
+        iso_seen: Arc::clone(&sm1_iso),
+    });
+    let sm2_handler = Arc::new(HealthySlowIsolateSm {
+        hb_seen: Arc::clone(&sm2_hb),
+        connect_seen: Arc::clone(&sm2_connect),
+    });
+    let sm2_conns_srv = Arc::clone(&sm2_conns);
+
+    let t1 = tokio::spawn(async move {
+        server::Server::builder("partitioned-sm")
+            .listener(l1)
+            .handler(sm1_handler)
+            .multiplexed(true)
+            .shutdown(s1_rx)
+            .build()
+            .run()
+            .await;
+    });
+    let t2 = tokio::spawn(async move {
+        server::Server::builder("healthy-sm")
+            .listener(l2)
+            .handler(sm2_handler)
+            .multiplexed(true)
+            .active_connections(sm2_conns_srv)
+            .shutdown(s2_rx)
+            .build()
+            .run()
+            .await;
+    });
+
+    let store = Arc::new(ExtentNodeStore::new());
+    let (_tx, rx) = tokio::sync::mpsc::channel(16);
+    let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
+        store,
+        "en-failover".into(),
+        "127.0.0.1:9999".into(),
+        String::new(),
+        String::new(),
+        vec![sm1_addr, sm2_addr],
+        100,
+        Duration::from_millis(1000),
+        Duration::from_millis(1000),
+        rx,
+    );
+
+    // Wait for heartbeat on SM-1 to receive HeartbeatError and fail over to SM-2.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sm2_hb.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "StreamManagerSession failed to fail over from partitioned SM-1 (hb={}) to healthy SM-2",
+            sm1_hb.load(Ordering::Relaxed)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sm1_hb.load(Ordering::Relaxed) >= 1);
+
+    // isolate_self with 5s budget must succeed across SM-2's 1400ms delay (> 1000ms
+    // default rpc_request_timeout) without reconnecting.
+    let iso_res = sm_client
+        .isolate_self(Duration::from_secs(5))
+        .await
+        .expect("isolate_self must honor per-call timeout > default rpc_request_timeout");
+    assert!(iso_res.drain_safe);
+    assert_eq!(sm2_connect.load(Ordering::Relaxed), 1);
+    assert_eq!(sm2_conns.load(Ordering::Relaxed), 1);
+
+    sm_client.stop().await;
+    let _ = s1_tx.send(());
+    let _ = s2_tx.send(());
+    let _ = t1.await;
+    let _ = t2.await;
+}
+
 /// CARBON-012 (part 1): A delayed `ForwardChecksum` arriving on a Secondary after
 /// the target extent was already legitimately evicted (e.g., via `ForwardFlushed`
 /// or `cache_extents` LRU) must NOT falsely quarantine the healthy Secondary.

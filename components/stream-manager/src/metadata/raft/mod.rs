@@ -203,13 +203,27 @@ impl RaftMetadataBackend {
             return Ok(());
         }
 
+        let default_rpc_port = self_node
+            .rpc_addr
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .filter(|port| !port.is_empty());
         let mut members: BTreeMap<u64, SmPeerNode> = BTreeMap::new();
         for p in peers {
+            let rpc_addr = if !p.rpc_addr.is_empty() {
+                p.rpc_addr.clone()
+            } else if let (Some(port), Some((host, _))) =
+                (default_rpc_port, p.raft_addr.rsplit_once(':'))
+            {
+                format!("{host}:{port}")
+            } else {
+                p.raft_addr.clone()
+            };
             members.insert(
                 p.node_id,
                 SmPeerNode {
                     raft_addr: p.raft_addr.clone(),
-                    rpc_addr: p.rpc_addr.clone(),
+                    rpc_addr,
                 },
             );
         }
@@ -357,6 +371,12 @@ impl RaftMetadataBackend {
         &self,
         cmd: RaftCommandData,
     ) -> Result<RaftResponse, Result<String, String>> {
+        if let Ok(stamped) =
+            flatbuffers::root::<self::fb::lake_stream::sm_raft::StampedCommand>(&cmd.0)
+        {
+            self.last_stamped_ms
+                .fetch_max(stamped.now_ms(), Ordering::AcqRel);
+        }
         match self.raft.client_write(cmd).await {
             Ok(resp) => Ok(resp.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
@@ -487,17 +507,26 @@ impl RaftMetadataBackend {
             })
     }
 
-    /// Execute a linearizable read on the Leader (or local snapshot read when
-    /// called directly on a Follower in test harnesses).
+    /// Execute a strictly linearizable read on the Raft Leader using OpenRaft
+    /// `ReadPolicy::ReadIndex`, failing closed if leadership or quorum is lost.
     async fn read_linearizable<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&SnapReader<'_>) -> Result<T, StorageError> + Send + 'static,
         T: Send + 'static,
     {
-        if self.is_local_leader() {
-            let _ = self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await;
-        }
+        self.ensure_linearizable().await?;
         self.read_snap(f).await
+    }
+
+    /// Inspect a stream by name directly from this node's local RocksDB state
+    /// machine without requiring Raft leadership (used to observe follower
+    /// replication/snapshot catch-up).
+    pub async fn get_stream_by_name_local(
+        &self,
+        name: &str,
+    ) -> Result<Option<StreamRow>, StorageError> {
+        let name = name.to_string();
+        self.read_snap(move |r| r.get_stream_by_name(&name)).await
     }
 
     /// Readiness check for `/readyz`: healthy iff RocksDB is readable and a Raft

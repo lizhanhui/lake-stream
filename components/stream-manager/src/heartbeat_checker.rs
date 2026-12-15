@@ -89,7 +89,7 @@ pub async fn run_heartbeat_checker(
     use openraft::async_runtime::WatchReceiver;
 
     info!("heartbeat checker started, interval={check_interval:?}");
-    let mut is_leader = false;
+    let mut is_leader = is_leader_flag.load(Ordering::Acquire);
     let mut last_gc_at: Option<Instant> = None;
     let wake = sm_store.heartbeat_wake();
     let mut ticker = tokio::time::interval(check_interval);
@@ -152,12 +152,10 @@ pub async fn run_heartbeat_checker(
 
         if became_leader {
             sm_store.on_became_leader();
-            if store.is_raft() {
-                let reconcile_sm = Arc::clone(&sm_store);
-                tokio::spawn(async move {
-                    reconcile_sm.reconcile_on_startup().await;
-                });
-            }
+            let reconcile_sm = Arc::clone(&sm_store);
+            tokio::spawn(async move {
+                reconcile_sm.reconcile_on_startup().await;
+            });
         }
 
         // Refresh cached cluster inventory for non-blocking OTLP metrics export.

@@ -409,15 +409,17 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
     let restarted_sm = StreamManager::start(restarted_cfg).await;
 
     let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let restarted_raft = restarted_sm
+        .metadata_store()
+        .raft_backend()
+        .expect("restarted SM runs Raft backend");
     loop {
-        if let Ok(Some(s)) = restarted_sm
-            .metadata_store()
-            .get_stream_by_name("post-snapshot-stream")
+        if let Ok(Some(s)) = restarted_raft
+            .get_stream_by_name_local("post-snapshot-stream")
             .await
             && s.stream_id == post_snap_sid
-            && restarted_sm
-                .metadata_store()
-                .get_stream_by_name("raft-forwarded-stream")
+            && restarted_raft
+                .get_stream_by_name_local("raft-forwarded-stream")
                 .await
                 .ok()
                 .flatten()
@@ -435,12 +437,30 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         sleep(Duration::from_millis(100)).await;
     }
 
-    // Cleanup
+    // Cleanup ENs before testing P1-3 isolated-leader read fencing.
     for (_, en) in en_map {
         en.stop().await;
     }
-    restarted_sm.stop().await;
-    for (_, sm) in sms {
-        sm.stop().await;
+
+    // 8. P1-3: Verify linearizable reads fail closed when the Raft Leader loses quorum
+    //    (cannot serve stale local RocksDB reads after losing majority peers).
+    let mut all_sms = sms;
+    all_sms.push((stopped_node_id, restarted_sm));
+    let (cur_leader_pos, _) = wait_for_raft_leader(&all_sms, Duration::from_secs(5)).await;
+    let (_leader_id, isolated_leader) = all_sms.remove(cur_leader_pos);
+    for (_, follower_sm) in all_sms {
+        follower_sm.stop().await;
     }
+    let stale_read = tokio::time::timeout(
+        Duration::from_secs(5),
+        isolated_leader
+            .metadata_store()
+            .get_stream_by_name("post-snapshot-stream"),
+    )
+    .await;
+    assert!(
+        !matches!(stale_read, Ok(Ok(_))),
+        "isolated Raft Leader without quorum must fail closed on linearizable reads, got {stale_read:?}"
+    );
+    isolated_leader.stop().await;
 }
