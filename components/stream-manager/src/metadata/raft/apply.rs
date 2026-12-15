@@ -12,10 +12,9 @@ use super::schema::{
     CF_TRANSITIONS_NON_TERMINAL, CountersRecord, ExtentRecord, HotExtentRecord, KEY_SM_COUNTERS,
     KEY_SM_INVENTORY, NodeMetricsRecord, NodeRecord, ReplicaRecord, StreamRecord,
     TransitionEventRecord, TransitionRecord, cf, decode_gc_expiry_key, decode_inventory,
-    encode_inventory, extent_key, extent_stream_prefix, gc_expiry_key,
-    hot_extent_key, replica_epoch_prefix, replica_key, replica_stream_prefix, stream_key,
-    transition_event_key, transition_event_prefix, transition_key, transition_non_terminal_key,
-    transition_stream_prefix,
+    encode_inventory, extent_key, extent_stream_prefix, gc_expiry_key, hot_extent_key,
+    replica_epoch_prefix, replica_key, replica_stream_prefix, stream_key, transition_event_key,
+    transition_event_prefix, transition_key, transition_non_terminal_key, transition_stream_prefix,
 };
 use super::types::{
     EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire, NodeRowWire, RaftResponse,
@@ -111,8 +110,11 @@ impl<'a> ApplyCtx<'a> {
     }
 
     fn put_stream(&mut self, rec: &StreamRecord, is_new: bool) {
-        self.batch
-            .put_cf(cf(self.db, CF_STREAMS), stream_key(rec.stream_id), rec.encode());
+        self.batch.put_cf(
+            cf(self.db, CF_STREAMS),
+            stream_key(rec.stream_id),
+            rec.encode(),
+        );
         if is_new {
             self.batch.put_cf(
                 cf(self.db, CF_STREAM_NAMES),
@@ -223,7 +225,9 @@ impl<'a> ApplyCtx<'a> {
 
     fn get_all_nodes(&self) -> Result<Vec<NodeRecord>, String> {
         let mut out = Vec::new();
-        let iter = self.db.iterator_cf(cf(self.db, CF_NODES), IteratorMode::Start);
+        let iter = self
+            .db
+            .iterator_cf(cf(self.db, CF_NODES), IteratorMode::Start);
         for item in iter {
             let (_, v) = item.map_err(|e| format!("scan nodes: {e}"))?;
             out.push(NodeRecord::decode(&v).map_err(|e| e.to_string())?);
@@ -249,15 +253,14 @@ impl<'a> ApplyCtx<'a> {
         } else {
             self.adjust_node_inv(node.state, 1);
         }
-        self.batch
-            .put_cf(cf(self.db, CF_NODES), node.node_id.as_bytes(), node.encode());
+        self.batch.put_cf(
+            cf(self.db, CF_NODES),
+            node.node_id.as_bytes(),
+            node.encode(),
+        );
     }
 
-    fn lookup_node_incarnation(
-        &self,
-        addr: &str,
-        include_draining: bool,
-    ) -> Result<u64, String> {
+    fn lookup_node_incarnation(&self, addr: &str, include_draining: bool) -> Result<u64, String> {
         for n in self.get_all_nodes()? {
             if n.addr == addr
                 && (n.state == NodeState::Alive
@@ -325,7 +328,10 @@ impl<'a> ApplyCtx<'a> {
     ) -> Result<Option<TransitionRecord>, String> {
         let raw = self
             .db
-            .get_cf(cf(self.db, CF_TRANSITIONS), transition_key(sid, epoch, kind))
+            .get_cf(
+                cf(self.db, CF_TRANSITIONS),
+                transition_key(sid, epoch, kind),
+            )
             .map_err(|e| format!("get_transition: {e}"))?;
         raw.map(|b| TransitionRecord::decode(&b).map_err(|e| e.to_string()))
             .transpose()
@@ -519,7 +525,9 @@ impl<'a> ApplyCtx<'a> {
         if let Some(e) = last_error {
             updated.last_error = e.map(|s| truncate_to_chars(&s, 1024));
         }
-        updated.register_attempts = updated.register_attempts.saturating_add(register_attempt_inc);
+        updated.register_attempts = updated
+            .register_attempts
+            .saturating_add(register_attempt_inc);
         self.put_transition(Some(locked), &updated);
         self.insert_event(
             locked.stream_id,
@@ -587,11 +595,13 @@ impl<'a> ApplyCtx<'a> {
         let existing_extents = self.list_stream_extents(stream_id)?;
         // Working map of extents for this stream so Steps 2b & 3a-3d compose cleanly
         // without re-reading RocksDB mid-WriteBatch.
-        let mut ext_map: std::collections::BTreeMap<u32, (Option<ExtentRecord>, Option<ExtentRecord>)> =
-            existing_extents
-                .into_iter()
-                .map(|e| (e.extent_id.0, (Some(e.clone()), Some(e))))
-                .collect();
+        let mut ext_map: std::collections::BTreeMap<
+            u32,
+            (Option<ExtentRecord>, Option<ExtentRecord>),
+        > = existing_extents
+            .into_iter()
+            .map(|e| (e.extent_id.0, (Some(e.clone()), Some(e))))
+            .collect();
 
         let prior_epoch_floor: u64 = ext_map
             .values()
@@ -739,7 +749,9 @@ impl<'a> ApplyCtx<'a> {
                 && matches!(cur.state, ExtentState::Mutable | ExtentState::Immutable)
             {
                 cur.state = ExtentState::Immutable;
-                cur.end_offset = cur.start_offset.max(cur.end_offset.min(effective_end_offset));
+                cur.end_offset = cur
+                    .start_offset
+                    .max(cur.end_offset.min(effective_end_offset));
                 if cur.immutable_at_ms.is_none() {
                     cur.immutable_at_ms = Some(self.now_ms);
                 }
@@ -1122,8 +1134,7 @@ fn apply_delete_stream(ctx: &mut ApplyCtx<'_>, sid: StreamId) -> Result<RaftResp
 
     ctx.batch
         .delete_cf(cf(ctx.db, CF_STREAM_NAMES), stream.stream_name.as_bytes());
-    ctx.batch
-        .delete_cf(cf(ctx.db, CF_STREAMS), stream_key(sid));
+    ctx.batch.delete_cf(cf(ctx.db, CF_STREAMS), stream_key(sid));
     ctx.inventory.streams_total = ctx.inventory.streams_total.saturating_sub(1);
 
     Ok(RaftResponse::Unit)
@@ -1391,16 +1402,16 @@ fn apply_bump_epoch_and_seal_allocate(
 
     let (effective_sealed_eid, effective_end_offset, max_reconciled_eid, prev_start_offset) = ctx
         .seal_epoch_extents(
-            sid,
-            stream.storage_class,
-            expected_epoch,
-            stream.trim_offset,
-            ExtentId(cmd.extent_id()),
-            cmd.end_offset(),
-            cmd.first_timestamp_ms(),
-            cmd.max_timestamp_ms(),
-            &reconciled,
-        )?;
+        sid,
+        stream.storage_class,
+        expected_epoch,
+        stream.trim_offset,
+        ExtentId(cmd.extent_id()),
+        cmd.end_offset(),
+        cmd.first_timestamp_ms(),
+        cmd.max_timestamp_ms(),
+        &reconciled,
+    )?;
 
     if let Err(msg) = ApplyCtx::apply_producer_state_update(
         &mut stream,
@@ -1451,7 +1462,11 @@ fn apply_bump_epoch_and_seal_allocate(
         sid,
         new_epoch,
         TransitionKind::Advance,
-        Some((effective_sealed_eid, prev_start_offset, effective_end_offset)),
+        Some((
+            effective_sealed_eid,
+            prev_start_offset,
+            effective_end_offset,
+        )),
         Some(new_extent_id),
         ActivationState::Allocated,
         Phase2State::Pending,
@@ -1524,7 +1539,11 @@ fn apply_seal_epoch_only(
         sid,
         expected_epoch,
         TransitionKind::SealOnly,
-        Some((effective_sealed_eid, prev_start_offset, effective_end_offset)),
+        Some((
+            effective_sealed_eid,
+            prev_start_offset,
+            effective_end_offset,
+        )),
         None,
         ActivationState::NotApplicable,
         Phase2State::Pending,

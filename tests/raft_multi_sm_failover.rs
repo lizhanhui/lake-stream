@@ -22,9 +22,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use client::{ClusterClient, StreamClient};
-use common::config::{
-    ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig,
-};
+use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
 use common::types::{ExtentId, ExtentPolicy, Offset, StorageClass};
 use extent_node::ExtentNode;
 use log::info;
@@ -90,10 +88,7 @@ fn make_en_config(sm_addrs: &[String], object_store_url: &str) -> ExtentNodeConf
     }
 }
 
-async fn wait_for_raft_leader(
-    sms: &[(u64, StreamManager)],
-    timeout: Duration,
-) -> (usize, String) {
+async fn wait_for_raft_leader(sms: &[(u64, StreamManager)], timeout: Duration) -> (usize, String) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         for (idx, (_, sm)) in sms.iter().enumerate() {
@@ -290,7 +285,10 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         metrics_body.contains("sm_forwarded_requests_total"),
         "missing forwarded metric"
     );
-    assert!(metrics_body.contains("sm_raft_term"), "missing raft term metric");
+    assert!(
+        metrics_body.contains("sm_raft_term"),
+        "missing raft term metric"
+    );
     assert!(
         sms[follower_a_idx]
             .1
@@ -425,7 +423,9 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
                 .flatten()
                 .is_some()
         {
-            info!("Restarted SM node {stopped_node_id} caught up via Raft snapshot + log replication!");
+            info!(
+                "Restarted SM node {stopped_node_id} caught up via Raft snapshot + log replication!"
+            );
             break;
         }
         assert!(

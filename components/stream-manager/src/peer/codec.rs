@@ -17,7 +17,12 @@ pub fn encode_forward_frame_req(peer_req_id: u64, hop_count: u8, raw_frame: &[u8
             raw_frame: Some(data),
         },
     );
-    finish_envelope(b, peer_req_id, fb::PeerMsg::ForwardFrameReq, msg.as_union_value())
+    finish_envelope(
+        b,
+        peer_req_id,
+        fb::PeerMsg::ForwardFrameReq,
+        msg.as_union_value(),
+    )
 }
 
 pub fn encode_forward_frame_resp(
@@ -61,7 +66,12 @@ pub fn encode_propose_cmd_req(peer_req_id: u64, hop_count: u8, stamped_cmd: &[u8
             stamped_cmd: Some(cmd_off),
         },
     );
-    finish_envelope(b, peer_req_id, fb::PeerMsg::ProposeCmdReq, msg.as_union_value())
+    finish_envelope(
+        b,
+        peer_req_id,
+        fb::PeerMsg::ProposeCmdReq,
+        msg.as_union_value(),
+    )
 }
 
 pub fn encode_propose_cmd_resp(
@@ -100,9 +110,8 @@ pub fn encode_propose_cmd_resp(
 }
 
 pub fn encode_drain_safety_req(peer_req_id: u64, exclude_node_id: Option<&str>) -> Bytes {
-    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(
-        64 + exclude_node_id.map_or(0, str::len),
-    );
+    let mut b =
+        flatbuffers::FlatBufferBuilder::with_capacity(64 + exclude_node_id.map_or(0, str::len));
     let ex_off = exclude_node_id.map(|s| b.create_string(s));
     let msg = fb::DrainSafetyReq::create(
         &mut b,
@@ -110,7 +119,12 @@ pub fn encode_drain_safety_req(peer_req_id: u64, exclude_node_id: Option<&str>) 
             exclude_node_id: ex_off,
         },
     );
-    finish_envelope(b, peer_req_id, fb::PeerMsg::DrainSafetyReq, msg.as_union_value())
+    finish_envelope(
+        b,
+        peer_req_id,
+        fb::PeerMsg::DrainSafetyReq,
+        msg.as_union_value(),
+    )
 }
 
 pub fn encode_drain_safety_resp(
@@ -154,7 +168,12 @@ pub fn encode_raft_rpc_req(peer_req_id: u64, kind: u8, payload_json: &[u8]) -> B
             payload_json: Some(payload_off),
         },
     );
-    finish_envelope(b, peer_req_id, fb::PeerMsg::RaftRpcReq, msg.as_union_value())
+    finish_envelope(
+        b,
+        peer_req_id,
+        fb::PeerMsg::RaftRpcReq,
+        msg.as_union_value(),
+    )
 }
 
 pub fn encode_raft_rpc_resp(
@@ -175,7 +194,12 @@ pub fn encode_raft_rpc_resp(
             error_msg: err_off,
         },
     );
-    finish_envelope(b, peer_req_id, fb::PeerMsg::RaftRpcResp, msg.as_union_value())
+    finish_envelope(
+        b,
+        peer_req_id,
+        fb::PeerMsg::RaftRpcResp,
+        msg.as_union_value(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

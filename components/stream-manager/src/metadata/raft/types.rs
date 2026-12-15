@@ -26,7 +26,11 @@ pub struct SmPeerNode {
 
 impl fmt::Display for SmPeerNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SmPeerNode(raft={}, rpc={})", self.raft_addr, self.rpc_addr)
+        write!(
+            f,
+            "SmPeerNode(raft={}, rpc={})",
+            self.raft_addr, self.rpc_addr
+        )
     }
 }
 
@@ -363,7 +367,10 @@ fn finish_stamped<'a>(
 fn encode_producer_state_update<'a>(
     b: &mut flatbuffers::FlatBufferBuilder<'a>,
     update: &ProducerStateUpdate,
-) -> (u8, Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u8>>>) {
+) -> (
+    u8,
+    Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u8>>>,
+) {
     match update {
         ProducerStateUpdate::Preserve => (0, None),
         ProducerStateUpdate::Replace(None) => (1, None),

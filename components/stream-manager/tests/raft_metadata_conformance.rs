@@ -29,7 +29,14 @@ async fn start_single_raft_sm() -> (StreamManager, TempDir) {
     // Wait until single-node Raft elects itself leader.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if sm.metadata_store().get_leader().await.ok().flatten().is_some() {
+        if sm
+            .metadata_store()
+            .get_leader()
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
             break;
         }
         assert!(
@@ -77,7 +84,10 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         active_extent_count: 4,
         bytes_written_per_sec: 1_000_000,
     };
-    store.heartbeat_and_persist_metrics("en-2", &m2).await.unwrap();
+    store
+        .heartbeat_and_persist_metrics("en-2", &m2)
+        .await
+        .unwrap();
     assert!(store.is_node_draining("en-2").await.unwrap());
     let all_m = store.get_all_node_metrics().await.unwrap();
     assert_eq!(all_m.get("en-2").unwrap().appends_per_sec, 123);
@@ -121,16 +131,30 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .await;
     assert!(matches!(dup, Err(StorageError::StreamAlreadyExists { .. })));
 
-    let row = store.get_stream_by_name("conf-stream").await.unwrap().unwrap();
+    let row = store
+        .get_stream_by_name("conf-stream")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.stream_id, sid);
     assert_eq!(row.replication_factor, 2);
 
     // 3. Epoch transition dual-axis CAS: Allocated -> Registering -> RegisterFailed -> Registering -> Ready.
     // Unready extent is hidden from client discovery.
-    assert!(store.describe_stream_extents(sid, 0).await.unwrap().is_empty());
+    assert!(
+        store
+            .describe_stream_extents(sid, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(!store.is_epoch_ready(sid, Epoch(1)).await.unwrap());
 
-    let t1 = store.get_advance_transition(sid, Epoch(1)).await.unwrap().unwrap();
+    let t1 = store
+        .get_advance_transition(sid, Epoch(1))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(t1.activation, ActivationState::Allocated);
     let claimed = store.claim_activation(&t1, "sm-1").await.unwrap().unwrap();
     assert_eq!(claimed.activation, ActivationState::Registering);
@@ -145,9 +169,17 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
             .await
             .unwrap()
     );
-    let failed = store.get_advance_transition(sid, Epoch(1)).await.unwrap().unwrap();
+    let failed = store
+        .get_advance_transition(sid, Epoch(1))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(failed.activation, ActivationState::RegisterFailed);
-    let claimed2 = store.claim_activation(&failed, "sm-1").await.unwrap().unwrap();
+    let claimed2 = store
+        .claim_activation(&failed, "sm-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(store.mark_ready_if_current(&claimed2).await.unwrap());
     assert!(store.is_epoch_ready(sid, Epoch(1)).await.unwrap());
 
@@ -173,7 +205,12 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .await
         .unwrap();
     assert_eq!(
-        store.get_mutable_extent(sid).await.unwrap().unwrap().end_offset,
+        store
+            .get_mutable_extent(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .end_offset,
         42
     );
 
@@ -213,13 +250,31 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     // Exact flush succeeds and is idempotent.
     assert!(
         store
-            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 100, Some("s3://b/e1"), 1000, 2000)
+            .record_extent_flushed(
+                sid,
+                Epoch(1),
+                ExtentId(1),
+                0,
+                100,
+                Some("s3://b/e1"),
+                1000,
+                2000
+            )
             .await
             .unwrap()
     );
     assert!(
         store
-            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 100, Some("s3://b/e1"), 1000, 2000)
+            .record_extent_flushed(
+                sid,
+                Epoch(1),
+                ExtentId(1),
+                0,
+                100,
+                Some("s3://b/e1"),
+                1000,
+                2000
+            )
             .await
             .unwrap()
     );
@@ -339,8 +394,18 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert!(matches!(already_ready, EpochSealResult::ExtentAlreadyReady));
 
     // Complete Phase 2 for Extent 3 (from Epoch 2) and new_eid (from Epoch 3).
-    assert!(store.complete_phase2_for_extent(sid, ExtentId(3)).await.unwrap());
-    assert!(store.complete_phase2_for_extent(sid, new_eid).await.unwrap());
+    assert!(
+        store
+            .complete_phase2_for_extent(sid, ExtentId(3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_phase2_for_extent(sid, new_eid)
+            .await
+            .unwrap()
+    );
     assert!(store.get_commit_pending_extents().await.unwrap().is_empty());
 
     // 7. `seal_epoch_only` + `get_streams_without_mutable_extent` + SealedOnly EOF seek.
@@ -380,15 +445,24 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     // Sleep 2s and prune Flushed prefix with retention_secs = 1.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let gc = store.prune_expired_metadata(1, 100).await.unwrap();
-    assert_eq!(gc.extents_pruned, 1, "only contiguous flushed Extent 1 should prune");
+    assert_eq!(
+        gc.extents_pruned, 1,
+        "only contiguous flushed Extent 1 should prune"
+    );
     assert_eq!(gc.streams_trimmed, 1);
-    assert_eq!(store.get_stream(sid).await.unwrap().unwrap().trim_offset, 100);
+    assert_eq!(
+        store.get_stream(sid).await.unwrap().unwrap().trim_offset,
+        100
+    );
     // Seeking below trim_offset returns None.
     assert!(store.seek_extent(sid, 50).await.unwrap().is_none());
 
     // Delete stream cleans up inventory.
     store.delete_stream(sid).await.unwrap();
-    assert_eq!(store.get_inventory_metrics().await.unwrap().streams_total, 0);
+    assert_eq!(
+        store.get_inventory_metrics().await.unwrap().streams_total,
+        0
+    );
 
     sm.stop().await;
 }

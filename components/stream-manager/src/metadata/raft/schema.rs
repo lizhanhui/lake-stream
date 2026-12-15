@@ -410,9 +410,7 @@ impl StreamRecord {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let cap = 160
-            + self.stream_name.len()
-            + self.producer_state.as_ref().map_or(0, Vec::len);
+        let cap = 160 + self.stream_name.len() + self.producer_state.as_ref().map_or(0, Vec::len);
         let mut b = flatbuffers::FlatBufferBuilder::with_capacity(cap);
         let name_off = b.create_string(&self.stream_name);
         let ps_off = self

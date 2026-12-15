@@ -217,7 +217,10 @@ impl RequestHandler for SmRequestRouter {
             }
             let wait = self.request_timeout.min(Duration::from_millis(1500));
             let Some(ep) = raft.wait_for_leader(wait).await else {
-                warn!("Follower SM has no elected Raft leader for {:?}", frame.opcode());
+                warn!(
+                    "Follower SM has no elected Raft leader for {:?}",
+                    frame.opcode()
+                );
                 return Some(Frame::error_from_request(
                     &frame,
                     ErrorCode::InternalError,
@@ -261,7 +264,10 @@ impl RequestHandler for SmRequestRouter {
                 }
             },
             Err(msg) => {
-                warn!("Failed to resolve MySQL leader for {:?}: {msg}", frame.opcode());
+                warn!(
+                    "Failed to resolve MySQL leader for {:?}: {msg}",
+                    frame.opcode()
+                );
                 Some(Frame::error_from_request(
                     &frame,
                     ErrorCode::InternalError,

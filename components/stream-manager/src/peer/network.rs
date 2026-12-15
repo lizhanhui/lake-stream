@@ -197,11 +197,9 @@ impl RaftNetworkV2<SmRaftTypeConfig> for SmRaftNetwork {
         let mut offset = 0u64;
 
         loop {
-            let n = snapshot
-                .snapshot
-                .read(&mut buf)
-                .await
-                .map_err(|e| StreamingError::Unreachable(Unreachable::from_string(e.to_string())))?;
+            let n = snapshot.snapshot.read(&mut buf).await.map_err(|e| {
+                StreamingError::Unreachable(Unreachable::from_string(e.to_string()))
+            })?;
             let done = offset + n as u64 >= total_bytes || n == 0;
 
             let send_fut = self.pool.send_snapshot_chunk(

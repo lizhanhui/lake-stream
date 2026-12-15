@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::heartbeat_checker::{MetadataGcConfig, run_heartbeat_checker};
+use crate::metadata::MetadataStore;
 use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::types::SmPeerNode;
-use crate::metadata::MetadataStore;
 use crate::metrics::{OtlpMetricsHandle, StreamManagerMetrics, init_otlp_metrics};
 use crate::peer::client::PeerClientPool;
 use crate::peer::server::PeerServer;
@@ -162,9 +162,14 @@ impl StreamManager {
         let peer_router = Arc::clone(&router);
         let peer_shutdown = shutdown_tx.subscribe();
         task_handles.push(tokio::spawn(async move {
-            PeerServer::new(peer_listener, peer_router, snapshot_staging_dir, peer_shutdown)
-                .run()
-                .await;
+            PeerServer::new(
+                peer_listener,
+                peer_router,
+                snapshot_staging_dir,
+                peer_shutdown,
+            )
+            .run()
+            .await;
         }));
 
         if let Some(raft_backend) = store.raft_backend() {
@@ -196,6 +201,14 @@ impl StreamManager {
                 .run()
                 .await;
         }));
+
+        // 5b. In MySQL mode, reconcile metadata with EN state immediately on
+        //     startup (concurrently with bounded parallelism, after the accept
+        //     loop is already serving). In Raft mode, startup reconciliation
+        //     runs asynchronously once the cluster elects a Leader.
+        if config.metadata_backend == MetadataBackendKind::Mysql {
+            stream_manager_store.reconcile_on_startup().await;
+        }
 
         // 6. Optional HTTP health, Prometheus `/metrics`, & cluster drain-safety server
         //    (`CARBON-009` + `CARBON-015`).

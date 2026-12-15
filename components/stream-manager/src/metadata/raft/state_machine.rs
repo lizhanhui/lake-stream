@@ -6,17 +6,13 @@ use std::sync::Arc;
 use futures_util::{Stream, TryStreamExt};
 use openraft::entry::RaftEntry;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
-use openraft::type_config::alias::{
-    LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
-};
+use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
 use parking_lot::RwLock;
 use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
 
 use super::apply::apply_stamped_command;
-use super::schema::{
-    CF_SM_METADATA, KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, SM_DATA_CFS, cf,
-};
+use super::schema::{CF_SM_METADATA, KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, SM_DATA_CFS, cf};
 use super::types::{RaftResponse, SmRaftTypeConfig};
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"LSSNAP01";
@@ -51,7 +47,10 @@ impl RocksStateMachine {
 
     fn read_applied_and_membership(
         db: &DB,
-    ) -> io::Result<(Option<LogIdOf<SmRaftTypeConfig>>, StoredMembershipOf<SmRaftTypeConfig>)> {
+    ) -> io::Result<(
+        Option<LogIdOf<SmRaftTypeConfig>>,
+        StoredMembershipOf<SmRaftTypeConfig>,
+    )> {
         let sm_cf = cf(db, CF_SM_METADATA);
         let last_applied = match db
             .get_cf(sm_cf, KEY_SM_LAST_APPLIED)
@@ -86,7 +85,9 @@ impl RocksStateMachine {
         Ok(())
     }
 
-    fn read_snapshot_header_and_verify(path: &Path) -> io::Result<(SnapshotMetaOf<SmRaftTypeConfig>, u64)> {
+    fn read_snapshot_header_and_verify(
+        path: &Path,
+    ) -> io::Result<(SnapshotMetaOf<SmRaftTypeConfig>, u64)> {
         let mut f = File::open(path)?;
         let total_len = f.metadata()?.len();
         if total_len < (SNAPSHOT_MAGIC.len() + 4 + 4) as u64 {
@@ -232,8 +233,8 @@ impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
                 let handle = cf(&db, cf_name);
                 let iter = snap.iterator_cf(handle, IteratorMode::Start);
                 for item in iter {
-                    let (k, v) = item
-                        .map_err(|e| io::Error::other(format!("snap iterate {cf_name}: {e}")))?;
+                    let (k, v) =
+                        item.map_err(|e| io::Error::other(format!("snap iterate {cf_name}: {e}")))?;
                     encoder.write_all(&[cf_idx as u8])?;
                     encoder.write_all(&(k.len() as u32).to_be_bytes())?;
                     encoder.write_all(&k)?;
@@ -273,8 +274,13 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogIdOf<SmRaftTypeConfig>>, StoredMembershipOf<SmRaftTypeConfig>), io::Error>
-    {
+    ) -> Result<
+        (
+            Option<LogIdOf<SmRaftTypeConfig>>,
+            StoredMembershipOf<SmRaftTypeConfig>,
+        ),
+        io::Error,
+    > {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || Self::read_applied_and_membership(&db))
             .await
@@ -412,8 +418,8 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
                 let mut wb = WriteBatch::default();
                 let mut count = 0usize;
                 for item in db.iterator_cf(handle, IteratorMode::Start) {
-                    let (k, _) = item
-                        .map_err(|e| io::Error::other(format!("clear cf {cf_name}: {e}")))?;
+                    let (k, _) =
+                        item.map_err(|e| io::Error::other(format!("clear cf {cf_name}: {e}")))?;
                     wb.delete_cf(handle, k);
                     count += 1;
                     if count >= 4096 {

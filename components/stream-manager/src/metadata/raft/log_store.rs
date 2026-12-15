@@ -46,8 +46,8 @@ impl RocksLogStore {
     }
 
     fn write_json_meta<T: serde::Serialize>(&self, key: &[u8], val: &T) -> io::Result<()> {
-        let bytes = serde_json::to_vec(val)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes =
+            serde_json::to_vec(val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.db
             .put_cf_opt(
                 cf(&self.db, CF_RAFT_METADATA),

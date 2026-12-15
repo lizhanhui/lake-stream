@@ -1018,12 +1018,8 @@ impl MetadataStore {
         batch_size: u32,
     ) -> Result<MetadataGcStats, StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => {
-                m.prune_expired_metadata(retention_secs, batch_size).await
-            }
-            MetadataBackend::Raft(r) => {
-                r.prune_expired_metadata(retention_secs, batch_size).await
-            }
+            MetadataBackend::MySql(m) => m.prune_expired_metadata(retention_secs, batch_size).await,
+            MetadataBackend::Raft(r) => r.prune_expired_metadata(retention_secs, batch_size).await,
         }
     }
 

@@ -33,10 +33,10 @@ use self::queries::{SnapReader, wall_now_ms};
 use self::schema::{CF_SM_METADATA, CountersRecord, KEY_SM_COUNTERS, cf, open_rocksdb};
 use self::state_machine::RocksStateMachine;
 use self::types::{
-    RaftCommandData, RaftResponse, SmPeerNode, SmRaft,
-    build_cmd_bump_epoch_and_seal_allocate, build_cmd_claim_activation, build_cmd_complete_phase2,
-    build_cmd_create_stream, build_cmd_delete_stream, build_cmd_fail_activation,
-    build_cmd_heartbeat_node, build_cmd_mark_node_alive_from_draining, build_cmd_mark_node_dead,
+    RaftCommandData, RaftResponse, SmPeerNode, SmRaft, build_cmd_bump_epoch_and_seal_allocate,
+    build_cmd_claim_activation, build_cmd_complete_phase2, build_cmd_create_stream,
+    build_cmd_delete_stream, build_cmd_fail_activation, build_cmd_heartbeat_node,
+    build_cmd_mark_node_alive_from_draining, build_cmd_mark_node_dead,
     build_cmd_mark_node_draining, build_cmd_mark_ready_if_current, build_cmd_note_phase2_failure,
     build_cmd_persist_node_metrics, build_cmd_prune_expired_metadata, build_cmd_reconcile_extents,
     build_cmd_record_extent_flushed, build_cmd_record_extent_progress_batch,
@@ -104,14 +104,17 @@ impl RaftMetadataBackend {
 
         let snapshot_lock = Arc::new(RwLock::new(()));
         let log_store = RocksLogStore::new(Arc::clone(&db));
-        let state_machine =
-            RocksStateMachine::new(Arc::clone(&db), snapshot_dir.clone(), Arc::clone(&snapshot_lock))
-                .map_err(|e| {
-                    InternalSnafu {
-                        message: format!("init RocksStateMachine: {e}"),
-                    }
-                    .build()
-                })?;
+        let state_machine = RocksStateMachine::new(
+            Arc::clone(&db),
+            snapshot_dir.clone(),
+            Arc::clone(&snapshot_lock),
+        )
+        .map_err(|e| {
+            InternalSnafu {
+                message: format!("init RocksStateMachine: {e}"),
+            }
+            .build()
+        })?;
 
         let raft_cfg = OpenRaftConfig {
             cluster_name: "lake-stream-sm".to_string(),
@@ -135,14 +138,20 @@ impl RaftMetadataBackend {
         })?);
 
         let network = SmRaftNetworkFactory::new(peer_client.clone());
-        let raft = Raft::new(config.raft_node_id, raft_cfg, network, log_store, state_machine)
-            .await
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("start OpenRaft node {}: {e}", config.raft_node_id),
-                }
-                .build()
-            })?;
+        let raft = Raft::new(
+            config.raft_node_id,
+            raft_cfg,
+            network,
+            log_store,
+            state_machine,
+        )
+        .await
+        .map_err(|e| {
+            InternalSnafu {
+                message: format!("start OpenRaft node {}: {e}", config.raft_node_id),
+            }
+            .build()
+        })?;
 
         Ok(Arc::new(Self {
             node_id: config.raft_node_id,
@@ -208,7 +217,10 @@ impl RaftMetadataBackend {
 
         if members.len() == 1 {
             match self.raft.initialize(members).await {
-                Ok(()) => info!("Raft single-node cluster initialized (node_id={})", self.node_id),
+                Ok(()) => info!(
+                    "Raft single-node cluster initialized (node_id={})",
+                    self.node_id
+                ),
                 Err(RaftError::APIError(openraft::errors::InitializeError::NotAllowed(_))) => {}
                 Err(e) => {
                     return InternalSnafu {
@@ -296,10 +308,7 @@ impl RaftMetadataBackend {
     /// Returns `(current_term, last_applied_index)` for observability metrics.
     pub fn raft_term_and_applied(&self) -> (u64, u64) {
         let m = self.raft.metrics().borrow_watched().clone();
-        (
-            m.current_term,
-            m.last_applied.map_or(0, |id| id.index()),
-        )
+        (m.current_term, m.last_applied.map_or(0, |id| id.index()))
     }
 
     pub fn is_local_leader(&self) -> bool {
@@ -311,10 +320,7 @@ impl RaftMetadataBackend {
     pub fn current_leader_endpoint(&self) -> Option<LeaderEndpoint> {
         let m = self.raft.metrics().borrow_watched().clone();
         let leader_id = m.current_leader?;
-        let node = m
-            .membership_config
-            .membership()
-            .get_node(&leader_id)?;
+        let node = m.membership_config.membership().get_node(&leader_id)?;
         Some(LeaderEndpoint {
             node_id: node.rpc_addr.clone(),
             peer_addr: node.raft_addr.clone(),
@@ -379,9 +385,7 @@ impl RaftMetadataBackend {
                         .leader_node
                         .map(|n| n.raft_addr)
                         .filter(|a| !a.is_empty())
-                        .or_else(|| {
-                            self.current_leader_endpoint().map(|ep| ep.peer_addr)
-                        });
+                        .or_else(|| self.current_leader_endpoint().map(|ep| ep.peer_addr));
                     let leader_addr = match target {
                         Some(a) => a,
                         None => {
@@ -403,7 +407,12 @@ impl RaftMetadataBackend {
                     }
                     match self
                         .peer_client
-                        .propose_cmd(&leader_addr, attempt as u8 + 1, &cmd.0, self.request_timeout)
+                        .propose_cmd(
+                            &leader_addr,
+                            attempt as u8 + 1,
+                            &cmd.0,
+                            self.request_timeout,
+                        )
                         .await?
                     {
                         ProposeCmdOutcome::Response(r) => return Ok(r),
@@ -724,8 +733,10 @@ impl RaftMetadataBackend {
         stream_id: StreamId,
         epoch: Epoch,
     ) -> Result<bool, StorageError> {
-        self.read_linearizable(move |r| r.has_unflushed_immutable_extents_at_epoch(stream_id, epoch))
-            .await
+        self.read_linearizable(move |r| {
+            r.has_unflushed_immutable_extents_at_epoch(stream_id, epoch)
+        })
+        .await
     }
 
     pub async fn get_max_timestamp_at_or_before_epoch(
@@ -1077,9 +1088,7 @@ impl RaftMetadataBackend {
             producer_state,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
-            RaftResponse::SealEpochOnly(opt) => {
-                Ok(opt.map(|(eid, off)| (ExtentId(eid), off)))
-            }
+            RaftResponse::SealEpochOnly(opt) => Ok(opt.map(|(eid, off)| (ExtentId(eid), off))),
             other => Err(other),
         })
     }
