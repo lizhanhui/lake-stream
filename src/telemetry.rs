@@ -8,9 +8,11 @@
 //! [`common::stats::tracing_active`] becomes true. Otherwise `init_tracing` / `shutdown_telemetry`
 //! are no-ops and hot paths skip span construction.
 
+use std::sync::Once;
+
 use logforth::append;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::text::TextLayout;
+use logforth::layout::text::{self, TextLayout};
 use logforth::starter_log::LogStarterExt;
 
 #[cfg(feature = "tracing")]
@@ -38,35 +40,45 @@ use opentelemetry_sdk::Resource;
 ///
 /// Safe to call multiple times in the same process (subsequent calls are no-ops).
 pub fn init_logging(default_filter: &str) {
-    let make_filter = || {
-        RustLogFilterBuilder::from_default_env_or(default_filter)
-            .unwrap_or_else(|err| {
-                eprintln!("invalid log filter configuration ({err}); using error level");
-                RustLogFilterBuilder::new()
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let filter = RustLogFilterBuilder::from_default_env_or(default_filter)
+            .unwrap_or_else(|err| match RustLogFilterBuilder::from_spec(default_filter) {
+                Ok(fallback) => {
+                    eprintln!(
+                        "invalid log filter configuration ({err}); falling back to '{default_filter}'"
+                    );
+                    fallback
+                }
+                Err(_) => {
+                    eprintln!("invalid log filter configuration ({err}); using error level");
+                    RustLogFilterBuilder::new()
+                }
             })
-            .build()
-    };
+            .build();
+        let layout = TextLayout::new().color(text::color::stderr());
 
-    #[cfg(feature = "tracing")]
-    let _ = logforth::builder()
-        .dispatch(|d| {
-            d.filter(make_filter())
-                .diagnostic(diagnostic::fastrace::FastraceDiagnostic::default())
-                .append(append::Stderr::default().with_layout(TextLayout::default()))
-        })
-        .dispatch(|d| {
-            d.filter(make_filter())
-                .append(append::fastrace::FastraceEvent::default())
-        })
-        .try_install();
+        #[cfg(feature = "tracing")]
+        let _ = logforth::builder()
+            .dispatch(|d| {
+                d.filter(filter.clone())
+                    .diagnostic(diagnostic::fastrace::FastraceDiagnostic::default())
+                    .append(append::Stderr::default().with_layout(layout))
+            })
+            .dispatch(|d| {
+                d.filter(filter)
+                    .append(append::fastrace::FastraceEvent::default())
+            })
+            .try_install();
 
-    #[cfg(not(feature = "tracing"))]
-    let _ = logforth::builder()
-        .dispatch(|d| {
-            d.filter(make_filter())
-                .append(append::Stderr::default().with_layout(TextLayout::default()))
-        })
-        .try_install();
+        #[cfg(not(feature = "tracing"))]
+        let _ = logforth::builder()
+            .dispatch(|d| {
+                d.filter(filter)
+                    .append(append::Stderr::default().with_layout(layout))
+            })
+            .try_install();
+    });
 }
 
 /// Resolve the OTLP traces HTTP endpoint from explicit config or standard environment variables.
