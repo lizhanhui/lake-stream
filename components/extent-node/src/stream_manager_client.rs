@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use client::StreamClient;
 use common::errors::{InternalSnafu, NetworkSnafu, StorageError};
-use common::types::{Epoch, Opcode, StreamId};
+use common::types::{Epoch, ErrorCode, IsolateMode, IsolateNodeResult, Opcode, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
@@ -55,7 +56,7 @@ pub struct StreamManagerSession {
     request_timeout: Duration,
     shutting_down: AtomicBool,
     next_request_id: AtomicU32,
-    state: tokio::sync::Mutex<SessionState>,
+    state: Mutex<SessionState>,
 }
 
 impl StreamManagerSession {
@@ -270,10 +271,10 @@ impl StreamManagerSession {
         if !self.has_addrs() || stalled_addrs.is_empty() || timeout.is_zero() {
             return None;
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let max_attempts = self.stream_manager_addrs.len().max(1);
         for _ in 0..max_attempts {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 warn!("heal_replica({stream_id}, {epoch}) timed out after {timeout:?}");
                 return None;
@@ -297,7 +298,7 @@ impl StreamManagerSession {
                             "heal_replica({stream_id}, {epoch}) rejected by SM {addr} ({error_code:?}): {}",
                             resp.error_message()
                         );
-                        if error_code == common::types::ErrorCode::InternalError {
+                        if error_code == ErrorCode::InternalError {
                             self.invalidate(&client).await;
                             continue;
                         }
@@ -390,7 +391,7 @@ impl StreamManagerClient {
             request_timeout: rpc_request_timeout,
             shutting_down: AtomicBool::new(false),
             next_request_id: AtomicU32::new(1),
-            state: tokio::sync::Mutex::new(SessionState {
+            state: Mutex::new(SessionState {
                 client: None,
                 connected_addr: None,
                 addr_index: 0,
@@ -458,18 +459,15 @@ impl StreamManagerClient {
     /// Ask StreamManager to isolate this node (`Alive -> Draining`) and trigger
     /// scheduled 1-RTT seal-and-new failover of all active streams before this
     /// node closes its TCP accept loop on `SIGTERM`.
-    pub async fn isolate_self(
-        &self,
-        timeout: Duration,
-    ) -> Option<common::types::IsolateNodeResult> {
+    pub async fn isolate_self(&self, timeout: Duration) -> Option<IsolateNodeResult> {
         if !self.session.has_addrs() || timeout.is_zero() {
             return None;
         }
         let node_id = self.session.registration.node_id.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let max_attempts = self.session.stream_manager_addrs.len().max(1);
         for _ in 0..max_attempts {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 warn!("isolate_self({node_id}) timed out after {timeout:?}");
                 return None;
@@ -478,7 +476,7 @@ impl StreamManagerClient {
                 VariableHeader::IsolateNode {
                     request_id: self.session.alloc_request_id(),
                     target: node_id.clone(),
-                    mode: common::types::IsolateMode::Panic,
+                    mode: IsolateMode::Panic,
                 },
                 None,
             );
@@ -504,7 +502,7 @@ impl StreamManagerClient {
                             "isolate_self({node_id}) rejected by SM {addr} ({error_code:?}): {}",
                             resp.error_message()
                         );
-                        if error_code == common::types::ErrorCode::InternalError {
+                        if error_code == ErrorCode::InternalError {
                             self.session.invalidate(&client).await;
                             continue;
                         }
@@ -529,7 +527,7 @@ impl StreamManagerClient {
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and
     /// acknowledged (up to `timeout`).
     pub async fn flush_pending_updates(&self, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
         match tokio::time::timeout_at(deadline, self.barrier_tx.send(tx)).await {
             Ok(Ok(())) => match tokio::time::timeout_at(deadline, rx).await {
