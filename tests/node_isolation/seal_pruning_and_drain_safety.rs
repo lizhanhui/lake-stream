@@ -44,7 +44,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
 
     // Create RF=2 S3 stream at Epoch(1), Extent(1).
     let ep1 = Epoch(1);
-    let (sid, eid1) = meta
+    let (sid, eid1, _) = meta
         .create_stream_with_initial_extent(
             "seal-prune-stream",
             2,
@@ -57,10 +57,10 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
                 ("127.0.0.1:49002".to_string(), 1),
             ],
             ep1,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(sid, eid1).await.unwrap();
 
     // Simulate autonomous rollover: Extent(1) [0, 100) Sealed (unflushed),
     // Extent(2) [100, 120) Active (progress-updated).
@@ -215,7 +215,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
 
     // Case 1: Non-empty Flushed tail `[0, 80)` raced against Secondary reporting `Y = 120`.
     let ep1 = Epoch(1);
-    let (sid1, eid1) = meta
+    let (sid1, eid1, _) = meta
         .create_stream_with_initial_extent(
             "iso4-nonempty-flushed",
             2,
@@ -228,10 +228,10 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41002".to_string(), 1),
             ],
             ep1,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(sid1, eid1).await.unwrap();
     meta.record_extent_sealed(sid1, ep1, eid1, 0, 80, 1000, 1800, ExtentId(0), None)
         .await
         .unwrap();
@@ -241,7 +241,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             .unwrap()
     );
 
-    let seal_res = meta
+    let (seal_res, _) = meta
         .bump_epoch_and_seal_allocate(
             sid1,
             ep1,
@@ -255,6 +255,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             ],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -286,7 +287,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
 
     // Case 2: 0-record Flushed tail `[80, 80)` after Flushed `[0, 80)`, raced
     // against Secondary reporting unacked `Y = 95`.
-    let (sid2, e2_1) = meta
+    let (sid2, e2_1, _) = meta
         .create_stream_with_initial_extent(
             "iso4-empty-flushed-tail",
             2,
@@ -299,10 +300,10 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 ("127.0.0.1:41002".to_string(), 1),
             ],
             ep1,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(sid2, e2_1).await.unwrap();
     meta.record_extent_sealed(sid2, ep1, e2_1, 0, 80, 1000, 1800, ExtentId(2), None)
         .await
         .unwrap();
@@ -324,7 +325,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
     .await
     .unwrap()
     .unwrap();
-    let seal_res2 = meta
+    let (seal_res2, _) = meta
         .bump_epoch_and_seal_allocate(
             sid2,
             ep1,
@@ -338,6 +339,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             ],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();

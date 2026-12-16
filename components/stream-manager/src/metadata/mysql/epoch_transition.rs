@@ -137,7 +137,6 @@ impl MySqlMetadataBackend {
         activation: ActivationState,
         phase2: Phase2State,
         actor: &str,
-        claim_owner: Option<&str>,
     ) -> Result<Option<EpochTransitionRow>, StorageError> {
         let mut effective_phase2 = phase2;
         if phase2 == Phase2State::Pending
@@ -163,27 +162,11 @@ impl MySqlMetadataBackend {
             }
         }
 
-        let preclaimed = claim_owner.filter(|s| !s.is_empty());
-        let (eff_activation, owner_opt, register_attempts, activation_version, version) =
-            if let Some(claimant) = preclaimed {
-                let truncated: String = claimant.chars().take(256).collect();
-                (
-                    ActivationState::Registering,
-                    Some(truncated),
-                    1u32,
-                    1u32,
-                    1u32,
-                )
-            } else {
-                (activation, None, 0u32, 0u32, 0u32)
-            };
-
         let res = sqlx::query(
             "INSERT INTO epoch_transition \
              (stream_id, epoch, kind, prev_extent_id, prev_start_offset, prev_end_offset, \
-              new_extent_id, activation_state, phase2_state, register_attempts, owner, \
-              version, activation_version, lease_updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3)) \
+              new_extent_id, activation_state, phase2_state) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE id = id",
         )
         .bind(stream_id.0)
@@ -193,12 +176,8 @@ impl MySqlMetadataBackend {
         .bind(prev.map(|(_, s, _)| s))
         .bind(prev.map(|(_, _, e)| e))
         .bind(new_extent_id.map(|e| e.0 as i64))
-        .bind(eff_activation.as_u8())
+        .bind(activation.as_u8())
         .bind(effective_phase2.as_u8())
-        .bind(register_attempts)
-        .bind(owner_opt.as_deref())
-        .bind(version)
-        .bind(activation_version)
         .execute(&mut **tx)
         .await
         .context(DatabaseSnafu {
@@ -216,13 +195,9 @@ impl MySqlMetadataBackend {
             kind,
             TransitionAxis::Activation,
             activation.as_u8(),
-            eff_activation.as_u8(),
-            if preclaimed.is_some() {
-                "created_claimed"
-            } else {
-                "created"
-            },
-            preclaimed.unwrap_or(actor),
+            activation.as_u8(),
+            "created",
+            actor,
         )
         .await?;
         if effective_phase2 != Phase2State::NotApplicable {
@@ -248,14 +223,14 @@ impl MySqlMetadataBackend {
             prev_start_offset: prev.map(|(_, s, _)| s),
             prev_end_offset: prev.map(|(_, _, e)| e),
             new_extent_id,
-            activation: eff_activation,
+            activation,
             phase2: effective_phase2,
-            register_attempts,
+            register_attempts: 0,
             phase2_attempts: 0,
             last_error: None,
-            owner: owner_opt,
-            version,
-            activation_version,
+            owner: None,
+            version: 0,
+            activation_version: 0,
             phase2_version: 0,
             updated_age_secs: 0,
             updated_age_ms: 0,
@@ -328,19 +303,16 @@ impl MySqlMetadataBackend {
             Some(None) => (1, None),
             None => (0, None),
         };
-        let refresh_lease: u8 = u8::from(to == ActivationState::Registering);
         let res = sqlx::query(
             "UPDATE epoch_transition \
              SET activation_state = ?, activation_version = activation_version + 1, \
                  version = version + 1, \
-                 lease_updated_at = IF(? = 1, NOW(3), lease_updated_at), \
                  owner = IF(? = 1, ?, owner), \
                  last_error = IF(? = 1, ?, last_error), \
                  register_attempts = register_attempts + ? \
              WHERE id = ? AND activation_version = ? AND activation_state = ?",
         )
         .bind(to.as_u8())
-        .bind(refresh_lease)
         .bind(owner_flag)
         .bind(owner_val)
         .bind(error_flag)
@@ -522,7 +494,7 @@ impl MySqlMetadataBackend {
                     TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
-             WHERE activation_state IN (1, 2, 3) OR phase2_state = 1 \
+             WHERE activation_state = 1 OR phase2_state = 1 \
              ORDER BY updated_at ASC LIMIT ?",
         )
         .bind(limit)
@@ -660,71 +632,9 @@ impl MySqlMetadataBackend {
         Ok(row.get::<i64, _>("sealed_only") != 0)
     }
 
-    /// Claim an `Allocated`/`RegisterFailed` transition for registration:
-    /// CAS to `Registering` with the claiming SM instance as `owner`.
-    /// Returns the claimed row (new version) or `None` on CAS/state miss.
-    pub async fn claim_activation(
-        &self,
-        row: &EpochTransitionRow,
-        owner: &str,
-    ) -> Result<Option<EpochTransitionRow>, StorageError> {
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "claim_activation acquire",
-        })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "claim_activation begin",
-        })?;
-        let Some(locked) =
-            Self::lock_transition_tx(&mut tx, row.stream_id, row.epoch, row.kind).await?
-        else {
-            tx.commit().await.context(DatabaseSnafu {
-                message: "claim_activation commit",
-            })?;
-            return Ok(None);
-        };
-        if locked.activation_version != row.activation_version
-            || !matches!(
-                locked.activation,
-                ActivationState::Allocated | ActivationState::RegisterFailed
-            )
-        {
-            tx.commit().await.context(DatabaseSnafu {
-                message: "claim_activation commit",
-            })?;
-            return Ok(None);
-        }
-        let ok = Self::apply_activation_cas_tx(
-            &mut tx,
-            &locked,
-            ActivationState::Registering,
-            Some(Some(owner.to_string())),
-            Some(None),
-            1,
-            "claim",
-            owner,
-        )
-        .await?;
-        tx.commit().await.context(DatabaseSnafu {
-            message: "claim_activation commit",
-        })?;
-        if !ok {
-            return Ok(None);
-        }
-        let mut claimed = locked;
-        claimed.activation = ActivationState::Registering;
-        claimed.owner = Some(owner.to_string());
-        claimed.last_error = None;
-        claimed.register_attempts += 1;
-        claimed.version += 1;
-        claimed.activation_version += 1;
-        claimed.updated_age_secs = 0;
-        claimed.updated_age_ms = 0;
-        claimed.lease_age_ms = 0;
-        Ok(Some(claimed))
-    }
-
-    /// Move a claimed (`Registering`) transition to `RegisterFailed`, recording
-    /// the error. Returns `false` on CAS miss (another driver owns it now).
+    /// Record a failed registration attempt on a `Pending` transition (stays
+    /// `Pending`, increments `register_attempts` + `activation_version`, stores
+    /// the error). Returns `false` on CAS miss.
     pub async fn fail_activation(
         &self,
         row: &EpochTransitionRow,
@@ -747,7 +657,7 @@ impl MySqlMetadataBackend {
             return Ok(false);
         };
         if locked.activation_version != row.activation_version
-            || locked.activation != ActivationState::Registering
+            || locked.activation != ActivationState::Pending
         {
             tx.commit().await.context(DatabaseSnafu {
                 message: "fail_activation commit",
@@ -757,10 +667,10 @@ impl MySqlMetadataBackend {
         let ok = Self::apply_activation_cas_tx(
             &mut tx,
             &locked,
-            ActivationState::RegisterFailed,
+            ActivationState::Pending,
             Some(None),
             Some(Some(error.to_string())),
-            0,
+            1,
             reason,
             actor,
         )
@@ -856,12 +766,8 @@ impl MySqlMetadataBackend {
         };
 
         if current_epoch != row.epoch {
-            if matches!(
-                locked.activation,
-                ActivationState::Allocated
-                    | ActivationState::Registering
-                    | ActivationState::RegisterFailed
-            ) && locked.activation_version == row.activation_version
+            if locked.activation == ActivationState::Pending
+                && locked.activation_version == row.activation_version
             {
                 let _ = Self::apply_activation_cas_tx(
                     &mut tx,
@@ -888,7 +794,7 @@ impl MySqlMetadataBackend {
             return Ok(true);
         }
         if locked.activation_version != row.activation_version
-            || locked.activation != ActivationState::Registering
+            || locked.activation != ActivationState::Pending
         {
             tx.commit().await.context(DatabaseSnafu {
                 message: "mark_ready_if_current commit",
@@ -901,7 +807,7 @@ impl MySqlMetadataBackend {
             ActivationState::Ready,
             Some(None),
             Some(None),
-            0,
+            1,
             "register_acked",
             "mark_ready_if_current",
         )
@@ -1112,98 +1018,6 @@ impl MySqlMetadataBackend {
             })
             .collect())
     }
-
-    /// Compatibility wrapper (manual/test readiness marking): claim if needed,
-    /// then CAS to `Ready` for the `Advance` transition owning `extent_id`.
-    /// Retries boundedly on concurrent `Allocated <-> Registering <-> RegisterFailed`
-    /// CAS races (e.g., a live `reconcile_sweep` claiming the row concurrently).
-    pub async fn mark_extent_primary_ready(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-    ) -> Result<(), StorageError> {
-        let mut last_epoch = Epoch(0);
-        for _ in 0..4 {
-            let row = self
-                .get_transition_by_new_extent(stream_id, extent_id)
-                .await?
-                .ok_or_else(|| InternalSnafu {
-                    message: format!(
-                        "mark_extent_primary_ready: no epoch transition for stream {stream_id} extent {extent_id}"
-                    ),
-                }
-                .build())?;
-            last_epoch = row.epoch;
-            match row.activation {
-                ActivationState::Ready => return Ok(()),
-                ActivationState::Registering => {
-                    if self.mark_ready_if_current(&row).await? {
-                        return Ok(());
-                    }
-                }
-                ActivationState::Allocated | ActivationState::RegisterFailed => {
-                    if let Some(claimed) = self
-                        .claim_activation(&row, "mark_extent_primary_ready")
-                        .await?
-                        && self.mark_ready_if_current(&claimed).await?
-                    {
-                        return Ok(());
-                    }
-                }
-                other => {
-                    return Err(InternalSnafu {
-                        message: format!(
-                            "mark_extent_primary_ready: activation {other:?} for stream {stream_id} epoch {} extent {extent_id}",
-                            row.epoch
-                        ),
-                    }
-                    .build());
-                }
-            }
-        }
-        Err(InternalSnafu {
-            message: format!(
-                "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {last_epoch}"
-            ),
-        }
-        .build())
-    }
-
-    /// Compatibility wrapper: mark ready only if the stream is still at
-    /// `expected_epoch`. Claims from `Allocated`/`RegisterFailed` first.
-    pub async fn mark_extent_primary_ready_if_current(
-        &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        expected_epoch: Epoch,
-    ) -> Result<bool, StorageError> {
-        let Some(row) = self
-            .get_advance_transition(stream_id, expected_epoch)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if row.new_extent_id.is_some_and(|e| e != extent_id) {
-            return Ok(false);
-        }
-        match row.activation {
-            ActivationState::Ready => {
-                // Still-current guard: a Ready row for a superseded epoch is not current.
-                Ok(self.get_stream_epoch(stream_id).await? == expected_epoch)
-            }
-            ActivationState::Registering => self.mark_ready_if_current(&row).await,
-            ActivationState::Allocated | ActivationState::RegisterFailed => {
-                match self
-                    .claim_activation(&row, "mark_extent_primary_ready_if_current")
-                    .await?
-                {
-                    Some(claimed) => self.mark_ready_if_current(&claimed).await,
-                    None => Ok(false),
-                }
-            }
-            _ => Ok(false),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1216,31 +1030,9 @@ mod tests {
     #[test]
     fn activation_table_allows_only_lifecycle_edges() {
         use ActivationState::*;
-        let legal = [
-            (Allocated, Registering),
-            (Allocated, Superseded),
-            (Registering, Ready),
-            (Registering, RegisterFailed),
-            (Registering, Superseded),
-            (RegisterFailed, Registering),
-            (RegisterFailed, Superseded),
-        ];
-        for from in [
-            NotApplicable,
-            Allocated,
-            Registering,
-            RegisterFailed,
-            Ready,
-            Superseded,
-        ] {
-            for to in [
-                NotApplicable,
-                Allocated,
-                Registering,
-                RegisterFailed,
-                Ready,
-                Superseded,
-            ] {
+        let legal = [(Pending, Ready), (Pending, Superseded), (Pending, Pending)];
+        for from in [NotApplicable, Pending, Ready, Superseded] {
+            for to in [NotApplicable, Pending, Ready, Superseded] {
                 assert_eq!(
                     can_transition_activation(from, to),
                     legal.contains(&(from, to)),
@@ -1287,8 +1079,8 @@ mod tests {
     fn raw_dispatch_rejects_unknown_values() {
         assert!(can_transition(
             TransitionAxis::Activation,
-            ActivationState::Allocated.as_u8(),
-            ActivationState::Registering.as_u8()
+            ActivationState::Pending.as_u8(),
+            ActivationState::Ready.as_u8()
         ));
         assert!(!can_transition(TransitionAxis::Activation, 99, 1));
         assert!(!can_transition(TransitionAxis::Phase2, 1, 99));

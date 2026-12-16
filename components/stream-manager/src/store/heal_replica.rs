@@ -40,6 +40,8 @@ impl StreamManagerStore {
             }
         };
 
+        let permit = self.stream_gate.acquire(stream_id).await;
+
         let current_epoch = match self.store.get_stream_epoch(stream_id).await {
             Ok(ep) => ep,
             Err(StorageError::UnknownStream { .. }) => {
@@ -372,7 +374,8 @@ impl StreamManagerStore {
 
         let seal_res = match plan {
             HealPlan::Replace { exclude } => {
-                self.seal_and_advance_epoch_with_mode(
+                self.seal_and_advance_epoch_locked(
+                    &permit,
                     stream_id,
                     epoch,
                     SealMode::PlannedEvacuation,
@@ -382,7 +385,8 @@ impl StreamManagerStore {
                 .await
             }
             HealPlan::BumpInPlace { ref preserved } => {
-                self.seal_and_advance_epoch_with_mode(
+                self.seal_and_advance_epoch_locked(
+                    &permit,
                     stream_id,
                     epoch,
                     SealMode::PlannedEvacuation,

@@ -6,6 +6,7 @@ mod seal_advance;
 mod seal_phase2;
 mod seal_resolution;
 mod startup_and_register;
+pub(crate) mod stream_gate;
 #[cfg(test)]
 mod tests;
 
@@ -380,6 +381,9 @@ pub struct StreamManagerStore {
     /// Immediate wake-up signal for `run_heartbeat_checker` (fired when an
     /// ExtentNode reconnects with a new `incarnation_id` or sends `Disconnect`).
     heartbeat_wake: Arc<tokio::sync::Notify>,
+    /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
+    /// on mutating stream lifecycle operations.
+    pub(crate) stream_gate: stream_gate::StreamGate,
     /// Lock-free control-plane metrics exposed via Prometheus `/metrics` & OTLP (`CARBON-015`).
     pub(crate) metrics: Arc<StreamManagerMetrics>,
 }
@@ -408,6 +412,7 @@ impl StreamManagerStore {
             suspects,
             node_addrs: parking_lot::Mutex::new(HashMap::new()),
             heartbeat_wake: Arc::new(tokio::sync::Notify::new()),
+            stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
     }

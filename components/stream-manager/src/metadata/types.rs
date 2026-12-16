@@ -110,12 +110,17 @@ impl TransitionKind {
 
 /// Activation axis of an epoch transition: whether the successor extent is
 /// registered on all replicas and visible to clients.
+///
+/// Discriminants preserve wire/storage compatibility (`0 = NotApplicable`,
+/// `1 = Pending`, `4 = Ready`, `5 = Superseded`). With per-`StreamId`
+/// sequential execution (`StreamGate`) inside the Single-Leader SM, intra-SM
+/// lease/claim states (`Allocated`/`Registering`) are unnecessary; failed
+/// registration attempts remain in `Pending` with incremented
+/// `register_attempts` and recorded `last_error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationState {
     NotApplicable,
-    Allocated,
-    Registering,
-    RegisterFailed,
+    Pending,
     Ready,
     Superseded,
 }
@@ -124,9 +129,7 @@ impl ActivationState {
     pub fn as_u8(self) -> u8 {
         match self {
             Self::NotApplicable => 0,
-            Self::Allocated => 1,
-            Self::Registering => 2,
-            Self::RegisterFailed => 3,
+            Self::Pending => 1,
             Self::Ready => 4,
             Self::Superseded => 5,
         }
@@ -135,13 +138,33 @@ impl ActivationState {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::NotApplicable),
-            1 => Some(Self::Allocated),
-            2 => Some(Self::Registering),
-            3 => Some(Self::RegisterFailed),
+            1 => Some(Self::Pending),
             4 => Some(Self::Ready),
             5 => Some(Self::Superseded),
             _ => None,
         }
+    }
+}
+
+/// Initial activation state for a newly allocated `Advance` transition.
+/// Production stream creation and epoch bumps always use `Pending`; test
+/// fixtures seeding pre-registered streams use `Ready` atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialActivation {
+    Pending,
+    Ready,
+}
+
+impl InitialActivation {
+    pub fn as_activation_state(self) -> ActivationState {
+        match self {
+            Self::Pending => ActivationState::Pending,
+            Self::Ready => ActivationState::Ready,
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
     }
 }
 
@@ -198,19 +221,12 @@ impl TransitionAxis {
 }
 
 /// Legal activation transitions. `Ready`/`Superseded`/`NotApplicable` are terminal
-/// on this axis; `Ready` is only reachable from `Registering` (a claimed
-/// registration attempt), never directly from `Allocated`.
+/// on this axis; `Pending -> Pending` records a failed registration attempt.
 pub fn can_transition_activation(from: ActivationState, to: ActivationState) -> bool {
     use ActivationState::*;
     matches!(
         (from, to),
-        (Allocated, Registering)
-            | (Allocated, Superseded)
-            | (Registering, Ready)
-            | (Registering, RegisterFailed)
-            | (Registering, Superseded)
-            | (RegisterFailed, Registering)
-            | (RegisterFailed, Superseded)
+        (Pending, Ready) | (Pending, Superseded) | (Pending, Pending)
     )
 }
 
@@ -336,10 +352,10 @@ pub struct EpochBootstrap {
     pub producer_state: Option<bytes::Bytes>,
 }
 
-/// Pre-claimed `Registering` transition and epoch bootstrap returned atomically
-/// by `*_claimed` creation / epoch-bump operations.
+/// Newly created `Advance` transition and epoch bootstrap returned atomically
+/// by epoch-bump operations.
 #[derive(Debug, Clone)]
-pub struct PreclaimedActivation {
+pub struct AllocatedTransition {
     pub transition: EpochTransitionRow,
     pub bootstrap: EpochBootstrap,
 }

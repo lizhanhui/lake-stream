@@ -176,7 +176,7 @@ table CmdCreateStream {
     start_offset: uint64;
     nodes: [ReplicaAssign];
     epoch: uint32;
-    claim_owner: string;
+    initial_ready: bool;
 }
 
 table CmdDeleteStream {
@@ -236,7 +236,7 @@ table CmdBumpEpochAndSealAllocate {
     producer_state_mode: ubyte;
     producer_state: [ubyte];
     require_unready: bool;
-    claim_owner: string;
+    initial_ready: bool;
 }
 
 table CmdSealEpochOnly {
@@ -288,14 +288,6 @@ table CmdReconcileExtents {
 table CmdPruneExpiredMetadata {
     retention_secs: uint64;
     batch_size: uint32;
-}
-
-table CmdClaimActivation {
-    stream_id: uint32;
-    epoch: uint32;
-    kind: ubyte;
-    expected_activation_version: uint32;
-    owner: string;
 }
 
 table CmdFailActivation {
@@ -355,7 +347,6 @@ union RaftCommandPayload {
     CmdRecordExtentFlushed,
     CmdReconcileExtents,
     CmdPruneExpiredMetadata,
-    CmdClaimActivation,
     CmdFailActivation,
     CmdSupersedeActivation,
     CmdMarkReadyIfCurrent,

@@ -38,6 +38,7 @@ impl StreamManagerStore {
                     "UpdateExtentImmutable: stream={}, epoch={}, sealed_extent={}, range=[{}, {}), new_extent={}",
                     stream_id, epoch, sealed_extent_id, start_offset.0, end_offset.0, new_extent_id
                 );
+                let _permit = self.stream_gate.acquire(*stream_id).await;
                 match self
                     .store
                     .record_extent_sealed(
@@ -157,20 +158,22 @@ impl StreamManagerStore {
                     "UpdateExtentFlushed: stream={}, epoch={}, extent={}, start_offset={}, end_offset={}",
                     stream_id, epoch, extent_id, start_offset.0, end_offset.0
                 );
-                match self
-                    .store
-                    .record_extent_flushed(
-                        *stream_id,
-                        *epoch,
-                        *extent_id,
-                        start_offset.0,
-                        end_offset.0,
-                        s3_key.as_deref(),
-                        *first_timestamp_ms,
-                        *max_timestamp_ms,
-                    )
-                    .await
-                {
+                let flush_res = {
+                    let _permit = self.stream_gate.acquire(*stream_id).await;
+                    self.store
+                        .record_extent_flushed(
+                            *stream_id,
+                            *epoch,
+                            *extent_id,
+                            start_offset.0,
+                            end_offset.0,
+                            s3_key.as_deref(),
+                            *first_timestamp_ms,
+                            *max_timestamp_ms,
+                        )
+                        .await
+                };
+                match flush_res {
                     Ok(true) => {
                         // Authoritatively broadcast ACKed ForwardFlushed to all alive replicas
                         // ONLY when MySQL confirmed the extent is Flushed at the exact

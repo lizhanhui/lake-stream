@@ -273,7 +273,6 @@ impl MySqlMetadataBackend {
             super::ActivationState::NotApplicable,
             super::Phase2State::Pending,
             "seal_epoch_only",
-            None,
         )
         .await?;
 
