@@ -265,6 +265,26 @@ pub fn encode_snapshot_chunk_resp(
     )
 }
 
+pub fn encode_ping_req(peer_req_id: u64) -> Bytes {
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(64);
+    let msg = fb::PingReq::create(&mut b, &fb::PingReqArgs {});
+    finish_envelope(b, peer_req_id, fb::PeerMsg::PingReq, msg.as_union_value())
+}
+
+pub fn encode_ping_resp(peer_req_id: u64, ok: bool, error_msg: Option<&str>) -> Bytes {
+    let cap = 64 + error_msg.map_or(0, str::len);
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(cap);
+    let err_off = error_msg.map(|s| b.create_string(s));
+    let msg = fb::PingResp::create(
+        &mut b,
+        &fb::PingRespArgs {
+            ok,
+            error_msg: err_off,
+        },
+    );
+    finish_envelope(b, peer_req_id, fb::PeerMsg::PingResp, msg.as_union_value())
+}
+
 fn finish_envelope<'a>(
     mut b: flatbuffers::FlatBufferBuilder<'a>,
     peer_req_id: u64,

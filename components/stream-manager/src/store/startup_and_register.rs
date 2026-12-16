@@ -29,11 +29,27 @@ impl StreamManagerStore {
     ///
     /// Best-effort: failures for individual streams are logged and skipped.
     pub async fn reconcile_on_startup(&self) {
+        self.reconcile_on_startup_while(|| true).await;
+    }
+
+    /// Leadership-fenced variant of [`Self::reconcile_on_startup`] that stops
+    /// immediately if `still_leader()` returns `false` (preventing concurrent
+    /// startup reconciliation across a leadership handoff).
+    pub async fn reconcile_on_startup_while<F>(&self, still_leader: F)
+    where
+        F: Fn() -> bool + Sync,
+    {
+        if !still_leader() {
+            return;
+        }
         // First drive any non-terminal epoch transitions left behind by a
         // previous SM crash or transient registration/Phase 2 failures.
         let repaired = self.reconcile_sweep(16).await;
         if repaired > 0 {
             info!("startup reconciliation: repaired {repaired} epoch transition(s)");
+        }
+        if !still_leader() {
+            return;
         }
 
         let streams = match self.store.get_streams_with_mutable_extents().await {
@@ -57,9 +73,17 @@ impl StreamManagerStore {
         const MAX_CONCURRENT_RECONCILE: usize = 16;
         let mut reconciled = 0u32;
         let mut skipped = 0u32;
+        let still_leader_ref = &still_leader;
 
         for batch in streams.chunks(MAX_CONCURRENT_RECONCILE) {
+            if !still_leader_ref() {
+                info!("startup reconciliation aborted: lost SM leadership");
+                return;
+            }
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
+                if !still_leader_ref() {
+                    return None;
+                }
                 let active = match self.store.get_mutable_extent(stream_id).await {
                     Ok(Some(ext)) => ext,
                     Ok(None) => return None,
@@ -117,7 +141,7 @@ impl StreamManagerStore {
                     }
                 };
 
-                if en_extents.is_empty() {
+                if en_extents.is_empty() || !still_leader_ref() {
                     return None;
                 }
 

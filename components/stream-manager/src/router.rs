@@ -28,6 +28,58 @@ use crate::store::StreamManagerStore;
 const MYSQL_LEADER_CACHE_TTL: Duration = Duration::from_millis(250);
 const MAX_FORWARD_HOPS: u8 = 2;
 
+/// Tracks this StreamManager's local leadership state with a conservative
+/// monotonic deadline for MySQL leases so local execution stops strictly
+/// before MySQL's server-side `lease_until` allows another SM to take over.
+#[derive(Default)]
+pub struct LeaderLeaseState {
+    is_leader: AtomicBool,
+    mysql_lease_until: RwLock<Option<Instant>>,
+}
+
+impl LeaderLeaseState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.is_leader.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff this node currently holds an unexpired MySQL lease
+    /// within its conservative monotonic safety margin.
+    pub fn has_valid_mysql_lease(&self) -> bool {
+        self.is_leader.load(Ordering::Acquire)
+            && self
+                .mysql_lease_until
+                .read()
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Record a freshly acquired or renewed MySQL lease whose SQL statement
+    /// started at `attempt_started`. Subtracts a safety margin (`20%` clamped
+    /// to `[200ms, 1000ms]`) so local execution stops strictly before MySQL's
+    /// `lease_until < NOW(3)` permits a standby SM to acquire leadership.
+    pub fn mark_mysql_lease_acquired(&self, attempt_started: Instant, lease_duration_secs: u32) {
+        let lease_ms = (lease_duration_secs as u64).saturating_mul(1000);
+        let margin_ms = (lease_ms / 5).clamp(200, 1000).min(lease_ms);
+        let safe_until =
+            attempt_started + Duration::from_millis(lease_ms.saturating_sub(margin_ms));
+        *self.mysql_lease_until.write() = Some(safe_until);
+        self.is_leader.store(true, Ordering::Release);
+    }
+
+    pub fn mark_raft_leader(&self, leader: bool) {
+        *self.mysql_lease_until.write() = None;
+        self.is_leader.store(leader, Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        *self.mysql_lease_until.write() = None;
+        self.is_leader.store(false, Ordering::Release);
+    }
+}
+
 /// Wraps [`StreamManagerStore`] to enforce Single-Leader execution with
 /// transparent Follower-to-Leader RPC forwarding across both MySQL and Raft.
 pub struct SmRequestRouter {
@@ -37,7 +89,7 @@ pub struct SmRequestRouter {
     peer_client: PeerClientPool,
     request_timeout: Duration,
     lease_duration_secs: u32,
-    is_mysql_leader: Arc<AtomicBool>,
+    leader_lease: Arc<LeaderLeaseState>,
     cached_mysql_leader: RwLock<Option<(Instant, LeaderEndpoint)>>,
 }
 
@@ -49,7 +101,7 @@ impl SmRequestRouter {
         peer_client: PeerClientPool,
         request_timeout: Duration,
         lease_duration_secs: u32,
-        is_mysql_leader: Arc<AtomicBool>,
+        leader_lease: Arc<LeaderLeaseState>,
     ) -> Self {
         Self {
             sm_store,
@@ -58,7 +110,7 @@ impl SmRequestRouter {
             peer_client,
             request_timeout,
             lease_duration_secs,
-            is_mysql_leader,
+            leader_lease,
             cached_mysql_leader: RwLock::new(None),
         }
     }
@@ -98,15 +150,53 @@ impl SmRequestRouter {
         Ok(Some(ep.peer_addr.clone()))
     }
 
-    /// Resolve the current MySQL leader's endpoint (with short TTL caching).
-    /// Returns `Ok(None)` when this node is the Leader and should handle locally.
+    /// Verify (or refresh via MySQL CAS) that this SM holds a valid local MySQL lease.
+    async fn confirm_local_mysql_lease(&self) -> Result<bool, String> {
+        if self.leader_lease.has_valid_mysql_lease() {
+            return Ok(true);
+        }
+        let attempt_started = Instant::now();
+        match self
+            .sm_store
+            .store()
+            .try_acquire_leadership(
+                &self.node_id,
+                &self.self_peer_addr,
+                self.lease_duration_secs,
+            )
+            .await
+        {
+            Ok(true) => {
+                self.leader_lease
+                    .mark_mysql_lease_acquired(attempt_started, self.lease_duration_secs);
+                self.sm_store.heartbeat_wake().notify_one();
+                Ok(true)
+            }
+            Ok(false) => {
+                self.leader_lease.clear();
+                Ok(false)
+            }
+            Err(e) => {
+                self.leader_lease.clear();
+                Err(format!("verify MySQL leadership lease: {e}"))
+            }
+        }
+    }
+
+    /// Resolve the current MySQL leader's endpoint (with short TTL caching for
+    /// remote leaders and strict local lease-deadline fencing for self).
+    /// Returns `Ok(None)` iff this node holds a valid unexpired lease.
     async fn resolve_mysql_forward_target(&self) -> Result<Option<String>, String> {
-        if self.is_mysql_leader.load(Ordering::Acquire) {
+        if self.leader_lease.has_valid_mysql_lease() {
             return Ok(None);
         }
+        // Clear any expired local flag immediately so callers observe standby state.
+        self.leader_lease.clear();
 
         if let Some((ts, ep)) = self.cached_mysql_leader.read().clone()
             && ts.elapsed() < MYSQL_LEADER_CACHE_TTL
+            && ep.node_id != self.node_id
+            && ep.peer_addr != self.self_peer_addr
         {
             return self.route_mysql_leader_endpoint(&ep);
         }
@@ -115,36 +205,46 @@ impl SmRequestRouter {
         match store.get_leader_endpoint().await {
             Ok(Some(ep)) => {
                 *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
+                if ep.node_id == self.node_id || ep.peer_addr == self.self_peer_addr {
+                    if self.confirm_local_mysql_lease().await? {
+                        return Ok(None);
+                    }
+                    // Another SM acquired leadership concurrently.
+                    if let Ok(Some(fresh)) = store.get_leader_endpoint().await {
+                        *self.cached_mysql_leader.write() = Some((Instant::now(), fresh.clone()));
+                        if fresh.node_id != self.node_id && fresh.peer_addr != self.self_peer_addr {
+                            return self.route_mysql_leader_endpoint(&fresh);
+                        }
+                    }
+                    return Err("MySQL leadership lease lost while verifying".to_string());
+                }
                 self.route_mysql_leader_endpoint(&ep)
             }
             Ok(None) => {
                 // Lease is currently vacant (e.g. startup or immediately after leader stop):
                 // acquire immediately so requests don't wait for the next heartbeat tick.
-                match store
-                    .try_acquire_leadership(
-                        &self.node_id,
-                        &self.self_peer_addr,
-                        self.lease_duration_secs,
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        self.is_mysql_leader.store(true, Ordering::Release);
-                        self.sm_store.heartbeat_wake().notify_one();
-                        Ok(None)
-                    }
-                    Ok(false) => match store.get_leader_endpoint().await {
-                        Ok(Some(ep)) => {
-                            *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
-                            self.route_mysql_leader_endpoint(&ep)
+                if self.confirm_local_mysql_lease().await? {
+                    return Ok(None);
+                }
+                match store.get_leader_endpoint().await {
+                    Ok(Some(ep)) => {
+                        *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
+                        if ep.node_id == self.node_id || ep.peer_addr == self.self_peer_addr {
+                            if self.confirm_local_mysql_lease().await? {
+                                return Ok(None);
+                            }
+                            return Err(
+                                "MySQL leadership lease is contested/unavailable; retry request"
+                                    .to_string(),
+                            );
                         }
-                        Ok(None) => Err(
-                            "MySQL leadership lease is contested/unavailable; retry request"
-                                .to_string(),
-                        ),
-                        Err(e) => Err(format!("re-query MySQL leader endpoint: {e}")),
-                    },
-                    Err(e) => Err(format!("acquire MySQL leadership lease: {e}")),
+                        self.route_mysql_leader_endpoint(&ep)
+                    }
+                    Ok(None) => Err(
+                        "MySQL leadership lease is contested/unavailable; retry request"
+                            .to_string(),
+                    ),
+                    Err(e) => Err(format!("re-query MySQL leader endpoint: {e}")),
                 }
             }
             Err(e) => Err(format!("lookup MySQL leader endpoint: {e}")),
@@ -161,12 +261,22 @@ impl SmRequestRouter {
             common::types::Opcode::IsolateNode | common::types::Opcode::DeleteStream => {
                 Duration::from_secs(12)
             }
+            common::types::Opcode::Connect => Duration::from_secs(5),
             _ => Duration::from_secs(2),
         };
         let timeout = self.request_timeout.max(min_timeout);
 
         for hop in 1..=MAX_FORWARD_HOPS {
             if target_peer_addr == self.self_peer_addr {
+                // Never blindly execute locally on a self LeaderHint without verifying
+                // active leadership (ReadIndex in Raft mode or valid lease in MySQL mode).
+                if let Some(raft) = self.sm_store.store().raft_backend() {
+                    raft.ensure_linearizable()
+                        .await
+                        .map_err(|e| format!("self LeaderHint rejected (not Raft leader): {e}"))?;
+                } else if !self.confirm_local_mysql_lease().await? {
+                    return Err("self LeaderHint rejected (not MySQL leader)".to_string());
+                }
                 return self
                     .sm_store
                     .handle_frame(frame.clone(), None)
@@ -308,7 +418,8 @@ impl PeerRpcHandler for SmRequestRouter {
                     _ => Err(Err("target SM is not Raft leader".to_string())),
                 };
             }
-        } else if !self.is_mysql_leader.load(Ordering::Acquire) {
+        } else if !self.leader_lease.has_valid_mysql_lease() {
+            self.leader_lease.clear();
             match self.sm_store.store().get_leader_endpoint().await {
                 Ok(Some(ep))
                     if ep.node_id != self.node_id
@@ -318,7 +429,11 @@ impl PeerRpcHandler for SmRequestRouter {
                     return Err(Ok(ep.peer_addr));
                 }
                 Ok(Some(ep)) if ep.node_id == self.node_id => {
-                    self.is_mysql_leader.store(true, Ordering::Release);
+                    match self.confirm_local_mysql_lease().await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(Err("target SM is not MySQL leader".to_string())),
+                        Err(e) => return Err(Err(e)),
+                    }
                 }
                 _ => {
                     return Err(Err("target SM is not MySQL leader".to_string()));

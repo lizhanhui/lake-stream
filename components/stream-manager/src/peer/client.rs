@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use super::codec::{
-    encode_drain_safety_req, encode_forward_frame_req, encode_propose_cmd_req, encode_raft_rpc_req,
-    encode_snapshot_chunk_req,
+    encode_drain_safety_req, encode_forward_frame_req, encode_ping_req, encode_propose_cmd_req,
+    encode_raft_rpc_req, encode_snapshot_chunk_req,
 };
 use crate::metadata::DrainSafetyStatus;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
@@ -511,6 +511,38 @@ impl PeerClientPool {
                 .error_msg()
                 .unwrap_or("remote snapshot chunk error")
                 .to_string())
+        }
+    }
+
+    pub async fn ping_leader(
+        &self,
+        peer_addr: &str,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        let resp_bytes = self
+            .call_lane("forward", peer_addr, encode_ping_req, timeout)
+            .await?;
+        let env = flatbuffers::root::<fb::PeerEnvelope>(&resp_bytes).map_err(|e| {
+            InternalSnafu {
+                message: format!("decode PingResp envelope: {e}"),
+            }
+            .build()
+        })?;
+        let resp = env.msg_as_ping_resp().ok_or_else(|| {
+            InternalSnafu {
+                message: "unexpected PeerMsg variant for PingReq",
+            }
+            .build()
+        })?;
+        if resp.ok() {
+            Ok(())
+        } else {
+            InternalSnafu {
+                message: resp
+                    .error_msg()
+                    .unwrap_or("remote Raft leader readiness check failed"),
+            }
+            .fail()
         }
     }
 }
