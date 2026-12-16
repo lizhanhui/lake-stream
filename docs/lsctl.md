@@ -111,7 +111,7 @@ lsctl describe ext 12 3 -o json
 
 ### 3b. `describe transitions` (aliases: `transition`, `tr`)
 
-Inspect a stream's persisted epoch-transition state machine (newest epoch first): activation (`Allocated`/`Registering`/`RegisterFailed`/`Ready`/`Superseded`), Phase 2 state, attempts, claim owner, last error, and the per-transition event timeline. This is the first stop when a failover appears stuck.
+Inspect a stream's persisted epoch-transition state machine (newest epoch first): activation (`NotApplicable`/`Pending`/`Ready`/`Superseded`), Phase 2 state (`NotApplicable`/`Pending`/`Committed`), attempts, last error, and the per-transition event timeline. This is the first stop when a creation or failover appears stuck.
 
 ```bash
 lsctl describe transitions orders-events
@@ -122,9 +122,9 @@ lsctl describe transitions 12 --limit 5 -o json
 
 ### 4. `isolate`
 
-Isolate an Extent Node (`Alive -> Draining`) and trigger scheduled 1-RTT seal-and-new evacuation of all active streams hosted on that node (both Primary and Secondary roles).
+Declaratively isolate an Extent Node (`Alive -> Draining` with persisted `drain_mode`: `Planned` or `Panic`), wake Stream Manager's `NodeController` to evacuate active streams asynchronously, and return the node's current `NodeDetail` immediately.
 
-Both `lsctl isolate <NODE_ID_OR_ADDR>` and `lsctl isolate extent-node <NODE_ID_OR_ADDR>` (or `node` / `en`) are accepted.
+Both `lsctl isolate <NODE_ID_OR_ADDR>` and `lsctl isolate extent-node <NODE_ID_OR_ADDR>` (or `node` / `en`) are accepted. Re-running `isolate` on an already-`Draining` node updates its persisted `drain_mode` idempotently (e.g. escalating `planned -> panic`).
 
 ```bash
 # Planned evacuation (default): skips under-quorum streams without fencing
@@ -141,21 +141,18 @@ lsctl -o json isolate en-1 --mode panic --wait --timeout 90
 
 | Option | Short | Default | Description |
 |---|---|---|---|
-| `--mode <MODE>` | `-m` | `planned` | Isolation policy: both `planned` and `panic` evacuate Primaries, evacuate Secondaries when a spare `Alive` node exists, and keep quorum-safe `RF >= 3` Secondaries intact on `N <= RF` clusters for `0 ms` pause. They differ strictly on under-quorum streams (`alive_peers < RF/2 + 1`): `planned` skips them without fencing (preserving writability), while `panic` seals them `SealedOnly` for immediate S3 durability and offloads Primary S3 uploads to all strictly-`Alive` Secondary peers. |
-| `--wait` | `-w` | `false` | Poll `DescribeNode` until `state == Draining`, `active_primary_count == 0`, and `drain_safe == true` (identical for `planned` and `panic`: waits for all Primary uploads, any `< 2`-copy sealed S3 extents, and all evacuable/under-quorum Secondaries while allowing quorum-safe `RF >= 3` Secondaries to remain intact on `N <= RF`). |
+| `--mode <MODE>` | `-m` | `planned` | Persisted isolation policy (`NodeDetail.drain_mode`): both `planned` and `panic` evacuate Primaries, evacuate Secondaries when a spare `Alive` node exists, and keep quorum-safe `RF >= 3` Secondaries intact on `N <= RF` clusters for `0 ms` pause. They differ strictly on under-quorum streams (`alive_peers < RF/2 + 1`): `planned` skips them without fencing (preserving writability), while `panic` seals them `SealedOnly` for immediate S3 durability and offloads Primary S3 uploads to all strictly-`Alive` Secondary peers. |
+| `--wait` | `-w` | `false` | Pure read-only `DescribeNode` watcher: polls until `NodeDetail::is_drain_complete()` holds (`state == Draining && active_primary_count == 0 && drain_safe == true`), identical for `planned` and `panic`. |
 | `--timeout <SECS>` | — | `120` | Maximum seconds to wait when `--wait` is set. |
 | `--poll-interval-ms <MS>` | — | `500` | Poll interval in milliseconds when `--wait` is set (minimum `50`). |
 
-**Summary fields:**
-- `Streams Sealed`: Active streams evacuated to new epochs during this RPC pass.
-- `Streams Sealed-Only`: Under-quorum streams sealed in place (`SealedOnly`, no active successor) in `--mode panic` so their data flushes durably to S3 before the node dies; automatically reopened by Stream Manager once quorum returns.
-- `Streams Degraded`: Subset of sealed streams placed on a degraded replica set (`RF/2 + 1 <= replicas < RF`, e.g., `RF = 3` on 2 remaining `Alive` nodes). Stream Manager automatically re-expands degraded epochs back to full `RF` once `>= RF` strictly-`Alive` nodes are available.
-- `Streams Skipped`: Under-quorum streams skipped **before** Phase 1 in `--mode planned` because fewer than `RF/2 + 1` `Alive` peers remained (preserving full redundancy for `RF = 1/2` and avoiding fencing unwritable streams).
-- `Streams Failed`: Streams that encountered an unexpected seal/registration error (automatically retried by Stream Manager's leader sweep).
-- `Remaining Active Extents`, `Unflushed Sealed S3`, `At-Risk Sealed S3`, `Drain Safe`: Post-pass status of the node.
+**Returned `NodeDetail` status fields:**
+- `State`, `Drain Mode`: `Draining` and persisted policy (`Planned` or `Panic`, or `-` when `Alive`/`Dead`).
+- `Active Primaries`, `Active Secondaries`: Current-epoch active extents remaining on this node (`NodeController` drains Primaries and evacuable Secondaries asynchronously).
+- `Unflushed Sealed S3`, `At-Risk Sealed S3`, `Drain Safe`: Live S3 durability and cluster drain-safety status (`NodeDetail::is_drain_complete()`).
 
 **Exit codes with `--wait`:**
-- `0`: Node is `Draining` with `0` active extents, `0` unflushed sealed S3 extents, and `drain_safe == true` — safe to stop, restart, or release to cloud VM reclamation.
+- `0`: `NodeDetail::is_drain_complete()` is `true` (`state == Draining`, `active_primary_count == 0`, `drain_safe == true`) — safe to stop, restart, or release to cloud VM reclamation.
 - `1`: Timed out before draining finished, **or** the node transitioned to `Dead` (crashed / force-reclaimed mid-drain) or returned to `Alive` before draining completed.
 
 ---
