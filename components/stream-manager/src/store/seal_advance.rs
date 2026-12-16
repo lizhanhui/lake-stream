@@ -17,19 +17,19 @@ impl StreamManagerStore {
     /// successor extent on a healthy replica set, and register the new Primary.
     ///
     /// Shared by client-driven `handle_epoch_seal` and leader-driven proactive
-    /// dead-node failover (`heartbeat_checker`).
+    /// dead-node failover (`StreamController`).
     ///
     /// Guarantees:
-    /// - Fences against `expected_epoch` inside the same MySQL transaction as
+    /// - Fences against `expected_epoch` inside the same metadata transaction as
     ///   sealing, successor allocation, and replica insertion (Findings 5 & 6).
     /// - Reconciles any autonomous predecessor extents reported by the sealed EN.
     /// - Keeps the successor hidden (transition activation != Ready) until
     ///   Primary `RegisterExtent` ACKs, and ensures stale-seal / CAS-loser paths
     ///   also confirm Primary readiness before returning a route.
-    /// - Drives the epoch transition (claim → register → Ready) and only then
+    /// - Drives the epoch transition (`Pending -> Ready / Superseded`) and only then
     ///   dispatches Phase 2 `SealExtentNodeCommit`, so in-flight appends wake
     ///   after the new route is visible; on failure the transition row stays
-    ///   non-terminal for the reconciler sweep (Phase 2 stays `Pending`).
+    ///   non-terminal for `StreamController` sweep retry (Phase 2 stays `Pending`).
     ///
     /// Returns `(effective_epoch, sealed_end_offset, primary_addr)`.
     pub async fn seal_and_advance_epoch(
@@ -59,11 +59,11 @@ impl StreamManagerStore {
         }
     }
 
-    /// Planned epoch migration (used by `isolate_node`, `heartbeat_checker` drain
-    /// sweeps, and degraded-epoch re-expansion): pre-checks that at least
-    /// `RF/2 + 1` strictly `Alive` peers exist **before** sending Phase 1
-    /// `SealExtentNodePrepare`, so a healthy stream is never fenced without a
-    /// viable successor replica set.
+    /// Planned epoch migration (used by `NodeController` drain sweeps and
+    /// `StreamController` degraded-epoch re-expansion / sealed-only reopening):
+    /// pre-checks that at least `RF/2 + 1` strictly `Alive` peers exist **before**
+    /// sending Phase 1 `SealExtentNodePrepare`, so a healthy stream is never fenced
+    /// without a viable successor replica set.
     pub async fn seal_and_advance_epoch_planned(
         &self,
         stream_id: StreamId,
@@ -157,9 +157,25 @@ impl StreamManagerStore {
                 }
                 .build());
             }
-            return self
-                .confirm_already_advanced_epoch_locked(permit, stream_id, Epoch(0))
-                .await;
+            let (effective_epoch, primary_addr) = self
+                .ensure_epoch_primary_ready_locked(permit, stream_id, Epoch(0))
+                .await?;
+            let degraded = match (
+                self.store.get_stream(stream_id).await,
+                self.store.get_replicas(stream_id, effective_epoch).await,
+            ) {
+                (Ok(Some(stream_row)), Ok(replicas)) => {
+                    replicas.len() < stream_row.replication_factor as usize
+                }
+                _ => false,
+            };
+            return Ok(PlannedSealOutcome::Sealed {
+                new_epoch: effective_epoch,
+                end_offset: Offset(0),
+                new_primary: primary_addr,
+                degraded,
+                already_advanced: false,
+            });
         }
         if expected_epoch.0 < current_epoch.0 {
             info!(

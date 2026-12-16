@@ -62,8 +62,8 @@ impl StreamManager {
     /// 3. Spawn the internal peer server (`PeerServer`) and multiplexed RPC server (`SmRequestRouter`).
     /// 4. Bootstrap the Raft cluster on first boot (when `metadata_backend = "raft"`).
     /// 5. Start optional HTTP `/healthz`, `/readyz`, `/metrics`, `/cluster/drain-safe` server.
-    /// 6. Start the leadership & heartbeat checker loop (which runs `reconcile_on_startup`
-    ///    asynchronously upon acquiring leadership).
+    /// 6. Start the leadership & controller loop (`run_controller`, which runs
+    ///    `reconcile_on_startup` asynchronously upon acquiring leadership).
     pub async fn start(config: StreamManagerConfig) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
@@ -206,7 +206,7 @@ impl StreamManager {
         //     startup reconciliation synchronously ONLY if this instance won
         //     the leadership lease (never competing with an active Leader from
         //     a standby SM). Subsequent `follower -> leader` failovers run
-        //     `reconcile_on_startup` asynchronously in `run_heartbeat_checker`.
+        //     `reconcile_on_startup` asynchronously in `run_controller`.
         if config.metadata_backend == MetadataBackendKind::Mysql {
             let attempt_started = Instant::now();
             match store
@@ -276,7 +276,7 @@ impl StreamManager {
         // 8. Start Kubernetes-style SM controller & leadership monitor (runs async
         //    `reconcile_on_startup`, NodeController, StreamController, and GcController).
         let controller_sm_store = Arc::clone(&stream_manager_store);
-        let controller_interval = Duration::from_millis(config.heartbeat_check_interval_ms as u64);
+        let controller_interval = Duration::from_millis(config.controller_interval_ms as u64);
         let lease_duration_secs = config.leadership_lease_duration_secs;
         let flush_staleness_threshold_ms = config.flush_staleness_threshold_ms;
         let gc_config = MetadataGcConfig {

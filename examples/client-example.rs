@@ -3,7 +3,7 @@
 //! This example starts a StreamManager and multiple ExtentNodes as separate background tasks,
 //! then walks through the complete stream lifecycle:
 //!
-//! 1. Start StreamManager (with MySQL metadata + heartbeat checker)
+//! 1. Start StreamManager (with MySQL metadata + controller manager)
 //! 2. Start 3 ExtentNodes that auto-register with StreamManager via heartbeat
 //! 3. Create a stream with replication_factor=2 (1 Primary + 1 Secondary)
 //! 4. Append records to the primary ExtentNode

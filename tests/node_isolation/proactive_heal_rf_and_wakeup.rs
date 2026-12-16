@@ -1,5 +1,5 @@
 //! Integration tests for `HealReplica` concurrency/edge cases across RF=2/RF=3/RF=5
-//! and immediate `heartbeat_checker` wake-up on `Connect` incarnation changes.
+//! and immediate controller wake-up on `Connect` incarnation changes.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -36,7 +36,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -216,7 +216,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -354,12 +354,12 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
     let _ = env_logger::try_init();
     let s3 = s3_test_config();
 
-    // Deliberately long heartbeat check (30s) so heartbeat_checker CANNOT mask
+    // Deliberately long controller interval (30s) so periodic ticks CANNOT mask
     // Primary-driven RF=2 HealReplica.
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 30_000,
+        controller_interval_ms: 30_000,
         ..Default::default()
     };
     let _meta = support::clean_database(&sm_cfg.mysql_url()).await;
@@ -496,12 +496,12 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
     sm.stop().await;
 }
 
-/// Waking `heartbeat_checker` immediately when `handle_connect` observes a new
+/// Waking `ControllerManager` immediately when `handle_connect` observes a new
 /// `incarnation_id` recovers fast in-place Secondary restarts (`A3`) without
-/// waiting for `heartbeat_check_interval_ms`.
+/// waiting for `controller_interval_ms`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
+async fn connect_incarnation_change_wakes_controller_immediately() {
     let _ = env_logger::try_init();
     let s3 = s3_test_config();
 
@@ -510,7 +510,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 30_000,
+        controller_interval_ms: 30_000,
         ..Default::default()
     };
     let _meta = support::clean_database(&sm_cfg.mysql_url()).await;
@@ -518,7 +518,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
     let sm_addr = sm.addr().to_string();
 
     // Disable Primary-driven HealReplica (`secondary_heal_grace_secs = 0`) so
-    // this test strictly verifies the `handle_connect` -> `heartbeat_checker` wake-up.
+    // this test strictly verifies the `handle_connect` -> `controller_wake` wake-up.
     let mut cfg1 = make_en_cfg(&sm_addr, "wake-en-1", 30_000, Some(&s3));
     let mut cfg2 = make_en_cfg(&sm_addr, "wake-en-2", 30_000, Some(&s3));
     let mut cfg3 = make_en_cfg(&sm_addr, "wake-en-3", 30_000, Some(&s3));
@@ -583,7 +583,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
     let restarted = ExtentNode::start(restart_cfg).await;
     ens.push((sec_node_id, restarted.addr().to_string(), restarted));
 
-    // Must fail over within 2s (vs 30s heartbeat_check_interval_ms).
+    // Must fail over within 2s (vs 30s controller_interval_ms).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let new_epoch = loop {
         let exts = sm_client.describe_stream(sid, 1).await.unwrap();
@@ -595,7 +595,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Connect incarnation change did not wake heartbeat_checker promptly: {exts:?}"
+            "Connect incarnation change did not wake controller promptly: {exts:?}"
         );
         sleep(Duration::from_millis(25)).await;
     };

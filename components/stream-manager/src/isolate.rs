@@ -554,6 +554,7 @@ impl StreamManagerStore {
         );
         self.clear_addr_suspect(&resolved.addr);
         self.controller_wake().notify_one();
+        self.transition_wake().notify_one();
 
         match self.store.describe_nodes(Some(&resolved.node_id)).await {
             Ok(mut nodes) if !nodes.is_empty() => Frame::new(

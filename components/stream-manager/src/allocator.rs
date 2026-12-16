@@ -12,7 +12,7 @@ use common::types::NodeMetrics;
 const SUSPECT_ADDR_TTL: Duration = Duration::from_secs(60);
 
 /// Leader-local suspect address tracker shared between `StreamManagerStore`,
-/// `Allocator`, and `heartbeat_checker`.
+/// `Allocator`, and `controller`.
 ///
 /// Entries are recorded when an ExtentNode fails Phase 1 seal, `RegisterExtent`,
 /// or a pre-flight TCP reachability probe before its heartbeat expires. Cleared

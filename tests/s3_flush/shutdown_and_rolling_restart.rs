@@ -171,7 +171,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 250,
+        controller_interval_ms: 250,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 5000,
         ..StreamManagerConfig::default()
@@ -436,7 +436,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: sm_health_port,
-        heartbeat_check_interval_ms: 300,
+        controller_interval_ms: 300,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 2000,
         ..StreamManagerConfig::default()

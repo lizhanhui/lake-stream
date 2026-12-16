@@ -518,8 +518,7 @@ impl MySqlMetadataBackend {
     }
 
     /// Return distinct `(stream_id, epoch)` pairs for `Active` extents that have any
-    /// matching-incarnation replica on a `Draining` node (used by `heartbeat_checker`
-    /// as the background self-healing sweep).
+    /// matching-incarnation replica on a `Draining` node (used by `NodeController`).
     pub async fn get_active_streams_on_draining_nodes(
         &self,
     ) -> Result<Vec<(StreamId, Epoch)>, StorageError> {

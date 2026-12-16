@@ -24,7 +24,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -102,7 +102,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
 
     // Now isolate 1 of the 3 surviving nodes -> only 2 Alive nodes remain
     // (`2 >= epoch_quorum (2)` BUT `2 < rf_quorum (3)`!).
-    // Both `isolate_node` AND `heartbeat_checker` MUST skip before Phase 1 so the
+    // `NodeController` MUST skip before Phase 1 so the
     // degraded RF=5 stream is NEVER fenced!
     let iso = sm_client
         .isolate_node(&degraded_primary_addr)
@@ -111,7 +111,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     assert_eq!(iso.state, NodeState::Draining);
     assert_eq!(iso.drain_mode, Some(common::types::IsolateMode::Planned));
 
-    // Wait across multiple heartbeat_checker ticks (200ms interval -> ~4 ticks).
+    // Wait across multiple controller ticks (200ms interval -> ~4 ticks).
     sleep(Duration::from_millis(900)).await;
 
     let exts = sm_client.describe_stream(sid, 1).await.unwrap();
@@ -139,7 +139,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
 ///    epoch intact (zero epoch bumps, 0 ms write failover pause).
 /// 2. When an `RF=3` Primary crashes abruptly while still `Alive` in MySQL
 ///    (before heartbeat expiry) and failover moves the stream to a degraded
-///    2-replica epoch, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST NOT
+///    2-replica epoch, `StreamController`'s `ReexpandDegraded` sweep MUST NOT
 ///    seal the healthy degraded epoch back onto the dead node — and MUST
 ///    re-expand back to full `RF=3` once that node genuinely restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -148,7 +148,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 150,
+        controller_interval_ms: 150,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -206,7 +206,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     // (`SIGTERM` -> `IsolateMode::Panic`). With `N=3` and 2/3 quorum intact, SM
     // MUST skip evacuating `sid_sec_test` (zero epoch bumps during outage), AND
     // once that Secondary restarts IN-PLACE on the exact same `addr` with a new
-    // incarnation, `heartbeat_checker` MUST re-expand `sid_sec_test` back to
+    // incarnation, `StreamController` MUST re-expand `sid_sec_test` back to
     // 3/3 live replicas (`alive_count == 3`).
     let sec_idx = nodes
         .iter()
@@ -299,7 +299,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         "degraded epoch must not include crashed node: {before:?}"
     );
 
-    // Wait across ~6 heartbeat_checker ticks (150ms each). `ReexpandDegraded`
+    // Wait across ~6 controller ticks (150ms each). `ReexpandDegraded`
     // MUST filter/probe out `crashed_addr` and leave `degraded_ep` untouched!
     sleep(Duration::from_millis(950)).await;
     let after_ticks = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
@@ -340,7 +340,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
 ///   Secondaries MUST NOT count each other (`Draining`) as surviving quorum peers;
 ///   the second `Panic` isolation MUST seal the stream `SealedOnly` instead of skipping.
 /// - ISO-6: When an unrelated 4th node stays `Draining` while 3 strictly-`Alive`
-///   nodes are available, `heartbeat_checker`'s `ReexpandDegraded` sweep MUST still
+///   nodes are available, `StreamController`'s `ReexpandDegraded` sweep MUST still
 ///   re-expand a degraded 2-replica `RF = 3` epoch back to full 3/3 strictly-`Alive`
 ///   replicas without placing any replica on the `Draining` node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -349,14 +349,14 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        // Long heartbeat check interval during Part A so `heartbeat_checker` does
+        // Periodic controller interval (500ms); IsolateNode wakes NodeController immediately.
         // not race our explicit `isolate_node_with_mode` assertions; Part B drives
         // `check_expired_and_recover` or waits on a short-interval SM? Use 150ms
         // after Part A by testing ISO-2 first with a short-interval SM? No — we
         // can run Part A and Part B cleanly on a single 250ms SM (Part A takes
         // <30ms, or better: stop Part A's SM? No, 5000ms interval + explicit
         // `sm` check — let's use 500ms and run Part A immediately!).
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -445,7 +445,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     // Unisolate both secondaries so stream reopens at RF=3, then start a 4th node,
     // keep Secondary #1 Draining while degrading an RF=3 stream onto 2 Alive nodes,
     // then unisolate Secondary #2 so 3 strictly-Alive nodes exist while Secondary #1
-    // REMAINS Draining. Verify `heartbeat_checker` re-expands back to 3/3 strictly-Alive
+    // REMAINS Draining. Verify `StreamController` re-expands back to 3/3 strictly-Alive
     // replicas despite Secondary #1 staying Draining!
     sm_client.unisolate_node(secondaries[0].0).await.unwrap();
     sm_client.unisolate_node(secondaries[1].0).await.unwrap();

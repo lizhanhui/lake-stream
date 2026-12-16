@@ -408,7 +408,7 @@ impl StreamClient {
                 .build()
             })?;
             match node.state {
-                NodeState::Draining if node.active_primary_count == 0 && node.drain_safe => {
+                NodeState::Draining if node.is_drain_complete() => {
                     return Ok(node);
                 }
                 NodeState::Dead => {

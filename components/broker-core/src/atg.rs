@@ -400,7 +400,8 @@ impl AdaptiveTrieGeneralization {
         // Provision a density-tuned LakeStream stream (`atg/{route_hash:016x}`).
         // Two brokers can miss `broker_atg_stream` together and both call CreateStream
         // for this deterministic name. The loser gets `StorageError::StreamAlreadyExists`
-        // and adopts the winner's stream once its initial extent is `primary_ready`.
+        // and adopts the winner's stream via `describe_stream_by_name`; data-plane
+        // appends wait lazily if initial placement is still in flight.
         let stream_name = format!("atg/{route_hash:016x}");
         let created_sid = self.provision_atg_stream(&stream_name).await?;
 

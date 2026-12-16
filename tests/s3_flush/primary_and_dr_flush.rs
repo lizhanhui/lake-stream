@@ -245,7 +245,7 @@ async fn staleness_scan_triggers_dr_flush() {
     primary_en.kill();
     info!("[test] Killed primary at {primary_addr}");
 
-    // Wait for SM heartbeat checker to detect dead node + staleness scan (5s threshold).
+    // Wait for SM controller to detect dead node + GcController staleness scan (5s threshold).
     info!("[test] Waiting for staleness scan...");
     sleep(Duration::from_secs(10)).await;
 
@@ -294,7 +294,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 400,
+        controller_interval_ms: 400,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 1000, // 1s staleness threshold
         ..StreamManagerConfig::default()
@@ -388,7 +388,7 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
 
     let (bucket, namespace, path_style) = s3_test_config();
     let mut cfg = sm_config_fast();
-    // Prevent background heartbeat checker from racing with our manual `flush_stale_extents` calls.
+    // Prevent background GcController from racing with our manual `flush_stale_extents` calls.
     cfg.flush_staleness_threshold_ms = 600_000;
     let meta = support::clean_database(&cfg.mysql_url()).await;
 

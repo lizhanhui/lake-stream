@@ -267,7 +267,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 400,
+        controller_interval_ms: 400,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 5000,
         ..StreamManagerConfig::default()

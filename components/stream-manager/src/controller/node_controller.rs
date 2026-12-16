@@ -76,13 +76,7 @@ impl NodeController {
         }
 
         let store = ctx.sm_store.store();
-        let draining_nodes = match store.get_draining_nodes().await {
-            Ok(nodes) => nodes,
-            Err(e) => {
-                warn!("node controller: get_draining_nodes failed: {e}");
-                return Ok(0);
-            }
-        };
+        let draining_nodes = store.get_draining_nodes().await?;
         if draining_nodes.is_empty() {
             return Ok(0);
         }
@@ -97,14 +91,11 @@ impl NodeController {
             })
             .collect();
 
-        let draining_streams: HashSet<(StreamId, Epoch)> =
-            match store.get_active_streams_on_draining_nodes().await {
-                Ok(list) => list.into_iter().collect(),
-                Err(e) => {
-                    warn!("node controller: get_active_streams_on_draining_nodes failed: {e}");
-                    HashSet::new()
-                }
-            };
+        let draining_streams: HashSet<(StreamId, Epoch)> = store
+            .get_active_streams_on_draining_nodes()
+            .await?
+            .into_iter()
+            .collect();
 
         let mut drained_count = 0usize;
 

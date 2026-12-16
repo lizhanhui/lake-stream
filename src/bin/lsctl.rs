@@ -727,7 +727,7 @@ async fn resolve_stream_and_describe(
 }
 
 fn is_node_fully_drained(node: &NodeDetail) -> bool {
-    node.state == NodeState::Draining && node.active_primary_count == 0 && node.drain_safe
+    node.is_drain_complete()
 }
 
 async fn run_binding_command(

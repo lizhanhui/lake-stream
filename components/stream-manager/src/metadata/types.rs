@@ -50,7 +50,7 @@ pub struct ClusterInventorySnapshot {
 }
 
 /// Summary of a stream that currently has no `Active` extent, used by
-/// `heartbeat_checker` to distinguish SM-fenced `SealedOnly` epochs from
+/// `StreamController` to distinguish SM-fenced `SealedOnly` epochs from
 /// healthy Primary backpressure `SealedOnly` streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealedOnlyStreamInfo {

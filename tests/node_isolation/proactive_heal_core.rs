@@ -40,7 +40,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -210,7 +210,7 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 300,
+        controller_interval_ms: 300,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -301,7 +301,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

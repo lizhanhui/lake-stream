@@ -22,7 +22,7 @@ data:
     mysql_username = {{ .Values.mysql.username | quote }}
     mysql_password = "${escaped_pw}"
     mysql_database = {{ .Values.mysql.database | quote }}
-    heartbeat_check_interval_ms = {{ .Values.streamManager.heartbeatCheckIntervalMs | int64 }}
+    controller_interval_ms = {{ .Values.streamManager.controllerIntervalMs | int64 }}
     leadership_lease_duration_secs = {{ .Values.streamManager.leadershipLeaseDurationSecs | int64 }}
     flush_staleness_threshold_ms = {{ .Values.streamManager.flushStalenessThresholdMs | int64 }}
     metadata_retention_secs = {{ .Values.streamManager.metadataRetentionSecs | int64 }}

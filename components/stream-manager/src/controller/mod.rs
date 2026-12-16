@@ -82,9 +82,9 @@ impl<'a> ReconcileContext<'a> {
 /// [`NodeController`], [`StreamController`], and [`GcController`].
 ///
 /// Wakes immediately on `StreamManagerStore::controller_wake()` (fired on
-/// `Connect`, `Disconnect`, `IsolateNode`, `UnisolateNode`, and follower
-/// forwarding leader hints), Raft leadership changes, periodic `check_interval`
-/// ticks, or graceful shutdown.
+/// `CreateStream`, `Connect`, `Disconnect`, `IsolateNode`, `UnisolateNode`, and
+/// follower forwarding leader hints), Raft leadership changes, periodic
+/// `check_interval` ticks, or graceful shutdown.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_controller(
     sm_store: Arc<StreamManagerStore>,
@@ -103,6 +103,7 @@ pub async fn run_controller(
     let mut is_leader = leader_lease.is_leader();
     let mut last_gc_at: Option<Instant> = None;
     let mut reconcile_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut transition_handle: Option<tokio::task::JoinHandle<()>> = None;
     let wake = sm_store.controller_wake();
     let mut ticker = tokio::time::interval(check_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -158,6 +159,9 @@ pub async fn run_controller(
                 if let Some(handle) = reconcile_handle.take() {
                     handle.abort();
                 }
+                if let Some(handle) = transition_handle.take() {
+                    handle.abort();
+                }
                 is_leader = false;
                 false
             }
@@ -166,6 +170,9 @@ pub async fn run_controller(
                 metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
                 leader_lease.clear();
                 if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = transition_handle.take() {
                     handle.abort();
                 }
                 is_leader = false;
@@ -177,6 +184,9 @@ pub async fn run_controller(
         if became_leader {
             sm_store.on_became_leader();
             if let Some(handle) = reconcile_handle.take() {
+                handle.abort();
+            }
+            if let Some(handle) = transition_handle.take() {
                 handle.abort();
             }
             let reconcile_sm = Arc::clone(&sm_store);
@@ -193,6 +203,18 @@ pub async fn run_controller(
                     })
                     .await;
             }));
+        }
+
+        // Ensure the dedicated transition controller loop is running whenever we
+        // hold leadership — including MySQL startup where `StreamManager::start`
+        // already acquired the leadership lease before spawning `run_controller`.
+        if is_leader && transition_handle.is_none() {
+            transition_handle = Some(StreamController::spawn_transition_loop(
+                Arc::clone(&sm_store),
+                Arc::clone(&leader_lease),
+                store.is_raft(),
+                check_interval,
+            ));
         }
 
         // Refresh cached cluster inventory for non-blocking OTLP metrics export.
@@ -297,6 +319,9 @@ pub async fn run_controller(
                 if let Some(handle) = reconcile_handle.take() {
                     handle.abort();
                 }
+                if let Some(handle) = transition_handle.take() {
+                    handle.abort();
+                }
             }
         }
 
@@ -327,6 +352,9 @@ pub async fn run_controller(
             _ = shutdown_rx.recv() => {
                 info!("SM controller received shutdown signal");
                 if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = transition_handle.take() {
                     handle.abort();
                 }
                 if is_leader {

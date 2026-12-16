@@ -27,7 +27,7 @@ fn sm_config() -> StreamManagerConfig {
     StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 1000,
+        controller_interval_ms: 1000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     }

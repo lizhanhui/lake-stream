@@ -159,11 +159,15 @@ mod stream_gate_regressions {
             },
             None,
         );
+        let wake = store.transition_wake();
         let resp = store.handle_frame(create_frame, None).await.unwrap();
         let sid = match resp.variable_header {
             VariableHeader::CreateStreamResp { stream_id, .. } => stream_id,
             other => panic!("expected CreateStreamResp, got {other:?}"),
         };
+        tokio::time::timeout(Duration::from_millis(100), wake.notified())
+            .await
+            .expect("CreateStream must wake transition_wake immediately");
 
         assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(0));
         // Must NOT be treated as SealedOnly while unplaced at Epoch(0).
@@ -176,11 +180,8 @@ mod stream_gate_regressions {
             "Epoch(0) stream must not appear in get_streams_without_mutable_extent"
         );
 
-        // Wait for the detached initial reconcile task (or sweep) to run with 0 nodes,
-        // recording `placement_failed` and leaving Epoch(0) Pending.
-        let _ = store.reconcile_sweep(16).await;
-        drop(store.stream_gate.acquire(sid).await);
-        let _ = store.reconcile_sweep(16).await;
+        // One controller sweep with 0 nodes records `placement_failed` and leaves Epoch(0) Pending.
+        assert_eq!(store.reconcile_sweep(16).await.unwrap(), 0);
         let tr0 = meta
             .get_advance_transition(sid, Epoch(0))
             .await
@@ -188,7 +189,7 @@ mod stream_gate_regressions {
             .unwrap();
         assert_eq!(tr0.activation, ActivationState::Pending);
         assert!(tr0.new_extent_id.is_none());
-        assert!(tr0.register_attempts >= 1);
+        assert_eq!(tr0.register_attempts, 1);
         assert!(tr0.last_error.is_some());
 
         // DescribeStream on existing Pending stream returns Ok([]); unknown ID returns UnknownStream.
@@ -234,7 +235,7 @@ mod stream_gate_regressions {
             .await
             .unwrap();
 
-        assert_eq!(store.reconcile_sweep(16).await, 1);
+        assert_eq!(store.reconcile_sweep(16).await.unwrap(), 1);
         assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(1));
         assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
         assert_eq!(
@@ -280,7 +281,7 @@ mod stream_gate_regressions {
             )
             .await
             .unwrap();
-        assert_eq!(store_a.reconcile_sweep(16).await, 0);
+        assert_eq!(store_a.reconcile_sweep(16).await.unwrap(), 0);
         assert!(
             meta.get_stream_by_name("suspect-replace-stream")
                 .await
@@ -297,7 +298,7 @@ mod stream_gate_regressions {
         meta.register_node("en-good", &good_addr, 5000, "az-2", "pg-2")
             .await
             .unwrap();
-        assert_eq!(store_a.reconcile_sweep(16).await, 1);
+        assert_eq!(store_a.reconcile_sweep(16).await.unwrap(), 1);
         assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
         assert!(meta.is_epoch_ready(sid, Epoch(2)).await.unwrap());
 
@@ -315,7 +316,7 @@ mod stream_gate_regressions {
             .unwrap();
         // Store B (new leader) sweeps first -> Epoch(1) Ready!
         // (Also completes Phase 2 on `sid`'s Epoch(2) now that `en-bad` is Dead.)
-        assert!(store_b.reconcile_sweep(16).await >= 1);
+        assert!(store_b.reconcile_sweep(16).await.unwrap() >= 1);
         assert!(meta.is_epoch_ready(handoff_sid, Epoch(1)).await.unwrap());
         // Stepped-down Store A tries driving stale Epoch(0) row -> Superseded, stream stays intact!
         let permit_a = store_a.stream_gate.acquire(handoff_sid).await;
@@ -418,7 +419,7 @@ mod stream_gate_regressions {
             .await
             .unwrap();
         // Sweep wins gate first and fails against mock EN (version 0 -> 1).
-        assert_eq!(store.reconcile_sweep(16).await, 0);
+        assert_eq!(store.reconcile_sweep(16).await.unwrap(), 0);
         let after_sweep = meta
             .get_advance_transition(s1, Epoch(1))
             .await
@@ -482,7 +483,7 @@ mod stream_gate_regressions {
             )
             .await
             .unwrap();
-        assert_eq!(store.reconcile_sweep(16).await, 1);
+        assert_eq!(store.reconcile_sweep(16).await.unwrap(), 1);
         assert_eq!(en1_hits.load(Ordering::SeqCst), hits_before_b + 1);
 
         let permit2 = store.stream_gate.acquire(s2).await;
@@ -542,7 +543,7 @@ mod stream_gate_regressions {
             .unwrap();
 
         let store = StreamManagerStore::new(meta.clone());
-        let repaired = store.reconcile_sweep(16).await;
+        let repaired = store.reconcile_sweep(16).await.unwrap();
         assert_eq!(repaired, 0, "failed replacement must not count as repaired");
         assert_eq!(
             draining_hits.load(Ordering::SeqCst),
@@ -566,7 +567,7 @@ mod stream_gate_regressions {
             .await
             .unwrap();
 
-        let repaired2 = store.reconcile_sweep(16).await;
+        let repaired2 = store.reconcile_sweep(16).await.unwrap();
         assert_eq!(repaired2, 1);
         assert_eq!(
             draining_hits.load(Ordering::SeqCst),
@@ -650,6 +651,103 @@ mod stream_gate_regressions {
             .await
             .expect("unisolate_node must wake controller immediately");
 
+        backend.shutdown().await;
+    }
+
+    /// P2-1 & P2-2 regressions:
+    /// - `handle_create_stream` only persists Epoch(0) + wakes `controller_wake`
+    ///   without spawning a second reconciler (`RegisterExtent` hits remain 0 until
+    ///   `controller::reconcile_once` runs).
+    /// - Sealing an unplaced Epoch(0) stream returns `already_advanced: false`,
+    ///   `new_epoch: Epoch(1)`, `end_offset: Offset(0)`, and supersedes Epoch(0).
+    #[tokio::test]
+    async fn create_stream_uses_single_controller_and_epoch0_seal_reports_not_already_advanced() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (en_addr, en_hits, en_task) = spawn_mock_en(0).await;
+        meta.register_node("en-1", &en_addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+
+        let store = Arc::new(StreamManagerStore::new(meta.clone()));
+        let wake = store.transition_wake();
+
+        // 1. CreateStream commits Epoch(0) and wakes transition_wake without calling RegisterExtent.
+        let create_frame = Frame::new(
+            VariableHeader::CreateStream {
+                request_id: 1,
+                stream_name: "single-reconciler-stream".into(),
+                replication_factor: 1,
+                storage_class: StorageClass::Memory,
+                timestamp_type: TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
+            None,
+        );
+        let resp = store.handle_frame(create_frame, None).await.unwrap();
+        let sid1 = match resp.variable_header {
+            VariableHeader::CreateStreamResp { stream_id, .. } => stream_id,
+            other => panic!("expected CreateStreamResp, got {other:?}"),
+        };
+        tokio::time::timeout(Duration::from_millis(100), wake.notified())
+            .await
+            .expect("handle_create_stream must wake controller");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            en_hits.load(Ordering::SeqCst),
+            0,
+            "handle_create_stream must not spawn a background reconciler calling RegisterExtent"
+        );
+        assert_eq!(meta.get_stream_epoch(sid1).await.unwrap(), Epoch(0));
+
+        // Running the controller pass activates sid1 to Epoch(1) Ready.
+        let (_dead, _rec, repaired) = crate::controller::reconcile_once(&store).await.unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(en_hits.load(Ordering::SeqCst), 1);
+        assert!(meta.is_epoch_ready(sid1, Epoch(1)).await.unwrap());
+
+        // 2. Sealing an unplaced Epoch(0) stream performs initial placement with
+        //    `already_advanced == false`, `end_offset == 0`, and supersedes Epoch(0).
+        let (sid2, _) = meta
+            .create_stream(
+                "epoch0-seal-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let outcome = store
+            .seal_and_advance_epoch_planned(sid2, Epoch(0))
+            .await
+            .unwrap();
+        match outcome {
+            crate::store::PlannedSealOutcome::Sealed {
+                new_epoch,
+                end_offset,
+                new_primary,
+                degraded,
+                already_advanced,
+            } => {
+                assert_eq!(new_epoch, Epoch(1));
+                assert_eq!(end_offset, common::types::Offset(0));
+                assert_eq!(new_primary, en_addr);
+                assert!(!degraded);
+                assert!(!already_advanced);
+            }
+            other => panic!("expected Sealed, got {other:?}"),
+        }
+        assert_eq!(
+            meta.get_advance_transition(sid2, Epoch(0))
+                .await
+                .unwrap()
+                .unwrap()
+                .activation,
+            ActivationState::Superseded
+        );
+        assert!(meta.is_epoch_ready(sid2, Epoch(1)).await.unwrap());
+
+        en_task.abort();
         backend.shutdown().await;
     }
 }

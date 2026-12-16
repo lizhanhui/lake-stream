@@ -177,6 +177,10 @@ impl StreamManagerStore {
                 .await?
             {
                 InitialExtentAllocation::AlreadyAllocated { current_epoch } => {
+                    let _ = self
+                        .store
+                        .supersede_activation(row, "initial_extent_allocated", actor)
+                        .await;
                     return Ok(DriveOutcome::Superseded(current_epoch));
                 }
                 InitialExtentAllocation::Allocated {
@@ -542,21 +546,20 @@ impl StreamManagerStore {
     /// Sweep non-terminal transitions oldest-first.
     ///
     /// Uses `StreamGate::try_acquire` per stream so the background sweep never
-    /// interferes with or stalls behind an active `create_stream` / `seal` RPC
-    /// on the same stream, while immediately repairing orphaned `Pending` rows
-    /// left behind by a previous SM crash or transient failure.
-    pub async fn reconcile_sweep(&self, limit: u32) -> usize {
-        let rows = match self.store.list_non_terminal_transitions(limit).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("epoch transition sweep: list query failed: {e}");
-                return 0;
-            }
-        };
+    /// interferes with or stalls behind an active `seal` RPC on the same stream,
+    /// while driving declarative `Epoch(0)` placement, orphaned `Pending` rows,
+    /// and pending Phase 2 deliveries.
+    pub async fn reconcile_sweep(&self, limit: u32) -> Result<usize, StorageError> {
+        let rows = self.store.list_non_terminal_transitions(limit).await?;
+        let full_page = rows.len() >= limit as usize;
         const STUCK_THRESHOLD_SECS: i64 = 300;
         let (mut stuck_total, mut stuck_pending, mut stuck_phase2) = (0u64, 0u64, 0u64);
         for row in &rows {
-            if row.updated_age_secs < STUCK_THRESHOLD_SECS {
+            // Measure age from `created_at` (not `updated_at`) so periodic retry
+            // failures (`record_activation_failure` bumping `updated_at`) never
+            // mask a stream stuck unplaceable or unactivatable past the threshold.
+            let created_age_secs = row.created_age_ms / 1000;
+            if created_age_secs < STUCK_THRESHOLD_SECS {
                 continue;
             }
             stuck_total += 1;
@@ -567,12 +570,13 @@ impl StreamManagerStore {
                 stuck_phase2 += 1;
             }
             warn!(
-                "epoch transition stuck: stream {} epoch {} kind {:?} activation {:?} phase2 {:?} age {}s attempts reg={} phase2={} last_error={:?}",
+                "epoch transition stuck: stream {} epoch {} kind {:?} activation {:?} phase2 {:?} created_age={}s updated_age={}s attempts reg={} phase2={} last_error={:?}",
                 row.stream_id,
                 row.epoch,
                 row.kind,
                 row.activation,
                 row.phase2,
+                created_age_secs,
                 row.updated_age_secs,
                 row.register_attempts,
                 row.phase2_attempts,
@@ -756,7 +760,13 @@ impl StreamManagerStore {
                 }
             }
         }
-        repaired
+        // If the page was full and we made progress, re-wake the controller
+        // immediately so burst stream creations (> `limit`) drain without waiting
+        // for the next periodic tick (without busy-spinning when `repaired == 0`).
+        if full_page && repaired > 0 {
+            self.transition_wake().notify_one();
+        }
+        Ok(repaired)
     }
 
     fn primary_addr_for_transition(replicas: &[crate::metadata::StreamReplicaRow]) -> String {

@@ -24,7 +24,7 @@ streamManager:
   raftPort: 9802
   # HTTP health, Prometheus `/metrics`, & cluster drain-safety port (`/healthz`, `/readyz`, `/metrics`, `/cluster/drain-safe`, `0` disables).
   healthPort: 9810
-  heartbeatCheckIntervalMs: 3000
+  controllerIntervalMs: 3000
   leadershipLeaseDurationSecs: 10
   flushStalenessThresholdMs: 300000
   # Metadata retention TTL in seconds (default 3 days = 259200s; `0` disables GC — `CARBON-015`).

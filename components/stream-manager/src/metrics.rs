@@ -3,7 +3,7 @@
 //! All hot-path counters live in [`StreamManagerMetrics`] as lock-free atomics
 //! (`Ordering::Relaxed`). Cluster inventory gauges (node counts, stream count,
 //! extent counts by state) are queried lazily on `GET /metrics` scrapes and
-//! cached periodically by the leader heartbeat checker for non-blocking OTLP
+//! cached periodically by the leader `ControllerManager` for non-blocking OTLP
 //! metrics export.
 
 use std::collections::HashMap;
