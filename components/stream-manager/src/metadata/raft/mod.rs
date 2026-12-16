@@ -26,11 +26,15 @@ use openraft::errors::{ClientWriteError, RaftError};
 use openraft::raft::ReadPolicy;
 use openraft::{Config as OpenRaftConfig, Raft, SnapshotPolicy};
 use parking_lot::RwLock;
-use rocksdb::DB;
+use rocksdb::statistics::Ticker;
+use rocksdb::{DB, Options};
 
 use self::log_store::RocksLogStore;
 use self::queries::{SnapReader, wall_now_ms};
-use self::schema::{CF_SM_METADATA, CountersRecord, KEY_SM_COUNTERS, cf, open_rocksdb};
+use self::schema::{
+    ALL_CFS, CF_SM_METADATA, CountersRecord, KEY_SM_COUNTERS, OpenedRocksDb, cf,
+    open_rocksdb_with_config,
+};
 use self::state_machine::RocksStateMachine;
 use self::types::{
     RaftCommandData, RaftResponse, SmPeerNode, SmRaft, build_cmd_bump_epoch_and_seal_allocate,
@@ -57,6 +61,8 @@ pub struct RaftMetadataBackend {
     self_peer_addr: String,
     raft: Arc<SmRaft>,
     db: Arc<DB>,
+    db_options: Arc<Options>,
+    statistics_enabled: bool,
     snapshot_lock: Arc<RwLock<()>>,
     last_stamped_ms: Arc<AtomicU64>,
     peer_client: PeerClientPool,
@@ -84,15 +90,21 @@ impl RaftMetadataBackend {
             }
             .fail();
         }
+        config
+            .rocksdb
+            .validate()
+            .map_err(|message| InternalSnafu { message }.build())?;
 
         let data_dir = PathBuf::from(&config.raft_data_dir);
         let snapshot_dir = data_dir.join("snapshots");
-        let db = open_rocksdb(&data_dir).map_err(|e| {
-            InternalSnafu {
-                message: format!("open RocksDB at {}: {e}", data_dir.display()),
-            }
-            .build()
-        })?;
+        let OpenedRocksDb { db, db_options } = open_rocksdb_with_config(&data_dir, &config.rocksdb)
+            .map_err(|e| {
+                InternalSnafu {
+                    message: format!("open RocksDB at {}: {e}", data_dir.display()),
+                }
+                .build()
+            })?;
+        let statistics_enabled = config.rocksdb.enable_statistics;
 
         // Seed monotonic timestamp floor from persisted counters.
         let persisted_ms = db
@@ -158,6 +170,8 @@ impl RaftMetadataBackend {
             self_peer_addr,
             raft: Arc::new(raft),
             db,
+            db_options,
+            statistics_enabled,
             snapshot_lock,
             last_stamped_ms: Arc::new(AtomicU64::new(persisted_ms)),
             peer_client,
@@ -323,6 +337,53 @@ impl RaftMetadataBackend {
     pub fn raft_term_and_applied(&self) -> (u64, u64) {
         let m = self.raft.metrics().borrow_watched().clone();
         (m.current_term, m.last_applied.map_or(0, |id| id.index()))
+    }
+
+    /// Snapshot live RocksDB statistics tickers and CF size properties when
+    /// `rocksdb.enable_statistics = true`. Returns `None` when statistics are
+    /// disabled.
+    pub fn rocksdb_metrics_snapshot(&self) -> Option<crate::metrics::RocksDbMetricsSnapshot> {
+        if !self.statistics_enabled {
+            return None;
+        }
+        let mut memtable_bytes = 0u64;
+        let mut live_sst_bytes = 0u64;
+        let mut estimated_keys = 0u64;
+        for cf_name in ALL_CFS {
+            let handle = cf(&self.db, cf_name);
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(handle, "rocksdb.cur-size-all-mem-tables")
+            {
+                memtable_bytes = memtable_bytes.saturating_add(v);
+            }
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(handle, "rocksdb.live-sst-files-size")
+            {
+                live_sst_bytes = live_sst_bytes.saturating_add(v);
+            }
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(handle, "rocksdb.estimate-num-keys")
+            {
+                estimated_keys = estimated_keys.saturating_add(v);
+            }
+        }
+        Some(crate::metrics::RocksDbMetricsSnapshot {
+            block_cache_hits: self.db_options.get_ticker_count(Ticker::BlockCacheHit),
+            block_cache_misses: self.db_options.get_ticker_count(Ticker::BlockCacheMiss),
+            bytes_written: self.db_options.get_ticker_count(Ticker::BytesWritten),
+            bytes_read: self.db_options.get_ticker_count(Ticker::BytesRead),
+            flush_write_bytes: self.db_options.get_ticker_count(Ticker::FlushWriteBytes),
+            compact_read_bytes: self.db_options.get_ticker_count(Ticker::CompactReadBytes),
+            compact_write_bytes: self.db_options.get_ticker_count(Ticker::CompactWriteBytes),
+            wal_synced: self.db_options.get_ticker_count(Ticker::WalFileSynced),
+            stall_micros: self.db_options.get_ticker_count(Ticker::StallMicros),
+            memtable_bytes,
+            live_sst_bytes,
+            estimated_keys,
+        })
     }
 
     pub fn is_local_leader(&self) -> bool {

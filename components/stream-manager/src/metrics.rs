@@ -22,6 +22,25 @@ use parking_lot::Mutex;
 
 use crate::metadata::ClusterInventorySnapshot;
 
+/// Point-in-time snapshot of embedded RocksDB statistics tickers and live
+/// column-family memory/storage properties (populated when
+/// `metadata_backend = "raft"` and `rocksdb.enable_statistics = true`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RocksDbMetricsSnapshot {
+    pub block_cache_hits: u64,
+    pub block_cache_misses: u64,
+    pub bytes_written: u64,
+    pub bytes_read: u64,
+    pub flush_write_bytes: u64,
+    pub compact_read_bytes: u64,
+    pub compact_write_bytes: u64,
+    pub wal_synced: u64,
+    pub stall_micros: u64,
+    pub memtable_bytes: u64,
+    pub live_sst_bytes: u64,
+    pub estimated_keys: u64,
+}
+
 /// Lock-free monotonic counters, latency accumulators, and leadership state for `StreamManager`.
 pub struct StreamManagerMetrics {
     pub is_leader: AtomicBool,
@@ -74,6 +93,7 @@ pub struct StreamManagerMetrics {
     pub active_tcp_connections: Arc<AtomicU64>,
 
     cached_inventory: Mutex<ClusterInventorySnapshot>,
+    cached_rocksdb: Mutex<Option<RocksDbMetricsSnapshot>>,
 }
 
 impl Default for StreamManagerMetrics {
@@ -120,6 +140,7 @@ impl Default for StreamManagerMetrics {
             raft_last_applied_index: AtomicU64::new(0),
             active_tcp_connections: Arc::new(AtomicU64::new(0)),
             cached_inventory: Mutex::new(ClusterInventorySnapshot::default()),
+            cached_rocksdb: Mutex::new(None),
         }
     }
 }
@@ -159,6 +180,14 @@ impl StreamManagerMetrics {
 
     pub fn cached_inventory(&self) -> ClusterInventorySnapshot {
         *self.cached_inventory.lock()
+    }
+
+    pub fn update_rocksdb_metrics_cache(&self, snap: Option<RocksDbMetricsSnapshot>) {
+        *self.cached_rocksdb.lock() = snap;
+    }
+
+    pub fn cached_rocksdb_metrics(&self) -> Option<RocksDbMetricsSnapshot> {
+        *self.cached_rocksdb.lock()
     }
 
     /// Render metrics in Prometheus text exposition format (version 0.0.4).
@@ -412,6 +441,60 @@ impl StreamManagerMetrics {
              sm_tcp_connections_active{{{base}}} {}",
             self.active_tcp_connections.load(Ordering::Relaxed)
         );
+
+        if let Some(rdb) = self.cached_rocksdb_metrics() {
+            let _ = writeln!(
+                out,
+                "# HELP sm_rocksdb_block_cache_hits_total Cumulative RocksDB block cache hits.\n\
+                 # TYPE sm_rocksdb_block_cache_hits_total counter\n\
+                 sm_rocksdb_block_cache_hits_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_block_cache_misses_total Cumulative RocksDB block cache misses.\n\
+                 # TYPE sm_rocksdb_block_cache_misses_total counter\n\
+                 sm_rocksdb_block_cache_misses_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_bytes_written_total Cumulative bytes written to RocksDB.\n\
+                 # TYPE sm_rocksdb_bytes_written_total counter\n\
+                 sm_rocksdb_bytes_written_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_bytes_read_total Cumulative bytes read from RocksDB.\n\
+                 # TYPE sm_rocksdb_bytes_read_total counter\n\
+                 sm_rocksdb_bytes_read_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_flush_write_bytes_total Cumulative bytes written by RocksDB memtable flushes.\n\
+                 # TYPE sm_rocksdb_flush_write_bytes_total counter\n\
+                 sm_rocksdb_flush_write_bytes_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_compact_read_bytes_total Cumulative bytes read by RocksDB compactions.\n\
+                 # TYPE sm_rocksdb_compact_read_bytes_total counter\n\
+                 sm_rocksdb_compact_read_bytes_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_compact_write_bytes_total Cumulative bytes written by RocksDB compactions.\n\
+                 # TYPE sm_rocksdb_compact_write_bytes_total counter\n\
+                 sm_rocksdb_compact_write_bytes_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_wal_synced_total Cumulative RocksDB WAL sync operations.\n\
+                 # TYPE sm_rocksdb_wal_synced_total counter\n\
+                 sm_rocksdb_wal_synced_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_stall_micros_total Cumulative microseconds spent in RocksDB write stalls.\n\
+                 # TYPE sm_rocksdb_stall_micros_total counter\n\
+                 sm_rocksdb_stall_micros_total{{{base}}} {}\n\
+                 # HELP sm_rocksdb_memtable_bytes Current memory in bytes across all RocksDB memtables.\n\
+                 # TYPE sm_rocksdb_memtable_bytes gauge\n\
+                 sm_rocksdb_memtable_bytes{{{base}}} {}\n\
+                 # HELP sm_rocksdb_live_sst_bytes Current total size in bytes of live RocksDB SST files across all CFs.\n\
+                 # TYPE sm_rocksdb_live_sst_bytes gauge\n\
+                 sm_rocksdb_live_sst_bytes{{{base}}} {}\n\
+                 # HELP sm_rocksdb_estimated_keys Estimated total keys across all RocksDB column families.\n\
+                 # TYPE sm_rocksdb_estimated_keys gauge\n\
+                 sm_rocksdb_estimated_keys{{{base}}} {}",
+                rdb.block_cache_hits,
+                rdb.block_cache_misses,
+                rdb.bytes_written,
+                rdb.bytes_read,
+                rdb.flush_write_bytes,
+                rdb.compact_read_bytes,
+                rdb.compact_write_bytes,
+                rdb.wal_synced,
+                rdb.stall_micros,
+                rdb.memtable_bytes,
+                rdb.live_sst_bytes,
+                rdb.estimated_keys,
+            );
+        }
 
         out
     }
@@ -699,6 +782,74 @@ pub fn init_otlp_metrics(
         "Last applied OpenRaft log index",
         |m| m.raft_last_applied_index.load(Ordering::Relaxed)
     );
+    obs_counter!(
+        "sm.rocksdb.block_cache.hits",
+        "Cumulative RocksDB block cache hits",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.block_cache_hits)
+    );
+    obs_counter!(
+        "sm.rocksdb.block_cache.misses",
+        "Cumulative RocksDB block cache misses",
+        |m| m
+            .cached_rocksdb_metrics()
+            .map_or(0, |r| r.block_cache_misses)
+    );
+    obs_counter!(
+        "sm.rocksdb.bytes_written",
+        "Cumulative bytes written to RocksDB",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.bytes_written)
+    );
+    obs_counter!(
+        "sm.rocksdb.bytes_read",
+        "Cumulative bytes read from RocksDB",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.bytes_read)
+    );
+    obs_counter!(
+        "sm.rocksdb.flush_write_bytes",
+        "Cumulative bytes written by RocksDB memtable flushes",
+        |m| m
+            .cached_rocksdb_metrics()
+            .map_or(0, |r| r.flush_write_bytes)
+    );
+    obs_counter!(
+        "sm.rocksdb.compact_read_bytes",
+        "Cumulative bytes read by RocksDB compactions",
+        |m| m
+            .cached_rocksdb_metrics()
+            .map_or(0, |r| r.compact_read_bytes)
+    );
+    obs_counter!(
+        "sm.rocksdb.compact_write_bytes",
+        "Cumulative bytes written by RocksDB compactions",
+        |m| m
+            .cached_rocksdb_metrics()
+            .map_or(0, |r| r.compact_write_bytes)
+    );
+    obs_counter!(
+        "sm.rocksdb.wal_synced",
+        "Cumulative RocksDB WAL sync operations",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.wal_synced)
+    );
+    obs_counter!(
+        "sm.rocksdb.stall_micros",
+        "Cumulative microseconds spent in RocksDB write stalls",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.stall_micros)
+    );
+    obs_gauge!(
+        "sm.rocksdb.memtable_bytes",
+        "Current memory in bytes across all RocksDB memtables",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.memtable_bytes)
+    );
+    obs_gauge!(
+        "sm.rocksdb.live_sst_bytes",
+        "Current total size in bytes of live RocksDB SST files",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.live_sst_bytes)
+    );
+    obs_gauge!(
+        "sm.rocksdb.estimated_keys",
+        "Estimated total keys across all RocksDB column families",
+        |m| m.cached_rocksdb_metrics().map_or(0, |r| r.estimated_keys)
+    );
 
     info!(
         "StreamManager OTLP metrics push initialized: endpoint={endpoint}, interval={interval:?}"
@@ -760,6 +911,39 @@ mod tests {
         );
         assert!(
             rendered.contains("sm_seal_phase1_duration_us_count{node_id=\"9.134.132.135:9800\"} 1")
+        );
+        assert!(
+            !rendered.contains("sm_rocksdb_"),
+            "RocksDB metrics must be omitted when cached_rocksdb is None"
+        );
+
+        m.update_rocksdb_metrics_cache(Some(RocksDbMetricsSnapshot {
+            block_cache_hits: 120,
+            block_cache_misses: 5,
+            bytes_written: 4096,
+            bytes_read: 8192,
+            flush_write_bytes: 2048,
+            compact_read_bytes: 1024,
+            compact_write_bytes: 512,
+            wal_synced: 17,
+            stall_micros: 0,
+            memtable_bytes: 65536,
+            live_sst_bytes: 131072,
+            estimated_keys: 42,
+        }));
+        let with_rdb = m.render_prometheus("9.134.132.135:9800", &inv);
+        assert!(
+            with_rdb
+                .contains("sm_rocksdb_block_cache_hits_total{node_id=\"9.134.132.135:9800\"} 120")
+        );
+        assert!(
+            with_rdb.contains("sm_rocksdb_wal_synced_total{node_id=\"9.134.132.135:9800\"} 17")
+        );
+        assert!(
+            with_rdb.contains("sm_rocksdb_memtable_bytes{node_id=\"9.134.132.135:9800\"} 65536")
+        );
+        assert!(
+            with_rdb.contains("sm_rocksdb_live_sst_bytes{node_id=\"9.134.132.135:9800\"} 131072")
         );
     }
 }

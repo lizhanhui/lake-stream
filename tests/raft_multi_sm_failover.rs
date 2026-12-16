@@ -290,6 +290,14 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         "missing raft term metric"
     );
     assert!(
+        metrics_body.contains("sm_rocksdb_block_cache_hits_total"),
+        "missing RocksDB block cache metric on Raft SM /metrics"
+    );
+    assert!(
+        metrics_body.contains("sm_rocksdb_memtable_bytes"),
+        "missing RocksDB memtable gauge on Raft SM /metrics"
+    );
+    assert!(
         sms[follower_a_idx]
             .1
             .metrics()

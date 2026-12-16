@@ -114,6 +114,7 @@ pub async fn run_heartbeat_checker(
         if let Some(rb) = store.raft_backend() {
             let (term, applied) = rb.raft_term_and_applied();
             metrics.set_raft_state(term, applied);
+            metrics.update_rocksdb_metrics_cache(rb.rocksdb_metrics_snapshot());
         }
 
         let attempt_started = Instant::now();
