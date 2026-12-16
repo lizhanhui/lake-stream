@@ -1,0 +1,89 @@
+# Example inventory for a co-located 3-host cluster (root@{tx,tx2,tx3}.dev).
+# Copy to tx-3node.toml and adjust IPs/ports/endpoints as needed.
+# NEVER put literal passwords or S3 keys in this file — inject them via env vars.
+
+[cluster]
+name = "tx-3node"
+description = "3-host co-located Linux cluster (tx.dev, tx2.dev, tx3.dev)"
+driver_host = "tx1"
+default_backend = "raft"
+default_nic = "eth1"
+work_dir = "/data/lake-stream-harness"
+blade_bin = "blade"
+
+[ssh]
+user = "root"
+port = 36000
+control_persist_secs = 60
+
+[mysql]
+host = "9.134.132.135"
+port = 3306
+username = "root"
+password_env = "MYSQL_PASSWORD"
+database_prefix = "lake_stream_harness"
+max_connections = 64
+admin_host = "tx1"
+# docker_container = "mysql8"
+
+[s3]
+bucket = "lake-stream-test"
+endpoint = "http://9.134.132.135:9000"
+region = "us-east-1"
+path_style = true
+namespace_prefix = "harness"
+compression = "lz4"
+flush_concurrency = 4
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+# Optional isolated loop-backed Silo for ChaosBlade K2 disk-full test:
+k2_loop_host = "tx1"
+k2_loop_endpoint = "http://9.134.132.135:9010"
+k2_loop_bucket = "lake-stream-k2"
+k2_loop_dir = "/data/silo-k2"
+k2_loop_size_mb = 2048
+
+[[hosts]]
+name = "tx1"
+ssh_host = "tx.dev"
+advertise_ip = "9.134.132.135"
+node_id = "en-tx1"
+raft_node_id = 1
+broker_id = 1
+availability_zone = "az-1"
+placement_group = "pg-1"
+roles = ["stream_manager", "extent_node", "broker", "driver"]
+worker_cores = [0, 1, 2, 3]
+cpu_pin = "0-3"
+max_memory_bytes = 11811160064
+local_s3_endpoint = "http://127.0.0.1:9000"
+
+[[hosts]]
+name = "tx2"
+ssh_host = "tx2.dev"
+advertise_ip = "9.134.135.80"
+node_id = "en-tx2"
+raft_node_id = 2
+broker_id = 2
+availability_zone = "az-2"
+placement_group = "pg-1"
+roles = ["stream_manager", "extent_node", "broker"]
+worker_cores = [0, 1, 2, 3]
+cpu_pin = "0-3"
+max_memory_bytes = 11811160064
+local_s3_endpoint = "http://127.0.0.1:9100"
+
+[[hosts]]
+name = "tx3"
+ssh_host = "tx3.dev"
+advertise_ip = "21.6.29.178"
+node_id = "en-tx3"
+raft_node_id = 3
+broker_id = 3
+availability_zone = "az-3"
+placement_group = "pg-1"
+roles = ["stream_manager", "extent_node", "broker"]
+worker_cores = [0, 1, 2, 3]
+cpu_pin = "0-3"
+max_memory_bytes = 11811160064
+local_s3_endpoint = "http://127.0.0.1:9000"

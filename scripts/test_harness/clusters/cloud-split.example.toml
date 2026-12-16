@@ -1,0 +1,99 @@
+# Example inventory for a split control-plane / data-plane cloud cluster
+# (mgr.cloud + en1..4.cloud + en5.cloud driver).
+# Copy to cloud-split.toml and adjust IPs/endpoints as needed.
+# NEVER put literal passwords or S3 keys in this file — inject them via env vars.
+
+[cluster]
+name = "cloud-split"
+description = "Split VPC cluster: mgr.cloud (SM+MySQL), en1..4.cloud (EN+Broker), en5.cloud (Driver)"
+driver_host = "en5"
+default_backend = "mysql"
+default_nic = "eth0"
+work_dir = "/data/lake-stream-harness"
+blade_bin = "blade"
+
+[ssh]
+user = "root"
+port = 22
+control_persist_secs = 60
+
+[mysql]
+host = "172.17.48.4"
+port = 3306
+username = "root"
+password_env = "MYSQL_PASSWORD"
+database_prefix = "lake_stream_harness"
+max_connections = 64
+admin_host = "mgr"
+
+[s3]
+bucket = "lake-stream-example-bucket"
+endpoint = "https://cos.ap-shanghai.myqcloud.com"
+region = "ap-shanghai"
+path_style = false
+namespace_prefix = "harness"
+compression = "lz4"
+flush_concurrency = 6
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+
+[[hosts]]
+name = "mgr"
+ssh_host = "mgr.cloud"
+advertise_ip = "172.17.48.4"
+raft_node_id = 1
+availability_zone = "az-1"
+placement_group = "pg-1"
+roles = ["stream_manager"]
+
+[[hosts]]
+name = "en1"
+ssh_host = "en1.cloud"
+advertise_ip = "172.17.16.123"
+node_id = "en-1"
+broker_id = 1
+availability_zone = "az-1"
+placement_group = "pg-1"
+roles = ["extent_node", "broker"]
+max_memory_bytes = 12884901888
+
+[[hosts]]
+name = "en2"
+ssh_host = "en2.cloud"
+advertise_ip = "172.17.16.96"
+node_id = "en-2"
+broker_id = 2
+availability_zone = "az-2"
+placement_group = "pg-1"
+roles = ["extent_node", "broker"]
+max_memory_bytes = 12884901888
+
+[[hosts]]
+name = "en3"
+ssh_host = "en3.cloud"
+advertise_ip = "172.17.16.20"
+node_id = "en-3"
+broker_id = 3
+availability_zone = "az-3"
+placement_group = "pg-1"
+roles = ["extent_node", "broker"]
+max_memory_bytes = 12884901888
+
+[[hosts]]
+name = "en4"
+ssh_host = "en4.cloud"
+advertise_ip = "172.17.16.99"
+node_id = "en-4"
+broker_id = 4
+availability_zone = "az-4"
+placement_group = "pg-1"
+roles = ["extent_node", "broker"]
+max_memory_bytes = 12884901888
+
+[[hosts]]
+name = "en5"
+ssh_host = "en5.cloud"
+advertise_ip = "172.17.16.78"
+availability_zone = "az-1"
+placement_group = "pg-1"
+roles = ["driver"]
