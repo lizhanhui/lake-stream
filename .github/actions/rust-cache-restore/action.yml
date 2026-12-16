@@ -1,0 +1,67 @@
+name: Restore Cargo registry and target caches
+description: Resolves Rust/C++/Clang toolchain versions and restores Cargo registry and target caches.
+
+inputs:
+  cache-prefix:
+    description: Logical cache namespace (e.g. debug, release, coverage).
+    required: true
+  target-path:
+    description: Path to the Cargo target directory to restore.
+    required: true
+  restore-registry:
+    description: Whether to restore the shared Cargo registry cache.
+    required: false
+    default: "true"
+
+outputs:
+  registry-key:
+    description: Exact Cargo registry cache key.
+    value: ${{ steps.keys.outputs.registry-key }}
+  registry-hit:
+    description: Whether the exact Cargo registry cache key hit.
+    value: ${{ steps.registry-cache.outputs.cache-hit }}
+  target-key:
+    description: Exact Cargo target cache key.
+    value: ${{ steps.keys.outputs.target-key }}
+  target-hit:
+    description: Whether the exact Cargo target cache key hit.
+    value: ${{ steps.target-cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve toolchain versions and cache keys
+      id: keys
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustc_version="$(rustc -vV | awk '/^release: /{rel=$2} /^commit-hash: /{hash=substr($2,1,12)} END{print rel "-" hash}')"
+        cxx_version="$(c++ -dumpfullversion -dumpversion 2>/dev/null || c++ --version | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || echo unknown)"
+        clang_version="$(clang --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || echo unknown)"
+        native="${ImageOS:-unknown}-${ImageVersion:-unknown}-cxx${cxx_version}-clang${clang_version}"
+        lock_hash="${{ hashFiles('Cargo.lock') }}"
+        echo "registry-key=${{ runner.os }}-cargo-registry-${lock_hash}" >> "$GITHUB_OUTPUT"
+        echo "target-prefix=${{ runner.os }}-cargo-target-${{ inputs.cache-prefix }}-${rustc_version}-${native}-" >> "$GITHUB_OUTPUT"
+        echo "target-key=${{ runner.os }}-cargo-target-${{ inputs.cache-prefix }}-${rustc_version}-${native}-${lock_hash}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Cargo registry cache
+      id: registry-cache
+      if: inputs.restore-registry == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ steps.keys.outputs.registry-key }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-registry-
+
+    - name: Restore Cargo target cache (${{ inputs.cache-prefix }})
+      id: target-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ inputs.target-path }}
+        key: ${{ steps.keys.outputs.target-key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.target-prefix }}

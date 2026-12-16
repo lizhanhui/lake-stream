@@ -15,6 +15,10 @@ env:
   AWS_S3_ADDRESSING_STYLE: path
   S3_BUCKET: lake-stream-test
   CARGO_TERM_COLOR: always
+  # Incremental crates are invalidated on every commit and dwarf the RocksDB
+  # objects we actually want to reuse. Dependency rlibs and librocksdb-sys
+  # build products in target/ are still cached.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build:
@@ -51,6 +55,20 @@ jobs:
         root-password: password
     - run: mysql -uroot -ppassword -e 'SELECT version()'
     - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
+    - name: Restore Cargo registry & debug target cache
+      id: cache-debug
+      uses: ./.github/actions/rust-cache-restore
+      with:
+        cache-prefix: debug
+        target-path: target/debug
+        restore-registry: "true"
+    - name: Restore release target cache (for benchmarks)
+      id: cache-release
+      uses: ./.github/actions/rust-cache-restore
+      with:
+        cache-prefix: release
+        target-path: target/release
+        restore-registry: "false"
     - name: Check formatting & lints
       run: |
         cargo fmt --all -- --check
@@ -62,7 +80,25 @@ jobs:
     - name: Run Benchmarks
       env:
         RUST_LOG: "warn"
-      run: cargo bench --bench pipeline_append
+      run: cargo bench --locked --bench pipeline_append
+    - name: Save Cargo registry & debug target cache
+      if: always()
+      uses: ./.github/actions/rust-cache-save
+      with:
+        target-path: target/debug
+        save-registry: "true"
+        registry-key: ${{ steps.cache-debug.outputs.registry-key }}
+        registry-hit: ${{ steps.cache-debug.outputs.registry-hit }}
+        target-key: ${{ steps.cache-debug.outputs.target-key }}
+        target-hit: ${{ steps.cache-debug.outputs.target-hit }}
+    - name: Save release target cache
+      if: always()
+      uses: ./.github/actions/rust-cache-save
+      with:
+        target-path: target/release
+        save-registry: "false"
+        target-key: ${{ steps.cache-release.outputs.target-key }}
+        target-hit: ${{ steps.cache-release.outputs.target-hit }}
 
   coverage:
 
@@ -98,8 +134,25 @@ jobs:
         root-password: password
     - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
     - uses: taiki-e/install-action@cargo-llvm-cov
+    # cargo-llvm-cov instruments with different RUSTFLAGS and writes
+    # target/llvm-cov-target, so this cache stays separate from debug/release.
+    - name: Restore Cargo registry & instrumented coverage target cache
+      id: cache-coverage
+      uses: ./.github/actions/rust-cache-restore
+      with:
+        cache-prefix: coverage
+        target-path: target/llvm-cov-target
+        restore-registry: "true"
     - name: Generate coverage
       run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+    - name: Save instrumented coverage target cache
+      if: always()
+      uses: ./.github/actions/rust-cache-save
+      with:
+        target-path: target/llvm-cov-target
+        save-registry: "false"
+        target-key: ${{ steps.cache-coverage.outputs.target-key }}
+        target-hit: ${{ steps.cache-coverage.outputs.target-hit }}
     - name: Upload to Codecov
       uses: codecov/codecov-action@v5
       with:
@@ -126,6 +179,15 @@ jobs:
         mysql-version: "8.4"
         root-password: password
     - run: mysql -uroot -ppassword -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
+    # Restore-only: mqtt-interop uses the same default-feature debug/test
+    # profile as the build job, so it restores only target/debug (skipping
+    # target/release) without competing to save registry or target caches.
+    - name: Restore Cargo registry & debug target cache (shared with build)
+      uses: ./.github/actions/rust-cache-restore
+      with:
+        cache-prefix: debug
+        target-path: target/debug
+        restore-registry: "true"
     - name: Run Eclipse Paho MQTT 3.1.1 / 5.0 & Rust MBT suites
       run: |
         python3 --version
