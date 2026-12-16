@@ -1134,7 +1134,7 @@ impl MetadataStore {
         }
     }
 
-    pub async fn fail_activation(
+    pub async fn record_activation_failure(
         &self,
         row: &EpochTransitionRow,
         error: &str,
@@ -1142,8 +1142,12 @@ impl MetadataStore {
         actor: &str,
     ) -> Result<bool, StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => m.fail_activation(row, error, reason, actor).await,
-            MetadataBackend::Raft(r) => r.fail_activation(row, error, reason, actor).await,
+            MetadataBackend::MySql(m) => {
+                m.record_activation_failure(row, error, reason, actor).await
+            }
+            MetadataBackend::Raft(r) => {
+                r.record_activation_failure(row, error, reason, actor).await
+            }
         }
     }
 

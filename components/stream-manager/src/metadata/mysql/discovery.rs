@@ -80,7 +80,7 @@ impl MySqlMetadataBackend {
     /// Describe extents for a stream with full replica info and node liveness.
     ///
     /// Only extents whose epoch's `Advance` transition is activation `Ready`
-    /// (kind = 0, activation_state = 4 in the EXISTS predicates below) are
+    /// (`kind = 0`, `activation_state = ActivationState::Ready.as_u8()`) are
     /// visible to clients; internal seal logic uses unfiltered extent queries.
     ///
     /// Returns extents ordered by extent_id **descending** (latest first).
@@ -92,20 +92,23 @@ impl MySqlMetadataBackend {
         stream_id: StreamId,
         count: u32,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
+        let ready = super::ActivationState::Ready.as_u8();
         let extent_rows = if count == 0 {
             sqlx::query(
                 "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
-                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) ORDER BY extent_id DESC",
+                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) ORDER BY extent_id DESC",
             )
             .bind(stream_id.0)
+            .bind(ready)
             .fetch_all(&self.pool)
             .await
         } else {
             sqlx::query(
                 "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
-                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) ORDER BY extent_id DESC LIMIT ?",
+                 FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) ORDER BY extent_id DESC LIMIT ?",
             )
             .bind(stream_id.0)
+            .bind(ready)
             .bind(count)
             .fetch_all(&self.pool)
             .await
@@ -219,10 +222,11 @@ impl MySqlMetadataBackend {
     ) -> Result<Option<ExtentInfo>, StorageError> {
         let row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
-             FROM extent WHERE stream_id = ? AND extent_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4)",
+             FROM extent WHERE stream_id = ? AND extent_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?)",
         )
         .bind(stream_id.0)
         .bind(extent_id.0 as i64)
+        .bind(super::ActivationState::Ready.as_u8())
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -363,17 +367,19 @@ impl MySqlMetadataBackend {
             return Ok(None);
         }
 
+        let ready = super::ActivationState::Ready.as_u8();
         // Try sealed/flushed extents first: start_offset <= offset < end_offset.
         let row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
                AND start_offset <= ? AND ? < end_offset \
              ORDER BY extent_id ASC LIMIT 1",
         )
         .bind(stream_id.0)
         .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
+        .bind(ready)
         .bind(offset as i64)
         .bind(offset as i64)
         .fetch_optional(&self.pool)
@@ -408,11 +414,12 @@ impl MySqlMetadataBackend {
         let row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) AND start_offset <= ? \
+             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) AND start_offset <= ? \
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
         .bind(ExtentState::Mutable.as_u8())
+        .bind(ready)
         .bind(offset as i64)
         .fetch_optional(&self.pool)
         .await
@@ -446,7 +453,7 @@ impl MySqlMetadataBackend {
         let tail_row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
                AND NOT EXISTS ( \
                  SELECT 1 FROM extent a WHERE a.stream_id = ? AND a.state = ? \
                ) \
@@ -455,6 +462,7 @@ impl MySqlMetadataBackend {
         .bind(stream_id.0)
         .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
+        .bind(ready)
         .bind(stream_id.0)
         .bind(ExtentState::Mutable.as_u8())
         .fetch_optional(&self.pool)
@@ -602,11 +610,12 @@ impl MySqlMetadataBackend {
         };
         let trim_offset = trim_row.get::<u64, _>("trim_offset");
 
+        let ready = super::ActivationState::Ready.as_u8();
         // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
         let sealed_row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
+             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
                AND end_offset > start_offset AND end_offset > ? \
                AND max_timestamp >= ? \
              ORDER BY extent_id ASC LIMIT 1",
@@ -614,6 +623,7 @@ impl MySqlMetadataBackend {
         .bind(stream_id.0)
         .bind(ExtentState::Immutable.as_u8())
         .bind(ExtentState::Flushed.as_u8())
+        .bind(ready)
         .bind(trim_offset as i64)
         .bind(target_ts)
         .fetch_optional(&mut *tx)
@@ -664,11 +674,12 @@ impl MySqlMetadataBackend {
         let active_row = sqlx::query(
             "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
              FROM extent \
-             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4) \
+             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
              ORDER BY extent_id DESC LIMIT 1",
         )
         .bind(stream_id.0)
         .bind(ExtentState::Mutable.as_u8())
+        .bind(ready)
         .fetch_optional(&mut *tx)
         .await
         .context(DatabaseSnafu {
@@ -704,9 +715,10 @@ impl MySqlMetadataBackend {
         // 3. No active extent (e.g. SealedOnly backpressure or empty stream): resolve tail offset.
         let max_end: u64 = sqlx::query(
             "SELECT COALESCE(MAX(end_offset), 0) AS max_end \
-             FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = 4)",
+             FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?)",
         )
         .bind(stream_id.0)
+        .bind(ready)
         .fetch_one(&mut *tx)
         .await
         .context(DatabaseSnafu {

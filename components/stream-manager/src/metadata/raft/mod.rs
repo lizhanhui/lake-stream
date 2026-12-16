@@ -39,10 +39,10 @@ use self::state_machine::RocksStateMachine;
 use self::types::{
     RaftCommandData, RaftResponse, SmPeerNode, SmRaft, build_cmd_bump_epoch_and_seal_allocate,
     build_cmd_complete_phase2, build_cmd_create_stream, build_cmd_delete_stream,
-    build_cmd_fail_activation, build_cmd_heartbeat_node, build_cmd_mark_node_alive_from_draining,
-    build_cmd_mark_node_dead, build_cmd_mark_node_draining, build_cmd_mark_ready_if_current,
-    build_cmd_note_phase2_failure, build_cmd_persist_node_metrics,
-    build_cmd_prune_expired_metadata, build_cmd_reconcile_extents, build_cmd_record_extent_flushed,
+    build_cmd_heartbeat_node, build_cmd_mark_node_alive_from_draining, build_cmd_mark_node_dead,
+    build_cmd_mark_node_draining, build_cmd_mark_ready_if_current, build_cmd_note_phase2_failure,
+    build_cmd_persist_node_metrics, build_cmd_prune_expired_metadata, build_cmd_reconcile_extents,
+    build_cmd_record_activation_failure, build_cmd_record_extent_flushed,
     build_cmd_record_extent_progress_batch, build_cmd_record_extent_sealed,
     build_cmd_register_node, build_cmd_seal_epoch_only, build_cmd_supersede_activation,
 };
@@ -1629,14 +1629,15 @@ impl RaftMetadataBackend {
             .await
     }
 
-    pub async fn fail_activation(
+    pub async fn record_activation_failure(
         &self,
         row: &EpochTransitionRow,
         error: &str,
         reason: &str,
         actor: &str,
     ) -> Result<bool, StorageError> {
-        let cmd = build_cmd_fail_activation(self.stamp_now_ms(), row, error, reason, actor);
+        let cmd =
+            build_cmd_record_activation_failure(self.stamp_now_ms(), row, error, reason, actor);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Bool(b) => Ok(b),
             other => Err(other),

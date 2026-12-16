@@ -283,13 +283,14 @@ impl MySqlMetadataBackend {
                HAVING NOT EXISTS ( \
                         SELECT 1 FROM epoch_transition t \
                         WHERE t.stream_id = e.stream_id AND t.epoch = e.epoch \
-                          AND t.kind = 0 AND t.activation_state = 4) \
+                          AND t.kind = 0 AND t.activation_state = ?) \
                    OR (s.replication_factor >= 2 AND alive_copies < FLOOR(s.replication_factor / 2) + 1) \
              ) AS degraded",
         )
         .bind(NodeState::Alive.as_u8())
         .bind(NodeState::Alive.as_u8())
         .bind(ExtentState::Mutable.as_u8())
+        .bind(super::ActivationState::Ready.as_u8())
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {

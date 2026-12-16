@@ -81,14 +81,12 @@ CREATE TABLE node_metrics (
 -- Explicit persisted state machine for epoch transitions (replaces the former
 -- extent.primary_ready / extent.commit_pending / stream.epoch_sealed bits).
 -- kind: 0=Advance (includes initial creation), 1=SealOnly (epoch sealed in place).
--- activation_state: 0=NotApplicable, 1=Allocated, 2=Registering, 3=RegisterFailed,
---                   4=Ready, 5=Superseded.
+-- activation_state: 0=NotApplicable, 1=Pending, 2=Ready, 3=Superseded.
 -- phase2_state: 0=NotApplicable, 1=Pending, 2=Committed.
--- A transition is terminal iff activation_state IN (0, 4, 5)
+-- A transition is terminal iff activation_state IN (0, 2, 3)
 -- AND phase2_state IN (0, 2).
 -- activation_version/phase2_version guard the two axes independently;
--- lease_updated_at moves only on activation CAS updates (the registration
--- lease), never on Phase 2 updates. `version` is their sum, for display.
+-- `version` is their sum, for display.
 CREATE TABLE epoch_transition (
     id                 BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
     stream_id          INT UNSIGNED NOT NULL,
