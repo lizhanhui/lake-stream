@@ -2,13 +2,14 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::{Stream, TryStreamExt};
 use openraft::entry::RaftEntry;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
 
 use super::apply::apply_stamped_command;
@@ -28,6 +29,14 @@ pub struct RocksStateMachine {
     db: Arc<DB>,
     snapshot_dir: PathBuf,
     snapshot_lock: Arc<RwLock<()>>,
+    /// Serializes snapshot file publish (`CURRENT` pointer update, `install_snapshot`
+    /// marker/apply, and `prune_old_snapshots`) between concurrent `build_snapshot`
+    /// tasks and state-machine `install_snapshot` calls.
+    snapshot_publish_lock: Arc<Mutex<()>>,
+    /// Monotonic counter incremented on every `install_snapshot` under
+    /// `snapshot_publish_lock` so an older in-flight `build_snapshot` never
+    /// overwrites `CURRENT` or prunes the newly installed snapshot.
+    install_epoch: Arc<AtomicU64>,
 }
 
 impl RocksStateMachine {
@@ -63,6 +72,8 @@ impl RocksStateMachine {
             db,
             snapshot_dir,
             snapshot_lock,
+            snapshot_publish_lock: Arc::new(Mutex::new(())),
+            install_epoch: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -259,6 +270,30 @@ impl RocksStateMachine {
         Ok((last_applied, last_membership))
     }
 
+    fn sync_dir(dir: &Path) -> io::Result<()> {
+        let d = File::open(dir)?;
+        d.sync_all()
+    }
+
+    fn read_current_snapshot_meta(
+        snapshot_dir: &Path,
+    ) -> io::Result<Option<(SnapshotMetaOf<SmRaftTypeConfig>, PathBuf)>> {
+        let pointer_path = snapshot_dir.join(CURRENT_POINTER_FILE);
+        if !pointer_path.exists() {
+            return Ok(None);
+        }
+        let filename = fs::read_to_string(&pointer_path)?.trim().to_string();
+        if filename.is_empty() {
+            return Ok(None);
+        }
+        let path = snapshot_dir.join(&filename);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let (meta, _) = Self::read_snapshot_header_and_verify(&path)?;
+        Ok(Some((meta, path)))
+    }
+
     fn write_current_pointer(snapshot_dir: &Path, filename: &str) -> io::Result<()> {
         let tmp = snapshot_dir.join(format!("{CURRENT_POINTER_FILE}.tmp"));
         let dst = snapshot_dir.join(CURRENT_POINTER_FILE);
@@ -268,6 +303,7 @@ impl RocksStateMachine {
             f.sync_all()?;
         }
         fs::rename(&tmp, &dst)?;
+        Self::sync_dir(snapshot_dir)?;
         Ok(())
     }
 
@@ -356,17 +392,22 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
-    type SnapshotData = tokio::fs::File;
-
-    async fn build_snapshot(
+impl RocksStateMachine {
+    async fn build_snapshot_inner<F>(
         &mut self,
-    ) -> Result<SnapshotOf<SmRaftTypeConfig, Self::SnapshotData>, io::Error> {
+        before_publish: F,
+    ) -> Result<SnapshotOf<SmRaftTypeConfig, tokio::fs::File>, io::Error>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let db = Arc::clone(&self.db);
         let snapshot_dir = self.snapshot_dir.clone();
         let snapshot_lock = Arc::clone(&self.snapshot_lock);
+        let publish_lock = Arc::clone(&self.snapshot_publish_lock);
+        let install_epoch = Arc::clone(&self.install_epoch);
 
         let (meta, final_path) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let start_install_epoch = install_epoch.load(Ordering::Acquire);
             let _read_guard = snapshot_lock.read();
             let snap = db.snapshot();
             let sm_cf = cf(&db, CF_SM_METADATA);
@@ -439,7 +480,30 @@ impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
                 .map_err(|e| io::Error::other(e.to_string()))?
                 .sync_all()?;
 
+            before_publish();
+
+            // Serialize publish (`CURRENT` + prune) against concurrent `install_snapshot`.
+            // If an install superseded this build (or `CURRENT` already points to a strictly
+            // newer snapshot), discard `tmp_path` and return the current installed snapshot
+            // without touching `CURRENT` or pruning installed files.
+            let _publish_guard = publish_lock.lock();
+            let current_existing = Self::read_current_snapshot_meta(&snapshot_dir)
+                .ok()
+                .flatten();
+            let superseded_by_install =
+                install_epoch.load(Ordering::Acquire) != start_install_epoch;
+            let superseded_by_newer_current = current_existing
+                .as_ref()
+                .is_some_and(|(cur_meta, _)| cur_meta.last_log_id > meta.last_log_id);
+            if (superseded_by_install || superseded_by_newer_current)
+                && let Some((cur_meta, cur_path)) = current_existing
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok((cur_meta, cur_path));
+            }
+
             fs::rename(&tmp_path, &final_path)?;
+            Self::sync_dir(&snapshot_dir)?;
             Self::write_current_pointer(&snapshot_dir, &filename)?;
             Self::prune_old_snapshots(&snapshot_dir, &filename);
             Ok((meta, final_path))
@@ -452,6 +516,16 @@ impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
             meta,
             snapshot: file,
         })
+    }
+}
+
+impl RaftSnapshotBuilder<SmRaftTypeConfig> for RocksStateMachine {
+    type SnapshotData = tokio::fs::File;
+
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<SnapshotOf<SmRaftTypeConfig, Self::SnapshotData>, io::Error> {
+        self.build_snapshot_inner(|| {}).await
     }
 }
 
@@ -550,6 +624,8 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
         let db = Arc::clone(&self.db);
         let snapshot_dir = self.snapshot_dir.clone();
         let snapshot_lock = Arc::clone(&self.snapshot_lock);
+        let publish_lock = Arc::clone(&self.snapshot_publish_lock);
+        let install_epoch = Arc::clone(&self.install_epoch);
         let expected_meta = meta.clone();
         let std_file = snapshot.into_std().await;
 
@@ -587,9 +663,13 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
                 ));
             }
 
-            // Persist the verified snapshot file and CURRENT pointer BEFORE
-            // modifying RocksDB CFs so a crash mid-install replays cleanly on reboot.
+            // Hold snapshot_publish_lock across rename, CURRENT update, DB replacement,
+            // and pruning so an in-flight `build_snapshot` can never overwrite CURRENT
+            // or delete the installing snapshot file.
+            let _publish_guard = publish_lock.lock();
+            install_epoch.fetch_add(1, Ordering::AcqRel);
             fs::rename(&staged_path, &final_path)?;
+            Self::sync_dir(&snapshot_dir)?;
             Self::write_current_pointer(&snapshot_dir, &filename)?;
             Self::apply_snapshot_file_to_db(
                 &db,
@@ -608,21 +688,10 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
         &mut self,
     ) -> Result<Option<SnapshotOf<SmRaftTypeConfig, Self::SnapshotData>>, io::Error> {
         let snapshot_dir = self.snapshot_dir.clone();
+        let publish_lock = Arc::clone(&self.snapshot_publish_lock);
         let meta_and_path = tokio::task::spawn_blocking(move || -> io::Result<Option<_>> {
-            let pointer_path = snapshot_dir.join(CURRENT_POINTER_FILE);
-            if !pointer_path.exists() {
-                return Ok(None);
-            }
-            let filename = fs::read_to_string(&pointer_path)?.trim().to_string();
-            if filename.is_empty() {
-                return Ok(None);
-            }
-            let path = snapshot_dir.join(&filename);
-            if !path.exists() {
-                return Ok(None);
-            }
-            let (meta, _) = Self::read_snapshot_header_and_verify(&path)?;
-            Ok(Some((meta, path)))
+            let _publish_guard = publish_lock.lock();
+            Self::read_current_snapshot_meta(&snapshot_dir)
         })
         .await
         .map_err(|e| io::Error::other(format!("spawn_blocking get_current_snapshot: {e}")))??;
@@ -734,5 +803,161 @@ mod tests {
         );
         let (applied, _) = recovered.applied_state().await.unwrap();
         assert_eq!(applied, Some(log_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_snapshot_racing_install_snapshot_preserves_installed_current_and_recovery() {
+        let dir_target = TempDir::new().expect("target tempdir");
+        let db_target = open_rocksdb(dir_target.path()).expect("open target rocksdb");
+        let snap_dir_target = dir_target.path().join("snapshots");
+        let lock_target = Arc::new(RwLock::new(()));
+
+        // Seed target node at index 10 with old key 42.
+        let old_key = 42u32.to_be_bytes();
+        let old_val = b"old-index-10";
+        db_target
+            .put_cf(cf(&db_target, CF_STREAMS), old_key, old_val)
+            .unwrap();
+        let log_id_10: LogIdOf<SmRaftTypeConfig> = openraft::LogId::new(
+            openraft::impls::leader_id_std::LeaderId::<u64, u64>::new(1, 1).to_committed(),
+            10,
+        );
+        db_target
+            .put_cf(
+                cf(&db_target, CF_SM_METADATA),
+                KEY_SM_LAST_APPLIED,
+                serde_json::to_vec(&log_id_10).unwrap(),
+            )
+            .unwrap();
+
+        // Build a newer leader snapshot at index 50 from a separate source DB.
+        let dir_src = TempDir::new().expect("src tempdir");
+        let db_src = open_rocksdb(dir_src.path()).expect("open src rocksdb");
+        let snap_dir_src = dir_src.path().join("snapshots");
+        let new_key = 99u32.to_be_bytes();
+        let new_val = b"installed-index-50";
+        db_src
+            .put_cf(cf(&db_src, CF_STREAMS), new_key, new_val)
+            .unwrap();
+        let log_id_50: LogIdOf<SmRaftTypeConfig> = openraft::LogId::new(
+            openraft::impls::leader_id_std::LeaderId::<u64, u64>::new(2, 2).to_committed(),
+            50,
+        );
+        db_src
+            .put_cf(
+                cf(&db_src, CF_SM_METADATA),
+                KEY_SM_LAST_APPLIED,
+                serde_json::to_vec(&log_id_50).unwrap(),
+            )
+            .unwrap();
+        let mut sm_src = RocksStateMachine::new(db_src, snap_dir_src, Arc::new(RwLock::new(())))
+            .expect("init src sm");
+        let incoming_snap = sm_src.build_snapshot().await.expect("build src snapshot");
+
+        let mut sm_target = RocksStateMachine::new(
+            Arc::clone(&db_target),
+            snap_dir_target.clone(),
+            Arc::clone(&lock_target),
+        )
+        .expect("init target sm");
+
+        // Start build_snapshot on target and pause it AFTER db.snapshot() and compression
+        // but right BEFORE publishing CURRENT + pruning.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut sm_builder = sm_target.clone();
+        let build_task = tokio::spawn(async move {
+            sm_builder
+                .build_snapshot_inner(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+        });
+
+        // Wait for build_snapshot to finish compressing the old index-10 snapshot.
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .unwrap()
+            .expect("build_snapshot reached pre-publish hook");
+
+        // Concurrently run install_snapshot(index 50) to completion.
+        sm_target
+            .install_snapshot(&incoming_snap.meta, incoming_snap.snapshot)
+            .await
+            .expect("install_snapshot must succeed");
+
+        let installed_current = fs::read_to_string(snap_dir_target.join(CURRENT_POINTER_FILE))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(
+            installed_current.starts_with("snap-installed-50-"),
+            "CURRENT must point to installed snapshot: {installed_current}"
+        );
+
+        // Release the older in-flight build_snapshot so it attempts to publish.
+        let _ = release_tx.send(());
+        let returned_snap = build_task
+            .await
+            .expect("build_task join")
+            .expect("build_snapshot must not error when superseded");
+        assert_eq!(
+            returned_snap.meta.last_log_id,
+            Some(log_id_50),
+            "superseded build_snapshot must return the installed snapshot metadata"
+        );
+
+        // Verify CURRENT still names the installed snapshot, installed file survives,
+        // marker is clear, and installed keys remain intact.
+        let current_after = fs::read_to_string(snap_dir_target.join(CURRENT_POINTER_FILE))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(current_after, installed_current);
+        assert!(snap_dir_target.join(&installed_current).exists());
+        assert!(
+            db_target
+                .get_cf(cf(&db_target, CF_RAFT_METADATA), KEY_SM_INSTALLING_SNAPSHOT)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db_target
+                .get_cf(cf(&db_target, CF_STREAMS), new_key)
+                .unwrap()
+                .as_deref(),
+            Some(&new_val[..])
+        );
+        assert!(
+            db_target
+                .get_cf(cf(&db_target, CF_STREAMS), old_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // Inject a crash after the build finishes and verify recovery loads index 50, never index 10.
+        db_target
+            .put_cf(
+                cf(&db_target, CF_RAFT_METADATA),
+                KEY_SM_INSTALLING_SNAPSHOT,
+                installed_current.as_bytes(),
+            )
+            .unwrap();
+        db_target
+            .delete_cf(cf(&db_target, CF_STREAMS), new_key)
+            .unwrap();
+        let mut recovered =
+            RocksStateMachine::new(Arc::clone(&db_target), snap_dir_target, lock_target)
+                .expect("recover from installed snapshot");
+        let (applied, _) = recovered.applied_state().await.unwrap();
+        assert_eq!(applied, Some(log_id_50));
+        assert_eq!(
+            db_target
+                .get_cf(cf(&db_target, CF_STREAMS), new_key)
+                .unwrap()
+                .as_deref(),
+            Some(&new_val[..])
+        );
     }
 }

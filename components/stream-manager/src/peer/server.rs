@@ -22,7 +22,7 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use super::client::MAX_PEER_FRAME_BYTES;
 use super::codec::{
     RAFT_RPC_APPEND_ENTRIES, RAFT_RPC_PRE_VOTE, RAFT_RPC_TRANSFER_LEADER, RAFT_RPC_VOTE,
-    encode_drain_safety_resp, encode_forward_frame_resp, encode_propose_cmd_resp,
+    encode_drain_safety_resp, encode_forward_frame_resp, encode_ping_resp, encode_propose_cmd_resp,
     encode_raft_rpc_resp, encode_snapshot_chunk_resp,
 };
 use crate::metadata::raft::RaftMetadataBackend;
@@ -361,6 +361,20 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
             let resp = match result {
                 Ok(out_json) => encode_snapshot_chunk_resp(req_id, true, Some(&out_json), None),
                 Err(msg) => encode_snapshot_chunk_resp(req_id, false, None, Some(&msg)),
+            };
+            Some(resp)
+        }
+        fb::PeerMsg::PingReq => {
+            let Some(raft_backend) = handler.raft_backend() else {
+                return Some(encode_ping_resp(
+                    req_id,
+                    false,
+                    Some("Raft backend not enabled"),
+                ));
+            };
+            let resp = match raft_backend.ping_local().await {
+                Ok(()) => encode_ping_resp(req_id, true, None),
+                Err(e) => encode_ping_resp(req_id, false, Some(&e.to_string())),
             };
             Some(resp)
         }

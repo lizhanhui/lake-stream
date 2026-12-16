@@ -133,7 +133,11 @@ impl StreamManagerSession {
                     },
                     None,
                 );
-                match client.send_frame(connect_frame).await {
+                let connect_rpc_timeout = self.request_timeout.max(Duration::from_secs(5));
+                match client
+                    .send_frame_with_timeout(connect_frame, connect_rpc_timeout)
+                    .await
+                {
                     Ok(resp) if resp.opcode() == Opcode::Connect && !resp.is_error_response() => {
                         info!(
                             "registered with StreamManager at {addr} (single multiplexed session)"

@@ -437,6 +437,14 @@ table SnapshotChunkResp {
     error_msg: string;
 }
 
+table PingReq {
+}
+
+table PingResp {
+    ok: bool;
+    error_msg: string;
+}
+
 union PeerMsg {
     ForwardFrameReq,
     ForwardFrameResp,
@@ -448,6 +456,8 @@ union PeerMsg {
     RaftRpcResp,
     SnapshotChunkReq,
     SnapshotChunkResp,
+    PingReq,
+    PingResp,
 }
 
 table PeerEnvelope {

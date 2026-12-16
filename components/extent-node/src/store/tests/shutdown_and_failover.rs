@@ -523,6 +523,103 @@ async fn stream_manager_session_fails_over_on_internal_error_and_honors_isolate_
     let _ = t2.await;
 }
 
+/// P3-1 regression: `Connect` handshake on `StreamManagerSession::get_or_connect`
+/// honors a >= 5s timeout floor so a slow forwarded `Connect` (e.g. 2.5s) does not
+/// time out at `StreamClient`'s 2s default and keeps the shared session up for
+/// subsequent heartbeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_manager_session_connect_honors_slow_forwarded_handshake() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct SlowConnectSm {
+        connect_seen: Arc<AtomicUsize>,
+        hb_seen: Arc<AtomicUsize>,
+    }
+    impl RequestHandler for SlowConnectSm {
+        async fn handle_frame(
+            &self,
+            frame: Frame,
+            _response_tx: Option<&tokio::sync::mpsc::Sender<Frame>>,
+        ) -> Option<Frame> {
+            match frame.variable_header {
+                VariableHeader::Connect { request_id, .. } => {
+                    self.connect_seen.fetch_add(1, Ordering::Relaxed);
+                    // Exceeds default StreamClient 2s timeout and test's 1s rpc_request_timeout.
+                    tokio::time::sleep(Duration::from_millis(2300)).await;
+                    Some(Frame::new(VariableHeader::ConnectAck { request_id }, None))
+                }
+                VariableHeader::Heartbeat { request_id, .. } => {
+                    self.hb_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(Frame::new(
+                        VariableHeader::HeartbeatAck { request_id },
+                        None,
+                    ))
+                }
+                VariableHeader::Disconnect { request_id, .. } => Some(Frame::new(
+                    VariableHeader::DisconnectAck { request_id },
+                    None,
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = listener.local_addr().unwrap().to_string();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let connect_seen = Arc::new(AtomicUsize::new(0));
+    let hb_seen = Arc::new(AtomicUsize::new(0));
+    let active_conns = Arc::new(AtomicU64::new(0));
+
+    let handler = Arc::new(SlowConnectSm {
+        connect_seen: Arc::clone(&connect_seen),
+        hb_seen: Arc::clone(&hb_seen),
+    });
+    let active_conns_srv = Arc::clone(&active_conns);
+    let srv_task = tokio::spawn(async move {
+        server::Server::builder("slow-connect-sm")
+            .listener(listener)
+            .handler(handler)
+            .multiplexed(true)
+            .active_connections(active_conns_srv)
+            .shutdown(shutdown_rx)
+            .build()
+            .run()
+            .await;
+    });
+
+    let store = Arc::new(ExtentNodeStore::new());
+    let (_tx, rx) = tokio::sync::mpsc::channel(16);
+    let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
+        store,
+        "en-slow-connect".into(),
+        "127.0.0.1:9998".into(),
+        String::new(),
+        String::new(),
+        vec![sm_addr],
+        100,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        rx,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while hb_seen.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow forwarded Connect (2.3s) + subsequent Heartbeat did not complete"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+    assert_eq!(active_conns.load(Ordering::Relaxed), 1);
+
+    sm_client.stop().await;
+    let _ = shutdown_tx.send(());
+    let _ = srv_task.await;
+}
+
 /// CARBON-012 (part 1): A delayed `ForwardChecksum` arriving on a Secondary after
 /// the target extent was already legitimately evicted (e.g., via `ForwardFlushed`
 /// or `cache_extents` LRU) must NOT falsely quarantine the healthy Secondary.

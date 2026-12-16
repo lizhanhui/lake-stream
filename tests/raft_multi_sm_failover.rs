@@ -442,8 +442,8 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         en.stop().await;
     }
 
-    // 8. P1-3: Verify linearizable reads fail closed when the Raft Leader loses quorum
-    //    (cannot serve stale local RocksDB reads after losing majority peers).
+    // 8. P1-3 & P2-1: Verify both linearizable reads AND `/readyz` fail closed
+    //    when the Raft Leader loses quorum (cannot serve stale reads or stay 200 OK).
     let mut all_sms = sms;
     all_sms.push((stopped_node_id, restarted_sm));
     let (cur_leader_pos, _) = wait_for_raft_leader(&all_sms, Duration::from_secs(5)).await;
@@ -451,6 +451,12 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
     for (_, follower_sm) in all_sms {
         follower_sm.stop().await;
     }
+    let leader_health = isolated_leader.health_addr().unwrap();
+    let (readyz_status, readyz_body) = http_get(leader_health, "/readyz").await;
+    assert!(
+        readyz_status.contains("503 Service Unavailable"),
+        "isolated Raft Leader /readyz must return 503, got {readyz_status} ({readyz_body})"
+    );
     let stale_read = tokio::time::timeout(
         Duration::from_secs(5),
         isolated_leader

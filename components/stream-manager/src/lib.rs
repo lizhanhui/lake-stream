@@ -10,8 +10,8 @@ pub mod store;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::heartbeat_checker::{MetadataGcConfig, run_heartbeat_checker};
 use crate::metadata::MetadataStore;
@@ -20,7 +20,7 @@ use crate::metadata::raft::types::SmPeerNode;
 use crate::metrics::{OtlpMetricsHandle, StreamManagerMetrics, init_otlp_metrics};
 use crate::peer::client::PeerClientPool;
 use crate::peer::server::PeerServer;
-use crate::router::SmRequestRouter;
+use crate::router::{LeaderLeaseState, SmRequestRouter};
 use crate::store::StreamManagerStore;
 use common::config::{MetadataBackendKind, StreamManagerConfig};
 use log::{info, warn};
@@ -146,7 +146,7 @@ impl StreamManager {
             connect_timeout,
             request_timeout,
         ));
-        let is_leader_flag = Arc::new(AtomicBool::new(false));
+        let leader_lease = Arc::new(LeaderLeaseState::new());
         let router = Arc::new(SmRequestRouter::new(
             Arc::clone(&stream_manager_store),
             node_id.clone(),
@@ -154,7 +154,7 @@ impl StreamManager {
             peer_client,
             request_timeout,
             config.leadership_lease_duration_secs,
-            Arc::clone(&is_leader_flag),
+            Arc::clone(&leader_lease),
         ));
 
         // 4. Spawn internal peer server BEFORE Raft cluster bootstrap so peers
@@ -208,6 +208,7 @@ impl StreamManager {
         //     a standby SM). Subsequent `follower -> leader` failovers run
         //     `reconcile_on_startup` asynchronously in `run_heartbeat_checker`.
         if config.metadata_backend == MetadataBackendKind::Mysql {
+            let attempt_started = Instant::now();
             match store
                 .try_acquire_leadership(
                     &node_id,
@@ -217,9 +218,15 @@ impl StreamManager {
                 .await
             {
                 Ok(true) => {
-                    is_leader_flag.store(true, Ordering::Release);
+                    leader_lease.mark_mysql_lease_acquired(
+                        attempt_started,
+                        config.leadership_lease_duration_secs,
+                    );
                     stream_manager_store.metrics().set_leader(true);
-                    stream_manager_store.reconcile_on_startup().await;
+                    let boot_lease = Arc::clone(&leader_lease);
+                    stream_manager_store
+                        .reconcile_on_startup_while(move || boot_lease.has_valid_mysql_lease())
+                        .await;
                 }
                 Ok(false) => {
                     info!(
@@ -280,13 +287,13 @@ impl StreamManager {
         };
         let heartbeat_shutdown = shutdown_tx.subscribe();
         let hb_peer_addr = peer_advertise_addr;
-        let hb_leader_flag = is_leader_flag;
+        let hb_leader_lease = leader_lease;
         task_handles.push(tokio::spawn(async move {
             run_heartbeat_checker(
                 heartbeat_sm_store,
                 node_id,
                 hb_peer_addr,
-                hb_leader_flag,
+                hb_leader_lease,
                 heartbeat_check_interval,
                 lease_duration_secs,
                 flush_staleness_threshold_ms,

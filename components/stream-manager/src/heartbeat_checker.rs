@@ -7,6 +7,7 @@ use log::{error, info, warn};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::metadata::SealedOnlyStreamInfo;
+use crate::router::LeaderLeaseState;
 use crate::store::StreamManagerStore;
 
 /// Maximum number of unhealthy streams failed over concurrently per batch
@@ -79,7 +80,7 @@ pub async fn run_heartbeat_checker(
     sm_store: Arc<StreamManagerStore>,
     node_id: String,
     peer_addr: String,
-    is_leader_flag: Arc<AtomicBool>,
+    leader_lease: Arc<LeaderLeaseState>,
     check_interval: Duration,
     lease_duration_secs: u32,
     flush_staleness_threshold_ms: u32,
@@ -89,8 +90,9 @@ pub async fn run_heartbeat_checker(
     use openraft::async_runtime::WatchReceiver;
 
     info!("heartbeat checker started, interval={check_interval:?}");
-    let mut is_leader = is_leader_flag.load(Ordering::Acquire);
+    let mut is_leader = leader_lease.is_leader();
     let mut last_gc_at: Option<Instant> = None;
+    let mut reconcile_handle: Option<tokio::task::JoinHandle<()>> = None;
     let wake = sm_store.heartbeat_wake();
     let mut ticker = tokio::time::interval(check_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -114,6 +116,7 @@ pub async fn run_heartbeat_checker(
             metrics.set_raft_state(term, applied);
         }
 
+        let attempt_started = Instant::now();
         let lease_result = if is_leader {
             store
                 .renew_leadership(&node_id, &peer_addr, lease_duration_secs)
@@ -130,6 +133,11 @@ pub async fn run_heartbeat_checker(
                 if gained {
                     info!("acquired SM leadership (node_id={node_id}, peer_addr={peer_addr})");
                 }
+                if store.is_raft() {
+                    leader_lease.mark_raft_leader(true);
+                } else {
+                    leader_lease.mark_mysql_lease_acquired(attempt_started, lease_duration_secs);
+                }
                 is_leader = true;
                 gained
             }
@@ -137,25 +145,45 @@ pub async fn run_heartbeat_checker(
                 if is_leader {
                     info!("lost SM leadership");
                 }
+                leader_lease.clear();
+                if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
                 is_leader = false;
                 false
             }
             Err(e) => {
                 warn!("leadership lease operation failed: {e}");
                 metrics.mysql_errors_total.fetch_add(1, Ordering::Relaxed);
+                leader_lease.clear();
+                if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
                 is_leader = false;
                 false
             }
         };
-        is_leader_flag.store(is_leader, Ordering::Release);
         metrics.set_leader(is_leader);
 
         if became_leader {
             sm_store.on_became_leader();
+            if let Some(handle) = reconcile_handle.take() {
+                handle.abort();
+            }
             let reconcile_sm = Arc::clone(&sm_store);
-            tokio::spawn(async move {
-                reconcile_sm.reconcile_on_startup().await;
-            });
+            let reconcile_lease = Arc::clone(&leader_lease);
+            let is_raft = store.is_raft();
+            reconcile_handle = Some(tokio::spawn(async move {
+                reconcile_sm
+                    .reconcile_on_startup_while(move || {
+                        if is_raft {
+                            reconcile_lease.is_leader()
+                        } else {
+                            reconcile_lease.has_valid_mysql_lease()
+                        }
+                    })
+                    .await;
+            }));
         }
 
         // Refresh cached cluster inventory for non-blocking OTLP metrics export.
@@ -168,20 +196,65 @@ pub async fn run_heartbeat_checker(
         }
 
         // Only check expired nodes and recover unhealthy/unready streams if we
-        // hold leadership.
+        // hold leadership. Renew continuously across the ENTIRE maintenance pass
+        // (including the pre-failover stream scan, failover batches, reconciler
+        // sweep, stale-flush delegation, and retention GC) and clear
+        // `leader_lease` immediately on any renewal failure.
         if is_leader {
-            match check_expired_and_recover_with_lease(
-                &sm_store,
-                Some((node_id.as_str(), peer_addr.as_str(), lease_duration_secs)),
-            )
-            .await
-            {
-                Ok((dead_count, recovered_count, repaired_count, still_leader)) => {
+            let lease_lost = Arc::new(AtomicBool::new(false));
+            let (stop_renew_tx, mut stop_renew_rx) = oneshot::channel::<()>();
+            let renew_store = store.clone();
+            let renew_id = node_id.clone();
+            let renew_peer = peer_addr.clone();
+            let renew_flag = Arc::clone(&lease_lost);
+            let renew_lease_state = Arc::clone(&leader_lease);
+            let renew_metrics = Arc::clone(metrics);
+            let renew_interval = Duration::from_millis(
+                ((lease_duration_secs as u64).saturating_mul(1000) / 3).clamp(250, 3_000),
+            );
+            let renew_handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_renew_rx => break,
+                        _ = tokio::time::sleep(renew_interval) => {
+                            let t0 = Instant::now();
+                            match renew_store
+                                .renew_leadership(&renew_id, &renew_peer, lease_duration_secs)
+                                .await
+                            {
+                                Ok(true) => {
+                                    if !renew_store.is_raft() {
+                                        renew_lease_state
+                                            .mark_mysql_lease_acquired(t0, lease_duration_secs);
+                                    }
+                                }
+                                Ok(false) => {
+                                    renew_lease_state.clear();
+                                    renew_metrics.set_leader(false);
+                                    renew_flag.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!("heartbeat checker: background lease renewal failed: {e}");
+                                    renew_lease_state.clear();
+                                    renew_metrics.set_leader(false);
+                                    renew_flag.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let pass_result = check_expired_and_recover_fenced(&sm_store, &lease_lost).await;
+            let mut still_leader = !lease_lost.load(Ordering::Acquire);
+
+            match pass_result {
+                Ok((dead_count, recovered_count, repaired_count, pass_still_leader)) => {
+                    still_leader = still_leader && pass_still_leader;
                     if !still_leader {
                         warn!("lost SM leadership mid-failover pass; aborting remaining work");
-                        is_leader = false;
-                        is_leader_flag.store(false, Ordering::Release);
-                        metrics.set_leader(false);
                     } else {
                         if dead_count > 0 || recovered_count > 0 || repaired_count > 0 {
                             info!(
@@ -189,13 +262,16 @@ pub async fn run_heartbeat_checker(
                                  failed over {recovered_count} stream(s), repaired {repaired_count} unready extent(s)"
                             );
                         }
-                        // Scan for stale sealed extents and delegate flush to secondaries.
-                        sm_store
-                            .flush_stale_extents(flush_staleness_threshold_ms)
-                            .await;
+                        if !lease_lost.load(Ordering::Acquire) {
+                            // Scan for stale sealed extents and delegate flush to secondaries.
+                            sm_store
+                                .flush_stale_extents(flush_staleness_threshold_ms)
+                                .await;
+                        }
 
                         // Periodic metadata retention GC (`CARBON-015`).
-                        if gc_config.retention_secs > 0
+                        if !lease_lost.load(Ordering::Acquire)
+                            && gc_config.retention_secs > 0
                             && last_gc_at.is_none_or(|t| t.elapsed() >= gc_config.interval)
                         {
                             last_gc_at = Some(Instant::now());
@@ -237,6 +313,18 @@ pub async fn run_heartbeat_checker(
                     error!("heartbeat checker error: {e}");
                 }
             }
+
+            let _ = stop_renew_tx.send(());
+            let _ = renew_handle.await;
+
+            if lease_lost.load(Ordering::Acquire) || !still_leader {
+                is_leader = false;
+                leader_lease.clear();
+                metrics.set_leader(false);
+                if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
+            }
         }
 
         // Wait for next check interval, an urgent node incarnation/disconnect
@@ -265,8 +353,11 @@ pub async fn run_heartbeat_checker(
             _ = raft_leader_changed => {}
             _ = shutdown_rx.recv() => {
                 info!("heartbeat checker received shutdown signal");
+                if let Some(handle) = reconcile_handle.take() {
+                    handle.abort();
+                }
                 if is_leader {
-                    is_leader_flag.store(false, Ordering::Release);
+                    leader_lease.clear();
                     metrics.set_leader(false);
                     if let Err(e) = sm_store.store().release_leadership(&node_id).await {
                         warn!("failed to release leadership on shutdown: {e}");
@@ -292,7 +383,7 @@ pub async fn check_expired_and_recover(
 }
 
 /// Run one leader maintenance pass with bounded failover concurrency and
-/// continuous background leadership lease renewal during failover batches
+/// continuous background leadership lease renewal across the ENTIRE pass
 /// (ISSUE3-003 / ISSUE4-004).
 ///
 /// Returns `(dead_nodes_marked, streams_failed_over, unready_extents_repaired, still_leader)`.
@@ -300,18 +391,81 @@ pub async fn check_expired_and_recover_with_lease(
     sm_store: &Arc<StreamManagerStore>,
     leader_lease: Option<(&str, &str, u32)>,
 ) -> Result<(usize, usize, usize, bool), common::errors::StorageError> {
+    let lease_lost = Arc::new(AtomicBool::new(false));
+    let mut stop_renew_tx: Option<oneshot::Sender<()>> = None;
+    let mut renew_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+    if let Some((leader_id, peer_addr, lease_secs)) = leader_lease {
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let renew_store = sm_store.store().clone();
+        let renew_id = leader_id.to_string();
+        let renew_peer = peer_addr.to_string();
+        let renew_flag = Arc::clone(&lease_lost);
+        let interval =
+            Duration::from_millis(((lease_secs as u64).saturating_mul(1000) / 3).clamp(250, 3_000));
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    _ = tokio::time::sleep(interval) => {
+                        match renew_store
+                            .renew_leadership(&renew_id, &renew_peer, lease_secs)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                renew_flag.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("heartbeat checker: background lease renewal failed: {e}");
+                                renew_flag.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        stop_renew_tx = Some(tx);
+        renew_handle = Some(handle);
+    }
+
+    let res = check_expired_and_recover_fenced(sm_store, &lease_lost).await;
+
+    if let Some(tx) = stop_renew_tx {
+        let _ = tx.send(());
+    }
+    if let Some(handle) = renew_handle {
+        let _ = handle.await;
+    }
+
+    res
+}
+
+async fn check_expired_and_recover_fenced(
+    sm_store: &Arc<StreamManagerStore>,
+    lease_lost: &Arc<AtomicBool>,
+) -> Result<(usize, usize, usize, bool), common::errors::StorageError> {
     let store = sm_store.store();
+    if lease_lost.load(Ordering::Acquire) {
+        return Ok((0, 0, 0, false));
+    }
     let expired = store.get_expired_nodes().await?;
-    let dead_count = expired.len();
+    let mut dead_count = 0usize;
 
     // Step 1: Mark all expired nodes DEAD first so placement during failover
     // excludes every newly-dead node.
     for node in &expired {
+        if lease_lost.load(Ordering::Acquire) {
+            return Ok((dead_count, 0, 0, false));
+        }
         info!(
             "node {} (addr={}) expired, marking DEAD",
             node.node_id, node.addr
         );
         store.mark_node_dead(&node.node_id).await?;
+        dead_count += 1;
     }
 
     // Step 2: Scan ALL streams with an active extent, regardless of whether any
@@ -375,6 +529,9 @@ pub async fn check_expired_and_recover_with_lease(
     let mut reexpansions_queued = 0usize;
 
     for (stream_id, epoch, configured_rf_u8) in active_streams {
+        if lease_lost.load(Ordering::Acquire) {
+            return Ok((dead_count, 0, 0, false));
+        }
         let configured_rf = configured_rf_u8 as usize;
         let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
             Ok(r) => r,
@@ -577,50 +734,8 @@ pub async fn check_expired_and_recover_with_lease(
     }
 
     // Step 3: Fail over / evacuate / re-expand streams in bounded-concurrency
-    // batches while renewing the leadership lease continuously on an independent
-    // background task (ISSUE4-004). Stopping immediately if leadership is lost
-    // prevents overlapping failover passes across Stream Managers.
-    let lease_lost = Arc::new(AtomicBool::new(false));
-    let mut stop_renew_tx: Option<oneshot::Sender<()>> = None;
-    let mut renew_handle: Option<tokio::task::JoinHandle<()>> = None;
-
-    if !work.is_empty()
-        && let Some((leader_id, peer_addr, lease_secs)) = leader_lease
-    {
-        let (tx, mut rx) = oneshot::channel::<()>();
-        let renew_store = store.clone();
-        let renew_id = leader_id.to_string();
-        let renew_peer = peer_addr.to_string();
-        let renew_flag = Arc::clone(&lease_lost);
-        let interval = Duration::from_secs(((lease_secs / 3).max(1)) as u64);
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut rx => break,
-                    _ = tokio::time::sleep(interval) => {
-                        match renew_store
-                            .renew_leadership(&renew_id, &renew_peer, lease_secs)
-                            .await
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                renew_flag.store(true, Ordering::Release);
-                                break;
-                            }
-                            Err(e) => {
-                                warn!("heartbeat checker: background lease renewal failed: {e}");
-                                renew_flag.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        stop_renew_tx = Some(tx);
-        renew_handle = Some(handle);
-    }
-
+    // batches, aborting immediately if the pass-wide renewer observed lease loss
+    // (ISSUE4-004) so overlapping failover passes never run across Stream Managers.
     let mut recovered_count = 0usize;
     for batch in work.chunks(MAX_CONCURRENT_FAILOVERS) {
         if lease_lost.load(Ordering::Acquire) {
@@ -638,7 +753,7 @@ pub async fn check_expired_and_recover_with_lease(
                 reason,
             } = item;
             let sm = Arc::clone(sm_store);
-            let lost = Arc::clone(&lease_lost);
+            let lost = Arc::clone(lease_lost);
             async move {
                     if lost.load(Ordering::Acquire) {
                         return false;
@@ -738,13 +853,6 @@ pub async fn check_expired_and_recover_with_lease(
         recovered_count += results.into_iter().filter(|ok| *ok).count();
     }
 
-    if let Some(tx) = stop_renew_tx {
-        let _ = tx.send(());
-    }
-    if let Some(handle) = renew_handle {
-        let _ = handle.await;
-    }
-
     if lease_lost.load(Ordering::Acquire) {
         return Ok((dead_count, recovered_count, 0, false));
     }
@@ -760,7 +868,12 @@ pub async fn check_expired_and_recover_with_lease(
         info!("heartbeat checker: repaired {repaired_count} epoch transition(s)");
     }
 
-    Ok((dead_count, recovered_count, repaired_count, true))
+    Ok((
+        dead_count,
+        recovered_count,
+        repaired_count,
+        !lease_lost.load(Ordering::Acquire),
+    ))
 }
 
 #[cfg(test)]

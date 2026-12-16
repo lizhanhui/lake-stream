@@ -265,3 +265,71 @@ async fn multi_sm_leadership_failover() {
     }
     info!("Test complete");
 }
+
+/// P1-1 regression: when the old MySQL leader's heartbeat checker does not renew
+/// before its 2s lease expires and a standby SM takes over, the old leader's
+/// local `LeaderLeaseState` deadline expires strictly before MySQL's `lease_until`
+/// and subsequent client requests hitting the old leader forward to the new leader
+/// instead of executing locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn mysql_expired_lease_forwards_from_old_leader_without_split_execution() {
+    support::init_logging("info");
+
+    let base_cfg = sm_config();
+    let meta = support::clean_database(&base_cfg.mysql_url()).await;
+
+    // SM-1 acquires a 2s lease on boot, with a 60s heartbeat_check_interval so it
+    // does NOT renew (simulating a leader stalled past its lease window).
+    let sm1 = StreamManager::start(StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 60_000,
+        leadership_lease_duration_secs: 2,
+        ..StreamManagerConfig::default()
+    })
+    .await;
+    let sm1_addr = sm1.addr().to_string();
+    assert_eq!(
+        support::poll_leader(&meta, Duration::from_secs(3)).await,
+        sm1_addr
+    );
+
+    // SM-2 polls every 250ms and takes over once SM-1's 2s lease expires.
+    let sm2 = StreamManager::start(StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: 0,
+        heartbeat_check_interval_ms: 250,
+        leadership_lease_duration_secs: 2,
+        ..StreamManagerConfig::default()
+    })
+    .await;
+    let sm2_addr = sm2.addr().to_string();
+
+    support::poll_leader_is(&meta, &sm2_addr, Duration::from_secs(6)).await;
+
+    // Client RPC sent directly to old leader SM-1 must forward to new leader SM-2
+    // rather than executing locally on SM-1's expired in-memory flag.
+    let sm1_client = StreamClient::connect(&sm1_addr)
+        .await
+        .expect("connect to old leader SM-1");
+    sm1_client
+        .connect_extent_node("en-lease-test", "127.0.0.1:49999", 5000, "", "")
+        .await
+        .expect("Connect forwarded from expired old leader SM-1 to SM-2");
+    let nodes = sm1_client
+        .describe_node(Some("en-lease-test"))
+        .await
+        .expect("DescribeNode forwarded from expired old leader SM-1 to SM-2");
+    assert_eq!(nodes.len(), 1);
+    assert!(
+        sm1.metrics()
+            .forwarded_requests_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 2,
+        "expired old MySQL leader SM-1 must forward requests to new leader SM-2"
+    );
+
+    sm1.stop().await;
+    sm2.stop().await;
+}

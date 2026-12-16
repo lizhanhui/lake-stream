@@ -394,6 +394,39 @@ impl RaftMetadataBackend {
         }
     }
 
+    /// Forward a stamped command to `initial_leader_addr`, following at most one
+    /// `LeaderHint` hop and propagating `ProposeCmdOutcome::Error` immediately
+    /// from either hop.
+    async fn propose_via_peer(
+        peer_client: &PeerClientPool,
+        self_peer_addr: &str,
+        initial_leader_addr: &str,
+        hop_base: u8,
+        cmd_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Option<RaftResponse>, StorageError> {
+        match peer_client
+            .propose_cmd(initial_leader_addr, hop_base, cmd_bytes, timeout)
+            .await?
+        {
+            ProposeCmdOutcome::Response(r) => Ok(Some(r)),
+            ProposeCmdOutcome::LeaderHint(hint) => {
+                if hint == self_peer_addr {
+                    return Ok(None);
+                }
+                match peer_client
+                    .propose_cmd(&hint, hop_base.saturating_add(1), cmd_bytes, timeout)
+                    .await?
+                {
+                    ProposeCmdOutcome::Response(r) => Ok(Some(r)),
+                    ProposeCmdOutcome::Error(msg) => InternalSnafu { message: msg }.fail(),
+                    ProposeCmdOutcome::LeaderHint(_) => Ok(None),
+                }
+            }
+            ProposeCmdOutcome::Error(msg) => InternalSnafu { message: msg }.fail(),
+        }
+    }
+
     /// Propose a stamped command, transparently forwarding to the Raft Leader
     /// if invoked directly on a Follower SM (e.g. from test harnesses).
     async fn propose(&self, cmd: RaftCommandData) -> Result<RaftResponse, StorageError> {
@@ -425,33 +458,17 @@ impl RaftMetadataBackend {
                     if leader_addr == self.self_peer_addr {
                         continue;
                     }
-                    match self
-                        .peer_client
-                        .propose_cmd(
-                            &leader_addr,
-                            attempt as u8 + 1,
-                            &cmd.0,
-                            self.request_timeout,
-                        )
-                        .await?
+                    if let Some(resp) = Self::propose_via_peer(
+                        &self.peer_client,
+                        &self.self_peer_addr,
+                        &leader_addr,
+                        attempt as u8 + 1,
+                        &cmd.0,
+                        self.request_timeout,
+                    )
+                    .await?
                     {
-                        ProposeCmdOutcome::Response(r) => return Ok(r),
-                        ProposeCmdOutcome::LeaderHint(hint) if attempt < 2 => {
-                            if hint == self.self_peer_addr {
-                                continue;
-                            }
-                            if let ProposeCmdOutcome::Response(r) = self
-                                .peer_client
-                                .propose_cmd(&hint, attempt as u8 + 2, &cmd.0, self.request_timeout)
-                                .await?
-                            {
-                                return Ok(r);
-                            }
-                        }
-                        ProposeCmdOutcome::LeaderHint(_) => {}
-                        ProposeCmdOutcome::Error(msg) => {
-                            return InternalSnafu { message: msg }.fail();
-                        }
+                        return Ok(resp);
                     }
                 }
                 Err(e) => {
@@ -529,16 +546,39 @@ impl RaftMetadataBackend {
         self.read_snap(move |r| r.get_stream_by_name(&name)).await
     }
 
-    /// Readiness check for `/readyz`: healthy iff RocksDB is readable and a Raft
-    /// leader is elected.
+    /// Quorum-verified local readiness check executed on the Raft Leader.
+    pub async fn ping_local(&self) -> Result<(), StorageError> {
+        self.ensure_linearizable().await?;
+        self.read_snap(|r| r.get_inventory_metrics().map(|_| ()))
+            .await
+    }
+
+    /// Readiness check for `/readyz`:
+    /// - On the local Leader: verifies quorum via `ReadPolicy::ReadIndex` so a
+    ///   partitioned former Leader immediately fails `/readyz` (`503`).
+    /// - On a Follower: verifies local RocksDB readability and forwards a
+    ///   lightweight `PingReq` to the active Leader to confirm connectivity
+    ///   and cluster quorum.
     pub async fn ping(&self) -> Result<(), StorageError> {
-        if self.current_leader_endpoint().is_none() {
+        if self.is_local_leader() {
+            return self.ping_local().await;
+        }
+        let Some(ep) = self.current_leader_endpoint() else {
             return InternalSnafu {
                 message: "Raft cluster has no elected leader",
             }
             .fail();
-        }
+        };
         self.read_snap(|r| r.get_inventory_metrics().map(|_| ()))
+            .await?;
+        if ep.peer_addr == self.self_peer_addr {
+            return self.ping_local().await;
+        }
+        self.peer_client
+            .ping_leader(
+                &ep.peer_addr,
+                self.request_timeout.min(Duration::from_secs(2)),
+            )
             .await
     }
 
@@ -1673,5 +1713,96 @@ impl RaftMetadataBackend {
             }
             _ => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+    use super::RaftMetadataBackend;
+    use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
+    use crate::peer::client::PeerClientPool;
+    use crate::peer::codec::encode_propose_cmd_resp;
+
+    /// P2-2 regression: when peer 1 returns a `LeaderHint(peer2)` and peer 2
+    /// returns `ProposeCmdResp { ok: false, error_msg }`, `propose_via_peer`
+    /// must return peer 2's exact error message immediately with 1 hint RPC.
+    #[tokio::test]
+    async fn propose_via_peer_propagates_error_from_leader_hint_hop() {
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap().to_string();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap().to_string();
+
+        let peer2_hits = Arc::new(AtomicUsize::new(0));
+        let peer2_hits_srv = Arc::clone(&peer2_hits);
+
+        let addr2_for_hint = addr2.clone();
+        let t1 = tokio::spawn(async move {
+            let (sock, _) = l1.accept().await.unwrap();
+            let (r, w) = sock.into_split();
+            let mut fr = FramedRead::new(r, LengthDelimitedCodec::new());
+            let mut fw = FramedWrite::new(w, LengthDelimitedCodec::new());
+            if let Some(Ok(buf)) = fr.next().await {
+                let env = flatbuffers::root::<fb::PeerEnvelope>(&buf).unwrap();
+                let resp = encode_propose_cmd_resp(
+                    env.peer_req_id(),
+                    false,
+                    None,
+                    Some(&addr2_for_hint),
+                    0,
+                    None,
+                );
+                let _ = fw.send(resp).await;
+            }
+        });
+
+        let t2 = tokio::spawn(async move {
+            let (sock, _) = l2.accept().await.unwrap();
+            let (r, w) = sock.into_split();
+            let mut fr = FramedRead::new(r, LengthDelimitedCodec::new());
+            let mut fw = FramedWrite::new(w, LengthDelimitedCodec::new());
+            if let Some(Ok(buf)) = fr.next().await {
+                peer2_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let env = flatbuffers::root::<fb::PeerEnvelope>(&buf).unwrap();
+                let resp = encode_propose_cmd_resp(
+                    env.peer_req_id(),
+                    false,
+                    None,
+                    None,
+                    0,
+                    Some("deterministic reject from hinted leader"),
+                );
+                let _ = fw.send(resp).await;
+            }
+        });
+
+        let pool = PeerClientPool::new(Duration::from_secs(2));
+        let err = RaftMetadataBackend::propose_via_peer(
+            &pool,
+            "127.0.0.1:1",
+            &addr1,
+            1,
+            b"dummy-cmd",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("hinted peer error must propagate");
+        assert!(
+            err.to_string()
+                .contains("deterministic reject from hinted leader"),
+            "expected exact hinted peer error, got: {err}"
+        );
+        assert_eq!(peer2_hits.load(Ordering::Relaxed), 1);
+
+        let _ = t1.await;
+        let _ = t2.await;
     }
 }
