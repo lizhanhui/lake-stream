@@ -14,11 +14,12 @@ use common::types::{
 pub use mysql::MySqlMetadataBackend;
 pub use raft::RaftMetadataBackend;
 pub use types::{
-    ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochSealResult,
-    EpochTransitionEventRow, EpochTransitionRow, ExtentRow, LeaderEndpoint,
-    MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealedOnlyStreamInfo,
-    SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow, TransitionAxis,
-    TransitionKind, can_transition, can_transition_activation, can_transition_phase2,
+    ActivationState, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
+    EpochBootstrap, EpochSealResult, EpochTransitionEventRow, EpochTransitionRow, ExtentRow,
+    LeaderEndpoint, MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State,
+    PreclaimedActivation, SealContext, SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow,
+    StreamReplicaRow, StreamRow, TransitionAxis, TransitionKind, can_transition,
+    can_transition_activation, can_transition_phase2,
 };
 
 #[derive(Clone)]
@@ -141,6 +142,51 @@ impl MetadataStore {
                     start_offset,
                     nodes,
                     epoch,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_initial_extent_claimed(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+        claim_owner: &str,
+    ) -> Result<(StreamId, ExtentId, Option<EpochTransitionRow>), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.create_stream_with_initial_extent_claimed(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    start_offset,
+                    nodes,
+                    epoch,
+                    claim_owner,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.create_stream_with_initial_extent_claimed(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    start_offset,
+                    nodes,
+                    epoch,
+                    claim_owner,
                 )
                 .await
             }
@@ -608,6 +654,54 @@ impl MetadataStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_epoch_and_seal_allocate_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.bump_epoch_and_seal_allocate_claimed(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    nodes,
+                    reconciled_extents,
+                    producer_state,
+                    claim_owner,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.bump_epoch_and_seal_allocate_claimed(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    nodes,
+                    reconciled_extents,
+                    producer_state,
+                    claim_owner,
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn bump_epoch_if_unready(
         &self,
         stream_id: StreamId,
@@ -625,6 +719,59 @@ impl MetadataStore {
                 r.bump_epoch_if_unready(stream_id, expected_epoch, extent_id, start_offset, nodes)
                     .await
             }
+        }
+    }
+
+    pub async fn bump_epoch_if_unready_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.bump_epoch_if_unready_claimed(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    start_offset,
+                    nodes,
+                    claim_owner,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.bump_epoch_if_unready_claimed(
+                    stream_id,
+                    expected_epoch,
+                    extent_id,
+                    start_offset,
+                    nodes,
+                    claim_owner,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn get_seal_context(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<SealContext>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_seal_context(stream_id, expected_epoch).await,
+            MetadataBackend::Raft(r) => r.get_seal_context(stream_id, expected_epoch).await,
+        }
+    }
+
+    pub async fn get_allocation_snapshot(&self) -> Result<AllocationSnapshot, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_allocation_snapshot().await,
+            MetadataBackend::Raft(r) => r.get_allocation_snapshot().await,
         }
     }
 

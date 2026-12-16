@@ -726,4 +726,62 @@ impl MySqlMetadataBackend {
             extents: Vec::new(),
         }))
     }
+
+    /// Bundled pre-seal metadata lookup: executes companion queries concurrently
+    /// on the MySQL pool instead of serially.
+    pub async fn get_seal_context(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<super::SealContext>, StorageError> {
+        let (stream_opt, current_epoch_res, mutable_opt, is_ready, old_replicas) = tokio::try_join!(
+            self.get_stream(stream_id),
+            self.get_stream_epoch(stream_id),
+            self.get_mutable_extent(stream_id),
+            self.is_epoch_ready(stream_id, expected_epoch),
+            self.get_replicas(stream_id, expected_epoch),
+        )?;
+        let Some(stream) = stream_opt else {
+            return Ok(None);
+        };
+        let (active_extent, has_active_extent) = match mutable_opt {
+            Some(ext) => (Some(ext), true),
+            None => (
+                self.get_latest_extent_at_epoch(stream_id, expected_epoch)
+                    .await?,
+                false,
+            ),
+        };
+        let has_unflushed_immutable_at_epoch =
+            if !has_active_extent && stream.storage_class == common::types::StorageClass::S3 {
+                self.has_unflushed_immutable_extents_at_epoch(stream_id, expected_epoch)
+                    .await?
+            } else {
+                false
+            };
+        Ok(Some(super::SealContext {
+            stream,
+            current_epoch: current_epoch_res,
+            active_extent,
+            has_active_extent,
+            is_epoch_ready: is_ready,
+            old_replicas,
+            has_unflushed_immutable_at_epoch,
+        }))
+    }
+
+    /// Bundled allocator state: runs alive-node, metrics, and primary-count
+    /// queries concurrently on the MySQL pool.
+    pub async fn get_allocation_snapshot(&self) -> Result<super::AllocationSnapshot, StorageError> {
+        let (alive_nodes, node_metrics, primary_counts) = tokio::try_join!(
+            self.get_alive_nodes(),
+            self.get_all_node_metrics(),
+            self.get_primary_counts_by_addr(),
+        )?;
+        Ok(super::AllocationSnapshot {
+            alive_nodes,
+            node_metrics,
+            primary_counts,
+        })
+    }
 }

@@ -15,11 +15,12 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{MySqlPool, Row};
 
 use crate::metadata::types::{
-    ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochSealResult,
-    EpochTransitionEventRow, EpochTransitionRow, ExtentRow, LeaderEndpoint,
-    MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealedOnlyStreamInfo,
-    SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow, TransitionAxis,
-    TransitionKind, can_transition_activation, can_transition_phase2,
+    ActivationState, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
+    EpochBootstrap, EpochSealResult, EpochTransitionEventRow, EpochTransitionRow, ExtentRow,
+    LeaderEndpoint, MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State,
+    PreclaimedActivation, SealContext, SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow,
+    StreamReplicaRow, StreamRow, TransitionAxis, TransitionKind, can_transition_activation,
+    can_transition_phase2,
 };
 
 mod embedded {

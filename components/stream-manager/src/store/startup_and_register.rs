@@ -195,11 +195,27 @@ impl StreamManagerStore {
         start_offset: u64,
         replicas: &[(String, u8)],
     ) -> Result<(), StorageError> {
+        self.register_epoch_replicas_with_bootstrap(config, extent_id, start_offset, replicas, None)
+            .await
+    }
+
+    pub(super) async fn register_epoch_replicas_with_bootstrap(
+        &self,
+        config: StreamConfig,
+        extent_id: ExtentId,
+        start_offset: u64,
+        replicas: &[(String, u8)],
+        preloaded_bootstrap: Option<crate::metadata::EpochBootstrap>,
+    ) -> Result<(), StorageError> {
         let (timestamp_floor_ms, trim_offset, producer_state) = if start_offset > 0 {
-            let (ts_floor, trim, ps) = self
-                .store
-                .get_stream_epoch_bootstrap(config.stream_id)
-                .await?;
+            let (ts_floor, trim, ps) = match preloaded_bootstrap {
+                Some(b) => (b.timestamp_floor_ms, b.trim_offset, b.producer_state),
+                None => {
+                    self.store
+                        .get_stream_epoch_bootstrap(config.stream_id)
+                        .await?
+                }
+            };
             let clamped_ps = match ps.as_deref() {
                 Some(b) if !b.is_empty() => {
                     common::producer_state::truncate_producer_state_blob(b, start_offset).map_err(
@@ -362,17 +378,18 @@ impl StreamManagerStore {
             .map(|(i, n)| (n.addr.clone(), i as u8))
             .collect();
 
-        match self
+        let (seal_res, preclaimed) = self
             .store
-            .bump_epoch_if_unready(
+            .bump_epoch_if_unready_claimed(
                 stream_id,
                 expected_epoch,
                 extent_id,
                 start_offset,
                 &new_replicas,
+                "try_replace_unready_epoch",
             )
-            .await?
-        {
+            .await?;
+        match seal_res {
             EpochSealResult::ExtentAlreadyReady => Ok(None),
             EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 let (effective_epoch, primary_addr) = self
@@ -386,7 +403,7 @@ impl StreamManagerStore {
                 effective_sealed_extent_id: _,
                 effective_end_offset,
             } => {
-                // Drive the new transition: claim + register + Ready, then
+                // Drive the new transition: pre-claimed register + Ready, then
                 // Phase 2 for the replaced unready extent (CARBON-013 fence
                 // requirement is met by the transition's Pending phase2 axis,
                 // driven here on success and by the sweep on failure). The
@@ -394,20 +411,49 @@ impl StreamManagerStore {
                 // were ever routed to it — Phase 2 ordering vs. visibility
                 // does not apply here, unlike seal_and_advance_epoch_with_mode.
                 let new_primary_addr = new_replicas[0].0.clone();
-                let row = self
-                    .store
-                    .get_advance_transition(stream_id, new_epoch)
+                let outcome = if let Some(pc) = preclaimed {
+                    let config = StreamConfig {
+                        stream_id,
+                        replication_factor: new_replicas.len() as u8,
+                        epoch: new_epoch,
+                        storage_class: stream_row.storage_class,
+                        timestamp_type: stream_row.timestamp_type,
+                        policy: common::types::ExtentPolicy {
+                            cache: stream_row.cache_extents,
+                            min_capacity: stream_row.min_extent_capacity,
+                            max_capacity: stream_row.max_extent_capacity,
+                            scale_factor: stream_row.extent_growth_factor,
+                            enable_extent_pool: stream_row.enable_extent_pool,
+                        },
+                    };
+                    self.drive_preclaimed_transition_until(
+                        &pc.transition,
+                        super::epoch_reconciler::PreclaimedRegInputs {
+                            config,
+                            extent_id: new_extent_id,
+                            start_offset: effective_end_offset,
+                            replicas: new_replicas,
+                            bootstrap: pc.bootstrap,
+                        },
+                        "try_replace_unready_epoch",
+                        deadline,
+                    )
                     .await?
-                    .ok_or_else(|| InternalSnafu {
-                        message: format!(
-                            "missing epoch transition for stream {stream_id} epoch {new_epoch} after unready replacement"
-                        ),
-                    }
-                    .build())?;
-                match self
-                    .drive_transition_until(&row, "try_replace_unready_epoch", deadline)
-                    .await?
-                {
+                } else {
+                    let row = self
+                        .store
+                        .get_advance_transition(stream_id, new_epoch)
+                        .await?
+                        .ok_or_else(|| InternalSnafu {
+                            message: format!(
+                                "missing epoch transition for stream {stream_id} epoch {new_epoch} after unready replacement"
+                            ),
+                        }
+                        .build())?;
+                    self.drive_transition_until(&row, "try_replace_unready_epoch", deadline)
+                        .await?
+                };
+                match outcome {
                     DriveOutcome::Activated(_) => {
                         info!(
                             "try_replace_unready_epoch: replaced unready stream {} epoch {} with epoch {} extent {}",

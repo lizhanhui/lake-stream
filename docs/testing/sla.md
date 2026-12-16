@@ -2,7 +2,9 @@
 
 This document defines the **Recovery Time Objective (RTO)** and **Recovery Point Objective (RPO)** targets for **Lake Stream**, and records the **latest empirical single-node ExtentNode outage and restart failover benchmarks** executed across a live 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) for both **`RF = 2`** and **`RF = 3`** on **`v0.23.0` (`develop @ f8b636d`)** — featuring the lock-free single-writer stream pipeline (`StreamWriterCell` + `ArcSwap<StreamView>`), persisted `epoch_transition` state machine, universal 16-byte variable-stride `RecordBatch` framing, per-stream `TimestampType` (`LogAppendTime` / `CreateTime`), interleaved 4 KiB `SparseExtentIndex`, RocksDB-style v4 SST S3 extents (on a dedicated `s3-io` runtime), per-core `quanta`-timed metrics, graceful `IsolateNode`, degraded-RF auto-re-expansion, and proactive Primary `HealReplica` (`0x1D`).
 
-For earlier baselines (`v0.17.0` / `9a01e1b`, `b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix progression, see [docs/testing/sla-history.md](sla-history.md).
+Section 3.4 is the current re-run: the same 12-case matrix on **`v0.24.0` (`develop @ ea0381f`)** for both metadata backends (MySQL and embedded OpenRaft + RocksDB), including a 3-node Raft leader election.
+
+For earlier baselines (`v0.17.0` / `9a01e1b`, `b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix progression, see [docs/testing/sla-history.md](sla-history.md). The `v0.23.0` tables in section 3 stay in place as the previous single-backend baseline.
 
 ---
 
@@ -162,6 +164,92 @@ Re-validation of A1/A3/A5 on the 3-host testbed (isolated bench cluster, SM `:19
 | **A5** | 2 | Graceful `SIGTERM` (5 s outage) -> Restart | *Unaffected* | 5 ms | 0 | 19–20 ms | 5 ms | 0 | **PASS** |
 
 Aggregate: `27,975 + 17,489 + 25,796` verified ACKed records, `missing_acked = 0`, `corrupted = 0`, `gaps = 0` on every scenario; every sealed extent `Flushed` to S3. SM logs show exactly one `RegisterExtent` ACK batch and one transition-`Ready` per affected stream per scenario (stale-seal `confirming primary readiness` lines are waits on that single registration, not duplicate registrations). Write RTOs are unchanged from the same-day pre-refactor run on this testbed (A1 secondary `49–52 ms`, primary `42–43 ms`); the delta vs the `v0.17.0` baselines above predates this refactor.
+
+---
+
+### 3.4 Dual Metadata Backend — MySQL and Raft + RocksDB (`2026-12-16`, **24 / 24 PASS** + Raft election)
+
+Re-ran the section 3 matrix (`A1`–`A8`, `B1`–`B4`, 6 streams, victim `en-tx2` except idle `B3`–`B4` on `en-tx1`) on `v0.24.0` (`develop @ ea0381f` + [raft-metadata-opt](../plan/raft-metadata-opt.md) items 1–5: non-sync `save_committed`/`apply`, atomic pre-claimed `Registering` transitions, bundled pre-seal/allocator snapshots, OpenRaft caller-side `LeaseRead`, and compact binary `CF_RAFT_LOGS` encoding) twice: once with `metadata_backend = "mysql"` (single StreamManager on `tx.dev`) and once with `metadata_backend = "raft"` (StreamManager on `tx.dev`, `tx2.dev`, and `tx3.dev`). Each case started from a clean metadata store (dropped `lake_stream_sla`, or wiped RocksDB) and a clean `sla-bench` prefix on the shared Silo.
+
+**Topology for this run**
+
+| Host | MySQL-backend services | Raft-backend services |
+|---|---|---|
+| `tx.dev` | MySQL 8, StreamManager (`:9800`), ExtentNode `en-tx1`, lake-broker, shared Silo (`:9000`, bucket `lake-stream-test`) | same, plus Raft voter `node_id = 1` (`:9802`) |
+| `tx2.dev` | ExtentNode `en-tx2`, lake-broker, local Silo (`:9100`, not the extent object store) | same, plus StreamManager / Raft voter `node_id = 2` |
+| `tx3.dev` | ExtentNode `en-tx3`, lake-broker, local Silo (`:9000`, not the extent object store) | same, plus StreamManager / Raft voter `node_id = 3` |
+
+All ExtentNodes flushed to the shared Silo on `tx.dev` (`http://9.134.132.135:9000`, `s3_namespace = "sla-bench"`, `lz4`, path-style). `tx2.dev` and `tx3.dev` each have a 49 GiB `/data`; after every case their Raft directories and service logs were removed. Both disks stayed flat (`tx2` 29 GiB free, `tx3` 46 GiB free) and both local Silos stayed healthy.
+
+lake-broker on each host reached `/readyz` (MySQL ping, broker registration, StreamManager ping) before the bench started. The bench itself is `examples/failover_bench` against StreamManager, the same harness as section 3.
+
+**Aggregate integrity**
+
+| Backend | Cases | Verified ACKed | Un-ACKed committed | Missing ACKed | Corrupt / gaps | Sealed extents flushed |
+|---|---:|---:|---:|---:|---:|---:|
+| MySQL | 12 / 12 | `203,580` | `+ 7` | **0** | **0 / 0** | **74 / 74** |
+| Raft + RocksDB | 12 / 12 | `202,930` | `+ 10` | **0** | **0 / 0** | **72 / 72** |
+
+Client write errors were **0** on every stream in every case. Raft had **0** read errors across all 12 cases; one MySQL `B1` secondary recorded a single retried read (`outage_read_errs = 1`, read RTO `36 ms`, `live_corrupt = 0`).
+
+**Seal optimization impact (`sm_A1-tx2.log`, SM seal-to-Ready decomposition)**
+
+| Seal Stage | Pre-Opt Raft | **Post-Opt Raft** | Pre-Opt MySQL | **Post-Opt MySQL** |
+|---|---:|---:|---:|---:|
+| Pre-checks + Phase 1 EN probe | `3.1 ms` | **`0.3–0.8 ms`** | `2.7–3.0 ms` | **`1.2–2.1 ms`** |
+| Allocator + `bump_epoch_and_seal_allocate` | `12.5–20.9 ms` | **`8.6–8.9 ms`** | `12.2–16.5 ms` | **`12.5–18.0 ms`** |
+| Claim + reads + `RegisterExtent` | `42.2 ms` | **`0.4–0.5 ms`** | `8.3–9.4 ms` | **`0.3–0.5 ms`** |
+| `mark_ready_if_current` | `14.3 ms` | **`7.2–7.4 ms`** | `4.2–7.7 ms` | **`4.2–7.7 ms`** |
+| **Total SM seal → `Ready`** | **`72.0 ms`** | **`16.7–17.5 ms`** | **`29.5–30.9 ms`** | **`18.4–27.8 ms`** |
+
+#### MySQL backend
+
+| ID | RF | Mode | Role | Write RTO / idle failover | Write errs | Read RTO | Restart write gap | Restart errs / epoch bumps | Result |
+|---|---:|---|---|---|---:|---|---|---|---|
+| **A1** | 2 | `SIGKILL` 6 s | Primary / Secondary / Unaffected | **23–26 / 40 / 5 ms** | 0 | 19–21 ms | 5 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` 6 s | Primary / Secondary | **26–29 / 4–6 ms** | 0 | 19–21 ms | 24–52 ms | 0 / 1 | **PASS** |
+| **A3** | 2 | Fast restart | Primary / Secondary / Unaffected | **27–32 / 44 / 5–6 ms** | 0 | 19–21 ms | 0 ms | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast restart | Primary / Secondary | **28–40 / 19–47 ms** | 0 | 19–23 ms | 0 ms | 0 / 1–2 | **PASS** |
+| **A5** | 2 | `SIGTERM` 5 s | Primary / Secondary / Unaffected | **25–26 / 31–35 / 5 ms** | 0 | 19–21 ms | 5 ms | 0 / 0 | **PASS** |
+| **A6** | 3 | `SIGTERM` 5 s | Primary / Secondary | **25 / 5 ms** | 0 | 19–20 ms | 21–46 ms | 0 / 1 | **PASS** |
+| **A7** | 2 | Idle `SIGKILL` | Primary / Secondary / Unaffected | **1,043–1,044 / 60–61 / 0 ms** | — | — | — | post-write 1–2 ms | **PASS** |
+| **A8** | 3 | Idle `SIGKILL` | Primary / Secondary | **1,071–1,073 / 0 ms** | — | — | — | post-write 1 ms | **PASS** |
+| **B1** | 2 | `SIGKILL` 14 s | Primary / Secondary / Unaffected | **26–28 / 35–38 / 5 ms** | 0 | 19–36 ms | 4 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` 14 s | Primary / Secondary | **24–27 / 4–5 ms** | 0 | 19–20 ms | 20–49 ms | 0 / 1 | **PASS** |
+| **B3** | 2 | Idle `SIGKILL` (`en-tx1`) | Primary / Secondary / Unaffected | **7,067–7,068 / 65–67 / 0 ms** | — | — | — | post-write 1 ms | **PASS** |
+| **B4** | 3 | Idle `SIGKILL` (`en-tx1`) | Primary / Secondary | **7,069–7,070 / 0 ms** | — | — | — | post-write 1 ms | **PASS** |
+
+Healthy MySQL write latency: `p50 = 0.29–0.50 ms`. Pre-claiming `Registering` and bundling pre-seal/allocator lookups shaved ~10–15 ms off MySQL primary crashes (`23–32 ms` vs `31–47 ms` pre-opt). `RF = 3` secondary outages stayed at a `4–6 ms` write gap with `0` epoch bumps until rejoin.
+
+#### Raft + RocksDB backend
+
+| ID | RF | Mode | Role | Write RTO / idle failover | Write errs | Read RTO | Restart write gap | Restart errs / epoch bumps | Result |
+|---|---:|---|---|---|---:|---|---|---|---|
+| **A1** | 2 | `SIGKILL` 6 s | Primary / Secondary / Unaffected | **24 / 26 / 4 ms** | 0 | 17–18 ms | 4 ms | 0 / 0 | **PASS** |
+| **A2** | 3 | `SIGKILL` 6 s | Primary / Secondary | **24 / 5–9 ms** | 0 | 18–24 ms | 21–24 ms | 0 / 1 | **PASS** |
+| **A3** | 2 | Fast restart | Primary / Secondary / Unaffected | **26 / 26 / 6 ms** | 0 | 18–21 ms | 0 ms | 0 / 0 | **PASS** |
+| **A4** | 3 | Fast restart | Primary / Secondary | **21–25 / 17–25 ms** | 0 | 18–34 ms | 0 ms | 0 / 1–2 | **PASS** |
+| **A5** | 2 | `SIGTERM` 5 s | Primary / Secondary / Unaffected | **29 / 29 / 5 ms** | 0 | 18–21 ms | 5–11 ms | 0 / 0 | **PASS** |
+| **A6** | 3 | `SIGTERM` 5 s | Primary / Secondary | **20 / 5 ms** | 0 | 17–18 ms | 21–26 ms | 0 / 1 | **PASS** |
+| **A7** | 2 | Idle `SIGKILL` | Primary / Secondary / Unaffected | **1,859–1,860 / 54 / 0 ms** | — | — | — | post-write 0 ms | **PASS** |
+| **A8** | 3 | Idle `SIGKILL` | Primary / Secondary | **1,837–1,838 / 0 ms** | — | — | — | post-write 0 ms | **PASS** |
+| **B1** | 2 | `SIGKILL` 14 s | Primary / Secondary / Unaffected | **25 / 24 / 5 ms** | 0 | 18–19 ms | 5–6 ms | 0 / 0 | **PASS** |
+| **B2** | 3 | `SIGKILL` 14 s | Primary / Secondary | **27 / 6–7 ms** | 0 | 17–18 ms | 16–31 ms | 0 / 1 | **PASS** |
+| **B3** | 2 | Idle `SIGKILL` (`en-tx1`) | Primary / Secondary / Unaffected | **6,848–6,849 / 51–52 / 0 ms** | — | — | — | post-write 0–1 ms | **PASS** |
+| **B4** | 3 | Idle `SIGKILL` (`en-tx1`) | Primary / Secondary | **6,857 / 0 ms** | — | — | — | post-write 0–1 ms | **PASS** |
+
+Every active Raft scenario now completes in **`16–31 ms`** with **`0` write errors** and **`0` read errors** — meeting every section 1.2 SLA target (including `<= 100 ms` active/fast-restart RTO and `<= 50 ms` `RF = 3` re-expand gap) and outperforming MySQL on multi-stream failover because OpenRaft group-commits concurrent proposals into a single WAL sync per wave. Baseline `p50` stayed `0.28–0.50 ms`, `p99 = 0.36–0.72 ms`.
+
+#### Raft election
+
+Three voters, `raft_heartbeat_interval_ms = 150`, election timeout `450–900 ms`.
+
+| Step | Observation |
+|---|---|
+| Bootstrap | One leader: `tx.dev` (`node_id = 1`), term `1`. `lsctl describe` through follower `tx2.dev` listed all three ExtentNodes. |
+| `SIGKILL` the leader | `tx3.dev` became leader at term `2` (about `2 s` including the metrics poll). Leader count stayed `1`. |
+| Data plane | All 3 ExtentNodes were `Alive` again about `1 s` after the new leader was visible. A create + append + full read through the remaining follower (`tx2.dev`) verified `322 / 322` records, `missing_acked = 0`, `gaps = 0`. |
+| Restart the old leader | `tx.dev` rejoined at term `2` as a follower. Leader remained `tx3.dev`. `describe` through the rejoined node succeeded. |
 
 ---
 

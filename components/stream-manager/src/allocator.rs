@@ -242,9 +242,15 @@ impl Allocator {
             }
             .build());
         }
-        let alive = self.store.get_alive_nodes().await?;
-        self.select_from_candidates(alive, desired, min_count, exclude_addrs)
-            .await
+        let snapshot = self.store.get_allocation_snapshot().await?;
+        self.select_from_candidates_with_stats(
+            snapshot.alive_nodes,
+            &snapshot.node_metrics,
+            &snapshot.primary_counts,
+            desired,
+            min_count,
+            exclude_addrs,
+        )
     }
 
     /// Score and fault-domain-select up to `desired` nodes from a pre-fetched
@@ -264,6 +270,29 @@ impl Allocator {
             }
             .build());
         }
+        let (all_metrics, primary_counts) = tokio::try_join!(
+            self.store.get_all_node_metrics(),
+            self.store.get_primary_counts_by_addr(),
+        )?;
+        self.select_from_candidates_with_stats(
+            alive,
+            &all_metrics,
+            &primary_counts,
+            desired,
+            min_count,
+            exclude_addrs,
+        )
+    }
+
+    fn select_from_candidates_with_stats(
+        &self,
+        alive: Vec<NodeRow>,
+        all_metrics: &std::collections::HashMap<String, NodeMetrics>,
+        primary_counts: &std::collections::HashMap<String, u32>,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
             .filter(|n| {
@@ -294,10 +323,6 @@ impl Allocator {
             ) }.build());
         }
         let count = desired.min(candidates.len());
-
-        // Load all node metrics and active primary counts.
-        let all_metrics = self.store.get_all_node_metrics().await?;
-        let primary_counts = self.store.get_primary_counts_by_addr().await?;
 
         // Score all candidate nodes and sort ascending (least loaded / fewest primaries first).
         let mut scored: Vec<(usize, f64)> = candidates
