@@ -73,7 +73,8 @@ flowchart LR
 
 - **Split `heartbeat_checker.rs` into `controller/`** (exported as `pub mod controller;` in [components/stream-manager/src/lib.rs](../../components/stream-manager/src/lib.rs)):
   - [components/stream-manager/src/controller/mod.rs](../../components/stream-manager/src/controller/mod.rs) (`ControllerManager`):
-    - Owns leader election/lease renewal (`run_controller`, `reconcile_once`, `reconcile_once_with_lease`), `on_became_leader()`, startup reconciliation (`reconcile_on_startup_while`), and `StreamManagerStore::controller_wake` (renamed from `heartbeat_wake` across `store.rs`, `router.rs`, `node_and_stream_handlers.rs`, and `isolate.rs`).
+    - Owns leader election/lease renewal (`run_controller`, `reconcile_once`, `reconcile_once_with_lease`), `on_became_leader()`, startup reconciliation (`reconcile_on_startup_while`), `StreamManagerStore::controller_wake`, and `StreamManagerStore::transition_wake`.
+    - Manages a dedicated leadership-fenced `StreamController::spawn_transition_loop` (started whenever holding leadership, including pre-acquired MySQL leases, and aborted immediately on leadership loss or shutdown) so `CreateStream` `Epoch(0)` placement and `Pending` transition sweeps are never head-of-line blocked behind slow blackhole failovers or drains.
     - Builds a shared per-pass `ReconcileContext` (`alive_nodes`, `alive_by_addr`, `probe_cache`, `lease_lost`) and invokes each sub-controller in deterministic order so expired nodes are always fenced before placement and reachability probes are cached across controllers:
       1. `NodeController::reconcile_liveness`
       2. `StreamController::reconcile_failures_and_transitions`
@@ -83,13 +84,14 @@ flowchart LR
     - Renames config key `heartbeat_check_interval_ms` to `controller_interval_ms` (`controllerIntervalMs` in Helm) for concept consistency.
   - [components/stream-manager/src/controller/node_controller.rs](../../components/stream-manager/src/controller/node_controller.rs) (`NodeController`):
     - `reconcile_liveness`: scans `get_expired_nodes()` and marks timed-out nodes `Dead`.
-    - `reconcile_drains`: loads `draining_nodes = store.get_draining_nodes()` (mapping `addr -> IsolateMode`, defaulting to `Planned`) and `get_active_streams_on_draining_nodes()`.
+    - `reconcile_drains`: loads `draining_nodes = store.get_draining_nodes()?` (mapping `addr -> IsolateMode`, defaulting to `Planned`) and `get_active_streams_on_draining_nodes()?` (propagating list errors).
       - For streams with `cluster_alive_nodes >= rf_quorum`: applies `should_skip_draining_secondary_evacuation_verified` (Model 1 0-bump secondary skip) and evacuates via `seal_and_advance_epoch_planned`.
       - For streams with `cluster_alive_nodes < rf_quorum` and at least one live replica on a `Panic`-draining node: seals in place via `seal_only_for_panic`.
       - After evacuation batches, runs `offload_sealed_s3_extents_for_node(&node, mode)` for each `Draining` node (dead-primary DR flushes and `Panic` primary-to-secondary S3 offload).
   - [components/stream-manager/src/controller/stream_controller.rs](../../components/stream-manager/src/controller/stream_controller.rs) (`StreamController`):
-    - `reconcile_failures_and_transitions`: fails over active streams with `!primary_alive || alive_count < epoch_quorum` (`seal_and_advance_epoch`), and drives `reconcile_sweep` for non-terminal `epoch_transition` rows (`Epoch(0)` initial placement, `Pending` `RegisterExtent` retries, `Dead`/`Draining`/`Suspect` unready replacement, Phase 2 `SealCommit`).
-    - `reconcile_capacity`: gently re-expands degraded epochs (`alive_count < configured_rf`, capped at `MAX_REEXPANSIONS_PER_TICK` onto reachable strictly-`Alive` nodes) and reopens `SealedOnly` streams (`get_streams_without_mutable_extent`, `should_reopen_sealed_only`) once `cluster_alive_nodes >= rf_quorum`.
+    - `spawn_transition_loop`: dedicated leadership-fenced loop running `reconcile_sweep(16)` on `transition_wake` or `controller_interval_ms`.
+    - `reconcile_failures_and_transitions`: drives `reconcile_sweep(16)` (`Epoch(0)` initial placement, `Pending` `RegisterExtent` retries, `Dead`/`Draining`/`Suspect` unready replacement, Phase 2 `SealCommit`, measuring stuck age from `created_age_ms` and propagating list errors) and fails over active streams with `!primary_alive || alive_count < epoch_quorum` (`seal_and_advance_epoch`).
+    - `reconcile_capacity`: gently re-expands degraded epochs (`alive_count < configured_rf`, capped at `MAX_REEXPANSIONS_PER_TICK` onto reachable strictly-`Alive` nodes) and reopens `SealedOnly` streams (`get_streams_without_mutable_extent()?`, `should_reopen_sealed_only`) once `cluster_alive_nodes >= rf_quorum`.
   - [components/stream-manager/src/controller/gc_controller.rs](../../components/stream-manager/src/controller/gc_controller.rs) (`GcController`):
     - Drives `flush_stale_extents(flush_staleness_threshold_ms)` (`CARBON-016`) and periodic `prune_expired_metadata` (`CARBON-015`, tracking `last_gc_at`).
 - **Declarative `handle_isolate_node`** in [components/stream-manager/src/isolate.rs](../../components/stream-manager/src/isolate.rs):
@@ -100,16 +102,19 @@ flowchart LR
 
 ## 4. Client SDK, `lsctl`, and `ExtentNode::stop()`
 
+- **`NodeDetail` drain predicates** ([components/common/src/types.rs](../../components/common/src/types.rs)):
+  - Add `NodeDetail::is_drain_complete()` (`state == Draining && active_primary_count == 0 && drain_safe`) shared by `lsctl` and `StreamClient::wait_node_drained`.
+  - Add `NodeDetail::has_blocking_active_extents()` (`state == Draining && (active_primary_count > 0 || (active_secondary_count > 0 && !drain_safe))`) used by `ExtentNode::stop()` Step 1 so `RF=1` / `N=2, RF=2` `SIGTERM` does not stall waiting on its own Step 6 S3 upload or unrelated cluster-wide degraded streams.
 - **`StreamClient`** ([components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs)):
   - Change `isolate_node(&self, target)` and `isolate_node_with_mode(&self, target, mode)` to return `Result<NodeDetail, StorageError>`.
-  - Add `wait_node_drained(&self, node_id: &str, timeout: Duration, poll_interval: Duration) -> Result<NodeDetail, StorageError>` watching `describe_node(Some(node_id))` until `state == Draining && active_primary_count == 0 && drain_safe` (or aborting immediately if `Dead`/`Alive`).
+  - Add `wait_node_drained(&self, node_id: &str, timeout: Duration, poll_interval: Duration) -> Result<NodeDetail, StorageError>` watching `describe_node(Some(node_id))` until `node.is_drain_complete()` (or aborting immediately if `Dead`/`Alive`).
 - **`lsctl`** ([src/bin/lsctl.rs](../../src/bin/lsctl.rs)):
   - Remove `print_isolate_result` and `IsolateWaitJson`'s `IsolateNodeResult` dependency; render `NodeDetail` (including `Drain Mode: Planned | Panic | -`) consistently across `lsctl describe node`, `lsctl isolate`, and `lsctl unisolate`.
-  - In `Commands::Isolate --wait`: remove the imperative re-issue loop (`active_client.isolate_node_with_mode(...)`) so `--wait` is strictly a read-only `DescribeNode` status watcher.
+  - In `Commands::Isolate --wait`: remove the imperative re-issue loop (`active_client.isolate_node_with_mode(...)`) so `--wait` is strictly a read-only `DescribeNode` status watcher checking `NodeDetail::is_drain_complete()`.
 - **`ExtentNode::stop()` & `StreamManagerClient`** ([components/extent-node/src/stream_manager_client.rs](../../components/extent-node/src/stream_manager_client.rs), [components/extent-node/src/lib.rs](../../components/extent-node/src/lib.rs)):
   - Change `isolate_self(&self, timeout)` to send `IsolateNode { target: node_id, mode: IsolateMode::Panic }` once and return `Option<NodeDetail>`.
-  - Add `describe_self(&self, timeout) -> Option<NodeDetail>` on `StreamManagerClient`.
-  - In `ExtentNode::stop()`: call `isolate_self` once; if `Some(detail)` and `detail.active_primary_count > 0 || (detail.active_secondary_count > 0 && !detail.drain_safe)`, poll `describe_self` (`20ms -> 100ms` capped backoff) until `active_primary_count == 0 && (active_secondary_count == 0 || drain_safe)` or `shutdown_isolate_timeout` expires (breaking early if `store.stream_epochs().is_empty()` or SM becomes unreachable). Then proceed to `reject_new_seal_prepares()` as today.
+  - Add `describe_self(&self, timeout) -> Result<Option<NodeDetail>, StorageError>` on `StreamManagerClient` (distinguishing `Ok(None)` on `UnknownNode` from `Err` on transient timeout/transport errors).
+  - In `ExtentNode::stop()`: call `isolate_self` once; if `Some(detail)` and `detail.has_blocking_active_extents()`, poll `describe_self` (`20ms -> 100ms` capped backoff) until `!detail.has_blocking_active_extents()`, `Ok(None)`, `store.stream_epochs().is_empty()`, or `shutdown_isolate_timeout` expires (retrying transient `Err` rather than closing TCP ingress prematurely). Then proceed to `reject_new_seal_prepares()` as today.
 
 ## 5. Verification and Test Plan
 

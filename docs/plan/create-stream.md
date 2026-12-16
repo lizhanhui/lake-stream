@@ -58,29 +58,30 @@ stateDiagram-v2
     - Marks `(stream_id, Epoch(0), Advance)` `ActivationState::Superseded` (`reason = "initial_extent_allocated"`).
     - Sets `stream.epoch = Epoch(1)`, `next_extent_id = 1`, inserts `ExtentId(1)` (`Mutable`, `start_offset = 0`), snapshots node `incarnation_id`s into `stream_replica` for `Epoch(1)`, and inserts `(stream_id, Epoch(1), Advance)` (`new_extent_id = Some(ExtentId(1))`, `Pending`, `Phase2State::NotApplicable`).
 - **Protect `SealedOnly` and `DeleteStream` queries on unplaced / pending streams**:
-  - Filter `s.epoch > 0` in `get_streams_without_mutable_extent` in [components/stream-manager/src/metadata/mysql/streams.rs](../../components/stream-manager/src/metadata/mysql/streams.rs) and [components/stream-manager/src/metadata/raft/queries.rs](../../components/stream-manager/src/metadata/raft/queries.rs) so `heartbeat_checker` never treats an unplaced `Epoch(0)` stream as `SealedOnly`.
+  - Filter `s.epoch > 0` in `get_streams_without_mutable_extent` in [components/stream-manager/src/metadata/mysql/streams.rs](../../components/stream-manager/src/metadata/mysql/streams.rs) and [components/stream-manager/src/metadata/raft/queries.rs](../../components/stream-manager/src/metadata/raft/queries.rs) so `StreamController` never treats an unplaced `Epoch(0)` stream as `SealedOnly`.
   - Add `MetadataStore::get_stream_cleanup_targets(stream_id)` returning all flushed `s3_key`s across `extent` and all live (`Alive`/`Draining`, matching incarnation) `node_addr`s across `stream_replica` regardless of `Ready` state, so `DeleteStream` reclaims arenas on partially-registered `Pending` epochs and cleanly deletes `Epoch(0)` streams.
 
-## 3. StreamManager Handlers and Reconciler
+## 3. StreamManager Handlers and `StreamController` Transition Loop
 
-- **Cheaply cloneable `StreamManagerStore`** in [components/stream-manager/src/store.rs](../../components/stream-manager/src/store.rs):
-  - Wrap `stale_flush_tracker` and `node_addrs` in `Arc` and derive `Clone` on `Allocator`, `StreamGate`, and `StreamManagerStore` so handlers can spawn detached per-stream reconciliation tasks.
 - **Declarative `handle_create_stream`** in [components/stream-manager/src/store/node_and_stream_handlers.rs](../../components/stream-manager/src/store/node_and_stream_handlers.rs):
   - Validate `replication_factor >= 1` and extent capacity bounds.
   - Commit `self.store.create_stream(...)`.
-  - Spawn a detached task that acquires `self.stream_gate.acquire(stream_id)` and runs `ensure_epoch_primary_ready_locked(&permit, stream_id, Epoch(0))` immediately.
+  - Wake `StreamController`'s dedicated leadership-fenced transition loop via `self.transition_wake.notify_one()` (no per-RPC detached task).
   - Return `CreateStreamResp { request_id, stream_id }` without awaiting ExtentNode RPCs.
-- **Unified `Epoch(0)` placement and suspect replacement in reconciler** ([components/stream-manager/src/store/epoch_reconciler.rs](../../components/stream-manager/src/store/epoch_reconciler.rs) & [components/stream-manager/src/store/startup_and_register.rs](../../components/stream-manager/src/store/startup_and_register.rs)):
+- **Unified `Epoch(0)` placement and suspect replacement in `StreamController` / reconciler** ([components/stream-manager/src/controller/stream_controller.rs](../../components/stream-manager/src/controller/stream_controller.rs), [components/stream-manager/src/store/epoch_reconciler.rs](../../components/stream-manager/src/store/epoch_reconciler.rs), & [components/stream-manager/src/store/startup_and_register.rs](../../components/stream-manager/src/store/startup_and_register.rs)):
   - Remove `recorded_failure` from `DriveOutcome::Failed`.
-  - In `drive_transition_locked`: when `row.epoch == Epoch(0) && row.new_extent_id.is_none()`:
+  - `StreamController::spawn_transition_loop` (started and aborted by `ControllerManager` strictly under leadership) runs `reconcile_sweep(16)` on `transition_wake` or `controller_interval_ms`, isolating `CreateStream` placement from slow blackhole failovers or drains in `NodeController` / `reconcile_failures`.
+  - In `drive_activation_locked`: when `row.epoch == Epoch(0) && row.new_extent_id.is_none()`:
     1. Load `stream_row`; run `self.allocator.pick_nodes(rf, rf).await`. On error, call `record_activation_failure(row, ..., "placement_failed", actor)` and return `DriveOutcome::Failed`.
-    2. Call `self.store.allocate_initial_extent(stream_id, &replicas).await?` and immediately drive `Epoch(1)` registration (`register_epoch_replicas` + `mark_ready_if_current`) under the same `StreamPermit`.
+    2. Call `self.store.allocate_initial_extent(stream_id, &replicas).await?` (defensively superseding `Epoch(0)` on `AlreadyAllocated`) and immediately drive `Epoch(1)` registration (`register_epoch_replicas` + `mark_ready_if_current`) under the same `StreamPermit`.
   - In `reconcile_sweep`:
-    - Skip the replica-liveness pre-check when `fresh.epoch == Epoch(0)` (`drive_transition_locked` handles initial placement).
-    - For `fresh.epoch.0 >= 1`: in addition to `Draining` and `Dead` replicas, trigger `try_replace_unready_epoch_locked` (passing suspect replica addresses as `exclude_addrs`) when a replica is `Suspect` **and** `pick_nodes_excluding` yields a distinct non-suspect replica set, avoiding epoch churn when no healthy alternative exists.
-  - In `seal_and_advance_epoch_locked` ([components/stream-manager/src/store/seal_advance.rs](../../components/stream-manager/src/store/seal_advance.rs)): if `current_epoch == Epoch(0)`, delegate directly to `ensure_epoch_primary_ready_locked(permit, stream_id, Epoch(0))`.
+    - Measure stuck-transition age from `created_age_ms` (not `updated_age_secs`) so retry failures never reset the stuck gauge; propagate list errors via `?`.
+    - Re-notify `transition_wake` when a full page (`rows.len() >= limit`) made progress (`repaired > 0`) so burst creations drain immediately without busy-spinning.
+    - Skip the replica-liveness pre-check when `fresh.epoch == Epoch(0)` (`drive_activation_locked` handles initial placement).
+    - For `fresh.epoch.0 >= 1`: in addition to `Draining` and `Dead` replicas, trigger `try_replace_unready_epoch_excluding_locked` (passing suspect replica addresses as `exclude_addrs`) when a replica is `Suspect` **and** `pick_nodes_excluding` yields a distinct non-suspect replica set, avoiding epoch churn when no healthy alternative exists.
+  - In `seal_and_advance_epoch_locked` ([components/stream-manager/src/store/seal_advance.rs](../../components/stream-manager/src/store/seal_advance.rs)): if `current_epoch == Epoch(0) && ctx.active_extent.is_none()`, delegate directly to `ensure_epoch_ready_locked(permit, stream_id, Epoch(0))` and report `already_advanced: false`.
 - **Event-driven wakeups and discovery semantics**:
-  - In `handle_connect` ([components/stream-manager/src/store/node_and_stream_handlers.rs](../../components/stream-manager/src/store/node_and_stream_handlers.rs)) and `handle_unisolate_node` ([components/stream-manager/src/isolate.rs](../../components/stream-manager/src/isolate.rs)), always call `self.heartbeat_wake.notify_one()` so streams waiting at `Epoch(0)`/`Pending` schedule immediately when ExtentNodes join or return to `Alive`.
+  - In `handle_connect` ([components/stream-manager/src/store/node_and_stream_handlers.rs](../../components/stream-manager/src/store/node_and_stream_handlers.rs)) and `handle_unisolate_node` ([components/stream-manager/src/isolate.rs](../../components/stream-manager/src/isolate.rs)), wake both `controller_wake` and `transition_wake` so streams waiting at `Epoch(0)`/`Pending` schedule immediately when ExtentNodes join or return to `Alive`.
   - In `handle_describe_stream`: when `extents.is_empty()` on a `stream_id` lookup, check `self.store.get_stream(stream_id)` and return `ErrorCode::UnknownStream` if `None` (zero extra lookup when `!extents.is_empty()`). Thus `DescribeStreamResp { extents: [] }` unambiguously indicates an existing `Pending` stream.
   - In `handle_delete_stream`: replace `describe_stream_extents` with `get_stream_cleanup_targets`.
 

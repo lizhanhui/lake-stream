@@ -11,7 +11,7 @@ This plan introduces a zero-idle-memory **per-`StreamId` sequential serializer (
 ```mermaid
 flowchart LR
     RPC["Client / EN RPCs (Seal, HealReplica, Delete, UpdateExtent)"]
-    BG["Background Drivers (heartbeat_checker, IsolateNode, reconcile_sweep, startup)"]
+    BG["Background Controllers (NodeController, StreamController, reconcile_sweep, startup)"]
     Create["CreateStream"]
     ReadOnly["Read-Only Discovery (Describe, Seek, QueryOffset) & Node RPCs"]
 
@@ -39,7 +39,7 @@ Add a lightweight `StreamGate` module in [components/stream-manager/src/store/st
 - **Zero idle memory:** `acquire(stream_id) -> StreamPermit` upgrades an existing `Weak` or inserts a new `Arc<tokio::sync::Mutex<()>>`, awaits `lock_owned()`, and returns a `StreamPermit` holding the `OwnedMutexGuard`. When the last waiter drops its `Arc`, the map entry is pruned so 40,000 idle streams consume 0 bytes.
 - **Non-blocking `try_acquire(stream_id) -> Option<StreamPermit>`:** Allows background `reconcile_sweep` to skip streams currently being actively driven by `create_stream` / `seal_and_advance_epoch` without blocking the sweep or racing with the creator.
 - **No cross-stream HoL blocking:** Stream `M` hitting a `100 ms` `PRIMARY_SEAL_PROBE_TIMEOUT` or `1 s` `RegisterExtent` timeout never blocks any other stream `M' != M`.
-- **Compile-time re-entrancy safety:** Only top-level public/handler entry points acquire `StreamGate::acquire(stream_id)`; internal helpers (`seal_and_advance_epoch_locked`, `drive_activation_locked`, `try_replace_unready_epoch_locked`, `ensure_epoch_primary_ready_locked`) take `&StreamPermit` by reference so nested re-locking cannot occur.
+- **Compile-time re-entrancy safety:** Only top-level public/handler entry points acquire `StreamGate::acquire(stream_id)`; internal helpers (`seal_and_advance_epoch_locked`, `drive_activation_locked`, `try_replace_unready_epoch_locked`, `ensure_epoch_ready_locked`) take `&StreamPermit` by reference so nested re-locking cannot occur.
 
 ### Operation Routing
 
@@ -50,7 +50,7 @@ Add a lightweight `StreamGate` module in [components/stream-manager/src/store/st
   - `handle_delete_stream` ([components/stream-manager/src/store/node_and_stream_handlers.rs](../../components/stream-manager/src/store/node_and_stream_handlers.rs))
   - `UpdateExtentImmutable` and `UpdateExtentFlushed` ([components/stream-manager/src/store/extent_updates_and_flush.rs](../../components/stream-manager/src/store/extent_updates_and_flush.rs))
   - `isolate_node` per-stream evacuation and `seal_only_for_panic` ([components/stream-manager/src/isolate.rs](../../components/stream-manager/src/isolate.rs))
-  - `heartbeat_checker` per-stream proactive failover / drain / re-expand / reopen ([components/stream-manager/src/heartbeat_checker.rs](../../components/stream-manager/src/heartbeat_checker.rs))
+  - `NodeController` / `StreamController` per-stream proactive failover / drain / re-expand / reopen ([components/stream-manager/src/controller/](../../components/stream-manager/src/controller/))
   - `reconcile_sweep` per-row repair via `try_acquire` ([components/stream-manager/src/store/epoch_reconciler.rs](../../components/stream-manager/src/store/epoch_reconciler.rs))
   - `reconcile_on_startup_while` per-stream reconciliation ([components/stream-manager/src/store/startup_and_register.rs](../../components/stream-manager/src/store/startup_and_register.rs))
 - **Bypass `StreamGate` (non-conflicting / read-only):**

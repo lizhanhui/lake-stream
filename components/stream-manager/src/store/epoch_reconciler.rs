@@ -779,19 +779,19 @@ impl StreamManagerStore {
 
     /// Ensure `epoch`'s `Advance` transition is `Ready` (driving it if `Pending`),
     /// following supersession to newer epochs. Acquires `StreamGate` for `stream_id`.
-    pub async fn ensure_epoch_primary_ready(
+    pub async fn ensure_epoch_ready(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
     ) -> Result<(Epoch, String), StorageError> {
         let permit = self.stream_gate.acquire(stream_id).await;
-        self.ensure_epoch_primary_ready_locked(&permit, stream_id, epoch)
+        self.ensure_epoch_ready_locked(&permit, stream_id, epoch)
             .await
     }
 
-    /// Locked variant of [`Self::ensure_epoch_primary_ready`] when caller already
+    /// Locked variant of [`Self::ensure_epoch_ready`] when caller already
     /// holds `StreamPermit` for `stream_id`.
-    pub(super) async fn ensure_epoch_primary_ready_locked(
+    pub(super) async fn ensure_epoch_ready_locked(
         &self,
         permit: &StreamPermit,
         stream_id: StreamId,
@@ -810,7 +810,7 @@ impl StreamManagerStore {
                 }
                 Some(row) => {
                     match self
-                        .drive_transition_locked(permit, &row, None, "ensure_epoch_primary_ready")
+                        .drive_transition_locked(permit, &row, None, "ensure_epoch_ready")
                         .await?
                     {
                         DriveOutcome::Activated(activated) => {

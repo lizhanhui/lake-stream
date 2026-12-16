@@ -88,7 +88,7 @@ impl StreamManagerStore {
         current_epoch: Epoch,
     ) -> Result<PlannedSealOutcome, StorageError> {
         let (effective_epoch, primary_addr) = self
-            .ensure_epoch_primary_ready_locked(permit, stream_id, current_epoch)
+            .ensure_epoch_ready_locked(permit, stream_id, current_epoch)
             .await?;
         let degraded = match (
             self.store.get_stream(stream_id).await,
@@ -158,7 +158,7 @@ impl StreamManagerStore {
                 .build());
             }
             let (effective_epoch, primary_addr) = self
-                .ensure_epoch_primary_ready_locked(permit, stream_id, Epoch(0))
+                .ensure_epoch_ready_locked(permit, stream_id, Epoch(0))
                 .await?;
             let degraded = match (
                 self.store.get_stream(stream_id).await,
@@ -562,7 +562,7 @@ impl StreamManagerStore {
                     DriveOutcome::Activated(_) => {}
                     DriveOutcome::Superseded(latest) => {
                         let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready_locked(permit, stream_id, latest)
+                            .ensure_epoch_ready_locked(permit, stream_id, latest)
                             .await?;
                         return Ok(PlannedSealOutcome::Sealed {
                             new_epoch: confirmed_epoch,

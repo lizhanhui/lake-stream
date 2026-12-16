@@ -243,7 +243,7 @@ impl MySqlMetadataBackend {
 
         // Persist the SealOnly transition (activation NotApplicable, Phase 2
         // Pending for the sealed tail) atomically with the seal above. This
-        // replaces the former `stream.epoch_sealed = 1` bit: heartbeat checks
+        // replaces the former `stream.epoch_sealed = 1` bit: `StreamController` checks
         // for a SealOnly transition row for the current epoch instead.
         // Same as the bump path: a pruned or never-inserted sealed extent has no
         // row left to read, so Phase 2 redelivers the point range at the seal offset.

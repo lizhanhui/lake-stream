@@ -551,7 +551,7 @@ impl MySqlMetadataBackend {
     }
 
     /// Check whether any replica of `(stream_id, epoch)` currently resides on a
-    /// `Draining` node (used by `repair_unready_extents`).
+    /// `Draining` node (used by `StreamController` transition sweeps).
     pub async fn has_draining_replica(
         &self,
         stream_id: StreamId,

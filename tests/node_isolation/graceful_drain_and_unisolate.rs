@@ -590,7 +590,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
 
     // Commit an unready (`primary_ready = 0`) epoch 2 in MySQL while fencing epoch 1 on
     // the old Primary (so old Primary rejects appends while `DescribeStream` still returns
-    // epoch 1). `ClusterClient::append` MUST drive `sm.seal` -> `ensure_epoch_primary_ready`
+    // epoch 1). `ClusterClient::append` MUST drive `sm.seal` -> `ensure_epoch_ready`
     // and succeed cleanly on `new_primary_addr`.
     let new_primary_addr = if en1.addr().to_string() == primary_addr {
         en2.addr().to_string()

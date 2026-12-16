@@ -123,7 +123,7 @@ Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** imple
 
 - **`lake-broker` (Unified Broker)** -- Stateless multi-protocol TCP server (Kafka `:9092`, MQTT 3.1.1/5.0 `:1883`, `BrokerMesh` `:9093`, health/metrics `:9812`) backed by `broker-core`, `protocol-kafka`, and `protocol-mqtt`. Persists all broker metadata (topics, partitions, bindings, ATG, consumer groups, and MQTT sessions/Retained/Will/route state) in MySQL / OceanBase, routes streams to Lake Stream `ExtentNode`s with zero-decompression `RecordBatch v2` pass-through, and supports zero-bridge Kafka <-> MQTT delivery.
 - **Extent Node** -- Holds in-memory extent replicas, participates in broadcast replication, serves APPEND/READ requests. Primary runs background S3 flusher for sealed extents (multipart upload for large objects, indefinite retry with exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded) and broadcasts ForwardFlushed to secondaries for coordinated eviction. On Primary outage, SM sends `FlushExtent` to ALL secondaries for concurrent upload (S3 PUT idempotent), maximizing data durability. Per-stream StorageClass controls flush behavior (S3 vs Memory). S3 backpressure blocks new extent creation when flush is stalled, redirecting clients to healthy nodes via seal.
-- **Stream Manager** -- Stateless metadata coordinator managing stream-to-extent mappings, orchestrating seal-and-new, persisting metadata to MySQL. Fully stateless design (no in-memory caches) allows multiple SM nodes to run against the same database for high availability. Includes load-aware extent placement, heartbeat-based failure detection, DB-based leadership lease for failover coordination, and disaster recovery flush delegation (detects stale sealed extents and commands all replicas to upload).
+- **Stream Manager** -- Single-Leader metadata coordinator (`SmRequestRouter` forwarding Follower frames over `raft_port`) with pluggable metadata backends (`mysql` for MySQL / OceanBase, or `raft` for embedded OpenRaft 0.10 + RocksDB). Serializes mutating per-stream lifecycle operations via a zero-idle-memory `StreamGate`, persists an explicit two-axis `epoch_transition` state machine (`ActivationState::{NotApplicable, Pending, Ready, Superseded}` and `Phase2State::{NotApplicable, Pending, Committed}`), and follows a Kubernetes-style declarative controller model for `CreateStream` (`Epoch(0)` spec -> `StreamController`) and `IsolateNode`/`UnisolateNode` (`Draining + drain_mode` -> `NodeController`), alongside `GcController` for stale S3 flush delegation and metadata retention pruning.
 
 ## Architectural Comparison (vs. WAS, Alibaba Pangu 2.0, Facebook Tectonic)
 
@@ -134,8 +134,8 @@ Lake Stream borrows proven streaming-storage primitives from **WAS** (append-onl
 | **Storage node durability** | Local SSD/disk-backed storage nodes; in-place restarts preserve chunks on disk. | **Pure volatile RAM** for hot data + **S3** for cold durability (no local WAL/NVMe). In-place restarts are detected via per-process `incarnation_id` and fail closed (`UnknownStream`) on seal. |
 | **Replication & tail latency** | **WAS**: fail-stop chain replication. **Tectonic**: client-driven parallel replication / RS erasure coding. **Pangu 2.0**: heavyweight client-driven majority-quorum **Chasing** (`2/3` writes buffered in client RAM), **Non-stop write**, and **Backup (hedged) reads**. | **Thin-client Primary-driven broadcast majority quorum** (`RF=3` ACKs on `Primary + 1 of 2 Secondaries`, 1× client→Primary upload instead of 3× client fan-out) + **hedged multi-replica reads** (`ClusterClient::read`). |
 | **Extent creation & rollover** | Master allocates every extent/chunk and persists the sealed length before the next chunk opens (Pangu prefetches chunks speculatively). | **Local ~10 µs within-epoch rollover** (zero append stall) with **off-path quorum-gated seal & S3 flush** (`PendingSealBarrier` ensures every `Immutable`/`Flushed` row exists on a write quorum). |
-| **Replica initialization** | Eager replica open across all participating storage nodes before writes begin. | **Parallel eager `RegisterExtent`** (`join_all`, 1 cold-path RTT) across Primary + all Secondaries before `primary_ready = 1`; `ForwardInitExtent` restricted strictly to within-epoch rollovers. |
-| **Control plane & cold tier** | Single-owner Paxos/Raft master state machine + background erasure coding over disk-durable chunks. | **Stateless multi-active Stream Manager over MySQL** + causal request-response lifecycle RPCs (`UpdateExtentImmutable → Ack → s3_flusher → UpdateExtentFlushed → Ack → ForwardFlushed → Ack`). |
+| **Replica initialization** | Eager replica open across all participating storage nodes before writes begin. | **Declarative `CreateStream` (`Epoch(0)` spec) + parallel eager `RegisterExtent`** (`join_all`, 1 cold-path RTT) across Primary + all Secondaries driven by `StreamController` before flipping `epoch_transition` to `ActivationState::Ready`; `ForwardInitExtent` restricted strictly to within-epoch rollovers. |
+| **Control plane & cold tier** | Single-owner Paxos/Raft master state machine + background erasure coding over disk-durable chunks. | **Single-Leader Stream Manager (`mysql` or embedded OpenRaft + RocksDB)** with per-stream `StreamGate`, Kubernetes-style `ControllerManager` (`NodeController`, `StreamController`, `GcController`), and causal request-response lifecycle RPCs (`UpdateExtentImmutable → Ack → s3_flusher → UpdateExtentFlushed → Ack → ForwardFlushed → Ack`). |
 
 See [docs/arch-comparison.md](docs/arch-comparison.md) for the full design trade-off analysis, historical corner cases eliminated by the structural simplification, and verification summary.
 
@@ -235,7 +235,8 @@ lake-stream/
 │   ├── client/                     # StreamClient for Extent Node & Stream Manager
 │   ├── extent-node/                # Pipelined group commit arena, stream, native idempotent dedup,
 │   │                               # replication, S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
-│   ├── stream-manager/             # Metadata store, allocator, seal-and-new handoff, heartbeat checker
+│   ├── stream-manager/             # Pluggable metadata store (MySQL / OpenRaft+RocksDB), StreamGate,
+│   │                               # allocator, seal-and-new, ControllerManager (Node/Stream/GcController)
 │   ├── broker-core/                # Stateless broker catalog, BindingStore, AdaptiveTrieGeneralization (ATG),
 │   │                               # BrokerMesh, ClusterSubRouter, PublishRouter, RecordBatch v2, GroupCoordinator
 │   ├── protocol-kafka/             # Kafka TCP wire codec, dispatch, Admin/Group/Produce/Fetch handlers, KafkaAdminClient
@@ -299,8 +300,8 @@ lsctl --sm-addr 127.0.0.1:9800 describe extent-node en-1
 lsctl --sm-addr 127.0.0.1:9800 describe stream my-stream
 lsctl --sm-addr 127.0.0.1:9800 describe extent my-stream 1
 
-# Isolate an ExtentNode (`--mode planned` default, or `--mode panic` for Spot reclaim / emergency),
-# fail over all active streams via 1-RTT seal-and-new, and block until safe to stop/reclaim
+# Declaratively isolate an ExtentNode (`--mode planned` default, or `--mode panic` for Spot reclaim / emergency);
+# NodeController evacuates active streams asynchronously while `--wait` watches DescribeNode until drain-safe
 lsctl --sm-addr 127.0.0.1:9800 isolate extent-node en-1 --wait --timeout 120
 lsctl --sm-addr 127.0.0.1:9800 isolate extent-node en-1 --mode panic --wait --timeout 60
 
@@ -318,7 +319,7 @@ lsctl --broker-addr 127.0.0.1:9092 binding set iot.home "home/#"
 lsctl --broker-addr 127.0.0.1:9092 binding set iot.home --clear
 ```
 
-`ExtentNode` also automatically calls `IsolateNode` on `SIGTERM` / `SIGINT` (`shutdown_isolate_timeout_secs`, default `10s`; Helm `extentNode.shutdownIsolateTimeoutSecs: 15`) while its TCP listener is still serving Phase 1/2 seal RPCs, then drains in-flight S3 uploads before exiting. Planned drains preserve full redundancy for `RF = 1/2` (`quorum == RF`) and allow degraded-quorum evacuation for `RF >= 3` with automatic re-expansion back to full `RF` once capacity returns. See [docs/lsctl.md](docs/lsctl.md) for the full CLI usage guide and [docs/plan/graceful-restart.md](docs/plan/graceful-restart.md) for the decommissioning design.
+`ExtentNode` also automatically sends a single `IsolateNode(Panic)` on `SIGTERM` / `SIGINT` (`shutdown_isolate_timeout_secs`, default `10s`; Helm `extentNode.shutdownIsolateTimeoutSecs: 15`) and watches `DescribeNode` while its TCP listener is still serving Phase 1/2 seal RPCs from `NodeController`, then drains in-flight S3 uploads before exiting. Planned drains preserve full redundancy for `RF = 1/2` (`quorum == RF`) and allow degraded-quorum evacuation for `RF >= 3` with automatic re-expansion back to full `RF` by `StreamController` once capacity returns. See [docs/lsctl.md](docs/lsctl.md) for the full CLI usage guide and [docs/plan/controller.md](docs/plan/controller.md) / [docs/plan/graceful-restart.md](docs/plan/graceful-restart.md) for the controller and decommissioning design.
 
 ### Run Tests
 

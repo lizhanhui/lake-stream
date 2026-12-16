@@ -299,7 +299,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 #[serial]
 async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already_ready() {
     // Deterministic regression test for the concurrent seal + RegisterExtent race:
-    // 1. Stale-seal path (`ensure_epoch_primary_ready`) when a delayed/redundant
+    // 1. Stale-seal path (`ensure_epoch_ready`) when a delayed/redundant
     //    `RegisterExtent(E)` arrives after another SM already marked `E` ready
     //    (`primary_ready = 1`) and a subsequent `SealExtentNodePrepare(E)` fenced
     //    `E` on the EN BEFORE `E -> E+1` commits in MySQL.
@@ -374,7 +374,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
-    // ── Part 1: Stale-seal path (`ensure_epoch_primary_ready`) ──
+    // ── Part 1: Stale-seal path (`ensure_epoch_ready`) ──
     let s1 = cluster
         .create_stream(
             "race-stale-seal-already-ready",

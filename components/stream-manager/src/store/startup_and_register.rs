@@ -418,7 +418,7 @@ impl StreamManagerStore {
             EpochSealResult::ExtentAlreadyReady => Ok(None),
             EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 let (effective_epoch, primary_addr) = self
-                    .ensure_epoch_primary_ready_locked(permit, stream_id, current_epoch)
+                    .ensure_epoch_ready_locked(permit, stream_id, current_epoch)
                     .await?;
                 Ok(Some((effective_epoch, Offset(0), primary_addr)))
             }
@@ -484,7 +484,7 @@ impl StreamManagerStore {
                     }
                     DriveOutcome::Superseded(latest) => {
                         let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready_locked(permit, stream_id, latest)
+                            .ensure_epoch_ready_locked(permit, stream_id, latest)
                             .await?;
                         Ok(Some((confirmed_epoch, Offset(0), primary_addr)))
                     }
