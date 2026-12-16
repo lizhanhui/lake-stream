@@ -510,56 +510,32 @@ impl MetadataStore {
 
     // ── Leadership ──
 
-    pub async fn try_acquire_leadership_with_peer(
-        &self,
-        node_id: &str,
-        peer_addr: &str,
-        lease_duration_secs: u32,
-    ) -> Result<bool, StorageError> {
-        match &self.backend {
-            MetadataBackend::MySql(m) => {
-                m.try_acquire_leadership_with_peer(node_id, peer_addr, lease_duration_secs)
-                    .await
-            }
-            MetadataBackend::Raft(r) => r.try_acquire_leadership().await,
-        }
-    }
-
     pub async fn try_acquire_leadership(
         &self,
         node_id: &str,
-        lease_duration_secs: u32,
-    ) -> Result<bool, StorageError> {
-        match &self.backend {
-            MetadataBackend::MySql(m) => {
-                m.try_acquire_leadership(node_id, lease_duration_secs).await
-            }
-            MetadataBackend::Raft(r) => r.try_acquire_leadership().await,
-        }
-    }
-
-    pub async fn renew_leadership_with_peer(
-        &self,
-        node_id: &str,
         peer_addr: &str,
         lease_duration_secs: u32,
     ) -> Result<bool, StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
-                m.renew_leadership_with_peer(node_id, peer_addr, lease_duration_secs)
+                m.try_acquire_leadership(node_id, peer_addr, lease_duration_secs)
                     .await
             }
-            MetadataBackend::Raft(r) => r.renew_leadership().await,
+            MetadataBackend::Raft(r) => r.try_acquire_leadership().await,
         }
     }
 
     pub async fn renew_leadership(
         &self,
         node_id: &str,
+        peer_addr: &str,
         lease_duration_secs: u32,
     ) -> Result<bool, StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => m.renew_leadership(node_id, lease_duration_secs).await,
+            MetadataBackend::MySql(m) => {
+                m.renew_leadership(node_id, peer_addr, lease_duration_secs)
+                    .await
+            }
             MetadataBackend::Raft(r) => r.renew_leadership().await,
         }
     }

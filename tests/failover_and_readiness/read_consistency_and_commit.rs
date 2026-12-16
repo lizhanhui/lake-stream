@@ -200,8 +200,10 @@ async fn clamped_reads_and_retried_phase2_commit() {
         "E1 must be marked commit_pending=1 before Phase 2 Commit completes"
     );
 
-    // Start a second SM with fast tick (reconcile_on_startup + leader tick) to
-    // retry pending Phase 2 Commit against old Primary!
+    // Stop the old SM (releasing leadership) and start a replacement SM with
+    // fast ticks (`reconcile_on_startup` + leader tick) to retry pending Phase 2
+    // Commit against old Primary!
+    sm.stop().await;
     let sm2 = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -247,7 +249,6 @@ async fn clamped_reads_and_retried_phase2_commit() {
     let _ = e2;
 
     sm2.stop().await;
-    sm.stop().await;
     en1.stop().await;
     en2.stop().await;
 }

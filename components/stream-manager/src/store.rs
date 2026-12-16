@@ -370,10 +370,13 @@ pub struct StreamManagerStore {
     /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
     /// recovery (`CARBON-016`).
     stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
-    /// Multi-SM-safe suspect registry shared with `Allocator` and
-    /// `heartbeat_checker` (P2-1). Clearing is driven by fresh MySQL
-    /// `NodeRow.incarnation_id` / `last_heartbeat_ms`.
+    /// Leader-local suspect registry shared with `Allocator` and
+    /// `heartbeat_checker`. Cleared directly on `Connect` / `Heartbeat` and
+    /// reset via [`Self::on_became_leader`] on every `follower -> leader` transition.
     suspects: Arc<crate::allocator::SuspectRegistry>,
+    /// Leader-local `node_id -> addr` cache updated on `Connect` so `Heartbeat`
+    /// can clear suspect entries in O(1) without querying metadata.
+    node_addrs: parking_lot::Mutex<HashMap<String, String>>,
     /// Immediate wake-up signal for `run_heartbeat_checker` (fired when an
     /// ExtentNode reconnects with a new `incarnation_id` or sends `Disconnect`).
     heartbeat_wake: Arc<tokio::sync::Notify>,
@@ -403,6 +406,7 @@ impl StreamManagerStore {
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
             stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
             suspects,
+            node_addrs: parking_lot::Mutex::new(HashMap::new()),
             heartbeat_wake: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
@@ -414,28 +418,28 @@ impl StreamManagerStore {
     }
 
     /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,
-    /// `RegisterExtent`, or pre-flight TCP probe) as suspect until MySQL
-    /// observes a fresh `Connect` / `Heartbeat` (from any SM instance).
+    /// `RegisterExtent`, or pre-flight TCP probe) as suspect until the Leader
+    /// observes a fresh `Connect` / `Heartbeat` from that node.
     pub fn mark_addrs_suspect(&self, addrs: &[String]) {
         self.suspects.mark(addrs);
     }
 
-    /// Clear suspect status for an ExtentNode address that just connected.
+    /// Clear suspect status for an ExtentNode address that just connected or heartbeated.
     pub fn clear_addr_suspect(&self, addr: &str) {
         self.suspects.clear(addr);
     }
 
-    /// Reset leader-local ephemeral caches (`SuspectRegistry` and
+    /// Reset leader-local ephemeral caches (`SuspectRegistry`, `node_addrs`, and
     /// `stale_flush_tracker`) upon transitioning `follower -> leader`.
     pub fn on_became_leader(&self) {
         self.suspects.clear_all();
+        self.node_addrs.lock().clear();
         self.stale_flush_tracker.lock().unwrap().clear();
     }
 
-    /// Returns `true` if `node` is still suspect relative to its fresh MySQL
-    /// `NodeRow` (`incarnation_id` and `last_heartbeat_ms`).
-    pub fn is_node_suspect(&self, node: &crate::metadata::NodeRow) -> bool {
-        self.suspects.is_suspect_for_node(node)
+    /// Returns `true` if `addr` is currently marked suspect on this Leader.
+    pub fn is_node_suspect(&self, addr: &str) -> bool {
+        self.suspects.is_suspect(addr)
     }
 
     /// Access lock-free StreamManager metrics (`CARBON-015`).

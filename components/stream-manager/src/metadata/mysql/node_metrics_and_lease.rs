@@ -503,7 +503,6 @@ impl MySqlMetadataBackend {
             .try_get::<u64, _>("incarnation_id")
             .or_else(|_| r.try_get::<i64, _>("incarnation_id").map(|v| v as u64))
             .unwrap_or(0);
-        let last_heartbeat_ms = r.try_get::<i64, _>("last_heartbeat_ms").unwrap_or(0);
         NodeRow {
             node_id: r.get("node_id"),
             addr: r.get("addr"),
@@ -512,7 +511,6 @@ impl MySqlMetadataBackend {
             availability_zone: r.get("availability_zone"),
             placement_group: r.get("placement_group"),
             incarnation_id,
-            last_heartbeat_ms,
         }
     }
 
@@ -534,7 +532,7 @@ impl MySqlMetadataBackend {
 
     /// Try to acquire the leadership lease, publishing `peer_addr` (`raft_port`)
     /// so Follower SMs can forward frames directly to the Leader.
-    pub async fn try_acquire_leadership_with_peer(
+    pub async fn try_acquire_leadership(
         &self,
         node_id: &str,
         peer_addr: &str,
@@ -558,20 +556,8 @@ impl MySqlMetadataBackend {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Try to acquire the leadership lease. Returns true if acquired.
-    ///
-    /// Succeeds if the lease is expired or already held by this node.
-    pub async fn try_acquire_leadership(
-        &self,
-        node_id: &str,
-        lease_duration_secs: u32,
-    ) -> Result<bool, StorageError> {
-        self.try_acquire_leadership_with_peer(node_id, "", lease_duration_secs)
-            .await
-    }
-
     /// Renew the leadership lease and refresh `peer_addr`.
-    pub async fn renew_leadership_with_peer(
+    pub async fn renew_leadership(
         &self,
         node_id: &str,
         peer_addr: &str,
@@ -583,28 +569,6 @@ impl MySqlMetadataBackend {
              WHERE id = 1 AND node_id = ?",
         )
         .bind(peer_addr)
-        .bind(lease_duration_secs)
-        .bind(node_id)
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "renew_leadership",
-        })?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Renew the leadership lease. Returns true if renewed (caller still holds it).
-    pub async fn renew_leadership(
-        &self,
-        node_id: &str,
-        lease_duration_secs: u32,
-    ) -> Result<bool, StorageError> {
-        let result = sqlx::query(
-            "UPDATE stream_manager_leadership \
-             SET lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
-             WHERE id = 1 AND node_id = ?",
-        )
         .bind(lease_duration_secs)
         .bind(node_id)
         .execute(&self.pool)

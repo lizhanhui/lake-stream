@@ -160,11 +160,11 @@ RF=3 (optional, quorum = Primary + 1 Secondary):
 
 All Extent Nodes, S3 Flusher, and S3 Reader run as Extent Node processes. Stream Manager nodes run as separate Stream Manager processes. Client applications communicate with the Rust storage service via a custom TCP protocol.
 
-**Stream Manager Clustering**: Stream Manager is stateless with respect to durable metadata — all persistent state lives in MySQL (the only ephemeral process-local state is the TCP `EnClientPool`, stale-flush retry backoff, and a short-TTL `SuspectRegistry` whose entries auto-clear directly from MySQL `incarnation_id` / `last_heartbeat` on every allocation and sweep). Multiple SM nodes can run concurrently against the same database. Any SM can handle any client request (CreateStream, Seal, Describe, Seek, QueryOffset) by reading/writing MySQL directly. Node metrics for load-aware placement are persisted to the `node_metrics` table on every heartbeat.
+**Stream Manager Clustering**: Stream Manager uses a unified **Single-Leader** cluster model across both pluggable metadata backends (`mysql` for MySQL / OceanBase and `raft` for embedded OpenRaft + RocksDB). Clients and Extent Nodes may connect to any Stream Manager instance over a multiplexed TCP connection; Follower/standby SMs transparently forward RPC frames over internal `raft_port` (`9802`) to the active Leader. Only the Leader executes `StreamManagerStore`, `EnClientPool`, `heartbeat_checker`, metadata retention GC, and leader-local ephemeral state (`SuspectRegistry` cleared directly on `Connect`/`Heartbeat` and wiped on `follower -> leader` transitions, plus `stale_flush_tracker`). Node metrics for load-aware placement are persisted in metadata on every heartbeat.
 
-A DB-based leadership lease (`stream_manager_leadership` table) ensures that only one SM at a time runs proactive operations: the heartbeat checker (dead node detection) and failover (epoch bump, seal-and-allocate replacement extents). The `bump_epoch` function uses a compare-and-swap guard (`WHERE epoch = ?`) to prevent double-bumps if leadership transfers mid-failover.
+Leadership is elected via OpenRaft consensus in `raft` mode or a single-row lease (`stream_manager_leadership` with `peer_addr`) in `mysql` mode. The `bump_epoch` operation uses a compare-and-swap guard (`expected_epoch`) to prevent double-bumps across leadership transfers.
 
-**EN Multi-SM Failover**: Each Extent Node is configured with a list of SM addresses (`stream_manager_addrs`). On connection failure, the EN advances to the next address in round-robin order, ensuring automatic failover when an SM node goes down.
+**EN Multi-SM Failover**: Each Extent Node maintains **one** `request_id`-multiplexed `StreamManagerSession` TCP connection to a Stream Manager node (`stream_manager_addrs`). On connection loss or retriable forwarding error from a partitioned Follower SM, the EN invalidates the session and fails over round-robin to the next SM address.
 
 ### Components
 
@@ -641,25 +641,25 @@ Database tables are defined in [migration SQL files](../components/stream-manage
 
 ### Stream Manager High Availability
 
-The Stream Manager is fully stateless — all durable state lives in MySQL. This enables multi-active SM deployments for high availability.
+Stream Manager runs a unified **Single-Leader** cluster across both pluggable metadata backends (`mysql` and embedded `raft` OpenRaft + RocksDB):
 
-#### Stateless Design
+#### Single-Leader & Follower Forwarding Design
 
-- **No durable in-memory metadata caches**: Node metrics for load-aware placement are persisted to `node_metrics` on every heartbeat, and node topology (`availability_zone`, `placement_group`) is persisted to `node` on `Connect` (FlatBuffers metadata); both are read from DB on each allocation. An ephemeral `SuspectRegistry` (60s TTL) avoids immediately re-allocating onto recently failed nodes before heartbeat expiry and auto-clears directly from MySQL `incarnation_id` / `last_heartbeat` across all SM instances.
+- **Transparent Follower-to-Leader forwarding (`SmRequestRouter` + `PeerServer` on `raft_port = 9802`)**: Clients and Extent Nodes can connect to any Stream Manager node. Follower/standby SMs transparently proxy encoded RPC frames to the active Leader over `raft_port`, preserving `request_id` verbatim and failing over with `LeaderHint` retries.
+- **Leader-local ephemeral state**: Only the active Leader maintains `EnClientPool`, `stale_flush_tracker`, and a plain local `SuspectRegistry` (60s safety TTL, cleared directly on `Connect`/`Heartbeat` and reset on every `follower -> leader` transition).
 - **Hierarchical fault-domain replica spreading**: `Allocator::pick_nodes` / `pick_nodes_excluding` scores nodes by load + active primary count (picking the lowest-scored node as Primary, excluding any Phase-1 unresponsive failover nodes when `>= quorum` healthy nodes exist), then greedily spreads each secondary replica by minimizing `(same_az_count, same_pg_count, same_host_count, score_rank)` to mitigate AZ power/network outages, rack/placement-group failures, and single-host crashes while degrading gracefully when fewer fault domains than `RF` exist.
 - **Incarnation-aware EN client pool**: `EnClientPool` maintains persistent TCP connections to Extent Nodes and evicts cached sockets automatically whenever a node reconnects with a new process `incarnation_id`.
-- **All reads go to MySQL**: Streams, extents, replicas, node liveness — queried from DB for every operation.
-- **Any SM handles any request**: Client requests (CreateStream, Seal, Describe, Seek) are routed to any available SM.
+- **Linearizable metadata access**: In `raft` mode, Leader reads verify quorum via OpenRaft `ReadPolicy::ReadIndex` (failing closed if leadership or quorum is lost); in `mysql` mode, all metadata reads and writes go through the lease-holding Leader against MySQL / OceanBase.
 
-#### Leadership Lease
+#### Leadership Election & Lease
 
-A single-row `stream_manager_leadership` table provides leader election:
+- **Raft mode (`metadata_backend = "raft"`)**: Embedded OpenRaft 0.10 + RocksDB elects a single Leader per term across static `raft_peers`, replicates deterministic `StampedCommand` entries, and gracefully transfers leadership (`transfer_leader`) on `StreamManager::stop()`.
+- **MySQL mode (`metadata_backend = "mysql"`)**: A single-row `stream_manager_leadership` table publishes `(node_id, peer_addr, lease_until)`:
+  - **Acquire**: `UPDATE ... SET node_id = ?, peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)`
+  - **Renew**: `UPDATE ... SET peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND node_id = ?`
+  - **Release**: `UPDATE ... SET node_id = '', peer_addr = '', lease_until = '2000-01-01 00:00:00' WHERE id = 1 AND node_id = ?` (graceful shutdown)
 
-- **Acquire**: `UPDATE ... SET node_id = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)`
-- **Renew**: `UPDATE ... SET lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) WHERE id = 1 AND node_id = ?`
-- **Release**: `UPDATE ... SET node_id = '', lease_until = '2000-01-01 00:00:00' WHERE id = 1 AND node_id = ?` (graceful shutdown)
-
-Only the leader runs the heartbeat checker (dead node detection + failover). Default lease duration: 10 seconds, renewed every 3 seconds (heartbeat check interval).
+Only the Leader runs startup reconciliation, the heartbeat checker (dead node detection + failover), epoch-transition reconciliation, and retention GC. Default MySQL lease duration: 10 seconds, renewed every 3 seconds (heartbeat check interval).
 
 #### Consistency Guarantees
 

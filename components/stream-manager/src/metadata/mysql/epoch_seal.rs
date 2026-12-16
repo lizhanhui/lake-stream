@@ -52,10 +52,9 @@ impl MySqlMetadataBackend {
     ///
     /// Checks the `Advance` transition's activation state under `FOR UPDATE`
     /// after locking the `stream` row (same lock order as the transition CAS
-    /// methods). If another SM already flipped activation to `Ready`
-    /// concurrently, returns
-    /// `EpochSealResult::ExtentAlreadyReady` without modifying any rows so no
-    /// acknowledged writes on `expected_epoch` can ever be truncated.
+    /// methods). If a concurrent driver already flipped activation to `Ready`,
+    /// returns `EpochSealResult::ExtentAlreadyReady` without modifying any rows
+    /// so no acknowledged writes on `expected_epoch` can ever be truncated.
     pub async fn bump_epoch_if_unready(
         &self,
         stream_id: StreamId,

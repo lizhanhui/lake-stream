@@ -78,10 +78,10 @@ impl StreamManagerStore {
         alive_by_addr: &HashMap<&str, &NodeRow>,
         probe_cache: &tokio::sync::Mutex<HashMap<String, bool>>,
     ) -> bool {
-        let Some(peer_node) = alive_by_addr.get(addr) else {
+        if !alive_by_addr.contains_key(addr) {
             return false;
-        };
-        if self.is_node_suspect(peer_node) {
+        }
+        if self.is_node_suspect(addr) {
             return false;
         }
         {

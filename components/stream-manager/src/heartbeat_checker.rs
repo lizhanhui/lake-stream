@@ -116,11 +116,11 @@ pub async fn run_heartbeat_checker(
 
         let lease_result = if is_leader {
             store
-                .renew_leadership_with_peer(&node_id, &peer_addr, lease_duration_secs)
+                .renew_leadership(&node_id, &peer_addr, lease_duration_secs)
                 .await
         } else {
             store
-                .try_acquire_leadership_with_peer(&node_id, &peer_addr, lease_duration_secs)
+                .try_acquire_leadership(&node_id, &peer_addr, lease_duration_secs)
                 .await
         };
 
@@ -599,7 +599,7 @@ pub async fn check_expired_and_recover_with_lease(
                     _ = &mut rx => break,
                     _ = tokio::time::sleep(interval) => {
                         match renew_store
-                            .renew_leadership_with_peer(&renew_id, &renew_peer, lease_secs)
+                            .renew_leadership(&renew_id, &renew_peer, lease_secs)
                             .await
                         {
                             Ok(true) => {}

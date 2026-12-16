@@ -701,7 +701,6 @@ impl NodeRecord {
             availability_zone: self.availability_zone.clone(),
             placement_group: self.placement_group.clone(),
             incarnation_id: self.incarnation_id,
-            last_heartbeat_ms: self.last_heartbeat_ms as i64,
         }
     }
 

@@ -193,7 +193,6 @@ impl<'a> SnapReader<'a> {
             .filter(|n| matches!(n.state, NodeState::Alive | NodeState::Draining))
             .map(|n| NodeRow {
                 incarnation_id: 0,
-                last_heartbeat_ms: 0,
                 ..n.to_node_row()
             })
             .collect();

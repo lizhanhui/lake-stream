@@ -67,6 +67,9 @@ impl StreamManagerStore {
         {
             Ok(()) => {
                 let incarnation_changed = self.en_pool.note_incarnation(addr, incarnation_id).await;
+                self.node_addrs
+                    .lock()
+                    .insert(node_id.to_string(), addr.to_string());
                 self.clear_addr_suspect(addr);
                 if incarnation_changed {
                     self.heartbeat_wake.notify_one();
@@ -111,7 +114,30 @@ impl StreamManagerStore {
             .heartbeat_and_persist_metrics(node_id, metrics)
             .await
         {
-            Ok(()) => Frame::new(VariableHeader::HeartbeatAck { request_id }, None),
+            Ok(()) => {
+                if self.suspects.has_entries() {
+                    let cached_addr = self.node_addrs.lock().get(node_id).cloned();
+                    let addr = match cached_addr {
+                        Some(a) => Some(a),
+                        None => self
+                            .store
+                            .resolve_node(node_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|n| {
+                                self.node_addrs
+                                    .lock()
+                                    .insert(node_id.to_string(), n.addr.clone());
+                                n.addr
+                            }),
+                    };
+                    if let Some(addr) = addr {
+                        self.clear_addr_suspect(&addr);
+                    }
+                }
+                Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
+            }
             Err(e) => {
                 error!("update_heartbeat failed: {e}");
                 Frame::error_from_request(
