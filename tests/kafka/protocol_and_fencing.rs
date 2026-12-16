@@ -277,7 +277,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };

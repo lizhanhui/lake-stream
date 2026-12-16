@@ -30,7 +30,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000, // disable background ticks during deterministic checks
+        controller_interval_ms: 60_000, // disable background ticks during deterministic checks
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -313,7 +313,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -570,7 +570,7 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000, // disable background ticks; drive via stale seal
+        controller_interval_ms: 60_000, // disable background ticks; drive via stale seal
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -831,7 +831,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 300,
+        controller_interval_ms: 300,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -980,7 +980,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -1102,7 +1102,7 @@ async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_inte
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 250,
+        controller_interval_ms: 250,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

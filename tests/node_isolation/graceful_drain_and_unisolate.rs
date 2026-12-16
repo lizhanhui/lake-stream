@@ -30,7 +30,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 250,
+        controller_interval_ms: 250,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -231,7 +231,7 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     wait_counter_at_least(&rf3_written, before_reexpand + 5, Duration::from_secs(5)).await;
 
     // 3. Unisolate `iso_pri2` so 3 Alive nodes are available again (even while the
-    //    first isolated node stays Draining — ISO-6), and verify `heartbeat_checker`
+    //    first isolated node stays Draining — ISO-6), and verify `StreamController`
     //    automatically re-expands s_rf3 back to full RF=3!
     sm_client.unisolate_node(&iso_pri2.node_id).await.unwrap();
 
@@ -307,7 +307,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 1000,
         ..StreamManagerConfig::default()
@@ -457,7 +457,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -487,8 +487,8 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     let (_eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     cluster.append(sid, Bytes::from("rec-0")).await.unwrap();
 
-    // 1. Mark primary Draining directly in MySQL (simulating SM crash before isolate_node
-    //    could run batches) and verify heartbeat_checker evacuates it automatically.
+    // 1. Mark primary Draining directly in MySQL (simulating SM crash before controller
+    //    could run batches) and verify `NodeController` evacuates it automatically.
     let primary_id = sm_client.describe_node(Some(&primary_addr)).await.unwrap()[0]
         .node_id
         .clone();
@@ -504,7 +504,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "heartbeat_checker did not evacuate draining node {primary_id}: {exts:?}"
+            "NodeController did not evacuate draining node {primary_id}: {exts:?}"
         );
         sleep(Duration::from_millis(50)).await;
     }
@@ -563,7 +563,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -657,7 +657,7 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

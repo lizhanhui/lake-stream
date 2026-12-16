@@ -27,7 +27,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 300,
+        controller_interval_ms: 300,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -98,7 +98,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         !meta.is_node_alive_by_addr(&primary_a).await.unwrap(),
         "stopped Primary must be marked Dead"
     );
-    // Give heartbeat checker multiple ticks to attempt failover and fail due to only 1 alive node.
+    // Give StreamController multiple ticks to attempt failover and fail due to only 1 alive node.
     sleep(Duration::from_millis(900)).await;
     assert_eq!(
         meta.get_stream_epoch(stream_a).await.unwrap(),
@@ -223,7 +223,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 400,
+        controller_interval_ms: 400,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -386,7 +386,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         en_slots[hb_victim_idx].2 = Some(start_en(p, nid).await);
     }
 
-    // Without any client seal, heartbeat_checker must see incarnation mismatch and advance s_hb!
+    // Without any client seal, StreamController must see incarnation mismatch and advance s_hb!
     let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut hb_recovered = false;
     while tokio::time::Instant::now() < hb_deadline {
@@ -404,7 +404,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     }
     assert!(
         hb_recovered,
-        "heartbeat_checker must proactively fail over s_hb after in-place Primary restart via incarnation_id"
+        "StreamController must proactively fail over s_hb after in-place Primary restart via incarnation_id"
     );
 
     let r_hb = cluster

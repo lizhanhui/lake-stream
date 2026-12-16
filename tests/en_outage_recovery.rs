@@ -34,7 +34,7 @@ fn sm_config() -> StreamManagerConfig {
     StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 1000,
+        controller_interval_ms: 1000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     }
@@ -239,7 +239,7 @@ async fn client_recovers_after_primary_killed() {
 
     // Verify data on surviving replicas.
     // Find the sealed extent that has data (start_offset < end_offset).
-    // There may be multiple sealed extents if SM heartbeat checker sealed+allocated
+    // There may be multiple sealed extents if SM `StreamController` sealed+allocated
     // before our seal_by_epoch.
     let sealed = extents
         .iter()

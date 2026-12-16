@@ -548,9 +548,11 @@ impl ExtentNode {
     }
 
     /// Gracefully stop the ExtentNode:
-    /// 1. Loop `IsolateNode(Panic)` via StreamManager while TCP ingress is STILL
-    ///    serving Phase 1/2 seal RPCs (fast 1-RTT live-Primary evacuation +
-    ///    `SealedOnly` durability for under-quorum streams + peer S3 offload).
+    /// 1. Declaratively self-isolate via a single `IsolateNode(Panic)` RPC to
+    ///    StreamManager while TCP ingress is STILL serving Phase 1/2 seal RPCs,
+    ///    then watch `DescribeNode` until `NodeController` clears all blocking
+    ///    active extents (`!detail.has_blocking_active_extents()`, retrying
+    ///    transient `DescribeNode` errors/timeouts until `shutdown_isolate_timeout`).
     /// 2. Atomically reject new Phase 1 `SealExtentNodePrepare` RPCs and await any
     ///    admitted Prepares and in-flight Phase 2 `SealExtentNodeCommit` RPCs.
     /// 3. Stop the TCP accept loop, health server, and periodic tick task.
@@ -579,33 +581,33 @@ impl ExtentNode {
                 .stream_manager_client
                 .isolate_self(remaining.min(Duration::from_secs(3)))
                 .await
+                && initial.has_blocking_active_extents()
+                && !self.store.stream_epochs().is_empty()
             {
-                let needs_drain = |n: &common::types::NodeDetail| {
-                    n.state == common::types::NodeState::Draining
-                        && (n.active_primary_count > 0
-                            || (n.active_secondary_count > 0 && !n.drain_safe))
-                };
-                if needs_drain(&initial) && !self.store.stream_epochs().is_empty() {
-                    let mut delay = Duration::from_millis(20);
-                    loop {
-                        let now = Instant::now();
-                        if now >= isolate_deadline || self.store.stream_epochs().is_empty() {
-                            break;
-                        }
-                        tokio::time::sleep(delay.min(isolate_deadline - now)).await;
-                        delay = (delay * 2).min(Duration::from_millis(100));
-                        let rem = isolate_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        match self
-                            .stream_manager_client
-                            .describe_self(rem.min(Duration::from_secs(2)))
-                            .await
-                        {
-                            Some(detail) if !needs_drain(&detail) => break,
-                            Some(_) => {}
-                            None => break,
+                let mut delay = Duration::from_millis(20);
+                loop {
+                    let now = Instant::now();
+                    if now >= isolate_deadline || self.store.stream_epochs().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(delay.min(isolate_deadline - now)).await;
+                    delay = (delay * 2).min(Duration::from_millis(100));
+                    let rem = isolate_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match self
+                        .stream_manager_client
+                        .describe_self(rem.min(Duration::from_secs(2)))
+                        .await
+                    {
+                        Ok(Some(detail)) if !detail.has_blocking_active_extents() => break,
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(e) => {
+                            log::warn!(
+                                "ExtentNode stop: transient DescribeNode error while watching drain (retrying until deadline): {e}"
+                            );
                         }
                     }
                 }

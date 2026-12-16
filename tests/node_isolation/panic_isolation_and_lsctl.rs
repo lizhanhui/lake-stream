@@ -24,7 +24,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -241,7 +241,7 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -342,7 +342,7 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     assert_eq!(exts[0].state, ExtentState::Flushed);
     assert_eq!(exts[0].end_offset, 11);
 
-    // 3. Unisolate Secondary -> 2 Alive nodes return -> heartbeat_checker proactively
+    // 3. Unisolate Secondary -> 2 Alive nodes return -> StreamController proactively
     //    reopens Epoch(2) directly from Flushed metadata and writes resume at Offset(11)!
     sm_client.unisolate_node(&secondary_id).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -389,7 +389,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -543,11 +543,11 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
 }
 
 /// ISO-5 regression test:
-/// On an `N = 3, RF = 3` cluster with fast heartbeat checker ticks (150ms):
+/// On an `N = 3, RF = 3` cluster with fast controller ticks (150ms):
 /// 1. `lsctl isolate <secondary> --mode panic --wait` skips the quorum-safe
 ///    `RF = 3` Secondary stream (0 epoch bumps) AND exits `0` cleanly without
 ///    hanging for `active_secondary_count == 0`.
-/// 2. Multiple `heartbeat_checker` ticks while that Secondary remains `Draining`
+/// 2. Multiple `NodeController` ticks while that Secondary remains `Draining`
 ///    MUST NOT undo the skip (`DrainEvacuation` leaves `Epoch(1)` intact).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -555,7 +555,7 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 150,
+        controller_interval_ms: 150,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -620,7 +620,7 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
         String::from_utf8_lossy(&out.stderr),
     );
 
-    // Let several 150ms `heartbeat_checker` ticks run while `secondary_id` stays Draining.
+    // Let several 150ms `NodeController` ticks run while `secondary_id` stays Draining.
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let exts = sm_client.describe_stream(sid, 1).await.unwrap();

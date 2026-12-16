@@ -20,7 +20,7 @@ use tokio_util::codec::Framed;
 
 use crate::support;
 
-/// ISSUE5-001 regression: `ClusterClient::read` clamps lowered extents before Phase 2 Commit and heartbeat checker retries pending commits.
+/// ISSUE5-001 regression: `ClusterClient::read` clamps lowered extents before Phase 2 Commit and StreamController retries pending commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn clamped_reads_and_retried_phase2_commit() {
@@ -31,14 +31,14 @@ async fn clamped_reads_and_retried_phase2_commit() {
     //    acknowledged records "new-4".."new-9".
     // 2. ClusterClient::read(0, 10) MUST clamp E1's read to metadata end_offset=4
     //    and return ["old-0".."old-3", "new-4".."new-9"] (never "old-4".."old-9").
-    // 3. Heartbeat checker retries pending Phase 2 SealExtentNodeCommit(E1, 4)
+    // 3. StreamController retries pending Phase 2 SealExtentNodeCommit(E1, 4)
     //    to EN1, clears commit_pending=0, and lowers EN1's local E1 seal limit to 4.
     support::init_logging("warn");
 
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000, // paused during Part 1 read-clamp check
+        controller_interval_ms: 60_000, // paused during Part 1 read-clamp check
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -208,7 +208,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
     let sm2 = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     })
@@ -271,7 +271,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

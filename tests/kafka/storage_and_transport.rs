@@ -65,7 +65,7 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };
@@ -416,7 +416,7 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };
@@ -717,7 +717,7 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };

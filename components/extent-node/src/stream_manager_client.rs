@@ -530,9 +530,20 @@ impl StreamManagerClient {
     }
 
     /// Fetch this node's current [`NodeDetail`] from StreamManager (`DescribeNode`).
-    pub async fn describe_self(&self, timeout: Duration) -> Option<NodeDetail> {
+    ///
+    /// Distinguishes:
+    /// - `Ok(Some(detail))`: authoritative node status from SM.
+    /// - `Ok(None)`: node is no longer known (`UnknownNode` / empty response) or SM
+    ///   is unconfigured — caller may exit its shutdown drain watch early.
+    /// - `Err(e)`: transient timeout or transport error — caller should retry until
+    ///   `shutdown_isolate_timeout` rather than closing TCP ingress prematurely while
+    ///   `NodeController` may still be sending `SealExtentNodePrepare`.
+    pub async fn describe_self(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<NodeDetail>, StorageError> {
         if !self.session.has_addrs() || timeout.is_zero() {
-            return None;
+            return Ok(None);
         }
         let node_id = self.session.registration.node_id.clone();
         let req = Frame::new(
@@ -548,10 +559,27 @@ impl StreamManagerClient {
             .await
         {
             Ok((_client, resp, _addr)) => match resp.variable_header {
-                VariableHeader::DescribeNodeResp { mut nodes, .. } => nodes.pop(),
-                _ => None,
+                VariableHeader::DescribeNodeResp { mut nodes, .. } => Ok(nodes.pop()),
+                VariableHeader::DescribeNodeRespError {
+                    error_code: ErrorCode::UnknownNode,
+                    ..
+                } => Ok(None),
+                VariableHeader::DescribeNodeRespError { error_code, .. } => Err(InternalSnafu {
+                    message: format!(
+                        "DescribeNode({node_id}) returned {error_code:?}: {}",
+                        resp.error_message()
+                    ),
+                }
+                .build()),
+                other => Err(InternalSnafu {
+                    message: format!(
+                        "DescribeNode({node_id}): unexpected response {:?}",
+                        other.opcode()
+                    ),
+                }
+                .build()),
             },
-            Err(_) => None,
+            Err(e) => Err(e),
         }
     }
 

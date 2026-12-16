@@ -71,7 +71,7 @@ fn make_raft_sm_config(
         raft_election_timeout_min_ms: 300,
         raft_election_timeout_max_ms: 600,
         raft_snapshot_logs_threshold: 100,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     }

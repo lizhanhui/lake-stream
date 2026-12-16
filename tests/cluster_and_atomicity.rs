@@ -27,7 +27,7 @@ async fn cluster_client_and_sm_atomicity() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 1000,
+        controller_interval_ms: 1000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -234,7 +234,7 @@ async fn cluster_client_and_sm_atomicity() {
 async fn topology_aware_connect_and_replica_spreading() {
     let sm_cfg = StreamManagerConfig {
         port: 0,
-        heartbeat_check_interval_ms: 1000,
+        controller_interval_ms: 1000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

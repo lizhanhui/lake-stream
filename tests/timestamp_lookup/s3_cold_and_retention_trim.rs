@@ -60,7 +60,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -257,7 +257,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

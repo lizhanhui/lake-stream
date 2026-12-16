@@ -664,14 +664,16 @@ pub struct StreamManagerConfig {
     pub mysql_database: String,
     /// Maximum MySQL connection pool size. Defaults to 32.
     pub mysql_max_connections: u32,
-    /// How often the heartbeat checker polls for expired nodes, in milliseconds.
-    pub heartbeat_check_interval_ms: u32,
+    /// Periodic reconciliation interval (ms) for `ControllerManager` (node liveness
+    /// expiry, stream failover, drain reconciliation, and transition sweeps).
+    pub controller_interval_ms: u32,
     /// Timeout (ms) for establishing an RPC TCP connection to ExtentNodes. Defaults to 500ms.
     pub connect_timeout_ms: u64,
     /// Timeout (ms) for RPC request-response round trips to ExtentNodes. Defaults to 2000ms.
     pub request_timeout_ms: u64,
-    /// Leadership lease duration in seconds. Only the lease holder runs the heartbeat
-    /// checker and failover. Defaults to 10s (renewed every heartbeat_check_interval).
+    /// Leadership lease duration in seconds. Only the lease holder runs
+    /// `ControllerManager` (liveness, failover, drain, and GC controllers).
+    /// Defaults to 10s (renewed every controller tick).
     pub leadership_lease_duration_secs: u32,
     /// Threshold in milliseconds before SM considers a sealed extent "stale" and
     /// delegates S3 upload to a secondary (disaster recovery). Default: 300 000 ms (5 min).
@@ -738,10 +740,7 @@ impl std::fmt::Debug for StreamManagerConfig {
             .field("mysql_password", &"<redacted>")
             .field("mysql_database", &self.mysql_database)
             .field("mysql_max_connections", &self.mysql_max_connections)
-            .field(
-                "heartbeat_check_interval_ms",
-                &self.heartbeat_check_interval_ms,
-            )
+            .field("controller_interval_ms", &self.controller_interval_ms)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field(
@@ -855,7 +854,7 @@ impl Default for StreamManagerConfig {
             mysql_password: env_string("MYSQL_PASSWORD", "password"),
             mysql_database: env_string("MYSQL_DATABASE", "lake_stream"),
             mysql_max_connections: 32,
-            heartbeat_check_interval_ms: 3000,
+            controller_interval_ms: 3000,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_SM_REQUEST_TIMEOUT_MS,
             leadership_lease_duration_secs: 10,

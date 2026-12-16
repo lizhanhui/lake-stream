@@ -103,13 +103,26 @@ impl ClusterClient {
                 Err(e @ StorageError::InvalidOffset { .. })
                     if !waited_for_ready && self.routes.lock().await.get(&stream_id).is_none() =>
                 {
-                    if matches!(self.try_refresh_route(stream_id).await, Ok(None)) {
-                        waited_for_ready = true;
-                        let _ = self.wait_stream_ready(stream_id).await?;
-                        let sm = self.get_sm_client().await?;
-                        sm.seek(stream_id, offset).await?
-                    } else {
-                        return Err(e);
+                    match self.try_refresh_route(stream_id).await {
+                        Ok(None) => {
+                            waited_for_ready = true;
+                            let _ = self.wait_stream_ready(stream_id).await?;
+                            let sm = self.get_sm_client().await?;
+                            sm.seek(stream_id, offset).await?
+                        }
+                        Ok(Some(_)) => {
+                            // Stream finished initial placement while `sm.seek` was in flight:
+                            // retry `seek` once against the newly ready extent.
+                            waited_for_ready = true;
+                            let sm = self.get_sm_client().await?;
+                            sm.seek(stream_id, offset).await?
+                        }
+                        Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),
+                        Err(StorageError::Network { .. }) if attempt == 0 => {
+                            self.invalidate_sm_client().await;
+                            continue;
+                        }
+                        Err(_) => return Err(e),
                     }
                 }
                 Err(e) => return Err(e),

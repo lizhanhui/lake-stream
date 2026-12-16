@@ -26,7 +26,7 @@ fn sm_config() -> StreamManagerConfig {
     StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 1000,
+        controller_interval_ms: 1000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     }
@@ -270,7 +270,7 @@ async fn multi_sm_leadership_failover() {
     info!("Test complete");
 }
 
-/// P1-1 regression: when the old MySQL leader's heartbeat checker does not renew
+/// P1-1 regression: when the old MySQL leader's controller does not renew
 /// before its 2s lease expires and a standby SM takes over, the old leader's
 /// local `LeaderLeaseState` deadline expires strictly before MySQL's `lease_until`
 /// and subsequent client requests hitting the old leader forward to the new leader
@@ -288,7 +288,7 @@ async fn mysql_expired_lease_forwards_from_old_leader_without_split_execution() 
     let sm1 = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 2,
         ..StreamManagerConfig::default()
     })
@@ -303,7 +303,7 @@ async fn mysql_expired_lease_forwards_from_old_leader_without_split_execution() 
     let sm2 = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 250,
+        controller_interval_ms: 250,
         leadership_lease_duration_secs: 2,
         ..StreamManagerConfig::default()
     })

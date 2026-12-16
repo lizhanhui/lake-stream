@@ -12,7 +12,7 @@
 //!   an external orchestrator injects faults and writes phase markers to
 //!   `FAILOVER_PHASE_FILE` (`<unix_ms> OUTAGE_START|RESTART_START|STOP`).
 //! - `idle`: creates streams, writes a small replicated warmup batch, then stops
-//!   writing so StreamManager's proactive `heartbeat_checker` drives failover.
+//!   writing so StreamManager's proactive `StreamController` drives failover.
 //!   Polls `DescribeStream` at 20 ms intervals after `OUTAGE_START` until every
 //!   affected stream advances epoch and accepts a post-failover verification append.
 
@@ -812,7 +812,7 @@ async fn run_idle_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
         sleep(Duration::from_millis(15)).await;
     };
 
-    // Determine which streams SM heartbeat_checker MUST proactively fail over:
+    // Determine which streams SM `StreamController` MUST proactively fail over:
     // - Primary == victim (always)
     // - RF == 2 and Secondary == victim (alive_count 1 < quorum 2)
     let sm = StreamClient::connect(&sm_addr)

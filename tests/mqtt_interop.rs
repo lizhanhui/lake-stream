@@ -104,7 +104,7 @@ impl InteropCluster {
             bind_ip: "127.0.0.1".into(),
             port: 0,
             health_port: 0,
-            heartbeat_check_interval_ms: 1_000,
+            controller_interval_ms: 1_000,
             // Production default. A 3s lease expires when the CI runner stalls
             // inside a debug-mode quorum append, and the checker then failover-
             // storms every stream while the Paho client is waiting for CONNACK.

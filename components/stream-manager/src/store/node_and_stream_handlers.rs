@@ -5,9 +5,9 @@ use common::config::{
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::StorageError;
-use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset};
+use common::types::{ErrorCode, ExtentId, ExtentPolicy, Offset};
 use futures_util::future;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::StreamManagerStore;
@@ -70,6 +70,7 @@ impl StreamManagerStore {
                     .insert(node_id.to_string(), addr.to_string());
                 self.clear_addr_suspect(addr);
                 self.controller_wake.notify_one();
+                self.transition_wake.notify_one();
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -181,14 +182,16 @@ impl StreamManagerStore {
         }
     }
 
-    /// CreateStream: create stream in metadata, allocate initial extent replica set, notify ExtentNodes.
+    /// CreateStream: declaratively persist desired stream metadata at `Epoch(0)`
+    /// (`ActivationState::Pending`) and wake `StreamController` to place the initial
+    /// replica set and register ExtentNodes asynchronously.
     ///
-    /// Variable header carries stream_name, replication_factor, and extent_capacity.
+    /// Variable header carries `stream_name`, `replication_factor`, and `ExtentPolicy`.
     /// `replication_factor` must be >= 1; a value of 0 is rejected with an error.
-    /// If min_extent_capacity=0, the default of 8 MiB is used.
-    /// If max_extent_capacity=0, the default of 256 MiB is used.
+    /// If `min_capacity=0`, the default of 8 MiB is used.
+    /// If `max_capacity=0`, the default of 256 MiB is used.
     ///
-    /// Response variable header carries primary_addr.
+    /// Response variable header carries `(request_id, stream_id)`.
     #[fastrace::trace(name = "sm.create_stream")]
     pub(super) async fn handle_create_stream(&self, frame: Frame) -> Frame {
         let (stream_name, replication_factor, storage_class, timestamp_type, policy) =
@@ -284,7 +287,7 @@ impl StreamManagerStore {
         {
             Ok((stream_id, _initial_transition)) => {
                 info!(
-                    "stream {stream_name} declared: stream_id={}, rf={}, min_capacity={}, max_capacity={}, cache={}, scale_factor={} (scheduling async placement & activation)",
+                    "stream {stream_name} declared: stream_id={}, rf={}, min_capacity={}, max_capacity={}, cache={}, scale_factor={} (waking StreamController)",
                     stream_id,
                     replication_factor,
                     policy.min_capacity,
@@ -292,33 +295,7 @@ impl StreamManagerStore {
                     policy.cache,
                     policy.scale_factor
                 );
-                let store = self.clone();
-                tokio::spawn(async move {
-                    let permit = store.stream_gate.acquire(stream_id).await;
-                    match store
-                        .ensure_epoch_primary_ready_locked(&permit, stream_id, Epoch(0))
-                        .await
-                    {
-                        Ok((epoch, primary_addr)) => {
-                            info!(
-                                "stream {} initial reconciliation ready: epoch={}, primary={primary_addr}",
-                                stream_id, epoch
-                            );
-                        }
-                        Err(StorageError::UnknownStream { .. }) => {
-                            debug!(
-                                "stream {} deleted before initial reconciliation ran",
-                                stream_id
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "stream {} initial reconciliation deferred to sweep: {e}",
-                                stream_id
-                            );
-                        }
-                    }
-                });
+                self.transition_wake.notify_one();
                 Frame::new(
                     VariableHeader::CreateStreamResp {
                         request_id: frame.request_id(),

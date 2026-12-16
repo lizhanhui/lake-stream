@@ -27,7 +27,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -258,7 +258,7 @@ async fn read_bytes_respects_max_bytes_across_extents() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

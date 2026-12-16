@@ -41,7 +41,7 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };
@@ -538,7 +538,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         bind_ip: "127.0.0.1".into(),
         port: 0,
         health_port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..Default::default()
     };

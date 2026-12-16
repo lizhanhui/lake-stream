@@ -22,7 +22,7 @@ async fn start_single_raft_sm() -> (StreamManager, TempDir) {
         metadata_backend: MetadataBackendKind::Raft,
         raft_node_id: 1,
         raft_data_dir: dir.path().to_string_lossy().to_string(),
-        heartbeat_check_interval_ms: 60_000, // don't race manual assertions
+        controller_interval_ms: 60_000, // don't race manual assertions
         ..StreamManagerConfig::default()
     };
     let sm = StreamManager::start(cfg).await;

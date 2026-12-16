@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use common::errors::StorageError;
 use common::types::{Epoch, StreamId};
@@ -24,6 +25,8 @@ use log::{info, warn};
 
 use super::{MAX_CONCURRENT_FAILOVERS, ReconcileContext};
 use crate::metadata::SealedOnlyStreamInfo;
+use crate::router::LeaderLeaseState;
+use crate::store::StreamManagerStore;
 
 /// Cap degraded-RF re-expansions per pass to avoid cluster-wide failover bursts.
 const MAX_REEXPANSIONS_PER_TICK: usize = 4;
@@ -94,19 +97,85 @@ struct CapacityItem {
 }
 
 impl StreamController {
-    /// Step 2: Recover active streams with dead primaries / lost quorum, and
-    /// drive non-terminal `epoch_transition` rows (initial `Epoch(0)` placement,
-    /// `Pending` registration retries, and Phase 2 commits).
+    /// Dedicated leadership-fenced loop for non-terminal `epoch_transition`
+    /// reconciliation (`CreateStream` `Epoch(0)` placement, `Pending` activation,
+    /// and Phase 2 delivery). Running on its own controller task prevents slow
+    /// blackhole failovers or drains in `NodeController` / `reconcile_failures`
+    /// from head-of-line blocking newly created streams, while still terminating
+    /// immediately on leadership loss or SM shutdown.
+    pub(crate) fn spawn_transition_loop(
+        sm_store: Arc<StreamManagerStore>,
+        leader_lease: Arc<LeaderLeaseState>,
+        is_raft: bool,
+        resync_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let wake = sm_store.transition_wake();
+            let mut ticker = tokio::time::interval(resync_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let still_leader = if is_raft {
+                    leader_lease.is_leader()
+                } else {
+                    leader_lease.has_valid_mysql_lease()
+                };
+                if !still_leader {
+                    break;
+                }
+                match sm_store.reconcile_sweep(16).await {
+                    Ok(repaired) if repaired > 0 => {
+                        sm_store
+                            .metrics()
+                            .unready_extents_repaired_total
+                            .fetch_add(repaired as u64, Ordering::Relaxed);
+                        info!(
+                            "stream controller: transition loop repaired {repaired} epoch transition(s)"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        sm_store
+                            .metrics()
+                            .mysql_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!("stream controller: transition loop sweep failed: {e}");
+                    }
+                }
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = ticker.tick() => {}
+                }
+            }
+        })
+    }
+
+    /// Step 2: Drive non-terminal `epoch_transition` rows first (initial `Epoch(0)`
+    /// placement, `Pending` registration retries, and Phase 2 commits) so newly
+    /// created streams are never head-of-line blocked behind a blackhole failover
+    /// timeout on an unrelated stream, then recover active streams with dead
+    /// primaries / lost quorum.
     pub(crate) async fn reconcile_failures_and_transitions(
         ctx: &ReconcileContext<'_>,
     ) -> Result<(usize, usize), StorageError> {
+        let repaired_count = ctx.sm_store.reconcile_sweep(16).await?;
+        if repaired_count > 0 {
+            ctx.sm_store
+                .metrics()
+                .unready_extents_repaired_total
+                .fetch_add(repaired_count as u64, Ordering::Relaxed);
+            info!("stream controller: repaired {repaired_count} epoch transition(s)");
+        }
+        if ctx.is_lease_lost() {
+            return Ok((0, repaired_count));
+        }
+
         let store = ctx.sm_store.store();
         let active_streams = store.get_streams_with_mutable_extents_and_rf().await?;
 
         let mut failures: Vec<FailureItem> = Vec::new();
         for (stream_id, epoch, _configured_rf_u8) in active_streams {
             if ctx.is_lease_lost() {
-                return Ok((0, 0));
+                return Ok((0, repaired_count));
             }
             let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
                 Ok(r) => r,
@@ -139,7 +208,7 @@ impl StreamController {
         let mut recovered_count = 0usize;
         for batch in failures.chunks(MAX_CONCURRENT_FAILOVERS) {
             if ctx.is_lease_lost() {
-                return Ok((recovered_count, 0));
+                return Ok((recovered_count, repaired_count));
             }
             let futs = batch.iter().map(|&item| {
                 let sm = Arc::clone(ctx.sm_store);
@@ -187,19 +256,6 @@ impl StreamController {
             recovered_count += results.into_iter().filter(|ok| *ok).count();
         }
 
-        if ctx.is_lease_lost() {
-            return Ok((recovered_count, 0));
-        }
-
-        let repaired_count = ctx.sm_store.reconcile_sweep(16).await;
-        if repaired_count > 0 {
-            ctx.sm_store
-                .metrics()
-                .unready_extents_repaired_total
-                .fetch_add(repaired_count as u64, Ordering::Relaxed);
-            info!("stream controller: repaired {repaired_count} epoch transition(s)");
-        }
-
         Ok((recovered_count, repaired_count))
     }
 
@@ -217,14 +273,11 @@ impl StreamController {
         let alive_by_addr = ctx.alive_by_addr();
 
         let active_streams = store.get_streams_with_mutable_extents_and_rf().await?;
-        let draining_streams: HashSet<(StreamId, Epoch)> =
-            match store.get_active_streams_on_draining_nodes().await {
-                Ok(list) => list.into_iter().collect(),
-                Err(e) => {
-                    warn!("stream controller: get_active_streams_on_draining_nodes failed: {e}");
-                    HashSet::new()
-                }
-            };
+        let draining_streams: HashSet<(StreamId, Epoch)> = store
+            .get_active_streams_on_draining_nodes()
+            .await?
+            .into_iter()
+            .collect();
 
         let mut work: Vec<CapacityItem> = Vec::new();
         let mut reexpansions_queued = 0usize;
@@ -295,59 +348,48 @@ impl StreamController {
             }
         }
 
-        match store.get_streams_without_mutable_extent().await {
-            Ok(sealed_only_streams) => {
-                for info in sealed_only_streams {
-                    if ctx.is_lease_lost() {
-                        return Ok(0);
-                    }
-                    let configured_rf = info.replication_factor as usize;
-                    let rf_quorum = configured_rf / 2 + 1;
-                    if cluster_alive_nodes < rf_quorum {
+        let sealed_only_streams = store.get_streams_without_mutable_extent().await?;
+        for info in sealed_only_streams {
+            if ctx.is_lease_lost() {
+                return Ok(0);
+            }
+            let configured_rf = info.replication_factor as usize;
+            let rf_quorum = configured_rf / 2 + 1;
+            if cluster_alive_nodes < rf_quorum {
+                continue;
+            }
+            if !info.epoch_sealed {
+                let replicas = match store
+                    .get_replicas_with_liveness(info.stream_id, info.epoch)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(
+                            "stream controller: get_replicas_with_liveness({}, {}) failed for sealed-only check: {e}",
+                            info.stream_id, info.epoch
+                        );
                         continue;
                     }
-                    if !info.epoch_sealed {
-                        let replicas = match store
-                            .get_replicas_with_liveness(info.stream_id, info.epoch)
-                            .await
-                        {
-                            Ok(r) => r,
-                            Err(e) => {
-                                warn!(
-                                    "stream controller: get_replicas_with_liveness({}, {}) failed for sealed-only check: {e}",
-                                    info.stream_id, info.epoch
-                                );
-                                continue;
-                            }
-                        };
-                        if replicas.is_empty() {
-                            continue;
-                        }
-                        let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
-                        let alive_count = replicas.iter().filter(|r| r.is_alive).count();
-                        let epoch_quorum = replicas.len() / 2 + 1;
-                        if !should_reopen_sealed_only(
-                            &info,
-                            primary_alive,
-                            alive_count,
-                            epoch_quorum,
-                        ) {
-                            continue;
-                        }
-                    }
-                    work.push(CapacityItem {
-                        stream_id: info.stream_id,
-                        epoch: info.epoch,
-                        alive_count: 0,
-                        target_rf: configured_rf,
-                        quorum: rf_quorum,
-                        reason: CapacityReason::ReopenSealedOnly,
-                    });
+                };
+                if replicas.is_empty() {
+                    continue;
+                }
+                let primary_alive = replicas.iter().any(|r| r.role == 0 && r.is_alive);
+                let alive_count = replicas.iter().filter(|r| r.is_alive).count();
+                let epoch_quorum = replicas.len() / 2 + 1;
+                if !should_reopen_sealed_only(&info, primary_alive, alive_count, epoch_quorum) {
+                    continue;
                 }
             }
-            Err(e) => {
-                warn!("stream controller: get_streams_without_mutable_extent failed: {e}");
-            }
+            work.push(CapacityItem {
+                stream_id: info.stream_id,
+                epoch: info.epoch,
+                alive_count: 0,
+                target_rf: configured_rf,
+                quorum: rf_quorum,
+                reason: CapacityReason::ReopenSealedOnly,
+            });
         }
 
         let mut converged_count = 0usize;

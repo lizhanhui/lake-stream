@@ -437,6 +437,25 @@ pub struct NodeDetail {
     pub drain_safe: bool,
 }
 
+impl NodeDetail {
+    /// Whether an operator or CLI (`lsctl isolate --wait`, `wait_node_drained`)
+    /// can consider this node completely drained and safe to decommission.
+    pub fn is_drain_complete(&self) -> bool {
+        self.state == NodeState::Draining && self.active_primary_count == 0 && self.drain_safe
+    }
+
+    /// Whether this node still hosts active replicas that must be evacuated or
+    /// sealed by `NodeController` before `ExtentNode::stop()` closes TCP ingress
+    /// (Step 1). Unlike [`Self::is_drain_complete`], this does not block shutdown
+    /// on local S3 uploads (drained in Step 6) or unrelated cluster-wide degraded
+    /// streams.
+    pub fn has_blocking_active_extents(&self) -> bool {
+        self.state == NodeState::Draining
+            && (self.active_primary_count > 0
+                || (self.active_secondary_count > 0 && !self.drain_safe))
+    }
+}
+
 /// One event from a stream's epoch-transition timeline (`DescribeTransitions`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EpochTransitionEventInfo {

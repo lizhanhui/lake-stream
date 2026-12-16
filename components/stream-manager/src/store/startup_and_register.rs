@@ -45,9 +45,14 @@ impl StreamManagerStore {
         }
         // First drive any non-terminal epoch transitions left behind by a
         // previous SM crash or transient registration/Phase 2 failures.
-        let repaired = self.reconcile_sweep(16).await;
-        if repaired > 0 {
-            info!("startup reconciliation: repaired {repaired} epoch transition(s)");
+        match self.reconcile_sweep(16).await {
+            Ok(repaired) if repaired > 0 => {
+                info!("startup reconciliation: repaired {repaired} epoch transition(s)");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!("startup reconciliation: transition sweep failed: {e}");
+            }
         }
         if !still_leader() {
             return;

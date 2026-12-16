@@ -136,7 +136,7 @@ impl EnClientPool {
 
     /// Record a node's latest process `incarnation_id`. If the incarnation changed
     /// (in-place restart on the same `addr`), evict any cached TCP socket to `addr`
-    /// and return `true` so callers can wake the heartbeat checker immediately.
+    /// and return `true` so callers can wake the SM controller immediately.
     async fn note_incarnation(&self, addr: &str, incarnation_id: u64) -> bool {
         if incarnation_id == 0 {
             return false;
@@ -373,7 +373,7 @@ pub struct StreamManagerStore {
     /// recovery (`CARBON-016`).
     stale_flush_tracker: Arc<std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>>,
     /// Leader-local suspect registry shared with `Allocator` and
-    /// `heartbeat_checker`. Cleared directly on `Connect` / `Heartbeat` and
+    /// `controller`. Cleared directly on `Connect` / `Heartbeat` and
     /// reset via [`Self::on_became_leader`] on every `follower -> leader` transition.
     suspects: Arc<crate::allocator::SuspectRegistry>,
     /// Leader-local `node_id -> addr` cache updated on `Connect` so `Heartbeat`
@@ -382,6 +382,11 @@ pub struct StreamManagerStore {
     /// Immediate wake-up signal for [`crate::controller::run_controller`]
     /// (fired when an ExtentNode connects, disconnects, is isolated, or is unisolated).
     controller_wake: Arc<tokio::sync::Notify>,
+    /// Dedicated wake-up signal for `StreamController`'s non-terminal transition
+    /// loop (`CreateStream` `Epoch(0)` placement and `Pending` activation) so new
+    /// streams are never head-of-line blocked behind slow blackhole failovers or
+    /// drains in `NodeController` / `GcController`.
+    transition_wake: Arc<tokio::sync::Notify>,
     /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
     /// on mutating stream lifecycle operations.
     pub(crate) stream_gate: stream_gate::StreamGate,
@@ -413,6 +418,7 @@ impl StreamManagerStore {
             suspects,
             node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             controller_wake: Arc::new(tokio::sync::Notify::new()),
+            transition_wake: Arc::new(tokio::sync::Notify::new()),
             stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
@@ -421,6 +427,11 @@ impl StreamManagerStore {
     /// Access the wake-up notifier for [`crate::controller::run_controller`].
     pub fn controller_wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.controller_wake)
+    }
+
+    /// Access the dedicated wake-up notifier for `StreamController`'s transition loop.
+    pub fn transition_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.transition_wake)
     }
 
     /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,
@@ -461,7 +472,7 @@ impl StreamManagerStore {
             .load(Ordering::Relaxed)
     }
 
-    /// Access the underlying MetadataStore (e.g., for heartbeat checker).
+    /// Access the underlying MetadataStore (e.g., for `ControllerManager`).
     pub fn store(&self) -> &MetadataStore {
         &self.store
     }

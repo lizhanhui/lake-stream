@@ -80,7 +80,7 @@ flowchart LR
       3. `NodeController::reconcile_drains`
       4. `StreamController::reconcile_capacity`
       5. `GcController::reconcile_durability_and_gc`
-    - Keeps existing config key `heartbeat_check_interval_ms` intact to avoid breaking existing TOML/env configs.
+    - Renames config key `heartbeat_check_interval_ms` to `controller_interval_ms` (`controllerIntervalMs` in Helm) for concept consistency.
   - [components/stream-manager/src/controller/node_controller.rs](../../components/stream-manager/src/controller/node_controller.rs) (`NodeController`):
     - `reconcile_liveness`: scans `get_expired_nodes()` and marks timed-out nodes `Dead`.
     - `reconcile_drains`: loads `draining_nodes = store.get_draining_nodes()` (mapping `addr -> IsolateMode`, defaulting to `Planned`) and `get_active_streams_on_draining_nodes()`.

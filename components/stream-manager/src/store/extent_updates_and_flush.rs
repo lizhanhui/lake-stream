@@ -305,8 +305,8 @@ impl StreamManagerStore {
 
     /// Scan for sealed extents past the staleness threshold and delegate flush
     /// to ALL alive replicas with per-extent exponential backoff and
-    /// unrecoverable-extent escalation (`CARBON-016`). Called by the heartbeat
-    /// checker (leader only).
+    /// unrecoverable-extent escalation (`CARBON-016`). Called by `GcController`
+    /// (leader only).
     pub async fn flush_stale_extents(&self, threshold_ms: u32) {
         let threshold_secs = (threshold_ms as u64).div_ceil(1000);
         let stale = match self.store.get_stale_immutable_extents(threshold_secs).await {

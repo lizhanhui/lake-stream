@@ -27,12 +27,12 @@ use crate::support;
 async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() {
     support::init_logging("warn");
 
-    // Disable background heartbeat_checker ticks (60s) to prove `ExtentNode::stop()`
+    // Disable background periodic controller ticks (60s) to prove `ExtentNode::stop()`
     // itself drives immediate 1-RTT self-isolation before stopping TCP ingress.
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -207,7 +207,7 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -300,7 +300,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 60_000,
+        controller_interval_ms: 60_000,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -466,7 +466,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 200,
+        controller_interval_ms: 200,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
@@ -541,7 +541,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     let en2_new = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-2", 1000, Some(&s3))).await;
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
-    // Poll until heartbeat_checker proactively reopens Epoch(2) as Active at start_offset=15.
+    // Poll until StreamController proactively reopens Epoch(2) as Active at start_offset=15.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let cur = sm_client.describe_stream(sid, 1).await.unwrap();
@@ -555,7 +555,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "heartbeat_checker did not proactively reopen SealedOnly stream: {cur:?}"
+            "StreamController did not proactively reopen SealedOnly stream: {cur:?}"
         );
         sleep(Duration::from_millis(50)).await;
     }
@@ -589,7 +589,7 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 500,
+        controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };
