@@ -1,0 +1,76 @@
+name: Prune and save Cargo registry and target caches
+description: Strips volatile workspace binaries, intermediate RocksDB objects, and profraw files before saving caches.
+
+inputs:
+  target-path:
+    description: Path to the Cargo target directory to prune and save.
+    required: true
+  save-registry:
+    description: Whether this job should save the shared Cargo registry cache on miss.
+    required: false
+    default: "false"
+  registry-key:
+    description: Exact Cargo registry cache key from rust-cache-restore.
+    required: false
+    default: ""
+  registry-hit:
+    description: Whether the exact Cargo registry cache key hit during restore.
+    required: false
+    default: "true"
+  target-key:
+    description: Exact Cargo target cache key from rust-cache-restore.
+    required: true
+  target-hit:
+    description: Whether the exact Cargo target cache key hit during restore.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Save Cargo registry cache
+      if: inputs.save-registry == 'true' && inputs.registry-hit != 'true' && inputs.registry-key != ''
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.registry-key }}
+
+    - name: Prune volatile artifacts before saving target cache
+      id: prune
+      if: inputs.target-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        target_dir="${{ inputs.target-path }}"
+        if [ ! -d "$target_dir" ]; then
+          echo "has-rocksdb=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # Intermediate RocksDB object files duplicate librocksdb.a (~1 GB per profile).
+        find "$target_dir" -type f -path '*/build/librocksdb-sys*/out/*.o' -delete
+        # Raw coverage profile dumps should never leak across CI runs.
+        find "$target_dir" -type f \( -name '*.profraw' -o -name '*.profdata' \) -delete
+        # Remove incremental dirs, examples, and workspace binaries/test executables
+        # that are relinked on every commit (keep dependency rlibs, proc-macro .so,
+        # and build-script static libraries).
+        find "$target_dir" -type d \( -name 'incremental' -o -name 'examples' \) -exec rm -rf {} +
+        find "$target_dir" -maxdepth 2 -type f \( \
+          -name 'extent-node' -o -name 'lake-broker' -o -name 'lsctl' -o -name 'stream-manager' \
+          -o -name 'extent-node.d' -o -name 'lake-broker.d' -o -name 'lsctl.d' -o -name 'stream-manager.d' \
+        \) -delete
+        find "$target_dir" -type f -path '*/deps/*' -perm /111 ! -name '*.so' -delete
+        if [ -n "$(find "$target_dir" -type f -path '*/build/librocksdb-sys*/out/librocksdb.a' -print -quit)" ]; then
+          echo "has-rocksdb=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "has-rocksdb=false" >> "$GITHUB_OUTPUT"
+        fi
+        du -sh "$target_dir" || true
+
+    - name: Save Cargo target cache
+      if: inputs.target-hit != 'true' && steps.prune.outputs.has-rocksdb == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ inputs.target-path }}
+        key: ${{ inputs.target-key }}

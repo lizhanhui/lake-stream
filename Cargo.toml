@@ -177,3 +177,10 @@ harness = false
 name = "kafka_cluster"
 harness = false
 
+# Compile RocksDB C++ with optimization and without debug symbols in dev/test
+# builds: shrinks librocksdb.a from ~1 GiB to ~30 MiB, speeds up linking and
+# CI cache transfers, and keeps full debuginfo on workspace crates.
+[profile.dev.package.librocksdb-sys]
+opt-level = 2
+debug = false
+
