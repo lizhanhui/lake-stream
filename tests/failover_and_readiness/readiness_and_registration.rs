@@ -75,7 +75,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
 
     // Simulate a manager committing bump_epoch_and_seal_allocate targeting an
     // unreachable Primary (127.0.0.1:1), leaving extent 2 with primary_ready=0.
-    let res1 = meta
+    let (res1, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -86,6 +86,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             &[("127.0.0.1:1".to_string(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -140,7 +141,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     }
 
     let en2_addr = en2.addr().to_string();
-    let res2 = meta
+    let (res2, _) = meta
         .bump_epoch_and_seal_allocate(
             s2,
             Epoch(1),
@@ -151,6 +152,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             &[(en2_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -201,7 +203,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         .await
         .unwrap();
 
-    let res3 = meta
+    let (res3, _) = meta
         .bump_epoch_and_seal_allocate(
             s3,
             Epoch(1),
@@ -212,6 +214,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             &[(en2_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -345,10 +348,13 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
                         extent_id, config, ..
                     } = frame.variable_header
                     {
-                        meta_conn
-                            .mark_extent_primary_ready(config.stream_id, extent_id)
+                        if let Some(tr) = meta_conn
+                            .get_transition_by_new_extent(config.stream_id, extent_id)
                             .await
-                            .unwrap();
+                            .unwrap()
+                        {
+                            let _ = meta_conn.mark_ready_if_current(&tr).await.unwrap();
+                        }
                         let resp = rpc::frame::Frame::error_from_request(
                             &frame,
                             common::types::ErrorCode::EpochStale,
@@ -375,7 +381,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
-    let res1 = meta
+    let (res1, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -386,6 +392,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             &[(mock_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -475,7 +482,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         .await
         .unwrap();
     // Create an unready Epoch(2) pointing at `en_addr` WITHOUT registering Epoch(2) on `en`.
-    let res3 = meta
+    let (res3, _) = meta
         .bump_epoch_and_seal_allocate(
             s3,
             Epoch(1),
@@ -486,6 +493,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             &[(en_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -521,7 +529,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         transition_e3.is_ready(),
         "epoch 3 transition must be Ready: {transition_e3:?}"
     );
-    let refused = meta
+    let (refused, _) = meta
         .bump_epoch_if_unready(
             s3,
             Epoch(3),
@@ -593,8 +601,8 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .unwrap();
     assert_eq!(r0.offset, Offset(0));
 
-    // ── Case 1: Allocated -> claim -> RegisterFailed (crashed driver) ──
-    let res = meta
+    // ── Case 1: Pending -> fail_activation (crashed driver) -> Ready ──
+    let (res, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -605,6 +613,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
             &[(en_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -624,18 +633,12 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.activation, ActivationState::Allocated);
+    assert_eq!(row.activation, ActivationState::Pending);
     assert_eq!(row.phase2, Phase2State::Pending);
 
-    let claimed = meta
-        .claim_activation(&row, "test-crashed-driver")
-        .await
-        .unwrap()
-        .expect("claim from Allocated must succeed");
-    assert_eq!(claimed.activation, ActivationState::Registering);
     assert!(
         meta.fail_activation(
-            &claimed,
+            &row,
             "simulated register boom",
             "register_failed",
             "test-crashed-driver"
@@ -648,7 +651,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(failed.activation, ActivationState::RegisterFailed);
+    assert_eq!(failed.activation, ActivationState::Pending);
     assert_eq!(failed.register_attempts, 1);
     assert!(
         failed
@@ -658,15 +661,15 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
             .contains("simulated register boom")
     );
 
-    // Successor stays hidden while RegisterFailed.
+    // Successor stays hidden while Pending.
     let visible = sm_client.describe_stream(s1, 0).await.unwrap();
     assert!(visible.iter().all(|e| e.extent_id != e2.0));
 
-    // Stale seal drives the reconciler: RegisterFailed -> Registering -> Ready.
+    // Stale seal drives the reconciler: Pending -> Ready.
     let (ep2, pri2) = sm_client
         .seal(s1, Epoch(1))
         .await
-        .expect("stale seal must drive RegisterFailed transition to Ready");
+        .expect("stale seal must drive failed Pending transition to Ready");
     assert_eq!(ep2, Epoch(2));
     assert_eq!(pri2, en_addr);
 
@@ -677,7 +680,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .unwrap();
     assert!(ready_row.is_ready(), "{ready_row:?}");
 
-    // Event timeline records the full path, including the failed attempt.
+    // Event timeline records both the failed attempt and Ready.
     let events = meta
         .get_transition_events(s1, Epoch(2), TransitionKind::Advance, 10)
         .await
@@ -685,10 +688,11 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
     assert!(
         events.iter().any(|ev| {
             ev.axis == TransitionAxis::Activation
-                && ev.from_state == ActivationState::RegisterFailed.as_u8()
-                && ev.to_state == ActivationState::Registering.as_u8()
+                && ev.from_state == ActivationState::Pending.as_u8()
+                && ev.to_state == ActivationState::Pending.as_u8()
+                && ev.reason.as_deref() == Some("register_failed")
         }),
-        "events must show reclaim: {events:?}"
+        "events must show failed attempt: {events:?}"
     );
     assert!(
         events.iter().any(|ev| {
@@ -723,8 +727,8 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         "phase2 must complete for epoch 2 transition"
     );
 
-    // ── Case 2: abandoned Registering claim (expired lease) is reclaimed ──
-    let res3 = meta
+    // ── Case 2: abandoned Pending transition (crashed SM) recovers immediately ──
+    let (res3, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(2),
@@ -735,6 +739,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
             &[(en_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -754,19 +759,14 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .await
         .unwrap()
         .unwrap();
-    let abandoned = meta
-        .claim_activation(&row3, "test-crashed-sm")
-        .await
-        .unwrap()
-        .expect("claim from Allocated must succeed");
-    assert_eq!(abandoned.activation, ActivationState::Registering);
+    assert_eq!(row3.activation, ActivationState::Pending);
     let _ = e3;
 
-    // Stale seal waits out the lease, reclaims, registers, and readies epoch 3.
+    // Stale seal registers and readies epoch 3 immediately (no lease wait).
     let (ep3, pri3) = sm_client
         .seal(s1, Epoch(2))
         .await
-        .expect("stale seal must reclaim expired claim and ready epoch 3");
+        .expect("stale seal must drive abandoned Pending transition to Ready");
     assert_eq!(ep3, Epoch(3));
     assert_eq!(pri3, en_addr);
 
@@ -794,11 +794,9 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .unwrap();
     assert!(
         events3.iter().any(|ev| {
-            ev.axis == TransitionAxis::Activation
-                && ev.to_state == ActivationState::RegisterFailed.as_u8()
-                && ev.reason.as_deref() == Some("lease_expired")
+            ev.axis == TransitionAxis::Activation && ev.to_state == ActivationState::Ready.as_u8()
         }),
-        "events must show lease expiry reclaim: {events3:?}"
+        "events must show Ready transition: {events3:?}"
     );
 
     let r2 = cluster
@@ -862,8 +860,8 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
         .await
         .unwrap();
 
-    // Epoch 2: Allocated transition (prev = e1), never driven.
-    let res2 = meta
+    // Epoch 2: Pending transition (prev = e1), never driven.
+    let (res2, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -874,6 +872,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
             &[(en_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -891,7 +890,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
 
     // Supersede epoch 2: bump_epoch_if_unready marks its transition
     // Superseded (same tx) and creates the epoch 3 transition.
-    let res3 = meta
+    let (res3, _) = meta
         .bump_epoch_if_unready(s1, Epoch(2), e2, 1, &[(en_addr.clone(), 0)])
         .await
         .unwrap();
@@ -1008,7 +1007,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         .await
         .unwrap();
 
-    let res = meta
+    let (res, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -1019,6 +1018,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
             &[(en_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -1037,14 +1037,9 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         .await
         .unwrap()
         .unwrap();
-    let claimed = meta
-        .claim_activation(&row, "test-driver")
-        .await
-        .unwrap()
-        .expect("claim must succeed");
     let long_error = "x".repeat(5000);
     assert!(
-        meta.fail_activation(&claimed, &long_error, "register_failed", "test-driver")
+        meta.fail_activation(&row, &long_error, "register_failed", "test-driver")
             .await
             .unwrap()
     );
@@ -1053,7 +1048,8 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(failed.activation, ActivationState::RegisterFailed);
+    assert_eq!(failed.activation, ActivationState::Pending);
+    assert_eq!(failed.register_attempts, 1);
     let stored = failed.last_error.as_deref().unwrap_or_default();
     assert!(
         stored.chars().count() <= 1024,
@@ -1061,15 +1057,8 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         stored.chars().count()
     );
 
-    // Re-claim, wait, then complete Phase 2: the activation CAS guard and
-    // the lease timestamp must be untouched by the Phase 2 update.
-    let claimed2 = meta
-        .claim_activation(&failed, "test-driver")
-        .await
-        .unwrap()
-        .expect("reclaim must succeed");
-    sleep(Duration::from_millis(300)).await;
-    assert!(meta.complete_phase2(&claimed2).await.unwrap());
+    // Complete Phase 2: the activation CAS guard must be untouched by the Phase 2 update.
+    assert!(meta.complete_phase2(&failed).await.unwrap());
     let after_phase2 = meta
         .get_advance_transition(s1, Epoch(2))
         .await
@@ -1077,13 +1066,8 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         .unwrap();
     assert_eq!(after_phase2.phase2, Phase2State::Committed);
     assert!(
-        after_phase2.lease_age_ms >= 200,
-        "Phase 2 CAS must not refresh the registration lease, lease_age_ms={}",
-        after_phase2.lease_age_ms
-    );
-    assert!(
-        meta.mark_ready_if_current(&claimed2).await.unwrap(),
-        "Phase 2 CAS must not invalidate the claimed activation version"
+        meta.mark_ready_if_current(&failed).await.unwrap(),
+        "Phase 2 CAS must not invalidate the activation version"
     );
     let ready = meta
         .get_advance_transition(s1, Epoch(2))
@@ -1152,7 +1136,7 @@ async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interva
         .await
         .unwrap();
     meta.mark_node_dead("dead-en").await.unwrap();
-    let res = meta
+    let (res, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
             Epoch(1),
@@ -1163,6 +1147,7 @@ async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interva
             &[("127.0.0.1:1".to_string(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();

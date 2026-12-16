@@ -61,7 +61,7 @@ async fn setup_stream_with_active_extent(
     name: &str,
 ) -> (StreamId, ExtentId, Epoch) {
     let epoch = Epoch(0);
-    let (stream_id, extent_id) = store
+    let (stream_id, extent_id, _) = store
         .create_stream_with_initial_extent(
             name,
             1,
@@ -71,6 +71,7 @@ async fn setup_stream_with_active_extent(
             0,
             &[("127.0.0.1:1".to_string(), 0)],
             epoch,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("create_stream_with_initial_extent");
@@ -314,7 +315,7 @@ async fn record_extent_flushed_ordering_variants() {
     // Both a newly inserted missing Sealed predecessor AND an existing Active
     // extent transitioned Active → Sealed via reconcile_extents must have a
     // non-NULL `sealed_at` so `get_stale_immutable_extents` selects them for DR flush.
-    let (s6, e6_active) = store
+    let (s6, e6_active, _) = store
         .create_stream_with_initial_extent(
             "scenario6-rf2",
             2,
@@ -327,6 +328,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s6");
@@ -392,9 +394,8 @@ async fn record_extent_flushed_ordering_variants() {
 
     // ── Scenario 8: Quorum-backed epoch seal reconciles predecessors cleanly ──
     let (s8, e8_1, ep8) = setup_stream_with_active_extent(&store, "scenario8-reconcile").await;
-    store.mark_extent_primary_ready(s8, e8_1).await.unwrap();
     let e8_2 = ExtentId(e8_1.0 + 1);
-    let res8 = store
+    let (res8, _) = store
         .bump_epoch_and_seal_allocate(
             s8,
             ep8,
@@ -408,6 +409,7 @@ async fn record_extent_flushed_ordering_variants() {
                 (e8_2, 1000, 1500, ExtentState::Immutable, 2000, 2500),
             ],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("reconciled epoch seal");
@@ -420,7 +422,6 @@ async fn record_extent_flushed_ordering_variants() {
         other => panic!("expected Sealed, got {other:?}"),
     };
     assert_eq!(eff_end8, 1500);
-    store.mark_extent_primary_ready(s8, e8_3).await.unwrap();
     let snap8_1 = get_extent(&store, s8, e8_1).await;
     assert_eq!(snap8_1.state, ExtentState::Immutable);
     assert_eq!((snap8_1.start_offset, snap8_1.end_offset), (0, 1000));
@@ -433,7 +434,7 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(sought.extent_id, e8_3.0);
 
     // ── Scenario 9: blocking.md #13 — empty 0-record sealed extent marked Flushed ──
-    let (s9, e9_1) = store
+    let (s9, e9_1, _) = store
         .create_stream_with_initial_extent(
             "scenario9-empty-sealed",
             2,
@@ -446,6 +447,7 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s9");
@@ -463,6 +465,7 @@ async fn record_extent_flushed_ordering_variants() {
             ],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .expect("seal 0-record extent");
@@ -524,7 +527,7 @@ async fn record_extent_flushed_ordering_variants() {
     );
 
     // ── Scenario 11: CARBON-001 / OPUS-001 — fallback seal prunes phantom successor with progress ──
-    let (s11, e11_1) = store
+    let (s11, e11_1, _) = store
         .create_stream_with_initial_extent(
             "scenario11-carbon001-phantom-successor",
             2,
@@ -537,10 +540,10 @@ async fn record_extent_flushed_ordering_variants() {
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s11");
-    store.mark_extent_primary_ready(s11, e11_1).await.unwrap();
     let e11_2 = ExtentId(e11_1.0 + 1);
 
     // Primary seals E1 at [0, 100) and opens E2 [100, 100); progress advances E2 to 150.
@@ -556,7 +559,7 @@ async fn record_extent_flushed_ordering_variants() {
         .unwrap();
 
     // Secondary only holds E1 [0, 100); fallback seal resolves (E1, end_offset=100).
-    let res11 = store
+    let (res11, _) = store
         .bump_epoch_and_seal_allocate(
             s11,
             Epoch(0),
@@ -570,6 +573,7 @@ async fn record_extent_flushed_ordering_variants() {
             ],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .expect("fallback seal on s11");
@@ -593,7 +597,6 @@ async fn record_extent_flushed_ordering_variants() {
         }
         other => panic!("expected Sealed, got {other:?}"),
     };
-    store.mark_extent_primary_ready(s11, e11_new).await.unwrap();
 
     let exts11 = store.get_extents(s11).await.unwrap();
     assert!(
@@ -808,7 +811,7 @@ async fn record_extent_flushed_ordering_variants() {
 
     // Attach shared_addr to a stream replica and confirm get_replicas_with_liveness
     // returns exactly 1 row (no duplicate JOIN fanout!).
-    let (s14, _e14) = store
+    let (s14, _e14, _) = store
         .create_stream_with_initial_extent(
             "scenario14-same-addr",
             1,
@@ -818,6 +821,7 @@ async fn record_extent_flushed_ordering_variants() {
             0,
             &[(shared_addr.to_string(), 0)],
             Epoch(1),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();

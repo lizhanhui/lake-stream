@@ -105,17 +105,17 @@ impl From<NodeRowWire> for NodeRow {
     }
 }
 
-/// Serializable mirror of [`PreclaimedActivation`] returned in [`RaftResponse`].
+/// Serializable mirror of [`AllocatedTransition`] returned in [`RaftResponse`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PreclaimedActivationWire {
+pub struct AllocatedTransitionWire {
     pub transition: EpochTransitionRowWire,
     pub timestamp_floor_ms: u64,
     pub trim_offset: u64,
     pub producer_state: Option<Vec<u8>>,
 }
 
-impl From<PreclaimedActivationWire> for crate::metadata::types::PreclaimedActivation {
-    fn from(w: PreclaimedActivationWire) -> Self {
+impl From<AllocatedTransitionWire> for crate::metadata::types::AllocatedTransition {
+    fn from(w: AllocatedTransitionWire) -> Self {
         Self {
             transition: w.transition.into(),
             bootstrap: crate::metadata::types::EpochBootstrap {
@@ -139,7 +139,7 @@ pub enum EpochSealResultWire {
         effective_sealed_extent_id: u32,
         effective_end_offset: u64,
         #[serde(default)]
-        claimed: Option<Box<PreclaimedActivationWire>>,
+        allocated: Option<Box<AllocatedTransitionWire>>,
     },
     EpochAlreadyAdvanced {
         current_epoch: u32,
@@ -161,7 +161,7 @@ impl From<EpochSealResult> for EpochSealResultWire {
                 new_extent_id: new_extent_id.0,
                 effective_sealed_extent_id: effective_sealed_extent_id.0,
                 effective_end_offset,
-                claimed: None,
+                allocated: None,
             },
             EpochSealResult::EpochAlreadyAdvanced {
                 current_epoch,
@@ -176,11 +176,11 @@ impl From<EpochSealResult> for EpochSealResultWire {
 }
 
 impl EpochSealResultWire {
-    pub fn into_result_and_claimed(
+    pub fn into_result_and_allocated(
         self,
     ) -> (
         EpochSealResult,
-        Option<crate::metadata::types::PreclaimedActivation>,
+        Option<crate::metadata::types::AllocatedTransition>,
     ) {
         match self {
             EpochSealResultWire::Sealed {
@@ -188,7 +188,7 @@ impl EpochSealResultWire {
                 new_extent_id,
                 effective_sealed_extent_id,
                 effective_end_offset,
-                claimed,
+                allocated,
             } => (
                 EpochSealResult::Sealed {
                     new_epoch: Epoch(new_epoch),
@@ -196,7 +196,7 @@ impl EpochSealResultWire {
                     effective_sealed_extent_id: ExtentId(effective_sealed_extent_id),
                     effective_end_offset,
                 },
-                claimed.map(|c| (*c).into()),
+                allocated.map(|c| (*c).into()),
             ),
             EpochSealResultWire::EpochAlreadyAdvanced {
                 current_epoch,
@@ -215,7 +215,7 @@ impl EpochSealResultWire {
 
 impl From<EpochSealResultWire> for EpochSealResult {
     fn from(r: EpochSealResultWire) -> Self {
-        r.into_result_and_claimed().0
+        r.into_result_and_allocated().0
     }
 }
 
@@ -340,12 +340,11 @@ pub enum RaftResponse {
         stream_id: u32,
         extent_id: u32,
         #[serde(default)]
-        claimed_transition: Option<Box<EpochTransitionRowWire>>,
+        transition: Option<Box<EpochTransitionRowWire>>,
     },
     Node(Box<NodeRowWire>),
     EpochSeal(EpochSealResultWire),
     SealEpochOnly(Option<(u32, u64)>),
-    ClaimActivation(Option<Box<EpochTransitionRowWire>>),
     GcStats(MetadataGcStatsWire),
     ErrStreamAlreadyExists(String),
     ErrUnknownStream(u32),
@@ -434,11 +433,10 @@ pub fn build_cmd_create_stream(
     start_offset: u64,
     nodes: &[(String, u8)],
     epoch: Epoch,
-    claim_owner: Option<&str>,
+    initial_ready: bool,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(256);
     let name_off = b.create_string(name);
-    let claim_owner_off = claim_owner.map(|s| b.create_string(s));
     let mut node_offs = Vec::with_capacity(nodes.len());
     for (addr, role) in nodes {
         let addr_off = b.create_string(addr);
@@ -466,7 +464,7 @@ pub fn build_cmd_create_stream(
             start_offset,
             nodes: Some(nodes_vec),
             epoch: epoch.0,
-            claim_owner: claim_owner_off,
+            initial_ready,
         },
     );
     finish_stamped(
@@ -636,10 +634,9 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
     producer_state: &ProducerStateUpdate,
     require_unready: bool,
-    claim_owner: Option<&str>,
+    initial_ready: bool,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(512);
-    let claim_owner_off = claim_owner.map(|s| b.create_string(s));
     let mut node_offs = Vec::with_capacity(nodes.len());
     for (addr, role) in nodes {
         let addr_off = b.create_string(addr);
@@ -684,7 +681,7 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
             producer_state_mode: ps_mode,
             producer_state: ps_vec,
             require_unready,
-            claim_owner: claim_owner_off,
+            initial_ready,
         },
     );
     finish_stamped(
@@ -908,31 +905,6 @@ pub fn build_cmd_prune_expired_metadata(
         b,
         now_ms,
         fb::RaftCommandPayload::CmdPruneExpiredMetadata,
-        cmd.as_union_value(),
-    )
-}
-
-pub fn build_cmd_claim_activation(
-    now_ms: u64,
-    row: &EpochTransitionRow,
-    owner: &str,
-) -> RaftCommandData {
-    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(128);
-    let owner_off = b.create_string(owner);
-    let cmd = fb::CmdClaimActivation::create(
-        &mut b,
-        &fb::CmdClaimActivationArgs {
-            stream_id: row.stream_id.0,
-            epoch: row.epoch.0,
-            kind: row.kind.as_u8(),
-            expected_activation_version: row.activation_version,
-            owner: Some(owner_off),
-        },
-    );
-    finish_stamped(
-        b,
-        now_ms,
-        fb::RaftCommandPayload::CmdClaimActivation,
         cmd.as_union_value(),
     )
 }

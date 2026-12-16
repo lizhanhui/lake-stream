@@ -753,6 +753,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
             &[(en_addr.clone(), 0)],
             &[],
             &ProducerStateUpdate::Replace(Some(Bytes::from(bad_blob))),
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .is_err(),
@@ -775,7 +776,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         0,
     );
     let future_blob = future_tbl.encode_snapshot(None, 20, 0).unwrap();
-    let sealed_ep2 = meta
+    let (sealed_ep2, _) = meta
         .bump_epoch_and_seal_allocate(
             wrap_sid,
             Epoch(1),
@@ -786,6 +787,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
             &[(en_addr.clone(), 0)],
             &[],
             &ProducerStateUpdate::Replace(Some(future_blob)),
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -818,7 +820,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         0,
     );
     let wrap_blob = wrap_tbl.encode_snapshot(None, 0, 0).unwrap();
-    let sealed_ep3 = meta
+    let (sealed_ep3, _) = meta
         .bump_epoch_and_seal_allocate(
             wrap_sid,
             Epoch(2),
@@ -829,6 +831,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
             &[(en_addr.clone(), 0)],
             &[],
             &ProducerStateUpdate::Replace(Some(wrap_blob)),
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();

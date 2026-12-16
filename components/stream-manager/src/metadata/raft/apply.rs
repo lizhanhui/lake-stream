@@ -17,8 +17,8 @@ use super::schema::{
     transition_event_prefix, transition_key, transition_non_terminal_key, transition_stream_prefix,
 };
 use super::types::{
-    EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire, NodeRowWire,
-    PreclaimedActivationWire, RaftResponse,
+    AllocatedTransitionWire, EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire,
+    NodeRowWire, RaftResponse,
 };
 use crate::metadata::types::{
     ActivationState, ClusterInventorySnapshot, Phase2State, TransitionAxis, TransitionKind,
@@ -431,7 +431,6 @@ impl<'a> ApplyCtx<'a> {
         activation: ActivationState,
         phase2: Phase2State,
         actor: &str,
-        claim_owner: Option<&str>,
     ) -> Result<Option<TransitionRecord>, String> {
         if self.get_transition(sid, epoch, kind)?.is_some() {
             return Ok(None);
@@ -450,19 +449,6 @@ impl<'a> ApplyCtx<'a> {
         }
         let id = self.counters.next_transition_id;
         self.counters.next_transition_id += 1;
-        let preclaimed = claim_owner.filter(|s| !s.is_empty());
-        let (eff_activation, owner, register_attempts, activation_version, version) =
-            if let Some(claimant) = preclaimed {
-                (
-                    ActivationState::Registering,
-                    Some(truncate_to_chars(claimant, 256)),
-                    1,
-                    1,
-                    1,
-                )
-            } else {
-                (activation, None, 0, 0, 0)
-            };
         let rec = TransitionRecord {
             id,
             stream_id: sid,
@@ -472,14 +458,14 @@ impl<'a> ApplyCtx<'a> {
             prev_start_offset: prev.map(|(_, s, _)| s),
             prev_end_offset: prev.map(|(_, _, e)| e),
             new_extent_id,
-            activation: eff_activation,
+            activation,
             phase2: effective_phase2,
-            register_attempts,
+            register_attempts: 0,
             phase2_attempts: 0,
             last_error: None,
-            owner,
-            version,
-            activation_version,
+            owner: None,
+            version: 0,
+            activation_version: 0,
             phase2_version: 0,
             lease_updated_at_ms: self.now_ms,
             created_at_ms: self.now_ms,
@@ -492,13 +478,9 @@ impl<'a> ApplyCtx<'a> {
             kind,
             TransitionAxis::Activation,
             activation.as_u8(),
-            eff_activation.as_u8(),
-            if preclaimed.is_some() {
-                "created_claimed"
-            } else {
-                "created"
-            },
-            preclaimed.unwrap_or(actor),
+            activation.as_u8(),
+            "created",
+            actor,
         );
         if effective_phase2 != Phase2State::NotApplicable {
             self.insert_event(
@@ -534,9 +516,6 @@ impl<'a> ApplyCtx<'a> {
         updated.activation_version += 1;
         updated.version += 1;
         updated.updated_at_ms = self.now_ms;
-        if to == ActivationState::Registering {
-            updated.lease_updated_at_ms = self.now_ms;
-        }
         if let Some(o) = owner {
             updated.owner = o.map(|s| truncate_to_chars(&s, 256));
         }
@@ -998,12 +977,6 @@ fn dispatch_command(
                 .ok_or("missing CmdPruneExpiredMetadata")?;
             apply_prune_expired_metadata(ctx, cmd.retention_secs(), cmd.batch_size())
         }
-        fb::RaftCommandPayload::CmdClaimActivation => {
-            let cmd = stamped
-                .payload_as_cmd_claim_activation()
-                .ok_or("missing CmdClaimActivation")?;
-            apply_claim_activation(ctx, cmd)
-        }
         fb::RaftCommandPayload::CmdFailActivation => {
             let cmd = stamped
                 .payload_as_cmd_fail_activation()
@@ -1110,28 +1083,28 @@ fn apply_create_stream(
     };
     ctx.put_extent(None, &ext, storage_class);
     ctx.put_replicas(stream_id, epoch, &nodes, false)?;
-    let claim_owner = cmd.claim_owner().filter(|s| !s.is_empty());
+    let initial_activation = if cmd.initial_ready() {
+        ActivationState::Ready
+    } else {
+        ActivationState::Pending
+    };
     let inserted = ctx.insert_transition(
         stream_id,
         epoch,
         TransitionKind::Advance,
         None,
         Some(initial_extent_id),
-        ActivationState::Allocated,
+        initial_activation,
         Phase2State::NotApplicable,
         "create_stream",
-        claim_owner,
     )?;
-    let claimed_transition = if claim_owner.is_some() {
-        inserted.map(|rec| Box::new(EpochTransitionRowWire::from(rec.to_row(ctx.now_ms))))
-    } else {
-        None
-    };
+    let transition =
+        inserted.map(|rec| Box::new(EpochTransitionRowWire::from(rec.to_row(ctx.now_ms))));
 
     Ok(RaftResponse::StreamCreated {
         stream_id: stream_id.0,
         extent_id: initial_extent_id.0,
-        claimed_transition,
+        transition,
     })
 }
 
@@ -1420,14 +1393,9 @@ fn apply_bump_epoch_and_seal_allocate(
 
     let old_advance = if cmd.require_unready() {
         let adv = ctx.get_transition(sid, expected_epoch, TransitionKind::Advance)?;
-        let unready = adv.as_ref().is_some_and(|t| {
-            matches!(
-                t.activation,
-                ActivationState::Allocated
-                    | ActivationState::Registering
-                    | ActivationState::RegisterFailed
-            )
-        });
+        let unready = adv
+            .as_ref()
+            .is_some_and(|t| t.activation == ActivationState::Pending);
         if !unready {
             return Ok(RaftResponse::EpochSeal(
                 EpochSealResultWire::ExtentAlreadyReady,
@@ -1518,7 +1486,11 @@ fn apply_bump_epoch_and_seal_allocate(
         );
     }
 
-    let claim_owner = cmd.claim_owner().filter(|s| !s.is_empty());
+    let initial_activation = if cmd.initial_ready() {
+        ActivationState::Ready
+    } else {
+        ActivationState::Pending
+    };
     let inserted = ctx.insert_transition(
         sid,
         new_epoch,
@@ -1529,30 +1501,25 @@ fn apply_bump_epoch_and_seal_allocate(
             effective_end_offset,
         )),
         Some(new_extent_id),
-        ActivationState::Allocated,
+        initial_activation,
         Phase2State::Pending,
         "bump_epoch_and_seal_allocate",
-        claim_owner,
     )?;
-    let claimed = if claim_owner.is_some() {
-        inserted.map(|rec| {
-            Box::new(PreclaimedActivationWire {
-                transition: EpochTransitionRowWire::from(rec.to_row(ctx.now_ms)),
-                timestamp_floor_ms,
-                trim_offset: stream.trim_offset,
-                producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
-            })
+    let allocated = inserted.map(|rec| {
+        Box::new(AllocatedTransitionWire {
+            transition: EpochTransitionRowWire::from(rec.to_row(ctx.now_ms)),
+            timestamp_floor_ms,
+            trim_offset: stream.trim_offset,
+            producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
         })
-    } else {
-        None
-    };
+    });
 
     Ok(RaftResponse::EpochSeal(EpochSealResultWire::Sealed {
         new_epoch: new_epoch.0,
         new_extent_id: new_extent_id.0,
         effective_sealed_extent_id: effective_sealed_eid.0,
         effective_end_offset,
-        claimed,
+        allocated,
     }))
 }
 
@@ -1623,7 +1590,6 @@ fn apply_seal_epoch_only(
         ActivationState::NotApplicable,
         Phase2State::Pending,
         "seal_epoch_only",
-        None,
     )?;
 
     Ok(RaftResponse::SealEpochOnly(Some((
@@ -2074,43 +2040,6 @@ fn apply_prune_expired_metadata(
     Ok(RaftResponse::GcStats(stats))
 }
 
-fn apply_claim_activation(
-    ctx: &mut ApplyCtx<'_>,
-    cmd: fb::CmdClaimActivation<'_>,
-) -> Result<RaftResponse, String> {
-    let sid = StreamId(cmd.stream_id());
-    let epoch = Epoch(cmd.epoch());
-    let Some(kind) = TransitionKind::from_u8(cmd.kind()) else {
-        return Ok(RaftResponse::ClaimActivation(None));
-    };
-    let owner = cmd.owner().unwrap_or_default();
-    let Some(locked) = ctx.get_transition(sid, epoch, kind)? else {
-        return Ok(RaftResponse::ClaimActivation(None));
-    };
-    if locked.activation_version != cmd.expected_activation_version()
-        || !matches!(
-            locked.activation,
-            ActivationState::Allocated | ActivationState::RegisterFailed
-        )
-    {
-        return Ok(RaftResponse::ClaimActivation(None));
-    }
-    let Some(claimed) = ctx.apply_activation_cas(
-        &locked,
-        ActivationState::Registering,
-        Some(Some(owner.to_string())),
-        Some(None),
-        1,
-        "claim",
-        owner,
-    ) else {
-        return Ok(RaftResponse::ClaimActivation(None));
-    };
-    Ok(RaftResponse::ClaimActivation(Some(Box::new(
-        EpochTransitionRowWire::from(claimed.to_row(ctx.now_ms)),
-    ))))
-}
-
 fn apply_fail_activation(
     ctx: &mut ApplyCtx<'_>,
     cmd: fb::CmdFailActivation<'_>,
@@ -2124,17 +2053,17 @@ fn apply_fail_activation(
         return Ok(RaftResponse::Bool(false));
     };
     if locked.activation_version != cmd.expected_activation_version()
-        || locked.activation != ActivationState::Registering
+        || locked.activation != ActivationState::Pending
     {
         return Ok(RaftResponse::Bool(false));
     }
     let ok = ctx
         .apply_activation_cas(
             &locked,
-            ActivationState::RegisterFailed,
+            ActivationState::Pending,
             Some(None),
             Some(Some(cmd.error().unwrap_or_default().to_string())),
-            0,
+            1,
             cmd.reason().unwrap_or_default(),
             cmd.actor().unwrap_or_default(),
         )
@@ -2188,12 +2117,8 @@ fn apply_mark_ready_if_current(
     };
 
     if stream.epoch != epoch {
-        if matches!(
-            locked.activation,
-            ActivationState::Allocated
-                | ActivationState::Registering
-                | ActivationState::RegisterFailed
-        ) && locked.activation_version == cmd.expected_activation_version()
+        if locked.activation == ActivationState::Pending
+            && locked.activation_version == cmd.expected_activation_version()
         {
             let _ = ctx.apply_activation_cas(
                 &locked,
@@ -2212,7 +2137,7 @@ fn apply_mark_ready_if_current(
         return Ok(RaftResponse::Bool(true));
     }
     if locked.activation_version != cmd.expected_activation_version()
-        || locked.activation != ActivationState::Registering
+        || locked.activation != ActivationState::Pending
     {
         return Ok(RaftResponse::Bool(false));
     }
@@ -2223,7 +2148,7 @@ fn apply_mark_ready_if_current(
             ActivationState::Ready,
             Some(None),
             Some(None),
-            0,
+            1,
             "register_acked",
             "mark_ready_if_current",
         )

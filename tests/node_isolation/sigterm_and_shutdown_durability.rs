@@ -360,7 +360,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
 
     // Advance metadata to Epoch(2) on the SAME node `en1_addr`, and register E2 on en1
     // (replacing stream.epoch() and ReplicaInfo on en1 while E1 remains FLAG_SEAL_FLUSH_PENDING).
-    let seal_res = meta
+    let (seal_res, _) = meta
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
@@ -371,6 +371,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
             &[(en1_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -401,9 +402,6 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     );
     let reg_resp = send_raw_frame(&en1_addr, reg_e2).await;
     assert!(!reg_resp.is_error_response());
-    meta.mark_extent_primary_ready_if_current(sid, new_eid, Epoch(2))
-        .await
-        .unwrap();
 
     // Stop en1 now — E1's Phase 2 Commit NEVER arrived and E2 is now current on en1!
     en1.stop().await;

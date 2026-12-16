@@ -514,6 +514,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
             &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -619,6 +620,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
         &[(new_primary_addr.clone(), 0)],
         &[],
         &common::producer_state::ProducerStateUpdate::Preserve,
+        stream_manager::metadata::InitialActivation::Pending,
     )
     .await
     .unwrap();

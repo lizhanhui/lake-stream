@@ -102,7 +102,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         ("10.0.0.1:9801".to_string(), 0u8),
         ("10.0.0.2:9801".to_string(), 1u8),
     ];
-    let (sid, eid1) = store
+    let (sid, eid1, _) = store
         .create_stream_with_initial_extent(
             "conf-stream",
             2,
@@ -112,6 +112,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
             0,
             &replicas,
             Epoch(1),
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -127,6 +128,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
             0,
             &replicas,
             Epoch(1),
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await;
     assert!(matches!(dup, Err(StorageError::StreamAlreadyExists { .. })));
@@ -139,7 +141,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert_eq!(row.stream_id, sid);
     assert_eq!(row.replication_factor, 2);
 
-    // 3. Epoch transition dual-axis CAS: Allocated -> Registering -> RegisterFailed -> Registering -> Ready.
+    // 3. Epoch transition dual-axis CAS: Pending -> Pending (fail_activation) -> Ready.
     // Unready extent is hidden from client discovery.
     assert!(
         store
@@ -155,39 +157,38 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(t1.activation, ActivationState::Allocated);
-    let claimed = store.claim_activation(&t1, "sm-1").await.unwrap().unwrap();
-    assert_eq!(claimed.activation, ActivationState::Registering);
-    assert_eq!(claimed.register_attempts, 1);
-
-    // Stale CAS version must miss.
-    assert!(store.claim_activation(&t1, "sm-2").await.unwrap().is_none());
+    assert_eq!(t1.activation, ActivationState::Pending);
 
     assert!(
         store
-            .fail_activation(&claimed, "en unreachable", "reg_err", "sm-1")
+            .fail_activation(&t1, "en unreachable", "reg_err", "sm-1")
             .await
             .unwrap()
     );
+    // Stale CAS version must miss.
+    assert!(
+        !store
+            .fail_activation(&t1, "stale retry", "reg_err", "sm-2")
+            .await
+            .unwrap()
+    );
+
     let failed = store
         .get_advance_transition(sid, Epoch(1))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(failed.activation, ActivationState::RegisterFailed);
-    let claimed2 = store
-        .claim_activation(&failed, "sm-1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(store.mark_ready_if_current(&claimed2).await.unwrap());
+    assert_eq!(failed.activation, ActivationState::Pending);
+    assert_eq!(failed.register_attempts, 1);
+    assert_eq!(failed.last_error.as_deref(), Some("en unreachable"));
+    assert!(store.mark_ready_if_current(&failed).await.unwrap());
     assert!(store.is_epoch_ready(sid, Epoch(1)).await.unwrap());
 
     let events = store
         .get_transition_events(sid, Epoch(1), TransitionKind::Advance, 10)
         .await
         .unwrap();
-    assert!(events.len() >= 4);
+    assert!(events.len() >= 3);
 
     // Now visible to discovery.
     let visible = store.describe_stream_extents(sid, 0).await.unwrap();
@@ -314,7 +315,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert_eq!(ts_after.extents[0].state, ExtentState::Immutable);
 
     // 6. `bump_epoch_and_seal_allocate` + `bump_epoch_if_unready` + Phase 2 completion.
-    let bump = store
+    let (bump, _) = store
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
@@ -325,6 +326,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
             &replicas,
             &[],
             &ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -344,7 +346,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert!(new_eid.0 >= 4);
 
     // Stale epoch bump returns EpochAlreadyAdvanced.
-    let stale = store
+    let (stale, _) = store
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
@@ -355,6 +357,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
             &replicas,
             &[],
             &ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -372,7 +375,7 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert_eq!(pending_p2[0].extent_id, ExtentId(3));
 
     // Replace unready Epoch 2 with Epoch 3 via `bump_epoch_if_unready`.
-    let replaced = store
+    let (replaced, alloc3) = store
         .bump_epoch_if_unready(sid, Epoch(2), new_eid, 250, &replicas)
         .await
         .unwrap();
@@ -386,8 +389,9 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     };
 
     // Activate Epoch 3 and verify `bump_epoch_if_unready` now returns `ExtentAlreadyReady`.
-    store.mark_extent_primary_ready(sid, e3_eid).await.unwrap();
-    let already_ready = store
+    let row3 = alloc3.unwrap().transition;
+    assert!(store.mark_ready_if_current(&row3).await.unwrap());
+    let (already_ready, _) = store
         .bump_epoch_if_unready(sid, Epoch(3), e3_eid, 250, &replicas)
         .await
         .unwrap();
@@ -478,7 +482,7 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
         .unwrap();
     let replicas = vec![("10.0.0.1:9801".to_string(), 0u8)];
 
-    let (sid, eid1) = store
+    let (sid, eid1, _) = store
         .create_stream_with_initial_extent(
             "rollback-and-batch-stream",
             1,
@@ -488,10 +492,10 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
             0,
             &replicas,
             Epoch(1),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    store.mark_extent_primary_ready(sid, eid1).await.unwrap();
 
     // P2-4: Out-of-order duplicate progress entries in a single batch must keep max offset.
     store
@@ -558,6 +562,7 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
                 &replicas,
                 &[],
                 &corrupt_ps,
+                stream_manager::metadata::InitialActivation::Pending,
             )
             .await
             .is_err()
@@ -589,7 +594,7 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
     // retention GC for streams 66..=70 that have prunable Flushed prefixes.
     let mut prunable_sids = Vec::new();
     for i in 1..=70u32 {
-        let (s, e1) = store
+        let (s, e1, _) = store
             .create_stream_with_initial_extent(
                 &format!("gc-stream-{i}"),
                 1,
@@ -599,6 +604,7 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
                 0,
                 &replicas,
                 Epoch(1),
+                stream_manager::metadata::InitialActivation::Ready,
             )
             .await
             .unwrap();

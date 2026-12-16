@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::errors::{
     EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidRequestSnafu, NetworkSnafu,
@@ -10,7 +10,8 @@ use futures_util::future;
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use super::epoch_reconciler::DriveOutcome;
+use super::epoch_reconciler::{DriveOutcome, RegInputs};
+use super::stream_gate::StreamPermit;
 use super::{StreamManagerStore, report_extents_from_node_pooled};
 use crate::metadata::EpochSealResult;
 
@@ -84,6 +85,7 @@ impl StreamManagerStore {
                 if !still_leader_ref() {
                     return None;
                 }
+                let _permit = self.stream_gate.acquire(stream_id).await;
                 let active = match self.store.get_mutable_extent(stream_id).await {
                     Ok(Some(ext)) => ext,
                     Ok(None) => return None,
@@ -341,30 +343,16 @@ impl StreamManagerStore {
     /// Returns `Ok(None)` if the target extent already became Ready
     /// concurrently (so `seal_and_advance_epoch` can fall through to normal
     /// Phase 1 sealing) or if the stream no longer exists.
-    pub(super) async fn try_replace_unready_epoch(
+    /// Atomically replace a never-activated epoch (`Pending`) with a fresh
+    /// successor epoch on surviving alive nodes without issuing Phase 1
+    /// `SealExtentNodePrepare` against potentially uninitialized replicas.
+    pub(super) async fn try_replace_unready_epoch_locked(
         &self,
+        permit: &StreamPermit,
         stream_id: StreamId,
         expected_epoch: Epoch,
         extent_id: ExtentId,
         start_offset: u64,
-    ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
-        self.try_replace_unready_epoch_until(
-            stream_id,
-            expected_epoch,
-            extent_id,
-            start_offset,
-            Instant::now() + Duration::from_millis(1800),
-        )
-        .await
-    }
-
-    pub(super) async fn try_replace_unready_epoch_until(
-        &self,
-        stream_id: StreamId,
-        expected_epoch: Epoch,
-        extent_id: ExtentId,
-        start_offset: u64,
-        deadline: Instant,
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
             return Ok(None);
@@ -378,22 +366,21 @@ impl StreamManagerStore {
             .map(|(i, n)| (n.addr.clone(), i as u8))
             .collect();
 
-        let (seal_res, preclaimed) = self
+        let (seal_res, allocated) = self
             .store
-            .bump_epoch_if_unready_claimed(
+            .bump_epoch_if_unready(
                 stream_id,
                 expected_epoch,
                 extent_id,
                 start_offset,
                 &new_replicas,
-                "try_replace_unready_epoch",
             )
             .await?;
         match seal_res {
             EpochSealResult::ExtentAlreadyReady => Ok(None),
             EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 let (effective_epoch, primary_addr) = self
-                    .ensure_epoch_primary_ready_until(stream_id, current_epoch, deadline)
+                    .ensure_epoch_primary_ready_locked(permit, stream_id, current_epoch)
                     .await?;
                 Ok(Some((effective_epoch, Offset(0), primary_addr)))
             }
@@ -403,15 +390,8 @@ impl StreamManagerStore {
                 effective_sealed_extent_id: _,
                 effective_end_offset,
             } => {
-                // Drive the new transition: pre-claimed register + Ready, then
-                // Phase 2 for the replaced unready extent (CARBON-013 fence
-                // requirement is met by the transition's Pending phase2 axis,
-                // driven here on success and by the sweep on failure). The
-                // replaced epoch was never published, so no client appends
-                // were ever routed to it — Phase 2 ordering vs. visibility
-                // does not apply here, unlike seal_and_advance_epoch_with_mode.
                 let new_primary_addr = new_replicas[0].0.clone();
-                let outcome = if let Some(pc) = preclaimed {
+                let (row, reg_inputs) = if let Some(alloc) = allocated {
                     let config = StreamConfig {
                         stream_id,
                         replication_factor: new_replicas.len() as u8,
@@ -426,19 +406,16 @@ impl StreamManagerStore {
                             enable_extent_pool: stream_row.enable_extent_pool,
                         },
                     };
-                    self.drive_preclaimed_transition_until(
-                        &pc.transition,
-                        super::epoch_reconciler::PreclaimedRegInputs {
+                    (
+                        alloc.transition,
+                        Some(RegInputs {
                             config,
                             extent_id: new_extent_id,
                             start_offset: effective_end_offset,
                             replicas: new_replicas,
-                            bootstrap: pc.bootstrap,
-                        },
-                        "try_replace_unready_epoch",
-                        deadline,
+                            bootstrap: alloc.bootstrap,
+                        }),
                     )
-                    .await?
                 } else {
                     let row = self
                         .store
@@ -450,10 +427,12 @@ impl StreamManagerStore {
                             ),
                         }
                         .build())?;
-                    self.drive_transition_until(&row, "try_replace_unready_epoch", deadline)
-                        .await?
+                    (row, None)
                 };
-                match outcome {
+                match self
+                    .drive_transition_locked(permit, &row, reg_inputs, "try_replace_unready_epoch")
+                    .await?
+                {
                     DriveOutcome::Activated(_) => {
                         info!(
                             "try_replace_unready_epoch: replaced unready stream {} epoch {} with epoch {} extent {}",
@@ -467,25 +446,11 @@ impl StreamManagerStore {
                     }
                     DriveOutcome::Superseded(latest) => {
                         let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready_until(stream_id, latest, deadline)
+                            .ensure_epoch_primary_ready_locked(permit, stream_id, latest)
                             .await?;
                         Ok(Some((confirmed_epoch, Offset(0), primary_addr)))
                     }
                     DriveOutcome::Failed(e) => Err(e),
-                    DriveOutcome::Waiting => {
-                        let (confirmed_epoch, primary_addr) = self
-                            .ensure_epoch_primary_ready_until(stream_id, new_epoch, deadline)
-                            .await?;
-                        Ok(Some((
-                            confirmed_epoch,
-                            if confirmed_epoch == new_epoch {
-                                Offset(effective_end_offset)
-                            } else {
-                                Offset(0)
-                            },
-                            primary_addr,
-                        )))
-                    }
                 }
             }
         }

@@ -436,9 +436,9 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         }
     });
 
-    // Create an RF=2 stream manually pointing Primary at blackhole_addr and Secondary at a live EN.
+    // Create an RF=2 stream atomically Ready pointing Primary at blackhole_addr and Secondary at a live EN.
     let live_en_addr = en_slots[0].2.as_ref().unwrap().addr().to_string();
-    let (s_bh, e_bh) = meta
+    let (s_bh, e_bh, _) = meta
         .create_stream_with_initial_extent(
             "issue3-004-blackhole",
             2,
@@ -448,10 +448,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             0,
             &[(blackhole_addr.clone(), 0), (live_en_addr.clone(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(s_bh, e_bh).await.unwrap();
     // Under Pillar 2 (eager replica registration), Secondary holds live RAM state
     // established via RegisterExtent(role=1) when the epoch became active.
     let live_sec_client = StreamClient::connect(&live_en_addr).await.unwrap();

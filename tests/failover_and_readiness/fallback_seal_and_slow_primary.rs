@@ -151,7 +151,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     // ── Part 1 (ISSUE4-002): RF=2 with dead Secondary + slow (>100ms) live Primary ──
-    let (s_retry, e_retry) = meta
+    let (s_retry, _e_retry, _) = meta
         .create_stream_with_initial_extent(
             "issue4-002-slow-primary-retry",
             2,
@@ -161,10 +161,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
             0,
             &[(slow_addr.clone(), 0), ("127.0.0.1:1".to_string(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
-        .await
-        .unwrap();
-    meta.mark_extent_primary_ready(s_retry, e_retry)
         .await
         .unwrap();
     // Temporarily mark slow-primary Dead? No — keep Alive, and ensure allocator picks
@@ -199,7 +197,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .await
         .unwrap();
     let sec_addr = en_live_1.addr().to_string();
-    let (s_disjoint, e1) = meta
+    let (s_disjoint, e1, _) = meta
         .create_stream_with_initial_extent(
             "issue4-001-003-disjoint-slow",
             2,
@@ -209,10 +207,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
             0,
             &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
-        .await
-        .unwrap();
-    meta.mark_extent_primary_ready(s_disjoint, e1)
         .await
         .unwrap();
 
@@ -314,7 +310,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     meta.register_node_with_incarnation("slow-primary", &slow_addr, 60_000, "", "", 1001)
         .await
         .unwrap();
-    let (s_restarted_slow, e_rs) = meta
+    let (s_restarted_slow, e_rs, _) = meta
         .create_stream_with_initial_extent(
             "issue5-003-restarted-slow-primary",
             2,
@@ -324,10 +320,8 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
             0,
             &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
-        .await
-        .unwrap();
-    meta.mark_extent_primary_ready(s_restarted_slow, e_rs)
         .await
         .unwrap();
     // Seed 2 records on live Secondary via eager RegisterExtent(role=1) + Forward.
@@ -688,7 +682,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     .unwrap();
 
     let sec_live_addr = nodes[0].2.as_ref().unwrap().addr().to_string();
-    let (s_slow, e1_s) = meta
+    let (s_slow, e1_s, _) = meta
         .create_stream_with_initial_extent(
             "carbon001-rf2-s3-slow-primary",
             2,
@@ -698,10 +692,10 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
             0,
             &[(slow_addr.clone(), 0), (sec_live_addr.clone(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(s_slow, e1_s).await.unwrap();
 
     let sec_c = StreamClient::connect(&sec_live_addr).await.unwrap();
     let _ = sec_c

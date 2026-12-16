@@ -87,7 +87,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
     // Simulate fallback seal lowering E1 to [0, 4) (commit_pending=1) and
     // allocating E2 on `other_addr` at epoch 2 WITHOUT yet delivering Phase 2 Commit
     // to `primary_addr` (so `primary_addr` still holds all 10 "old-*" records!).
-    let res = meta
+    let (res, _) = meta
         .bump_epoch_and_seal_allocate(
             stream_id,
             Epoch(1),
@@ -98,6 +98,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
             &[(other_addr.clone(), 0)],
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -105,9 +106,9 @@ async fn clamped_reads_and_retried_phase2_commit() {
         stream_manager::metadata::EpochSealResult::Sealed { new_extent_id, .. } => new_extent_id,
         other => panic!("expected Sealed, got {other:?}"),
     };
-    // Register E2 directly on `other_addr` and mark primary_ready=1 (simulating an
-    // SM that succeeded in RegisterExtent but crashed BEFORE delivering Phase 2 Commit
-    // to `primary_addr`).
+    // Register E2 directly on `other_addr` (epoch 2 is already atomically Ready,
+    // simulating an SM that succeeded in RegisterExtent + Ready but crashed BEFORE
+    // delivering Phase 2 Commit to `primary_addr`).
     let other_client = StreamClient::connect(&other_addr).await.unwrap();
     let reg_resp = other_client
         .send_frame(rpc::frame::Frame::new(
@@ -134,7 +135,6 @@ async fn clamped_reads_and_retried_phase2_commit() {
         .await
         .unwrap();
     assert!(!reg_resp.is_error_response());
-    meta.mark_extent_primary_ready(stream_id, e2).await.unwrap();
 
     // Confirm old Primary STILL holds discarded records 4..10 in memory before Phase 2 Commit!
     // Also send a late SealExtentNodePrepare so old Primary seals E1 locally at 10
@@ -402,7 +402,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     .unwrap();
 
     // ── Part 1: RF=2 hedged read with slow Primary + lagging/quarantined Secondary S1 ──
-    let (s_rf2, e_rf2) = meta
+    let (s_rf2, e_rf2, _) = meta
         .create_stream_with_initial_extent(
             "carbon002-rf2-hedged",
             2,
@@ -412,10 +412,10 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
             0,
             &[(slow_pri_addr.clone(), 0), (s1_addr.clone(), 1)],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(s_rf2, e_rf2).await.unwrap();
 
     let s1_client = StreamClient::connect(&s1_addr).await.unwrap();
     let _ = s1_client
@@ -519,7 +519,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     assert_eq!(rf2_sealed.len(), 8);
 
     // ── Part 2: RF=3 killed Primary + quarantined S1 (role=1, 0..3) + complete S2 (role=2, 0..8) ──
-    let (s_rf3, e_rf3) = meta
+    let (s_rf3, e_rf3, _) = meta
         .create_stream_with_initial_extent(
             "carbon002-rf3-killed-primary",
             3,
@@ -533,10 +533,10 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                 (s2_addr.clone(), 2),
             ],
             Epoch(0),
+            stream_manager::metadata::InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.mark_extent_primary_ready(s_rf3, e_rf3).await.unwrap();
 
     let s2_client = StreamClient::connect(&s2_addr).await.unwrap();
     for (role, c) in [(1u8, &s1_client), (2u8, &s2_client)] {

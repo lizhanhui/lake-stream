@@ -288,10 +288,10 @@ impl StreamManagerStore {
             let node_addrs: Vec<String> = replicas.iter().map(|(addr, _)| addr.clone()).collect();
 
             // 2. Atomically create stream + sequence + initial extent + replica rows
-            //    and pre-claim the initial transition in `Registering`.
-            let (stream_id, extent_id, claimed_transition) = self
+            //    with `InitialActivation::Pending`.
+            let (stream_id, extent_id, initial_transition) = self
                 .store
-                .create_stream_with_initial_extent_claimed(
+                .create_stream_with_initial_extent(
                     &stream_name,
                     replication_factor,
                     storage_class,
@@ -300,7 +300,7 @@ impl StreamManagerStore {
                     0,
                     &replicas,
                     INITIAL_STREAM_EPOCH,
-                    "create_stream",
+                    crate::metadata::InitialActivation::Pending,
                 )
                 .await?;
 
@@ -309,13 +309,12 @@ impl StreamManagerStore {
                 extent_id, stream_id, node_addrs
             );
 
-            // 3. Drive the pre-claimed initial transition directly (RegisterExtent
-            //    on all replicas -> Ready). If registration fails, roll back the
-            //    metadata so the stream name is not left orphaned.
+            // 3. Serialize initial registration & potential rollback under StreamGate
+            //    for `stream_id`.
+            let permit = self.stream_gate.acquire(stream_id).await;
             let initial_primary = replicas[0].0.clone();
             let ready_result: Result<(common::types::Epoch, String), StorageError> =
-                if let Some(claimed) = claimed_transition {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+                if let Some(transition) = initial_transition {
                     let config = common::types::StreamConfig {
                         stream_id,
                         replication_factor: replicas.len() as u8,
@@ -325,17 +324,17 @@ impl StreamManagerStore {
                         policy,
                     };
                     match self
-                        .drive_preclaimed_transition_until(
-                            &claimed,
-                            super::epoch_reconciler::PreclaimedRegInputs {
+                        .drive_transition_locked(
+                            &permit,
+                            &transition,
+                            Some(super::epoch_reconciler::RegInputs {
                                 config,
                                 extent_id,
                                 start_offset: 0,
                                 replicas,
                                 bootstrap: crate::metadata::EpochBootstrap::default(),
-                            },
+                            }),
                             "create_stream",
-                            deadline,
                         )
                         .await
                     {
@@ -343,22 +342,14 @@ impl StreamManagerStore {
                             Ok((INITIAL_STREAM_EPOCH, initial_primary))
                         }
                         Ok(super::epoch_reconciler::DriveOutcome::Superseded(latest)) => {
-                            self.ensure_epoch_primary_ready_until(stream_id, latest, deadline)
+                            self.ensure_epoch_primary_ready_locked(&permit, stream_id, latest)
                                 .await
-                        }
-                        Ok(super::epoch_reconciler::DriveOutcome::Waiting) => {
-                            self.ensure_epoch_primary_ready_until(
-                                stream_id,
-                                INITIAL_STREAM_EPOCH,
-                                deadline,
-                            )
-                            .await
                         }
                         Ok(super::epoch_reconciler::DriveOutcome::Failed(e)) => Err(e),
                         Err(e) => Err(e),
                     }
                 } else {
-                    self.ensure_epoch_primary_ready(stream_id, INITIAL_STREAM_EPOCH)
+                    self.ensure_epoch_primary_ready_locked(&permit, stream_id, INITIAL_STREAM_EPOCH)
                         .await
                 };
 
@@ -508,6 +499,8 @@ impl StreamManagerStore {
                 );
             }
         };
+
+        let _permit = self.stream_gate.acquire(stream_id).await;
 
         match self.store.get_stream(stream_id).await {
             Ok(Some(_)) => {}

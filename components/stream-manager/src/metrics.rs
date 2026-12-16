@@ -72,7 +72,6 @@ pub struct StreamManagerMetrics {
     pub epoch_transition_drives_activated_total: AtomicU64,
     pub epoch_transition_drives_failed_total: AtomicU64,
     pub epoch_transition_drives_superseded_total: AtomicU64,
-    pub epoch_transition_drives_waiting_total: AtomicU64,
     pub epoch_transition_cas_miss_activation_total: AtomicU64,
     pub epoch_transition_cas_miss_phase2_total: AtomicU64,
     pub epoch_transition_phase2_spawned_total: AtomicU64,
@@ -80,9 +79,7 @@ pub struct StreamManagerMetrics {
     // Stuck-transition gauges (rows older than the sweep stuck threshold,
     // refreshed by every reconciler sweep).
     pub epoch_transition_stuck_total: AtomicU64,
-    pub epoch_transition_stuck_allocated: AtomicU64,
-    pub epoch_transition_stuck_registering: AtomicU64,
-    pub epoch_transition_stuck_register_failed: AtomicU64,
+    pub epoch_transition_stuck_pending: AtomicU64,
     pub epoch_transition_stuck_phase2_pending: AtomicU64,
 
     pub rpc_requests_total: AtomicU64,
@@ -123,15 +120,12 @@ impl Default for StreamManagerMetrics {
             epoch_transition_drives_activated_total: AtomicU64::new(0),
             epoch_transition_drives_failed_total: AtomicU64::new(0),
             epoch_transition_drives_superseded_total: AtomicU64::new(0),
-            epoch_transition_drives_waiting_total: AtomicU64::new(0),
             epoch_transition_cas_miss_activation_total: AtomicU64::new(0),
             epoch_transition_cas_miss_phase2_total: AtomicU64::new(0),
             epoch_transition_phase2_spawned_total: AtomicU64::new(0),
             epoch_transition_phase2_completed_total: AtomicU64::new(0),
             epoch_transition_stuck_total: AtomicU64::new(0),
-            epoch_transition_stuck_allocated: AtomicU64::new(0),
-            epoch_transition_stuck_registering: AtomicU64::new(0),
-            epoch_transition_stuck_register_failed: AtomicU64::new(0),
+            epoch_transition_stuck_pending: AtomicU64::new(0),
             epoch_transition_stuck_phase2_pending: AtomicU64::new(0),
             rpc_requests_total: AtomicU64::new(0),
             forwarded_requests_total: AtomicU64::new(0),
@@ -346,15 +340,12 @@ impl StreamManagerMetrics {
              # TYPE sm_epoch_transition_drives_total counter\n\
              sm_epoch_transition_drives_total{{{base},outcome=\"activated\"}} {}\n\
              sm_epoch_transition_drives_total{{{base},outcome=\"failed\"}} {}\n\
-             sm_epoch_transition_drives_total{{{base},outcome=\"superseded\"}} {}\n\
-             sm_epoch_transition_drives_total{{{base},outcome=\"waiting\"}} {}",
+             sm_epoch_transition_drives_total{{{base},outcome=\"superseded\"}} {}",
             self.epoch_transition_drives_activated_total
                 .load(Ordering::Relaxed),
             self.epoch_transition_drives_failed_total
                 .load(Ordering::Relaxed),
             self.epoch_transition_drives_superseded_total
-                .load(Ordering::Relaxed),
-            self.epoch_transition_drives_waiting_total
                 .load(Ordering::Relaxed),
         );
         let _ = writeln!(
@@ -384,17 +375,10 @@ impl StreamManagerMetrics {
             "# HELP sm_epoch_transition_stuck Non-terminal epoch transitions older than the stuck threshold, by state.\n\
              # TYPE sm_epoch_transition_stuck gauge\n\
              sm_epoch_transition_stuck{{{base},state=\"total\"}} {}\n\
-             sm_epoch_transition_stuck{{{base},state=\"allocated\"}} {}\n\
-             sm_epoch_transition_stuck{{{base},state=\"registering\"}} {}\n\
-             sm_epoch_transition_stuck{{{base},state=\"register_failed\"}} {}\n\
+             sm_epoch_transition_stuck{{{base},state=\"pending\"}} {}\n\
              sm_epoch_transition_stuck{{{base},state=\"phase2_pending\"}} {}",
             self.epoch_transition_stuck_total.load(Ordering::Relaxed),
-            self.epoch_transition_stuck_allocated
-                .load(Ordering::Relaxed),
-            self.epoch_transition_stuck_registering
-                .load(Ordering::Relaxed),
-            self.epoch_transition_stuck_register_failed
-                .load(Ordering::Relaxed),
+            self.epoch_transition_stuck_pending.load(Ordering::Relaxed),
             self.epoch_transition_stuck_phase2_pending
                 .load(Ordering::Relaxed),
         );

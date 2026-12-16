@@ -236,8 +236,9 @@ impl StreamManagerStore {
     /// peers remain. Runs Phase 1 Prepare, commits `Active -> Sealed` in MySQL,
     /// and dispatches Phase 2 Commit so Primary immediately uploads to S3 (even
     /// if the isolating Spot node is a Secondary!).
-    async fn seal_only_for_panic(
+    async fn seal_only_for_panic_locked(
         &self,
+        _permit: &crate::store::stream_gate::StreamPermit,
         stream_id: StreamId,
         expected_epoch: Epoch,
     ) -> Result<bool, StorageError> {
@@ -441,6 +442,7 @@ impl StreamManagerStore {
             }
 
             let futs = batch.iter().map(|&(stream_id, epoch)| async move {
+                let permit = self.stream_gate.acquire(stream_id).await;
                 // Unified Model 1 rule (both `Planned` and `Panic`): if this node is
                 // only a Secondary on an `RF >= 3` stream whose remaining strictly-
                 // `Alive`, TCP-reachable replicas already satisfy write quorum
@@ -477,7 +479,17 @@ impl StreamManagerStore {
                     }
                 }
 
-                match self.seal_and_advance_epoch_planned(stream_id, epoch).await {
+                match self
+                    .seal_and_advance_epoch_locked(
+                        &permit,
+                        stream_id,
+                        epoch,
+                        crate::store::SealMode::PlannedEvacuation,
+                        &[],
+                        None,
+                    )
+                    .await
+                {
                     Ok(PlannedSealOutcome::Sealed {
                         new_epoch,
                         end_offset,
@@ -504,7 +516,10 @@ impl StreamManagerStore {
                                 "isolate_node({}, Panic): insufficient Alive peers ({available_alive}/{required_quorum}, RF={configured_rf}) for stream {} epoch {}; sealing SealedOnly for S3 durability",
                                 node_id_ref, stream_id, epoch
                             );
-                            match self.seal_only_for_panic(stream_id, epoch).await {
+                            match self
+                                .seal_only_for_panic_locked(&permit, stream_id, epoch)
+                                .await
+                            {
                                 Ok(true) => BatchOutcome::SealedOnly,
                                 Ok(false) => BatchOutcome::Skipped,
                                 Err(e) => {
