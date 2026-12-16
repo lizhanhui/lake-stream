@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use client::StreamClient;
 use common::errors::{InternalSnafu, NetworkSnafu, StorageError};
-use common::types::{Epoch, ErrorCode, IsolateMode, IsolateNodeResult, Opcode, StreamId};
+use common::types::{Epoch, ErrorCode, IsolateMode, NodeDetail, Opcode, StreamId};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -460,10 +460,10 @@ impl StreamManagerClient {
         Arc::clone(&self.session)
     }
 
-    /// Ask StreamManager to isolate this node (`Alive -> Draining`) and trigger
-    /// scheduled 1-RTT seal-and-new failover of all active streams before this
-    /// node closes its TCP accept loop on `SIGTERM`.
-    pub async fn isolate_self(&self, timeout: Duration) -> Option<IsolateNodeResult> {
+    /// Declaratively mark this node `Draining(Panic)` on StreamManager so
+    /// `NodeController` immediately evacuates or `SealedOnly`-seals active streams
+    /// while this node's TCP ingress is still open on `SIGTERM`.
+    pub async fn isolate_self(&self, timeout: Duration) -> Option<NodeDetail> {
         if !self.session.has_addrs() || timeout.is_zero() {
             return None;
         }
@@ -490,16 +490,17 @@ impl StreamManagerClient {
                 .await
             {
                 Ok((client, resp, addr)) => match resp.variable_header {
-                    VariableHeader::IsolateNodeResp { result, .. } => {
+                    VariableHeader::IsolateNodeResp { node, .. } => {
                         info!(
-                            "isolate_self({node_id}) succeeded via SM {addr}: sealed={}, failed={}, remaining_active={}, unflushed_s3={}, drain_safe={}",
-                            result.streams_sealed,
-                            result.streams_failed,
-                            result.remaining_active_extents,
-                            result.unflushed_sealed_s3_extents,
-                            result.drain_safe
+                            "isolate_self({node_id}) accepted by SM {addr}: state={}, drain_mode={:?}, active_primaries={}, active_secondaries={}, unflushed_s3={}, drain_safe={}",
+                            node.state,
+                            node.drain_mode,
+                            node.active_primary_count,
+                            node.active_secondary_count,
+                            node.unflushed_immutable_s3_count,
+                            node.drain_safe
                         );
-                        return Some(result);
+                        return Some(node);
                     }
                     VariableHeader::IsolateNodeRespError { error_code, .. } => {
                         warn!(
@@ -526,6 +527,32 @@ impl StreamManagerClient {
             }
         }
         None
+    }
+
+    /// Fetch this node's current [`NodeDetail`] from StreamManager (`DescribeNode`).
+    pub async fn describe_self(&self, timeout: Duration) -> Option<NodeDetail> {
+        if !self.session.has_addrs() || timeout.is_zero() {
+            return None;
+        }
+        let node_id = self.session.registration.node_id.clone();
+        let req = Frame::new(
+            VariableHeader::DescribeNode {
+                request_id: self.session.alloc_request_id(),
+                target: Some(node_id.clone()),
+            },
+            None,
+        );
+        match self
+            .session
+            .send_request_with_timeout(req, timeout, true)
+            .await
+        {
+            Ok((_client, resp, _addr)) => match resp.variable_header {
+                VariableHeader::DescribeNodeResp { mut nodes, .. } => nodes.pop(),
+                _ => None,
+            },
+            Err(_) => None,
+        }
     }
 
     /// Wait until all currently queued `ExtentUpdate`s have been sent to SM and

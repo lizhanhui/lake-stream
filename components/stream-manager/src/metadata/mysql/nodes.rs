@@ -46,7 +46,7 @@ impl MySqlMetadataBackend {
         // If another node_id previously owned this exact addr, mark that stale
         // registration Dead so addr -> Alive/Draining node mapping remains unique.
         sqlx::query(
-            "UPDATE node SET state = ? WHERE addr = ? AND node_id != ? AND state IN (?, ?)",
+            "UPDATE node SET state = ?, drain_mode = NULL WHERE addr = ? AND node_id != ? AND state IN (?, ?)",
         )
         .bind(NodeState::Dead.as_u8())
         .bind(addr)
@@ -60,14 +60,15 @@ impl MySqlMetadataBackend {
         })?;
 
         // NOTE: In MySQL `ON DUPLICATE KEY UPDATE`, assignments are evaluated left-to-right.
-        // `state` MUST appear before `incarnation_id` so the conditional compares against
-        // the previously persisted `incarnation_id`.
+        // `drain_mode` and `state` MUST appear before `incarnation_id` so the conditionals
+        // compare against the previously persisted `state` and `incarnation_id`.
         sqlx::query(
-            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, availability_zone, placement_group, incarnation_id) \
-             VALUES (?, ?, ?, NOW(3), ?, ?, ?, ?) \
+            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, drain_mode, availability_zone, placement_group, incarnation_id) \
+             VALUES (?, ?, ?, NOW(3), ?, NULL, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
              last_heartbeat = NOW(3), \
+             drain_mode = IF(state = ? AND incarnation_id != 0 AND incarnation_id = VALUES(incarnation_id), drain_mode, NULL), \
              state = IF(state = ? AND incarnation_id != 0 AND incarnation_id = VALUES(incarnation_id), state, VALUES(state)), \
              availability_zone = VALUES(availability_zone), \
              placement_group = VALUES(placement_group), \
@@ -80,6 +81,7 @@ impl MySqlMetadataBackend {
         .bind(availability_zone)
         .bind(placement_group)
         .bind(incarnation_id)
+        .bind(NodeState::Draining.as_u8())
         .bind(NodeState::Draining.as_u8())
         .execute(&self.pool)
         .await
@@ -184,7 +186,7 @@ impl MySqlMetadataBackend {
     /// Get all alive nodes (eligible for new placements; excludes `Draining` and `Dead`).
     pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group, \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group, \
                     incarnation_id \
              FROM node WHERE state = ?",
         )
@@ -198,13 +200,30 @@ impl MySqlMetadataBackend {
         Ok(rows.into_iter().map(Self::map_node_row).collect())
     }
 
+    /// Get all currently `Draining` nodes along with their persisted `drain_mode`.
+    pub async fn get_draining_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group, \
+                    incarnation_id \
+             FROM node WHERE state = ? ORDER BY node_id ASC",
+        )
+        .bind(NodeState::Draining.as_u8())
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_draining_nodes",
+        })?;
+
+        Ok(rows.into_iter().map(Self::map_node_row).collect())
+    }
+
     /// Get nodes whose last_heartbeat is older than 1.5x their declared interval
     /// using millisecond-accurate `NOW(3)` / `MICROSECOND` arithmetic.
     /// Includes both `Alive` and `Draining` nodes so a node that crashes or is
     /// forcefully reclaimed mid-drain transitions to `Dead`.
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group \
              FROM node \
              WHERE state IN (?, ?) \
              AND last_heartbeat < NOW(3) - INTERVAL (heartbeat_interval_ms * 1500) MICROSECOND",
@@ -222,7 +241,7 @@ impl MySqlMetadataBackend {
 
     /// Mark a node as dead.
     pub async fn mark_node_dead(&self, node_id: &str) -> Result<(), StorageError> {
-        sqlx::query("UPDATE node SET state = ? WHERE node_id = ?")
+        sqlx::query("UPDATE node SET state = ?, drain_mode = NULL WHERE node_id = ?")
             .bind(NodeState::Dead.as_u8())
             .bind(node_id)
             .execute(&self.pool)
@@ -237,7 +256,7 @@ impl MySqlMetadataBackend {
     /// `Alive` or `Draining` registration over historical `Dead` rows).
     pub async fn resolve_node(&self, target: &str) -> Result<Option<NodeRow>, StorageError> {
         let by_id = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group \
              FROM node WHERE node_id = ?",
         )
         .bind(target)
@@ -251,7 +270,7 @@ impl MySqlMetadataBackend {
         }
 
         let by_addr = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group \
              FROM node WHERE addr = ? \
              ORDER BY CASE WHEN state IN (?, ?) THEN 0 ELSE 1 END, last_heartbeat DESC",
         )
@@ -270,15 +289,27 @@ impl MySqlMetadataBackend {
                 let st = r.get::<i8, _>("state") as u8;
                 st == NodeState::Alive.as_u8() || st == NodeState::Draining.as_u8()
             })
-            .map(|r| NodeRow {
-                node_id: r.get("node_id"),
-                addr: r.get("addr"),
-                heartbeat_interval_ms: r.get("heartbeat_interval_ms"),
-                state: NodeState::from_u8(r.get::<i8, _>("state") as u8)
-                    .unwrap_or(NodeState::Unspecified),
-                availability_zone: r.get("availability_zone"),
-                placement_group: r.get("placement_group"),
-                incarnation_id: 0,
+            .map(|r| {
+                let state = NodeState::from_u8(r.get::<i8, _>("state") as u8)
+                    .unwrap_or(NodeState::Unspecified);
+                let drain_mode = if state == NodeState::Draining {
+                    r.try_get::<Option<u8>, _>("drain_mode")
+                        .ok()
+                        .flatten()
+                        .and_then(common::types::IsolateMode::from_u8)
+                } else {
+                    None
+                };
+                NodeRow {
+                    node_id: r.get("node_id"),
+                    addr: r.get("addr"),
+                    heartbeat_interval_ms: r.get("heartbeat_interval_ms"),
+                    state,
+                    drain_mode,
+                    availability_zone: r.get("availability_zone"),
+                    placement_group: r.get("placement_group"),
+                    incarnation_id: 0,
+                }
             })
             .collect();
         if live_matches.len() > 1 {
@@ -297,9 +328,14 @@ impl MySqlMetadataBackend {
         Ok(by_addr.into_iter().next().map(Self::map_node_row))
     }
 
-    /// Transition an `Alive` node to `Draining` (idempotent if already `Draining`).
+    /// Transition an `Alive` node to `Draining` with desired `mode` (idempotent if
+    /// already `Draining`, updating `drain_mode` to `mode`).
     /// Rejects `Dead` or unknown nodes with a clear error.
-    pub async fn mark_node_draining(&self, node_id: &str) -> Result<NodeRow, StorageError> {
+    pub async fn mark_node_draining(
+        &self,
+        node_id: &str,
+        mode: common::types::IsolateMode,
+    ) -> Result<NodeRow, StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "mark_node_draining acquire connection",
         })?;
@@ -308,7 +344,7 @@ impl MySqlMetadataBackend {
         })?;
 
         let row = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group \
              FROM node WHERE node_id = ? FOR UPDATE",
         )
         .bind(node_id)
@@ -326,9 +362,10 @@ impl MySqlMetadataBackend {
         };
         let mut node = Self::map_node_row(row);
         match node.state {
-            NodeState::Alive => {
-                sqlx::query("UPDATE node SET state = ? WHERE node_id = ?")
+            NodeState::Alive | NodeState::Draining => {
+                sqlx::query("UPDATE node SET state = ?, drain_mode = ? WHERE node_id = ?")
                     .bind(NodeState::Draining.as_u8())
+                    .bind(mode.as_u8())
                     .bind(node_id)
                     .execute(&mut *tx)
                     .await
@@ -336,8 +373,8 @@ impl MySqlMetadataBackend {
                         message: "mark_node_draining update",
                     })?;
                 node.state = NodeState::Draining;
+                node.drain_mode = Some(mode);
             }
-            NodeState::Draining => {}
             other => {
                 return Err(InternalSnafu {
                     message: format!(
@@ -370,7 +407,7 @@ impl MySqlMetadataBackend {
         })?;
 
         let row = sqlx::query(
-            "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group \
+            "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group \
              FROM node WHERE node_id = ? FOR UPDATE",
         )
         .bind(node_id)
@@ -412,15 +449,18 @@ impl MySqlMetadataBackend {
                     }
                     .build());
                 }
-                sqlx::query("UPDATE node SET state = ?, last_heartbeat = NOW(3) WHERE node_id = ?")
-                    .bind(NodeState::Alive.as_u8())
-                    .bind(node_id)
-                    .execute(&mut *tx)
-                    .await
-                    .context(DatabaseSnafu {
-                        message: "mark_node_alive_from_draining update",
-                    })?;
+                sqlx::query(
+                    "UPDATE node SET state = ?, drain_mode = NULL, last_heartbeat = NOW(3) WHERE node_id = ?",
+                )
+                .bind(NodeState::Alive.as_u8())
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "mark_node_alive_from_draining update",
+                })?;
                 node.state = NodeState::Alive;
+                node.drain_mode = None;
             }
             other => {
                 return Err(InternalSnafu {

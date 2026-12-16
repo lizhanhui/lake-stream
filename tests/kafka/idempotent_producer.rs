@@ -377,7 +377,15 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         .node_addr
         .clone();
     let iso = sm_cli.isolate_node(&old_primary_addr).await.unwrap();
-    assert!(iso.streams_sealed >= 1);
+    assert_eq!(iso.state, common::types::NodeState::Draining);
+    sm_cli
+        .wait_node_drained(
+            &iso.node_id,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
 
     let dup_after_en_failover = produce_one(
         &mut c1,

@@ -68,6 +68,8 @@ table NodeDetail {
     unflushed_immutable_s3_count: uint32 = 0;
     at_risk_immutable_s3_count: uint64 = 0;
     drain_safe: bool = false;
+    has_drain_mode: bool = false;
+    drain_mode: IsolateMode = Planned;
 }
 
 table ReplicaDetail {
@@ -701,18 +703,7 @@ table IsolateNode {
 
 table IsolateNodeResp {
     request_id: uint32;
-    node_id: string;
-    addr: string;
-    state: NodeState = Unspecified;
-    streams_sealed: uint32 = 0;
-    streams_failed: uint32 = 0;
-    remaining_active_extents: uint32 = 0;
-    unflushed_sealed_s3_extents: uint32 = 0;
-    at_risk_sealed_s3_extents: uint64 = 0;
-    drain_safe: bool = false;
-    streams_skipped: uint32 = 0;
-    streams_degraded: uint32 = 0;
-    streams_sealed_only: uint32 = 0;
+    node: NodeDetail;
 }
 
 table IsolateNodeRespError {

@@ -74,7 +74,9 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     // Extent(1) is unflushed Sealed S3 on (n-1, n-2): marking n-1 Draining must
     // cause n-2 to report at_risk=1 / drain_safe=false and cluster drain safety
     // (exclude=None) to report unsafe.
-    meta.mark_node_draining("n-1").await.unwrap();
+    meta.mark_node_draining("n-1", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     let cluster_safety = meta.get_cluster_drain_safety(None).await.unwrap();
     assert_eq!(
         cluster_safety.at_risk_sealed_s3_extents, 1,

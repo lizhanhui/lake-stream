@@ -69,7 +69,7 @@ impl StreamManagerStore {
                     .lock()
                     .insert(node_id.to_string(), addr.to_string());
                 self.clear_addr_suspect(addr);
-                self.heartbeat_wake.notify_one();
+                self.controller_wake.notify_one();
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -165,7 +165,7 @@ impl StreamManagerStore {
 
         match self.store.mark_node_dead(node_id).await {
             Ok(()) => {
-                self.heartbeat_wake.notify_one();
+                self.controller_wake.notify_one();
                 info!("ExtentNode disconnected: node_id={node_id}");
                 Frame::new(VariableHeader::DisconnectAck { request_id }, None)
             }

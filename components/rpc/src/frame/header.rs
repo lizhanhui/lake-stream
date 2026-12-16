@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use common::types::{
     EntrySequence, Epoch, EpochTransitionInfo, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy,
-    ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode, IsolateNodeResult,
-    NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
+    ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode, NodeDetail, NodeMetrics,
+    Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -595,7 +595,7 @@ pub enum VariableHeader {
     },
     IsolateNodeResp {
         request_id: u32,
-        result: IsolateNodeResult,
+        node: NodeDetail,
     },
     IsolateNodeRespError {
         request_id: u32,

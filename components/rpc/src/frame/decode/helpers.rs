@@ -82,6 +82,9 @@ pub(super) fn from_fb_node_detail(n: fb::NodeDetail<'_>) -> NodeDetail {
         node_id: n.node_id().unwrap_or_default().to_string(),
         addr: n.addr().unwrap_or_default().to_string(),
         state: from_fb_node_state(n.state()),
+        drain_mode: n
+            .has_drain_mode()
+            .then(|| from_fb_isolate_mode(n.drain_mode())),
         availability_zone: n.availability_zone().unwrap_or_default().to_string(),
         placement_group: n.placement_group().unwrap_or_default().to_string(),
         incarnation_id: n.incarnation_id(),

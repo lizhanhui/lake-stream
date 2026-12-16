@@ -62,6 +62,7 @@ CREATE TABLE node (
     heartbeat_interval_ms INT NOT NULL DEFAULT 5000,
     last_heartbeat        DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     state                 TINYINT NOT NULL DEFAULT 1,
+    drain_mode            TINYINT UNSIGNED NULL DEFAULT NULL,
     availability_zone     VARCHAR(128) NOT NULL DEFAULT '',
     placement_group       VARCHAR(128) NOT NULL DEFAULT '',
     incarnation_id        BIGINT UNSIGNED NOT NULL DEFAULT 0,

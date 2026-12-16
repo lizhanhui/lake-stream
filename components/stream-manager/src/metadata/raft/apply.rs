@@ -939,7 +939,9 @@ fn dispatch_command(
             let cmd = stamped
                 .payload_as_cmd_mark_node_draining()
                 .ok_or("missing CmdMarkNodeDraining")?;
-            apply_mark_node_draining(ctx, cmd.node_id().unwrap_or_default())
+            let mode = common::types::IsolateMode::from_u8(cmd.mode())
+                .unwrap_or(common::types::IsolateMode::Planned);
+            apply_mark_node_draining(ctx, cmd.node_id().unwrap_or_default(), mode)
         }
         fb::RaftCommandPayload::CmdMarkNodeAliveFromDraining => {
             let cmd = stamped
@@ -1362,24 +1364,24 @@ fn apply_register_node(
         {
             let prev = peer.state;
             peer.state = NodeState::Dead;
+            peer.drain_mode = None;
             ctx.put_node(Some(prev), &peer);
         }
     }
 
     let existing = ctx.get_node(node_id)?;
-    let (old_state, new_state) = match &existing {
+    let (old_state, new_state, drain_mode) = match &existing {
         Some(prev) => {
             let preserved_draining = prev.state == NodeState::Draining
                 && prev.incarnation_id != 0
                 && prev.incarnation_id == inc;
-            let st = if preserved_draining {
-                NodeState::Draining
+            if preserved_draining {
+                (Some(prev.state), NodeState::Draining, prev.drain_mode)
             } else {
-                NodeState::Alive
-            };
-            (Some(prev.state), st)
+                (Some(prev.state), NodeState::Alive, None)
+            }
         }
-        None => (None, NodeState::Alive),
+        None => (None, NodeState::Alive, None),
     };
 
     let node = NodeRecord {
@@ -1388,6 +1390,7 @@ fn apply_register_node(
         heartbeat_interval_ms: cmd.heartbeat_interval_ms() as i32,
         last_heartbeat_ms: ctx.now_ms,
         state: new_state,
+        drain_mode,
         availability_zone: az.to_string(),
         placement_group: pg.to_string(),
         incarnation_id: inc,
@@ -1467,28 +1470,32 @@ fn apply_mark_node_dead(ctx: &mut ApplyCtx<'_>, node_id: &str) -> Result<RaftRes
     if let Some(mut node) = ctx.get_node(node_id)? {
         let prev = node.state;
         node.state = NodeState::Dead;
+        node.drain_mode = None;
         ctx.put_node(Some(prev), &node);
     }
     Ok(RaftResponse::Unit)
 }
 
-fn apply_mark_node_draining(ctx: &mut ApplyCtx<'_>, node_id: &str) -> Result<RaftResponse, String> {
+fn apply_mark_node_draining(
+    ctx: &mut ApplyCtx<'_>,
+    node_id: &str,
+    mode: common::types::IsolateMode,
+) -> Result<RaftResponse, String> {
     let Some(mut node) = ctx.get_node(node_id)? else {
         return Ok(RaftResponse::ErrInternal(format!(
             "extent node '{node_id}' not found"
         )));
     };
     match node.state {
-        NodeState::Alive => {
+        NodeState::Alive | NodeState::Draining => {
+            let prev = node.state;
             node.state = NodeState::Draining;
-            ctx.put_node(Some(NodeState::Alive), &node);
+            node.drain_mode = Some(mode);
+            ctx.put_node(Some(prev), &node);
             Ok(RaftResponse::Node(Box::new(NodeRowWire::from(
                 node.to_node_row(),
             ))))
         }
-        NodeState::Draining => Ok(RaftResponse::Node(Box::new(NodeRowWire::from(
-            node.to_node_row(),
-        )))),
         other => Ok(RaftResponse::ErrInternal(format!(
             "cannot isolate node '{node_id}' in state {other} (expected Alive or Draining)"
         ))),
@@ -1521,6 +1528,7 @@ fn apply_mark_node_alive_from_draining(
                 )));
             }
             node.state = NodeState::Alive;
+            node.drain_mode = None;
             node.last_heartbeat_ms = ctx.now_ms;
             ctx.put_node(Some(NodeState::Draining), &node);
             Ok(RaftResponse::Node(Box::new(NodeRowWire::from(

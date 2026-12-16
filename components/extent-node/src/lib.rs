@@ -568,35 +568,46 @@ impl ExtentNode {
     /// 8. Tear down downstream secondary connections and OTLP metrics.
     pub async fn stop(mut self) {
         info!("ExtentNode stopping...");
-        // 1. Self-isolate via StreamManager while TCP server is still accepting
-        //    SealExtentNodePrepare / SealExtentNodeCommit RPCs. Because SM bounds
-        //    each IsolateNode RPC pass to 5s on dense nodes, loop until all evacuable
-        //    active streams have moved or `shutdown_isolate_timeout` expires.
+        // 1. Declaratively self-isolate (`Draining(Panic)`) via StreamManager while
+        //    TCP ingress is still serving SealExtentNodePrepare / SealExtentNodeCommit
+        //    RPCs, then watch `DescribeNode` until `NodeController` finishes evacuating
+        //    or sealing all active streams (or `shutdown_isolate_timeout` expires).
         let isolate_deadline = Instant::now() + self.shutdown_isolate_timeout;
         if !self.shutdown_isolate_timeout.is_zero() {
-            let mut pass = 0usize;
-            loop {
-                let remaining = isolate_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                // After Pass 1, require at least 4s remaining (> SM's 3s batch-start
-                // cutoff) before starting another pass so Pass 2 never times out
-                // client-side while SM is still mutating streams (P2-2).
-                if pass > 0 && remaining < Duration::from_secs(4) {
-                    break;
-                }
-                pass += 1;
-                let rpc_budget = remaining.min(Duration::from_secs(8));
-                match self.stream_manager_client.isolate_self(rpc_budget).await {
-                    Some(res) => {
-                        if res.remaining_active_extents == 0
-                            || (res.streams_sealed == 0 && res.streams_sealed_only == 0)
-                        {
+            let remaining = isolate_deadline.saturating_duration_since(Instant::now());
+            if let Some(initial) = self
+                .stream_manager_client
+                .isolate_self(remaining.min(Duration::from_secs(3)))
+                .await
+            {
+                let needs_drain = |n: &common::types::NodeDetail| {
+                    n.state == common::types::NodeState::Draining
+                        && (n.active_primary_count > 0
+                            || (n.active_secondary_count > 0 && !n.drain_safe))
+                };
+                if needs_drain(&initial) && !self.store.stream_epochs().is_empty() {
+                    let mut delay = Duration::from_millis(20);
+                    loop {
+                        let now = Instant::now();
+                        if now >= isolate_deadline || self.store.stream_epochs().is_empty() {
                             break;
                         }
+                        tokio::time::sleep(delay.min(isolate_deadline - now)).await;
+                        delay = (delay * 2).min(Duration::from_millis(100));
+                        let rem = isolate_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match self
+                            .stream_manager_client
+                            .describe_self(rem.min(Duration::from_secs(2)))
+                            .await
+                        {
+                            Some(detail) if !needs_drain(&detail) => break,
+                            Some(_) => {}
+                            None => break,
+                        }
                     }
-                    None => break,
                 }
             }
         }

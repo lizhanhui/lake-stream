@@ -72,6 +72,8 @@ pub struct NodeRowWire {
     pub addr: String,
     pub heartbeat_interval_ms: i32,
     pub state: u8,
+    #[serde(default)]
+    pub drain_mode: Option<u8>,
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
@@ -84,6 +86,7 @@ impl From<NodeRow> for NodeRowWire {
             addr: n.addr,
             heartbeat_interval_ms: n.heartbeat_interval_ms,
             state: n.state.as_u8(),
+            drain_mode: n.drain_mode.map(|m| m.as_u8()),
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
@@ -98,6 +101,7 @@ impl From<NodeRowWire> for NodeRow {
             addr: n.addr,
             heartbeat_interval_ms: n.heartbeat_interval_ms,
             state: NodeState::from_u8(n.state).unwrap_or(NodeState::Unspecified),
+            drain_mode: n.drain_mode.and_then(common::types::IsolateMode::from_u8),
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
@@ -695,12 +699,19 @@ pub fn build_cmd_mark_node_dead(now_ms: u64, node_id: &str) -> RaftCommandData {
     )
 }
 
-pub fn build_cmd_mark_node_draining(now_ms: u64, node_id: &str) -> RaftCommandData {
+pub fn build_cmd_mark_node_draining(
+    now_ms: u64,
+    node_id: &str,
+    mode: common::types::IsolateMode,
+) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(96);
     let nid = b.create_string(node_id);
     let cmd = fb::CmdMarkNodeDraining::create(
         &mut b,
-        &fb::CmdMarkNodeDrainingArgs { node_id: Some(nid) },
+        &fb::CmdMarkNodeDrainingArgs {
+            node_id: Some(nid),
+            mode: mode.as_u8(),
+        },
     );
     finish_stamped(
         b,

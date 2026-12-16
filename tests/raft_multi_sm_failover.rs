@@ -264,11 +264,23 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         .await
         .expect("IsolateNode via Follower SM");
     assert_eq!(iso.node_id, target_node);
+    assert_eq!(iso.state, common::types::NodeState::Draining);
+    assert_eq!(iso.drain_mode, Some(common::types::IsolateMode::Planned));
+    follower_client
+        .wait_node_drained(
+            &target_node,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("NodeController must drain isolated node");
     let uniso = follower_client
         .unisolate_node(&target_node)
         .await
         .expect("UnisolateNode via Follower SM");
     assert_eq!(uniso.node_id, target_node);
+    assert_eq!(uniso.state, common::types::NodeState::Alive);
+    assert_eq!(uniso.drain_mode, None);
 
     // Verify Follower HTTP `/readyz`, `/metrics`, and `/cluster/drain-safe`.
     let follower_health = sms[follower_a_idx].1.health_addr().unwrap();
