@@ -1,16 +1,14 @@
 use bytes::Bytes;
 use common::errors::StorageError;
 use common::types::{
-    EntrySequence, Epoch, ExtentId, ExtentProgressEntry, IsolateNodeResult, Offset, StreamConfig,
-    StreamId,
+    EntrySequence, Epoch, ExtentId, ExtentProgressEntry, Offset, StreamConfig, StreamId,
 };
 
 use super::helpers::{
     from_fb_bytes, from_fb_epoch_transitions, from_fb_error_code, from_fb_extent_infos,
     from_fb_extent_summaries, from_fb_heal_replica_action, from_fb_isolate_mode,
-    from_fb_node_detail, from_fb_node_details, from_fb_node_metrics, from_fb_node_state,
-    from_fb_policy, from_fb_sequences, from_fb_storage_class, from_fb_timestamp_type,
-    missing_table,
+    from_fb_node_detail, from_fb_node_details, from_fb_node_metrics, from_fb_policy,
+    from_fb_sequences, from_fb_storage_class, from_fb_timestamp_type, missing_table,
 };
 use crate::fb::lake_stream::rpc as fb;
 use crate::frame::VariableHeader;
@@ -540,22 +538,10 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
         }
         fb::Message::IsolateNodeResp => {
             let m = meta.message_as_isolate_node_resp().ok_or_else(missing)?;
+            let node = m.node().ok_or_else(missing)?;
             VariableHeader::IsolateNodeResp {
                 request_id: m.request_id(),
-                result: IsolateNodeResult {
-                    node_id: m.node_id().unwrap_or_default().to_string(),
-                    addr: m.addr().unwrap_or_default().to_string(),
-                    state: from_fb_node_state(m.state()),
-                    streams_sealed: m.streams_sealed(),
-                    streams_failed: m.streams_failed(),
-                    streams_skipped: m.streams_skipped(),
-                    streams_degraded: m.streams_degraded(),
-                    streams_sealed_only: m.streams_sealed_only(),
-                    remaining_active_extents: m.remaining_active_extents(),
-                    unflushed_sealed_s3_extents: m.unflushed_sealed_s3_extents(),
-                    at_risk_sealed_s3_extents: m.at_risk_sealed_s3_extents(),
-                    drain_safe: m.drain_safe(),
-                },
+                node: from_fb_node_detail(node),
             }
         }
         fb::Message::IsolateNodeRespError => {

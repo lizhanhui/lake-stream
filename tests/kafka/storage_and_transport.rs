@@ -845,7 +845,15 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         .node_addr
         .clone();
     let iso = sm_cli.isolate_node(&old_primary_addr).await.unwrap();
-    assert_eq!(iso.streams_sealed, 1);
+    assert_eq!(iso.state, common::types::NodeState::Draining);
+    sm_cli
+        .wait_node_drained(
+            &iso.node_id,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
 
     // 3. Produce offsets 5..10 via Broker 2 (so Broker 1's cache is completely untouched!).
     for i in 5..10 {

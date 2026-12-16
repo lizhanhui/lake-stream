@@ -1,5 +1,5 @@
 pub mod allocator;
-pub mod heartbeat_checker;
+pub mod controller;
 mod isolate;
 pub mod metadata;
 pub mod metrics;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::heartbeat_checker::{MetadataGcConfig, run_heartbeat_checker};
+use crate::controller::{MetadataGcConfig, run_controller};
 use crate::metadata::MetadataStore;
 use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::types::SmPeerNode;
@@ -273,11 +273,10 @@ impl StreamManager {
             Arc::clone(stream_manager_store.metrics()),
         );
 
-        // 8. Start heartbeat checker & leadership monitor (runs async
-        //    `reconcile_on_startup`, failover, and retention GC on the Leader).
-        let heartbeat_sm_store = Arc::clone(&stream_manager_store);
-        let heartbeat_check_interval =
-            Duration::from_millis(config.heartbeat_check_interval_ms as u64);
+        // 8. Start Kubernetes-style SM controller & leadership monitor (runs async
+        //    `reconcile_on_startup`, NodeController, StreamController, and GcController).
+        let controller_sm_store = Arc::clone(&stream_manager_store);
+        let controller_interval = Duration::from_millis(config.heartbeat_check_interval_ms as u64);
         let lease_duration_secs = config.leadership_lease_duration_secs;
         let flush_staleness_threshold_ms = config.flush_staleness_threshold_ms;
         let gc_config = MetadataGcConfig {
@@ -285,20 +284,20 @@ impl StreamManager {
             interval: Duration::from_secs(config.metadata_gc_interval_secs.max(1)),
             batch_size: config.metadata_gc_batch_size,
         };
-        let heartbeat_shutdown = shutdown_tx.subscribe();
-        let hb_peer_addr = peer_advertise_addr;
-        let hb_leader_lease = leader_lease;
+        let controller_shutdown = shutdown_tx.subscribe();
+        let ctrl_peer_addr = peer_advertise_addr;
+        let ctrl_leader_lease = leader_lease;
         task_handles.push(tokio::spawn(async move {
-            run_heartbeat_checker(
-                heartbeat_sm_store,
+            run_controller(
+                controller_sm_store,
                 node_id,
-                hb_peer_addr,
-                hb_leader_lease,
-                heartbeat_check_interval,
+                ctrl_peer_addr,
+                ctrl_leader_lease,
+                controller_interval,
                 lease_duration_secs,
                 flush_staleness_threshold_ms,
                 gc_config,
-                heartbeat_shutdown,
+                controller_shutdown,
             )
             .await;
         }));

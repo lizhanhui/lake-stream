@@ -422,6 +422,13 @@ impl MetadataStore {
         }
     }
 
+    pub async fn get_draining_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_draining_nodes().await,
+            MetadataBackend::Raft(r) => r.get_draining_nodes().await,
+        }
+    }
+
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => m.get_expired_nodes().await,
@@ -443,10 +450,14 @@ impl MetadataStore {
         }
     }
 
-    pub async fn mark_node_draining(&self, node_id: &str) -> Result<NodeRow, StorageError> {
+    pub async fn mark_node_draining(
+        &self,
+        node_id: &str,
+        mode: common::types::IsolateMode,
+    ) -> Result<NodeRow, StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => m.mark_node_draining(node_id).await,
-            MetadataBackend::Raft(r) => r.mark_node_draining(node_id).await,
+            MetadataBackend::MySql(m) => m.mark_node_draining(node_id, mode).await,
+            MetadataBackend::Raft(r) => r.mark_node_draining(node_id, mode).await,
         }
     }
 

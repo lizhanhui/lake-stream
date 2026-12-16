@@ -301,13 +301,14 @@ fn lookup_timestamp_and_seek_timestamp_round_trip() {
 
 #[test]
 fn roundtrip_node_management_frames() {
-    use common::types::{IsolateNodeResult, NodeDetail, NodeMetrics, NodeState};
+    use common::types::{IsolateMode, NodeDetail, NodeMetrics, NodeState};
 
     let mut buf = BytesMut::new();
     let sample_node = NodeDetail {
         node_id: "en-1".to_string(),
         addr: "10.0.0.1:9801".to_string(),
         state: NodeState::Draining,
+        drain_mode: Some(IsolateMode::Panic),
         availability_zone: "az-a".to_string(),
         placement_group: "rack-1".to_string(),
         incarnation_id: 987_654_321,
@@ -441,20 +442,7 @@ fn roundtrip_node_management_frames() {
     let iso_resp = Frame::new(
         VariableHeader::IsolateNodeResp {
             request_id: 702,
-            result: IsolateNodeResult {
-                node_id: "en-1".to_string(),
-                addr: "10.0.0.1:9801".to_string(),
-                state: NodeState::Draining,
-                streams_sealed: 5,
-                streams_failed: 0,
-                streams_skipped: 1,
-                streams_degraded: 2,
-                streams_sealed_only: 1,
-                remaining_active_extents: 0,
-                unflushed_sealed_s3_extents: 2,
-                at_risk_sealed_s3_extents: 1,
-                drain_safe: false,
-            },
+            node: sample_node.clone(),
         },
         None,
     );
@@ -478,6 +466,7 @@ fn roundtrip_node_management_frames() {
 
     let mut alive_node = sample_node;
     alive_node.state = NodeState::Alive;
+    alive_node.drain_mode = None;
     alive_node.metrics = None;
     let uniso_resp = Frame::new(
         VariableHeader::UnisolateNodeResp {

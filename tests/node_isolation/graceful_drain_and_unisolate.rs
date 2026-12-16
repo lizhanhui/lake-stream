@@ -139,11 +139,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     // 1. Isolate the Primary of the RF=3 stream by address (3 Alive peers remain -> full RF=3).
     let iso_res = sm_client.isolate_node(&primary_rf3_addr).await.unwrap();
     assert_eq!(iso_res.state, NodeState::Draining);
-    assert!(iso_res.streams_sealed >= 1);
-    assert_eq!(iso_res.streams_failed, 0);
-    assert_eq!(iso_res.streams_skipped, 0);
-    assert_eq!(iso_res.streams_degraded, 0);
-    assert_eq!(iso_res.remaining_active_extents, 0);
+    assert_eq!(
+        iso_res.drain_mode,
+        Some(common::types::IsolateMode::Planned)
+    );
     wait_node_drained(&sm_client, &iso_res.node_id, Duration::from_secs(15)).await;
 
     let rf3_extents = sm_client.describe_stream(s_rf3, 0).await.unwrap();
@@ -176,10 +175,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         .clone();
     let iso_sec = sm_client.isolate_node(&secondary_addr).await.unwrap();
     assert_eq!(iso_sec.state, NodeState::Draining);
-    assert_eq!(iso_sec.streams_failed, 0);
-    assert_eq!(iso_sec.streams_skipped, 1);
-    assert_eq!(iso_sec.streams_degraded, 0);
-    assert_eq!(iso_sec.remaining_active_extents, 1);
+    assert_eq!(
+        iso_sec.drain_mode,
+        Some(common::types::IsolateMode::Planned)
+    );
     // Wait briefly in case `secondary_addr` also hosted `s_rf1` and is finishing
     // its Primary S3 flush; `s_rf3` stays at `active_secondary_count == 1` yet
     // `drain_safe` becomes `true`!
@@ -216,14 +215,17 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         .clone();
     let iso_pri2 = sm_client.isolate_node(&current_primary_addr).await.unwrap();
     assert_eq!(iso_pri2.state, NodeState::Draining);
-    assert_eq!(iso_pri2.streams_failed, 0);
-    assert_eq!(iso_pri2.streams_skipped, 0);
-    assert!(
-        iso_pri2.streams_degraded >= 1,
-        "expected streams_degraded >= 1 when evacuating RF=3 Primary to 2 replicas: {iso_pri2:?}"
+    assert_eq!(
+        iso_pri2.drain_mode,
+        Some(common::types::IsolateMode::Planned)
     );
-    assert_eq!(iso_pri2.remaining_active_extents, 0);
     wait_node_drained(&sm_client, &iso_pri2.node_id, Duration::from_secs(15)).await;
+    let degraded_rf3 = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+    assert_eq!(
+        degraded_rf3[0].replicas.len(),
+        2,
+        "expected RF=3 stream to degrade to 2 replicas when evacuating Primary with 2 Alive nodes: {degraded_rf3:?}"
+    );
 
     let before_reexpand = rf3_written.load(Ordering::Acquire);
     wait_counter_at_least(&rf3_written, before_reexpand + 5, Duration::from_secs(5)).await;
@@ -402,7 +404,9 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
         .node_id
         .clone();
 
-    meta.mark_node_draining(&victim_id).await.unwrap();
+    meta.mark_node_draining(&victim_id, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     victim_node.kill();
 
     // Poll until Draining -> Dead AND the initial extent reaches Flushed via DR FlushExtent.
@@ -488,7 +492,9 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     let primary_id = sm_client.describe_node(Some(&primary_addr)).await.unwrap()[0]
         .node_id
         .clone();
-    meta.mark_node_draining(&primary_id).await.unwrap();
+    meta.mark_node_draining(&primary_id, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -757,7 +763,9 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
     meta.register_node_with_incarnation("conflict-old", "10.99.0.1:9801", 5000, "", "", 101)
         .await
         .unwrap();
-    meta.mark_node_draining("conflict-old").await.unwrap();
+    meta.mark_node_draining("conflict-old", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     meta.register_node_with_incarnation("conflict-new", "10.99.0.1:9801", 5000, "", "", 202)
         .await
         .unwrap();

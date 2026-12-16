@@ -4,7 +4,7 @@ use flatbuffers::FlatBufferBuilder;
 use super::helpers::{
     EncodedMessage, build_fb_epoch_transitions, build_fb_extent_infos, build_fb_node_detail,
     build_fb_node_details, checked_str, to_fb_error_code, to_fb_heal_replica_action,
-    to_fb_isolate_mode, to_fb_node_state,
+    to_fb_isolate_mode,
 };
 use crate::fb::lake_stream::rpc as fb;
 use crate::frame::VariableHeader;
@@ -361,27 +361,15 @@ pub(super) fn encode<'a>(
                 .as_union_value(),
             )
         }
-        VariableHeader::IsolateNodeResp { request_id, result } => {
-            let node_id_off = fbb.create_string(&result.node_id);
-            let addr_off = fbb.create_string(&result.addr);
+        VariableHeader::IsolateNodeResp { request_id, node } => {
+            let node_off = build_fb_node_detail(fbb, node);
             (
                 fb::Message::IsolateNodeResp,
                 fb::IsolateNodeResp::create(
                     fbb,
                     &fb::IsolateNodeRespArgs {
                         request_id: *request_id,
-                        node_id: Some(node_id_off),
-                        addr: Some(addr_off),
-                        state: to_fb_node_state(result.state),
-                        streams_sealed: result.streams_sealed,
-                        streams_failed: result.streams_failed,
-                        remaining_active_extents: result.remaining_active_extents,
-                        unflushed_sealed_s3_extents: result.unflushed_sealed_s3_extents,
-                        at_risk_sealed_s3_extents: result.at_risk_sealed_s3_extents,
-                        drain_safe: result.drain_safe,
-                        streams_skipped: result.streams_skipped,
-                        streams_degraded: result.streams_degraded,
-                        streams_sealed_only: result.streams_sealed_only,
+                        node: Some(node_off),
                     },
                 )
                 .as_union_value(),

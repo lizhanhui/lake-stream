@@ -149,7 +149,7 @@ impl StreamManagerStore {
             .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
 
         let current_epoch = ctx.current_epoch;
-        if current_epoch == Epoch(0) {
+        if current_epoch == Epoch(0) && ctx.active_extent.is_none() {
             if expected_epoch.0 > 0 {
                 return Err(common::errors::EpochStaleSnafu {
                     stream_id,

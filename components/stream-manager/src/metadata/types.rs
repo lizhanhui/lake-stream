@@ -428,6 +428,7 @@ pub struct NodeRow {
     pub addr: String,
     pub heartbeat_interval_ms: i32,
     pub state: NodeState,
+    pub drain_mode: Option<common::types::IsolateMode>,
     pub availability_zone: String,
     pub placement_group: String,
     /// Current registration incarnation (populated by `get_alive_nodes`, 0 otherwise).

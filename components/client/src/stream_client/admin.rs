@@ -2,7 +2,7 @@ use bytes::Bytes;
 use common::errors::{InternalSnafu, InvalidFrameSnafu, StorageError};
 use common::types::{
     Epoch, EpochTransitionInfo, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode,
-    IsolateNodeResult, NodeDetail, NodeMetrics, Offset, Opcode, StorageClass, StreamId,
+    NodeDetail, NodeMetrics, NodeState, Offset, Opcode, StorageClass, StreamId,
 };
 use rpc::frame::{Frame, VariableHeader};
 
@@ -350,20 +350,23 @@ impl StreamClient {
         }
     }
 
-    /// Isolate an ExtentNode (`Alive -> Draining`) in `IsolateMode::Planned` mode.
-    pub async fn isolate_node(&self, target: &str) -> Result<IsolateNodeResult, StorageError> {
+    /// Declaratively isolate an ExtentNode (`Alive -> Draining`) in `IsolateMode::Planned` mode.
+    pub async fn isolate_node(&self, target: &str) -> Result<NodeDetail, StorageError> {
         self.isolate_node_with_mode(target, IsolateMode::Planned)
             .await
     }
 
-    /// Isolate an ExtentNode (`Alive -> Draining`) with an explicit [`IsolateMode`]
+    /// Declaratively isolate an ExtentNode (`Alive -> Draining`) with an explicit [`IsolateMode`]
     /// (`Planned` for rolling upgrades / maintenance, or `Panic` for Spot reclaim /
     /// emergency drains with `SealedOnly` durability safety nets and peer S3 offload).
+    ///
+    /// Persists the desired `Draining` state + `drain_mode` on StreamManager, wakes
+    /// `NodeController`, and returns the node's current [`NodeDetail`] immediately.
     pub async fn isolate_node_with_mode(
         &self,
         target: &str,
         mode: IsolateMode,
-    ) -> Result<IsolateNodeResult, StorageError> {
+    ) -> Result<NodeDetail, StorageError> {
         let req = Frame::new(
             VariableHeader::IsolateNode {
                 request_id: self.alloc_request_id(),
@@ -375,11 +378,76 @@ impl StreamClient {
         let resp = self.send_request(req).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
-            VariableHeader::IsolateNodeResp { result, .. } => Ok(result),
+            VariableHeader::IsolateNodeResp { node, .. } => Ok(node),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected IsolateNodeResp, got {:?}", other.opcode()),
             }
             .build()),
+        }
+    }
+
+    /// Poll `DescribeNode` until `target` finishes draining
+    /// (`state == Draining && active_primary_count == 0 && drain_safe`).
+    ///
+    /// Fails immediately if the node transitions to `Dead` or returns to `Alive`
+    /// before draining completes, or if `timeout` elapses.
+    pub async fn wait_node_drained(
+        &self,
+        target: &str,
+        timeout: std::time::Duration,
+        poll_interval: std::time::Duration,
+    ) -> Result<NodeDetail, StorageError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let step = poll_interval.max(std::time::Duration::from_millis(20));
+        loop {
+            let mut nodes = self.describe_node(Some(target)).await?;
+            let node = nodes.pop().ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("extent node '{target}' not found while waiting for drain"),
+                }
+                .build()
+            })?;
+            match node.state {
+                NodeState::Draining if node.active_primary_count == 0 && node.drain_safe => {
+                    return Ok(node);
+                }
+                NodeState::Dead => {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "node '{}' transitioned to Dead before drain completed (at_risk_sealed_s3={})",
+                            node.node_id, node.at_risk_immutable_s3_count
+                        ),
+                    }
+                    .build());
+                }
+                NodeState::Alive => {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "node '{}' returned to Alive before drain completed",
+                            node.node_id
+                        ),
+                    }
+                    .build());
+                }
+                _ => {}
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "timed out waiting for node '{}' to finish draining after {}ms \
+                         (active_primaries={}, active_secondaries={}, unflushed_s3={}, drain_safe={})",
+                        node.node_id,
+                        timeout.as_millis(),
+                        node.active_primary_count,
+                        node.active_secondary_count,
+                        node.unflushed_immutable_s3_count,
+                        node.drain_safe,
+                    ),
+                }
+                .build());
+            }
+            tokio::time::sleep(step.min(deadline - now)).await;
         }
     }
 

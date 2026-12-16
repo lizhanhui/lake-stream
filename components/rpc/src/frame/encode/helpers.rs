@@ -108,6 +108,8 @@ pub(super) fn build_fb_node_detail<'a>(
             unflushed_immutable_s3_count: node.unflushed_immutable_s3_count,
             at_risk_immutable_s3_count: node.at_risk_immutable_s3_count,
             drain_safe: node.drain_safe,
+            has_drain_mode: node.drain_mode.is_some(),
+            drain_mode: to_fb_isolate_mode(node.drain_mode.unwrap_or_default()),
         },
     )
 }

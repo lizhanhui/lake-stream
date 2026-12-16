@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::StreamClient;
 use common::errors::StorageError;
 use common::types::{
-    EpochTransitionInfo, ExtentId, ExtentInfo, ExtentState, IsolateMode, IsolateNodeResult,
-    NodeDetail, NodeState, StreamId,
+    EpochTransitionInfo, ExtentId, ExtentInfo, ExtentState, IsolateMode, NodeDetail, NodeState,
+    StreamId,
 };
 use protocol_kafka::admin_client::KafkaAdminClient;
 use serde::Serialize;
@@ -342,7 +342,7 @@ struct StreamDescribeJson {
 
 #[derive(Serialize)]
 struct IsolateWaitJson {
-    isolate: IsolateNodeResult,
+    isolate: NodeDetail,
     final_node: Option<NodeDetail>,
     drained: bool,
 }
@@ -492,6 +492,12 @@ fn print_node_detail(n: &NodeDetail) {
     println!("Address:               {}", n.addr);
     println!("State:                 {}", n.state);
     println!(
+        "Drain Mode:            {}",
+        n.drain_mode
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    println!(
         "Availability Zone:     {}",
         if n.availability_zone.is_empty() {
             "-"
@@ -518,6 +524,12 @@ fn print_node_detail(n: &NodeDetail) {
     println!("Unflushed Sealed S3:   {}", n.unflushed_immutable_s3_count);
     println!("At-Risk Sealed S3:     {}", n.at_risk_immutable_s3_count);
     println!("Drain Safe:            {}", n.drain_safe);
+    if n.state == NodeState::Draining && n.drain_safe && n.active_secondary_count > 0 {
+        println!(
+            "Note:                  {} quorum-safe RF>=3 secondary extent(s) kept intact for 0-bump drain",
+            n.active_secondary_count
+        );
+    }
     if let Some(m) = n.metrics {
         println!(
             "Memory (Free / Total): {} / {}",
@@ -699,36 +711,6 @@ fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
         })
         .collect();
     print_table(&headers, &rows);
-}
-
-fn print_isolate_result(res: &IsolateNodeResult) {
-    println!("Node ID:                    {}", res.node_id);
-    println!("Address:                    {}", res.addr);
-    println!("State:                      {}", res.state);
-    println!("Streams Sealed:             {}", res.streams_sealed);
-    println!("Streams Sealed-Only:        {}", res.streams_sealed_only);
-    println!("Streams Degraded:           {}", res.streams_degraded);
-    println!("Streams Skipped:            {}", res.streams_skipped);
-    println!("Streams Failed:             {}", res.streams_failed);
-    println!(
-        "Remaining Active Extents:   {}",
-        res.remaining_active_extents
-    );
-    println!(
-        "Unflushed Sealed S3:        {}",
-        res.unflushed_sealed_s3_extents
-    );
-    println!(
-        "At-Risk Sealed S3:          {}",
-        res.at_risk_sealed_s3_extents
-    );
-    println!("Drain Safe:                 {}", res.drain_safe);
-    if res.drain_safe && res.remaining_active_extents > 0 {
-        println!(
-            "Note:                       {} quorum-safe RF>=3 secondary extent(s) kept intact for 0-bump drain",
-            res.remaining_active_extents
-        );
-    }
 }
 
 async fn resolve_stream_and_describe(
@@ -943,7 +925,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                             serde_json::to_string_pretty(&isolate_res).map_err(|e| e.to_string())?
                         );
                     }
-                    OutputFormat::Table => print_isolate_result(&isolate_res),
+                    OutputFormat::Table => print_node_detail(&isolate_res),
                 }
                 return Ok(());
             }
@@ -995,27 +977,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                     let done = is_node_fully_drained(&node);
                     if !done {
                         eprintln!(
-                            "waiting for {} ({}): state={} active_primaries={} active_secondaries={} unflushed_sealed_s3={} at_risk={} drain_safe={}",
+                            "waiting for {} ({}): state={} drain_mode={} active_primaries={} active_secondaries={} unflushed_sealed_s3={} at_risk={} drain_safe={}",
                             node.node_id,
                             node.addr,
                             node.state,
+                            node.drain_mode
+                                .map(|m| m.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
                             node.active_primary_count,
                             node.active_secondary_count,
                             node.unflushed_immutable_s3_count,
                             node.at_risk_immutable_s3_count,
                             node.drain_safe
                         );
-                        // Re-issue `isolate_node_with_mode` on dense nodes (>1 SM
-                        // pass) whenever blocking active extents remain (Primaries,
-                        // evacuable Secondaries when a spare node exists, or
-                        // under-quorum streams in `Panic` mode).
-                        if node.active_primary_count > 0
-                            || (node.active_secondary_count > 0 && !node.drain_safe)
-                        {
-                            let _ = active_client
-                                .isolate_node_with_mode(&isolate_res.node_id, mode)
-                                .await;
-                        }
                     }
                     final_node = Some(node);
                     if done {
@@ -1043,7 +1017,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
                 OutputFormat::Table => {
-                    print_isolate_result(&isolate_res);
+                    print_node_detail(&isolate_res);
                     if let Some(ref node) = final_node {
                         println!();
                         println!("Final Node Status:");

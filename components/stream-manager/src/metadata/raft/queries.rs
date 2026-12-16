@@ -148,6 +148,15 @@ impl<'a> SnapReader<'a> {
             .collect())
     }
 
+    pub fn get_draining_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        Ok(self
+            .list_all_nodes()?
+            .into_iter()
+            .filter(|n| n.state == NodeState::Draining)
+            .map(|n| n.to_node_row())
+            .collect())
+    }
+
     pub fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let now = self.now_ms;
         let mut out = Vec::new();
@@ -1660,6 +1669,7 @@ impl<'a> SnapReader<'a> {
                 node_id: n.node_id,
                 addr: n.addr,
                 state: n.state,
+                drain_mode: n.drain_mode,
                 availability_zone: n.availability_zone,
                 placement_group: n.placement_group,
                 incarnation_id: n.incarnation_id,

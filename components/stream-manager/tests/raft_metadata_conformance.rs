@@ -64,17 +64,40 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .unwrap();
     assert_eq!(store.get_alive_nodes().await.unwrap().len(), 2);
 
-    let draining = store.mark_node_draining("en-2").await.unwrap();
+    let draining = store
+        .mark_node_draining("en-2", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(draining.state, NodeState::Draining);
+    assert_eq!(
+        draining.drain_mode,
+        Some(common::types::IsolateMode::Planned)
+    );
     assert!(store.is_node_draining("en-2").await.unwrap());
     assert!(store.has_any_draining_node().await.unwrap());
+    assert_eq!(store.get_draining_nodes().await.unwrap().len(), 1);
 
-    // Reconnecting with same incarnation preserves Draining.
+    // Escalating Planned -> Panic updates drain_mode idempotently while keeping Draining.
+    let escalated = store
+        .mark_node_draining("en-2", common::types::IsolateMode::Panic)
+        .await
+        .unwrap();
+    assert_eq!(escalated.state, NodeState::Draining);
+    assert_eq!(
+        escalated.drain_mode,
+        Some(common::types::IsolateMode::Panic)
+    );
+
+    // Reconnecting with same incarnation preserves Draining and drain_mode.
     store
         .register_node_with_incarnation("en-2", "10.0.0.2:9801", 5000, "az-2", "pg-1", 200)
         .await
         .unwrap();
     assert!(store.is_node_draining("en-2").await.unwrap());
+    assert_eq!(
+        store.get_draining_nodes().await.unwrap()[0].drain_mode,
+        Some(common::types::IsolateMode::Panic)
+    );
 
     // Heartbeat preserves Draining and persists metrics.
     let m2 = NodeMetrics {
@@ -92,10 +115,12 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     let all_m = store.get_all_node_metrics().await.unwrap();
     assert_eq!(all_m.get("en-2").unwrap().appends_per_sec, 123);
 
-    // Unisolate returns Draining -> Alive.
+    // Unisolate returns Draining -> Alive and clears drain_mode.
     let revived = store.mark_node_alive_from_draining("en-2").await.unwrap();
     assert_eq!(revived.state, NodeState::Alive);
+    assert_eq!(revived.drain_mode, None);
     assert!(!store.has_any_draining_node().await.unwrap());
+    assert!(store.get_draining_nodes().await.unwrap().is_empty());
 
     // 2. Stream CRUD + declarative Epoch(0) -> Epoch(1) allocation + duplicate name rejection.
     let replicas = vec![

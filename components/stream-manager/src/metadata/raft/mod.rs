@@ -1073,6 +1073,10 @@ impl RaftMetadataBackend {
         self.read_linearizable(|r| r.get_alive_nodes()).await
     }
 
+    pub async fn get_draining_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
+        self.read_linearizable(|r| r.get_draining_nodes()).await
+    }
+
     pub async fn get_expired_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         self.read_linearizable(|r| r.get_expired_nodes()).await
     }
@@ -1090,8 +1094,12 @@ impl RaftMetadataBackend {
         self.read_linearizable(move |r| r.resolve_node(&t)).await
     }
 
-    pub async fn mark_node_draining(&self, node_id: &str) -> Result<NodeRow, StorageError> {
-        let cmd = build_cmd_mark_node_draining(self.stamp_now_ms(), node_id);
+    pub async fn mark_node_draining(
+        &self,
+        node_id: &str,
+        mode: common::types::IsolateMode,
+    ) -> Result<NodeRow, StorageError> {
+        let cmd = build_cmd_mark_node_draining(self.stamp_now_ms(), node_id, mode);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Node(n) => Ok((*n).into()),
             other => Err(other),

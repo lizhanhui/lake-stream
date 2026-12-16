@@ -424,6 +424,7 @@ mod tests {
             addr: addr.into(),
             heartbeat_interval_ms: 5000,
             state: NodeState::Alive,
+            drain_mode: None,
             availability_zone: az.into(),
             placement_group: pg.into(),
             incarnation_id: 1,

@@ -109,9 +109,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
         .await
         .unwrap();
     assert_eq!(iso.state, NodeState::Draining);
-    assert_eq!(iso.streams_sealed, 0);
-    assert_eq!(iso.streams_skipped, 1);
-    assert_eq!(iso.streams_failed, 0);
+    assert_eq!(iso.drain_mode, Some(common::types::IsolateMode::Planned));
 
     // Wait across multiple heartbeat_checker ticks (200ms interval -> ~4 ticks).
     sleep(Duration::from_millis(900)).await;
@@ -408,27 +406,40 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
         .await
         .unwrap();
     assert_eq!(iso1.state, NodeState::Draining);
+    assert_eq!(iso1.drain_mode, Some(common::types::IsolateMode::Panic));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let exts_after_iso1 = sm_client.describe_stream(sid, 1).await.unwrap();
     assert_eq!(
-        iso1.streams_skipped, 1,
-        "first Secondary should skip: {iso1:?}"
+        exts_after_iso1[0].state,
+        ExtentState::Mutable,
+        "first Secondary should skip without fencing: {exts_after_iso1:?}"
     );
+    assert_eq!(exts_after_iso1[0].epoch, Epoch(1));
 
     // 2. Immediately Panic-isolate Secondary #2 while Secondary #1 is STILL Draining:
-    //    Only Primary is strictly Alive (1 < quorum 2). Secondary #2 MUST NOT count
+    //    Only Primary is strictly Alive (1 < quorum 2). NodeController MUST NOT count
     //    Draining Secondary #1 as a surviving peer -> MUST seal SealedOnly!
     let iso2 = sm_client
         .isolate_node_with_mode(secondaries[1].0, common::types::IsolateMode::Panic)
         .await
         .unwrap();
     assert_eq!(iso2.state, NodeState::Draining);
-    assert_eq!(
-        iso2.streams_skipped, 0,
-        "second concurrently Draining Secondary must NOT skip: {iso2:?}"
-    );
-    assert_eq!(
-        iso2.streams_sealed_only, 1,
-        "second concurrently Draining Secondary must seal SealedOnly: {iso2:?}"
-    );
+    assert_eq!(iso2.drain_mode, Some(common::types::IsolateMode::Panic));
+    let seal_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        if exts
+            .first()
+            .is_some_and(|e| e.state != ExtentState::Mutable)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < seal_deadline,
+            "second concurrently Draining Secondary must seal SealedOnly: {exts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Part B (ISO-6):
     // Unisolate both secondaries so stream reopens at RF=3, then start a 4th node,
@@ -465,10 +476,20 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let active_before = sm_client.describe_stream(sid, 1).await.unwrap();
     let victim_addr = active_before[0].replicas[0].node_addr.clone();
     let victim_iso = sm_client.isolate_node(&victim_addr).await.unwrap();
-    assert_eq!(victim_iso.streams_degraded, 1);
+    assert_eq!(victim_iso.state, NodeState::Draining);
 
-    let degraded = sm_client.describe_stream(sid, 1).await.unwrap();
-    assert_eq!(degraded[0].replicas.len(), 2);
+    let degrade_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let degraded = sm_client.describe_stream(sid, 1).await.unwrap();
+        if degraded[0].replicas.len() == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < degrade_deadline,
+            "sid did not degrade to 2 replicas after isolating victim: {degraded:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Unisolate `victim` while `iso26-en-4` REMAINS `Draining`!
     // Now 3 strictly-`Alive` nodes exist + 1 unrelated `Draining` node (`iso26-en-4`).

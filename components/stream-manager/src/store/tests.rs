@@ -537,7 +537,9 @@ mod stream_gate_regressions {
             )
             .await
             .unwrap();
-        meta.mark_node_draining("en-draining").await.unwrap();
+        meta.mark_node_draining("en-draining", common::types::IsolateMode::Planned)
+            .await
+            .unwrap();
 
         let store = StreamManagerStore::new(meta.clone());
         let repaired = store.reconcile_sweep(16).await;
@@ -587,6 +589,67 @@ mod stream_gate_regressions {
 
         draining_task.abort();
         alive_task.abort();
+        backend.shutdown().await;
+    }
+
+    /// Declarative IsolateNode persists `Draining + drain_mode`, supports
+    /// `Planned -> Panic` escalation, wakes `controller_wake` without running
+    /// inline EN RPCs, and UnisolateNode clears `drain_mode` back to `None`.
+    #[tokio::test]
+    async fn declarative_isolate_node_persists_drain_mode_escalates_and_wakes_controller() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        meta.register_node_with_incarnation("en-1", "127.0.0.1:19801", 5000, "az-1", "pg-1", 42)
+            .await
+            .unwrap();
+        let store = StreamManagerStore::new(meta.clone());
+
+        let wake = store.controller_wake();
+        let planned = store
+            .isolate_node("en-1", common::types::IsolateMode::Planned)
+            .await
+            .unwrap();
+        assert_eq!(planned.state, common::types::NodeState::Draining);
+        assert_eq!(
+            planned.drain_mode,
+            Some(common::types::IsolateMode::Planned)
+        );
+        tokio::time::timeout(Duration::from_millis(100), wake.notified())
+            .await
+            .expect("isolate_node(Planned) must wake controller immediately");
+
+        let panic_res = store
+            .isolate_node("en-1", common::types::IsolateMode::Panic)
+            .await
+            .unwrap();
+        assert_eq!(panic_res.state, common::types::NodeState::Draining);
+        assert_eq!(
+            panic_res.drain_mode,
+            Some(common::types::IsolateMode::Panic)
+        );
+        tokio::time::timeout(Duration::from_millis(100), wake.notified())
+            .await
+            .expect("isolate_node(Panic) escalation must wake controller immediately");
+
+        // Unisolate clears drain_mode back to None and wakes controller.
+        let uniso_frame = Frame::new(
+            VariableHeader::UnisolateNode {
+                request_id: 99,
+                target: "en-1".to_string(),
+            },
+            None,
+        );
+        let resp = store.handle_frame(uniso_frame, None).await.unwrap();
+        match resp.variable_header {
+            VariableHeader::UnisolateNodeResp { node, .. } => {
+                assert_eq!(node.state, common::types::NodeState::Alive);
+                assert_eq!(node.drain_mode, None);
+            }
+            other => panic!("expected UnisolateNodeResp, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_millis(100), wake.notified())
+            .await
+            .expect("unisolate_node must wake controller immediately");
+
         backend.shutdown().await;
     }
 }

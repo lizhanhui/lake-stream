@@ -27,7 +27,7 @@ impl MySqlMetadataBackend {
 
         let node_rows = if let Some(ref nid) = target_id {
             sqlx::query(
-                "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, \
+                "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, \
                         placement_group, incarnation_id, \
                         GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
                  FROM node WHERE node_id = ?",
@@ -37,7 +37,7 @@ impl MySqlMetadataBackend {
             .await
         } else {
             sqlx::query(
-                "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, \
+                "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, \
                         placement_group, incarnation_id, \
                         GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
                  FROM node ORDER BY node_id ASC",
@@ -305,6 +305,14 @@ impl MySqlMetadataBackend {
             let heartbeat_interval_ms = r.get::<i32, _>("heartbeat_interval_ms").max(0) as u32;
             let state_val = r.get::<i8, _>("state") as u8;
             let state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+            let drain_mode = if state == NodeState::Draining {
+                r.try_get::<Option<u8>, _>("drain_mode")
+                    .ok()
+                    .flatten()
+                    .and_then(common::types::IsolateMode::from_u8)
+            } else {
+                None
+            };
             let availability_zone: String = r.get("availability_zone");
             let placement_group: String = r.get("placement_group");
             let incarnation_id: u64 = r.get("incarnation_id");
@@ -338,6 +346,7 @@ impl MySqlMetadataBackend {
                 node_id,
                 addr,
                 state,
+                drain_mode,
                 availability_zone,
                 placement_group,
                 incarnation_id,
@@ -500,6 +509,15 @@ impl MySqlMetadataBackend {
     /// Map a sqlx Row to a NodeRow.
     pub(super) fn map_node_row(r: sqlx::mysql::MySqlRow) -> NodeRow {
         let state_val = r.get::<i8, _>("state") as u8;
+        let state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+        let drain_mode = if state == NodeState::Draining {
+            r.try_get::<Option<u8>, _>("drain_mode")
+                .ok()
+                .flatten()
+                .and_then(common::types::IsolateMode::from_u8)
+        } else {
+            None
+        };
         let incarnation_id = r
             .try_get::<u64, _>("incarnation_id")
             .or_else(|_| r.try_get::<i64, _>("incarnation_id").map(|v| v as u64))
@@ -508,7 +526,8 @@ impl MySqlMetadataBackend {
             node_id: r.get("node_id"),
             addr: r.get("addr"),
             heartbeat_interval_ms: r.get("heartbeat_interval_ms"),
-            state: NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified),
+            state,
+            drain_mode,
             availability_zone: r.get("availability_zone"),
             placement_group: r.get("placement_group"),
             incarnation_id,

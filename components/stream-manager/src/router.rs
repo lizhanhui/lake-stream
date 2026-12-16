@@ -169,7 +169,7 @@ impl SmRequestRouter {
             Ok(true) => {
                 self.leader_lease
                     .mark_mysql_lease_acquired(attempt_started, self.lease_duration_secs);
-                self.sm_store.heartbeat_wake().notify_one();
+                self.sm_store.controller_wake().notify_one();
                 Ok(true)
             }
             Ok(false) => {
@@ -258,9 +258,7 @@ impl SmRequestRouter {
     ) -> Result<Frame, String> {
         let raw_req = Self::encode_frame(frame)?;
         let min_timeout = match frame.opcode() {
-            common::types::Opcode::IsolateNode | common::types::Opcode::DeleteStream => {
-                Duration::from_secs(12)
-            }
+            common::types::Opcode::DeleteStream => Duration::from_secs(12),
             common::types::Opcode::Connect => Duration::from_secs(5),
             _ => Duration::from_secs(2),
         };

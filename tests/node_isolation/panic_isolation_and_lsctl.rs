@@ -148,14 +148,13 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     );
     let iso_val: serde_json::Value = serde_json::from_slice(&out_iso.stdout).unwrap();
     assert_eq!(iso_val["drained"].as_bool(), Some(true));
-    assert_eq!(iso_val["isolate"]["streams_sealed"].as_u64(), Some(1));
-    assert_eq!(iso_val["isolate"]["streams_skipped"].as_u64(), Some(0));
-    assert_eq!(iso_val["isolate"]["streams_degraded"].as_u64(), Some(0));
+    assert_eq!(iso_val["isolate"]["state"].as_str(), Some("Draining"));
+    assert_eq!(iso_val["isolate"]["drain_mode"].as_str(), Some("Planned"));
+    assert_eq!(iso_val["final_node"]["state"].as_str(), Some("Draining"));
     assert_eq!(
-        iso_val["isolate"]["remaining_active_extents"].as_u64(),
+        iso_val["final_node"]["active_primary_count"].as_u64(),
         Some(0)
     );
-    assert_eq!(iso_val["final_node"]["state"].as_str(), Some("Draining"));
     assert_eq!(
         iso_val["final_node"]["unflushed_immutable_s3_count"].as_u64(),
         Some(0)
@@ -290,9 +289,12 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
         .isolate_node_with_mode(&secondary_id, common::types::IsolateMode::Planned)
         .await
         .unwrap();
-    assert_eq!(planned.streams_sealed, 0);
-    assert_eq!(planned.streams_sealed_only, 0);
-    assert_eq!(planned.streams_skipped, 1);
+    assert_eq!(planned.state, NodeState::Draining);
+    assert_eq!(
+        planned.drain_mode,
+        Some(common::types::IsolateMode::Planned)
+    );
+    sleep(Duration::from_millis(300)).await;
     // Stream remains writable at Epoch(1)!
     let r = cluster
         .append(sid, Bytes::from("panic-rec-10"))
@@ -329,8 +331,9 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     );
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["drained"].as_bool(), Some(true));
-    assert_eq!(val["isolate"]["streams_sealed_only"].as_u64(), Some(1));
-    assert_eq!(val["isolate"]["streams_skipped"].as_u64(), Some(0));
+    assert_eq!(val["isolate"]["state"].as_str(), Some("Draining"));
+    assert_eq!(val["isolate"]["drain_mode"].as_str(), Some("Panic"));
+    assert_eq!(val["final_node"]["drain_safe"].as_bool(), Some(true));
 
     // Extent 1 MUST already be Flushed in S3 at exact [0, 11)!
     let exts = sm_client.describe_stream(sid, 0).await.unwrap();

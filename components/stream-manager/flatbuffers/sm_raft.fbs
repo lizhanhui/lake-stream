@@ -86,6 +86,8 @@ table StoredNode {
     availability_zone: string;
     placement_group: string;
     incarnation_id: uint64;
+    has_drain_mode: bool = false;
+    drain_mode: ubyte = 0;
 }
 
 table StoredNodeMetrics {
@@ -234,6 +236,7 @@ table CmdMarkNodeDead {
 
 table CmdMarkNodeDraining {
     node_id: string;
+    mode: ubyte = 0;
 }
 
 table CmdMarkNodeAliveFromDraining {

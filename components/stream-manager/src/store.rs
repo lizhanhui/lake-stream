@@ -379,9 +379,9 @@ pub struct StreamManagerStore {
     /// Leader-local `node_id -> addr` cache updated on `Connect` so `Heartbeat`
     /// can clear suspect entries in O(1) without querying metadata.
     node_addrs: Arc<parking_lot::Mutex<HashMap<String, String>>>,
-    /// Immediate wake-up signal for `run_heartbeat_checker` (fired when an
-    /// ExtentNode connects, reconnects, disconnects, or is unisolated).
-    heartbeat_wake: Arc<tokio::sync::Notify>,
+    /// Immediate wake-up signal for [`crate::controller::run_controller`]
+    /// (fired when an ExtentNode connects, disconnects, is isolated, or is unisolated).
+    controller_wake: Arc<tokio::sync::Notify>,
     /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
     /// on mutating stream lifecycle operations.
     pub(crate) stream_gate: stream_gate::StreamGate,
@@ -412,15 +412,15 @@ impl StreamManagerStore {
             stale_flush_tracker: Arc::new(std::sync::Mutex::new(HashMap::new())),
             suspects,
             node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            heartbeat_wake: Arc::new(tokio::sync::Notify::new()),
+            controller_wake: Arc::new(tokio::sync::Notify::new()),
             stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
     }
 
-    /// Access the wake-up notifier for `run_heartbeat_checker`.
-    pub fn heartbeat_wake(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.heartbeat_wake)
+    /// Access the wake-up notifier for [`crate::controller::run_controller`].
+    pub fn controller_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.controller_wake)
     }
 
     /// Record ExtentNode addresses that just failed an RPC (Phase 1 seal,

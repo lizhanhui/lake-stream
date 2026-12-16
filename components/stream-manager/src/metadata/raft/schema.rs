@@ -810,6 +810,7 @@ pub struct NodeRecord {
     pub heartbeat_interval_ms: i32,
     pub last_heartbeat_ms: u64,
     pub state: NodeState,
+    pub drain_mode: Option<common::types::IsolateMode>,
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
@@ -822,6 +823,7 @@ impl NodeRecord {
             addr: self.addr.clone(),
             heartbeat_interval_ms: self.heartbeat_interval_ms,
             state: self.state,
+            drain_mode: self.drain_mode,
             availability_zone: self.availability_zone.clone(),
             placement_group: self.placement_group.clone(),
             incarnation_id: self.incarnation_id,
@@ -850,6 +852,8 @@ impl NodeRecord {
                 availability_zone: Some(az),
                 placement_group: Some(pg),
                 incarnation_id: self.incarnation_id,
+                has_drain_mode: self.drain_mode.is_some(),
+                drain_mode: self.drain_mode.map_or(0, |m| m.as_u8()),
             },
         );
         b.finish(root, None);
@@ -858,12 +862,19 @@ impl NodeRecord {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
         let t = flatbuffers::root::<fb::StoredNode>(bytes).map_err(|e| fb_err("StoredNode", e))?;
+        let state = NodeState::from_u8(t.state()).unwrap_or(NodeState::Unspecified);
+        let drain_mode = if state == NodeState::Draining && t.has_drain_mode() {
+            common::types::IsolateMode::from_u8(t.drain_mode())
+        } else {
+            None
+        };
         Ok(Self {
             node_id: t.node_id().unwrap_or_default().to_string(),
             addr: t.addr().unwrap_or_default().to_string(),
             heartbeat_interval_ms: t.heartbeat_interval_ms(),
             last_heartbeat_ms: t.last_heartbeat_ms(),
-            state: NodeState::from_u8(t.state()).unwrap_or(NodeState::Unspecified),
+            state,
+            drain_mode,
             availability_zone: t.availability_zone().unwrap_or_default().to_string(),
             placement_group: t.placement_group().unwrap_or_default().to_string(),
             incarnation_id: t.incarnation_id(),

@@ -423,6 +423,7 @@ pub struct NodeDetail {
     pub node_id: String,
     pub addr: String,
     pub state: NodeState,
+    pub drain_mode: Option<IsolateMode>,
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
@@ -556,27 +557,6 @@ impl std::fmt::Display for HealReplicaAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// Summary returned by `IsolateNode`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct IsolateNodeResult {
-    pub node_id: String,
-    pub addr: String,
-    pub state: NodeState,
-    pub streams_sealed: u32,
-    pub streams_failed: u32,
-    /// Streams skipped before Phase 1 because fewer than `RF/2 + 1` Alive peers remained.
-    pub streams_skipped: u32,
-    /// Streams evacuated onto a degraded replica count (`replicas < RF`, `>= RF/2 + 1`).
-    pub streams_degraded: u32,
-    /// Streams sealed as `SealedOnly` (no active successor) in `IsolateMode::Panic`
-    /// so their records flush durably to S3 when fewer than `RF/2 + 1` Alive peers remain.
-    pub streams_sealed_only: u32,
-    pub remaining_active_extents: u32,
-    pub unflushed_sealed_s3_extents: u32,
-    pub at_risk_sealed_s3_extents: u64,
-    pub drain_safe: bool,
 }
 
 /// Byte size of the universal inline entry header across `AppendBatch`, `Extent`
