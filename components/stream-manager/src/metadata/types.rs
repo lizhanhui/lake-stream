@@ -327,6 +327,45 @@ pub struct StreamReplicaRow {
     pub role: u8,
 }
 
+/// Bootstrap metadata needed to register a newly allocated epoch on ExtentNodes
+/// without extra metadata round-trips.
+#[derive(Debug, Clone, Default)]
+pub struct EpochBootstrap {
+    pub timestamp_floor_ms: u64,
+    pub trim_offset: u64,
+    pub producer_state: Option<bytes::Bytes>,
+}
+
+/// Pre-claimed `Registering` transition and epoch bootstrap returned atomically
+/// by `*_claimed` creation / epoch-bump operations.
+#[derive(Debug, Clone)]
+pub struct PreclaimedActivation {
+    pub transition: EpochTransitionRow,
+    pub bootstrap: EpochBootstrap,
+}
+
+/// Bundled pre-seal metadata snapshot loaded in a single backend read
+/// (one RocksDB snapshot on Raft; concurrent pool queries on MySQL).
+#[derive(Debug, Clone)]
+pub struct SealContext {
+    pub stream: StreamRow,
+    pub current_epoch: Epoch,
+    pub active_extent: Option<ExtentRow>,
+    pub has_active_extent: bool,
+    pub is_epoch_ready: bool,
+    pub old_replicas: Vec<StreamReplicaRow>,
+    pub has_unflushed_immutable_at_epoch: bool,
+}
+
+/// Bundled allocator state loaded in a single backend read
+/// (one RocksDB snapshot on Raft; concurrent pool queries on MySQL).
+#[derive(Debug, Clone)]
+pub struct AllocationSnapshot {
+    pub alive_nodes: Vec<NodeRow>,
+    pub node_metrics: std::collections::HashMap<String, common::types::NodeMetrics>,
+    pub primary_counts: std::collections::HashMap<String, u32>,
+}
+
 /// Result of an atomic epoch-bump + seal + successor allocation transaction.
 #[derive(Debug, Clone)]
 pub enum EpochSealResult {

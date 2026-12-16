@@ -287,10 +287,11 @@ impl StreamManagerStore {
                 .collect();
             let node_addrs: Vec<String> = replicas.iter().map(|(addr, _)| addr.clone()).collect();
 
-            // 2. Atomically create stream + sequence + initial extent + replica rows.
-            let (stream_id, extent_id) = self
+            // 2. Atomically create stream + sequence + initial extent + replica rows
+            //    and pre-claim the initial transition in `Registering`.
+            let (stream_id, extent_id, claimed_transition) = self
                 .store
-                .create_stream_with_initial_extent(
+                .create_stream_with_initial_extent_claimed(
                     &stream_name,
                     replication_factor,
                     storage_class,
@@ -299,6 +300,7 @@ impl StreamManagerStore {
                     0,
                     &replicas,
                     INITIAL_STREAM_EPOCH,
+                    "create_stream",
                 )
                 .await?;
 
@@ -307,19 +309,60 @@ impl StreamManagerStore {
                 extent_id, stream_id, node_addrs
             );
 
-            // 3. Drive the initial transition through the reconciler claim
-            //    protocol (claim -> eager RegisterExtent on all replicas ->
-            //    Ready), instead of registering outside a claim and marking
-            //    ready afterwards. The heartbeat sweep can claim the same
-            //    fresh Allocated row; the claim lease makes exactly one
-            //    driver register, and this call waits for that driver rather
-            //    than losing a CAS race and failing the creation. If
-            //    registration ultimately fails, roll back the metadata so the
-            //    stream name is not left orphaned without a ready replica set.
-            let (effective_epoch, primary_addr) = match self
-                .ensure_epoch_primary_ready(stream_id, INITIAL_STREAM_EPOCH)
-                .await
-            {
+            // 3. Drive the pre-claimed initial transition directly (RegisterExtent
+            //    on all replicas -> Ready). If registration fails, roll back the
+            //    metadata so the stream name is not left orphaned.
+            let initial_primary = replicas[0].0.clone();
+            let ready_result: Result<(common::types::Epoch, String), StorageError> =
+                if let Some(claimed) = claimed_transition {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+                    let config = common::types::StreamConfig {
+                        stream_id,
+                        replication_factor: replicas.len() as u8,
+                        epoch: INITIAL_STREAM_EPOCH,
+                        storage_class,
+                        timestamp_type,
+                        policy,
+                    };
+                    match self
+                        .drive_preclaimed_transition_until(
+                            &claimed,
+                            super::epoch_reconciler::PreclaimedRegInputs {
+                                config,
+                                extent_id,
+                                start_offset: 0,
+                                replicas,
+                                bootstrap: crate::metadata::EpochBootstrap::default(),
+                            },
+                            "create_stream",
+                            deadline,
+                        )
+                        .await
+                    {
+                        Ok(super::epoch_reconciler::DriveOutcome::Activated(_)) => {
+                            Ok((INITIAL_STREAM_EPOCH, initial_primary))
+                        }
+                        Ok(super::epoch_reconciler::DriveOutcome::Superseded(latest)) => {
+                            self.ensure_epoch_primary_ready_until(stream_id, latest, deadline)
+                                .await
+                        }
+                        Ok(super::epoch_reconciler::DriveOutcome::Waiting) => {
+                            self.ensure_epoch_primary_ready_until(
+                                stream_id,
+                                INITIAL_STREAM_EPOCH,
+                                deadline,
+                            )
+                            .await
+                        }
+                        Ok(super::epoch_reconciler::DriveOutcome::Failed(e)) => Err(e),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.ensure_epoch_primary_ready(stream_id, INITIAL_STREAM_EPOCH)
+                        .await
+                };
+
+            let (effective_epoch, primary_addr) = match ready_result {
                 Ok(res) => res,
                 Err(e) => {
                     warn!(

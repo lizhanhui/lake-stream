@@ -28,6 +28,62 @@ impl MySqlMetadataBackend {
         nodes: &[(String, u8)],
         epoch: Epoch,
     ) -> Result<(StreamId, ExtentId), StorageError> {
+        let (sid, eid, _) = self
+            .create_stream_with_initial_extent_inner(
+                name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+                start_offset,
+                nodes,
+                epoch,
+                None,
+            )
+            .await?;
+        Ok((sid, eid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_initial_extent_claimed(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+        claim_owner: &str,
+    ) -> Result<(StreamId, ExtentId, Option<super::EpochTransitionRow>), StorageError> {
+        self.create_stream_with_initial_extent_inner(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            start_offset,
+            nodes,
+            epoch,
+            Some(claim_owner),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_stream_with_initial_extent_inner(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+        claim_owner: Option<&str>,
+    ) -> Result<(StreamId, ExtentId, Option<super::EpochTransitionRow>), StorageError> {
         if nodes.is_empty() {
             return InternalSnafu {
                 message: "create_stream_with_initial_extent: empty node list",
@@ -116,9 +172,10 @@ impl MySqlMetadataBackend {
             })?;
         }
 
-        // Initial Advance transition (prev NULL, Phase 2 NotApplicable); the
-        // reconciler drives Allocated -> Registering -> Ready for it.
-        Self::insert_transition_tx(
+        // Initial Advance transition (prev NULL, Phase 2 NotApplicable); when
+        // `claim_owner` is supplied, pre-claim directly in `Registering` to avoid
+        // a second claim transaction on the create happy path.
+        let inserted = Self::insert_transition_tx(
             &mut tx,
             stream_id,
             epoch,
@@ -128,6 +185,7 @@ impl MySqlMetadataBackend {
             super::ActivationState::Allocated,
             super::Phase2State::NotApplicable,
             "create_stream",
+            claim_owner,
         )
         .await?;
 
@@ -135,7 +193,12 @@ impl MySqlMetadataBackend {
             .await
             .context(DatabaseSnafu { message: "commit" })?;
 
-        Ok((stream_id, initial_extent_id))
+        let claimed = if claim_owner.is_some() {
+            inserted
+        } else {
+            None
+        };
+        Ok((stream_id, initial_extent_id, claimed))
     }
 
     /// Delete a stream and all of its associated metadata in a single transaction.

@@ -3,7 +3,10 @@ use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
-use super::{EpochSealResult, ExtentRow, MySqlMetadataBackend, StreamReplicaRow};
+use super::{
+    EpochBootstrap, EpochSealResult, ExtentRow, MySqlMetadataBackend, PreclaimedActivation,
+    StreamReplicaRow,
+};
 
 impl MySqlMetadataBackend {
     // ── Extent operations ──
@@ -32,6 +35,38 @@ impl MySqlMetadataBackend {
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
         producer_state: &common::producer_state::ProducerStateUpdate,
     ) -> Result<EpochSealResult, StorageError> {
+        let (res, _) = self
+            .bump_epoch_and_seal_allocate_inner(
+                stream_id,
+                expected_epoch,
+                extent_id,
+                end_offset,
+                first_timestamp_ms,
+                max_timestamp_ms,
+                nodes,
+                reconciled_extents,
+                producer_state,
+                false,
+                None,
+            )
+            .await?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_epoch_and_seal_allocate_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
@@ -43,6 +78,7 @@ impl MySqlMetadataBackend {
             reconciled_extents,
             producer_state,
             false,
+            Some(claim_owner),
         )
         .await
     }
@@ -63,6 +99,33 @@ impl MySqlMetadataBackend {
         start_offset: u64,
         nodes: &[(String, u8)],
     ) -> Result<EpochSealResult, StorageError> {
+        let (res, _) = self
+            .bump_epoch_and_seal_allocate_inner(
+                stream_id,
+                expected_epoch,
+                extent_id,
+                start_offset,
+                0,
+                0,
+                nodes,
+                &[],
+                &common::producer_state::ProducerStateUpdate::Preserve,
+                true,
+                None,
+            )
+            .await?;
+        Ok(res)
+    }
+
+    pub async fn bump_epoch_if_unready_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
@@ -74,6 +137,7 @@ impl MySqlMetadataBackend {
             &[],
             &common::producer_state::ProducerStateUpdate::Preserve,
             true,
+            Some(claim_owner),
         )
         .await
     }
@@ -142,7 +206,8 @@ impl MySqlMetadataBackend {
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
         producer_state: &common::producer_state::ProducerStateUpdate,
         require_unready: bool,
-    ) -> Result<EpochSealResult, StorageError> {
+        claim_owner: Option<&str>,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
         if nodes.is_empty() {
             return InternalSnafu {
                 message: "bump_epoch_and_seal_allocate: empty node list",
@@ -158,14 +223,15 @@ impl MySqlMetadataBackend {
         })?;
 
         // Step 1: Lock the stream row and fence on the observed epoch.
-        let stream_row =
-            sqlx::query("SELECT epoch, trim_offset FROM stream WHERE stream_id = ? FOR UPDATE")
-                .bind(stream_id.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "lock stream for epoch seal",
-                })?;
+        let stream_row = sqlx::query(
+            "SELECT epoch, trim_offset, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
+        )
+        .bind(stream_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "lock stream for epoch seal",
+        })?;
 
         let stream_row = stream_row.ok_or_else(|| {
             InternalSnafu {
@@ -176,6 +242,10 @@ impl MySqlMetadataBackend {
 
         let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
         let trim_offset = stream_row.get::<u64, _>("trim_offset");
+        let mut effective_producer_state: Option<bytes::Bytes> = stream_row
+            .get::<Option<Vec<u8>>, _>("producer_state")
+            .filter(|v| !v.is_empty())
+            .map(bytes::Bytes::from);
         if current_epoch != expected_epoch {
             // Another caller already bumped the epoch — return the current epoch's primary.
             let replica = sqlx::query(
@@ -198,10 +268,13 @@ impl MySqlMetadataBackend {
                 .await
                 .context(DatabaseSnafu { message: "commit" })?;
 
-            return Ok(EpochSealResult::EpochAlreadyAdvanced {
-                current_epoch,
-                primary_addr,
-            });
+            return Ok((
+                EpochSealResult::EpochAlreadyAdvanced {
+                    current_epoch,
+                    primary_addr,
+                },
+                None,
+            ));
         }
 
         if require_unready {
@@ -225,7 +298,7 @@ impl MySqlMetadataBackend {
                 tx.commit()
                     .await
                     .context(DatabaseSnafu { message: "commit" })?;
-                return Ok(EpochSealResult::ExtentAlreadyReady);
+                return Ok((EpochSealResult::ExtentAlreadyReady, None));
             }
         }
 
@@ -289,6 +362,7 @@ impl MySqlMetadataBackend {
                 .context(DatabaseSnafu {
                     message: "update stream producer_state on epoch bump",
                 })?;
+            effective_producer_state = truncated.filter(|v| !v.is_empty());
         }
 
         // Step 4: Lock and increment stream_sequence atomically.
@@ -402,7 +476,7 @@ impl MySqlMetadataBackend {
                 .map(|row| row.get::<i64, _>("start_offset").max(0) as u64)
                 .unwrap_or(effective_end_offset)
                 .min(effective_end_offset);
-        Self::insert_transition_tx(
+        let inserted = Self::insert_transition_tx(
             &mut tx,
             stream_id,
             new_epoch,
@@ -416,19 +490,52 @@ impl MySqlMetadataBackend {
             super::ActivationState::Allocated,
             super::Phase2State::Pending,
             "bump_epoch_and_seal_allocate",
+            claim_owner,
         )
         .await?;
+
+        let claimed = if claim_owner.is_some()
+            && let Some(transition) = inserted
+        {
+            let ts_floor: u64 = sqlx::query(
+                "SELECT MAX(max_timestamp) AS ts_floor FROM extent \
+                 WHERE stream_id = ? AND state IN (?, ?)",
+            )
+            .bind(stream_id.0)
+            .bind(ExtentState::Immutable.as_u8())
+            .bind(ExtentState::Flushed.as_u8())
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "read ts_floor inside claimed epoch bump tx",
+            })?
+            .get::<Option<u64>, _>("ts_floor")
+            .unwrap_or(0);
+            Some(PreclaimedActivation {
+                transition,
+                bootstrap: EpochBootstrap {
+                    timestamp_floor_ms: ts_floor,
+                    trim_offset,
+                    producer_state: effective_producer_state,
+                },
+            })
+        } else {
+            None
+        };
 
         tx.commit()
             .await
             .context(DatabaseSnafu { message: "commit" })?;
 
-        Ok(EpochSealResult::Sealed {
-            new_epoch,
-            new_extent_id,
-            effective_sealed_extent_id: effective_sealed_eid,
-            effective_end_offset,
-        })
+        Ok((
+            EpochSealResult::Sealed {
+                new_epoch,
+                new_extent_id,
+                effective_sealed_extent_id: effective_sealed_eid,
+                effective_end_offset,
+            },
+            claimed,
+        ))
     }
 
     /// Return all `Sealed` (not yet `Flushed`) extents belonging to `(stream_id, epoch)`,

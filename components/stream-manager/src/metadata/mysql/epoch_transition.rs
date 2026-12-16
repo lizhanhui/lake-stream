@@ -137,7 +137,8 @@ impl MySqlMetadataBackend {
         activation: ActivationState,
         phase2: Phase2State,
         actor: &str,
-    ) -> Result<bool, StorageError> {
+        claim_owner: Option<&str>,
+    ) -> Result<Option<EpochTransitionRow>, StorageError> {
         let mut effective_phase2 = phase2;
         if phase2 == Phase2State::Pending
             && let Some((prev_eid, _, _)) = prev
@@ -162,11 +163,27 @@ impl MySqlMetadataBackend {
             }
         }
 
+        let preclaimed = claim_owner.filter(|s| !s.is_empty());
+        let (eff_activation, owner_opt, register_attempts, activation_version, version) =
+            if let Some(claimant) = preclaimed {
+                let truncated: String = claimant.chars().take(256).collect();
+                (
+                    ActivationState::Registering,
+                    Some(truncated),
+                    1u32,
+                    1u32,
+                    1u32,
+                )
+            } else {
+                (activation, None, 0u32, 0u32, 0u32)
+            };
+
         let res = sqlx::query(
             "INSERT INTO epoch_transition \
              (stream_id, epoch, kind, prev_extent_id, prev_start_offset, prev_end_offset, \
-              new_extent_id, activation_state, phase2_state) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+              new_extent_id, activation_state, phase2_state, register_attempts, owner, \
+              version, activation_version, lease_updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3)) \
              ON DUPLICATE KEY UPDATE id = id",
         )
         .bind(stream_id.0)
@@ -176,16 +193,21 @@ impl MySqlMetadataBackend {
         .bind(prev.map(|(_, s, _)| s))
         .bind(prev.map(|(_, _, e)| e))
         .bind(new_extent_id.map(|e| e.0 as i64))
-        .bind(activation.as_u8())
+        .bind(eff_activation.as_u8())
         .bind(effective_phase2.as_u8())
+        .bind(register_attempts)
+        .bind(owner_opt.as_deref())
+        .bind(version)
+        .bind(activation_version)
         .execute(&mut **tx)
         .await
         .context(DatabaseSnafu {
             message: "insert epoch_transition",
         })?;
         if res.rows_affected() == 0 {
-            return Ok(false);
+            return Ok(None);
         }
+        let inserted_id = res.last_insert_id();
 
         insert_event_tx(
             tx,
@@ -194,9 +216,13 @@ impl MySqlMetadataBackend {
             kind,
             TransitionAxis::Activation,
             activation.as_u8(),
-            activation.as_u8(),
-            "created",
-            actor,
+            eff_activation.as_u8(),
+            if preclaimed.is_some() {
+                "created_claimed"
+            } else {
+                "created"
+            },
+            preclaimed.unwrap_or(actor),
         )
         .await?;
         if effective_phase2 != Phase2State::NotApplicable {
@@ -213,7 +239,29 @@ impl MySqlMetadataBackend {
             )
             .await?;
         }
-        Ok(true)
+        Ok(Some(EpochTransitionRow {
+            id: inserted_id,
+            stream_id,
+            epoch,
+            kind,
+            prev_extent_id: prev.map(|(e, _, _)| e),
+            prev_start_offset: prev.map(|(_, s, _)| s),
+            prev_end_offset: prev.map(|(_, _, e)| e),
+            new_extent_id,
+            activation: eff_activation,
+            phase2: effective_phase2,
+            register_attempts,
+            phase2_attempts: 0,
+            last_error: None,
+            owner: owner_opt,
+            version,
+            activation_version,
+            phase2_version: 0,
+            updated_age_secs: 0,
+            updated_age_ms: 0,
+            created_age_ms: 0,
+            lease_age_ms: 0,
+        }))
     }
 
     /// Lock and fetch a transition row by key inside `tx` (None when absent).
@@ -1067,87 +1115,58 @@ impl MySqlMetadataBackend {
 
     /// Compatibility wrapper (manual/test readiness marking): claim if needed,
     /// then CAS to `Ready` for the `Advance` transition owning `extent_id`.
+    /// Retries boundedly on concurrent `Allocated <-> Registering <-> RegisterFailed`
+    /// CAS races (e.g., a live `reconcile_sweep` claiming the row concurrently).
     pub async fn mark_extent_primary_ready(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
     ) -> Result<(), StorageError> {
-        let row = self
-            .get_transition_by_new_extent(stream_id, extent_id)
-            .await?
-            .ok_or_else(|| InternalSnafu {
-                message: format!(
-                    "mark_extent_primary_ready: no epoch transition for stream {stream_id} extent {extent_id}"
-                ),
-            }
-            .build())?;
-        match row.activation {
-            ActivationState::Ready => Ok(()),
-            ActivationState::Registering => {
-                if self.mark_ready_if_current(&row).await? {
-                    return Ok(());
+        let mut last_epoch = Epoch(0);
+        for _ in 0..4 {
+            let row = self
+                .get_transition_by_new_extent(stream_id, extent_id)
+                .await?
+                .ok_or_else(|| InternalSnafu {
+                    message: format!(
+                        "mark_extent_primary_ready: no epoch transition for stream {stream_id} extent {extent_id}"
+                    ),
                 }
-                // A concurrent driver (creation path or the sweep) may have
-                // finished the registration first; that is success, not a miss.
-                let fresh = self
-                    .get_advance_transition(stream_id, row.epoch)
-                    .await?
-                    .ok_or_else(|| InternalSnafu {
+                .build())?;
+            last_epoch = row.epoch;
+            match row.activation {
+                ActivationState::Ready => return Ok(()),
+                ActivationState::Registering => {
+                    if self.mark_ready_if_current(&row).await? {
+                        return Ok(());
+                    }
+                }
+                ActivationState::Allocated | ActivationState::RegisterFailed => {
+                    if let Some(claimed) = self
+                        .claim_activation(&row, "mark_extent_primary_ready")
+                        .await?
+                        && self.mark_ready_if_current(&claimed).await?
+                    {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    return Err(InternalSnafu {
                         message: format!(
-                            "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
+                            "mark_extent_primary_ready: activation {other:?} for stream {stream_id} epoch {} extent {extent_id}",
                             row.epoch
                         ),
                     }
-                    .build())?;
-                if fresh.is_ready() {
-                    Ok(())
-                } else {
-                    Err(InternalSnafu {
-                        message: format!(
-                            "mark_extent_primary_ready: transition for stream {stream_id} epoch {} not current",
-                            row.epoch
-                        ),
-                    }
-                    .build())
+                    .build());
                 }
             }
-            ActivationState::Allocated | ActivationState::RegisterFailed => {
-                let claimed = self.claim_activation(&row, "mark_extent_primary_ready").await?;
-                match claimed {
-                    Some(claimed) if self.mark_ready_if_current(&claimed).await? => Ok(()),
-                    _ => {
-                        let fresh = self
-                            .get_advance_transition(stream_id, row.epoch)
-                            .await?
-                            .ok_or_else(|| InternalSnafu {
-                                message: format!(
-                                    "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
-                                    row.epoch
-                                ),
-                            }
-                            .build())?;
-                        if fresh.is_ready() {
-                            Ok(())
-                        } else {
-                            Err(InternalSnafu {
-                                message: format!(
-                                    "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {}",
-                                    row.epoch
-                                ),
-                            }
-                            .build())
-                        }
-                    }
-                }
-            }
-            other => Err(InternalSnafu {
-                message: format!(
-                    "mark_extent_primary_ready: activation {other:?} for stream {stream_id} epoch {} extent {extent_id}",
-                    row.epoch
-                ),
-            }
-            .build()),
         }
+        Err(InternalSnafu {
+            message: format!(
+                "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {last_epoch}"
+            ),
+        }
+        .build())
     }
 
     /// Compatibility wrapper: mark ready only if the stream is still at

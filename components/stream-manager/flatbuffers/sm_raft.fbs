@@ -176,6 +176,7 @@ table CmdCreateStream {
     start_offset: uint64;
     nodes: [ReplicaAssign];
     epoch: uint32;
+    claim_owner: string;
 }
 
 table CmdDeleteStream {
@@ -235,6 +236,7 @@ table CmdBumpEpochAndSealAllocate {
     producer_state_mode: ubyte;
     producer_state: [ubyte];
     require_unready: bool;
+    claim_owner: string;
 }
 
 table CmdSealEpochOnly {

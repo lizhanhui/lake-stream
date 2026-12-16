@@ -48,9 +48,10 @@ use self::types::{
     build_cmd_supersede_activation,
 };
 use crate::metadata::types::{
-    ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochSealResult,
-    EpochTransitionEventRow, EpochTransitionRow, ExtentRow, LeaderEndpoint, MetadataGcStats,
-    NodeRow, SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow, TransitionKind,
+    ActivationState, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
+    EpochSealResult, EpochTransitionEventRow, EpochTransitionRow, ExtentRow, LeaderEndpoint,
+    MetadataGcStats, NodeRow, PreclaimedActivation, SealContext, SeekTimestampDbResult,
+    StaleExtentRow, StreamReplicaRow, StreamRow, TransitionKind,
 };
 use crate::peer::client::{DrainSafetyOutcome, PeerClientPool, ProposeCmdOutcome};
 use crate::peer::network::SmRaftNetworkFactory;
@@ -140,6 +141,7 @@ impl RaftMetadataBackend {
             ),
             max_in_snapshot_log_to_keep: 1000,
             enable_pre_vote: Some(true),
+            enable_local_lease_read: Some(true),
             ..Default::default()
         };
         let raft_cfg = Arc::new(raft_cfg.validate().map_err(|e| {
@@ -571,7 +573,9 @@ impl RaftMetadataBackend {
     }
 
     /// Ensure linearizable read freshness via OpenRaft `ReadPolicy::ReadIndex`
-    /// when running on the Leader.
+    /// (fresh quorum heartbeat round-trip) when running on the Leader.
+    /// Used by `/readyz`, leadership renewal, drain-safety, and router self-hint
+    /// checks that explicitly verify live quorum reachability.
     pub async fn ensure_linearizable(&self) -> Result<(), StorageError> {
         self.raft
             .ensure_linearizable(ReadPolicy::ReadIndex)
@@ -585,14 +589,40 @@ impl RaftMetadataBackend {
             })
     }
 
-    /// Execute a strictly linearizable read on the Raft Leader using OpenRaft
-    /// `ReadPolicy::ReadIndex`, failing closed if leadership or quorum is lost.
+    /// Ensure linearizable read freshness via OpenRaft caller-side `ReadPolicy::LeaseRead`
+    /// (`enable_local_lease_read = true`), avoiding per-read quorum network RTTs
+    /// and `RaftCore` queue round-trips while the leader lease is valid, and
+    /// falling back / failing closed automatically if the lease expires or
+    /// leadership is lost.
+    async fn ensure_linearizable_lease(&self) -> Result<(), StorageError> {
+        let linearizer = self
+            .raft
+            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .await
+            .map_err(|e| {
+                InternalSnafu {
+                    message: format!("Raft lease read failed: {e}"),
+                }
+                .build()
+            })?;
+        linearizer.await_ready(&self.raft).await.map_err(|e| {
+            InternalSnafu {
+                message: format!("Raft lease read apply wait failed: {e}"),
+            }
+            .build()
+        })?;
+        Ok(())
+    }
+
+    /// Execute a linearizable read on the Raft Leader using OpenRaft
+    /// caller-side `ReadPolicy::LeaseRead`, failing closed if leadership or
+    /// lease validity is lost.
     async fn read_linearizable<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&SnapReader<'_>) -> Result<T, StorageError> + Send + 'static,
         T: Send + 'static,
     {
-        self.ensure_linearizable().await?;
+        self.ensure_linearizable_lease().await?;
         self.read_snap(f).await
     }
 
@@ -795,6 +825,62 @@ impl RaftMetadataBackend {
         nodes: &[(String, u8)],
         epoch: Epoch,
     ) -> Result<(StreamId, ExtentId), StorageError> {
+        let (sid, eid, _) = self
+            .create_stream_with_initial_extent_inner(
+                name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+                start_offset,
+                nodes,
+                epoch,
+                None,
+            )
+            .await?;
+        Ok((sid, eid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_initial_extent_claimed(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+        claim_owner: &str,
+    ) -> Result<(StreamId, ExtentId, Option<EpochTransitionRow>), StorageError> {
+        self.create_stream_with_initial_extent_inner(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            start_offset,
+            nodes,
+            epoch,
+            Some(claim_owner),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_stream_with_initial_extent_inner(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        epoch: Epoch,
+        claim_owner: Option<&str>,
+    ) -> Result<(StreamId, ExtentId, Option<EpochTransitionRow>), StorageError> {
         let cmd = build_cmd_create_stream(
             self.stamp_now_ms(),
             name,
@@ -805,12 +891,18 @@ impl RaftMetadataBackend {
             start_offset,
             nodes,
             epoch,
+            claim_owner,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::StreamCreated {
                 stream_id,
                 extent_id,
-            } => Ok((StreamId(stream_id), ExtentId(extent_id))),
+                claimed_transition,
+            } => Ok((
+                StreamId(stream_id),
+                ExtentId(extent_id),
+                claimed_transition.map(|w| (*w).into()),
+            )),
             other => Err(other),
         })
     }
@@ -1088,6 +1180,20 @@ impl RaftMetadataBackend {
             .await
     }
 
+    pub async fn get_allocation_snapshot(&self) -> Result<AllocationSnapshot, StorageError> {
+        self.read_linearizable(|r| r.get_allocation_snapshot())
+            .await
+    }
+
+    pub async fn get_seal_context(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<SealContext>, StorageError> {
+        self.read_linearizable(move |r| r.get_seal_context(stream_id, expected_epoch))
+            .await
+    }
+
     pub async fn is_node_alive_by_addr(&self, addr: &str) -> Result<bool, StorageError> {
         let a = addr.to_string();
         self.read_linearizable(move |r| r.is_node_alive_by_addr(&a))
@@ -1117,6 +1223,120 @@ impl RaftMetadataBackend {
         reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
         producer_state: &ProducerStateUpdate,
     ) -> Result<EpochSealResult, StorageError> {
+        let (res, _) = self
+            .bump_epoch_and_seal_allocate_inner(
+                stream_id,
+                expected_epoch,
+                extent_id,
+                end_offset,
+                first_timestamp_ms,
+                max_timestamp_ms,
+                nodes,
+                reconciled_extents,
+                producer_state,
+                false,
+                None,
+            )
+            .await?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_epoch_and_seal_allocate_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &ProducerStateUpdate,
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
+        self.bump_epoch_and_seal_allocate_inner(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            nodes,
+            reconciled_extents,
+            producer_state,
+            false,
+            Some(claim_owner),
+        )
+        .await
+    }
+
+    pub async fn bump_epoch_if_unready(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+    ) -> Result<EpochSealResult, StorageError> {
+        let (res, _) = self
+            .bump_epoch_and_seal_allocate_inner(
+                stream_id,
+                expected_epoch,
+                extent_id,
+                start_offset,
+                0,
+                0,
+                nodes,
+                &[],
+                &ProducerStateUpdate::Preserve,
+                true,
+                None,
+            )
+            .await?;
+        Ok(res)
+    }
+
+    pub async fn bump_epoch_if_unready_claimed(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        nodes: &[(String, u8)],
+        claim_owner: &str,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
+        self.bump_epoch_and_seal_allocate_inner(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            start_offset,
+            0,
+            0,
+            nodes,
+            &[],
+            &ProducerStateUpdate::Preserve,
+            true,
+            Some(claim_owner),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bump_epoch_and_seal_allocate_inner(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &ProducerStateUpdate,
+        require_unready: bool,
+        claim_owner: Option<&str>,
+    ) -> Result<(EpochSealResult, Option<PreclaimedActivation>), StorageError> {
         let cmd = build_cmd_bump_epoch_and_seal_allocate(
             self.stamp_now_ms(),
             stream_id,
@@ -1128,37 +1348,11 @@ impl RaftMetadataBackend {
             nodes,
             reconciled_extents,
             producer_state,
-            false,
+            require_unready,
+            claim_owner,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
-            RaftResponse::EpochSeal(w) => Ok(w.into()),
-            other => Err(other),
-        })
-    }
-
-    pub async fn bump_epoch_if_unready(
-        &self,
-        stream_id: StreamId,
-        expected_epoch: Epoch,
-        extent_id: ExtentId,
-        start_offset: u64,
-        nodes: &[(String, u8)],
-    ) -> Result<EpochSealResult, StorageError> {
-        let cmd = build_cmd_bump_epoch_and_seal_allocate(
-            self.stamp_now_ms(),
-            stream_id,
-            expected_epoch,
-            extent_id,
-            start_offset,
-            0,
-            0,
-            nodes,
-            &[],
-            &ProducerStateUpdate::Preserve,
-            true,
-        );
-        self.propose(cmd).await?.into_error_or(|r| match r {
-            RaftResponse::EpochSeal(w) => Ok(w.into()),
+            RaftResponse::EpochSeal(w) => Ok(w.into_result_and_claimed()),
             other => Err(other),
         })
     }
@@ -1661,88 +1855,53 @@ impl RaftMetadataBackend {
         stream_id: StreamId,
         extent_id: ExtentId,
     ) -> Result<(), StorageError> {
-        let row = self
-            .get_transition_by_new_extent(stream_id, extent_id)
-            .await?
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: format!(
-                        "mark_extent_primary_ready: no epoch transition for stream {stream_id} extent {extent_id}"
-                    ),
-                }
-                .build()
-            })?;
-        match row.activation {
-            ActivationState::Ready => Ok(()),
-            ActivationState::Registering => {
-                if self.mark_ready_if_current(&row).await? {
-                    return Ok(());
-                }
-                let fresh = self
-                    .get_advance_transition(stream_id, row.epoch)
-                    .await?
-                    .ok_or_else(|| {
-                        InternalSnafu {
-                            message: format!(
-                                "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
-                                row.epoch
-                            ),
-                        }
-                        .build()
-                    })?;
-                if fresh.is_ready() {
-                    Ok(())
-                } else {
-                    Err(InternalSnafu {
+        let mut last_epoch = Epoch(0);
+        for _ in 0..4 {
+            let row = self
+                .get_transition_by_new_extent(stream_id, extent_id)
+                .await?
+                .ok_or_else(|| {
+                    InternalSnafu {
                         message: format!(
-                            "mark_extent_primary_ready: transition for stream {stream_id} epoch {} not current",
+                            "mark_extent_primary_ready: no epoch transition for stream {stream_id} extent {extent_id}"
+                        ),
+                    }
+                    .build()
+                })?;
+            last_epoch = row.epoch;
+            match row.activation {
+                ActivationState::Ready => return Ok(()),
+                ActivationState::Registering => {
+                    if self.mark_ready_if_current(&row).await? {
+                        return Ok(());
+                    }
+                }
+                ActivationState::Allocated | ActivationState::RegisterFailed => {
+                    if let Some(claimed) = self
+                        .claim_activation(&row, "mark_extent_primary_ready")
+                        .await?
+                        && self.mark_ready_if_current(&claimed).await?
+                    {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "mark_extent_primary_ready: activation {other:?} for stream {stream_id} epoch {} extent {extent_id}",
                             row.epoch
                         ),
                     }
-                    .build())
+                    .build());
                 }
             }
-            ActivationState::Allocated | ActivationState::RegisterFailed => {
-                let claimed = self
-                    .claim_activation(&row, "mark_extent_primary_ready")
-                    .await?;
-                match claimed {
-                    Some(claimed) if self.mark_ready_if_current(&claimed).await? => Ok(()),
-                    _ => {
-                        let fresh = self
-                            .get_advance_transition(stream_id, row.epoch)
-                            .await?
-                            .ok_or_else(|| {
-                                InternalSnafu {
-                                    message: format!(
-                                        "mark_extent_primary_ready: transition for stream {stream_id} epoch {} disappeared",
-                                        row.epoch
-                                    ),
-                                }
-                                .build()
-                            })?;
-                        if fresh.is_ready() {
-                            Ok(())
-                        } else {
-                            Err(InternalSnafu {
-                                message: format!(
-                                    "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {}",
-                                    row.epoch
-                                ),
-                            }
-                            .build())
-                        }
-                    }
-                }
-            }
-            other => Err(InternalSnafu {
-                message: format!(
-                    "mark_extent_primary_ready: activation {other:?} for stream {stream_id} epoch {} extent {extent_id}",
-                    row.epoch
-                ),
-            }
-            .build()),
         }
+        Err(InternalSnafu {
+            message: format!(
+                "mark_extent_primary_ready: CAS miss for stream {stream_id} epoch {last_epoch}"
+            ),
+        }
+        .build())
     }
 
     pub async fn mark_extent_primary_ready_if_current(

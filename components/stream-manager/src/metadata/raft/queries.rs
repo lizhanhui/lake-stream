@@ -20,9 +20,10 @@ use super::schema::{
     transition_stream_prefix,
 };
 use crate::metadata::types::{
-    ActivationState, ClusterInventorySnapshot, DrainSafetyStatus, EpochTransitionEventRow,
-    EpochTransitionRow, ExtentRow, NodeRow, Phase2State, SealedOnlyStreamInfo,
-    SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow, TransitionKind,
+    ActivationState, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
+    EpochTransitionEventRow, EpochTransitionRow, ExtentRow, NodeRow, Phase2State, SealContext,
+    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow,
+    TransitionKind,
 };
 
 fn db_err(ctx: &str, e: impl std::fmt::Display) -> StorageError {
@@ -1628,5 +1629,53 @@ impl<'a> SnapReader<'a> {
         }
 
         Ok(details)
+    }
+
+    /// Bundled pre-seal snapshot: fetches stream config, active/latest extent,
+    /// epoch readiness, old replica set, and unflushed-S3 flag in a single
+    /// RocksDB point-in-time snapshot.
+    pub fn get_seal_context(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<SealContext>, StorageError> {
+        let Some(stream_rec) = self.get_stream_rec(stream_id)? else {
+            return Ok(None);
+        };
+        let current_epoch = stream_rec.epoch;
+        let (active_extent, has_active_extent) = match self.get_mutable_extent(stream_id)? {
+            Some(ext) => (Some(ext), true),
+            None => (
+                self.get_latest_extent_at_epoch(stream_id, expected_epoch)?,
+                false,
+            ),
+        };
+        let is_epoch_ready = self.is_epoch_ready(stream_id, expected_epoch)?;
+        let old_replicas = self.get_replicas(stream_id, expected_epoch)?;
+        let has_unflushed_immutable_at_epoch =
+            if !has_active_extent && stream_rec.storage_class == StorageClass::S3 {
+                self.has_unflushed_immutable_extents_at_epoch(stream_id, expected_epoch)?
+            } else {
+                false
+            };
+        Ok(Some(SealContext {
+            stream: stream_rec.to_stream_row(),
+            current_epoch,
+            active_extent,
+            has_active_extent,
+            is_epoch_ready,
+            old_replicas,
+            has_unflushed_immutable_at_epoch,
+        }))
+    }
+
+    /// Bundled allocator state: fetches alive nodes, node metrics, and active
+    /// primary counts in a single RocksDB point-in-time snapshot.
+    pub fn get_allocation_snapshot(&self) -> Result<AllocationSnapshot, StorageError> {
+        Ok(AllocationSnapshot {
+            alive_nodes: self.get_alive_nodes()?,
+            node_metrics: self.get_all_node_metrics()?,
+            primary_counts: self.get_primary_counts_by_addr()?,
+        })
     }
 }

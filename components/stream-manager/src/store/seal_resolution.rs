@@ -62,6 +62,24 @@ impl StreamManagerStore {
         epoch: Epoch,
     ) -> Result<SealResolution, StorageError> {
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
+        self.resolve_committed_offset_with_replicas(
+            stream_id,
+            extent_id,
+            start_offset,
+            epoch,
+            &replicas,
+        )
+        .await
+    }
+
+    pub async fn resolve_committed_offset_with_replicas(
+        &self,
+        stream_id: StreamId,
+        extent_id: ExtentId,
+        start_offset: u64,
+        epoch: Epoch,
+        replicas: &[crate::metadata::StreamReplicaRow],
+    ) -> Result<SealResolution, StorageError> {
         if replicas.is_empty() {
             return Err(InternalSnafu {
                 message: format!(
@@ -77,7 +95,7 @@ impl StreamManagerStore {
         // Partition replicas into primary and secondaries.
         let mut primary_addr: Option<String> = None;
         let mut secondary_replicas: Vec<(String, u8)> = Vec::new();
-        for replica in &replicas {
+        for replica in replicas {
             if replica.role == 0 {
                 primary_addr = Some(replica.node_addr.clone());
             } else {

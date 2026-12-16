@@ -597,8 +597,12 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
                 completed.push((responder, response));
             }
 
-            db.flush_wal(true)
-                .map_err(|e| io::Error::other(format!("flush_wal after apply batch: {e}")))?;
+            // No trailing `flush_wal(true)` here: `CF_RAFT_LOGS` is already synced
+            // on the same RocksDB WAL in `RocksLogStore::append`, and each applied
+            // entry writes its domain CFs + `KEY_SM_LAST_APPLIED` atomically in one
+            // `WriteBatch`. On crash, any unsynced apply tail rolls back together
+            // with `KEY_SM_LAST_APPLIED` and OpenRaft replays those entries from
+            // `CF_RAFT_LOGS`; `purge()` syncs the shared WAL before pruning logs.
             Ok(completed)
         })
         .await

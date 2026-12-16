@@ -17,7 +17,8 @@ use super::schema::{
     transition_event_prefix, transition_key, transition_non_terminal_key, transition_stream_prefix,
 };
 use super::types::{
-    EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire, NodeRowWire, RaftResponse,
+    EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire, NodeRowWire,
+    PreclaimedActivationWire, RaftResponse,
 };
 use crate::metadata::types::{
     ActivationState, ClusterInventorySnapshot, Phase2State, TransitionAxis, TransitionKind,
@@ -430,9 +431,10 @@ impl<'a> ApplyCtx<'a> {
         activation: ActivationState,
         phase2: Phase2State,
         actor: &str,
-    ) -> Result<bool, String> {
+        claim_owner: Option<&str>,
+    ) -> Result<Option<TransitionRecord>, String> {
         if self.get_transition(sid, epoch, kind)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut effective_phase2 = phase2;
         if phase2 == Phase2State::Pending
@@ -448,6 +450,19 @@ impl<'a> ApplyCtx<'a> {
         }
         let id = self.counters.next_transition_id;
         self.counters.next_transition_id += 1;
+        let preclaimed = claim_owner.filter(|s| !s.is_empty());
+        let (eff_activation, owner, register_attempts, activation_version, version) =
+            if let Some(claimant) = preclaimed {
+                (
+                    ActivationState::Registering,
+                    Some(truncate_to_chars(claimant, 256)),
+                    1,
+                    1,
+                    1,
+                )
+            } else {
+                (activation, None, 0, 0, 0)
+            };
         let rec = TransitionRecord {
             id,
             stream_id: sid,
@@ -457,14 +472,14 @@ impl<'a> ApplyCtx<'a> {
             prev_start_offset: prev.map(|(_, s, _)| s),
             prev_end_offset: prev.map(|(_, _, e)| e),
             new_extent_id,
-            activation,
+            activation: eff_activation,
             phase2: effective_phase2,
-            register_attempts: 0,
+            register_attempts,
             phase2_attempts: 0,
             last_error: None,
-            owner: None,
-            version: 0,
-            activation_version: 0,
+            owner,
+            version,
+            activation_version,
             phase2_version: 0,
             lease_updated_at_ms: self.now_ms,
             created_at_ms: self.now_ms,
@@ -477,9 +492,13 @@ impl<'a> ApplyCtx<'a> {
             kind,
             TransitionAxis::Activation,
             activation.as_u8(),
-            activation.as_u8(),
-            "created",
-            actor,
+            eff_activation.as_u8(),
+            if preclaimed.is_some() {
+                "created_claimed"
+            } else {
+                "created"
+            },
+            preclaimed.unwrap_or(actor),
         );
         if effective_phase2 != Phase2State::NotApplicable {
             self.insert_event(
@@ -493,7 +512,7 @@ impl<'a> ApplyCtx<'a> {
                 actor,
             );
         }
-        Ok(true)
+        Ok(Some(rec))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -577,7 +596,8 @@ impl<'a> ApplyCtx<'a> {
     }
 
     /// Shared extent-sealing core matching `MySqlMetadataBackend::seal_epoch_extents_tx`
-    /// (`CARBON-001` & `ISO-4`). Returns `(effective_sealed_eid, effective_end_offset, max_reconciled_eid, prev_start_offset)`.
+    /// (`CARBON-001` & `ISO-4`). Returns
+    /// `(effective_sealed_eid, effective_end_offset, max_reconciled_eid, prev_start_offset, timestamp_floor_ms)`.
     #[allow(clippy::too_many_arguments)]
     fn seal_epoch_extents(
         &mut self,
@@ -590,7 +610,7 @@ impl<'a> ApplyCtx<'a> {
         first_timestamp_ms: u64,
         max_timestamp_ms: u64,
         reconciled_extents: &[(ExtentId, u64, u64, u64, u64)],
-    ) -> Result<(ExtentId, u64, u32, u64), String> {
+    ) -> Result<(ExtentId, u64, u32, u64, u64), String> {
         let existing_extents = self.list_stream_extents(stream_id)?;
         // Working map of extents for this stream so Steps 2b & 3a-3d compose cleanly
         // without re-reading RocksDB mid-WriteBatch.
@@ -777,6 +797,14 @@ impl<'a> ApplyCtx<'a> {
             .map_or(effective_end_offset, |e| e.start_offset)
             .min(effective_end_offset);
 
+        let timestamp_floor_ms = ext_map
+            .values()
+            .filter_map(|(_, cur)| cur.as_ref())
+            .filter(|e| matches!(e.state, ExtentState::Immutable | ExtentState::Flushed))
+            .map(|e| e.max_timestamp_ms)
+            .max()
+            .unwrap_or(0);
+
         // Flush only changed/deleted extents into WriteBatch (avoid rewriting
         // untouched historical Flushed extents on every epoch seal).
         for (_, (old_opt, new_opt)) in ext_map {
@@ -793,6 +821,7 @@ impl<'a> ApplyCtx<'a> {
             effective_end_offset,
             max_reconciled_eid,
             prev_start_offset,
+            timestamp_floor_ms,
         ))
     }
 
@@ -1081,7 +1110,8 @@ fn apply_create_stream(
     };
     ctx.put_extent(None, &ext, storage_class);
     ctx.put_replicas(stream_id, epoch, &nodes, false)?;
-    ctx.insert_transition(
+    let claim_owner = cmd.claim_owner().filter(|s| !s.is_empty());
+    let inserted = ctx.insert_transition(
         stream_id,
         epoch,
         TransitionKind::Advance,
@@ -1090,11 +1120,18 @@ fn apply_create_stream(
         ActivationState::Allocated,
         Phase2State::NotApplicable,
         "create_stream",
+        claim_owner,
     )?;
+    let claimed_transition = if claim_owner.is_some() {
+        inserted.map(|rec| Box::new(EpochTransitionRowWire::from(rec.to_row(ctx.now_ms))))
+    } else {
+        None
+    };
 
     Ok(RaftResponse::StreamCreated {
         stream_id: stream_id.0,
         extent_id: initial_extent_id.0,
+        claimed_transition,
     })
 }
 
@@ -1418,8 +1455,13 @@ fn apply_bump_epoch_and_seal_allocate(
         })
         .unwrap_or_default();
 
-    let (effective_sealed_eid, effective_end_offset, max_reconciled_eid, prev_start_offset) = ctx
-        .seal_epoch_extents(
+    let (
+        effective_sealed_eid,
+        effective_end_offset,
+        max_reconciled_eid,
+        prev_start_offset,
+        timestamp_floor_ms,
+    ) = ctx.seal_epoch_extents(
         sid,
         stream.storage_class,
         expected_epoch,
@@ -1476,7 +1518,8 @@ fn apply_bump_epoch_and_seal_allocate(
         );
     }
 
-    ctx.insert_transition(
+    let claim_owner = cmd.claim_owner().filter(|s| !s.is_empty());
+    let inserted = ctx.insert_transition(
         sid,
         new_epoch,
         TransitionKind::Advance,
@@ -1489,13 +1532,27 @@ fn apply_bump_epoch_and_seal_allocate(
         ActivationState::Allocated,
         Phase2State::Pending,
         "bump_epoch_and_seal_allocate",
+        claim_owner,
     )?;
+    let claimed = if claim_owner.is_some() {
+        inserted.map(|rec| {
+            Box::new(PreclaimedActivationWire {
+                transition: EpochTransitionRowWire::from(rec.to_row(ctx.now_ms)),
+                timestamp_floor_ms,
+                trim_offset: stream.trim_offset,
+                producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
+            })
+        })
+    } else {
+        None
+    };
 
     Ok(RaftResponse::EpochSeal(EpochSealResultWire::Sealed {
         new_epoch: new_epoch.0,
         new_extent_id: new_extent_id.0,
         effective_sealed_extent_id: effective_sealed_eid.0,
         effective_end_offset,
+        claimed,
     }))
 }
 
@@ -1529,8 +1586,8 @@ fn apply_seal_epoch_only(
         })
         .unwrap_or_default();
 
-    let (effective_sealed_eid, effective_end_offset, _max_reconciled, prev_start_offset) = ctx
-        .seal_epoch_extents(
+    let (effective_sealed_eid, effective_end_offset, _max_reconciled, prev_start_offset, _ts_floor) =
+        ctx.seal_epoch_extents(
             sid,
             stream.storage_class,
             expected_epoch,
@@ -1566,6 +1623,7 @@ fn apply_seal_epoch_only(
         ActivationState::NotApplicable,
         Phase2State::Pending,
         "seal_epoch_only",
+        None,
     )?;
 
     Ok(RaftResponse::SealEpochOnly(Some((
